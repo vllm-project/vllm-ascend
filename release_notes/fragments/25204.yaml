@@ -4,3 +4,4 @@ entries:
     text: >-
       Added FlashInfer Ascend kernels for Kimi W13, FP8 indexer prologue, and causal Conv1D on Ascend 950.
       Supported calls use these kernels automatically when the matching FlashInfer Ascend wheel is installed.
+      ACLGraph decode uses the indexer and Conv1D kernels when the installed wheel declares graph support.

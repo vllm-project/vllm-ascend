@@ -1150,16 +1150,18 @@ def test_kda_forward_preserves_core_override():
 
 
 @pytest.mark.parametrize(
-    ("installed", "contiguous", "capturing", "expected"),
+    ("installed", "contiguous", "capturing", "capture_safe", "expected"),
     [
-        (True, True, False, True),
-        (True, True, True, False),
-        (True, False, False, False),
-        (False, True, False, False),
+        (True, True, False, False, True),
+        (True, True, True, False, False),
+        (True, True, True, True, True),
+        (True, False, True, True, False),
+        (False, True, False, False, False),
     ],
 )
-def test_fused_conv_checks_state_and_capture(monkeypatch, installed, contiguous, capturing, expected):
+def test_fused_conv_checks_state_and_capture(monkeypatch, installed, contiguous, capturing, capture_safe, expected):
     monkeypatch.setattr(projection_module, "causal_conv1d_update_fused", MagicMock() if installed else None)
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing, raising=False)
     state = SimpleNamespace(device=SimpleNamespace(type="npu"), is_contiguous=lambda: contiguous)
-    assert projection_module._can_fuse_conv1d(SimpleNamespace(kv_cache=(state,))) is expected
+    layer = SimpleNamespace(kv_cache=(state,), _conv1d_capture_safe=capture_safe)
+    assert projection_module._can_fuse_conv1d(layer) is expected

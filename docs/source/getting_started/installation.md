@@ -159,8 +159,9 @@ Go to [Quick Start > Inference](quick_start.md#quick-start-inference) and run a 
 Install the matching `flashinfer_ascend950` wheel with its `catlass-dsl` extra
 to make the Kimi W13, FP8 indexer prologue and fused causal Conv1D available.
 vLLM selects the operators automatically for supported calls. The packaged
-indexer and Conv1D require contiguous caches. Page-strided caches use the
-existing vLLM Ascend operators.
+indexer and Conv1D require contiguous caches. ACLGraph uses these kernels when
+the installed wheel declares graph support for them. Page-strided caches use
+the existing vLLM Ascend operators.
 
 Add the wheel's `flashinfer_causal_conv1d_update_fused` vendor directory to
 `ASCEND_CUSTOM_OPP_PATH` before launching vLLM, preserving the existing paths.

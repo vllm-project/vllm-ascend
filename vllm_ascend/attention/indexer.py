@@ -73,7 +73,8 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetada
 
 try:
     from flashinfer.attention.indexer_prolog import indexer_prolog
-    from flashinfer.runtime import DispatchError
+    from flashinfer.npu import graph_requirements
+    from flashinfer.runtime import DispatchError, GraphCapability
 except ModuleNotFoundError as exc:
     if exc.name not in ("flashinfer", "flashinfer.attention", "flashinfer.attention.indexer_prolog"):
         raise
@@ -541,6 +542,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._fused_k_cache: Callable[..., None] | None = None
         self.register_buffer("_prolog_wk", None, persistent=False)
         self.register_buffer("_prolog_wq", None, persistent=False)
+        self._prolog_capture_safe = False
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -641,6 +643,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     @torch.no_grad()
     def _prepare_indexer_prolog(self) -> None:
         self._prolog_wk = self._prolog_wq = None
+        self._prolog_capture_safe = False
         if not (
             indexer_prolog is not None
             and type(self) is AscendSFAIndexerBackend
@@ -667,6 +670,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._prolog_wk = torch_npu.npu_format_cast(wk, 2).contiguous()
         # The prologue reads WQ_B in NK order.
         self._prolog_wq = as_byte_view(torch_npu.npu_format_cast(wq, 2)).t().contiguous()
+        capability, _ = graph_requirements("catlass_dsl/attention/indexer_prolog/Ascend950")
+        self._prolog_capture_safe = capability is GraphCapability.CAPTURE_SAFE
 
     def _run_indexer_prolog(self, hidden_states, q_c, k_hidden_states, metadata, compute_topk):
         tokens = hidden_states.size(0)
@@ -680,13 +685,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         ):
             return None
         k_cache, scales = self.k_cache.kv_cache
-        # The operator updates its cache in place and validates slot values on the host.
         if (
             not (k_cache.is_contiguous() and scales.is_contiguous())
             or torch.compiler.is_compiling()
-            or torch.npu.is_current_stream_capturing()
+            or (torch.npu.is_current_stream_capturing() and not self._prolog_capture_safe)
         ):
             return None
+        if not self._prolog_capture_safe:
+            # The eager-only wheel uses a fixed cache window.
+            k_cache, scales = k_cache[:_PROLOG_CACHE_PAGES], scales[:_PROLOG_CACHE_PAGES]
         q, q_scale = q_c
         q_scale = as_byte_view(q_scale)
         if q_scale.ndim == 2:
@@ -702,8 +709,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.k_norm.weight.detach(),
                 self.k_norm.bias.detach(),
                 self.q_hadamard,
-                as_byte_view(k_cache[:_PROLOG_CACHE_PAGES]),
-                scales[:_PROLOG_CACHE_PAGES],
+                as_byte_view(k_cache),
+                scales,
                 metadata.slot_mapping.flatten().to(torch.int32),
             )
         except (ValueError, DispatchError):

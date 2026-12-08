@@ -61,7 +61,8 @@ from vllm_ascend.utils import npu_stream_switch
 
 try:
     from flashinfer.attention.causal_conv1d import causal_conv1d_update_fused
-    from flashinfer.runtime import DispatchError
+    from flashinfer.npu import graph_requirements
+    from flashinfer.runtime import DispatchError, GraphCapability
 except ModuleNotFoundError as exc:
     if exc.name not in ("flashinfer", "flashinfer.attention", "flashinfer.attention.causal_conv1d"):
         raise
@@ -88,7 +89,7 @@ def _can_fuse_conv1d(layer) -> bool:
         and bool(cache)
         and cache[0].device.type == "npu"
         and cache[0].is_contiguous()
-        and not torch.npu.is_current_stream_capturing()
+        and (getattr(layer, "_conv1d_capture_safe", False) or not torch.npu.is_current_stream_capturing())
     )
 
 
@@ -285,6 +286,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )(f"{prefix}.in_proj_qkvgfab")
         )
         super().__init__(config, vllm_config, prefix)
+        self._conv1d_capture_safe = causal_conv1d_update_fused is not None and (
+            graph_requirements("ascendc/attention/causal_conv1d_update_fused/native/Ascend950")[0]
+            is GraphCapability.CAPTURE_SAFE
+        )
         parallel_config = getattr(vllm_config, "parallel_config", None)
         self.pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
