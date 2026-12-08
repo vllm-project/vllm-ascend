@@ -46,11 +46,18 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
     else:
         y = torch.empty_like(x, dtype=output_dtype)
     T = x.shape[0]
-    # Less than 64KB per feature: enqueue fused kernel
-    MAX_FUSED_SIZE = 65536 // x.element_size()
-    BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
-    if D > BD:
-        raise RuntimeError(f"l2norm_fwd: This layer doesn't support feature dim >= 64KB, got {D}.")
+    # The kernel upcasts rows to fp32 (4 bytes/elem) and pads columns to
+    # BD = next_power_of_2(D). Enforce the 64 KiB budget in fp32 (16384 elements
+    # for fp32/fp16/bf16) against the padded width BD so bf16/fp16 inputs with
+    # D=16385..32768 (BD=32768 = 128 KiB in fp32) raise RuntimeError before
+    # Triton compilation instead of failing with a UB overflow.
+    MAX_FUSED_SIZE = 65536 // max(x.element_size(), 4)
+    BD = triton.next_power_of_2(D)
+    if BD > MAX_FUSED_SIZE:
+        raise RuntimeError(
+            f"l2norm_fwd: This layer doesn't support feature dim > {MAX_FUSED_SIZE} "
+            f"(64KB in fp32; padded BD={BD}), got {D}."
+        )
 
     # Keep one FP32 [MBLOCK, BD] tile within 32 KiB so concurrent live tiles
     # (input, square, output), cast staging, masks, and double-buffering fit

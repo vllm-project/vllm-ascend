@@ -5,8 +5,9 @@ entries:
       Fixed silent numerical corruption in `l2norm_fwd` (`vllm_ascend/ops/triton/fla/l2norm.py`)
       when callers pass non-contiguous 2D-flattenable input views (such as row-strided slices),
       fixed Triton Unified Buffer overflow compilation errors on wide feature dimensions
-      (`D >= 512`), and guarded empty-tensor inputs, non-power-of-two column masking, and
-      explicit output dtype casting.
+      (`D = 512..16384`), rejected padded widths exceeding the 64 KiB fp32 tile limit
+      (`D > 16384` for fp32/fp16/bf16) with a clear `RuntimeError` before compilation, and
+      guarded empty-tensor inputs, non-power-of-two column masking, and explicit output dtype casting.
     hardware: [A2, A3]
   - category: performance
     text: >-

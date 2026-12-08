@@ -119,3 +119,24 @@ def test_l2norm_small_norm_epsilon(dtype: torch.dtype):
     ref_eps = _l2norm_ref(x, eps=1e-4)
     tri_eps = l2norm_fwd(x, eps=1e-4)
     torch.testing.assert_close(tri_eps, ref_eps, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_l2norm_max_feature_dim_boundary(dtype: torch.dtype):
+    init_device_properties_triton()
+    device = "npu"
+    rtol, atol = (3e-4, 1e-3) if dtype == torch.float32 else (1e-2, 1e-2)
+
+    # D=16383 and D=16384 both pad to BD=16384 (64 KiB in fp32) and must succeed.
+    for dim in (16383, 16384):
+        x = torch.randn(2, dim, device=device, dtype=dtype) * 0.5 + 0.1
+        torch.testing.assert_close(l2norm_fwd(x), _l2norm_ref(x), rtol=rtol, atol=atol)
+
+    # D=16385 pads to BD=32768 (128 KiB in fp32) and must fail fast with RuntimeError
+    # before Triton compilation rather than hitting a UB overflow MLIRCompilationError.
+    x_over = torch.randn(2, 16385, device=device, dtype=dtype)
+    with pytest.raises(RuntimeError, match="doesn't support feature dim > 16384"):
+        l2norm_fwd(x_over)
