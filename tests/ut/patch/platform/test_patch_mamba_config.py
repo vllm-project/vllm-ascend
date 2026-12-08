@@ -276,10 +276,18 @@ def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, mamba_cache
         def get_mamba_state_dtype_from_config(cls, _config):
             return (torch.bfloat16, torch.float32)
 
+    from vllm.utils.math_utils import cdiv
+
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
     model_cls = KimiGeometry
-    backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128])
+    backend = AscendSFABackend
+    mamba_page_bytes = 6_512_640 // tp_size
     if cache_dtype in ("int8", "fp8"):
-        expected_block_size, token_bytes = 12288 // tp_size, 656
+        token_bytes = 656
+        uses_mla_customize = "mla_spec" in Platform._align_hybrid_block_size.__code__.co_varnames
+        sizing_bytes = token_bytes if uses_mla_customize else 576
+        expected_block_size = 128 * cdiv(mamba_page_bytes, 128 * sizing_bytes)
     elif cache_dtype == "turboquant_4bit_nc":
         # A large requested block covers the recurrent state even with TQ4.
         expected_block_size, token_bytes = 4096, 386

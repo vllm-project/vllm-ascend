@@ -111,14 +111,26 @@ def verify_and_update_config(cls, vllm_config) -> None:
         if sfa_c8_packed:
             # A C8-packed SFA page holds one token in kv_lora_rank int8 bytes
             # plus fp32 scale metadata, roughly half the bf16 page. Size the
-            # shared mamba page from the packed page, otherwise it stays at
-            # bf16 geometry and the C8 capacity gain is lost to padding.
-            from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
+            # shared mamba page through AscendSFABackend.customize_spec,
+            # otherwise it stays at bf16 geometry and the C8 capacity gain is
+            # lost to padding.
+            from vllm.config import get_current_vllm_config_or_none, set_current_vllm_config
+            from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-            attn_token_page_size = get_sfa_qsfa_packed_head_dim(
-                model_config.hf_text_config.kv_lora_rank,
-                model_config.hf_text_config.qk_rope_head_dim,
+            from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+            probe = MLAAttentionSpec(
+                block_size=1,
+                num_kv_heads=attn_num_kv_heads,
+                head_size=model_config.hf_text_config.kv_lora_rank + model_config.hf_text_config.qk_rope_head_dim,
+                dtype=kv_cache_dtype,
+                cache_dtype_str=cache_config.cache_dtype,
             )
+            if get_current_vllm_config_or_none() is None:
+                with set_current_vllm_config(vllm_config):
+                    attn_token_page_size = AscendSFABackend.customize_spec(probe).page_size_bytes
+            else:
+                attn_token_page_size = AscendSFABackend.customize_spec(probe).page_size_bytes
 
         # The compressed indexer storage block is consumed by a CANN kernel
         # whose block size must be a multiple of 16. Keep the scheduler block

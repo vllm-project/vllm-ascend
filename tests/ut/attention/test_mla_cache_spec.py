@@ -18,7 +18,8 @@ from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, A
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
+from vllm_ascend.utils import HIF8_C8_KV_CACHE_DTYPE, vllm_version_is
 
 
 def _mock_parent_cache_spec(monkeypatch, source):
@@ -112,12 +113,13 @@ def _make_owner(impl, backend, rope_dim=64):
     return layer
 
 
-def _get_owner_spec(monkeypatch, layer):
+def _get_owner_spec(monkeypatch, layer, *, cache_dtype_str=None, dtype=torch.bfloat16):
     source = LegacyMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=layer.kv_lora_rank + layer.qk_rope_head_dim,
-        dtype=torch.bfloat16,
+        dtype=dtype,
+        cache_dtype_str=cache_dtype_str,
     )
     _mock_parent_cache_spec(monkeypatch, source)
     config = SimpleNamespace(
@@ -127,25 +129,57 @@ def _get_owner_spec(monkeypatch, layer):
 
 
 @pytest.mark.parametrize(
-    "format_name,width", [("bf16", 576), ("c8", 656), ("c8_nope", 528), ("tq", 386), ("tq_both", 386)]
+    "format_name,width,expected_dtype",
+    [
+        ("bf16", 576, torch.bfloat16),
+        ("c8", 656, torch.int8),
+        ("c8_fp8", 656, torch.float8_e4m3fn),
+        ("c8_nope", 528, torch.int8),
+        ("c8_skipped", 576, torch.bfloat16),
+        ("tq", 386, torch.int8),
+        ("tq_both", 386, torch.int8),
+        ("hif8", 512, torch.uint8),
+        ("hif8_fallback", 576, torch.bfloat16),
+    ],
 )
 @pytest.mark.parametrize("offload", [False, True])
-def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_name, width, offload):
+def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_name, width, expected_dtype, offload):
+    rope_dim = 0 if format_name in ("c8_nope", "hif8") else 64
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.enable_sparse_sfa_c8 = format_name in ("c8", "c8_nope", "tq_both")
+    impl.enable_sparse_sfa_c8 = format_name in ("c8", "c8_fp8", "c8_nope", "tq_both")
     impl.enable_sparse_sfa_turboquant = format_name in ("tq", "tq_both")
-    impl.sfa_qsfa_packed_kv_head_dim = 0 if format_name == "bf16" else width
-    impl.c8_cache_dtype = torch.int8
-    impl.kv_cache_dtype = "turboquant" if impl.enable_sparse_sfa_turboquant else "int8"
+    impl.enable_sparse_sfa_hif8 = format_name == "hif8"
+    impl.c8_cache_dtype = torch.float8_e4m3fn if format_name == "c8_fp8" else torch.int8
+    impl.kv_cache_dtype = (
+        TURBOQUANT_CACHE_DTYPE if impl.enable_sparse_sfa_turboquant else ("fp8" if format_name == "c8_fp8" else "int8")
+    )
+    impl.dtype = torch.bfloat16
+    impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
     impl.store_kv_cache_on_host = offload
-    layer = _make_owner(impl, AscendSFABackend, rope_dim=0 if format_name == "c8_nope" else 64)
-    spec = _get_owner_spec(monkeypatch, layer)
+    layer = _make_owner(impl, AscendSFABackend, rope_dim=rope_dim)
+    source_cache_dtype = (
+        HIF8_C8_KV_CACHE_DTYPE
+        if format_name in ("hif8", "hif8_fallback")
+        else ("int8" if format_name == "c8_skipped" else None)
+    )
+    source_dtype = torch.int8 if format_name == "c8_skipped" else torch.bfloat16
+
+    owner_spec = _get_owner_spec(monkeypatch, layer, cache_dtype_str=source_cache_dtype, dtype=source_dtype)
+    assert owner_spec.head_size == 512 + rope_dim
+    assert not (
+        owner_spec.cache_sparse_sfa_c8 or owner_spec.cache_sparse_sfa_turboquant or owner_spec.cache_sparse_sfa_hif8
+    )
+
+    spec = AscendSFABackend.customize_spec(owner_spec)
+    assert AscendSFABackend.customize_spec(spec) == spec
     assert spec.head_size == width
-    assert spec.dtype == (torch.bfloat16 if format_name == "bf16" else torch.int8)
+    assert spec.dtype == expected_dtype
     assert spec.store_on_host is offload
-    assert spec.cache_sparse_sfa_c8 is (format_name in ("c8", "c8_nope"))
+    assert spec.cache_sparse_sfa_c8 is (format_name in ("c8", "c8_fp8", "c8_nope"))
     assert spec.cache_sparse_sfa_turboquant is (format_name in ("tq", "tq_both"))
-    assert spec.page_size_bytes == 128 * (1152 if format_name == "bf16" else width)
+    assert spec.cache_sparse_sfa_hif8 is (format_name == "hif8")
+    expected_token_bytes = 2 * width if expected_dtype == torch.bfloat16 else width
+    assert spec.page_size_bytes == 128 * expected_token_bytes
 
 
 @pytest.mark.parametrize("quantized", [False, True])
@@ -163,13 +197,10 @@ def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
         assert spec.cache_dtype_str is None
 
 
-def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):
+def test_sfa_owner_defers_packing_to_collector_customization(monkeypatch):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
-    # A backend-selected padded width must survive without being recomputed
-    # from the owner's logical dimensions (which would produce 656).
-    impl.sfa_qsfa_packed_kv_head_dim = 672
     impl.c8_cache_dtype = torch.int8
     impl.kv_cache_dtype = "int8"
 
@@ -179,8 +210,66 @@ def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):
     monkeypatch.setattr(AscendSFABackend, "customize_spec", unexpected_customization)
     layer = _make_owner(impl, AscendSFABackend)
     spec = _get_owner_spec(monkeypatch, layer)
-    assert spec.head_size == impl.sfa_qsfa_packed_kv_head_dim
-    assert spec.page_size_bytes == 128 * impl.sfa_qsfa_packed_kv_head_dim
+    assert spec.head_size == 576
+    assert spec.cache_dtype_str == "int8"
+    assert not spec.cache_sparse_sfa_c8
+
+
+@pytest.mark.parametrize(
+    "cache_dtype,rope_dim,expected_token_bytes",
+    [
+        ("auto", 64, 1152),
+        ("int8", 64, 656),
+        ("fp8", 64, 656),
+        ("int8", 0, 528),
+        (TURBOQUANT_CACHE_DTYPE, 64, 386),
+        (HIF8_C8_KV_CACHE_DTYPE, 0, 512),
+    ],
+)
+def test_sfa_backend_customizes_stage0_mla_probe_to_match_layer_page(
+    monkeypatch, cache_dtype, rope_dim, expected_token_bytes
+):
+    from vllm.config import set_current_vllm_config
+
+    vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(model_type="kimi_k31", kv_lora_rank=512, qk_rope_head_dim=rope_dim),
+        ),
+    )
+    probe = MLAAttentionSpec(
+        block_size=1,
+        num_kv_heads=1,
+        head_size=512 + rope_dim,
+        dtype=torch.bfloat16,
+        cache_dtype_str=cache_dtype,
+    )
+    with set_current_vllm_config(vllm_config):
+        customized_probe = AscendSFABackend.customize_spec(probe)
+        assert AscendSFABackend.customize_spec(customized_probe) == customized_probe
+    assert AscendSFABackend.customize_spec(customized_probe) == customized_probe
+    assert customized_probe.page_size_bytes == expected_token_bytes
+
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.enable_sparse_sfa_c8 = cache_dtype in ("int8", "fp8")
+    impl.enable_sparse_sfa_turboquant = cache_dtype == TURBOQUANT_CACHE_DTYPE
+    impl.enable_sparse_sfa_hif8 = cache_dtype == HIF8_C8_KV_CACHE_DTYPE
+    impl.kv_cache_dtype = cache_dtype
+    impl.c8_cache_dtype = torch.float8_e4m3fn if cache_dtype == "fp8" else torch.int8
+    impl.dtype = torch.bfloat16
+    impl.vllm_config = vllm_config
+    layer = _make_owner(impl, AscendSFABackend, rope_dim=rope_dim)
+    owner_spec = _get_owner_spec(monkeypatch, layer, cache_dtype_str=cache_dtype)
+    layer_spec = AscendSFABackend.customize_spec(owner_spec)
+    assert layer_spec.page_size_bytes == 128 * customized_probe.page_size_bytes
+
+    # When HiSparse is active, Stage 0 probes must not apply non-HiSparse SFA 656B packing.
+    vllm_config.attention_config.hisparse_config = SimpleNamespace()
+    with set_current_vllm_config(vllm_config):
+        hisparse_probe = AscendSFABackend.customize_spec(probe)
+    assert hisparse_probe.head_size == 512 + rope_dim
 
 
 @pytest.mark.parametrize(

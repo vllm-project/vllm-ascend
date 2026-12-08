@@ -1,11 +1,11 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar, TypeVar
 
 import torch
 import torch_npu
 from torch import nn
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -23,6 +23,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
+import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -82,6 +83,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQua
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
+    HIF8_C8_KV_CACHE_DTYPE,
     dispose_layer,
     enable_custom_op,
     enable_pcp_o_proj_weight_sharding,
@@ -527,11 +529,63 @@ class AscendSFABackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        if type(spec) is MLAAttentionSpec and spec.cache_role is SparseCacheRole.SPARSE:
-            from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
+        """Apply HiSparse source alignment or SFA quantized cache packing."""
+        if not isinstance(spec, MLAAttentionSpec) or spec.cache_role is SparseCacheRole.INDEXER:
+            return spec
+        vllm_config = get_current_vllm_config_or_none()
+        if type(spec) is MLAAttentionSpec:
+            attention_config = getattr(vllm_config, "attention_config", None)
+            if getattr(attention_config, "hisparse_config", None) is not None or (
+                spec.cache_role is SparseCacheRole.SPARSE and spec.block_size > 1
+            ):
+                from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
 
-            return customize_hisparse_source_spec(spec)
-        return spec
+                return customize_hisparse_source_spec(spec)
+        if isinstance(spec, AscendMLAAttentionSpec) and (
+            spec.cache_sparse_sfa_c8 or spec.cache_sparse_sfa_turboquant or spec.cache_sparse_sfa_hif8
+        ):
+            return spec
+
+        cache_dtype = spec.cache_dtype_str
+        if cache_dtype not in ("int8", "fp8", TURBOQUANT_CACHE_DTYPE, HIF8_C8_KV_CACHE_DTYPE):
+            return spec
+
+        if cache_dtype == HIF8_C8_KV_CACHE_DTYPE:
+            updates: dict[str, Any] = {"dtype": torch.uint8}
+            if getattr(spec, "state_content_bytes", None) is not None:
+                updates["state_content_bytes"] = None
+            if isinstance(spec, AscendMLAAttentionSpec):
+                updates["cache_sparse_sfa_hif8"] = True
+            return replace(spec, **updates)
+
+        kv_lora_rank = getattr(spec, "kv_lora_rank", None)
+        qk_rope_head_dim = getattr(spec, "qk_rope_head_dim", None)
+        if not kv_lora_rank or qk_rope_head_dim is None:
+            text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+            kv_lora_rank = getattr(text_config, "kv_lora_rank", None)
+            qk_rope_head_dim = getattr(text_config, "qk_rope_head_dim", None)
+        if (
+            (kv_lora_rank is None or qk_rope_head_dim is None)
+            and spec.head_size >= SFA_QSFA_TILE_SIZE
+            and (spec.head_size % SFA_QSFA_TILE_SIZE) in (0, 64)
+        ):
+            qk_rope_head_dim = spec.head_size % SFA_QSFA_TILE_SIZE
+            kv_lora_rank = spec.head_size - qk_rope_head_dim
+        if kv_lora_rank is None or qk_rope_head_dim is None:
+            return spec
+
+        if cache_dtype == TURBOQUANT_CACHE_DTYPE:
+            packed_dim = get_tq_fused_slot_bytes(kv_lora_rank, qk_rope_head_dim)
+            packed_dtype = torch.int8
+            updates = {"cache_sparse_sfa_turboquant": True} if isinstance(spec, AscendMLAAttentionSpec) else {}
+        else:
+            packed_dim = get_sfa_qsfa_packed_head_dim(kv_lora_rank, qk_rope_head_dim, SFA_QSFA_TILE_SIZE)
+            model_config = getattr(vllm_config, "model_config", None)
+            packed_dtype = kv_cache_dtype_str_to_dtype(cache_dtype, model_config)
+            updates = {"cache_sparse_sfa_c8": True} if isinstance(spec, AscendMLAAttentionSpec) else {}
+        if getattr(spec, "state_content_bytes", None) is not None:
+            updates["state_content_bytes"] = None
+        return replace(spec, head_size=packed_dim, dtype=packed_dtype, **updates)
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
