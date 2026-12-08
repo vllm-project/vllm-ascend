@@ -1484,7 +1484,7 @@
 #   3. `vllm.config.vllm.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`
 #   4. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
 #   5. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
-#      `ToolParserManager` (`"qwen4"`, backed by `platform/_qwen4_frontend.py`)
+#      `ToolParserManager` (`"qwen4"`)
 #   6. `OnlineRenderer.preprocess_chat` and `PoolingIOProcessor._validate_chat_template`
 #    Why:
 #       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
@@ -1497,14 +1497,14 @@
 #       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
 #       to `"qwen4"` during ModelConfig construction, add breakable CUDA graph membership, register
 #       `ple_layer_ids` in `_NGRAM_LAYER_FIELDS`, and lazily register the
-#       `"qwen4"` frontend components backed by `platform/_qwen4_frontend.py`.
+#       `"qwen4"` frontend components from `patch_qwen4_renderer.py` and `patch_qwen4_parser.py`.
 #       On pins without request validation, reject server-owned tokenizer
 #       kwargs before the Qwen4 online and pooling paths merge their defaults.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/71659
 #    Future Plan:
 #       After all supported vLLM versions include PR #71659, verify each native
-#       coverage item and remove `patch_qwen4_config.py` and
-#       `platform/_qwen4_frontend.py` while retaining Ascend model binding
+#       coverage item and remove `patch_qwen4_config.py`, `patch_qwen4_renderer.py`, and
+#       `patch_qwen4_parser.py` while retaining Ascend model binding
 #       validation.
 #

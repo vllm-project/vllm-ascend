@@ -8,8 +8,6 @@ config verification (including defaulting ``tokenizer_mode="auto"`` to
 mapping until all supported vLLM versions include upstream PR #71659.
 """
 
-from __future__ import annotations
-
 import importlib.util
 from typing import Any
 
@@ -22,7 +20,7 @@ from vllm.transformers_utils.config import _CONFIG_REGISTRY
 _QWEN4_EXP_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
 _QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
 _QWEN4_FRONTEND_MODE = "qwen4"
-_QWEN4_FRONTEND_MODULE = "vllm_ascend.patch.platform._qwen4_frontend"
+_QWEN4_PARSER_MODULE = "vllm_ascend.patch.platform.patch_qwen4_parser"
 
 try:
     from transformers import Qwen4ExpConfig as _Qwen4ExpConfig
@@ -77,7 +75,7 @@ def register_qwen4_frontend() -> None:
     if _QWEN4_FRONTEND_MODE not in RENDERER_REGISTRY.renderers:
         RENDERER_REGISTRY.register(
             _QWEN4_FRONTEND_MODE,
-            _QWEN4_FRONTEND_MODULE,
+            "vllm_ascend.patch.platform.patch_qwen4_renderer",
             "Qwen4Renderer",
         )
 
@@ -87,7 +85,7 @@ def register_qwen4_frontend() -> None:
     ):
         ReasoningParserManager.register_lazy_module(
             _QWEN4_FRONTEND_MODE,
-            _QWEN4_FRONTEND_MODULE,
+            _QWEN4_PARSER_MODULE,
             "Qwen4ParserReasoningAdapter",
         )
 
@@ -97,7 +95,7 @@ def register_qwen4_frontend() -> None:
     ):
         ToolParserManager.register_lazy_module(
             _QWEN4_FRONTEND_MODE,
-            _QWEN4_FRONTEND_MODULE,
+            _QWEN4_PARSER_MODULE,
             "Qwen4EngineToolParser",
         )
 

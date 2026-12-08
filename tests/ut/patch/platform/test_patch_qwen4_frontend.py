@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-from __future__ import annotations
-
 import asyncio
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -22,20 +20,20 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdate
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
 from vllm.renderers import ChatParams
+from vllm.renderers.base import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.tokenizers.hf import CachedHfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.tokenizers.registry import TokenizerRegistry
 from vllm.tool_parsers import ToolParserManager
 
-from vllm_ascend.patch.platform import _qwen4_frontend, patch_qwen4_config
-from vllm_ascend.patch.platform._qwen4_frontend import (
+from vllm_ascend.patch.platform import patch_qwen4_config, patch_qwen4_renderer
+from vllm_ascend.patch.platform.patch_qwen4_config import register_qwen4_frontend
+from vllm_ascend.patch.platform.patch_qwen4_parser import (
     Qwen4EngineToolParser,
     Qwen4ParserReasoningAdapter,
-    Qwen4Renderer,
-    _reorder_tool_results,
 )
-from vllm_ascend.patch.platform.patch_qwen4_config import register_qwen4_frontend
+from vllm_ascend.patch.platform.patch_qwen4_renderer import Qwen4Renderer, _reorder_tool_results
 
 _VOCAB = {"<think>": 200, "</think>": 201, "<tool_call>": 202, "</tool_call>": 203}
 
@@ -208,7 +206,7 @@ def test_qwen4_online_validation_preserves_server_defaults_and_other_renderers()
     assert params.chat_template_kwargs["return_dict"] is False
 
     PoolingIOProcessor._validate_chat_template(
-        SimpleNamespace(renderer=object()), None, {"return_tensors": "pt"}, False
+        SimpleNamespace(renderer=BaseRenderer), None, {"return_tensors": "pt"}, False
     )
 
 
@@ -409,8 +407,8 @@ def test_render_delegates_normalize_for_jinja_when_supported_upstream(monkeypatc
         captured.append((False, normalize_for_jinja))
         return ([{"role": "user", "content": [{"type": "text", "text": "hi"}]}], {"image": ["img"]}, {"image": ["u1"]})
 
-    monkeypatch.setattr(_qwen4_frontend, "parse_chat_messages", fake_sync)
-    monkeypatch.setattr(_qwen4_frontend, "parse_chat_messages_async", fake_async)
+    monkeypatch.setattr(patch_qwen4_renderer, "parse_chat_messages", fake_sync)
+    monkeypatch.setattr(patch_qwen4_renderer, "parse_chat_messages_async", fake_async)
 
     renderer = _make_renderer(StubTokenizer())
     _, sync_prompt = renderer.render_messages([{"role": "user", "content": "hi"}], ChatParams())

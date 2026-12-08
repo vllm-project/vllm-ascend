@@ -191,6 +191,8 @@
 # Patch
 /vllm_ascend/patch @wxsIcey
 /vllm_ascend/patch/platform @QwertyJack
+/vllm_ascend/patch/platform/patch_qwen4_renderer.py @QwertyJack
+/vllm_ascend/patch/platform/patch_qwen4_parser.py @QwertyJack
 /vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/worker/patch_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt

@@ -1,26 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Qwen4 frontend compatibility: native chat renderer and reasoning/tool parser.
+"""Qwen4 native chat renderer backport from vLLM #71659."""
 
-Backports the Python frontend components from upstream vLLM PR #71659
-(``vllm/renderers/qwen4.py``, ``vllm/parser/qwen4.py``, and its reasoning/tool
-parser adapters) until both the pinned release and verified-main vLLM versions
-include them natively.
-"""
-
-from __future__ import annotations
-
-import dataclasses
 import functools
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from transformers import PreTrainedTokenizerBase
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.parser.engine.adapters import make_adapters
-from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
-from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
+from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
 from vllm.renderers.chat_utils import (
     AsyncMultiModalItemTracker,
     BaseMultiModalItemTracker,
@@ -30,6 +19,11 @@ from vllm.renderers.chat_utils import (
     MultiModalItemTracker,
     parse_chat_messages,
     parse_chat_messages_async,
+)
+from vllm.renderers.chat_utils.chat_message import (
+    _postprocess_messages,
+    parse_chat_message_content,
+    parse_chat_message_content_parts,
 )
 from vllm.renderers.inputs import DictPrompt
 from vllm.renderers.inputs.preprocess import parse_dec_only_prompt
@@ -48,32 +42,6 @@ except ImportError:
     HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS = frozenset(
         {"tokenize", "padding", "max_length", "tokenizer_kwargs", "return_dict", "return_tensors"}
     )
-
-try:
-    from vllm.renderers.chat_utils.chat_message import (
-        _postprocess_messages,
-        parse_chat_message_content,
-        parse_chat_message_content_parts,
-    )
-except ImportError:
-    from vllm.renderers.chat_utils import (  # type: ignore[no-redef]
-        _parse_chat_message_content as parse_chat_message_content,
-    )
-    from vllm.renderers.chat_utils import (
-        _parse_chat_message_content_parts as parse_chat_message_content_parts,
-    )
-    from vllm.renderers.chat_utils import (
-        _postprocess_messages,
-    )
-
-if TYPE_CHECKING:
-    from vllm.entrypoints.openai.chat_completion.protocol import (
-        ChatCompletionRequest,
-    )
-    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
-    from vllm.multimodal.inputs import MultiModalDataDict, MultiModalUUIDDict
-    from vllm.tokenizers import TokenizerLike
-    from vllm.tool_parsers.abstract_tool_parser import Tool
 
 
 def _reorder_tool_results(
@@ -171,74 +139,15 @@ def _populate_qwen4_conversation(
     return conversation
 
 
-def _parse_qwen4_messages(
-    messages: list[ChatCompletionMessageParam],
-    model_config: Any,
-    media_io_kwargs: dict[str, dict[str, Any]] | None = None,
-    mm_processor_kwargs: dict[str, Any] | None = None,
-) -> tuple[
-    list[ConversationMessage],
-    MultiModalDataDict | None,
-    MultiModalUUIDDict | None,
-]:
-    if supports_kw(parse_chat_messages, "normalize_for_jinja"):
-        return parse_chat_messages(
-            messages,
-            model_config,
-            content_format="openai",
-            media_io_kwargs=media_io_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-            # The native encoder tokenizes each tool-result part separately;
-            # Jinja-oriented joining changes its token IDs.
-            normalize_for_jinja=False,
-        )
-
-    mm_tracker = MultiModalItemTracker(
-        model_config,
-        media_io_kwargs=media_io_kwargs,
-    )
-    conversation = _populate_qwen4_conversation(
-        messages,
-        mm_tracker,
-        mm_processor_kwargs=mm_processor_kwargs,
-    )
-    mm_data, mm_uuids = mm_tracker.resolve_items()
-    return conversation, mm_data, mm_uuids
-
-
-async def _parse_qwen4_messages_async(
-    messages: list[ChatCompletionMessageParam],
-    model_config: Any,
-    media_io_kwargs: dict[str, dict[str, Any]] | None = None,
-    mm_processor_kwargs: dict[str, Any] | None = None,
-) -> tuple[
-    list[ConversationMessage],
-    MultiModalDataDict | None,
-    MultiModalUUIDDict | None,
-]:
-    if supports_kw(parse_chat_messages_async, "normalize_for_jinja"):
-        return await parse_chat_messages_async(
-            messages,
-            model_config,
-            content_format="openai",
-            media_io_kwargs=media_io_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-            # The native encoder tokenizes each tool-result part separately;
-            # Jinja-oriented joining changes its token IDs.
-            normalize_for_jinja=False,
-        )
-
-    mm_tracker = AsyncMultiModalItemTracker(
-        model_config,
-        media_io_kwargs=media_io_kwargs,
-    )
-    conversation = _populate_qwen4_conversation(
-        messages,
-        mm_tracker,
-        mm_processor_kwargs=mm_processor_kwargs,
-    )
-    mm_data, mm_uuids = await mm_tracker.resolve_items()
-    return conversation, mm_data, mm_uuids
+def _build_prompt(
+    token_ids: list[int], mm_data: MultiModalDataDict | None, mm_uuids: MultiModalUUIDDict | None
+) -> DictPrompt:
+    prompt = parse_dec_only_prompt(token_ids)
+    if mm_data is not None:
+        prompt["multi_modal_data"] = mm_data
+    if mm_uuids is not None:
+        prompt["multi_modal_uuids"] = mm_uuids
+    return prompt
 
 
 class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
@@ -295,18 +204,21 @@ class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages = _reorder_tool_results(messages)
-        conversation, mm_data, mm_uuids = _parse_qwen4_messages(
-            messages,
-            self.model_config,
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-        )
-        prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
-        if mm_data is not None:
-            prompt["multi_modal_data"] = mm_data
-        if mm_uuids is not None:
-            prompt["multi_modal_uuids"] = mm_uuids
-        return conversation, prompt
+        if supports_kw(parse_chat_messages, "normalize_for_jinja"):
+            conversation, mm_data, mm_uuids = parse_chat_messages(
+                messages,
+                self.model_config,
+                content_format="openai",
+                media_io_kwargs=params.media_io_kwargs,
+                mm_processor_kwargs=params.mm_processor_kwargs,
+                normalize_for_jinja=False,
+            )
+        else:
+            tracker = MultiModalItemTracker(self.model_config, media_io_kwargs=params.media_io_kwargs)
+            conversation = _populate_qwen4_conversation(messages, tracker, params.mm_processor_kwargs)
+            mm_data, mm_uuids = tracker.resolve_items()
+        token_ids = self._apply_chat_template(conversation, params)
+        return conversation, _build_prompt(token_ids, mm_data, mm_uuids)
 
     async def render_messages_async(
         self,
@@ -314,19 +226,21 @@ class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages = _reorder_tool_results(messages)
-        conversation, mm_data, mm_uuids = await _parse_qwen4_messages_async(
-            messages,
-            self.model_config,
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-        )
+        if supports_kw(parse_chat_messages_async, "normalize_for_jinja"):
+            conversation, mm_data, mm_uuids = await parse_chat_messages_async(
+                messages,
+                self.model_config,
+                content_format="openai",
+                media_io_kwargs=params.media_io_kwargs,
+                mm_processor_kwargs=params.mm_processor_kwargs,
+                normalize_for_jinja=False,
+            )
+        else:
+            tracker = AsyncMultiModalItemTracker(self.model_config, media_io_kwargs=params.media_io_kwargs)
+            conversation = _populate_qwen4_conversation(messages, tracker, params.mm_processor_kwargs)
+            mm_data, mm_uuids = await tracker.resolve_items()
         token_ids = await self._apply_chat_template_async(conversation, params)
-        prompt = parse_dec_only_prompt(token_ids)
-        if mm_data is not None:
-            prompt["multi_modal_data"] = mm_data
-        if mm_uuids is not None:
-            prompt["multi_modal_uuids"] = mm_uuids
-        return conversation, prompt
+        return conversation, _build_prompt(token_ids, mm_data, mm_uuids)
 
 
 def _backport_qwen4_request_validation() -> None:
@@ -368,79 +282,3 @@ def _backport_qwen4_request_validation() -> None:
 
 if not hasattr(_BaseQwen4Renderer, "validate_request_chat_template_kwargs"):
     _backport_qwen4_request_validation()
-
-
-@functools.cache
-def qwen4_config(thinking: bool) -> ParserEngineConfig:
-    config = qwen3_config(
-        thinking,
-        name=Qwen4Parser.CONFIG_NAME,
-        turn_boundary_tokens=Qwen4Parser.TURN_BOUNDARIES,
-    )
-    # Drop Qwen3's bare `<function=` fallback outside a `<tool_call>` block.
-    transitions = dict(config.transitions)
-    transitions.pop((ParserState.CONTENT, "FUNC_PREFIX"), None)
-    return dataclasses.replace(config, transitions=transitions)
-
-
-class Qwen4Parser(Qwen3Parser):
-    """Qwen4 parser: the Qwen3 grammar with Qwen4's protocol rules.
-
-    - Qwen4's native encoder also disables thinking through ``thinking=False``
-      and ``reasoning_effort="off"``, which the Qwen3 parser (keyed on
-      ``enable_thinking``) would miss and then misread the whole answer as
-      reasoning.
-    - Like the checkpoint's ``parse_assistant_response_ids``, a tool call opens
-      only on the ``<tool_call>`` control token, so ordinary text spelling a
-      call stays content.
-    """
-
-    CONFIG_NAME = "qwen4"
-
-    def __init__(
-        self,
-        tokenizer: TokenizerLike,
-        tools: list[Tool] | None = None,
-        **kwargs,
-    ) -> None:
-        chat_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
-        # Same precedence as `Qwen4Renderer`: `thinking` overrides `enable_thinking`.
-        toggle = chat_kwargs.get("thinking", chat_kwargs.get("enable_thinking"))
-        effort = chat_kwargs.get("reasoning_effort")
-        thinking = toggle is not False and effort not in ("off", "none")
-        chat_kwargs["enable_thinking"] = thinking
-        kwargs["chat_template_kwargs"] = chat_kwargs
-        kwargs.setdefault("parser_engine_config", qwen4_config(thinking))
-        super().__init__(tokenizer, tools, **kwargs)
-
-    def adjust_request(
-        self, request: ChatCompletionRequest | ResponsesRequest
-    ) -> ChatCompletionRequest | ResponsesRequest:
-        request = super().adjust_request(request)
-        # Qwen4's tokenizer is a slow (tiktoken) one, whose detokenizer by default
-        # joins special tokens to their neighbors with a space: `</think>391`
-        # would surface as content " 391". Keep an explicit caller choice.
-        if "spaces_between_special_tokens" not in request.model_fields_set:
-            request.spaces_between_special_tokens = False
-        return request
-
-
-(
-    Qwen4ParserReasoningAdapter,
-    Qwen4ParserToolAdapter,
-) = make_adapters(Qwen4Parser)
-
-
-class Qwen4EngineToolParser(Qwen4ParserToolAdapter):  # type: ignore[valid-type, misc]
-    structural_tag_model = "qwen_3_coder"
-
-
-__all__ = [
-    "Qwen4EngineToolParser",
-    "Qwen4Parser",
-    "Qwen4ParserReasoningAdapter",
-    "Qwen4ParserToolAdapter",
-    "Qwen4Renderer",
-    "_reorder_tool_results",
-    "qwen4_config",
-]
