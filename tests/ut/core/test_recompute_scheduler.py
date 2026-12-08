@@ -25,6 +25,7 @@ from vllm_ascend.core.recompute_scheduler import (
     _normalize_encoder_schedule_result,
 )
 from vllm_ascend.ec_manager.score_ec_manager import ScoreEncoderCacheManager
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -474,7 +475,10 @@ def test_running_multimodal_duplicate_cache_tracking():
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [1]
-    allocate.assert_called_once_with(request, [1], [2])
+    if vllm_version_is("0.34.0"):
+        allocate.assert_called_once_with(request, [1], [2])
+    else:
+        allocate.assert_called_once_with(request, [1], [], [2], [])
     manager = scheduler.encoder_cache_manager
     assert {1, 2} <= refs_before_update[0]
     manager._check_invariant()
@@ -493,6 +497,7 @@ def test_normalize_encoder_schedule_result_preserves_contract(result):
         assert normalized is result
 
 
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="release-only 3-arg _allocate_encoder_inputs contract")
 @pytest.mark.parametrize("with_connector", [False, True])
 def test_release_encoder_allocation_preserves_notifications(monkeypatch, with_connector):
     monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", None, raising=False)
@@ -508,6 +513,7 @@ def test_release_encoder_allocation_preserves_notifications(monkeypatch, with_co
         assert scheduler.ec_connector.update_state_after_alloc.call_args_list == [call(request, 0), call(request, 2)]
 
 
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="release-only 3-arg _allocate_encoder_inputs contract")
 @pytest.mark.parametrize("running", [False, True])
 def test_release_encoder_contract_in_both_schedule_paths(monkeypatch, running):
     original_schedule = Scheduler._try_schedule_encoder_inputs
@@ -553,8 +559,11 @@ def test_main_encoder_allocation_uses_native_helper(monkeypatch):
     scheduler.ec_connector = MagicMock()
     request = SimpleNamespace(request_id="mm")
 
-    scheduler._allocate_encoder_inputs(request, [1], [2])
-
-    native_allocate.assert_called_once_with(request, [1], [2])
+    if vllm_version_is("0.34.0"):
+        scheduler._allocate_encoder_inputs(request, [1], [2])
+        native_allocate.assert_called_once_with(request, [1], [2])
+    else:
+        scheduler._allocate_encoder_inputs(request, [1], [], [2], [])  # type: ignore[call-arg]
+        native_allocate.assert_called_once_with(request, [1], [], [2], [])
     scheduler.encoder_cache_manager.allocate.assert_not_called()
     scheduler.ec_connector.update_state_after_alloc.assert_not_called()

@@ -121,16 +121,21 @@ def _wait_health(url: str, timeout: int = 30) -> bool:
 
 
 def _kill_port(port: int) -> None:
-    """Kill any process listening on *port* (uses netstat; lsof may not exist)."""
+    """Kill any process listening on *port* (uses psutil; netstat/lsof may be absent)."""
     try:
-        out = subprocess.check_output(["netstat", "-tlnp"], stderr=subprocess.DEVNULL, text=True)
-        for line in out.splitlines():
-            if f":{port} " in line and "LISTEN" in line:
-                pid = line.split()[-1].split("/")[0]
-                with contextlib.suppress(Exception):
-                    os.kill(int(pid), signal.SIGKILL)
-    except Exception:
-        pass
+        connections = psutil.net_connections(kind="tcp")
+    except (psutil.Error, OSError):
+        return
+    for connection in connections:
+        if connection.status != psutil.CONN_LISTEN:
+            continue
+        laddr_port = getattr(connection.laddr, "port", None)
+        if laddr_port != port or connection.pid is None:
+            continue
+        with contextlib.suppress(psutil.Error, OSError):
+            process = psutil.Process(connection.pid)
+            process.kill()
+            process.wait(timeout=5)
 
 
 def _post(
@@ -1154,7 +1159,12 @@ def test_worker_connections_restart_and_shutdown(tmp_path, shared_listener):
         "    if sys.argv[3] == 'shared': proxy.supports_worker_listeners = lambda host: False\n"
         "    proxy.run_worker_listeners('probe:create_app', host='127.0.0.1', port=int(sys.argv[1]), workers=4)\n"
     )
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(PROXY_SCRIPT.parent), os.environ.get("PYTHONPATH", "")]))
+    # PYTHONSAFEPATH keeps the script directory off sys.path, so add the
+    # tmp_path holding probe.py explicitly for the parent and spawned workers.
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(PROXY_SCRIPT.parent), str(tmp_path), os.environ.get("PYTHONPATH", "")]),
+    )
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
         port = available.getsockname()[1]

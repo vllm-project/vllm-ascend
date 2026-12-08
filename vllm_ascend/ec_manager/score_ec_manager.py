@@ -325,6 +325,8 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
         input_id: int,
         encoder_compute_budget: int,
         num_embeds_to_schedule: int,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> bool:
         """
         Determine whether CPU cache space can be allocated for the current input.
@@ -458,7 +460,7 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
             self.npu_freeable[mm_hash] = self.npu_cache[mm_hash]
             self.npu_num_freeable_slots += self.npu_cache[mm_hash].num_embeds
 
-    def try_rollback_allocations(self, request: Request, input_ids: list[int]) -> bool:
+    def try_rollback_allocations(self, request: Request, input_ids: list[int], *, invalidate: bool = True) -> bool:
         """Release unexecuted CPU allocations when no other request needs them."""
         cancelled = dict.fromkeys(request.mm_features[i].identifier for i in input_ids)
         if any(len(self.cached[mm_hash]) > 1 for mm_hash in cancelled):
@@ -473,7 +475,7 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
             self.cpu_num_free_slots += self.cpu_freeable.pop(mm_hash).num_embeds
             del self.cpu_cache[mm_hash]
             del self.cached[mm_hash]
-            if mm_hash not in self.cpu_freed:
+            if invalidate and mm_hash not in self.cpu_freed:
                 self.cpu_freed.append(mm_hash)
         return True
 

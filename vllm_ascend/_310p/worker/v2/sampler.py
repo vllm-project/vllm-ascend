@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import _MAX_TEMP, SamplingParams
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
@@ -33,6 +33,7 @@ from vllm_ascend._310p.worker.v2.sample.penalties import (
     use_penalty,
 )
 from vllm_ascend._310p.worker.v2.sample.random_sample import random_sample
+from vllm_ascend.utils import vllm_version_is
 
 _NP_INT64_MIN = np.iinfo(np.int64).min
 _NP_INT64_MAX = np.iinfo(np.int64).max
@@ -55,6 +56,7 @@ class Ascend310PSampler:
         device: torch.device | str | None = None,
         vocab_size: int | None = None,
         req_states: Any | None = None,
+        draft_temperature_scale: float | None = None,
     ) -> None:
         register_sampling_kernel_overrides()
         # Keep attribute for upstream post_update compatibility (no persistent bins).
@@ -69,6 +71,14 @@ class Ascend310PSampler:
         self.device = device
 
         temperature_gpu = torch.zeros(max_num_reqs, dtype=torch.float32, device=device)
+        # A non-default scale needs its own buffer, as upstream SamplingStates
+        # does; scale 1 (or unset) aliases the target temperature.
+        self.draft_temperature_scale = 1.0 if draft_temperature_scale is None else float(draft_temperature_scale)
+        self.draft_temperature_gpu = temperature_gpu
+        self.draft_temperature_cpu = None
+        if self.draft_temperature_scale != 1.0:
+            self.draft_temperature_gpu = torch.zeros(max_num_reqs, dtype=torch.float32, device=device)
+            self.draft_temperature_cpu = torch.zeros(max_num_reqs, dtype=torch.float32, device="cpu")
         seeds_gpu = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
         top_k_gpu = torch.full(
             (max_num_reqs,),
@@ -106,6 +116,10 @@ class Ascend310PSampler:
             presence_penalty=SimpleNamespace(gpu=presence_gpu),
             vocab_size=self.vocab_size,
         )
+        if not vllm_version_is("0.34.0"):
+            # vLLM main reads sampling_states.draft_temperature in the dummy run
+            # and sample_tokens; the release lane still reads temperature.
+            self.sampling_states.draft_temperature = SimpleNamespace(gpu=self.draft_temperature_gpu)
         self._temperature_np = np.zeros(max_num_reqs, dtype=np.float32)
         self._top_k_np = np.full(max_num_reqs, fill_value=max(self.vocab_size, 1), dtype=np.int32)
         self._top_p_np = np.ones(max_num_reqs, dtype=np.float32)
@@ -167,6 +181,12 @@ class Ascend310PSampler:
         self._top_p_np[req_idx] = top_p
         self._top_k_np[req_idx] = top_k
         self.temperature_cpu[req_idx] = temperature
+        if self.draft_temperature_cpu is not None:
+            self.draft_temperature_cpu[req_idx] = (
+                max(temperature * self.draft_temperature_scale, _MAX_TEMP)
+                if temperature != 0.0 and self.draft_temperature_scale != 0.0
+                else 0.0
+            )
         self.top_p_cpu[req_idx] = top_p
         self.top_k_cpu[req_idx] = top_k
         self._stage_postprocess_params(req_idx, sampling_params)
@@ -230,6 +250,8 @@ class Ascend310PSampler:
         # MTP proposer is first device consumer. Bulk H2D copies replace
         # per-request scalar assignments.
         self.sampling_states.temperature.gpu.copy_(self.temperature_cpu, non_blocking=True)
+        if self.draft_temperature_cpu is not None:
+            self.sampling_states.draft_temperature.gpu.copy_(self.draft_temperature_cpu, non_blocking=True)
         self.sampling_states.seeds.gpu.copy_(self.seeds_cpu, non_blocking=True)
         self.sampling_states.top_k.gpu.copy_(self.top_k_cpu, non_blocking=True)
         self.sampling_states.top_p.gpu.copy_(self.top_p_cpu, non_blocking=True)
