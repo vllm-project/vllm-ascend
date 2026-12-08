@@ -223,6 +223,18 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
+elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
+    log "matched SOC branch: ascend960"
+    # ASCEND960 (A6) series
+    # dependency: catlass
+    setup_catlass_dependency
+
+    CUSTOM_OPS_ARRAY=(
+        "add_rms_norm_bias"
+    )
+
+    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
+    SOC_ARG="ascend960dt"
 else
     # others
     # currently, no custom aclnn ops for other series

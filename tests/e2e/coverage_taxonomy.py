@@ -95,6 +95,7 @@ ALLOWED_VALUES: dict[str, set[str]] = {
         "A2",
         "A3",
         "A5",
+        "A6",
     },
     "quantization": {
         "FP16",

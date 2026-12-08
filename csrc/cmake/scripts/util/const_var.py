@@ -28,6 +28,7 @@ SOC_MAP_EXT = {
     "ascend610lite": "Ascend610Lite",
     "ascend950": "Ascend950PR_9599",
     "kirinx90": "KirinX90",
+    "ascend960dt": "Ascend960DT_968B7",
 }
 BIN_CMD = "opc $1 --main_func={fun} --input_param={param} --soc_version={soc} \
 --output=$2 --impl_mode={impl} --simplified_key_mode=0 --op_mode=dynamic\n"

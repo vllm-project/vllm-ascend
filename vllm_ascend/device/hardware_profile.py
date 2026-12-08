@@ -580,6 +580,35 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 }
             ),
         ),
+        AscendDeviceType.A6: HardwareProfile(
+            _device_type=AscendDeviceType.A6,
+            requires_2d_nz_linear_input=True,
+            minimax_m3_gbsa_bf16_softmax_precision=1,
+            attention_backend_family=AttentionBackendFamily.STANDARD,
+            cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
+            default_worker_cls=_DEFAULT_WORKER_CLS,
+            device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED,
+            device_addressing_mode=DeviceAddressingMode.DIRECT,
+            weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
+            moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE,
+            quantization_backend_family=QuantizationBackendFamily.STANDARD,
+            native_weight_formats=_FP8_WEIGHT_FORMATS,
+            capabilities=frozenset(
+                {
+                    # Required: otherwise enable_custom_op() is False and add_rms_norm_bias falls back.
+                    HardwareCapability.RUNTIME_CUSTOM_OPS,
+                    # Generic infrastructure, unrelated to specific operators; safe to inherit.
+                    HardwareCapability.STANDARD_WORKER_PATCHES,
+                    HardwareCapability.STANDARD_MAMBA_PATCH,
+                    HardwareCapability.LORA_CUSTOM_OPS,
+                    HardwareCapability.NPUGRAPH_EX,
+                    HardwareCapability.NPU_TOP_K_TOP_P,
+                    HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+                    HardwareCapability.TRITON_BATCH_MEMCPY,
+                    HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+                }
+            ),
+        ),
     }
 )
 
