@@ -94,7 +94,8 @@ metadata 与原生调用前日志确认相应融合实际命中 mixed。
 | 基线 B | 280.866 | — | 55.787 | 3554.005 |
 
 Arrival TTFT 有约 0.5%–3.4% 改善，但 anchor TPOT 和整组吞吐都退化。
-本次同卡 TP2 配置不支持放开 decode/mixed 作为吞吐优化；不外推至跨卡或 TP4/8。
+本组同时放开 decode/mixed 没有吞吐收益；mixed 单独放开的结果见后续三类报告。
+本结论不外推至跨卡或 TP4/8。
 这些结果也不代表尚未接通融合的默认 torch.compile 路径的融合性能。
 
 三组 8-token greedy smoke 中，基线 A/B 与 AGMM 生成 token 均一致；
