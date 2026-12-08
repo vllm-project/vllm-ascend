@@ -9,13 +9,13 @@
  */
 
 /*!
- * \file aclnn_sparse_flash_mla_metadata.cpp
+ * \file aclnn_sparse_flash_mla_metadata_vllm.cpp
  * \brief
  */
 
-#include "aclnn_sparse_flash_mla_metadata.h"
-#include "../sparse_flash_mla_metadata_check.h"
-#include "sparse_flash_mla_metadata.h"
+#include "aclnn_sparse_flash_mla_metadata_vllm.h"
+#include "../sparse_flash_mla_metadata_vllm_check.h"
+#include "sparse_flash_mla_metadata_vllm.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn/aclnn_base.h"
@@ -36,7 +36,7 @@ constexpr int64_t BATCH_CONSISTENCY_LEVEL = 3;
 extern "C" {
 #endif
 
-aclnnStatus aclnnSparseFlashMlaMetadataGetWorkspaceSize(
+aclnnStatus aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize(
     const aclTensor *cuSeqlensQOptional, const aclTensor *cuSeqlensOriKvOptional,
     const aclTensor *cuSeqlensCmpKvOptional, const aclTensor *sequsedQOptional, const aclTensor *sequsedOriKvOptional,
     const aclTensor *sequsedCmpKvOptional, const aclTensor *cmpResidualKvOptional,
@@ -55,7 +55,7 @@ aclnnStatus aclnnSparseFlashMlaMetadataGetWorkspaceSize(
         OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "executor is nullptr");
         return ACLNN_ERR_INNER_NULLPTR;
     }
-    L2_DFX_PHASE_1(aclnnSparseFlashMlaMetadata,
+    L2_DFX_PHASE_1(aclnnSparseFlashMlaMetadataVllm,
                    DFX_IN(cuSeqlensQOptional, cuSeqlensOriKvOptional, cuSeqlensCmpKvOptional, sequsedQOptional,
                           sequsedOriKvOptional, sequsedCmpKvOptional, cmpResidualKvOptional, oriTopkLengthOptional,
                           cmpTopkLengthOptional, numHeadsQ, numHeadsKv, headDim, batchSize, maxSeqlenQ, maxSeqlenOriKv,
@@ -75,7 +75,7 @@ aclnnStatus aclnnSparseFlashMlaMetadataGetWorkspaceSize(
     int64_t batchConsistencyLevel = 0;
     aclError aclRet = aclrtGetSysParamOpt(ACL_OPT_DETERMINISTIC, &batchConsistencyLevel);
     if (aclRet != ACL_SUCCESS) {
-        OP_LOGW("aclnnSparseFlashMlaMetadata unable to get system param batch consistency level.");
+        OP_LOGW("aclnnSparseFlashMlaMetadataVllm unable to get system param batch consistency level.");
     }
     OP_LOGD("deterministic_level=%lld", batchConsistencyLevel);
     bool isBatchConsistency = (batchConsistencyLevel == BATCH_CONSISTENCY_LEVEL);
@@ -160,7 +160,7 @@ aclnnStatus aclnnSparseFlashMlaMetadataGetWorkspaceSize(
         }
     }
 
-    auto output = l0op::SparseFlashMlaMetadata(
+    auto output = l0op::SparseFlashMlaMetadataVllm(
         cuSeqlensQOptionalContiguous, cuSeqlensOriKvOptionalContiguous, cuSeqlensCmpKvOptionalContiguous,
         sequsedQOptionalContiguous, sequsedOriKvOptionalContiguous, sequsedCmpKvOptionalContiguous,
         cmpResidualKvOptionalContiguous, oriTopkLengthOptionalContiguous, cmpTopkLengthOptionalContiguous, numHeadsQ,
@@ -174,10 +174,10 @@ aclnnStatus aclnnSparseFlashMlaMetadataGetWorkspaceSize(
     return ACLNN_SUCCESS;
 }
 
-__attribute__((visibility("default"))) aclnnStatus aclnnSparseFlashMlaMetadata(
+__attribute__((visibility("default"))) aclnnStatus aclnnSparseFlashMlaMetadataVllm(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
-    L2_DFX_PHASE_2(aclnnSparseFlashMlaMetadata);
+    L2_DFX_PHASE_2(aclnnSparseFlashMlaMetadataVllm);
     return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
 }
 

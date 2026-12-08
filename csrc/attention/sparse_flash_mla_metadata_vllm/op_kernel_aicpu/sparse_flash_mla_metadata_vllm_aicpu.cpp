@@ -9,7 +9,7 @@
  */
 
 /*!
- * \file sparse_flash_mla_metadata_aicpu.cpp
+ * \file sparse_flash_mla_metadata_vllm_aicpu.cpp
  * \brief
  */
 
@@ -17,12 +17,12 @@
 #include "status.h"
 #include <cstdio>
 #include <cmath>
-#include "sparse_flash_mla_metadata_aicpu.h"
+#include "sparse_flash_mla_metadata_vllm_aicpu.h"
 
 using namespace optiling;
 
 namespace aicpu {
-uint32_t SparseFlashMlaMetadataCpuKernel::Compute(CpuKernelContext &ctx)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::Compute(CpuKernelContext &ctx)
 {
     bool success = Prepare(ctx);
     if (!success) {
@@ -33,7 +33,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::Compute(CpuKernelContext &ctx)
     return success ? KERNEL_STATUS_OK : KERNEL_STATUS_PARAM_INVALID;
 }
 
-bool SparseFlashMlaMetadataCpuKernel::Prepare(CpuKernelContext &ctx)
+bool SparseFlashMlaMetadataVllmCpuKernel::Prepare(CpuKernelContext &ctx)
 {
     // input
     cuSeqlensQ_ = ctx.Input(static_cast<uint32_t>(ParamId::cuSeqlensQ));
@@ -79,7 +79,7 @@ bool SparseFlashMlaMetadataCpuKernel::Prepare(CpuKernelContext &ctx)
     return (ParamsCheck() && ParamsInit());
 }
 
-bool SparseFlashMlaMetadataCpuKernel::ParamsCheck()
+bool SparseFlashMlaMetadataVllmCpuKernel::ParamsCheck()
 {
     // 校验输出 metadata 是否为空
     if (metadata_ == nullptr) {
@@ -320,7 +320,7 @@ bool SparseFlashMlaMetadataCpuKernel::ParamsCheck()
     return true;
 }
 
-int32_t SparseFlashMlaMetadataCpuKernel::GetSumOfQuerySeq()
+int32_t SparseFlashMlaMetadataVllmCpuKernel::GetSumOfQuerySeq()
 {
     int32_t batchSize = GetQueryBatchSize();
     // 如果sequsedQ_ 传了，使用sequsedQ_获取 BsSize
@@ -348,7 +348,7 @@ int32_t SparseFlashMlaMetadataCpuKernel::GetSumOfQuerySeq()
     return batchSize_ * maxSeqlenQ_;
 }
 
-int32_t SparseFlashMlaMetadataCpuKernel::GetQueryBatchSize()
+int32_t SparseFlashMlaMetadataVllmCpuKernel::GetQueryBatchSize()
 {
     // 1. 如果sequsedQ_ 传了，使用sequsedQ_获取BatchSize
     if (sequsedQ_ != nullptr && sequsedQ_->GetData() != nullptr) {
@@ -369,7 +369,7 @@ int32_t SparseFlashMlaMetadataCpuKernel::GetQueryBatchSize()
     return batchSize_;
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcOriMaskMode()
+void SparseFlashMlaMetadataVllmCpuKernel::CalcOriMaskMode()
 {
     if (oriMaskMode_ == static_cast<int32_t>(SparseMode::DEFAULT_MASK)) {
         oriPreToken_ = INT64_MAX;
@@ -386,7 +386,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcOriMaskMode()
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcCmpMaskMode()
+void SparseFlashMlaMetadataVllmCpuKernel::CalcCmpMaskMode()
 {
     if (cmpMaskMode_ == static_cast<int32_t>(SparseMode::DEFAULT_MASK)) {
         cmpPreToken_ = INT64_MAX;
@@ -403,7 +403,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcCmpMaskMode()
     }
 }
 
-ValidSocVersion SparseFlashMlaMetadataCpuKernel::ProcessSocVersion()
+ValidSocVersion SparseFlashMlaMetadataVllmCpuKernel::ProcessSocVersion()
 {
     const std::string ascend950 = "Ascend950";
     if (socVersion_.find(ascend950) != std::string::npos) {
@@ -413,7 +413,7 @@ ValidSocVersion SparseFlashMlaMetadataCpuKernel::ProcessSocVersion()
     }
 }
 
-bool SparseFlashMlaMetadataCpuKernel::ParamsInit()
+bool SparseFlashMlaMetadataVllmCpuKernel::ParamsInit()
 {
     batchSize_ = GetQueryBatchSize();
     CalcOriMaskMode();
@@ -455,7 +455,7 @@ bool SparseFlashMlaMetadataCpuKernel::ParamsInit()
     return true;
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::GetS1Idx(uint32_t s1Size, uint32_t s1GIdx)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::GetS1Idx(uint32_t s1Size, uint32_t s1GIdx)
 {
     uint32_t s1GToken = s1GIdx * mBaseSize_;
     uint32_t s1Idx = 0;
@@ -467,7 +467,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::GetS1Idx(uint32_t s1Size, uint32_t s1G
     return s1Idx;
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::GetBsStride(uint32_t bIdx, uint32_t s1Idx)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::GetBsStride(uint32_t bIdx, uint32_t s1Idx)
 {
     uint32_t bsStride = 0;
     if (layoutQ_ == "TND") {
@@ -481,7 +481,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::GetBsStride(uint32_t bIdx, uint32_t s1
     return bsStride;
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::GetOriTopkLength(uint32_t bsStride)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::GetOriTopkLength(uint32_t bsStride)
 {
     // 尝试使用 oriTopkLength_
     if (oriTopK_ != 0 && oriMaskMode_ == static_cast<int32_t>(SparseMode::DEFAULT_MASK) &&
@@ -493,7 +493,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::GetOriTopkLength(uint32_t bsStride)
     return static_cast<uint32_t>(oriTopK_);
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::ReadOriTopkLengthAtRow(uint32_t bIdx, uint32_t s1Idx) const
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::ReadOriTopkLengthAtRow(uint32_t bIdx, uint32_t s1Idx) const
 {
     if (!hasOriTopkLength_) {
         return static_cast<uint32_t>(oriTopK_);
@@ -514,7 +514,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::ReadOriTopkLengthAtRow(uint32_t bIdx, 
                    static_cast<uint64_t>(numHeadsKv_)]);
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::GetOriTopkLength(uint32_t s1GIdx, const BatchCache &batchCache) const
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::GetOriTopkLength(uint32_t s1GIdx, const BatchCache &batchCache) const
 {
     if (!hasOriTopkLength_) {
         return static_cast<uint32_t>(oriTopK_);
@@ -532,7 +532,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::GetOriTopkLength(uint32_t s1GIdx, cons
     return std::min(maxLen, static_cast<uint32_t>(oriTopK_));
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::GetCmpTopkLength(uint32_t bsStride)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::GetCmpTopkLength(uint32_t bsStride)
 {
     // 尝试使用 cmpTopkLength_
     if (cmpTopK_ != 0 && cmpMaskMode_ == static_cast<int32_t>(SparseMode::DEFAULT_MASK) &&
@@ -544,7 +544,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::GetCmpTopkLength(uint32_t bsStride)
     return static_cast<uint32_t>(cmpTopK_);
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::GetS1SeqSize(uint32_t bIdx)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::GetS1SeqSize(uint32_t bIdx)
 {
     // 1. 如果 sequsedQ_ 传了，直接使用
     if (sequsedQ_ != nullptr && sequsedQ_->GetData() != nullptr) {
@@ -563,7 +563,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::GetS1SeqSize(uint32_t bIdx)
     return static_cast<uint32_t>(maxSeqlenQ_);
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::GetOriS2SeqSize(uint32_t bIdx)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::GetOriS2SeqSize(uint32_t bIdx)
 {
     // 如果 sequsedOriKv_ 传了，直接使用
     if (sequsedOriKv_ != nullptr && sequsedOriKv_->GetData() != nullptr) {
@@ -586,7 +586,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::GetOriS2SeqSize(uint32_t bIdx)
     return static_cast<uint32_t>(maxSeqlenOriKv_);
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::GetCmpS2SeqSize(uint32_t bIdx)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::GetCmpS2SeqSize(uint32_t bIdx)
 {
     // 如果 sequsedCmpKv_ 传了，直接使用
     if (sequsedCmpKv_ != nullptr && sequsedCmpKv_->GetData() != nullptr) {
@@ -609,7 +609,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::GetCmpS2SeqSize(uint32_t bIdx)
     return static_cast<uint32_t>(maxSeqlenCmpKv_);
 }
 
-uint64_t SparseFlashMlaMetadataCpuKernel::GetRevertS2Size(uint32_t bIdx)
+uint64_t SparseFlashMlaMetadataVllmCpuKernel::GetRevertS2Size(uint32_t bIdx)
 {
     uint32_t cmpS2Size = GetCmpS2SeqSize(bIdx);
     if (cmpResidualKv_ != nullptr && cmpResidualKv_->GetData() != nullptr) {
@@ -620,7 +620,7 @@ uint64_t SparseFlashMlaMetadataCpuKernel::GetRevertS2Size(uint32_t bIdx)
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcSplitInfo(SplitContext &splitContext)
+void SparseFlashMlaMetadataVllmCpuKernel::CalcSplitInfo(SplitContext &splitContext)
 {
     // 计算每个batch的切分，统计是否为空batch，记录最后有效batch（每个batch的每个N2切分是一样的）
     SplitInfo &splitInfo = splitContext.splitInfo;
@@ -643,7 +643,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcSplitInfo(SplitContext &splitContext)
     }
 }
 
-int64_t SparseFlashMlaMetadataCpuKernel::CalcOriPreTokenLeftUp(uint32_t s1Size, uint32_t s2Size)
+int64_t SparseFlashMlaMetadataVllmCpuKernel::CalcOriPreTokenLeftUp(uint32_t s1Size, uint32_t s2Size)
 {
     auto mode = static_cast<SparseMode>(oriMaskMode_);
     if (mode == SparseMode::BAND) {
@@ -653,7 +653,7 @@ int64_t SparseFlashMlaMetadataCpuKernel::CalcOriPreTokenLeftUp(uint32_t s1Size, 
     return oriPreToken_;
 }
 
-int64_t SparseFlashMlaMetadataCpuKernel::CalcOriNextTokenLeftUp(uint32_t s1Size, uint32_t s2Size)
+int64_t SparseFlashMlaMetadataVllmCpuKernel::CalcOriNextTokenLeftUp(uint32_t s1Size, uint32_t s2Size)
 {
     auto mode = static_cast<SparseMode>(oriMaskMode_);
     switch (mode) {
@@ -672,7 +672,7 @@ int64_t SparseFlashMlaMetadataCpuKernel::CalcOriNextTokenLeftUp(uint32_t s1Size,
     }
 }
 
-int64_t SparseFlashMlaMetadataCpuKernel::CalcCmpPreTokenLeftUp(uint32_t s1Size, uint64_t s2Size)
+int64_t SparseFlashMlaMetadataVllmCpuKernel::CalcCmpPreTokenLeftUp(uint32_t s1Size, uint64_t s2Size)
 {
     auto mode = static_cast<SparseMode>(cmpMaskMode_);
     if (mode == SparseMode::BAND) {
@@ -682,7 +682,7 @@ int64_t SparseFlashMlaMetadataCpuKernel::CalcCmpPreTokenLeftUp(uint32_t s1Size, 
     return cmpPreToken_;
 }
 
-int64_t SparseFlashMlaMetadataCpuKernel::CalcCmpNextTokenLeftUp(uint32_t s1Size, uint64_t s2Size)
+int64_t SparseFlashMlaMetadataVllmCpuKernel::CalcCmpNextTokenLeftUp(uint32_t s1Size, uint64_t s2Size)
 {
     auto mode = static_cast<SparseMode>(cmpMaskMode_);
     switch (mode) {
@@ -701,7 +701,7 @@ int64_t SparseFlashMlaMetadataCpuKernel::CalcCmpNextTokenLeftUp(uint32_t s1Size,
     }
 }
 
-int64_t SparseFlashMlaMetadataCpuKernel::OriCalcCost(uint32_t basicM, uint32_t basicS2)
+int64_t SparseFlashMlaMetadataVllmCpuKernel::OriCalcCost(uint32_t basicM, uint32_t basicS2)
 {
     uint32_t oriAlignCoefM = 16U;
     uint32_t oriAlignCoefS2 = 64U;
@@ -710,7 +710,7 @@ int64_t SparseFlashMlaMetadataCpuKernel::OriCalcCost(uint32_t basicM, uint32_t b
     return static_cast<int64_t>(COST_WEIGHT_M * oriAlignBasicM + COST_WEIGHT_S2 * oriAlignBasicS2);
 }
 
-int64_t SparseFlashMlaMetadataCpuKernel::CmpCalcCost(uint32_t basicM, uint32_t basicS2)
+int64_t SparseFlashMlaMetadataVllmCpuKernel::CmpCalcCost(uint32_t basicM, uint32_t basicS2)
 {
     uint32_t cmpAlignCoefM = 16U;
     uint32_t cmpAlignCoefS2 = 64U;
@@ -719,7 +719,7 @@ int64_t SparseFlashMlaMetadataCpuKernel::CmpCalcCost(uint32_t basicM, uint32_t b
     return static_cast<int64_t>(COST_WEIGHT_M * cmpAlignBasicM + COST_WEIGHT_S2 * cmpAlignBasicS2);
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcCostTable(uint32_t s1GTailSize, uint32_t reductionBlockSize,
+void SparseFlashMlaMetadataVllmCpuKernel::CalcCostTable(uint32_t s1GTailSize, uint32_t reductionBlockSize,
                                                     uint32_t oriS2TailSize, uint32_t cmpS2TailSize)
 {
     uint32_t normalS2Size = isBatchConsistency_ && reductionBlockSize > 0U ? reductionBlockSize : s2BaseSize_;
@@ -745,7 +745,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcCostTable(uint32_t s1GTailSize, uint32
     }
 }
 
-Range<int64_t> SparseFlashMlaMetadataCpuKernel::CalcS2TokenRange(uint32_t s1GIdx, const BatchCache &batchCache,
+Range<int64_t> SparseFlashMlaMetadataVllmCpuKernel::CalcS2TokenRange(uint32_t s1GIdx, const BatchCache &batchCache,
                                                                  bool isCmpKv)
 {
     // actual seq == 0
@@ -812,7 +812,7 @@ Range<int64_t> SparseFlashMlaMetadataCpuKernel::CalcS2TokenRange(uint32_t s1GIdx
     return std::make_pair(s2FirstToken, s2LastToken);
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcBatchCache(uint32_t bIdx, const SplitContext &splitContext,
+void SparseFlashMlaMetadataVllmCpuKernel::CalcBatchCache(uint32_t bIdx, const SplitContext &splitContext,
                                                      BatchCache &batchCache)
 {
     const SplitInfo &splitInfo = splitContext.splitInfo;
@@ -831,7 +831,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcBatchCache(uint32_t bIdx, const SplitC
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcOriS1GCache(S1GCache &s1GCache, const SplitInfo &splitInfo)
+void SparseFlashMlaMetadataVllmCpuKernel::CalcOriS1GCache(S1GCache &s1GCache, const SplitInfo &splitInfo)
 {
     // 处理 ori 部分 block 信息
     if (s1GCache.oriS2Start >= s1GCache.oriS2End) {
@@ -863,7 +863,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcOriS1GCache(S1GCache &s1GCache, const 
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcCmpS1GCache(S1GCache &s1GCache, const SplitInfo &splitInfo)
+void SparseFlashMlaMetadataVllmCpuKernel::CalcCmpS1GCache(S1GCache &s1GCache, const SplitInfo &splitInfo)
 {
     // 处理cmp部分block信息
     if (s1GCache.cmpS2Start >= s1GCache.cmpS2End) {
@@ -895,7 +895,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcCmpS1GCache(S1GCache &s1GCache, const 
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcOriBlockRange(const Range<int64_t> &oriS2TokenRange,
+void SparseFlashMlaMetadataVllmCpuKernel::CalcOriBlockRange(const Range<int64_t> &oriS2TokenRange,
                                                         const BatchCache &batchCache, S1GCache &s1GCache)
 {
     int64_t oriS2FirstToken = oriS2TokenRange.first;
@@ -926,7 +926,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcOriBlockRange(const Range<int64_t> &or
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcCmpBlockRange(const Range<int64_t> &cmpRevertS2TokenRange,
+void SparseFlashMlaMetadataVllmCpuKernel::CalcCmpBlockRange(const Range<int64_t> &cmpRevertS2TokenRange,
                                                         const BatchCache &batchCache, S1GCache &s1GCache)
 {
     int64_t cmpRevertS2FirstToken = cmpRevertS2TokenRange.first;
@@ -966,7 +966,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcCmpBlockRange(const Range<int64_t> &cm
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::GatherOriAndCmpCache(S1GCache &s1GCache)
+void SparseFlashMlaMetadataVllmCpuKernel::GatherOriAndCmpCache(S1GCache &s1GCache)
 {
     s1GCache.s2Start = 0;
     if (s1GCache.cmpS1GBlock > 0) {
@@ -980,7 +980,7 @@ void SparseFlashMlaMetadataCpuKernel::GatherOriAndCmpCache(S1GCache &s1GCache)
     s1GCache.s1GCost = s1GCache.oriS1GCost + s1GCache.cmpS1GCost;
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcS1GCache(uint32_t s1GIdx, const SplitContext &splitContext,
+void SparseFlashMlaMetadataVllmCpuKernel::CalcS1GCache(uint32_t s1GIdx, const SplitContext &splitContext,
                                                    const BatchCache &batchCache, S1GCache &s1GCache)
 {
     const SplitInfo &splitInfo = splitContext.splitInfo;
@@ -1060,7 +1060,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcS1GCache(uint32_t s1GIdx, const SplitC
         (static_cast<uint64_t>(s1GCache.actCmpS2Size) + s2BaseSize_ - 1U) / s2BaseSize_);
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcBatchCost(uint32_t bIdx, const SplitContext &splitContext, CostInfo &costInfo)
+void SparseFlashMlaMetadataVllmCpuKernel::CalcBatchCost(uint32_t bIdx, const SplitContext &splitContext, CostInfo &costInfo)
 {
     const SplitInfo &splitInfo = splitContext.splitInfo;
 
@@ -1106,7 +1106,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcBatchCost(uint32_t bIdx, const SplitCo
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcCostInfo(SplitContext &splitContext)
+void SparseFlashMlaMetadataVllmCpuKernel::CalcCostInfo(SplitContext &splitContext)
 {
     const SplitInfo &splitInfo = splitContext.splitInfo;
     CostInfo &costInfo = splitContext.costInfo;
@@ -1125,7 +1125,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcCostInfo(SplitContext &splitContext)
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::UpdateCursor(const SplitContext &splitContext, AssignContext &assignContext)
+void SparseFlashMlaMetadataVllmCpuKernel::UpdateCursor(const SplitContext &splitContext, AssignContext &assignContext)
 {
     const SplitInfo &splitInfo = splitContext.splitInfo;
     const CostInfo &costInfo = splitContext.costInfo;
@@ -1174,7 +1174,7 @@ void SparseFlashMlaMetadataCpuKernel::UpdateCursor(const SplitContext &splitCont
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::AssignByBatch(const SplitContext &splitContext, AssignContext &assignContext)
+void SparseFlashMlaMetadataVllmCpuKernel::AssignByBatch(const SplitContext &splitContext, AssignContext &assignContext)
 {
     if (assignContext.isFinished) {
         return;
@@ -1212,7 +1212,7 @@ void SparseFlashMlaMetadataCpuKernel::AssignByBatch(const SplitContext &splitCon
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::AssignByRow(const SplitContext &splitContext, AssignContext &assignContext)
+void SparseFlashMlaMetadataVllmCpuKernel::AssignByRow(const SplitContext &splitContext, AssignContext &assignContext)
 {
     if (assignContext.isFinished) {
         return;
@@ -1243,7 +1243,7 @@ void SparseFlashMlaMetadataCpuKernel::AssignByRow(const SplitContext &splitConte
     }
 }
 
-int64_t SparseFlashMlaMetadataCpuKernel::CalcCurBlockCost(const AssignContext &assignContext)
+int64_t SparseFlashMlaMetadataVllmCpuKernel::CalcCurBlockCost(const AssignContext &assignContext)
 {
     int64_t curCost = 0;
     if (assignContext.curS2Idx < assignContext.s1GCache.cmpS2Start) {
@@ -1260,7 +1260,7 @@ int64_t SparseFlashMlaMetadataCpuKernel::CalcCurBlockCost(const AssignContext &a
     return curCost;
 }
 
-uint32_t SparseFlashMlaMetadataCpuKernel::CalcCurBlockS2Loop(const AssignContext &assignContext)
+uint32_t SparseFlashMlaMetadataVllmCpuKernel::CalcCurBlockS2Loop(const AssignContext &assignContext)
 {
     if (!isBatchConsistency_) {
         return 1U;
@@ -1277,7 +1277,7 @@ uint32_t SparseFlashMlaMetadataCpuKernel::CalcCurBlockS2Loop(const AssignContext
     return (blockSize + s2BaseSize_ - 1U) / s2BaseSize_;
 }
 
-void SparseFlashMlaMetadataCpuKernel::AssignByBlock(const SplitContext &splitContext, AssignContext &assignContext)
+void SparseFlashMlaMetadataVllmCpuKernel::AssignByBlock(const SplitContext &splitContext, AssignContext &assignContext)
 {
     if (assignContext.isFinished || !supportFd_) {
         return;
@@ -1308,7 +1308,7 @@ void SparseFlashMlaMetadataCpuKernel::AssignByBlock(const SplitContext &splitCon
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::ForceAssign(const SplitContext &splitContext, AssignContext &assignContext)
+void SparseFlashMlaMetadataVllmCpuKernel::ForceAssign(const SplitContext &splitContext, AssignContext &assignContext)
 {
     if (assignContext.isFinished) {
         return;
@@ -1334,7 +1334,7 @@ void SparseFlashMlaMetadataCpuKernel::ForceAssign(const SplitContext &splitConte
     UpdateCursor(splitContext, assignContext);
 }
 
-bool SparseFlashMlaMetadataCpuKernel::IsNeedRecordFDInfo(const AssignContext &assignContext,
+bool SparseFlashMlaMetadataVllmCpuKernel::IsNeedRecordFDInfo(const AssignContext &assignContext,
                                                          const SplitResult &splitRes)
 {
     // 切分点大概率不会刚好在行尾，因此滞后处理归约信息的统计，到下一个切分点再判断是否需要归约
@@ -1354,7 +1354,7 @@ bool SparseFlashMlaMetadataCpuKernel::IsNeedRecordFDInfo(const AssignContext &as
     return true;
 }
 
-bool SparseFlashMlaMetadataCpuKernel::IsFirstReductionBlock(const AssignContext &assignContext,
+bool SparseFlashMlaMetadataVllmCpuKernel::IsFirstReductionBlock(const AssignContext &assignContext,
                                                             const SplitResult &splitRes)
 {
     if (assignContext.curCoreIdx == 0U || splitRes.s2End[assignContext.curCoreIdx - 1U] == 0U) {
@@ -1364,7 +1364,7 @@ bool SparseFlashMlaMetadataCpuKernel::IsFirstReductionBlock(const AssignContext 
            assignContext.curS1GIdx != splitRes.gS1End[assignContext.curCoreIdx - 1U];
 }
 
-void SparseFlashMlaMetadataCpuKernel::RecordFDInfo(const SplitContext &splitContext, const AssignContext &assignContext,
+void SparseFlashMlaMetadataVllmCpuKernel::RecordFDInfo(const SplitContext &splitContext, const AssignContext &assignContext,
                                                    SplitResult &result)
 {
     const SplitInfo &splitInfo = splitContext.splitInfo;
@@ -1389,7 +1389,7 @@ void SparseFlashMlaMetadataCpuKernel::RecordFDInfo(const SplitContext &splitCont
     result.numOfFdHead++;
 }
 
-void SparseFlashMlaMetadataCpuKernel::AssignBlocksToCore(const SplitContext &splitContext, AssignContext &assignContext,
+void SparseFlashMlaMetadataVllmCpuKernel::AssignBlocksToCore(const SplitContext &splitContext, AssignContext &assignContext,
                                                          SplitResult &result)
 {
     const CostInfo &costInfo = splitContext.costInfo;
@@ -1446,7 +1446,7 @@ void SparseFlashMlaMetadataCpuKernel::AssignBlocksToCore(const SplitContext &spl
     }
 }
 
-void SparseFlashMlaMetadataCpuKernel::CalcSplitPlan(int64_t costLimit, const SplitContext &splitContext,
+void SparseFlashMlaMetadataVllmCpuKernel::CalcSplitPlan(int64_t costLimit, const SplitContext &splitContext,
                                                     SplitResult &result)
 {
     const CostInfo &costInfo = splitContext.costInfo;
@@ -1481,7 +1481,7 @@ void SparseFlashMlaMetadataCpuKernel::CalcSplitPlan(int64_t costLimit, const Spl
     result.usedCoreNum = assignContext.curCoreIdx + 1;
 }
 
-void SparseFlashMlaMetadataCpuKernel::SplitFD(SplitResult &splitRes)
+void SparseFlashMlaMetadataVllmCpuKernel::SplitFD(SplitResult &splitRes)
 {
     // 计算FD的总数据量
     uint64_t totalFDLoad = 0;
@@ -1524,7 +1524,7 @@ void SparseFlashMlaMetadataCpuKernel::SplitFD(SplitResult &splitRes)
     splitRes.fdRes.fdUsedVecNum = curCoreIndex;
 }
 
-bool SparseFlashMlaMetadataCpuKernel::BalanceSchedule(SplitResult &splitRes)
+bool SparseFlashMlaMetadataVllmCpuKernel::BalanceSchedule(SplitResult &splitRes)
 {
     SplitContext splitContext(batchSize_);
 
@@ -1553,7 +1553,7 @@ bool SparseFlashMlaMetadataCpuKernel::BalanceSchedule(SplitResult &splitRes)
     return true;
 }
 
-bool SparseFlashMlaMetadataCpuKernel::GenMetadata(SplitResult &splitRes)
+bool SparseFlashMlaMetadataVllmCpuKernel::GenMetadata(SplitResult &splitRes)
 {
     optiling::detail::SmlaMetadata *metadataPtr = static_cast<optiling::detail::SmlaMetadata *>(metadata_->GetData());
     *metadataPtr = {};
@@ -1631,8 +1631,8 @@ bool SparseFlashMlaMetadataCpuKernel::GenMetadata(SplitResult &splitRes)
 }
 
 namespace {
-static const char *kernelType = "SparseFlashMlaMetadata";
-REGISTER_CPU_KERNEL(kernelType, SparseFlashMlaMetadataCpuKernel);
+static const char *kernelType = "SparseFlashMlaMetadataVllm";
+REGISTER_CPU_KERNEL(kernelType, SparseFlashMlaMetadataVllmCpuKernel);
 } // namespace
 
 }; // namespace aicpu
