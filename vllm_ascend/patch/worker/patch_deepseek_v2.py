@@ -313,6 +313,9 @@ def _find_topk_indices_buffer(layers: Iterable[object]) -> torch.Tensor | None:
 
 def _patched_deepseek_v2_model_init(self, *args, **kwargs):
     _original_deepseek_v2_model_init(self, *args, **kwargs)
+    if vllm_version_is("0.34.0"):
+        # Only main tracks the sequence-parallel layout at the model level.
+        self.use_sequence_parallel_moe = False
     vllm_config = kwargs["vllm_config"]
     # GLM-5.x uses the generic DeepseekV2Model on Ascend. Provision the
     # last-stage embedding before the normal target checkpoint load, so
@@ -407,7 +410,7 @@ def _patched_forward(
     inputs_embeds: torch.Tensor | None = None,
 ) -> torch.Tensor | IntermediateTensors:
     pp_group = get_pp_group()
-    track_sequence_parallel = not vllm_version_is("0.34.0") and self.use_sequence_parallel_moe
+    track_sequence_parallel = self.use_sequence_parallel_moe
     hidden_states_are_sp = track_sequence_parallel and not pp_group.is_first_rank
     if pp_group.is_first_rank:
         if inputs_embeds is not None:
