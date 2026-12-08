@@ -149,7 +149,7 @@ def test_executor_timeout_does_not_release_live_engine():
 
 
 @pytest.mark.parametrize("ft", [False, True])
-def test_pull_refreshes_cached_peer_endpoint_only_with_ft(ft):
+def test_pull_uses_cached_peer_endpoint_with_or_without_ft(ft):
     fetch = load_method(V2, "MooncakePullRecvingThread", "_get_remote_metadata")
     old, new = NS(te_rpc_port=123), NS(te_rpc_port=456)
     receive = Mock(return_value=b"new metadata")
@@ -162,6 +162,7 @@ def test_pull_refreshes_cached_peer_endpoint_only_with_ft(ft):
     )
     recv = NS(
         remote_metadata={"peer": old},
+        remote_metadata_lock=threading.Lock(),
         remote_tp_rank_groups={},
         remote_layer_index_pairs={},
         vllm_config=NS(parallel_config=NS(enable_fault_tolerance=ft)),
@@ -170,8 +171,11 @@ def test_pull_refreshes_cached_peer_endpoint_only_with_ft(ft):
         _validate_remote_metadata=Mock(),
         _build_remote_transfer_layout=lambda _: ({}, {}),
     )
-    assert fetch(recv, "peer", "host", 1234) is (new if ft else old)
-    assert receive.call_count == int(ft)
+    assert fetch(recv, "peer", "host", 1234) is old
+    receive.assert_not_called()
+    recv.remote_metadata.clear()
+    assert fetch(recv, "peer", "host", 1234) is new
+    receive.assert_called_once()
 
 
 def test_recovery_updates_existing_scheduler_metadata_service():
@@ -254,3 +258,42 @@ def test_recovery_dispatch_preserves_supported_types(kind, module, name, monkeyp
             dispatch(subclass())
     with pytest.raises(RuntimeError, match="unsupported"):
         dispatch(NS())
+
+
+@pytest.mark.parametrize("ft", [False, True])
+@pytest.mark.parametrize("refreshed", [False, True])
+def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
+    import numpy as np
+
+    execute = load_method(V2, "MooncakePullRecvingThread", "_execute_tp_transfer_bucket")
+    invalidate = load_method(
+        "vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py",
+        None,
+        "invalidate_cached_metadata",
+    )
+    snapshot = NS(engine_id="peer")
+    cached = NS(engine_id="peer") if refreshed else snapshot
+    transfer = Mock(return_value=-1)
+    post_read = Mock()
+    execute.__globals__.update(
+        time=time,
+        concat_uint64_chunks=lambda _: np.array([1], dtype=np.uint64),
+        batch_transfer_sync_read=transfer,
+        invalidate_cached_metadata=invalidate,
+    )
+    recv = NS(
+        engine=object(),
+        vllm_config=NS(parallel_config=NS(enable_fault_tolerance=ft)),
+        remote_metadata={"peer": cached},
+        remote_metadata_lock=threading.Lock(),
+        _append_spec_transfer_addresses=Mock(return_value=post_read),
+    )
+    metadata = NS(metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: NS(local_ip="host", te_rpc_port=123)})})
+    with pytest.raises(RuntimeError, match="KV transfer failed"):
+        execute(recv, 0, 0, 0, 1, 1, 1, metadata, {0: {(0, 0): [("R", [1], [2])]}}, snapshot)
+    transfer.assert_called_once()
+    post_read.assert_not_called()
+    if ft and not refreshed:
+        assert "peer" not in recv.remote_metadata
+    else:
+        assert recv.remote_metadata["peer"] is cached

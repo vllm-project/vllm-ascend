@@ -64,6 +64,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     MOONCAKE_RECEIVE_MAX_WORKERS,
     global_te,
+    invalidate_cached_metadata,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
@@ -794,7 +795,7 @@ class KVCacheRecvingThread(threading.Thread):
                 remote_engine_id in self.kv_caches_base_addr
                 and remote_handshake_port in self.kv_caches_base_addr[remote_engine_id]
             )
-        if not has_remote_metadata or getattr(self.vllm_config.parallel_config, "enable_fault_tolerance", False):
+        if not has_remote_metadata:
             self._get_remote_metadata(remote_host, remote_handshake_port)
         with self.remote_metadata_lock:
             remote_kv_caches_base_addrs = self.kv_caches_base_addr[remote_engine_id][remote_handshake_port]
@@ -868,6 +869,13 @@ class KVCacheRecvingThread(threading.Thread):
 
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance:
+                invalidate_cached_metadata(
+                    self.kv_caches_base_addr[remote_engine_id],
+                    remote_handshake_port,
+                    remote_kv_caches_base_addrs,
+                    self.remote_metadata_lock,
+                )
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
                 req_meta["remote_request_id"],
@@ -914,7 +922,7 @@ class KVCacheRecvingThread(threading.Thread):
                 remote_engine_id in self.kv_caches_base_addr
                 and remote_handshake_port in self.kv_caches_base_addr[remote_engine_id]
             )
-        if not has_remote_metadata or getattr(self.vllm_config.parallel_config, "enable_fault_tolerance", False):
+        if not has_remote_metadata:
             self._get_remote_metadata(remote_host, remote_handshake_port)
 
         if tp_num_need_pulls == 1:
@@ -1000,6 +1008,13 @@ class KVCacheRecvingThread(threading.Thread):
 
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance:
+                invalidate_cached_metadata(
+                    self.kv_caches_base_addr[remote_engine_id],
+                    remote_handshake_port,
+                    remote_kv_caches_base_addrs,
+                    self.remote_metadata_lock,
+                )
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
                 req_meta["remote_request_id"],

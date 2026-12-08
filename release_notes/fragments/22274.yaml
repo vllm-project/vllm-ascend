@@ -10,8 +10,9 @@ entries:
       Retry rebuilds PD transfer resources on all participating workers, including
       non-HBM retries; scale-down leaves connectors unchanged.
       MooncakeHybridConnector, MooncakeConnectorV1 and MooncakeConnectorV2
-      ordinary pull mode support recovery. Fault-tolerant pulls refresh peer
-      endpoints, adding metadata queries. MoE decode retains DP batch coordination,
+      ordinary pull mode support recovery. Pulls reuse cached peer metadata; with
+      fault tolerance enabled, failed transfers invalidate stale metadata for the
+      next pull. Requests using stale metadata may fail or require recomputation. MoE decode retains DP batch coordination,
       adding a per-step DP synchronization.
       HBM retry rebuilds the MC2 communicator and recaptures the original
       target-model graph plan, including FULL, PIECEWISE and mixed modes.

@@ -15,6 +15,13 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import validate_uint64_tran
 MOONCAKE_RECEIVE_MAX_WORKERS = 32
 
 
+def invalidate_cached_metadata(cache, key, snapshot, lock) -> None:
+    """Discard a failed transfer's snapshot without evicting a newer lookup."""
+    with lock:
+        if cache.get(key) is snapshot:
+            cache.pop(key, None)
+
+
 def _resolve_batch_arrays_fn(engine: Any, method_name: str) -> Callable[..., int] | None:
     """Return Mooncake's array-transfer API when explicitly exposed and callable (>= v0.3.14)."""
     # Probe statically first so dynamic __getattr__ objects (e.g. unconfigured Mock())
