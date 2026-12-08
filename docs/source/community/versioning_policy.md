@@ -23,7 +23,7 @@ The table below is the release compatibility matrix for vLLM Ascend release.
 
 | vLLM Ascend | vLLM              | Python          | Stable CANN |        PyTorch/torch_npu        |   Triton Ascend   |    Mooncake  | memfabric-hybrid / memcache-hybrid | flash-linear-attention-npu |
 |-------------|-------------------|-----------------|-------------|---------------------------------|-------------------|--------------|------------------------------------|----------------------------|
-| v0.30.0.post1 | v0.30.0           | >= 3.10, < 3.13 | 9.2.1       | 2.10.0 / 2.10.0.post7           | 3.6.0.post2       | v0.3.14-rc1  | 1.3.1 / 1.3.1                      | v26.9.1-release            |
+| v0.30.0.post2 | v0.30.0           | >= 3.10, < 3.13 | 9.2.1       | 2.10.0 / 2.10.0.post7           | 3.6.0.post2       | v0.3.14-rc1  | 1.3.1 / 1.3.1                      | v26.9.1-release            |
 | v0.30.0     | v0.30.0           | >= 3.10, < 3.13 | 9.2.1       | 2.10.0 / 2.10.0.post7           | 3.6.0.post2       | v0.3.14-rc1  | 1.3.0 / 1.3.0                      | v26.9.1-release            |
 | v0.30.0rc2  | v0.30.0           | >= 3.10, < 3.13 | 9.2.0       | 2.10.0 / 2.10.0.post7           | 3.2.2             | v0.3.11.post1 | N/A                               | N/A                        |
 | v0.30.0rc1  | v0.30.0           | >= 3.10, < 3.13 | 9.2.0       | 2.10.0 / 2.10.0.post4           | 3.2.2             | v0.3.11.post1 | N/A                               | N/A                        |
@@ -94,7 +94,7 @@ Using `--no-build-isolation` can bypass build-environment resolution, so run
 
 | Date       | Event                                     |
 |------------|-------------------------------------------|
-| 2026.12.04 | v0.30.0 post release, v0.30.0.post1       |
+| 2026.12.08 | v0.30.0 post release, v0.30.0.post2       |
 | 2026.10.13 | Release candidates, v0.30.0rc2            |
 | 2026.10.11 | Release candidates, v0.30.0rc1            |
 | 2026.09.21 | v0.23.0 post release, v0.23.0.post1  |
