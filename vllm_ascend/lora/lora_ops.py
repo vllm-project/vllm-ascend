@@ -483,11 +483,18 @@ def lora_linear(
             "(the PunicaWrapperNPU instance may have been garbage-collected)."
         )
     packed = len(lora_a_stacked) == 1 or (packed_lora_a is not None and packed_lora_b is not None)
-    use_kernel = not wrapper._single_lora_slot or not packed
+    # The direct expand kernels require hidden_in (rank) <= hidden_out (slice
+    # size). Tensor parallelism can shard an output below max_lora_rank, so
+    # fall back to the matmul path when the shape is unsupported and the mask
+    # that path needs is available.
+    rank = lora_b_stacked[0].size(-1)
+    kernel_shape_supported = all(size >= rank for size in output_slices)
+    matmul_available = wrapper._single_lora_mask is not None
+    use_kernel = (not wrapper._single_lora_slot or not packed) and (kernel_shape_supported or not matmul_available)
     if use_kernel:
         wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices)
     else:
-        if _try_lora_linear_triton(
+        if wrapper._single_lora_slot and _try_lora_linear_triton(
             wrapper,
             y,
             x,
