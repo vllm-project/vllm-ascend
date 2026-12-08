@@ -85,6 +85,9 @@ msgstr ""
 "`requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend "
 "镜像源（nightly）<https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |"
 
+msgid "| flashinfer_ascend_a3 | 0.1.0.dev0 | `requirements.txt` | Ascend nightly index <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> (Linux aarch64 wheel) |"
+msgstr "| flashinfer_ascend_a3 | 0.1.0.dev0 | `requirements.txt` | Ascend nightly 源 <https://repo.huaweicloud.com/ascend/repos/pypi/nightly>（Linux aarch64 wheel） |"
+
 msgid ""
 "| flash_attn_npu | 0.6.0 | Image build "
 "—<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`"
