@@ -1524,6 +1524,7 @@
 #   1. `vllm.renderers.base.BaseRenderer.__init__`
 #      `vllm.renderers.hf.HfRenderer.__init__` (v0.34.0 legacy-cache lane only via `vllm_version_is("0.34.0")`)
 #      `vllm.renderers.base.BaseRenderer._tokenize_prompt`
+#      `vllm.renderers.hf.BaseHfRenderer._tokenize_prompt` (vLLM main only via `not vllm_version_is("0.34.0")`)
 #      `vllm.renderers.hf.safe_apply_chat_template`
 #      `vllm.renderers.deepseek_v4.DeepseekV4Renderer._apply_chat_template`
 #      `vllm.renderers.deepseek_v32.DeepseekV32Renderer._apply_chat_template`
@@ -1539,13 +1540,16 @@
 #       mode only BaseRenderer initialization is adapted. On legacy cores,
 #       use `vllm_version_is("0.34.0")` to register the `HfRenderer.__init__`
 #       post-pool hook only on v0.34.0 while attaching uniformly in
-#       `BaseRenderer.__init__` on newer vLLM main, restrict the segment cache
-#       to standard stateless HF ByteLevel BPE tokenizers with startup identity
-#       probes, and fall back to ordinary encoding for unsupported tokenizers
-#       or option-bearing requests. Opt in via
+#       `BaseRenderer.__init__` and patching `BaseHfRenderer._tokenize_prompt`
+#       alongside `BaseRenderer._tokenize_prompt` on newer vLLM main, restrict
+#       the segment cache to standard stateless HF ByteLevel BPE tokenizers with
+#       startup identity probes, and fall back to ordinary encoding for
+#       unsupported tokenizers or option-bearing requests. Opt in via
 #       `additional_config.tokenizer_cache_gb` (0 = off).
 #    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm-ascend/pull/16298
+#       No upstream vLLM PR is included in the currently supported vLLM cores;
+#       this patch provides opt-in segment-level tokenizer caching and defers to
+#       a native vLLM tokenizer cache when present.
 #    Future Plan:
 #       Remove the legacy cache when all supported vLLM cores provide native
 #       caching, then deprecate the additional-config alias separately.

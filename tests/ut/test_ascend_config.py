@@ -762,6 +762,8 @@ class TestAscendConfig(TestBase):
             ({"tokenizer_cache_gb": 0}, 0.0),
             ({"tokenizer_cache_gb": 0.5}, 0.5),
             ({"tokenizer_cache_gb": 4}, 4.0),
+            ({"tokenizer_cache_gb": "0.5"}, 0.5),
+            ({"tokenizer_cache_gb": "1"}, 1.0),
         ):
             clear_ascend_config()
             cfg = VllmConfig()
@@ -770,7 +772,9 @@ class TestAscendConfig(TestBase):
         for bad, msg in (
             (-1, "tokenizer_cache_gb must be a finite number >= 0"),
             (-0.5, "tokenizer_cache_gb must be a finite number >= 0"),
+            ("-1", "tokenizer_cache_gb must be a finite number >= 0"),
             (float("nan"), "tokenizer_cache_gb must be a finite number >= 0"),
+            ("nan", "tokenizer_cache_gb must be a finite number >= 0"),
             (float("inf"), "tokenizer_cache_gb must be a finite number >= 0"),
             (float("-inf"), "tokenizer_cache_gb must be a finite number >= 0"),
             (True, "tokenizer_cache_gb must not be a boolean"),

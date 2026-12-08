@@ -88,6 +88,14 @@ def test_disable_boundaries_and_invalid_budgets(bad):
     assert bos.is_eligible(add_special_tokens=False) and not bos.is_eligible(add_special_tokens=True)
 
 
+def test_renderer_capacity_gb_coercion():
+    for raw, exp_cap in (("0", 0.0), ("0.5", 0.5), ("1", 1.0)):
+        assert tc._renderer_capacity_gb(SimpleNamespace(additional_config={"tokenizer_cache_gb": raw})) == exp_cap
+    for bad in ("-1", "nan", "inf", "abc", "", None):
+        with pytest.raises(ValueError, match="finite number >= 0"):
+            tc._renderer_capacity_gb(SimpleNamespace(additional_config={"tokenizer_cache_gb": bad}))
+
+
 def test_install_chat_ids_and_patch_wiring(monkeypatch):
     import vllm.renderers.base as base_mod
 
