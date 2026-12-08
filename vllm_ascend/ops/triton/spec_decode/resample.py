@@ -11,6 +11,8 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 from vllm_ascend.utils import vllm_version_is
 
 _RESAMPLE_BLOCK_SIZE = 1024
+# Fixed RNG position offset separating residual draws from rejection verification draws.
+_RESAMPLE_NOISE_SALT = 1 << 29
 
 
 def _get_vectorcore_num() -> int:
@@ -227,7 +229,7 @@ def _categorical_finalize_kernel(
             ).to(tl.float32)
             greedy_block_max = tl.where(greedy_block_max != greedy_block_max, float("-inf"), greedy_block_max)
             greedy_selected_block = tl.argmax(greedy_block_max, axis=0)
-            greedy_selected_block = tl.minimum(greedy_selected_block, num_blocks - 1)
+            greedy_selected_block = tl.where(greedy_selected_block < num_blocks, greedy_selected_block, 0)
             greedy_sampled_token = tl.load(
                 local_argmax_ptr + req_idx * local_argmax_stride + greedy_selected_block,
             )
@@ -524,6 +526,6 @@ def resample(
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
         HAS_DRAFT_LOGITS=has_draft_logits,
-        RESAMPLE_NOISE_SALT=1 << 29,
+        RESAMPLE_NOISE_SALT=_RESAMPLE_NOISE_SALT,
         USE_BLOCK_VERIFICATION=use_block_verification,
     )
