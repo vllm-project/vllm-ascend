@@ -26,6 +26,7 @@ from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from vllm_ascend.distributed.eplb import eplb_communicator, hixl_compat
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.utils import vllm_version_is
 
 _MIB = 1024 * 1024
 
@@ -314,12 +315,14 @@ def _failed_initialization_worker(rank: int, port: int) -> None:
         session = eplb_communicator._HixlSession(dist.group.WORLD)
         session.initialize({"model": communicator})
 
-    def unexpected_response(_output):
+    def unexpected_response(_output, _call_id=None):
         raise AssertionError("failed rollback must bypass ordinary RPC error handling")
 
     rpc = SimpleNamespace(worker=SimpleNamespace(rebuild=rebuild), rank=rank, handle_output=unexpected_response)
+    payload: tuple[str, tuple[()], dict[str, object], None] = ("rebuild", (), {}, None)
+    rpc_request = payload if vllm_version_is("0.34.0") else (1, *payload)
     try:
-        WorkerProc._execute_worker_rpc(rpc, ("rebuild", (), {}, None))
+        WorkerProc._execute_worker_rpc(rpc, rpc_request)
     except SystemExit as error:
         cause = error.__cause__
         assert cause is not None and hasattr(cause, "hixl_session")
