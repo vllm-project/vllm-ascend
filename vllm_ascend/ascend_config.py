@@ -314,19 +314,37 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
 
-    # LPLB：batch 级动态负载均衡（路由级分流，与放置级 EPLB 正交）。
-    # 要求存在冗余放置（mode="dynamic" 或 expert_placement_path 其一）。
+    # LPLB: batch-level dynamic load balancing via routing-time splitting of
+    # duplicated experts (orthogonal to placement-level EPLB). Requires a
+    # redundant placement (mode="dynamic" or expert_placement_path).
     enable_lplb: bool = False
-    lplb_min_tokens: int = 2048  # 门控级 4：batch token 数低于阈值回退静态绑定
-    lplb_dikin_iters: int = 5  # LP 求解 Dikin 迭代数
-    lplb_debug: bool = False  # 逐次调用日志（含 NPU 同步点，仅功能/耗时验证期使用）
-    lplb_use_npu_solve: bool = False  # LP 求解走 lplb_npu 内核（逻辑置换适配器）；扩展缺失/层不可映射自动回退 torch
-    lplb_use_npu_count_map: bool = False  # count/map 也走内核（虚拟部署视图）；依赖 lplb_use_npu_solve，视图缺失自动回退 torch
-    lplb_refine_from: int = 1  # NPU solve 内核精化起点（1=每步精化；5=仅末步，省 ~40% solve；旧扩展无此参数自动按 1）
-    lplb_use_fused_solve: bool = False  # solve 融合档：单算子替代「wk 构建 + solve + o_weight 填充/散射」7 个小算子；仅非 debug 内核路径生效，扩展缺算子自动按 False
-    lplb_use_relief_solve: bool = False  # Relief 整数移半求解（arXiv 2611.11402）替代 LP 本体；直接作用于边缘表，无需内核拓扑视图，开启时优先于 lplb_use_npu_solve
-    lplb_relief_passes: int = 3  # Relief 全边游走遍数（11-30 离线回放：真实环放置 I=3 起 attainment≥99.7% 饱和）
-    lplb_fail_fast: bool = False  # 验证窗专用：内核路径运行期异常直接抛出、启动期内核/算子缺失直接拒绝，禁静默回退（show1126f 教训）；生产默认 False 保持回退韧性
+    lplb_min_tokens: int = 2048  # batches below this many tokens fall back to static binding
+    lplb_dikin_iters: int = 5  # Dikin affine-scaling iterations for the LP solve
+    lplb_debug: bool = False  # per-call logging; adds NPU sync points, debugging only
+    # Route the LP solve through the lplb_npu kernel extension (logical
+    # permutation adapter); falls back to the torch solver when the extension
+    # is missing or a layer cannot be mapped.
+    lplb_use_npu_solve: bool = False
+    # Route count/map through the kernel too (virtual deployment view);
+    # depends on lplb_use_npu_solve, falls back to torch when no view exists.
+    lplb_use_npu_count_map: bool = False
+    # First NPU solve-kernel refinement step (1 = refine every step; 5 = last
+    # step only, ~40% cheaper); extensions without the parameter use 1.
+    lplb_refine_from: int = 1
+    # Fused solve: one operator replacing wk build + solve + o_weight fill
+    # (~7 small ops); only effective on the non-debug kernel path, defaults to
+    # False when the extension lacks the fused op.
+    lplb_use_fused_solve: bool = False
+    # Relief integer half-move solver (arXiv 2611.11402) replacing the LP
+    # core; works directly on the edge table without a kernel topology view
+    # and takes precedence over lplb_use_npu_solve when enabled.
+    lplb_use_relief_solve: bool = False
+    # Relief full-edge sweep passes (3 saturates attainment >=99.7% on
+    # replayed placements).
+    lplb_relief_passes: int = 3
+    # Debugging aid: raise on kernel-path runtime errors and refuse startup
+    # when kernel ops are missing instead of silently falling back.
+    lplb_fail_fast: bool = False
 
     # Restricts which batch phase contributes to the upstream EPLB expert-load
     # window; any prefill request marks the batch as prefill.
@@ -339,8 +357,9 @@ class EplbConfig:
     def _validate_config(self):
         if self.enable_lplb:
             if not (self.mode == "dynamic" or self.expert_placement_path is not None):
-                raise ValueError('enable_lplb requires redundant placement: '
-                                 'set eplb_config.mode="dynamic" or expert_placement_path')
+                raise ValueError(
+                    'enable_lplb requires redundant placement: set eplb_config.mode="dynamic" or expert_placement_path'
+                )
             if self.lplb_min_tokens < 0 or not isinstance(self.lplb_min_tokens, int):
                 raise ValueError(f"lplb_min_tokens must be a non-negative integer; got {self.lplb_min_tokens}")
             if self.lplb_dikin_iters < 1 or not isinstance(self.lplb_dikin_iters, int):
@@ -978,18 +997,6 @@ class AscendConfig:
                 "vllm-ascend model family has been audited for the empty-token path yet) "
                 "diverge across ranks, hanging the whole group inside the collective with no "
                 "traceback. Run LPLB with pure TP/EP (data_parallel_size=1)."
-            )
-        if self.enable_dsa_cp and vc.parallel_config.prefill_context_parallel_size > 1:
-            raise ValueError(
-                "DSA-CP and PCP cannot be enabled at the same time. "
-                "Use PCP instead: remove enable_dsa_cp from additional_config "
-                "when --prefill-context-parallel-size is greater than 1."
-            )
-        if self.enable_dsa_cp and vc.use_v2_model_runner:
-            raise ValueError(
-                "DSA-CP is not supported by Model Runner V2. "
-                "Remove enable_dsa_cp from additional_config and use "
-                "prefill context parallelism (PCP) instead."
             )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
