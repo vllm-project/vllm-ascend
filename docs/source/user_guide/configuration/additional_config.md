@@ -572,15 +572,21 @@ Install an A5 `flashinfer_ascend950` wheel that contains the Kimi W13, indexer
 prologue, and fused causal Conv1D operators. The CATLASS DSL paths also require the
 wheel's `catlass-dsl` extra. FlashInfer is an optional runtime dependency.
 
+Add the wheel's `flashinfer_causal_conv1d_update_fused` vendor directory to
+`ASCEND_CUSTOM_OPP_PATH` before launching the vLLM process. CANN can cache this
+path before the worker initializes. Keep the existing vendor paths in the list.
+
 - Kimi W4A8-MXFP4 W13 uses the CATLASS DSL SiTU kernel for the supported 28-expert
   layout in eager mode.
 - The FP8 indexer prologue uses the CATLASS DSL kernel for supported eager decode
-  batches with contiguous cache tensors. The current operator requires 4096 pages
-  of 128 slots, up to 256 query tokens, and an indexer without RoPE, context
-  parallelism, or LoRA. Its slot validation copies slot indices to the host.
+  batches with contiguous ND cache tensors. The current operator uses the first
+  4096 pages of 128 slots and supports up to 256 query tokens with an indexer
+  without RoPE, context parallelism, or LoRA. Its slot validation copies slot
+  indices to the host.
 - Fused causal Conv1D handles supported eager decode and speculative decode
-  batches without mixing them. It can use the packed QKV/beta receive buffer when
-  the local projection path supplies it.
+  batches with contiguous convolution state. It can use the packed QKV/beta
+  receive buffer when the local projection path supplies it.
 
 The existing implementations handle other shapes, prefill for the attention
-operators, mixed batches for Conv1D, and graph capture and replay.
+operators, page-strided caches for the indexer and Conv1D, mixed batches for
+Conv1D, and graph capture and replay.
