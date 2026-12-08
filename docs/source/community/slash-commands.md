@@ -273,6 +273,66 @@ runs; it is evaluated when reviews are submitted instead.
 /run
 ```
 
+### /main2main
+
+Maintain the `main2main` auto pull requests that the scheduled Main2Main flow
+opens from the `submitter-dev` fork. The command only acts on the PR it is
+commented on, and refuses personal `main2main` PRs whose author is not
+`submitter-dev`.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/main2main --rebase` | Rebase this PR onto the latest `main`, resolving conflicts, then request E2E on the new head |
+| `/main2main --fix` | Repair this PR's failing CI through a verified fix chain, then write the verified branch back (see below) |
+| `/main2main --resolve-review` | Address all open AI review findings and unresolved human review threads |
+| `/main2main --resolve-review F001 F002` | Address only the listed AI review findings |
+
+Conflict resolution runs the `main2main_flow` agent under deterministic guards
+(pin files keep their values, `.github/` is not rewritten, no conflict markers or
+Python syntax errors survive). A failed resolution aborts and leaves the branch
+untouched. `--resolve-review` pushes a follow-up commit, replies to every item,
+resolves the human threads it fixed, and asks AI Review to validate the result.
+Both actions request E2E on the new head, because `pr_test.yaml` does not run on
+`synchronize`.
+
+`--fix` runs a four-stage chain inside the shared `_main2main_pr_job.yaml`
+reusable workflow (mode `fix`): **scan** collects the
+PR's failing jobs together with their logs and per-target test-log artifacts,
+and classifies them — rebase-conflict or CSRC-drift signatures stop the chain
+with a pointer to `/main2main --rebase`, infrastructure failures are reported
+only (use `/rerun` for those), and real test/lint failures continue. **apply**
+runs one agent round over that evidence on the fork and publishes the result to
+a `main2main/fix/{pr}/r{round}` verification branch — the PR head does not move
+yet. **verify** reruns exactly the failed targets through the repository's own
+test selection (UT on the CPU groups, E2E on the hardware each test belongs
+to), matrixed over the vLLM versions the failures were seen on. **write-back**
+pushes the verified branch onto the PR head only after that verification is
+green (a round that routed nothing to the runner CI counts as green: its branch
+only carries the locally lint-verified fixes, and the re-armed full CI stays
+the final gate), then requests E2E on the new head. A red verification triggers
+exactly one retry round (the retry continues from the previous verification
+branch, so the earlier fix is never lost); after two rounds without green, the
+chain stops and reports.
+
+Both actions also write the fixed branch back to the fork's `main2main_baseline`
+ref when the branch's vLLM level is at least the baseline's, so the next daily
+Main2Main run inherits the fixes instead of re-hitting the same conflicts.
+
+The same rebase runs automatically for conflicting `submitter-dev` `main2main`
+PRs: the project's external scheduler fires a `main2main-patrol`
+`repository_dispatch` event at the repository every two hours, and the patrol
+jobs of `pr_main2main_command.yml` (which also hosts this command) pick it up.
+PR selection happens server-side, so the scheduler only supplies the event.
+
+The implementation lives in
+[`vllm-ascend/main2main_flow`](https://github.com/vllm-ascend/main2main_flow)
+(`main2main_flow/pr_maintenance`) and is installed by the
+`.github/workflows/scripts/install_main2main_flow.sh` script, which tracks
+that repository's `main` branch: fixes to the maintenance flow take effect
+without a vllm-ascend change.
+
 ### /rerun
 
 Re-run failed CI workflows on the current PR commit. Useful when CI jobs failed or were cancelled due to infrastructure issues.
@@ -345,6 +405,7 @@ use the general dispatcher flow:
 | `/cancel` | ✅ | ❌ |
 | `/cherry-pick` | ✅ | ❌ |
 | `/revert` | ✅ | ❌ |
+| `/main2main` | ✅ | ❌ |
 | `/nightly` | ✅ | ❌ |
 | `/ai-review` | ✅ | ❌ |
 | `/ai-review-waive` | ✅ | ❌ |
@@ -361,6 +422,7 @@ use the general dispatcher flow:
 | `/cancel` | PR author, or users with triage+ permission on the repository |
 | `/cherry-pick` | PR author, or users with triage+ permission on the repository |
 | `/revert` | PR author, or users with triage+ permission on the repository |
+| `/main2main` | PR author, or users with triage+ permission on the repository |
 | `/nightly` | Users with triage+ permission on the repository only |
 | `/download` | Users with triage+ permission on the repository only |
 | `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |

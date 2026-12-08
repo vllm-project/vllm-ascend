@@ -47,7 +47,7 @@ c10::SymInt ceil_div(const c10::SymInt& value, int64_t divisor)
     return (value + c10::SymInt(divisor - 1)) / c10::SymInt(divisor);
 }
 
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
 // LoRA kernels update the values in the output buffer without changing its
 // metadata. Meta kernels must repeat the exact PrivateUse1 kernel signatures:
 // the dispatcher rejects mismatched C++ signatures across dispatch keys.
@@ -59,7 +59,6 @@ void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
 
 void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
                       int64_t) {}
-
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -1759,6 +1758,12 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
+#ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
+    // Bgmv expand
+    ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
+    // Sgmv expand
+    ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+#endif
 }
 }
 #else

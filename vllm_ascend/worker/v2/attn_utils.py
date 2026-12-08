@@ -86,6 +86,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
+    AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
@@ -260,17 +261,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
-            # Keep Core's row-packed source spec and actual index-group ownership.
-            source_layout: dict[str, Any] = {}
-            if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
-                from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-                source_layout.update(head_size=C8_ROW_BYTES, dtype=attn_module.impl.c8_cache_dtype)
-            kv_cache_spec[layer_name] = replace(
-                spec, is_index_group_leader=attn_module.hisparse_cache.runtime.is_group_leader, **source_layout
-            )
-            continue
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
             if vllm_version_is("0.34.0"):
@@ -289,7 +279,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
-        if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
+        is_hisparse_mla = type(spec) is MLAAttentionSpec and vllm_config.attention_config.hisparse_config is not None
+        if (
+            isinstance(spec, AttentionSpec)
+            and not is_hisparse_mla
+            and getattr(attn_module, "align_kv_cache_with_mamba", True)
+        ):
             attention_layer_names.append(layer_name)
             continue
 
@@ -335,25 +330,9 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     kv_cache_spec.update(mamba_specs)
 
     if vllm_config.attention_config.hisparse_config is not None:
-        from vllm.v1.hisparse.binding import resolve_hisparse_specs
+        from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
-        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
-
-        packed_row_bytes = None
-        if get_ascend_config().enable_sparse_sfa_c8:
-            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-            packed_row_bytes = C8_ROW_BYTES
-        if vllm_version_is("0.34.0"):
-            kv_cache_spec = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
-        else:
-            configs = resolve_hisparse_specs(
-                vllm_config,
-                {name: replace(configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
-                attn_layers,
-            )
-            kv_cache_spec = {name: config.spec for name, config in configs.items()}
-        kv_cache_spec = align_hisparse_indexer_specs(kv_cache_spec, packed_row_bytes=packed_row_bytes)
+        return resolve_ascend_hisparse_specs(vllm_config, kv_cache_spec, attn_layers, configs=configs)
     return kv_cache_spec, configs
 
 
@@ -1335,7 +1314,9 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
-        elif type(example_spec) is FullAttentionSpec and not enable_sfa(vllm_config):
+        elif (
+            type(example_spec) is FullAttentionSpec or isinstance(example_spec, AscendPackedAttentionSpec)
+        ) and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
@@ -1768,6 +1749,21 @@ def _reshape_mamba_kv_cache(
     )
 
 
+def _reshape_packed_attention_cache(
+    raw_cache: torch.Tensor, spec: AscendPackedAttentionSpec, kernel_block_size: int
+) -> tuple[torch.Tensor, ...]:
+    kernel_pages = spec.block_size // kernel_block_size
+    num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
+    shapes, dtypes = spec.get_packed_cache_layout(kernel_block_size)
+    views = create_cache_component_views(
+        raw_cache,
+        [(num_blocks, *shape) for shape in shapes],
+        dtypes,
+        spec.page_size_bytes // kernel_pages,
+    )
+    return tuple(views)
+
+
 def _reshape_kv_cache_v2(
     attn_groups: Sequence[AttentionGroup],
     kv_cache_raw_tensors: dict[str, Any],
@@ -1804,6 +1800,12 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+
+            if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
+                kv_caches[layer_name] = _reshape_packed_attention_cache(
+                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
+                )
+                continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]

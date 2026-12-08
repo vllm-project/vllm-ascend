@@ -235,7 +235,7 @@ class BaseKVPoolWorker(ABC):
         if vllm_version_is("0.34.0"):
             use_eagle_fn = getattr(speculative_config, "use_eagle", None)
             self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
-        self.num_hash_lookahead_tokens = 0 if vllm_version_is("0.34.0") else vllm_config.num_hash_lookahead_tokens
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         self.grouped_block_size = infer_group_block_sizes(
@@ -708,6 +708,25 @@ class BaseKVPoolWorker(ABC):
         self.group_cache_entry_segments[group_id] = group_cache_entry_segments
         self.group_num_layers[group_id] = len(layer_names_by_physical)
 
+    def _include_registration_range(
+        self, regions: dict[int, tuple[int, int]], cache: torch.Tensor, address: int, size: int
+    ) -> None:
+        start, end = address, address + size
+        alignment = getattr(type(self.m_store), "direct_registration_alignment", None)
+        if self._transfer_layout is not None and isinstance(alignment, int):
+            # The transport registers whole pages. PyTorch storage bounds establish
+            # ownership, including when several layer views share one allocation.
+            owner = cache.untyped_storage()
+            storage_key = owner.data_ptr()
+            start -= start % alignment
+            end += (-end) % alignment
+            if size <= 0 or start < storage_key or end > storage_key + owner.nbytes():
+                raise ValueError("Aligned HiSparse registration exceeds the owning cache storage")
+        else:
+            storage_key = self._get_storage_key(cache)
+        old_start, old_end = regions.get(storage_key, (start, end))
+        regions[storage_key] = (min(old_start, start), max(old_end, end))
+
     def _align_kv_ptrs(self, registered_regions: dict[int, tuple[int, int]]):
         """
         In hybrid scenario, where a KVCacheTensor is shared by multiple layers,
@@ -719,6 +738,12 @@ class BaseKVPoolWorker(ABC):
         if not self.use_hybrid:
             return
         alignment = DEVICE_BUFFER_ALIGNMENT
+        if (
+            self._transfer_layout is not None
+            and getattr(type(self.m_store), "direct_registration_alignment", None) == alignment
+        ):
+            # _include_registration_range already aligned both ends within the owning storage.
+            return
         for storage_key in registered_regions:
             if self._transfer_layout is not None and storage_key in self._transfer_layout.host_storage_base_ptrs:
                 continue
@@ -844,14 +869,7 @@ class BaseKVPoolWorker(ABC):
                 if not isinstance(region_len, int):
                     region_len = 0
                 self.kv_caches_base_addr.append(base_addr)
-                storage_key = self._get_storage_key(cache)
-                start = base_addr
-                end = base_addr + region_len
-                if storage_key in registered_regions:
-                    old_start, old_end = registered_regions[storage_key]
-                    registered_regions[storage_key] = (min(old_start, start), max(old_end, end))
-                else:
-                    registered_regions[storage_key] = (start, end)
+                self._include_registration_range(registered_regions, cache, base_addr, region_len)
 
         self._align_kv_ptrs(registered_regions)
 
@@ -1262,7 +1280,9 @@ class BaseKVPoolWorker(ABC):
             if not keys:
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
-            pool = ExternalCachedBlockPool(self.hash_block_size, present)
+            pool = ExternalCachedBlockPool(
+                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+            )
             hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
@@ -1540,6 +1560,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.kv_role,
                 group_uses_align_state=self.group_uses_align_state,
                 enable_kv_event=self.enable_kv_events,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
