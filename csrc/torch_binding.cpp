@@ -2925,18 +2925,21 @@ at::Tensor dcp_lse_combine(
     const uint64_t recv_sh = static_cast<uint64_t>(recv.stride(1));
     const uint64_t recv_st = static_cast<uint64_t>(recv.stride(2));
 
+    // Keep tensor destruction on the submitting thread. The queue callback only launches the kernel.
+    void *recv_ptr = recv.data_ptr();
+    void *out_ptr = out.data_ptr();
+    void *loc_out_ptr = has_local ? loc_out_t.data_ptr() : out_ptr;
+    void *loc_lse_ptr = has_local ? loc_lse_t.data_ptr() : out_ptr;
+    void *loc_mask_ptr = has_local_mask ? loc_mask_t.data_ptr() : out_ptr;
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("dcp_lse_combine");
-    cmd.SetCustomHandler([recv, loc_out_t, loc_lse_t, loc_mask_t, out, stream, dcp_size, num_tokens, num_heads,
-                          head_dim, recv_sr, recv_sh, recv_st, loc_st, loc_sh, loc_lse_st, loc_lse_sh, has_local,
-                          has_local_mask]() -> int {
+    cmd.SetCustomHandler([recv_ptr, loc_out_ptr, loc_lse_ptr, loc_mask_ptr, out_ptr, stream, dcp_size, num_tokens,
+                          num_heads, head_dim, recv_sr, recv_sh, recv_st, loc_st, loc_sh, loc_lse_st, loc_lse_sh,
+                          has_local, has_local_mask]() -> int {
         uint32_t aiv = get_dcp_lse_combine_core_num(ACL_DEVICE_INFO_VECTOR_CORE_NUM, 48u);
-        void *loc_out_ptr = has_local ? loc_out_t.data_ptr() : out.data_ptr();
-        void *loc_lse_ptr = has_local ? loc_lse_t.data_ptr() : out.data_ptr();
-        void *loc_mask_ptr = has_local_mask ? loc_mask_t.data_ptr() : out.data_ptr();
         dcp_lse_combine_bf16_impl(
-            stream, recv.data_ptr(), loc_out_ptr, loc_lse_ptr, loc_mask_ptr, out.data_ptr(),
+            stream, recv_ptr, loc_out_ptr, loc_lse_ptr, loc_mask_ptr, out_ptr,
             static_cast<uint32_t>(dcp_size), static_cast<uint32_t>(num_tokens), static_cast<uint32_t>(num_heads),
             static_cast<uint32_t>(head_dim), recv_sr, recv_sh, recv_st, loc_st, loc_sh, loc_lse_st, loc_lse_sh,
             has_local, has_local_mask, aiv);
