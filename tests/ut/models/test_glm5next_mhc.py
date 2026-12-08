@@ -107,17 +107,8 @@ def test_mega_mhc_post_pre_maps_glm_inputs_and_outputs(monkeypatch):
     monkeypatch.setattr(layer, "hc_post", lambda *args: pytest.fail("legacy hc_post should not be called"))
     monkeypatch.setattr(layer, "hc_pre", lambda *args, **kwargs: pytest.fail("legacy hc_pre should not be called"))
 
-    actual = layer.hc_post_pre(x, residual, post, comb, fn, scale, base, norm_weight, norm_eps)
-
-    assert all(actual_value is expected_value for actual_value, expected_value in zip(actual, expected))
-    args = captured["args"]
-    assert all(actual is expected for actual, expected in zip(args[:7], (x, residual, post, comb, fn, scale, base)))
-    assert args[7].dtype == torch.float32
-    torch.testing.assert_close(args[7], norm_weight.float())
-    assert args[8:] == (4, 20, norm_eps, layer.rms_norm_eps, layer.hc_eps, layer.mhc_post_mult_value)
-
     cached_weight = norm_weight.float()
-    layer.hc_post_pre(
+    actual = layer.hc_post_pre(
         x,
         residual,
         post,
@@ -129,7 +120,14 @@ def test_mega_mhc_post_pre_maps_glm_inputs_and_outputs(monkeypatch):
         norm_eps,
         norm_weight_fp32=cached_weight,
     )
-    assert captured["args"][7] is cached_weight
+
+    assert all(actual_value is expected_value for actual_value, expected_value in zip(actual, expected))
+    args = captured["args"]
+    assert all(actual is expected for actual, expected in zip(args[:7], (x, residual, post, comb, fn, scale, base)))
+    assert args[7] is cached_weight
+    assert args[7].dtype == torch.float32
+    torch.testing.assert_close(args[7], norm_weight.float())
+    assert args[8:] == (4, 20, norm_eps, layer.rms_norm_eps, layer.hc_eps, layer.mhc_post_mult_value)
 
 
 @pytest.mark.parametrize(
@@ -137,6 +135,7 @@ def test_mega_mhc_post_pre_maps_glm_inputs_and_outputs(monkeypatch):
     [
         (False, True, torch.bfloat16),
         (True, False, torch.bfloat16),
+        (True, True, torch.bfloat16),
         (True, True, torch.float16),
         (True, True, torch.float32),
     ],
@@ -192,14 +191,14 @@ def test_mega_mhc_fp32_norm_buffers_refresh_in_place():
     refresh_calls = []
     refresh_norm_buffers = layer.process_weights_after_loading
 
-    def counted_refresh(act_dtype=None):
+    def counted_refresh():
         refresh_calls.append(None)
-        refresh_norm_buffers(act_dtype)
+        refresh_norm_buffers()
 
     layer.process_weights_after_loading = counted_refresh
     model = Glm5NextModel.__new__(Glm5NextModel)
     nn.Module.__init__(model)
-    model._active_layers = [layer]
+    model.layers = nn.ModuleList([layer])
     causal = Glm5NextForCausalLM.__new__(Glm5NextForCausalLM)
     nn.Module.__init__(causal)
     causal.model = model
