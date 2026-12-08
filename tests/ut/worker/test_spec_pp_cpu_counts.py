@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -97,6 +98,7 @@ def runner_cls(mamba_state_cls):
         "get_mamba_cache_mode": get_mamba_cache_mode,
         "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
         "contextmanager": contextmanager,
+        "np": np,
     }
     utils = ast.parse((source.parents[2] / "utils.py").read_text())
     predicate = next(
@@ -144,7 +146,8 @@ def test_exact_counts_after_rejection_or_chunk(
     runner.req_states = SimpleNamespace(
         req_id_to_index={"cached": 0, "new": 1}, num_computed_tokens_cpu=torch.tensor([35, 128])
     )
-    runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(2, dtype=torch.int32))
+    seq_lens_cpu = torch.zeros(2, dtype=torch.int32)
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=seq_lens_cpu, seq_lens_np=seq_lens_cpu.numpy())
     if prefill_chunk:
         runner.postprocess_num_computed_tokens(SimpleNamespace(num_scheduled_tokens=8))
     else:
@@ -153,7 +156,16 @@ def test_exact_counts_after_rejection_or_chunk(
         num_scheduled_tokens={"cached": 4, "new": 8},
         scheduled_cached_reqs=SimpleNamespace(req_ids=["cached"]),
     )
-    runner._update_seq_lens_cpu(scheduler, ["cached", "new"])
+    batch_req_state = SimpleNamespace(
+        req_ids=["cached", "new"],
+        idx_mapping_np=np.array(
+            [runner.req_states.req_id_to_index[req_id] for req_id in ["cached", "new"]], dtype=np.intp
+        ),
+        num_scheduled_tokens=np.array(
+            [scheduler.num_scheduled_tokens[req_id] for req_id in ["cached", "new"]], dtype=np.int32
+        ),
+    )
+    runner._update_seq_lens_cpu(scheduler, batch_req_state)
     needs_sync = owns_speculator or runner.sync_spec_pp_cpu_counts
     copies = runner.sync_spec_pp_cpu_counts if prefill_chunk else needs_sync
     if prefill_chunk:
@@ -373,11 +385,17 @@ def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
     namespace[copy.name](runner)
     runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: pytest.fail("unexpected CPU wait"))
     runner.req_states = SimpleNamespace(req_id_to_index={"cached": 0}, num_computed_tokens_cpu=torch.tensor([20]))
-    runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(1, dtype=torch.int32))
+    seq_lens_cpu = torch.zeros(1, dtype=torch.int32)
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=seq_lens_cpu, seq_lens_np=seq_lens_cpu.numpy())
     scheduler = SimpleNamespace(
         num_scheduled_tokens={"cached": 4}, scheduled_cached_reqs=SimpleNamespace(req_ids=["cached"])
     )
-    runner._update_seq_lens_cpu(scheduler, ["cached"])
+    batch_req_state = SimpleNamespace(
+        req_ids=["cached"],
+        idx_mapping_np=np.array([runner.req_states.req_id_to_index["cached"]], dtype=np.intp),
+        num_scheduled_tokens=np.array([scheduler.num_scheduled_tokens["cached"]], dtype=np.int32),
+    )
+    runner._update_seq_lens_cpu(scheduler, batch_req_state)
     assert runner.input_buffers.seq_lens_cpu.tolist() == [24]
 
     backend.full_cls_name.assert_not_called()
