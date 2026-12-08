@@ -1,0 +1,8 @@
+pr: 25041
+entries:
+  - category: performance
+    text: >-
+      Reduced host-side CPU overhead in layerwise AscendStoreConnector by
+      precomputing per-layer address metadata, caching formatted pool key
+      strings, skipping save preparation on load-only steps, and freezing the
+      initialized worker GC heap.
