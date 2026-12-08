@@ -85,6 +85,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
+    AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
@@ -259,17 +260,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
-            # Keep Core's row-packed source spec and actual index-group ownership.
-            source_layout: dict[str, Any] = {}
-            if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
-                from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-                source_layout.update(head_size=C8_ROW_BYTES, dtype=attn_module.impl.c8_cache_dtype)
-            kv_cache_spec[layer_name] = replace(
-                spec, is_index_group_leader=attn_module.hisparse_cache.runtime.is_group_leader, **source_layout
-            )
-            continue
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
             if vllm_version_is("0.34.0"):
@@ -288,11 +278,19 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
-        if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
+        is_hisparse_mla = type(spec) is MLAAttentionSpec and vllm_config.attention_config.hisparse_config is not None
+        if (
+            isinstance(spec, AttentionSpec)
+            and not is_hisparse_mla
+            and getattr(attn_module, "align_kv_cache_with_mamba", True)
+        ):
             attention_layer_names.append(layer_name)
             continue
 
-    if mamba_specs:
+    # Recurrent layers with a dedicated planner preserve their native pages until placement.
+    if mamba_specs and not any(
+        getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs
+    ):
         if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
             # K3.1 recurrent padding is settled by NPUPlatform before the
             # layers construct their specs. Keep indexer/draft pages native.
@@ -316,7 +314,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 spec = kv_cache_spec[layer_name]
                 if spec.page_size_bytes < mamba_page_size:
                     kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
-            kv_cache_spec.update(mamba_specs)
         else:
             _align_hybrid_attention_page_sizes(kv_cache_spec)
             common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
@@ -329,28 +326,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             for layer_name, spec in mamba_specs.items():
                 if spec.page_size_bytes < common_page_size:
                     mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
-            kv_cache_spec.update(mamba_specs)
+    kv_cache_spec.update(mamba_specs)
 
     if vllm_config.attention_config.hisparse_config is not None:
-        from vllm.v1.hisparse.binding import resolve_hisparse_specs
+        from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
-        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
-
-        packed_row_bytes = None
-        if get_ascend_config().enable_sparse_sfa_c8:
-            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-            packed_row_bytes = C8_ROW_BYTES
-        if vllm_version_is("0.34.0"):
-            kv_cache_spec = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
-        else:
-            configs = resolve_hisparse_specs(
-                vllm_config,
-                {name: replace(configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
-                attn_layers,
-            )
-            kv_cache_spec = {name: config.spec for name, config in configs.items()}
-        kv_cache_spec = align_hisparse_indexer_specs(kv_cache_spec, packed_row_bytes=packed_row_bytes)
+        return resolve_ascend_hisparse_specs(vllm_config, kv_cache_spec, attn_layers, configs=configs)
     return kv_cache_spec, configs
 
 
@@ -791,33 +772,37 @@ def _reshape_combined_attention_kv_cache(
     dtype: torch.dtype,
     page_stride_bytes: int,
     num_blocks_per_kv_block: int = 1,
+    v_head_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Create block-strided K/V views over padded physical pages."""
+    """Create page-local K/V views: each kernel block stores [K_b | V_b] in its padded page."""
     if len(kv_cache_shape) != 5 or kv_cache_shape[0] != 2:
         raise ValueError("Combined Attention cache must have shape [K/V, blocks, block_size, heads, dim].")
+    k_shape = tuple(kv_cache_shape[1:])
+    v_shape = k_shape if v_head_size is None else (*k_shape[:-1], v_head_size)
     dtype_size = get_dtype_size(dtype)
     if page_stride_bytes % dtype_size:
         raise ValueError("Physical Attention page is not aligned to its dtype.")
-
-    hidden_size = math.prod(kv_cache_shape[2:])
+    k_elements = math.prod(k_shape[1:])
+    v_elements = math.prod(v_shape[1:])
     if num_blocks_per_kv_block < 1:
         raise ValueError("The number of kernel blocks per KV block must be positive.")
     if page_stride_bytes % (num_blocks_per_kv_block * dtype_size):
         raise ValueError("Padded combined Attention pages must split into dtype-aligned kernel blocks.")
-    kernel_stride_bytes = page_stride_bytes // num_blocks_per_kv_block
-    if kernel_stride_bytes < 2 * hidden_size * dtype_size:
+    kernel_stride = page_stride_bytes // num_blocks_per_kv_block // dtype_size
+    if kernel_stride < k_elements + v_elements:
         raise ValueError("Physical Attention page is too small for its kernel blocks.")
-    dense_strides = [math.prod(kv_cache_shape[dim + 1 :]) for dim in range(len(kv_cache_shape))]
-    combined_cache = torch.as_strided(
-        raw_cache.view(dtype),
-        size=kv_cache_shape,
-        stride=(
-            hidden_size,
-            kernel_stride_bytes // dtype_size,
-            *dense_strides[2:],
-        ),
-    )
-    return combined_cache[0], combined_cache[1]
+    typed_cache = raw_cache.view(dtype)
+
+    def component_view(shape: tuple[int, ...], offset: int) -> torch.Tensor:
+        inner_strides = [math.prod(shape[dim + 1 :]) for dim in range(1, len(shape))]
+        return torch.as_strided(
+            typed_cache,
+            size=shape,
+            stride=(kernel_stride, *inner_strides),
+            storage_offset=typed_cache.storage_offset() + offset,
+        )
+
+    return component_view(k_shape, 0), component_view(v_shape, k_elements)
 
 
 def _align_memory(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
@@ -1324,7 +1309,9 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
-        elif type(example_spec) is FullAttentionSpec and not enable_sfa(vllm_config):
+        elif (
+            type(example_spec) is FullAttentionSpec or isinstance(example_spec, AscendPackedAttentionSpec)
+        ) and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
@@ -1757,6 +1744,21 @@ def _reshape_mamba_kv_cache(
     )
 
 
+def _reshape_packed_attention_cache(
+    raw_cache: torch.Tensor, spec: AscendPackedAttentionSpec, kernel_block_size: int
+) -> tuple[torch.Tensor, ...]:
+    kernel_pages = spec.block_size // kernel_block_size
+    num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
+    shapes, dtypes = spec.get_packed_cache_layout(kernel_block_size)
+    views = create_cache_component_views(
+        raw_cache,
+        [(num_blocks, *shape) for shape in shapes],
+        dtypes,
+        spec.page_size_bytes // kernel_pages,
+    )
+    return tuple(views)
+
+
 def _reshape_kv_cache_v2(
     attn_groups: Sequence[AttentionGroup],
     kv_cache_raw_tensors: dict[str, Any],
@@ -1793,6 +1795,12 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+
+            if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
+                kv_caches[layer_name] = _reshape_packed_attention_cache(
+                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
+                )
+                continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]
@@ -2185,6 +2193,7 @@ def _reshape_kv_cache_v2(
                         k_dtype,
                         page_stride_bytes,
                         num_blocks_per_kv_block,
+                        v_head_size=v_shape[-1],
                     )
                 kv_caches[layer_name] = (k_cache, v_cache)
                 logger.debug(

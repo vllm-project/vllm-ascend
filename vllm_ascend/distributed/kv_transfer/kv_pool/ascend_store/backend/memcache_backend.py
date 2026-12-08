@@ -495,7 +495,7 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         return self.store.batch_is_exist(keys)
 
-    def batch_get_key_info(self, keys: list[str], *, for_load: bool = False) -> list[Any]:
+    def batch_get_key_info(self, keys: list[str]) -> list[Any] | None:
         if self._lazy_init and not self._store_initialized:
             logger.debug(
                 "MemcacheBackend.batch_get_key_info called before store initialization; "
@@ -505,13 +505,7 @@ class MemcacheBackend(Backend):
             return []
         assert self.store is not None
         # The default layerwise query waits for SSD-to-DRAM rewarm.
-        infos = self.store.batch_get_key_info(keys)
-        if not for_load:
-            return infos
-        if infos is None or len(infos) != len(keys):
-            logger.error("Memcache key-info response length mismatch")
-            return [None] * len(keys)
-        return infos
+        return self.store.batch_get_key_info(keys)
 
     def batch_get_into_buffers(
         self,
@@ -574,8 +568,9 @@ class MemcacheBackend(Backend):
                 continue
             try:
                 size = int(key_info.size())
-                gvas = key_info.gva_list()
-                readable.append(size > 0 and bool(gvas) and int(gvas[0]) > 0)
+                raw_gvas = key_info.gva_list()
+                gvas = [int(gva) for gva in raw_gvas] if raw_gvas else []
+                readable.append(size > 0 and any(gva > 0 for gva in gvas))
             except (AttributeError, IndexError, TypeError, ValueError) as exc:
                 raise BatchResultShapeError("batch_get_key_info returned invalid key metadata") from exc
         return readable

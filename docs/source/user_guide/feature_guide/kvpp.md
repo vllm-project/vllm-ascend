@@ -1,5 +1,14 @@
 # KVPP (Experimental)
 
+**Image availability.** KVPP was added after vLLM Ascend `v0.23.0` and is available in the stable
+[`v0.30.0` release](https://docs.vllm.ai/projects/ascend/en/v0.30.0/user_guide/feature_guide/kvpp.html).
+For 950DT Products (A5) on Ubuntu, the `v0.30.0` image is
+`quay.io/ascend/vllm-ascend:v0.30.0-a5`.
+The [vLLM Ascend `v0.34.0rc1` release candidate](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)
+pairs with upstream vLLM `v0.34.0`.
+This page follows `main`. Check the KVPP guide for your image's release to confirm which models and
+feature combinations it supports.
+
 ## Overview
 
 KVPP (KV pipeline parallelism) distributes historical KV caches that would otherwise be replicated across TP ranks by layer for non-hybrid MLA/SFA models. This reduces persistent cache storage per rank, allowing the same HBM capacity to accommodate more context tokens or concurrent requests.
