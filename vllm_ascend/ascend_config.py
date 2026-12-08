@@ -696,6 +696,11 @@ class AscendConfig:
                 "embedding_tensor_parallel_size": 1,
                 "mlp_tensor_parallel_size": 1
             },
+            "prefix_recompute_window": {
+                "enabled": false,
+                "tau1": 1024,
+                "tau2": 23296
+            },
             "scheduler_config": {
                 "enable_balance_scheduling": false,
                 "recompute_scheduler_enable": false,
@@ -835,6 +840,7 @@ class AscendConfig:
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
+    prefix_recompute_window: PrefixRecomputeWindowConfig = dataclasses.field(default_factory=lambda: PrefixRecomputeWindowConfig())
     # Still factory-injected: construction depends on vllm_config.
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
@@ -1578,6 +1584,32 @@ class AscendConfig:
         ):
             return "fullmesh_v1"
         return self.mc2_comm_alg
+
+
+@config
+class PrefixRecomputeWindowConfig:
+    """Configuration Object for ``additional_config["prefix_recompute_window"]``.
+
+    Static dual-threshold prefix window used by
+    ``vllm_ascend.core.prefix_window_scheduler.PrefixWindowScheduler``:
+    H <= tau1 -> LOAD, tau1 < H < tau2 -> RECOMPUTE, H >= tau2 -> LOAD.
+    Disabled by default (scheduler behavior identical to the base Scheduler).
+    """
+
+    enabled: bool = False
+    tau1: int = 1024
+    tau2: int = 23296
+
+    @model_validator(mode="after")
+    def _validate_window(self):
+        if self.enabled:
+            if self.tau1 <= 0 or self.tau2 <= 0:
+                raise ValueError("prefix_recompute_window tau1/tau2 must be positive")
+            if self.tau1 >= self.tau2:
+                raise ValueError(
+                    "prefix_recompute_window requires tau1 < tau2, got "
+                    f"tau1={self.tau1}, tau2={self.tau2}")
+        return self
 
 
 @config
