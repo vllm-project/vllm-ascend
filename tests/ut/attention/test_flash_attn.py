@@ -347,7 +347,6 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
     [
         ("Qwen4ExpForCausalLM", "qwen4_exp_text"),
         ("Qwen4ExpForConditionalGeneration", "qwen4_exp_text"),
-        ("Qwen4MoeForConditionalGeneration", "qwen4_moe_text"),
     ],
 )
 @pytest.mark.parametrize(
@@ -416,8 +415,8 @@ def test_qwen4_draft_device_tiling_negative_guards(monkeypatch, dflash2_config, 
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
     config = dflash2_config
-    config.model_config.hf_config.architectures = ["Qwen4MoeForConditionalGeneration"]
-    config.model_config.hf_text_config = SimpleNamespace(model_type="qwen4_moe_text")
+    config.model_config.hf_config.architectures = ["Qwen4ExpForConditionalGeneration"]
+    config.model_config.hf_text_config = SimpleNamespace(model_type="qwen4_exp_text")
     config.speculative_config.method = "dspark" if fault != "unsupported_head_a5" else "dflash"
     config.speculative_config.target_model_config = config.model_config
     config.speculative_config.draft_model_config.architectures = [
@@ -450,6 +449,64 @@ def test_qwen4_draft_device_tiling_negative_guards(monkeypatch, dflash2_config, 
         assert actual == FA3
     else:
         assert actual == FIA
+
+
+def test_adapter_declared_draft_attn_contract(monkeypatch, dflash2_config):
+    from vllm import ModelRegistry
+
+    from vllm_ascend import platform
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model, get_hardware_profile
+
+    class _DeclaredTarget:
+        supported_draft_attn_backends = frozenset({"fa3", "cann_flash_attn"})
+        draft_fa3_hardware_model = FlashAttentionNpu3Model.QWEN
+
+    class _DeclaredDraft:
+        supported_draft_attn_backends = {("dflash", "dflash_head"): frozenset({"fa3"})}
+
+    class _UndeclaredTarget:
+        pass
+
+    monkeypatch.setitem(
+        ModelRegistry.models,
+        "_TestDeclaredTarget",
+        SimpleNamespace(module_name=None, load_model_cls=lambda: _DeclaredTarget),
+    )
+    monkeypatch.setitem(
+        ModelRegistry.models,
+        "_TestDeclaredDraft",
+        SimpleNamespace(module_name=None, load_model_cls=lambda: _DeclaredDraft),
+    )
+    monkeypatch.setitem(
+        ModelRegistry.models,
+        "_TestUndeclaredTarget",
+        SimpleNamespace(module_name=None, load_model_cls=lambda: _UndeclaredTarget),
+    )
+
+    config = dflash2_config
+    config.model_config.hf_config.architectures = ["_TestDeclaredTarget"]
+    config.model_config.hf_text_config = SimpleNamespace(model_type="custom_target")
+    config.speculative_config.method = "dflash"
+    config.speculative_config.target_model_config = config.model_config
+    config.speculative_config.draft_model_config.architectures = ["_TestDeclaredDraft"]
+    config.speculative_config.enable_adaptive_verification = False
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr("vllm.compilation.backends.model_tag", "dflash_head")
+    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
+    selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
+
+    # Intersection allows FA3 on A2, but omits cann_flash_attn so A5 falls back to FIA.
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
+    assert platform.NPUPlatform._select_attn_backend_cls(selector) == FA3
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    assert platform.NPUPlatform._select_attn_backend_cls(selector) == FIA
+
+    # Undeclared target falls back even with a declared draft.
+    config.model_config.hf_config.architectures = ["_TestUndeclaredTarget"]
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
+    assert platform.NPUPlatform._select_attn_backend_cls(selector) == FIA
 
 
 @pytest.mark.parametrize(

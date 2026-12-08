@@ -1,5 +1,5 @@
 from dataclasses import replace
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -448,6 +448,10 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
 
     # Share the target LM head so compute_candidates can top-k the full vocab.
     has_own_lm_head = False
+    # Draft-only attention backends supported by this adapter per (method, loader_tag).
+    supported_draft_attn_backends: ClassVar[dict[tuple[str, str], frozenset[str]]] = {
+        ("dflash", "dflash_head"): frozenset({"fa3", "cann_flash_attn"}),
+    }
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         speculative_config = vllm_config.speculative_config
