@@ -790,6 +790,35 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 - Both roles configure `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` with YaRN RoPE `--hf-overrides` and `--max-model-len 1010000`.
 - Mooncake connects Prefill (`kv_producer`, port `32000`) and Decode (`kv_consumer`, port `32100`) using `MooncakeConnectorV2` with `ascend_local_comm_res_path`. The proxy listens on port `8110` and forwards to Prefill (`8111`) and Decode (`8112`).
 
+### 5.3 Speculative Decoding with DFlash2 / DSpark
+
+In addition to the native MTP head shown in [Section 5.1](#51-single-node-online-deployment), Qwen4-35B-A3B on Model Runner V2 (`VLLM_USE_V2_MODEL_RUNNER=1`) supports auxiliary-hidden-state block drafters using **DFlash2** (`method="dflash"`) and **DSpark** (`method="dspark"`). Both share QSA main cache slots when the draft group fits and work with `FULL_DECODE_ONLY` graph capture.
+
+Replace the `--speculative-config` argument in the single-node deployment command from [Section 5.1](#51-single-node-online-deployment) with one of the following configurations (using a vLLM build that supports Qwen4Exp auxiliary hidden-state extraction and a matching draft checkpoint):
+
+=== "DFlash2"
+
+    ```bash
+    --speculative-config '{"method":"dflash","model":"<DFLASH2_DRAFT_MODEL>","num_speculative_tokens":7}'
+    ```
+
+=== "DSpark"
+
+    ```bash
+    --speculative-config '{"method":"dspark","model":"<DSPARK_DRAFT_MODEL>","num_speculative_tokens":8}'
+    ```
+
+    To enable device-side adaptive draft verification, add `"enable_adaptive_verification":true` inside `--speculative-config`:
+
+    ```bash
+    --speculative-config '{"method":"dspark","model":"<DSPARK_DRAFT_MODEL>","num_speculative_tokens":8,"enable_adaptive_verification":true}'
+    ```
+
+**Notes:**
+
+- Replace `<DFLASH2_DRAFT_MODEL>` or `<DSPARK_DRAFT_MODEL>` with your local draft checkpoint path or repository ID, and set `num_speculative_tokens` to match the draft checkpoint's supported block length.
+- Enable Model Runner V2 (`export VLLM_USE_V2_MODEL_RUNNER=1`) when serving DFlash2 or DSpark.
+
 ## 6 Functional Verification
 
 After the service is started, the model can be invoked by sending a prompt.

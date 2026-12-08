@@ -14,7 +14,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
-    SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import SpecReuseRules
@@ -31,7 +30,6 @@ _QWEN4_EXP_SPEC_REUSE_RULES: SpecReuseRules = MappingProxyType(
         MambaSpec: _is_gdn_state,
         MLAAttentionSpec: True,
         SlidingWindowSpec: False,
-        SlidingWindowMLASpec: False,
         CircularBufferSpec: False,
         HiddenStateCacheSpec: False,
     }

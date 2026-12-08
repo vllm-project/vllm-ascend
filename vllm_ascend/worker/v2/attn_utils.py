@@ -307,9 +307,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if descriptor_native_attn:
             mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
             for layer_name in attention_layer_names:
-                if getattr(attn_layers[layer_name], "is_draft_layer", False) and layer_name not in descriptor_native_attn:
+                if (
+                    getattr(attn_layers[layer_name], "is_draft_layer", False)
+                    and layer_name not in descriptor_native_attn
+                ):
                     # Qwen4 QSA keeps draft specs unpadded so fitting GQA drafts
-                    # alias r0 at zero extra cost and fallback/MLA drafts stay dense.
+                    # alias r0 at zero extra cost and fallback drafts stay dense.
                     continue
                 spec = kv_cache_spec[layer_name]
                 if spec.page_size_bytes < mamba_page_size:

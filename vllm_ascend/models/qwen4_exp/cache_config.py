@@ -330,7 +330,11 @@ def _classify_spec(
             return GDN
         if len(spec.shapes) == 1:
             return PLE
-    if qsa_sources is not None and isinstance(spec, AttentionSpec) and not isinstance(spec, CircularBufferSpec):
+    if (
+        qsa_sources is not None
+        and isinstance(spec, AttentionSpec)
+        and not isinstance(spec, (CircularBufferSpec, MLAAttentionSpec))
+    ):
         return DRAFT
     return None
 
@@ -1033,7 +1037,7 @@ def get_qwen4_exp_kv_cache_groups(
         for name, spec in kv_cache_spec.items()
         if name not in qsa_owner_names
         and isinstance(spec, AttentionSpec)
-        and not isinstance(spec, (CircularBufferSpec, HiddenStateCacheSpec))
+        and not isinstance(spec, (CircularBufferSpec, HiddenStateCacheSpec, MLAAttentionSpec))
     }
     qwen_specs = {name: spec for name, spec in kv_cache_spec.items() if name not in draft_specs}
     # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
