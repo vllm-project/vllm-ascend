@@ -45,21 +45,101 @@ def _make_inputs_cpu(batch=1, tokens=128, q_heads=2, v_heads=4, k_dim=128, v_dim
     return q, k, v, g, beta
 
 
+def _wy_build_A_and_R(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Build strict-lower A and stacked R=[βV | γ·Kβ] (fp32, chunk layout)."""
+    batch_size, padded_tokens, _, k_dim = k.shape
+    num_v_heads = v.shape[2]
+    value_dim = v.shape[-1]
+    num_chunks = padded_tokens // chunk_size
+
+    key = chunk_mod._expand_qk_to_v_heads(k, num_v_heads).transpose(1, 2).contiguous().to(torch.float32)
+    value = v.transpose(1, 2).contiguous().to(torch.float32)
+    g_t = g.transpose(1, 2).contiguous().to(torch.float32)
+    beta_t = beta.transpose(1, 2).contiguous().to(torch.float32)
+
+    key = key.reshape(batch_size, num_v_heads, num_chunks, chunk_size, k_dim)
+    value = value.reshape(batch_size, num_v_heads, num_chunks, chunk_size, value_dim)
+    a = g_t.reshape(batch_size, num_v_heads, num_chunks, chunk_size).cumsum(dim=-1)
+    beta_t = beta_t.reshape(batch_size, num_v_heads, num_chunks, chunk_size)
+    gamma = a.exp()
+
+    # Λ = exp(a_i − a_j) on strict-lower only (bounded); never γ_i/γ_j.
+    lam = (a.unsqueeze(-1) - a.unsqueeze(-2)).tril(diagonal=-1).exp()
+    k_beta = key * beta_t.unsqueeze(-1)
+    gram = k_beta @ key.transpose(-1, -2)
+    a_mat = -(gram * lam).tril(diagonal=-1)
+    rhs = torch.cat([value * beta_t.unsqueeze(-1), k_beta * gamma.unsqueeze(-1)], dim=-1)
+    return a_mat, rhs, a, value_dim
+
+
+def _wy_doubling_apply(a_mat: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """CPU test reference for (I - A)^-1 R.
+
+    For a 64-token chunk, strictly lower triangular A satisfies A^64 = 0.
+    Each round doubles the number of terms, so log2(64) = 6 rounds
+    cover all powers from I to A^63.
+    """
+    p = a_mat.clone()
+    r = rhs.clone()
+    for i in range(6):
+        r = r + p @ r
+        if i < 5:
+            p = p @ p
+    return r
+
+
+def _wy_blocked_fs_apply(a_mat: torch.Tensor, rhs: torch.Tensor, block: int = 16) -> torch.Tensor:
+    """Blocked forward-substitution fallback: solve (I−A) X = R (numerically = ref)."""
+    del block  # reserved for an explicit 4×16 blocked FS; triangular solve is exact.
+    n = a_mat.shape[-1]
+    eye = torch.eye(n, dtype=a_mat.dtype, device=a_mat.device).expand(*a_mat.shape[:-2], n, n)
+    return torch.linalg.solve_triangular(eye - a_mat, rhs, upper=False)
+
+
+def _compute_kernel_inputs_from_doubling_wy(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """WY prefix via nilpotent doubling (mirrors AscendC cube path)."""
+    batch_size, padded_tokens, _, k_dim = k.shape
+    num_v_heads = v.shape[2]
+    a_mat, rhs, a, value_dim = _wy_build_A_and_R(k, v, g, beta, chunk_size)
+    out = _wy_doubling_apply(a_mat, rhs)
+    u = out[..., :value_dim]
+    w = out[..., value_dim:]
+    q_kernel = q.transpose(1, 2).contiguous()
+    k_kernel = k.transpose(1, 2).contiguous()
+    u_kernel = u.reshape(batch_size, num_v_heads, padded_tokens, value_dim).to(torch.float16).contiguous()
+    w_kernel = w.reshape(batch_size, num_v_heads, padded_tokens, k_dim).to(torch.float16).contiguous()
+    g_kernel = a.reshape(batch_size, num_v_heads, padded_tokens).contiguous()
+    return q_kernel, k_kernel, w_kernel, u_kernel, g_kernel
+
+
 def test_doubling_wy_matches_torch_reference_cpu():
     """Phase-0 gate: nilpotent doubling matches the scalar-loop torch WY reference."""
     for tokens, g_scale in ((128, 0.01), (512, 0.01), (128, 1.0)):
         q, k, v, g, beta = _make_inputs_cpu(tokens=tokens, q_heads=16, v_heads=32, g_scale=g_scale)
         ref = chunk_mod._compute_kernel_inputs_from_torch_wy(q, k, v, g, beta, CHUNK_SIZE)
-        out = chunk_mod._compute_kernel_inputs_from_doubling_wy(q, k, v, g, beta, CHUNK_SIZE)
+        out = _compute_kernel_inputs_from_doubling_wy(q, k, v, g, beta, CHUNK_SIZE)
         torch.testing.assert_close(out[0], ref[0], rtol=0, atol=0)
         torch.testing.assert_close(out[1], ref[1], rtol=0, atol=0)
         torch.testing.assert_close(out[4], ref[4], rtol=1e-5, atol=1e-5)
         assert _cosine(out[2].float(), ref[2].float()) > 0.99
         assert _cosine(out[3].float(), ref[3].float()) > 0.99
 
-        a_mat, rhs, _, _ = chunk_mod._wy_build_A_and_R(k, v, g, beta, CHUNK_SIZE)
-        blocked = chunk_mod._wy_blocked_fs_apply(a_mat, rhs)
-        doubled = chunk_mod._wy_doubling_apply(a_mat, rhs)
+        a_mat, rhs, _, _ = _wy_build_A_and_R(k, v, g, beta, CHUNK_SIZE)
+        blocked = _wy_blocked_fs_apply(a_mat, rhs)
+        doubled = _wy_doubling_apply(a_mat, rhs)
         assert _cosine(doubled, blocked) > 0.99
 
 
@@ -256,7 +336,7 @@ def test_compute_wy_qwen35_2b_l2norm_matches_torch():
 
     inputs_cpu = tuple(tensor.cpu() for tensor in (q_pad, k_pad, v_pad, g_pad, beta_pad))
     ref = chunk_mod._compute_kernel_inputs_from_torch_wy(*inputs_cpu, CHUNK_SIZE)
-    dbl = chunk_mod._compute_kernel_inputs_from_doubling_wy(*inputs_cpu, CHUNK_SIZE)
+    dbl = _compute_kernel_inputs_from_doubling_wy(*inputs_cpu, CHUNK_SIZE)
     out = torch.ops._C_ascend.chunk_gated_delta_rule_compute_wy(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE)
 
     # g cumsum must match exactly (fp32 path).
@@ -289,7 +369,7 @@ def test_compute_wy_correlated_qk_uses_stable_fp32_path():
     k = l2norm_310p(k)
     q, k, v, g, beta, _, _ = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
     inputs_cpu = tuple(tensor.cpu() for tensor in (q, k, v, g, beta))
-    a_mat, _, _, _ = chunk_mod._wy_build_A_and_R(*inputs_cpu[1:], CHUNK_SIZE)
+    a_mat, _, _, _ = _wy_build_A_and_R(*inputs_cpu[1:], CHUNK_SIZE)
     max_row_sum = a_mat.abs().sum(dim=-1).amax().item()
     assert max_row_sum >= 0.75, f"test did not select stable path: ||A||_inf={max_row_sum}"
 
