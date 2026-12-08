@@ -20,7 +20,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, SlidingWindowSpec
 
 from vllm_ascend._310p.attention.attention_mask import (
     AttentionMaskBuilder310,
@@ -112,9 +112,41 @@ class AscendAttentionMetadataBuilder310(AscendAttentionMetadataBuilder):
         fast_build: bool = False,
         is_drafting: bool = False,
     ) -> AscendMetadata:
+        common = common_attn_metadata
+        if (
+            getattr(self.kv_cache_spec, "is_draft", False)
+            and self.speculative_config is not None
+            and self.speculative_config.method == "dflash"
+            and common.attn_state == AscendAttentionState.ChunkedPrefill
+        ):
+            num_reqs = common.num_reqs
+            query_offsets = common.query_start_loc[: num_reqs + 1]
+            offsets_cpu = common.query_start_loc_cpu[: num_reqs + 1]
+            seq_lens = common.seq_lens[:num_reqs]
+            metadata = self.metadata_cls(
+                attn_state=common.attn_state,
+                num_actual_tokens=common.num_actual_tokens,
+                query_start_loc=query_offsets,
+                query_start_loc_gpu=query_offsets,
+                seq_lens=seq_lens,
+                seq_lens_gpu=seq_lens,
+                seq_lens_cpu=common.seq_lens_cpu[:num_reqs],
+                max_query_len=common.max_query_len,
+                block_tables=common.block_table_tensor,
+                slot_mapping=common.slot_mapping[: common.num_actual_tokens],
+                causal=common.causal,
+            )
+            if isinstance(self.kv_cache_spec, SlidingWindowSpec):
+                metadata.dflash_window = self.kv_cache_spec.sliding_window
+            set_query_lens_cpu(metadata, self._fill_query_lens_cpu(num_reqs, offsets_cpu, is_drafting=True))
+            return metadata
         attn_metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
 
         num_reqs = common_attn_metadata.num_reqs
+        if attn_metadata.attn_state == AscendAttentionState.PrefillNoCache:
+            lengths = common_attn_metadata.seq_lens_cpu
+            if lengths is not None:
+                attn_metadata.seq_lens = lengths[:num_reqs]
 
         splitfuse_states = (
             AscendAttentionState.SpecDecoding,

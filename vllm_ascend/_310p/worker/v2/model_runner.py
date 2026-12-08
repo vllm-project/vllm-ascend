@@ -223,11 +223,10 @@ class NPUModelRunner310V2(NPUModelRunner):
             raise NotImplementedError("Expert parallelism is not supported by model runner v2 on 310P.")
         if vllm_config.speculative_config is not None:
             spec = vllm_config.speculative_config
-            # Bare objects (UT fixtures) and non-MTP methods are out of scope.
             method = getattr(spec, "method", None)
-            if method != "mtp":
+            if method not in ("mtp", "dflash"):
                 raise NotImplementedError(
-                    f"Speculative decoding is only supported via MTP on 310P model runner v2, got {method!r}."
+                    f"Speculative decoding is only supported via MTP or DFlash on 310P model runner v2, got {method!r}."
                 )
         if vllm_config.kv_transfer_config is not None:
             raise NotImplementedError("KV cache transfer is not supported by model runner v2 on 310P.")
@@ -443,6 +442,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
             input_ids_cpu=self.input_ids_cpu[:num_tokens_after_padding],
+            positions_cpu=self.positions_cpu[:num_tokens],
             logits_indices_np=logits_indices_np,
         )
         input_batch_kwargs["has_prefill"] = batch_has_prefill

@@ -16,3 +16,4 @@ class Ascend310PInputBatch(AscendInputBatch):
     block_tables_np: tuple[np.ndarray, ...] | None = None
     input_ids_cpu: torch.Tensor | None = None
     logits_indices_np: np.ndarray | None = None
+    positions_cpu: torch.Tensor | None = None

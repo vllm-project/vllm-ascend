@@ -190,6 +190,14 @@ speculative config to the matching assistant checkpoint. See the
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
 
+On Ascend 310P, use Model Runner V2 with a text-only DFlash v1 draft
+(`DFlashDraftModel`), greedy drafting, and tensor parallelism. The draft can
+contain full-attention and sliding-window layers. Full-attention draft layers
+require a runtime with Paged Attention SplitFuse v2. For `FULL_DECODE_ONLY`,
+capture a size equal to the desired batch size times
+`(num_speculative_tokens + 1)`. Draft batches without an exact graph shape
+run eagerly.
+
 ##### DFlash2
 
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,

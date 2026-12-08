@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # mypy: ignore-errors
 
-"""310P MRv2 patches: CPU spec-decode helpers + MTP routing (no mainline edits)."""
+"""310P MRv2 patches: CPU speculative decoding helpers and speculator routing."""
 
 from __future__ import annotations
 
@@ -27,3 +27,7 @@ ar_speculator.update_draft_inputs = update_draft_inputs_cpu
 ascend_spec_decode._UPSTREAM_TO_ASCEND_SPECULATOR[MTPSpeculatorConfig.speculator_class] = (
     "vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator.AscendMTPSpeculator310"
 )
+
+ascend_spec_decode._UPSTREAM_TO_ASCEND_SPECULATOR[
+    "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator"
+] = "vllm_ascend._310p.worker.v2.spec_decode.dflash_speculator.AscendDFlashSpeculator310"

@@ -727,10 +727,14 @@ def test_config_rejects_non_tp_parallelism(setting: str) -> None:
         NPUModelRunner310V2._validate_config(config)
 
 
-def test_config_accepts_mtp_and_rejects_non_mtp() -> None:
+def test_config_accepts_mtp_and_dflash_and_rejects_other_methods() -> None:
     """310P MRv2 allows method=mtp only."""
     NPUModelRunner310V2._validate_config(
         _make_vllm_config(speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=1))
+    )
+
+    NPUModelRunner310V2._validate_config(
+        _make_vllm_config(speculative_config=SimpleNamespace(method="dflash", num_speculative_tokens=7))
     )
     with pytest.raises(NotImplementedError, match="only supported via MTP"):
         NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=SimpleNamespace(method="eagle")))
