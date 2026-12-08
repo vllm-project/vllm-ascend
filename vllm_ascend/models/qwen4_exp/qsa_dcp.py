@@ -17,7 +17,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import as_byte_view
 from vllm_ascend.distributed.utils import all_gather_async
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
 
 
 def supports_dcp(model_config: "ModelConfig") -> bool:
@@ -34,14 +34,9 @@ def supports_dcp(model_config: "ModelConfig") -> bool:
     )
 
 
-def supports_topology(parallel_config: "ParallelConfig") -> bool:
-    """Only a DCP group spanning the PCP axis keeps the same TP head shard."""
-    return parallel_config.decode_context_parallel_size == parallel_config.prefill_context_parallel_size
-
-
 def resolve_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> int:
     parallel = vllm_config.parallel_config
-    if not supports_topology(parallel):
+    if parallel.decode_context_parallel_size != parallel.prefill_context_parallel_size:
         raise ValueError(
             "QSA DCP can only shard the PCP axis "
             f"(PCP={parallel.prefill_context_parallel_size}, DCP={parallel.decode_context_parallel_size})."
