@@ -188,6 +188,7 @@ estimated_times:
   tests/e2e/pull_request/four_card/test_graph_mode.py: 480
   tests/e2e/pull_request/four_card/test_qwen3_mrv2_eplb.py: 290
   tests/e2e/pull_request/four_card/test_qwen_gdn_recoverssm.py: 890
+  tests/e2e/pull_request/four_card/test_qwen38_pd_pool.py: 1200
   tests/e2e/pull_request/four_card/test_sparse_hccl_checkpoint.py: 220
   tests/e2e/pull_request/four_card/context_parallel/pool/test_deepseek_v4_pool.py: 970
   tests/e2e/pull_request/two_card/test_gemma4.py: 310
