@@ -1,0 +1,7 @@
+pr: 25066
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MoE communication cache collisions between target and draft models
+      with identical expert counts but different routing top-k values. Each
+      routing width now retains its own communication implementation.
