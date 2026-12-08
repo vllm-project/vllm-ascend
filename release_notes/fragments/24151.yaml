@@ -1,0 +1,7 @@
+pr: 24151
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950 devices with 32 Cube cores, eligible DeepSeek V4.1 target
+      and DSpark draft layers automatically fuse hyper-connections and RMSNorm
+      within and across layers when the bundled DeepGEMM runtime is installed.

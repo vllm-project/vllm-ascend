@@ -78,6 +78,8 @@ If you want to deploy a multi-node environment, verify multi-node communication 
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 #### Download Docker Image
 
 ```bash
@@ -309,3 +311,11 @@ Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 
 - The current version is only for early experience, and performance optimization is still in progress.
 - The service reliability has not been fully validated, and it is not recommended for direct use in production environments.
+
+## 10 FAQ
+
+For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

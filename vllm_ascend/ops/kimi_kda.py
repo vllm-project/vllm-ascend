@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend Kimi K3 delta attention with TP x PCP head-sharded state."""
 
-from functools import wraps
 from os import getenv
 
 import torch
@@ -36,9 +35,6 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    record_attention_compute_start,
-)
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, get_qkv_iproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
@@ -397,15 +393,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 requires_grad=False,
             ),
         )
-        original_process_weights = self.conv1d.quant_method.process_weights_after_loading
-
-        @wraps(original_process_weights)
-        def process_weights_and_pack(*args, **kwargs):
-            result = original_process_weights(*args, **kwargs)
-            self._pack_conv_weights()
-            return result
-
-        self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
 
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
@@ -468,6 +455,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # A_log checkpoints may use [1, 1, H, 1] or [H].
         loaded_weight = loaded_weight.reshape(-1)
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * param.numel(), param.numel()))
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
+        # Rebuild the derived conv weight after reload since checkpoints omit it.
+        # Some vLLM versions call this hook without a dtype.
+        self._pack_conv_weights()
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_recoverssm:
@@ -893,7 +885,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # orders the deferred mamba state copy and the layer load before the
         # conv/recurrent kernels touch mamba state.
         wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
 
         num_actual_tokens = attn_metadata.num_actual_tokens
         mixed_qkv = mixed_qkv[:num_actual_tokens]
