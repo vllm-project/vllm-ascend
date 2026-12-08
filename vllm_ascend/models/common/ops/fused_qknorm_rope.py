@@ -81,14 +81,18 @@ def prepare_qknorm_rope_fusion(attention: torch.nn.Module) -> QKNormRoPEFusionSt
 
     q_bias = q_norm.bias if getattr(q_norm, "bias_loaded", False) else None
     k_bias = k_norm.bias if getattr(k_norm, "bias_loaded", False) else None
-    if (q_bias is None) != (k_bias is None):
+    if q_bias is None and k_bias is None:
+        return QKNormRoPEFusionState(device, eps, use_bias=False)
+
+    # The kernel uses one flag for both biases.
+    if (
+        q_bias is None
+        or k_bias is None
+        or not _is_compatible_norm_tensor(q_bias, device, head_dim)
+        or not _is_compatible_norm_tensor(k_bias, device, head_dim)
+    ):
         return None
-    if q_bias is not None and k_bias is not None:
-        if not _is_compatible_norm_tensor(q_bias, device, head_dim) or not _is_compatible_norm_tensor(
-            k_bias, device, head_dim
-        ):
-            return None
-    return QKNormRoPEFusionState(device, eps, q_bias is not None)
+    return QKNormRoPEFusionState(device, eps, use_bias=True)
 
 
 def maybe_fused_qknorm_rope(
