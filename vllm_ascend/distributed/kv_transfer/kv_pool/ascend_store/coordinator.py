@@ -26,6 +26,8 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    StoreLookupResult,
+    TailKeyBoundary,
     block_hash_to_bytes,
     get_block_hashes,
     infer_cacheable_group_ids,
@@ -277,6 +279,37 @@ class AscendStoreCoordinator:
                 cached_block_pool,
             )
         return hit
+
+    def resolve_partial_store_hit(
+        self,
+        hashes: Sequence[BlockHash],
+        token_len: int,
+        present: set[tuple[int, bytes]],
+        *,
+        hbm_hit_tokens: int,
+    ) -> StoreLookupResult:
+        """Resolve the shared Core boundary and identify each group's tail object."""
+        pool = ExternalCachedBlockPool(
+            self.hash_block_size, present, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens
+        )
+        hit = self.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+        if hit <= hbm_hit_tokens:
+            return StoreLookupResult(hit)
+
+        boundaries = []
+        hit_index = hit // self.hash_block_size - 1
+        for group in self.cacheable_group_ids:
+            page = self.group_effective_block_sizes[group]
+            # Attention can use a later key in the same page. Core's Mamba
+            # manager requires a state checkpoint at the recoverable boundary.
+            page_end = min(((hit - 1) // page + 1) * page // self.hash_block_size, len(hashes))
+            for index in range(hit_index, page_end):
+                if pool.contains(group, hashes[index]):
+                    boundaries.append(TailKeyBoundary(group, (index + 1) * self.hash_block_size))
+                    break
+            else:
+                raise ValueError(f"No recoverable tail value for group {group} at {hit}")
+        return StoreLookupResult(hit, tuple(boundaries))
 
     def load_mask(
         self,

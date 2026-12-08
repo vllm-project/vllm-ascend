@@ -75,6 +75,13 @@ def get_layerwise_reuse_layout(config: KVCacheConfig | None) -> LayerwiseReuseLa
     return transfer_config.kv_connector_extra_config.get(_LAYERWISE_REUSE_LAYOUT)
 
 
+def supports_layerwise_partial_hits(backend: str, config: KVCacheConfig) -> bool:
+    if backend not in {"memcache", "mooncake"} or get_layerwise_reuse_backing_bytes(config) is not None:
+        return False
+    layout = get_layerwise_reuse_layout(config)
+    return layout is None or not layout.has_layer_reuse
+
+
 def apply_layerwise_kv_cache_plan(
     config: KVCacheConfig, transfer_config: KVTransferConfig, reuse_layout: LayerwiseReuseLayout
 ) -> KVCacheConfig:

@@ -81,11 +81,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.g
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    BoundaryPut,
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
     ReqMeta,
     StoreLookupResult,
+    TailKeyBoundary,
     block_hash_to_str,
 )
 
@@ -336,7 +338,12 @@ class TestPCPPoolWorker(unittest.TestCase):
                 )
 
     def test_partial_hits_follow_core_alignment(self):
-        for alignment, layerwise, expected in ((32, False, True), (640, False, False), (32, True, False)):
+        for alignment, layerwise, expected in (
+            (32, False, True),
+            (640, False, False),
+            (32, True, True),
+            (640, True, False),
+        ):
             with self.subTest(alignment=alignment, layerwise=layerwise):
                 spec = FullAttentionSpec(block_size=640, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
                 cache = SimpleNamespace(
@@ -3409,6 +3416,92 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             self.assertEqual(worker.layer_save_tasks[layer_id], [save_marker])
             self.assertEqual(worker.layer_load_tasks[layer_id], [load_marker])
 
+    def test_gva_boundary_batch_copies_all_layers_before_publishing(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+            KVCacheStoreLayerSendingThread,
+        )
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+            LayerBatchReqMeta,
+        )
+
+        worker = object.__new__(LayerwiseKVPoolWorker)
+        worker.enable_partial_hash_hits = True
+        worker.use_layerwise_transfer = True
+        worker.use_block_key_layerwise = False
+        worker.num_layers = 3
+        worker.group_num_layers = [2, 1]
+        worker.sync_save_events = [MagicMock() for _ in range(3)]
+        worker._completed_boundary_saves = {}
+        worker._save_disabled = MagicMock()
+        worker._save_disabled.is_set.return_value = False
+        layer_groups = [[(0, 0)], [(1, 0)], [(0, 1)]]
+        worker._groups_for_layerwise_transfer = lambda layer_id: layer_groups[layer_id]
+        worker._alloc_boundary_saves = MagicMock(
+            return_value={
+                group_id: SharedBlockData(np.array([1]), np.array([10 + group_id]), [], [], save_keys=[key])
+                for group_id, key in enumerate(("attention", "mamba"))
+            }
+        )
+
+        def build(group, layer):
+            return LayerBatchReqMeta(
+                [],
+                layer,
+                addr_array=np.array([100 + group * 10 + layer]),
+                gvas_array=np.array([10 + group * 3 + layer]),
+                size_array=np.array([16]),
+            )
+
+        sender = object.__new__(KVCacheStoreLayerSendingThread)
+        sender.save_disabled = worker._save_disabled
+        sender.sync_save_events = worker.sync_save_events
+        sender.group_builders = [
+            SimpleNamespace(build_addrs=lambda _shared, layer, group=group: build(group, layer)) for group in range(2)
+        ]
+        sender.max_transfer_blocks = 128
+        sender.max_transfer_bytes = 0
+        sender.write_results = {}
+        order = []
+        worker.wait_for_previous_save = MagicMock(side_effect=lambda: order.append("drain ordinary writes"))
+
+        def drain_boundary(_num_layers):
+            assert worker.build_connector_worker_meta() is None
+            order.append("drain boundary writes")
+
+        worker._wait_for_final_layer_save = MagicMock(side_effect=drain_boundary)
+
+        def copy(gvas, addrs, sizes, *_limits):
+            order.append("copy")
+            assert gvas.tolist() == [10, 13, 11]
+            assert addrs.tolist() == [100, 110, 101]
+            assert sizes.tolist() == [16, 16, 16]
+            return 0
+
+        def publish(keys, results):
+            order.append("publish")
+            assert keys == ["attention", "mamba"]
+            assert results == [0, 0]
+            return [0, 0]
+
+        sender._batch_copy = MagicMock(side_effect=copy)
+        sender.m_store = SimpleNamespace(batch_write_finish=MagicMock(side_effect=publish))
+
+        def add(tasks):
+            assert [task.layer_id for task in tasks] == [0, 1, 2]
+            assert sender._copy_gva_layers(tasks)
+            assert worker.build_connector_worker_meta() is None
+
+        worker.kv_send_thread = SimpleNamespace(add_request=MagicMock(side_effect=add))
+        worker.save_boundary_states(SimpleNamespace(requests=[SimpleNamespace(event_id=4)]))
+
+        assert order == ["drain ordinary writes", "copy", "publish", "drain boundary writes"]
+        worker.kv_send_thread.add_request.assert_called_once()
+        worker.sync_save_events[0].record.assert_called_once()
+        worker.sync_save_events[0].synchronize.assert_called_once()
+        assert all(not event.record.called and not event.synchronize.called for event in worker.sync_save_events[1:])
+        worker._wait_for_final_layer_save.assert_called_once_with(3)
+        assert worker.build_connector_worker_meta().completed_events == {4: 1}
+
     def test_build_shared_save_data_marks_last_actual_task(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
             KVCacheStoreLayerSendingThread,
@@ -3869,6 +3962,40 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     operations.append(call.batch_get_key_info(["ssd"]))
                 self.assertEqual(store.mock_calls, operations)
                 self.assertEqual(worker._step_load_keys, {"resident", "ssd"} if leased_ssd else {"resident"})
+
+    def test_checkpoint_only_entry_bypasses_regular_layerwise_alloc(self):
+        worker = self._make_gva_worker()
+        worker.enable_partial_hash_hits = True
+        request = ReqMeta(
+            req_id="finished-tail",
+            token_len_chunk=0,
+            can_save=True,
+            block_ids_by_group=[[7]],
+            boundary_puts=[BoundaryPut(0, 7, 8)],
+            event_id=1,
+        )
+        worker.process_layer_data([request])
+        worker.m_store.batch_alloc.assert_not_called()
+        self.assertTrue(all(not tasks for tasks in worker.layer_save_tasks))
+
+    def test_layerwise_load_uses_public_hash_proof_inside_physical_page(self):
+        worker = self._make_gva_worker()
+        worker.layerwise_offload = False
+        worker.hash_block_size = 4
+        request = self._make_gva_request(load_spec=LoadSpec(0, 8, True, tail_key_boundaries=(TailKeyBoundary(0, 12),)))
+        request.block_hashes = [b"four", b"eight", b"twelve"]
+        key = worker._make_layerwise_full_key(0, b"twelve".hex())
+        pinned = SimpleNamespace(size=lambda: 64, gva_list=lambda: [301])
+        worker.m_store.batch_get_key_info.return_value = [pinned]
+        worker.m_store.batch_add_lease.return_value = [0]
+
+        worker._data_plane._prepare_load_gvas([request])
+
+        worker.m_store.batch_get_key_info.assert_called_once_with([key])
+        self.assertEqual(request.partial_load_gva_per_group, [301])
+        self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), [0])
+        worker._process_load_for_layer_batch([request], 0)
+        self.assertEqual(worker.layer_load_tasks[0][0].block_ranges[0].partial_block_index, 0)
 
     @staticmethod
     def _make_multi_block_gva_request(block_hashes):

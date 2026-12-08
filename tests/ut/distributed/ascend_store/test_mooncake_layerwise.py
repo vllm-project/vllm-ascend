@@ -44,6 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     KeyMetadata,
     LoadSpec,
     ReqMeta,
+    TailKeyBoundary,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
@@ -257,6 +258,41 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.m_store.batch_put_start.assert_called_once_with(keys, [60, 60])
         worker.m_store.batch_get_start.assert_called_once_with(keys)
         worker.m_store.batch_get_end.assert_called_once_with(keys)
+
+    def test_group_load_uses_exact_boundary_key_for_the_allocated_tail(self):
+        worker = self._make_worker()
+        worker._data_plane._retain_running_prefix = True
+        worker.block_key_hybrid = True
+        worker.num_kv_cache_groups = 1
+        worker.cacheable_group_ids = [0]
+        worker._layer_load_aborted = threading.Event()
+        worker.hash_block_size = 4
+        worker._compute_reachable_load_masks = MagicMock(return_value=([True],))
+        worker._open_layerwise_get_sessions = MagicMock()
+        request = ReqMeta(
+            "r1",
+            block_ids=[7, 9],
+            block_hashes=[b"h0", b"h1", b"h2", b"h3", b"h4", b"h5"],
+            load_spec=LoadSpec(16, 20, True, tail_key_boundaries=(TailKeyBoundary(0, 24),)),
+        )
+
+        groups = worker._data_plane.prepare_sessions([request])
+
+        view = groups[0][0]
+        self.assertEqual(view.load_block_keys, [None, "model@6835@0"])
+        worker._open_layerwise_get_sessions.assert_called_once_with([(view, "model@6835@0", 9, 1)])
+
+    def test_boundary_put_sessions_only_transfer_keys_acquired_by_this_worker(self):
+        worker = self._make_worker()
+        worker._filter_pool_existing_keys = MagicMock(return_value=["key-a", "key-b"])
+        worker.m_store.batch_put_start.return_value = [0, -1]
+
+        shared = worker._alloc_boundary_put_sessions({0: {"key-a": 7, "key-b": 8, "key-c": 9}})
+
+        worker.m_store.batch_put_start.assert_called_once_with(["key-a", "key-b"], [60, 60])
+        self.assertEqual(worker._put_started_keys, {"key-a"})
+        self.assertEqual(shared[0].block_keys, ["key-a"])
+        self.assertEqual(shared[0].block_ids_arr.tolist(), [7])
 
     def test_put_start_uses_full_current_layout_size_and_skips_hits(self):
         worker = self._make_worker()

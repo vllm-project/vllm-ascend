@@ -16,6 +16,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 from vllm_ascend.utils import vllm_version_is
@@ -125,6 +126,31 @@ def test_partial_lookup_reserves_all_mtp_lookahead_tokens(prompt_len, expected_h
     # The checkpoint at 28 can be reused once the prompt has both proof tokens.
     result = scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16)
     assert result is not None and result.hit_length == expected_hit
+
+
+def test_layerwise_partial_hit_requires_each_ranks_exact_tail_object():
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        enable_partial_hash_hits=True,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(8)]
+    scheduler = object.__new__(LayerwiseKVPoolScheduler)
+    scheduler.cache_coordinator, scheduler.hash_block_size = coord, 4
+    scheduler.layerwise_offload = False
+    scheduler.use_block_key_layerwise = False
+    scheduler.layerwise_max_transfer_blocks = 0
+    scheduler._make_layerwise_hit_check_keys = lambda group, value: [(group, value, rank) for rank in range(2)]
+    available = {(group, hashes[index].hex(), rank) for group, index in ((0, 3), (0, 7), (1, 6)) for rank in range(2)}
+    scheduler.store_scheduler = SimpleNamespace(batch_is_readable=lambda keys: [key in available for key in keys])
+    request = SimpleNamespace(block_hashes=hashes)
+
+    assert scheduler._lookup_partial_layerwise(request, 35, 16) == metadata.StoreLookupResult(28, ((0, 32), (1, 28)))
+    available.remove((1, hashes[6].hex(), 1))
+    assert scheduler._lookup_partial_layerwise(request, 35, 16).hit_length <= 16
 
 
 class ByteStore:
@@ -413,7 +439,7 @@ def test_core_boundary_offload_is_not_positional_recurrent_table(partial_hits):
     scheduler._request_trackers = {"r": SimpleNamespace(prefill_end_tokens=12, num_prompt_tokens=12, token_len=12)}
     scheduler._unfinished_requests = {"r": (SimpleNamespace(block_hashes=[b"a", b"b", b"c"]), None)}
     scheduler._finished_partial_tail_metas = {}
-    scheduler._partial_tail_non_mamba_puts = lambda req: []
+    scheduler._partial_tail_non_mamba_puts = lambda req, block_ids=None: []
     tables = {"r": ([1], [2])}
     state = KVConnectorBlockState(
         req_ids={"r"}, resolve_block_ids=tables.__getitem__, boundary_state_offloads={"r": [(1, 9, 8)]}

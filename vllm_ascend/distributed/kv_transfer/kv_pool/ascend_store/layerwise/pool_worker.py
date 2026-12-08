@@ -62,8 +62,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     sliding_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
+    LAYERWISE_READ_LEASE_TTL_MS,
+    MEMCACHE_SSD_HIT_GVA,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    AscendStoreKVConnectorWorkerMetadata,
     ReqMeta,
     block_hash_to_str,
     get_block_hashes,
@@ -93,6 +98,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._layerwise_session_tracker = LayerwiseSessionTracker()
         self._current_layerwise_request_ids: set[str] = set()
         self._current_layerwise_last_chunk_req_ids: set[str] = set()
+        self._completed_boundary_saves: dict[int, int] = {}
         # (tag, req_id, group_id, start_block, end_block) -> runs, cleared per
         # step in process_layer_data(). masked_block_runs inputs are
         # layer-invariant, so only the first layer pays the O(blocks) scan.
@@ -123,7 +129,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
-        self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        self.block_key_hybrid = self.use_block_key_layerwise and (self.use_hybrid or self.enable_partial_hash_hits)
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.dflash_draft_layer_names = (
             frozenset(getattr(kv_cache_config, "dflash_draft_layer_names", ()))
@@ -1335,6 +1341,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     continue
                 full_blocks = cached_full_blocks
                 partial_block_index = self._resolve_layerwise_load_partial(cached_tokens, block_size)
+            elif request.load_spec.tail_key_boundaries:
+                partial_block_index = self._resolve_layerwise_load_partial(cached_tokens, block_size)
             partial_gva = (
                 request.partial_load_gva_per_group[group_id]
                 if group_id < len(request.partial_load_gva_per_group)
@@ -1540,6 +1548,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Worker threads may still own the lists from the preceding step.
         self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         self.layer_load_tasks = [[] for _ in range(self.num_layers)]
+        if self.enable_partial_hash_hits:
+            # Core can emit a checkpoint-only entry without a scheduled
+            # forward range or the normal array-form block table.
+            # save_boundary_states transfers it from the pinned source IDs.
+            requests = [
+                request
+                for request in requests
+                if not (request.boundary_puts and not request.target_token_len and request.load_spec is None)
+            ]
         if not requests:
             return
         # Mooncake uses the projected stage-local cache layout, including any
@@ -1839,6 +1856,140 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self._data_plane.finish_sessions()
         if hasattr(self, "kv_role") and not is_kv_save_role(self.kv_role, getattr(self, "save_decode_cache", False)):
             self.current_layer += 1
+
+    def _collect_boundary_save_blocks(self, requests: list[ReqMeta]) -> dict[int, dict[str, int]]:
+        """Group the exact pinned physical source IDs by their pool keys."""
+        groups: dict[int, dict[str, int]] = {}
+        local_groups = {
+            group_id
+            for layer_id in range(self.num_layers)
+            for group_id, _ in self._groups_for_layerwise_transfer(layer_id)
+        }
+        for request in requests:
+            for group_id, block_id, boundary in request.boundary_puts or ():
+                if group_id not in local_groups or not self._is_layerwise_save_owner(group_id):
+                    continue
+                index = boundary // self.hash_block_size - 1
+                if block_id <= 0 or boundary % self.hash_block_size or not 0 <= index < len(request.block_hashes):
+                    raise ValueError("Invalid Core boundary-state handoff")
+                key = self._make_layerwise_full_key(group_id, block_hash_to_str(request.block_hashes[index]))
+                groups.setdefault(group_id, {}).setdefault(key, block_id)
+        return groups
+
+    def _alloc_boundary_saves(self, requests: list[ReqMeta]) -> dict[int, SharedBlockData]:
+        groups = self._collect_boundary_save_blocks(requests)
+        if self.use_block_key_layerwise:
+            return self._alloc_boundary_put_sessions(groups)
+        shared = {}
+        for group_id, blocks in groups.items():
+            missing = self._pool_keys_missing(list(blocks))
+            keys = [key for key in blocks if key in missing]
+            if not keys:
+                continue
+            size = self._global_group_alloc_size(group_id)
+            gvas = self.m_store.batch_alloc(keys, [size] * len(keys), LAYERWISE_READ_LEASE_TTL_MS)
+            if gvas is None or len(gvas) != len(keys):
+                logger.error("Memcache boundary save allocation returned invalid results for group %d", group_id)
+                continue
+            allocated = [(key, gva) for key, gva in zip(keys, gvas, strict=True) if 0 < gva < MEMCACHE_SSD_HIT_GVA]
+            if any(gva <= 0 for gva in gvas):
+                logger.warning("Memcache boundary save allocation failed for one or more objects in group %d", group_id)
+            if allocated:
+                shared[group_id] = SharedBlockData(
+                    block_ids_arr=np.asarray([blocks[key] for key, _ in allocated], dtype=np.int64),
+                    block_gvas_arr=np.asarray([gva for _, gva in allocated], dtype=np.int64),
+                    req_ids=[],
+                    is_last_chunks=[],
+                    save_keys=[key for key, _ in allocated],
+                )
+        return shared
+
+    def _alloc_boundary_put_sessions(self, groups: dict[int, dict[str, int]]) -> dict[int, SharedBlockData]:
+        shared = {}
+        started_keys: list[str] = []
+        try:
+            for group_id, blocks in groups.items():
+                keys = self._filter_pool_existing_keys(list(blocks))
+                if not keys:
+                    continue
+                results = self._start_layerwise_put_keys(keys, sum(self.group_block_len[group_id]))
+                accepted = [key for key, result in zip(keys, results, strict=True) if result == 0]
+                if not accepted:
+                    continue
+                started_keys.extend(accepted)
+                with self._put_started_keys_lock:
+                    self._put_started_keys.update(accepted)
+                shared[group_id] = SharedBlockData(
+                    block_ids_arr=np.asarray([blocks[key] for key in accepted], dtype=np.int64),
+                    block_gvas_arr=None,
+                    req_ids=[],
+                    is_last_chunks=[],
+                    block_keys=accepted,
+                )
+        except Exception:
+            self._queue_layerwise_revoke_keys(started_keys)
+            raise
+        return shared
+
+    def _boundary_save_tasks(self, shared: dict[int, SharedBlockData]) -> list[tuple[int, list[LayerTransferTask]]]:
+        all_tasks = []
+        for layer_id in range(self.num_layers):
+            tasks = [
+                LayerTransferTask(
+                    layer_id=layer_id,
+                    block_ranges=[],
+                    shared_block_data=shared[group_id],
+                    group_id=group_id,
+                    layer_idx_in_group=layer_idx,
+                    use_key_major_ranges=self.use_block_key_layerwise,
+                    final_group_layer=layer_idx + 1 == self.group_num_layers[group_id],
+                )
+                for group_id, layer_idx in self._groups_for_layerwise_transfer(layer_id)
+                if group_id in shared
+            ]
+            if tasks:
+                all_tasks.append((layer_id, tasks))
+        return all_tasks
+
+    def save_boundary_states(self, metadata: AscendConnectorMetadata) -> None:
+        """Publish pinned boundary objects after ordinary layer hooks finish.
+
+        Finish-only steps also run this path, so checkpoints handed off when
+        a request terminates do not need a subsequent real model forward.
+        """
+        if not self.enable_partial_hash_hits:
+            return
+        requests = [request for request in metadata.requests if request.event_id is not None]
+        if not requests:
+            return
+
+        if not self._save_disabled.is_set():
+            assert self.kv_send_thread is not None and self.sync_save_events is not None
+            # Boundary tasks reuse the ordinary sender and its per-layer
+            # events. Drain before recording them again for the checkpoint.
+            self.wait_for_previous_save()
+            shared = self._alloc_boundary_saves(requests)
+            tasks_by_layer = self._boundary_save_tasks(shared)
+            if tasks_by_layer and self.use_layerwise_transfer:
+                # Publish the GVA keys only after all layer copies complete.
+                tasks = [task for _, layer_tasks in tasks_by_layer for task in layer_tasks]
+                tasks[-1].write_finish_keys.extend(key for group in shared.values() for key in group.save_keys)
+                tasks_by_layer = [(tasks[0].layer_id, tasks)]
+            for layer_id, tasks in tasks_by_layer:
+                self.sync_save_events[layer_id].record()
+                self.kv_send_thread.add_request(tasks)
+            if tasks_by_layer:
+                self._wait_for_final_layer_save(self.num_layers)
+
+        for request in requests:
+            assert request.event_id is not None
+            self._completed_boundary_saves[request.event_id] = 1
+
+    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        if not self._completed_boundary_saves:
+            return None
+        completed, self._completed_boundary_saves = self._completed_boundary_saves, {}
+        return AscendStoreKVConnectorWorkerMetadata(completed)
 
     def save_kv_layer(self, connector_metadata: AscendConnectorMetadata) -> None:
         num_local = self._get_num_local_layers()
