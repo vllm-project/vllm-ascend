@@ -136,11 +136,12 @@ def maybe_fused_add_norm_quant(
     norm: torch.nn.Module,
     linear: LinearBase,
 ) -> tuple[QuantizedActivation | torch.Tensor, torch.Tensor]:
-    key = get_ascend_input_quant_key
+    key = get_ascend_input_quant_key(linear)
     if (
         hidden_states.dtype in (torch.bfloat16, torch.float16)
         and hidden_states.ndim == 2
         and getattr(linear, "custom_op", None) is None
+        and key is not None
     ):
         producer = _fused_add_norm_quant_producers().get(key)
         if producer is not None:
