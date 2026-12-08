@@ -110,7 +110,6 @@ from vllm_ascend.utils import (
     normalize_deepseek_v41_config,
     oproj_tp_enable,
     speculator_uses_target_hidden_states,
-    vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPDependencyTransport,
@@ -1489,10 +1488,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         needs_mtp_hidden_states = (
             spec_config is not None
             and not spec_config.use_dspark()
-            and (
-                speculator_uses_target_hidden_states(spec_config)
-                or (vllm_version_is("0.34.0") and spec_config.uses_draft_model())
-            )
+            and speculator_uses_target_hidden_states(spec_config)
         )
         self._mtp_hidden_buffer = (
             torch.empty(

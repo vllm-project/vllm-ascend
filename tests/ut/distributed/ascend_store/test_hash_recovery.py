@@ -18,7 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-from vllm_ascend.utils import vllm_version_is
 
 try:
     importlib.import_module("vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator")
@@ -46,14 +45,13 @@ def test_same_group_hits_as_upstream(eagle):
     # Start with a shared prefix, then leave different holes in each group.
     exists = {(g, bytes(h)) for g in range(2) for i, h in enumerate(hashes) if i not in (12 + g, 21 + g)}
     cache_groups = groups()
-    if not vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        cache_groups = [
-            KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size) for group in cache_groups
-        ]
+    cache_groups = [
+        KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size) for group in cache_groups
+    ]
     lookahead_tokens = 4 if eagle else 0
-    policy = {"use_eagle": eagle} if vllm_version_is("0.34.0") else {"num_hash_lookahead_tokens": lookahead_tokens}
+    policy = {"num_hash_lookahead_tokens": lookahead_tokens}
     results = []
     for module, cls in [
         (coordinator, coordinator.AscendStoreCoordinator),
@@ -66,10 +64,9 @@ def test_same_group_hits_as_upstream(eagle):
         )
         coord = cls(cache_groups, 16, 4, enable_partial_hash_hits=True, **policy, **geometry)
         pool = module.ExternalCachedBlockPool(4, exists)
-        if not vllm_version_is("0.34.0"):
-            # Both native coordinators pass the hash lookahead through the
-            # block pool to the allocation managers.
-            pool.num_hash_lookahead_tokens = lookahead_tokens
+        # Both native coordinators pass the hash lookahead through the
+        # block pool to the allocation managers.
+        pool.num_hash_lookahead_tokens = lookahead_tokens
         results.append([coord.find_longest_cache_hit(hashes, end, pool)[1] for end in range(4, 129, 4)])
     assert results[0] == results[1]
 
@@ -249,9 +246,9 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=vllm_version_is("0.34.0"),
-        num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else 7,
-        eagle_proof_margin_by_group={0: 4} if vllm_version_is("0.34.0") else {},
+        use_eagle=False,
+        num_hash_lookahead_tokens=7,
+        eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [4, 16]
     scheduler.cacheable_group_ids = [0, 1]
@@ -265,9 +262,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(
         boundary_puts=[metadata.BoundaryPut(1, 60 + i, n) for i, n in enumerate(mamba_tails)],
         publish_partial_tail=publish,
     )
-    assert scheduler._partial_tail_non_mamba_puts(req_meta) == (
-        release_puts if vllm_version_is("0.34.0") else main_puts
-    )
+    assert scheduler._partial_tail_non_mamba_puts(req_meta) == main_puts
 
 
 @pytest.mark.parametrize("blocks, expected", [([1, 2, 0], []), ([1, 2], []), ([1, 2, 3], [(0, 3, 44)])])
@@ -279,8 +274,8 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=vllm_version_is("0.34.0"),
-        num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else 5,
+        use_eagle=False,
+        num_hash_lookahead_tokens=5,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]

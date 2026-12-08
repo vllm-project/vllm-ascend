@@ -15,8 +15,11 @@ from math import gcd
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -27,16 +30,11 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    legacy_manager_config,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
-from vllm_ascend.utils import uses_mooncake_connector, vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.kv_cache_planning import can_share_block_table
-    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
-
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+from vllm_ascend.utils import uses_mooncake_connector
 
 
 def _draft_layer_specs(groups):
@@ -70,8 +68,6 @@ def _draft_specs_share_block_table(specs):
     """Check allocation policies as well as physical block geometry."""
     if UniformTypeKVCacheSpecs.from_specs(specs) is None:
         return False
-    if vllm_version_is("0.34.0"):
-        return True
     return can_share_block_table(
         {
             name: KVCacheLayerConfig(manager_config=legacy_manager_config(spec), spec=spec)

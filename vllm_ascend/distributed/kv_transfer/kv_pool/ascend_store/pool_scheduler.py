@@ -12,6 +12,7 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
+    get_reusable_prefix_length,
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -50,7 +51,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
     normalize_block_ids_by_group,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes, transfers_mtp_cache
-from vllm_ascend.utils import vllm_version_is
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -59,12 +59,6 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
         return request.prefill_token_ids
     assert request.prompt_token_ids is not None
     return request.prompt_token_ids
-
-
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
-else:
-    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
 
 class BaseKVPoolScheduler(ABC):
@@ -122,17 +116,9 @@ class BaseKVPoolScheduler(ABC):
         self.pcp_size = getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
-        speculative_config = getattr(vllm_config, "speculative_config", None)
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.use_eagle = False
         self.use_eagle_block_drop = False
-        if vllm_version_is("0.34.0"):
-            use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-            self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
-            use_eagle_block_drop_fn = getattr(speculative_config, "use_eagle_block_drop", None)
-            self.use_eagle_block_drop = (
-                use_eagle_block_drop_fn() is True if callable(use_eagle_block_drop_fn) else False
-            )
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         if self.shared_groups is not None:
@@ -272,12 +258,8 @@ class BaseKVPoolScheduler(ABC):
             if not isinstance(kv_cache_spec, MambaSpec):
                 continue
             if getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
-                if not vllm_version_is("0.34.0"):
-                    raise NotImplementedError(
-                        "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
-                    )
                 raise NotImplementedError(
-                    "AscendStore hybrid linear-attention support currently requires mamba_cache_mode='align'."
+                    "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
                 )
             if self.use_hybrid:
                 num_mamba_speculative_blocks_by_group[group_id] = kv_cache_spec.num_speculative_blocks
@@ -1024,12 +1006,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         hash_block_size = coord.hash_block_size
         # Core drops the Mamba checkpoint whenever EAGLE block drop is on,
         # whichever groups carry the eagle flag.
-        if vllm_version_is("0.34.0"):
-            boundary = get_mamba_prefill_checkpoint_position(
-                prompt_tokens, hash_block_size, coord.use_eagle, coord.num_hash_lookahead_tokens
-            )
-        else:
-            boundary = get_reusable_prefix_length(prompt_tokens, coord.num_hash_lookahead_tokens, hash_block_size)
+        boundary = get_reusable_prefix_length(prompt_tokens, coord.num_hash_lookahead_tokens, hash_block_size)
         # Any other sub-block Mamba hand-off is a shared-prefix junction. Its
         # attention KV, EAGLE proof included, ends on an attention block end no
         # later than this checkpoint's proof, so normal and prompt-tail saves

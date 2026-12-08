@@ -62,7 +62,6 @@ from vllm_ascend.utils import (
     refresh_block_size,
     update_cudagraph_capture_sizes,
     enable_sp,
-    vllm_version_is,
 )
 
 if TYPE_CHECKING:
@@ -780,22 +779,6 @@ class NPUPlatform(Platform):
 
         # TODO: NPU still sets block_size in check_and_update_config.
         # Move that logic here so block_size is chosen by the backend.
-        using_kv_transfer_with_hybrid = (
-            not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and vllm_config.kv_transfer_config
-        )
-        if (
-            vllm_version_is("0.34.0")
-            and not cache_config.enable_prefix_caching
-            and using_kv_transfer_with_hybrid
-            and cache_config.mamba_cache_mode == "align"
-        ):
-            if cache_config.mamba_block_size is None or cache_config.mamba_block_size == model_config.max_model_len:
-                cache_config.mamba_block_size = cache_config.block_size
-            else:
-                # mamba_block_size must be a multiple of block_size, so that it can hand the block hash
-                assert cache_config.mamba_block_size % cache_config.block_size == 0, (
-                    f"mamba_block_size must be a multiple of block_size: {cache_config.block_size}"
-                )
 
     @classmethod
     def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
@@ -2064,17 +2047,8 @@ def adjust_dcp_kv_cache_interleave_size(
 
     # Prefer groups that participate in prefix caching. Main stores the
     # block size and the prefix-cache policy directly on the group.
-    if vllm_version_is("0.34.0"):
-        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
-        from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-        specs = [group.kv_cache_spec for group in kv_cache_groups]
-        specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
-        block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
-        block_size = min(block_sizes or [spec.block_size for spec in specs])
-    else:
-        block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
-        block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
+    block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
+    block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
     if block_size != 1:
         logger.info_once(
             "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",

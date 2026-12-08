@@ -1848,19 +1848,15 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
     def _make_sparse_swa_coordinator(self):
         import torch
 
-        from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowSpec
+        from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
-        from vllm_ascend.utils import vllm_version_is
 
         spec = SlidingWindowSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=256)
-        if vllm_version_is("0.34.0"):
-            group = KVCacheGroupSpec(["layer.0"], spec)
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            group = KVCacheGroup.from_layers(
-                {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
-            )
+        group = KVCacheGroup.from_layers(
+            {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
+        )
 
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",

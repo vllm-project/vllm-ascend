@@ -49,7 +49,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
 )
-from vllm_ascend.utils import super_kernel_scope, vllm_version_is
+from vllm_ascend.utils import super_kernel_scope
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -156,15 +156,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         divide_shared_output_in_fp16=False,
         routed_scale_mode=None,
     ):
-        scaling_kwargs = {}
-        if not vllm_version_is("0.34.0"):
-            from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+        from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 
-            if routed_scale_mode is None:
-                routed_scale_mode = (
-                    RoutedScaleMode.OUTPUT_FP16_GUARD if divide_shared_output_in_fp16 else RoutedScaleMode.ROUTER
-                )
-            scaling_kwargs["routed_scale_mode"] = routed_scale_mode
+        if routed_scale_mode is None:
+            routed_scale_mode = (
+                RoutedScaleMode.OUTPUT_FP16_GUARD if divide_shared_output_in_fp16 else RoutedScaleMode.ROUTER
+            )
         super().__init__(
             layer_name,
             moe_config,
@@ -177,7 +174,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             routed_input_transform,
             routed_output_transform,
             routed_scaling_factor,
-            **scaling_kwargs,
+            routed_scale_mode=routed_scale_mode,
         )
         self._gate = gate
         self.hidden_size = moe_config.hidden_dim

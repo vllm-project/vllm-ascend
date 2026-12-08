@@ -7,8 +7,8 @@ import inspect
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import fields
 from datetime import timedelta
@@ -45,7 +45,6 @@ from vllm_ascend.distributed.eplb.tensor_ops import (
     count_allgather_tokens,
     make_allgather_mask,
 )
-from vllm_ascend.utils import vllm_version_is
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
 _EPLB_CLOSE_TIMEOUT_SECONDS = 300
@@ -55,23 +54,6 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 # mask per micro-batch. Read directly rather than through _EXTRA_CTX: the
 # proxy cannot create the list atomically, which DBO needs.
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
-
-
-@contextmanager
-def _configured_upstream_policy(name: str, policy: AbstractEplbPolicy | None) -> Iterator[None]:
-    """Expose an Ascend policy only while upstream initializes its state."""
-    if not vllm_version_is("0.34.0"):
-        yield
-        return
-    policies: dict[str, Any] = _eplb_state.EPLB_POLICIES
-    if policy is None or name in policies:
-        yield
-        return
-    policies[name] = policy
-    try:
-        yield
-    finally:
-        policies.pop(name)
 
 
 def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
@@ -308,7 +290,7 @@ class AscendEplbState(_eplb_state.EplbState):
         self.allgather_record_tensor: torch.Tensor | None = None
         self._uses_phase_filter = False
         # Main creates and resets this event in the upstream worker lifecycle.
-        self._stop_async = threading.Event() if vllm_version_is("0.34.0") else self.async_worker_stop
+        self._stop_async = self.async_worker_stop
         self._suspended = False
         self._close_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
@@ -382,11 +364,7 @@ class AscendEplbState(_eplb_state.EplbState):
             raise RuntimeError("Cannot add EPLB models after HIXL initialization")
         token = EXPERT_MAPPING_EP_SIZE.set(get_ep_group().world_size)
         try:
-            with _configured_upstream_policy(
-                self.parallel_config.eplb_config.policy,
-                self._configured_policy,
-            ):
-                super().add_model(model, model_config, model_name=model_name)
+            super().add_model(model, model_config, model_name=model_name)
         finally:
             EXPERT_MAPPING_EP_SIZE.reset(token)
         # Snapshot the placement for every profile, not just AllGather. The load
@@ -1030,8 +1008,7 @@ class AscendEplbState(_eplb_state.EplbState):
             if num_valid_physical_experts is None:
                 raise TypeError("num_valid_physical_experts is required by the selected vLLM release mapping contract")
             from_mapping_kwargs["num_valid_physical_experts"] = num_valid_physical_experts
-        with _configured_upstream_policy(parallel_config.eplb_config.policy, policy):
-            state = super().from_mapping(**from_mapping_kwargs)
+        state = super().from_mapping(**from_mapping_kwargs)
         state._configured_policy = policy
         if policy is not None:
             state.policy = policy

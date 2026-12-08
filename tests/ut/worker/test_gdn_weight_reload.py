@@ -14,7 +14,6 @@ from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm_ascend.attention.gdn import _refresh_recurrent_gate_bias
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -34,8 +33,6 @@ def _init_update_state(worker):
 
 
 def _model_refresh_hook(worker):
-    if vllm_version_is("0.34.0"):
-        return worker.model_runner.reset_lora_state
     return worker.model_runner.on_target_weights_replaced
 
 

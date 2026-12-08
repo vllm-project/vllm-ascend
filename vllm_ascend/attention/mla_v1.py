@@ -99,7 +99,6 @@ from vllm_ascend.utils import (
     is_pd_decode_recompute_scheduler_enabled,
     maybe_trans_nz,
     speculator_uses_target_hidden_states,
-    vllm_version_is,
 )
 
 BUILD_METADATA_STEP_PREFILL = 0
@@ -184,35 +183,30 @@ class AscendMLAAttention(MLAAttention):
 
     supports_pcp_dcp: ClassVar[bool] = True
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_config(self, vllm_config: VllmConfig):
-            config = super().get_kv_cache_config(vllm_config)
-            is_draft = config.is_draft or self.is_draft_layer
-            spec = self._get_ascend_cache_layout(vllm_config, config.spec, is_draft)
-            manager_config = config.manager_config
-            if isinstance(spec, AscendMLAAttentionSpec):
-                spec = replace(
-                    spec,
-                    is_draft=is_draft,
-                    non_causal_multi_token_decode=self.non_causal_multi_token_decode,
-                )
-                speculative_config = getattr(vllm_config, "speculative_config", None)
-                if (
-                    is_draft
-                    and config.manager_cls is SlidingWindowManager
-                    and getattr(speculative_config, "method", None) == "dflash"
-                ):
-                    # DFlash precomputes every context row. Its attention kernel applies the window.
-                    manager_config = FullAttentionManager.config()
-            return replace(config, spec=spec, manager_config=manager_config, is_draft=is_draft)
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        config = super().get_kv_cache_config(vllm_config)
+        is_draft = config.is_draft or self.is_draft_layer
+        spec = self._get_ascend_cache_layout(vllm_config, config.spec, is_draft)
+        manager_config = config.manager_config
+        if isinstance(spec, AscendMLAAttentionSpec):
+            spec = replace(
+                spec,
+                is_draft=is_draft,
+                non_causal_multi_token_decode=self.non_causal_multi_token_decode,
+            )
+            speculative_config = getattr(vllm_config, "speculative_config", None)
+            if (
+                is_draft
+                and config.manager_cls is SlidingWindowManager
+                and getattr(speculative_config, "method", None) == "dflash"
+            ):
+                # DFlash precomputes every context row. Its attention kernel applies the window.
+                manager_config = FullAttentionManager.config()
+        return replace(config, spec=spec, manager_config=manager_config, is_draft=is_draft)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpec:
         """Publish the complete cache demand using the selected execution format."""
-        if not vllm_version_is("0.34.0"):
-            return self.get_kv_cache_config(vllm_config).spec
-        spec = super().get_kv_cache_spec(vllm_config)
-        return self._get_ascend_cache_layout(vllm_config, spec, spec.is_draft)
+        return self.get_kv_cache_config(vllm_config).spec
 
     def _get_ascend_cache_layout(self, vllm_config: VllmConfig, spec: MLAAttentionSpec, is_draft: bool):
         if (hisparse_cache := getattr(self, "hisparse_cache", None)) is not None:
@@ -1562,10 +1556,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         attn_module = config.compilation_config.static_forward_context.get(self.layer_name)
         if not isinstance(attn_module, MLAAttention):
             return
-        if vllm_version_is("0.34.0"):
-            cache_spec = attn_module.get_kv_cache_spec(config)
-        else:
-            cache_spec = attn_module.get_kv_cache_config(config).spec
+        cache_spec = attn_module.get_kv_cache_config(config).spec
         if (
             self.is_pcp_decode_sharded
             and not self.is_draft_model

@@ -10,20 +10,12 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import HiSparsePageSpec, KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
-
-    _SYNTHETIC_PAGE_SPECS: tuple[type[KVCacheSpec], ...] = (HiSparseHotSpec, HiSparseResidentSpec)
-else:
-    from vllm.v1.kv_cache_interface import HiSparsePageSpec
-
-    _SYNTHETIC_PAGE_SPECS = (HiSparsePageSpec,)
+_SYNTHETIC_PAGE_SPECS = (HiSparsePageSpec,)
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16

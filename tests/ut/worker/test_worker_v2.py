@@ -392,12 +392,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         self.assertEqual(engine.start_weight_update.call_count, 2)
         self.assertEqual(engine.finish_weight_update.call_count, 2)
         self.assertEqual(engine.reset_weight_update_target.call_count, 2)
-        if vllm_version_is("0.34.0"):
-            worker.model_runner.reset_lora_state.assert_called_once_with()
-            worker.model_runner.on_target_weights_replaced.assert_not_called()
-        else:
-            worker.model_runner.on_target_weights_replaced.assert_called_once_with()
-            worker.model_runner.reset_lora_state.assert_not_called()
+        worker.model_runner.on_target_weights_replaced.assert_called_once_with()
+        worker.model_runner.reset_lora_state.assert_not_called()
 
     def test_update_weights_selects_dp2_tp2_worker_payload(self):
         dp_size, tp_size = 2, 2
@@ -450,12 +446,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     worker.finish_weight_update()
                 # The release keeps a failed layerwise FINISH active. Main
                 # ends the session on every failed FINISH so a full retry can start.
-                if operation == "finish_weight_update" and vllm_version_is("0.34.0"):
-                    engine.reset_weight_update_target.assert_not_called()
-                    assert worker._weight_update_active
-                else:
-                    engine.reset_weight_update_target.assert_called_once_with()
-                    assert not worker._weight_update_active
+                engine.reset_weight_update_target.assert_called_once_with()
+                assert not worker._weight_update_active
                 worker.model_runner.reset_lora_state.assert_not_called()
                 worker.model_runner.on_target_weights_replaced.assert_not_called()
                 if not vllm_version_is("0.33.0"):
