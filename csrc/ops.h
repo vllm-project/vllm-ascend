@@ -70,6 +70,28 @@ namespace vllm_ascend {
         uint32_t lora_rank,
         float scale);
 
+    extern void dcp_lse_combine_bf16_impl(
+        void *stream,
+        void *recv,
+        void *local_out,
+        void *local_lse,
+        void *local_mask,
+        void *out,
+        uint32_t dcp_size,
+        uint32_t num_tokens,
+        uint32_t num_heads,
+        uint32_t head_dim,
+        uint64_t recv_sr,
+        uint64_t recv_sh,
+        uint64_t recv_st,
+        uint64_t loc_st,
+        uint64_t loc_sh,
+        uint64_t loc_lse_st,
+        uint64_t loc_lse_sh,
+        uint32_t has_local,
+        uint32_t has_local_mask,
+        uint32_t aiv_num);
+
     extern void sgmv_expand_impl(
         AscendType type,
         void *stream,

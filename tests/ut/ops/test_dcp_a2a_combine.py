@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -67,6 +68,7 @@ def test_rank_tiled_bounded_work_dispatch(monkeypatch, device_type, ranks, dim, 
     monkeypatch.setattr(dcp_a2a.triton, "next_power_of_2", power_of_two, raising=False)
     monkeypatch.setattr(dcp_a2a.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
     monkeypatch.setattr(dcp_a2a, "is_950", lambda: device_type == AscendDeviceType.A5)
+    monkeypatch.setattr(dcp_a2a, "_use_ascendc_combine", lambda: False)
     monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: device_type)
     monkeypatch.setattr(dcp_a2a, "_A3_STATIC_SIGNATURES", frozenset())
     monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
@@ -127,6 +129,7 @@ def test_a3_static_bucket_dispatch(monkeypatch, device_type, warmed, ranks, toke
     monkeypatch.setattr(dcp_a2a.triton, "next_power_of_2", power_of_two, raising=False)
     monkeypatch.setattr(dcp_a2a.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
     monkeypatch.setattr(dcp_a2a, "is_950", lambda: device_type == AscendDeviceType.A5)
+    monkeypatch.setattr(dcp_a2a, "_use_ascendc_combine", lambda: False)
     monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: device_type)
     monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 48)
@@ -201,6 +204,7 @@ def test_return_lse_keeps_scalar_path(monkeypatch, device_type):
     monkeypatch.setattr(dcp_a2a.triton, "next_power_of_2", power_of_two, raising=False)
     monkeypatch.setattr(dcp_a2a.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
     monkeypatch.setattr(dcp_a2a, "is_950", lambda: device_type == AscendDeviceType.A5)
+    monkeypatch.setattr(dcp_a2a, "_use_ascendc_combine", lambda: False)
     monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: device_type)
     monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 48)
@@ -286,3 +290,56 @@ def test_combine_launch_preserves_scalar_modes(dtype, scatter_dim, dim, return_l
     dcp_a2a._launch_fused_dcp_lse_combine(recv, output, dim, scatter_dim, return_lse, local, local_lse, 40, launch)
     launch.assert_called_once()
     assert launch.call_args.args[0] is dcp_a2a._fused_dcp_lse_combine_kernel
+
+
+@pytest.mark.parametrize(
+    "dtype,scatter_dim,ranks,head_dim,return_lse,local_stride,is_a5,expect_ascendc",
+    [
+        (torch.bfloat16, 1, 16, 512, False, 1, False, True),
+        (torch.bfloat16, 1, 1, 1024, False, 1, False, True),
+        (torch.bfloat16, 1, 16, 512, False, 1, True, False),
+        (torch.bfloat16, 1, 17, 512, False, 1, False, False),
+        (torch.bfloat16, 0, 8, 512, False, 1, False, False),
+        (torch.float32, 1, 8, 512, True, 1, False, False),
+        (torch.float16, 1, 8, 512, False, 1, False, False),
+        (torch.bfloat16, 1, 8, 1040, False, 1, False, False),
+        (torch.bfloat16, 1, 8, 512, False, 2, False, False),
+    ],
+)
+def test_ascendc_combine_dispatch_and_guards(
+    monkeypatch, dtype, scatter_dim, ranks, head_dim, return_lse, local_stride, is_a5, expect_ascendc
+):
+    monkeypatch.setattr(dcp_a2a, "is_950", lambda: is_a5)
+    fake_op = Mock(
+        side_effect=lambda recv, hd, lo, ll, lm: torch.empty(
+            (recv.shape[2], recv.shape[1], hd), dtype=recv.dtype, device=recv.device
+        )
+    )
+    fake_ns = SimpleNamespace(dcp_lse_combine=fake_op)
+    monkeypatch.setattr(torch.ops, "_C_ascend", fake_ns, raising=False)
+    triton_launch = Mock()
+    monkeypatch.setattr(dcp_a2a, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(dcp_a2a, "get_vectorcore_num", lambda: 48)
+    monkeypatch.setattr(dcp_a2a, "_launch_fused_dcp_lse_combine", triton_launch)
+    packed_extra = 1 if dtype == torch.float32 else 4
+    tokens, heads = 4, 4
+    recv_shape = (
+        (ranks, heads, tokens, head_dim + packed_extra)
+        if scatter_dim == 1
+        else (ranks, tokens, heads, head_dim + packed_extra)
+    )
+    with FakeTensorMode():
+        recv = torch.empty(recv_shape, dtype=dtype, device="npu:0")
+        local = torch.empty_strided(
+            (tokens, heads, head_dim),
+            (heads * head_dim * local_stride, head_dim * local_stride, local_stride),
+            dtype=dtype,
+            device="npu:0",
+        )
+        lse = torch.empty(tokens, heads, 1, dtype=torch.float32, device="npu:0")
+        result = dcp_a2a.fused_dcp_lse_combine(
+            recv, head_dim, scatter_dim, return_lse=return_lse, local_output=local, local_lse=lse
+        )
+    assert fake_op.call_count == int(expect_ascendc)
+    assert triton_launch.call_count == int(not expect_ascendc)
+    assert result.shape == (tokens, heads, head_dim + int(return_lse))

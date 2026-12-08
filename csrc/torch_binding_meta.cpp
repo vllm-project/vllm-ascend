@@ -66,6 +66,22 @@ void device_print_meta(c10::string_view msg)
     (void)msg;
 }
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+at::Tensor dcp_lse_combine_meta(
+    const at::Tensor &recv,
+    int64_t head_dim,
+    const c10::optional<at::Tensor> &local_output,
+    const c10::optional<at::Tensor> &local_lse,
+    const c10::optional<at::Tensor> &local_mask)
+{
+    (void)local_output;
+    (void)local_lse;
+    (void)local_mask;
+    return at::empty_symint(
+        c10::SymDimVector{recv.sym_size(2), recv.sym_size(1), c10::SymInt(head_dim)}, recv.options());
+}
+#endif
+
 void device_print_tensor_meta(const at::Tensor& tensor)
 {
     (void)tensor;
@@ -1797,6 +1813,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Direct kernel meta implementations
     ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
+    ops.impl("dcp_lse_combine", &vllm_ascend::meta::dcp_lse_combine_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
 #endif

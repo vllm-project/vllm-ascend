@@ -474,6 +474,10 @@ def _launch_pack_dcp_output_lse(
     return
 
 
+def _use_ascendc_combine() -> bool:
+    return not is_950() and hasattr(torch.ops._C_ascend, "dcp_lse_combine")
+
+
 def fused_dcp_lse_combine(
     recv: torch.Tensor,
     head_dim: int,
@@ -524,6 +528,17 @@ def fused_dcp_lse_combine(
         if local_output.device != recv.device:
             raise RuntimeError("Local contribution and receive buffer must be on the same device.")
         _lse_pack_dim(local_output.dtype)
+    if (
+        _use_ascendc_combine()
+        and scatter_dim == 1
+        and not return_lse
+        and recv.dtype == torch.bfloat16
+        and 1 <= recv.shape[0] <= 16
+        and 0 < head_dim <= 1024
+        and head_dim % 16 == 0
+        and (local_output is None or (local_output.dtype == torch.bfloat16 and local_output.stride(-1) == 1))
+    ):
+        return torch.ops._C_ascend.dcp_lse_combine(recv, head_dim, local_output, local_lse, local_output_mask)
     output = torch.empty(
         (num_tokens, num_heads, head_dim + int(return_lse)),
         dtype=recv.dtype,

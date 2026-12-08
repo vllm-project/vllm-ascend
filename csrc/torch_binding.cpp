@@ -2852,6 +2852,101 @@ at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
 
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+static uint32_t get_dcp_lse_combine_core_num(aclDeviceInfo info_type, uint32_t fallback)
+{
+    int32_t device_id = 0;
+    if (aclrtGetDevice(&device_id) != ACL_SUCCESS) {
+        device_id = 0;
+    }
+    int64_t core_num = 0;
+    if (aclGetDeviceCapability(device_id, info_type, &core_num) != ACL_SUCCESS || core_num <= 0) {
+        return fallback;
+    }
+    return static_cast<uint32_t>(core_num);
+}
+
+at::Tensor dcp_lse_combine(
+    const at::Tensor &recv,
+    int64_t head_dim,
+    const c10::optional<at::Tensor> &local_output,
+    const c10::optional<at::Tensor> &local_lse,
+    const c10::optional<at::Tensor> &local_mask)
+{
+    TORCH_CHECK(recv.scalar_type() == torch::kBFloat16 && recv.dim() == 4 && recv.is_contiguous(),
+                "recv must be contiguous 4D bfloat16 [dcp_size, num_heads, num_tokens, head_dim + 4]");
+    const int64_t dcp_size = recv.size(0);
+    const int64_t num_heads = recv.size(1);
+    const int64_t num_tokens = recv.size(2);
+    TORCH_CHECK(dcp_size >= 1 && dcp_size <= 16, "dcp_size must be in [1, 16]");
+    TORCH_CHECK(head_dim > 0 && head_dim <= 1024 && (head_dim % 16 == 0) && recv.size(3) == head_dim + 4,
+                "invalid head_dim or recv packed dimension");
+
+    const uint32_t has_local = local_output.has_value() ? 1u : 0u;
+    const uint32_t has_local_mask = local_mask.has_value() ? 1u : 0u;
+    TORCH_CHECK(local_output.has_value() == local_lse.has_value(),
+                "local_output and local_lse must be supplied together");
+    TORCH_CHECK(!has_local_mask || has_local, "local_mask requires local_output and local_lse");
+
+    at::Tensor loc_out_t, loc_lse_t, loc_mask_t;
+    uint64_t loc_st = 0;
+    uint64_t loc_sh = 0;
+    uint64_t loc_lse_st = 0;
+    uint64_t loc_lse_sh = 0;
+    if (has_local) {
+        loc_out_t = *local_output;
+        loc_lse_t = *local_lse;
+        TORCH_CHECK(loc_out_t.scalar_type() == torch::kBFloat16 && loc_out_t.dim() == 3 && loc_out_t.stride(2) == 1 &&
+                        loc_out_t.size(0) == num_tokens && loc_out_t.size(1) == num_heads &&
+                        loc_out_t.size(2) == head_dim,
+                    "local_output must be bfloat16 [num_tokens, num_heads, head_dim] contiguous in head_dim");
+        TORCH_CHECK(loc_lse_t.scalar_type() == torch::kFloat32 &&
+                        (loc_lse_t.dim() == 2 || (loc_lse_t.dim() == 3 && loc_lse_t.size(2) == 1)) &&
+                        loc_lse_t.size(0) == num_tokens && loc_lse_t.size(1) == num_heads,
+                    "local_lse must be float32 [num_tokens, num_heads(, 1)]");
+        loc_st = static_cast<uint64_t>(loc_out_t.stride(0));
+        loc_sh = static_cast<uint64_t>(loc_out_t.stride(1));
+        loc_lse_st = static_cast<uint64_t>(loc_lse_t.stride(0));
+        loc_lse_sh = static_cast<uint64_t>(loc_lse_t.stride(1));
+        if (has_local_mask) {
+            loc_mask_t = *local_mask;
+            TORCH_CHECK(loc_mask_t.scalar_type() == torch::kBool && loc_mask_t.dim() == 1 &&
+                            loc_mask_t.size(0) == num_tokens && loc_mask_t.is_contiguous(),
+                        "local_mask must be contiguous bool [num_tokens]");
+        }
+    }
+
+    at::Tensor out = at::empty({num_tokens, num_heads, head_dim}, recv.options());
+    if (num_tokens == 0 || num_heads == 0) {
+        return out;
+    }
+
+    const uint64_t recv_sr = static_cast<uint64_t>(recv.stride(0));
+    const uint64_t recv_sh = static_cast<uint64_t>(recv.stride(1));
+    const uint64_t recv_st = static_cast<uint64_t>(recv.stride(2));
+
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("dcp_lse_combine");
+    cmd.SetCustomHandler([recv, loc_out_t, loc_lse_t, loc_mask_t, out, stream, dcp_size, num_tokens, num_heads,
+                          head_dim, recv_sr, recv_sh, recv_st, loc_st, loc_sh, loc_lse_st, loc_lse_sh, has_local,
+                          has_local_mask]() -> int {
+        uint32_t aiv = get_dcp_lse_combine_core_num(ACL_DEVICE_INFO_VECTOR_CORE_NUM, 48u);
+        void *loc_out_ptr = has_local ? loc_out_t.data_ptr() : out.data_ptr();
+        void *loc_lse_ptr = has_local ? loc_lse_t.data_ptr() : out.data_ptr();
+        void *loc_mask_ptr = has_local_mask ? loc_mask_t.data_ptr() : out.data_ptr();
+        dcp_lse_combine_bf16_impl(
+            stream, recv.data_ptr(), loc_out_ptr, loc_lse_ptr, loc_mask_ptr, out.data_ptr(),
+            static_cast<uint32_t>(dcp_size), static_cast<uint32_t>(num_tokens), static_cast<uint32_t>(num_heads),
+            static_cast<uint32_t>(head_dim), recv_sr, recv_sh, recv_st, loc_st, loc_sh, loc_lse_st, loc_lse_sh,
+            has_local, has_local_mask, aiv);
+        return 0;
+    });
+    cmd.Run();
+    return out;
+}
+#endif
+
 } // namespace vllm_ascend
 
 #ifdef ASCEND_PLATFORM_310P
@@ -2913,6 +3008,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "bgmv_expand(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y,"
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
+
+    ops.def(
+        "dcp_lse_combine(Tensor recv, int head_dim, Tensor? local_output=None,"
+        "                Tensor? local_lse=None, Tensor? local_mask=None) -> Tensor");
+    ops.impl("dcp_lse_combine", torch::kPrivateUse1, &vllm_ascend::dcp_lse_combine);
 
     ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
     ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
