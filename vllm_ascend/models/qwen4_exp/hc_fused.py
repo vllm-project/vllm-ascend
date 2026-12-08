@@ -119,7 +119,6 @@ def _textgr_decomposed_mix(
     return mixed, injection
 
 
-
 class AscendTextGatedResidual(GatedResidual):
     """Preserve the upstream checkpoint and prepare both Ascend weight layouts."""
 
@@ -191,13 +190,16 @@ class AscendTextGatedResidual(GatedResidual):
         if not self._textgr_enabled or self._textgr_up is None:
             return False
         down, up = self._merged_textgr_down(), self._textgr_up
-        if any(
-            weight.dtype != torch.bfloat16
-            or weight.device.type != "npu"
-            or weight.ndim != 2
-            or any(dim == 0 or dim % 16 for dim in weight.shape)
-            for weight in (down, up)
-        ) or not _textgr_decomposed_nz_supported():
+        if (
+            any(
+                weight.dtype != torch.bfloat16
+                or weight.device.type != "npu"
+                or weight.ndim != 2
+                or any(dim == 0 or dim % 16 for dim in weight.shape)
+                for weight in (down, up)
+            )
+            or not _textgr_decomposed_nz_supported()
+        ):
             return False
         import torch_npu
 

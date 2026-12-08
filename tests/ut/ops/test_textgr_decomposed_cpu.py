@@ -167,8 +167,12 @@ def test_partial_block_rows_use_supported_combine_fallback(rows):
         if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual"
     )
     unsupported = Mock(side_effect=AssertionError("partial block rows must not enter fused norm"))
-    scope = {"GatedResidual": object, "torch": torch, "_hc_combine_final_norm": unsupported,
-             "_hc_combine_final_norm_segmented": unsupported}
+    scope = {
+        "GatedResidual": object,
+        "torch": torch,
+        "_hc_combine_final_norm": unsupported,
+        "_hc_combine_final_norm_segmented": unsupported,
+    }
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     layer = object.__new__(scope[node.name])
     layer._textgr_enabled = True
