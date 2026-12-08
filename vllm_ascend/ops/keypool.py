@@ -12,10 +12,8 @@ import torch.nn.functional as F
 from vllm_ascend import envs as ascend_envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-# Bound the launch by the tested query width, request grid, and padded rows.
-PURE_TRITON_KEYPOOL_MAX_QUERY = 16
-PURE_TRITON_KEYPOOL_MAX_REQUESTS = 80
-PURE_TRITON_KEYPOOL_MAX_TOKENS = PURE_TRITON_KEYPOOL_MAX_QUERY * PURE_TRITON_KEYPOOL_MAX_REQUESTS
+# Ascend NPU / Triton-Ascend 16-bit launch grid (blockDim) limit.
+PURE_TRITON_KEYPOOL_MAX_PROGRAMS = 65535
 # Limit the vector tile to the measured GLM-5.3 R4/D128 resource footprint.
 PURE_TRITON_KEYPOOL_MAX_TILE_ELEMENTS = 4 * 128
 
@@ -270,13 +268,16 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
         norm_weight, norm_bias = self.k_norm.weight, self.k_norm.bias
         fp8 = indexer_cache.dtype == torch.float8_e4m3fn
         int8 = indexer_cache.dtype == torch.int8
+        num_reqs, tail_width = inputs.write_indices.shape
+        decode_query_bound = tail_metadata.decode_query_bound
+        pools_per_request = (decode_query_bound + self.pool_size - 1) // self.pool_size
+        total_programs = (tail_width + pools_per_request) * num_reqs
         # A pool reads at most R - 1 ring rows immediately before the query.
         # The query and that prefix together fit in one ring revolution.
         return (
             self._key_gate_weight is not None
-            and 0 < tail_metadata.decode_query_bound <= PURE_TRITON_KEYPOOL_MAX_QUERY
-            and inputs.write_indices.shape[0] <= PURE_TRITON_KEYPOOL_MAX_REQUESTS
-            and hidden_states.shape[0] <= PURE_TRITON_KEYPOOL_MAX_TOKENS
+            and decode_query_bound > 0
+            and 0 < total_programs <= PURE_TRITON_KEYPOOL_MAX_PROGRAMS
             and hidden_states.dtype == self._key_gate_weight.dtype
             and hidden_states.device == self._key_gate_weight.device
             and norm_weight is not None
