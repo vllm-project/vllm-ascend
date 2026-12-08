@@ -52,28 +52,29 @@ CHECKPOINT_ASSET_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _resolve_checkpoint_asset_dir(model: str) -> Path:
+def _resolve_checkpoint_asset_dir(model: str, patterns: tuple[str, ...]) -> Path:
     """Return a local directory holding config.json and available model assets."""
     model_dir = Path(model)
     if (model_dir / "config.json").is_file():
         return model_dir
-    patterns = list(CHECKPOINT_ASSET_PATTERNS)
     if envs.VLLM_USE_MODELSCOPE:
         from modelscope import snapshot_download as ms_snapshot_download  # type: ignore[import-untyped]
 
-        return Path(ms_snapshot_download(model, allow_file_pattern=patterns))
+        return Path(ms_snapshot_download(model, allow_file_pattern=list(patterns)))
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(model, allow_patterns=patterns))
+    return Path(snapshot_download(model, allow_patterns=list(patterns)))
 
 
-def _copy_checkpoint_assets(asset_dir: Path, target: Path) -> None:
-    """Copy config.json and available tokenizer/processor assets without reading weights."""
-    config_path = asset_dir / "config.json"
-    if not config_path.is_file():
-        raise FileNotFoundError(f"{config_path} is required to build the reference checkpoint")
+def _copy_checkpoint_assets(model: str, target: Path, required_files: tuple[str, ...] = ()) -> None:
+    """Copy required files and available tokenizer/processor assets without reading weights."""
+    patterns = CHECKPOINT_ASSET_PATTERNS + required_files
+    asset_dir = _resolve_checkpoint_asset_dir(model, patterns)
+    for filename in ("config.json", *required_files):
+        if not (asset_dir / filename).is_file():
+            raise FileNotFoundError(f"{asset_dir / filename} is required to build the reference checkpoint")
     copied: set[str] = set()
-    for pattern in CHECKPOINT_ASSET_PATTERNS:
+    for pattern in patterns:
         for asset in sorted(asset_dir.glob(pattern)):
             if asset.is_file() and asset.name not in copied:
                 shutil.copyfile(asset, target / asset.name)
@@ -267,14 +268,43 @@ class FixedRandomWeightSource(WeightSource):
         _apply_hf_overrides(config, case.hf_overrides)
         self._case = case
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
+        self._buffer_values: dict[str, torch.Tensor] = {}
+        parameters = self._checkpoint_parameters(case, meta_config)
+        self._num_experts = int(getattr(meta_config, "n_routed_experts", 0) or 0)
+
+        if case.checkpoint_parameter_adapter is not None:
+            parameters = case.checkpoint_parameter_adapter(meta_config, parameters)
+
+        assert parameters, f"{case.id}: reduced model contains no parameters"
+        names = [name for name, _, _ in parameters]
+        assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
+        self._parameters = parameters
+        self._device = device
+        self.seed = seed
+        # Keep the two checkpoint namespaces separate. A draft session sends
+        # draft_source, never a target payload with a synthetic "draft." prefix.
+        self.draft_source: FixedRandomWeightSource | None = (
+            FixedRandomWeightSource(draft_case, device, seed=seed + 1 if draft_seed is None else draft_seed)
+            if draft_case is not None
+            else None
+        )
+
+    def _checkpoint_parameters(
+        self, case: WeightUpdateModelCase, meta_config: Any
+    ) -> list[tuple[str, tuple[int, ...], torch.dtype]]:
+        if case.checkpoint_shape_builder is not None:
+            return [(name, shape, torch.bfloat16) for name, shape in case.checkpoint_shape_builder(meta_config)]
+
         with torch.device("meta"):
             meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
 
         persistent_state_names = set(meta_model.state_dict())
-        self._buffer_values: dict[str, torch.Tensor] = {
-            self._apply_name_map(self._checkpoint_name(name, case), case): tensor
-            for name, tensor in self._fixed_buffer_values(meta_model).items()
-        }
+        self._buffer_values.update(
+            {
+                self._apply_name_map(self._checkpoint_name(name, case), case): tensor
+                for name, tensor in self._fixed_buffer_values(meta_model).items()
+            }
+        )
 
         # Two distinct steps: ``_checkpoint_name`` applies the namespace prefix
         # to the raw meta-model name (once), then the checkpoint rename map runs
@@ -306,25 +336,7 @@ class FixedRandomWeightSource(WeightSource):
         if case.extra_param_builder is not None:
             assert case.checkpoint_model_prefix is None, "Extra parameter names must already use checkpoint namespaces"
             parameters += case.extra_param_builder(meta_config)
-        self._num_experts = int(getattr(meta_config, "n_routed_experts", 0) or 0)
-        del meta_model
-
-        if case.checkpoint_parameter_adapter is not None:
-            parameters = case.checkpoint_parameter_adapter(meta_config, parameters)
-
-        assert parameters, f"{case.id}: reduced meta model contains no parameters"
-        names = [name for name, _, _ in parameters]
-        assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
-        self._parameters = parameters
-        self._device = device
-        self.seed = seed
-        # Keep the two checkpoint namespaces separate. A draft session sends
-        # draft_source, never a target payload with a synthetic "draft." prefix.
-        self.draft_source: FixedRandomWeightSource | None = (
-            FixedRandomWeightSource(draft_case, device, seed=seed + 1 if draft_seed is None else draft_seed)
-            if draft_case is not None
-            else None
-        )
+        return parameters
 
     def _fixed_buffer_values(self, meta_model: torch.nn.Module) -> dict[str, torch.Tensor]:
         """Optional fixed CPU buffers, keyed by raw meta-model names."""
@@ -407,7 +419,7 @@ class FixedRandomWeightSource(WeightSource):
 
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
+        _copy_checkpoint_assets(self._case.model, target, self._case.required_checkpoint_files)
         shard_size = self._case.checkpoint_shard_size_bytes
         if shard_size is None:
             state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self}
@@ -847,7 +859,7 @@ class DeepseekV41WeightSource(WeightSource):
         """
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
+        _copy_checkpoint_assets(self._case.model, target, self._case.required_checkpoint_files)
         # A few GiB per shard, so the 49 GiB payload never has to sit in host
         # memory all at once.
         _write_sharded_safetensors(target, iter(self), _DSV41_SHARD_BYTES, filename_prefix="model")
