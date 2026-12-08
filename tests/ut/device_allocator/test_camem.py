@@ -363,11 +363,8 @@ class TestCaMem(PytestBase):
         CaMemAllocator._release_cpu_backup(backup)
         assert unregistered == [backup]
 
-    @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
-    def test_cpu_backup_native_roundtrip(self, _npu_camem_allocator, monkeypatch):
+    def test_cpu_backup_npu_register_and_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
         ops = self._real_ascend_ops
-        if ops is None or not hasattr(ops, "register_pinned_host_mmap"):
-            pytest.skip("CaMem host-register extension is unavailable")
         monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=ops))
 
         # Arbitrary, non-page-multiple sizes and an aligned mmap address.
@@ -400,7 +397,31 @@ class TestCaMem(PytestBase):
         allocator._release_cpu_backup(backup)
         data.cpu_backup_tensor = None
 
-    def test_cpu_backup_falls_back_to_pageable_memory(self, monkeypatch):
+    def test_cpu_backup_npu_pageable_fallback_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
+        unregister = Mock()
+        fake_ops = SimpleNamespace(
+            register_pinned_host_mmap=Mock(side_effect=RuntimeError("forced pinning failure")),
+            unregister_pinned_host_mmap=unregister,
+        )
+        monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=fake_ops))
+
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("weights"):
+            tensor = torch.arange(4096, dtype=torch.int64, device="npu")
+
+        allocator.sleep(offload_tags="weights")
+        data = next(data for data in allocator.pointer_to_data.values() if data.tag == "weights")
+        backup = data.cpu_backup_tensor
+        assert backup is not None
+        assert backup.nbytes == data.handle[1]
+        assert not getattr(backup, camem_module._PINNED_HOST_BACKUP_ATTR, False)
+
+        allocator.wake_up()
+        assert torch.equal(tensor, torch.arange(4096, dtype=torch.int64, device="npu"))
+        unregister.assert_not_called()
+        data.cpu_backup_tensor = None
+
+    def test_cpu_backup_mock_registration_failure_uses_pageable_memory(self, monkeypatch):
         unregistered = []
         ops = SimpleNamespace(
             register_pinned_host_mmap=Mock(side_effect=RuntimeError("pinning unsupported")),
@@ -417,7 +438,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_offload_reuses_cpu_backup_and_releases_it(self, mock_memcpy, mock_unmap, monkeypatch):
+    def test_cpu_backup_reused_on_second_offload_and_released_on_discard(self, mock_memcpy, mock_unmap, monkeypatch):
         unregistered = []
         ops = SimpleNamespace(
             register_pinned_host_mmap=Mock(),
@@ -444,7 +465,7 @@ class TestCaMem(PytestBase):
         assert unregistered == [backup]
 
     @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
-    def test_free_callback_releases_cpu_backup(self, _mock_sync, monkeypatch):
+    def test_python_free_callback_releases_cpu_backup(self, _mock_sync, monkeypatch):
         released = []
         monkeypatch.setattr(CaMemAllocator, "_release_cpu_backup", staticmethod(released.append))
 
