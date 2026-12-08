@@ -81,7 +81,8 @@ def test_fast_metadata_refreshes_captured_buffer(heads, explicit_used):
         (8, 12, 1, None, True, "dcp_fast_flash_mla_meta"),
         (1, 12, 1, None, True, None),
         (8, 12, 2, None, True, None),
-        (8, 12, 1, object(), True, None),
+        (8, 12, 1, SimpleNamespace(kv_connector="Other"), True, None),
+        (8, 12, 1, SimpleNamespace(kv_connector="MooncakeConnectorV2"), True, "dcp_fast_flash_mla_meta"),
         (1, 96, 1, None, False, None),
     ],
 )

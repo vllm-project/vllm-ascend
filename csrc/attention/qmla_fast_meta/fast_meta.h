@@ -11,4 +11,5 @@ extern "C" void launch_qmla_fast_meta(
     uint32_t requests,
     uint32_t heads,
     uint32_t cores,
-    uint32_t schedCols);
+    uint32_t schedCols,
+    uint32_t sections);

@@ -146,15 +146,25 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
 
 def flashmla_cache_shape(impl, spec, component_shape, nope_dim, rope_dim, vllm_config):
     pages, block_size, heads = component_shape
+    if not getattr(impl, "use_quant_flashmla", False):
+        return (*component_shape, nope_dim + rope_dim)
+    transfer = vllm_config.kv_transfer_config
+    # Both PD endpoints must opt in to the same physical layout for whole-page transfer.
+    if transfer is None:
+        use_nz = impl.num_heads == 96 or (impl.use_dcp and impl.num_heads == 12)
+    else:
+        use_nz = (
+            transfer.kv_connector == "MooncakeConnectorV2"
+            and (transfer.kv_connector_extra_config or {}).get("draft_kv_cache_layout") == "PA_NZ"
+            and impl.num_heads in (12, 96)
+        )
     if (
-        getattr(impl, "use_quant_flashmla", False)
-        and is_950()
+        is_950()
         and spec.is_draft
         and not impl.use_pcp
-        and (impl.num_heads == 96 or (impl.use_dcp and impl.num_heads == 12))
+        and use_nz
         and spec.dtype == torch.float8_e4m3fn
         and (heads, nope_dim, rope_dim, block_size) == (1, 512, 64, 128)
-        and vllm_config.kv_transfer_config is None
     ):
         return pages, heads, (nope_dim + rope_dim) // 32, block_size, 32
     return (*component_shape, nope_dim + rope_dim)
@@ -416,7 +426,8 @@ class QuantFlashMLAImpl:
     @staticmethod
     def select_fast_metadata_op(impl, dcp_size):
         """Admit the validated local draft topologies independently of the attention kernel."""
-        if not is_950() or impl.use_pcp or impl.vllm_config.kv_transfer_config is not None:
+        transfer = impl.vllm_config.kv_transfer_config
+        if not is_950() or impl.use_pcp or (transfer is not None and transfer.kv_connector != "MooncakeConnectorV2"):
             return None
         if (dcp_size, impl.num_heads) == (1, 96):
             return getattr(torch.ops._C_ascend, "qmla_fast_meta", None)
@@ -607,6 +618,19 @@ class FlashMLAMetadataBuilder:
             adapter = replace(adapter, fast_metadata_op=adapter.select_fast_metadata_op(impl, self.dcp_size))
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
         self.current_adapter = adapter
+        if (
+            isinstance(adapter, QuantFlashMLAImpl)
+            and adapter.fast_metadata_op is not None
+            and self.dcp_size == 8
+            and self.use_spec_decode
+            and impl.vllm_config.speculative_config.num_speculative_tokens == 3
+        ):
+            grouped_op = getattr(torch.ops._C_ascend, "dcp_grouped_fast_flash_mla_meta", None)
+            if grouped_op is not None:
+                self.current_adapter = replace(adapter, fast_metadata_op=grouped_op)
+                # Grouped history requires the QuantFlashMla partial-output fix (CANN !18548).
+                if impl.vllm_config.additional_config.get("qmla_grouped_dcp_history") is True:
+                    adapter = self.current_adapter
         self.adapters = {True: adapter}
         self._split_window_queries = (
             isinstance(adapter, A3MLAAdapter) and adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE
