@@ -78,8 +78,30 @@ The following table lists additional configuration options available in vLLM Asc
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
+| `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Directory for vLLM-Ascend service log files (`vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`). The file sink is enabled by default; configure its level, rotation, and retention with `ascend_log.file`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
+| `ascend_log`                        | dict | `{}`    | Service file-log behavior. The optional `file` object controls `enabled`, `level`, `enable_prune`, `max_files`, `max_bytes`, and `max_total_bytes`. See <a href="#ascend_log">ascend_log</a>. |
 
 The details of each configuration option are as follows:
+
+<span id="ascend_log"></span>**ascend_log**
+
+Controls the vLLM-Ascend service log file sink. All fields live under the `file` object:
+`--additional-config '{"ascend_log":{"file":{...}}}'`. Files are written to
+`ascend_log_path` as `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`; rotated segments
+use a `_NNN` suffix. Keep `ascend_log_path` on local disk, and disable the sink
+before any file is created with `{"file":{"enabled":false}}`.
+
+| Name | Type | Default | Description                                                                                                                                                                                                                                      |
+| ---- | ---- | ------- |--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `enabled` | bool | `true` | Enable the log file sink.                                                                                                                                                                                                                        |
+| `level` | str or null | `null` | File-only log level such as `"INFO"`. `null` inherits the console level. A more verbose file level does not lower the console handler level.                                                                                                     |
+| `enable_prune` | bool | `false` | Apply rotation retention. When false, rotated segments are kept, and `max_files`/`max_total_bytes` are ignored.                                                                                                                                  |
+| `max_files` | int | `4` | Maximum number of log segments for this process. `0` means unlimited. Applied only when `enable_prune` is true.                                                                                                                                  |
+| `max_bytes` | int | `20971520` (20 MiB) | Size threshold for rotating the current file. A value of `0` makes every write eligible for rotation.                                                                                                                                            |
+| `max_total_bytes` | int | `268435456` (256 MiB) | Directory budget for all `vllm_ascend_*.log` files, including files left by earlier processes. `0` means unlimited. Applied only when `enable_prune` is true. The current file and the newest segment of another live process are never deleted. |
+
+For a complete example and interaction with other output paths, see
+[Unified output directory](unified_output_directory.md#unified-output-directory).
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

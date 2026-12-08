@@ -594,18 +594,25 @@ class RotatingAscendFileHandler(logging.FileHandler):
                 pids.add(pid)
         return {pid for pid in pids if _pid_alive(pid)}
 
-    def _protected_live_paths(self, directory: list[tuple[float, int, str, int]]) -> set[str]:
+    def _protected_live_paths(
+        self,
+        directory: list[tuple[float, int, str, int]],
+        live_pids: set[int],
+    ) -> set[str]:
         """Newest service-log segment of each other live process.
 
-        Older rotated segments of a live process stay eligible for the
-        directory budget. A stack dump is not a segment, so a live process
-        keeps every one of its own.
+        Each PID can own one rotation series, so keeping the highest sequence
+        per series protects exactly the file a live peer may still be writing.
+        Older rotated segments of that process stay eligible for the directory
+        budget. A stack dump is not a segment, so a live process keeps every
+        one of its own.
         """
-        my_pid = os.getpid()
         newest: dict[str, tuple[int, str]] = {}
         protected: set[str] = set()
+        # ``live_pids`` already excludes the current process: its open file is
+        # protected by ``_unlink_closed``, and its older segments stay prunable.
         for _mtime, _size, path, pid in directory:
-            if pid is None or pid == my_pid or not _pid_alive(pid):
+            if pid is None or pid not in live_pids:
                 continue
             abspath = os.path.abspath(path)
             series = _log_series(os.path.basename(path))
@@ -650,8 +657,8 @@ class RotatingAscendFileHandler(logging.FileHandler):
         # peer segment opened inside that call is absent from ``directory``.
         protected: set[str] = set()
         if directory:
-            self._live_active_pids(directory)
-            protected = self._protected_live_paths(directory)
+            live_pids = self._live_active_pids(directory)
+            protected = self._protected_live_paths(directory, live_pids)
         removed: set[str] = set()
         freed = 0
         if self._max_files > 0:
@@ -666,7 +673,7 @@ class RotatingAscendFileHandler(logging.FileHandler):
                     freed += sizes.get(abspath, 0)
         if self._max_total_bytes > 0:
             total = sum(size for _, size, _, _ in directory) - freed
-            for _, size, path, _pid in directory:
+            for _, size, path, _ in directory:
                 if os.path.abspath(path) in protected:
                     continue
                 if total <= self._max_total_bytes:
@@ -723,8 +730,11 @@ def _setup_file_logging(log_dir: str | None = None, file_cfg: dict | FileLogSett
     _file_handler = file_handler
     _file_logging_configured = True
     if settings.level is not None:
-        console_level = _console_threshold(vllm_logger, ascend_logger)
-        if settings.level < console_level:
+        # Lower the logger gates only when the file sink is more verbose than
+        # the active logger level. Console handlers keep their own level, so
+        # this does not make the terminal follow the file sink.
+        current_gate = min(vllm_logger.getEffectiveLevel(), ascend_logger.getEffectiveLevel())
+        if settings.level < current_gate:
             _set_logger_admission(settings.level)
 
 

@@ -499,10 +499,10 @@ class TestLoggerModule(TestBase):
 
         other_pid = 424242
         peer_name = f"vllm_ascend_20000101_000000_{other_pid}_002.log"
+        real_fn = RotatingAscendFileHandler._live_active_pids
         with tempfile.TemporaryDirectory() as tmpdir:
 
             def _live_after_open(self, directory):
-                real_fn = RotatingAscendFileHandler._live_active_pids.__func__
                 live_pids = real_fn(self, directory)
                 with open(os.path.join(self._log_dir, peer_name), "w", encoding="utf-8") as fh:
                     fh.write("z" * 80)
