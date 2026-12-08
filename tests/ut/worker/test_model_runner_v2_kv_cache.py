@@ -196,7 +196,11 @@ def test_dispatch_preserves_sharded_pcp_request_count():
 def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_profiling, has_trackers):
     k, v, conv, ssm, single = [torch.empty(3, 4) for _ in range(5)]
     other = torch.empty(3, 4, device="meta")
-    caches = {"attention": (k, None, v), "mamba": [conv, ssm], "single": single, "other": other}
+    mamba_states = [conv, ssm]
+    if has_trackers and not vllm_version_is("0.34.0"):
+        mamba_states.append(torch.zeros((3, 2), dtype=torch.int32))
+    caches = {"attention": (k, None, v), "mamba": mamba_states, "single": single, "other": other}
+    expected_runner_cache_ids = [id(tensor) for tensor in (k, v, *mamba_states, single)]
     runner = MagicMock()
     runner.device = torch.device("cpu")
     runner.is_encoder_decoder = False
@@ -208,8 +212,8 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     # the test exercises the KV-connector path only (main-only branch).
     runner.vllm_config.aux_output_config.enabled = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
-    stale_trackers = [torch.empty(3, dtype=torch.int32)]
-    runner.replayssm_block_copy_tensors = stale_trackers
+    if vllm_version_is("0.34.0"):
+        runner.replayssm_block_copy_tensors = [torch.empty(3, dtype=torch.int32)]
     trackers = [torch.zeros(3, dtype=torch.int32), torch.ones(3, dtype=torch.int32)] if has_trackers else []
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
     persistent_tables = MagicMock(name="persistent_block_tables")
@@ -227,7 +231,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         assert resolved_config is runner.kv_cache_config
         assert block_tables is persistent_tables
         assert block_tables is not persistent_tables.input_block_tables
-        assert [id(tensor) for tensor in runner.kv_caches] == [id(tensor) for tensor in (k, v, conv, ssm, single)]
+        assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
         registration_order.append("model_state")
 
     runner.model_state.initialize_kv_cache.side_effect = initialize_model_state
@@ -241,7 +245,10 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         return trackers
 
     tracker_context = patch.object(
-        upstream, "get_replayssm_block_copy_tensors", side_effect=collect_initialized_trackers
+        upstream,
+        "get_replayssm_block_copy_tensors",
+        side_effect=collect_initialized_trackers,
+        create=not vllm_version_is("0.34.0"),
     )
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
@@ -259,10 +266,14 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
-    assert [id(tensor) for tensor in runner.kv_caches] == [id(tensor) for tensor in (k, v, conv, ssm, single)]
-    collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
-    assert runner.replayssm_block_copy_tensors is trackers
-    assert type(runner.replayssm_block_copy_tensors) is list
+    assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
+    if vllm_version_is("0.34.0"):
+        collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
+        assert runner.replayssm_block_copy_tensors is trackers
+        assert type(runner.replayssm_block_copy_tensors) is list
+    else:
+        collect_trackers.assert_not_called()
+        assert "replayssm_block_copy_tensors" not in vars(runner)
     runner._register_sparse_kv_caches.assert_called_once_with(caches)
     runner.model_state.initialize_kv_cache.assert_called_once_with(runner.kv_cache_config, persistent_tables)
     if is_profiling:

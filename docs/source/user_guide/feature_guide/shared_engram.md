@@ -6,8 +6,13 @@ the tables into MemFabric BM host DRAM. Consumers join the BM group and use
 the existing NPU gather/dequantization kernel; only selected BF16 results are
 materialized in HBM. This does not remove model collectives or KV transfer.
 
-The default remains unchanged. Without `shared_engram`, existing
+The default remains unchanged. Without an explicit shared pool, existing
 HBM and host-offload paths retain their normal behavior.
+
+The unified consumer input is
+`--additional-config '{"engram_config":{"cpu_offload":true,"standalone_pool":{"endpoints":["OWNER_ADDRESS:29500"]}}}'`.
+See [Engram configuration](../configuration/additional_config.md#engram_config)
+for storage and pool options. Multiple endpoints select statically sharded owners.
 
 ## Requirements
 
@@ -60,8 +65,7 @@ clients keep the same BM session alive throughout the model lifetime.
 Add these options to each server's otherwise unchanged launch:
 
 ```bash
---engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
---additional-config '{"shared_engram":{"backend":"a3","endpoints":["OWNER_ADDRESS:29500"]}}'
+--additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"endpoints":["OWNER_ADDRESS:29500"]}}}'
 ```
 
 Merge this key into any existing additional configuration; do not replace
@@ -90,7 +94,7 @@ stale generation metadata. Automatic orphan reclamation and transparent owner
 failover are not implemented. Active-graph owner-failure behavior still needs
 hardware validation before production use.
 
-To fall back, restart consumers without `shared_engram`. Budget for
+To fall back, restart consumers without `standalone_pool`. Budget for
 the original per-instance table replicas before doing so. Preserve the owner
 until all shared consumers are gone.
 
@@ -206,8 +210,8 @@ python -m vllm_ascend.shared_engram --backend a3 --model /models/immutable-check
 ```
 
 After both report `POOL_READY`, configure consumers with
-`{"shared_engram":{"backend":"a3","endpoints":["OWNER0:29500","OWNER1:29500"]}}`
-in `--additional-config` alongside the Engram options above. Endpoint order
+`{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"endpoints":["OWNER0:29500","OWNER1:29500"]}}}`
+in `--additional-config`. Endpoint order
 must match shard indices. The consumer validates all owners before importing
 mappings. Every table needs at least one 4,194,304-row chunk per owner. Each
 owner packs its table ranges into one BM object, and model layers share the

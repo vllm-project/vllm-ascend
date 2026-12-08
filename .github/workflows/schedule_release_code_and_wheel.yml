@@ -470,12 +470,17 @@ jobs:
           echo "Staged plain wheels for platform ${PLATFORM}:"
           ls "dist/platforms/${PLATFORM}/"
 
+      - name: Verify A5 wheel contents
+        if: >-
+          matrix.os == 'ubuntu-24.04-arm' && matrix.python-version == '3.12' &&
+          hashFiles('cmake/deepgemm/build.cmake') != ''
+        run: python3 -I -S tools/deepgemm/verify_install.py --wheel dist/platforms/950/*.whl
+
       - name: Archive wheel
         uses: actions/upload-artifact@v7
         with:
           name: vllm-ascend-a5-${{ matrix.os }}-py${{ matrix.python-version }}-wheel
           path: dist/
-
 
   generate_and_upload_variant_index:
     name: generate and upload variant index
