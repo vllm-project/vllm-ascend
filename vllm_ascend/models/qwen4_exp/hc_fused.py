@@ -7,8 +7,8 @@ package provides the stock path. The A3 candidate uses private prepacked NZ
 weights, and both Ascend paths produce final injection weights.
 """
 
+from collections.abc import Callable
 from functools import lru_cache, wraps
-from typing import Callable
 
 import torch
 import torch.nn.functional as F
