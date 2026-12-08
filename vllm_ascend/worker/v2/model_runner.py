@@ -227,9 +227,8 @@ class NPUModelRunner(GPUModelRunner):
                 set_offloader(create_offloader(offload_config))
         if self.use_pp:
             assert self.pp_handler is not None
-            release_lane = vllm_version_is("0.34.0")
             broadcasts: list[NcclBroadcast] = []
-            if release_lane:
+            if vllm_version_is("0.34.0"):
                 old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             else:
                 sampled_broadcast = self.pp_handler.broadcasts["sampled"]
@@ -247,7 +246,7 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if release_lane:
+                if vllm_version_is("0.34.0"):
                     self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
                 else:
                     for channel in broadcasts:

@@ -432,9 +432,8 @@ def rejection_sample(
         else:
             assert draft_vocab_size <= vocab_size
     # vLLM #61152 adds the draft width to each upstream kernel launch.
-    is_release = vllm_version_is("0.34.0")
-    draft_vocab_args = () if is_release else (draft_vocab_size,)
-    draft_temp_kwargs = {} if is_release else {"draft_temp_ptr": draft_temperature}
+    draft_vocab_args = () if vllm_version_is("0.34.0") else (draft_vocab_size,)
+    draft_temp_kwargs = {} if vllm_version_is("0.34.0") else {"draft_temp_ptr": draft_temperature}
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential

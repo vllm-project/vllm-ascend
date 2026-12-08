@@ -339,12 +339,10 @@ def _patched_deepseek_v2_model_init(self, *args, **kwargs):
 DeepseekV2Model.__init__ = _patched_deepseek_v2_model_init
 
 
-_USE_LEGACY_DEEPSEEK_LAYOUT = vllm_version_is("0.34.0")
-
 # Reuse upstream slot bookkeeping; Ascend owns capture and TP gathering.
 # v0.34.0's DeepseekV2Model does not inherit EagleModelMixin yet, so the mixin
 # members have to be copied in place; the native inheritance only landed on main.
-if _USE_LEGACY_DEEPSEEK_LAYOUT:
+if vllm_version_is("0.34.0"):
     for _member in (
         "AUX_HIDDEN_STATE_KEY",
         "_aux_slot_base_cached",
@@ -409,7 +407,7 @@ def _patched_forward(
     inputs_embeds: torch.Tensor | None = None,
 ) -> torch.Tensor | IntermediateTensors:
     pp_group = get_pp_group()
-    track_sequence_parallel = not _USE_LEGACY_DEEPSEEK_LAYOUT and self.use_sequence_parallel_moe
+    track_sequence_parallel = not vllm_version_is("0.34.0") and self.use_sequence_parallel_moe
     hidden_states_are_sp = track_sequence_parallel and not pp_group.is_first_rank
     if pp_group.is_first_rank:
         if inputs_embeds is not None:
