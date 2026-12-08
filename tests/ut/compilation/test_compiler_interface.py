@@ -1,10 +1,12 @@
-"""Tests for static kernel sym_range selection in _configure_backend."""
+"""Tests for compiler configuration and npugraph_ex caching."""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from vllm.config.compilation import CUDAGraphMode
 
 _installed_stub_names: tuple[str, ...] = ()
@@ -29,7 +31,13 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _artifact_signature, _configure_backend  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import (  # noqa: E402
+    AscendCompiler,
+    _artifact_signature,
+    _capture_npugraph_ex_artifact,
+    _configure_backend,
+    _save_npugraph_ex_artifact,
+)
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -154,3 +162,111 @@ def test_artifact_signature_ignores_dynamic_shape_values():
     second = [SimpleNamespace(dtype="torch.float16", shape=(4, 32))]
 
     assert _artifact_signature(first) == _artifact_signature(second)
+
+
+def test_legacy_handle_replays_the_validated_signed_artifact(tmp_path, monkeypatch):
+    inputs = [torch.zeros(1, dtype=torch.float16)]
+    legacy_path = tmp_path / "subgraph_0"
+    legacy_path.write_text("arg0_1, arg1_1 = args", encoding="utf-8")
+    signed_path = tmp_path / f"subgraph_0_{_artifact_signature(inputs)}"
+    signed_code = "arg0_1, = args\n# signed snapshot"
+    signed_path.write_text(signed_code, encoding="utf-8")
+    # Replace the file after the loader reads it but before it replays the code.
+    import regex
+
+    search = regex.search
+
+    def search_then_replace(pattern, code):
+        match = search(pattern, code)
+        signed_path.write_text("arg0_1, arg1_1 = args", encoding="utf-8")
+        return match
+
+    monkeypatch.setattr(regex, "search", search_then_replace)
+    backend = ModuleType("npugraph_ex.npu_fx_compiler")
+    backend._CompiledFxArtifacts = SimpleNamespace
+    backend._CompiledFxGraph = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
+    monkeypatch.setitem(sys.modules, backend.__name__, backend)
+    graph = torch.fx.symbolic_trace(lambda x: (x,))
+
+    compiled = AscendCompiler.load(None, (legacy_path.name, str(legacy_path)), graph, inputs, 0, None)
+
+    assert compiled() == signed_code
+
+
+@pytest.fixture
+def aot_module():
+    module = ModuleType("test_npugraph_ex_compiler")
+
+    def aot_module_simplified(graph, inputs, fw_compiler=None, *, inference_compiler=None):
+        compiler = inference_compiler or fw_compiler
+        return compiler(graph, inputs)
+
+    module.__dict__["aot_module_simplified"] = aot_module_simplified
+    return module
+
+
+def test_cache_saves_outer_result_when_auxiliary_inputs_match(aot_module, tmp_path):
+    inputs = [torch.zeros(1, dtype=torch.float16), 1]
+    outer = SimpleNamespace(get_code=lambda: "outer code")
+    auxiliary = SimpleNamespace(get_code=lambda: "auxiliary code")
+
+    def compile_outer(graph, inputs):
+        compiled = aot_module.aot_module_simplified(object(), inputs, inference_compiler=lambda *args: auxiliary)
+        assert compiled is auxiliary
+        return outer
+
+    with _capture_npugraph_ex_artifact(aot_module, cache_enabled=True) as captured:
+        compiled = aot_module.aot_module_simplified(object(), inputs, inference_compiler=compile_outer)
+
+    assert compiled is outer
+    assert captured == [outer]
+    cache_path = tmp_path / "outer"
+    assert _save_npugraph_ex_artifact(str(cache_path), captured[0])
+    assert cache_path.read_text(encoding="utf-8") == "outer code"
+
+
+def test_failed_compilation_restores_aot_before_next_cache_write(aot_module, tmp_path):
+    original_aot = aot_module.aot_module_simplified
+
+    with (
+        pytest.raises(RuntimeError, match="backend failed"),
+        _capture_npugraph_ex_artifact(aot_module, cache_enabled=True),
+    ):
+        aot_module.aot_module_simplified(object(), [], inference_compiler=lambda *args: object())
+        raise RuntimeError("backend failed")
+
+    assert aot_module.aot_module_simplified is original_aot
+    with _capture_npugraph_ex_artifact(aot_module, cache_enabled=True) as captured:
+        aot_module.aot_module_simplified(
+            object(), [], inference_compiler=lambda *args: SimpleNamespace(get_code=lambda: "next graph")
+        )
+    assert _save_npugraph_ex_artifact(str(tmp_path / "next"), captured[0])
+    assert (tmp_path / "next").read_text(encoding="utf-8") == "next graph"
+
+
+def test_concurrent_compile_cannot_supply_another_contexts_artifact(aot_module):
+    outer = object()
+    other = object()
+    original_aot = aot_module.aot_module_simplified
+
+    def compile_other():
+        with _capture_npugraph_ex_artifact(aot_module, cache_enabled=True) as captured:
+            compiled = aot_module.aot_module_simplified(object(), [], inference_compiler=lambda *args: other)
+        return compiled, captured
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        _capture_npugraph_ex_artifact(aot_module, cache_enabled=True) as captured,
+    ):
+        assert executor.submit(compile_other).result(timeout=5) == (other, [])
+        aot_module.aot_module_simplified(object(), [], inference_compiler=lambda *args: outer)
+    assert captured == [outer]
+    assert aot_module.aot_module_simplified is original_aot
+
+
+def test_cache_capture_rejects_multiple_top_level_aot_calls(aot_module):
+    with _capture_npugraph_ex_artifact(aot_module, cache_enabled=True) as captured:
+        for _ in range(2):
+            aot_module.aot_module_simplified(object(), [], inference_compiler=lambda *args: object())
+
+    assert not captured

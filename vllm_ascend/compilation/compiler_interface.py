@@ -19,11 +19,15 @@ import copy
 import functools
 import hashlib
 import os
-import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from types import ModuleType
 from typing import Any, cast
 
+import regex as re
 import torch
 import torch.fx as fx
 import torch_npu
@@ -41,6 +45,11 @@ from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
+# Temporarily replacing the backend's AOT entry point is process-wide. Allow
+# one replacement at a time, and collect results only in its compilation context.
+_NPUGRAPH_EX_PATCH_LOCK = Lock()
+_NPUGRAPH_EX_COMPILE_CONTEXT: ContextVar[object | None] = ContextVar("npugraph_ex_compile", default=None)
+
 
 def _artifact_signature(example_inputs: list[Any]) -> str:
     """Fingerprint the stable input contract used to identify a cached artifact."""
@@ -50,6 +59,97 @@ def _artifact_signature(example_inputs: list[Any]) -> str:
         input_types.append(str(dtype) if dtype is not None else type(value).__qualname__)
     contract = f"{len(example_inputs)}:{','.join(input_types)}"
     return hashlib.sha256(contract.encode("utf-8")).hexdigest()[:16]
+
+
+@contextmanager
+def _capture_npugraph_ex_artifact(nfx: ModuleType, cache_enabled: bool) -> Iterator[list[Any]]:
+    """Collect stage compiler results from one top-level AOT call."""
+    captured: list[Any] = []
+    owner = object()
+    token = _NPUGRAPH_EX_COMPILE_CONTEXT.set(owner)
+    lock_acquired = False
+    try:
+        # A compile in progress should never block another compile or share its
+        # cache capture. Older backends without this entry point still compile.
+        lock_acquired = cache_enabled and _NPUGRAPH_EX_PATCH_LOCK.acquire(blocking=False)
+        if not lock_acquired:
+            yield captured
+            return
+        original_aot = nfx.__dict__.get("aot_module_simplified")
+        if not callable(original_aot):
+            yield captured
+            return
+
+        aot_calls = 0
+        inside_aot = False
+
+        def capture(compiler: Callable) -> Callable:
+            @functools.wraps(compiler)
+            def wrapped(*args, **kwargs):
+                compiled = compiler(*args, **kwargs)
+                if inside_aot and _NPUGRAPH_EX_COMPILE_CONTEXT.get() is owner:
+                    captured.append(compiled)
+                return compiled
+
+            return wrapped
+
+        @functools.wraps(original_aot)
+        def collect_artifact(*args, **kwargs):
+            nonlocal aot_calls, inside_aot
+            if _NPUGRAPH_EX_COMPILE_CONTEXT.get() is not owner or inside_aot:
+                return original_aot(*args, **kwargs)
+
+            aot_calls += 1
+            # The outer AOT stage returns the compiled subgraph. Auxiliary
+            # compilation inside that stage cannot choose the cache artifact.
+            for stage in ("fw_compiler", "inference_compiler"):
+                compiler = kwargs.get(stage)
+                if callable(compiler):
+                    kwargs[stage] = capture(compiler)
+            inside_aot = True
+            try:
+                return original_aot(*args, **kwargs)
+            finally:
+                inside_aot = False
+
+        try:
+            nfx.__dict__["aot_module_simplified"] = collect_artifact
+            yield captured
+        finally:
+            nfx.__dict__["aot_module_simplified"] = original_aot
+            if aot_calls != 1:
+                captured.clear()
+    finally:
+        _NPUGRAPH_EX_COMPILE_CONTEXT.reset(token)
+        if lock_acquired:
+            _NPUGRAPH_EX_PATCH_LOCK.release()
+
+
+def _save_npugraph_ex_artifact(cache_path: str, compiled_graph: Any) -> bool:
+    get_code = getattr(compiled_graph, "get_code", None)
+    py_code = get_code() if callable(get_code) else None
+    if not isinstance(py_code, str) or not py_code:
+        return False
+    # Raw generated code cannot replay process-local Triton kernel indices.
+    if "triton_kernel_wrapper" in py_code:
+        logger.info("Skipping npugraph_ex cache for graph containing Triton kernels: %s", cache_path)
+        return False
+
+    cache_dir = os.path.dirname(cache_path)
+    os.makedirs(cache_dir, exist_ok=True)
+    temp_path = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_dir, delete=False) as cache_file:
+            temp_path = cache_file.name
+            cache_file.write(py_code)
+        os.replace(temp_path, cache_path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                os.unlink(temp_path)
+    logger.info("Saved compiled graph to cache: %s", cache_path)
+    return True
 
 
 @contextmanager
@@ -204,52 +304,16 @@ def npugraph_ex_compile(
         )
         import npugraph_ex.npu_fx_compiler as nfx
 
-        _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
-        outer_signature = _artifact_signature(example_inputs)
+        with _capture_npugraph_ex_artifact(nfx, cache_enabled=cache_path is not None) as captured:
+            backend = nge.get_npu_backend(compiler_config=config)
+            # torch.compile requires the output of the fx graph to be a tuple.
+            if not graph_returns_tuple(graph):
+                compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+            else:
+                compiled_fn = backend(graph, example_inputs)
 
-        def patched_get_compiled_gm(self, graph, example_inputs):
-            compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
-            inner_signature = _artifact_signature(example_inputs)
-            if cache_path and inner_signature != outer_signature:
-                # npugraph_ex may compile auxiliary graphs while building this
-                # subgraph. Their code does not belong to this cache entry and
-                # must not overwrite it; the Triton check below cannot catch
-                # them because auxiliary code carries no Triton marker.
-                logger.info(
-                    "Skipping npugraph_ex cache for a different input contract (%s != %s): %s",
-                    inner_signature,
-                    outer_signature,
-                    cache_path,
-                )
-            elif cache_path:
-                py_code = compiled_gm.get_code()
-                if py_code:
-                    # Triton kernel indices (kernel_side_table) are registered in-process
-                    # at compile time and are not serializable across process boundaries.
-                    # Graphs containing triton_kernel_wrapper calls must not be cached,
-                    # because loading the py_code in a new process will hit an
-                    # AssertionError in kernel_side_table.get_kernel().
-                    if "triton_kernel_wrapper" in py_code:
-                        logger.info(
-                            "Skipping npugraph_ex cache for graph containing Triton kernels "
-                            "(kernel_side_table indices are process-local): %s",
-                            cache_path,
-                        )
-                    else:
-                        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-                        with open(cache_path, "w") as f:
-                            f.write(py_code)
-                        logger.info("Saved compiled graph to cache: %s", cache_path)
-            return compiled_gm
-
-        nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
-        backend = nge.get_npu_backend(compiler_config=config)
-        # torch.compile requires the output of the fx graph to be a tuple
-        if not graph_returns_tuple(graph):
-            compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
-        else:
-            compiled_fn = backend(graph, example_inputs)
-        nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
+        if cache_path and (len(captured) != 1 or not _save_npugraph_ex_artifact(cache_path, captured[0])):
+            cache_path = None
         return compiled_fn, (key, cache_path)
     except ImportError:
         import torchair
@@ -346,45 +410,48 @@ class AscendCompiler(CompilerInterface):
 
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
+        # Validate and replay the same snapshot even if another compile
+        # replaces the file while this process is loading it.
+        py_code = None
         if path:
-            legacy_path = path if os.path.basename(path) == key else None
             signed_path = os.path.join(os.path.dirname(path), f"{key}_{_artifact_signature(example_inputs)}")
-            path = legacy_path or signed_path
+            # A cache miss may have written a signed artifact even though the
+            # persistent handle still points at the legacy bare-key path.
+            paths = (signed_path, path) if os.path.basename(path) == key else (signed_path,)
+            for path in paths:
+                try:
+                    with open(path, encoding="utf-8") as cache_file:
+                        py_code = cache_file.read()
+                except FileNotFoundError:
+                    continue
+                except (OSError, UnicodeError) as error:
+                    logger.warning("Failed to read npugraph_ex cache for key %s: %s; recompiling", key, error)
+                break
 
-        # Older cache entries use the bare vLLM key. Keep them usable only when
-        # their generated kernel signature still matches this graph's inputs.
-        if path and os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as cache_file:
-                    cached_code = cache_file.read()
-                signature_match = re.search(r"(arg\d+_1(?:\s*,\s*arg\d+_1)*\s*,?)\s*=\s*args", cached_code)
-                if signature_match is not None:
-                    cached_arity = len(re.findall(r"arg\d+_1", signature_match.group(1)))
-                    if cached_arity != len(example_inputs):
-                        logger.warning(
-                            "npugraph_ex cache entry for key %s has a mismatched kernel signature "
-                            "(cached %d args vs %d graph inputs); dropping it and recompiling",
-                            key,
-                            cached_arity,
-                            len(example_inputs),
-                        )
-                        with suppress(OSError):
-                            os.remove(path)
-                        path = None
-                else:
-                    logger.debug(
-                        "npugraph_ex cache signature pattern not found for key %s; skipping legacy validation",
+        if py_code:
+            signature_match = re.search(r"(arg\d+_1(?:\s*,\s*arg\d+_1)*\s*,?)\s*=\s*args", py_code)
+            if signature_match is None:
+                logger.debug(
+                    "npugraph_ex cache signature pattern not found for key %s; skipping arity validation",
+                    key,
+                )
+            else:
+                cached_arity = len(re.findall(r"arg\d+_1", signature_match.group(1)))
+                if cached_arity != len(example_inputs):
+                    logger.warning(
+                        "npugraph_ex cache entry for key %s has a mismatched kernel signature "
+                        "(cached %d args vs %d graph inputs); ignoring it and recompiling",
                         key,
+                        cached_arity,
+                        len(example_inputs),
                     )
-            except Exception as error:
-                logger.warning("npugraph_ex cache validation failed for key %s: %s; recompiling", key, error)
-                path = None
+                    py_code = None
 
         # Cache file may be absent when the graph was skipped at save time (e.g. it
         # contained Triton kernels whose kernel_side_table indices are process-local
         # and cannot be serialized).  Fall back to a fresh compilation so the Triton
         # kernels are properly registered in the current process.
-        if not path or not os.path.exists(path):
+        if not py_code:
             logger.info(
                 "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
                 key,
@@ -424,8 +491,6 @@ class AscendCompiler(CompilerInterface):
 
         from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
 
-        with open(path) as f:
-            py_code = f.read()
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
         logger.info("Loaded npugraph_ex compilation cache from %s", path)
