@@ -208,6 +208,44 @@ def test_mapping_merge_terminal_and_notification(pair):
     assert not p.get_new_notifs()
 
 
+def test_batch_release_keeps_active_dma_without_repeated_scans(pair, monkeypatch):
+    _, c, runtime, _, _, peer = pair
+    completed = []
+    for _ in range(32):
+        handle = c.post_read([0], peer, [0], b"completed")
+        runtime.engine.complete(handle.native)
+        assert c.check_xfer_state(handle) == "DONE"
+        completed.append(handle)
+    active = c.post_read([1], peer, [1], b"active")
+    polls = []
+    poll = c._poll
+
+    def counted_poll(handle):
+        polls.append(handle)
+        return poll(handle)
+
+    monkeypatch.setattr(c, "_poll", counted_poll)
+    queries = runtime.engine.query_count
+    for handle in completed:
+        c.release_xfer_handle(handle)
+    assert len(polls) <= len(completed)
+    assert runtime.engine.query_count == queries
+    assert len(c._transfers) == 1
+    assert active in c._transfers
+    c.release_xfer_handle(active)
+    assert active in c._transfers
+    assert c.xfer_in_flight(active)
+    c.deregister()
+    assert c.region_in_use()
+    assert runtime.engine.registrations
+    runtime.engine.complete(active.native)
+    c.get_new_notifs()
+    assert not c._transfers
+    c.deregister()
+    assert not c.region_in_use()
+    assert not runtime.engine.registrations
+
+
 def test_failed_consumed_terminal(pair):
     p, c, runtime, _, _, peer = pair
     h = c.post_read([0], peer, [0], b"never")

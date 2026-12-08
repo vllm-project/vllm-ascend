@@ -87,7 +87,7 @@ class HixlDataTransport(DataTransport):
         self._block = block_size_bytes
         self._peers = {}
         self._retired = []
-        self._transfers = []
+        self._transfers = set()
         self._closed = False
         self._retained = False
         self._registered = None
@@ -241,7 +241,7 @@ class HixlDataTransport(DataTransport):
             )
             self._ok(code, "submit READ")
         handle = _Transfer(peer, request, notif_msg, state="PROC" if segments else "DONE")
-        self._transfers.append(handle)
+        self._transfers.add(handle)
         return handle
 
     def _poll(self, handle):
@@ -296,7 +296,11 @@ class HixlDataTransport(DataTransport):
     def release_xfer_handle(self, handle):
         self._enter()
         handle.released = True
-        self._reap()
+        # Release only this request. Full progress and retired-peer cleanup
+        # run in _reap(), including the scheduler's notification polling.
+        self._poll(handle)
+        if handle.state != "PROC":
+            self._transfers.discard(handle)
 
     def xfer_in_flight(self, handle):
         self._enter()
@@ -306,7 +310,7 @@ class HixlDataTransport(DataTransport):
     def _reap(self):
         for handle in self._transfers:
             self._poll(handle)
-        self._transfers = [h for h in self._transfers if not h.released or h.state == "PROC"]
+        self._transfers = {h for h in self._transfers if not h.released or h.state == "PROC"}
         for peer in list(self._retired):
             if not self._busy(peer):
                 self._disconnect_peer(peer)
