@@ -1156,14 +1156,6 @@
 #       Once #65565 is included in all supported vLLM versions, remove this
 #       patch and implement the NPUWorker profiler-validation hook instead.
 #
-# ** File: worker/patch_v2_static_kernel.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Target: CudaGraphManager.capture on vLLM v0.34.0.
-# Why: v0.34.0 uses NONE for both warmup and FULL capture. Its factory's warmup
-#      flag lets Ascend call _warmup_for_capture only for the eager forward.
-# Related PR: https://github.com/vllm-project/vllm/pull/70190
-# Remove this adapter once the minimum supported vLLM includes #70190.
-#
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.ParallelConfig._validate_parallel_config`
@@ -1387,3 +1379,18 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** File: worker/patch_linear.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.layers.linear.apply_flattened`
+#    Why:
+#       vLLM #66547 inspects tensor shape before calling the quantization
+#       method. Ascend's PreparedLinearInput and quantized tuples carry data
+#       and scales with a layout selected by that method.
+#    How:
+#       Pass either form directly to the original quantization call.
+#       Other inputs use the upstream flattening path.
+#    Related PR: https://github.com/vllm-project/vllm/pull/66547
+#    Future Plan:
+#       Remove this wrapper when the upstream linear API supports opaque,
+#       backend-prepared activations.
