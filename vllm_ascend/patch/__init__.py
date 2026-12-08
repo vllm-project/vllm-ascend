@@ -1477,3 +1477,31 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+# ** File: platform/patch_qwen4_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)
+#   2. `vllm.model_executor.models.config.MODELS_CONFIG_MAP` (`"Qwen4MoeForConditionalGeneration"`)
+#   3. `vllm.config.vllm.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`
+#   4. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
+#   5. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
+#      `ToolParserManager` (`"qwen4"`, backed by `platform/_qwen4_frontend.py`)
+#    Why:
+#       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
+#       `Qwen4MoeForConditionalGeneration`, and native Qwen4 chat/parser rules
+#       while the paired vLLM revisions predate upstream PR #71659.
+#    How:
+#       Apply narrow compatibility registrations via `setdefault` / existence
+#       checks without overriding upstream entries: normalize `qwen4_moe` to
+#       `Qwen4ExpConfig`, register a `Qwen4MoeForConditionalGeneration` verifier
+#       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
+#       to `"qwen4"`, add breakable CUDA graph membership, register
+#       `ple_layer_ids` in `_NGRAM_LAYER_FIELDS`, and lazily register the
+#       `"qwen4"` frontend components backed by `platform/_qwen4_frontend.py`.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/71659
+#    Future Plan:
+#       After all supported vLLM versions include PR #71659, verify each native
+#       coverage item and remove `patch_qwen4_config.py` and
+#       `platform/_qwen4_frontend.py` while retaining Ascend model binding
+#       validation.
+#
