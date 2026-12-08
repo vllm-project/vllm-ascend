@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import subprocess
+import sys
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -280,3 +282,62 @@ def test_qwen4_exp_dflash2_preserves_other_validation_errors(monkeypatch):
 
     with pytest.raises(NotImplementedError, match="PLE/QSA does not support"):
         Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config)
+
+
+def test_qwen4_exp_patch_survives_module_reload():
+    """Re-executing the patch module must not make the wrapper call itself."""
+    script = r"""
+import importlib
+from types import SimpleNamespace
+
+import vllm_ascend.patch.platform.patch_speculative_config as patch_module
+from vllm.model_executor.models.config import (
+    Qwen3_5ForConditionalGenerationConfig,
+    Qwen4ExpForConditionalGenerationConfig,
+)
+
+importlib.reload(patch_module)
+importlib.reload(patch_module)
+
+Qwen3_5ForConditionalGenerationConfig.verify_and_update_config = staticmethod(lambda _: None)
+
+
+def config(draft_architecture):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(hc_count=2, ple_layer_ids=[], indexer_n_heads=None),
+            multimodal_config=None,
+        ),
+        parallel_config=SimpleNamespace(
+            use_sequence_parallel_moe=False,
+            pipeline_parallel_size=1,
+            enable_dbo=False,
+            ubatch_size=1,
+        ),
+        speculative_config=SimpleNamespace(
+            method="dflash",
+            draft_model_config=SimpleNamespace(architectures=[draft_architecture]),
+        ),
+    )
+
+
+# A non-DFlash2 draft must still reach the real upstream validation; a
+# re-import regression would raise RecursionError before that.
+try:
+    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config("DFlashDraftModel"))
+except NotImplementedError as exc:
+    assert "supports only its native MTP" in str(exc), str(exc)
+else:
+    raise AssertionError("non-DFlash2 draft must stay rejected")
+
+Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(config("DFlash2DraftModel"))
+print("RELOAD_OK")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "RELOAD_OK" in result.stdout
