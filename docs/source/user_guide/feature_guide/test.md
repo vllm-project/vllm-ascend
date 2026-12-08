@@ -1,6 +1,6 @@
 # Short Request First Scheduling
 
-## 特性介绍
+## Feature Introduction
 
 Short Request First (SRF) is a prefill scheduling policy for vLLM-Ascend. When
 interactive traffic and long-context requests share one engine, a single long
@@ -10,19 +10,19 @@ batched first, while long prompts are still served afterwards.
 
 The feature mainly improves the serving experience of chat and agent traffic.
 
-### 使用场景
+### Use Cases
 
 - Online chat and agent serving with mixed short and long prompts.
 - Batch jobs that share one vLLM-Ascend instance with interactive traffic.
 - Capacity tests that replay production prompt-length distributions.
 
-## 特性使用
+## Feature Usage
 
-### 环境准备
+### Environment Preparation
 
 Install vLLM-Ascend and make sure that the NPU devices are visible.
 
-### 使用样例
+### Usage Example
 
 Start the server with the feature enabled:
 
@@ -60,7 +60,7 @@ llm = LLM(
 print(llm.generate("Hello, how are you?"))
 ```
 
-## 调优建议
+## Tuning Advice
 
 Keep the default threshold for chat traffic. Raise it when most prompts are
 already short and the queue rarely contains long requests.
@@ -68,7 +68,7 @@ already short and the queue rarely contains long requests.
 The benefit of the policy depends on the prompt-length distribution of the
 workload, so measure time-to-first-token before and after enabling it.
 
-## 常见问题
+## FAQ
 
 If the server fails to start, check whether the additional-config JSON is
 valid.
