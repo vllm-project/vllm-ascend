@@ -1,0 +1,4 @@
+pr: 33
+entries:
+  - category: performance
+    text: HY4 W4A4 prefill on Ascend 950 now fuses clipped SwiGLU activation and FP4 quantization, avoiding separate activation and quantization passes for supported group layouts. Unsupported layouts retain the existing fallback.
