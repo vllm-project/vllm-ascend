@@ -408,8 +408,8 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
     expected_blocks = 3 * (4 // kernel_block_size)
     assert draft_k.shape == (expected_blocks, kernel_block_size, 2, 8)
     assert draft_v.shape == (expected_blocks, kernel_block_size, 2, head_size_v)
-    assert draft_k.is_contiguous() and draft_v.is_contiguous()
-    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k.nbytes
+    assert draft_k.stride(0) == draft_v.stride(0) == 2 * kernel_block_size * (8 + head_size_v)
+    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k[0].nbytes
 
     snapshot = raw.clone()
     for name, parts in caches.items():
@@ -524,11 +524,13 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
         "kvpp",
         "blhnc_non_dense_main",
         "unmigrated_draft_backend",
-        "padded_overlay_draft",
+        "padded_contiguous_draft",
     ],
 )
 def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
+
+    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 
     model_type = scenario if scenario in ("kimi_linear", "glm5_next_text") else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
@@ -549,7 +551,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     }
     if scenario == "unmigrated_draft_backend":
         specs["draft.0"] = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    elif scenario == "padded_overlay_draft":
+    elif scenario == "padded_contiguous_draft":
         specs["draft.0"] = FullAttentionSpec(
             block_size=4,
             num_kv_heads=1,
@@ -563,7 +565,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
             get_attn_backend=lambda name=name, spec=spec: (
                 CacheOnlyAttentionBackend
                 if scenario == "unmigrated_draft_backend" and name == "draft.0"
-                else (AscendAttentionBackend if isinstance(spec, FullAttentionSpec) else AscendSFABackend)
+                else (AscendFlashAttentionBackend if isinstance(spec, FullAttentionSpec) else AscendSFABackend)
             ),
             num_heads=1,
         )
@@ -756,31 +758,36 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
         assert torch.all(scale[:dst_block].view(torch.uint8) == 33)
 
 
-def test_glm_contiguous_gqa_rejects_subclasses_and_hnd():
+def test_glm_contiguous_views_follow_backend_declaration():
     class _DerivedAttentionBackend(AscendAttentionBackend):
-        pass
+        uses_contiguous_cache_components = True
+
+        @classmethod
+        def get_runtime_shapes_and_dtypes(cls, spec, num_blocks, kernel_block_size=None):
+            return AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, num_blocks, kernel_block_size)
 
     runtime = _make_glm_runtime()
     name = "draft.layers.0.self_attn.attn"
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16, is_draft=True)
     config = KVCacheConfig(
-        num_blocks=1,
+        num_blocks=2,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=spec.page_size_bytes,
+                size=2 * spec.page_size_bytes,
                 layers=[name],
                 offset=0,
-                layer_stride=spec.page_size_bytes,
+                layer_stride=2 * spec.page_size_bytes,
                 block_stride=spec.page_size_bytes,
             )
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
     )
     layer = SimpleNamespace(get_attn_backend=lambda: _DerivedAttentionBackend, num_heads=2)
-    with pytest.raises(NotImplementedError, match="does not implement contiguous runtime views"):
-        _allocate_unified(config, runtime, extra_layers={name: layer})
-    with pytest.raises(ValueError, match="HND layout"):
-        _allocate_unified(config, runtime, layout=KVCacheLayout.LBHNC)
+    _, caches = _allocate_unified(config, runtime, extra_layers={name: layer})
+    key, value = caches[name]
+    assert key.shape == value.shape == (2, 4, 2, 8)
+    assert key.is_contiguous() and value.is_contiguous()
+    assert value.data_ptr() == key.data_ptr() + key.nbytes
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():

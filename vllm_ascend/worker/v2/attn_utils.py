@@ -65,11 +65,10 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackend,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -1506,8 +1505,6 @@ def create_kv_cache_runtime_views(
     kernel_block_sizes: Sequence[int],
     shared_layers: Mapping[str, str],
     layout: KVCacheLayout | None = None,
-    *,
-    contiguous_gqa: bool = False,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1520,19 +1517,11 @@ def create_kv_cache_runtime_views(
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
         backend = group.backend
-        is_dense_backend = issubclass(backend, AscendAttentionBackend)
-        uses_contiguous = getattr(backend, "uses_contiguous_cache_components", False) and (
-            contiguous_gqa or not is_dense_backend
-        )
+        uses_contiguous = getattr(backend, "uses_contiguous_cache_components", False)
         is_hidden_state_cache = is_hidden_state_cache_spec(spec)
         is_mxfp = issubclass(backend, AscendC8MXFPAttentionBackend)
         view_order = None
         if uses_contiguous and not is_hidden_state_cache:
-            if is_dense_backend:
-                if backend is not AscendAttentionBackend and not issubclass(backend, AscendFlashAttentionBackend):
-                    raise NotImplementedError(f"{backend.__name__} does not implement contiguous runtime views.")
-                if runtime_layout.layer_view_order == KVCacheLayout.LBHNC.layer_view_order:
-                    raise ValueError("Contiguous GQA runtime views do not support HND layout.")
             # GLM SFA, indexer, and draft GQA kernels consume contiguous NHD planes.
             view_order = KVCacheLayout.LBNHC.layer_view_order
         elif isinstance(spec, AttentionSpec) and not is_hidden_state_cache:
@@ -1583,13 +1572,8 @@ def create_kv_cache_runtime_views(
                     if num_blocks <= 0 or runtime_blocks < num_blocks or runtime_blocks % num_blocks:
                         raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
                     blocks_per_page = runtime_blocks // num_blocks
-                    # Ascend GQA splits the physical page, including padding,
-                    # into equal kernel slots.
-                    page_bytes = (
-                        spec.unpadded_page_size_bytes
-                        if type(spec) is FullAttentionSpec and not is_dense_backend
-                        else spec.page_size_bytes
-                    )
+                    # Split the physical manager page, including padding, into equal kernel slots.
+                    page_bytes = spec.page_size_bytes
                     if block_stride != page_bytes or block_stride % blocks_per_page:
                         raise ValueError(
                             f"Splitting manager pages requires adjacent physical kernel slots. "
@@ -1643,7 +1627,6 @@ def unified_allocate_kv_cache(
     *,
     attn_groups: Sequence[AttentionGroup] | None = None,
     shared_layers: Mapping[str, str] | None = None,
-    contiguous_gqa: bool = False,
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
@@ -1674,16 +1657,16 @@ def unified_allocate_kv_cache(
         kernel_block_sizes,
         shared_layers,
         layout,
-        contiguous_gqa=contiguous_gqa,
     )
     # The same resolved layout must drive dense attention cache reads and writes.
-    if not contiguous_gqa and layout is not None:
+    if layout is not None:
         if attn_layers is None:
             attn_layers = get_layers_from_vllm_config(get_current_vllm_config(), AttentionLayerBase)
         use_bnsd = layout.layer_view_order == KVCacheLayout.LBHNC.layer_view_order
         for name, layer in attn_layers.items():
             if name in caches and isinstance(impl := getattr(layer, "impl", None), AscendAttentionBackendImpl):
-                impl.use_bnsd_kv_cache = use_bnsd
+                backend = layer.get_attn_backend()
+                impl.use_bnsd_kv_cache = use_bnsd and not getattr(backend, "uses_contiguous_cache_components", False)
     return caches
 
 
@@ -1761,7 +1744,6 @@ def allocate_kv_cache_main(
             kernel_block_sizes,
             attn_groups=attn_groups,
             shared_layers=shared_layers,
-            contiguous_gqa=True,
         )
 
     raw_tensors = _allocate_kv_cache(

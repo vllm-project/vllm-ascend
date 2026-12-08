@@ -204,7 +204,10 @@ def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     k_dim, v_dim = spec.head_size, spec.head_size_v
     if spec.tokens_per_state != 1 or spec.num_heads != spec.num_kv_heads:
         raise ValueError("MXFP cache requires one stored state per token and one slot per KV head.")
-    mxfp_packet_section_sizes(spec.num_kv_heads, spec.block_size, k_dim, v_dim)
+    if spec.num_kv_heads <= 0:
+        raise ValueError("MXFP cache requires at least one KV head.")
+    # Hybrid page alignment uses block_size=1 to compute the bytes per token.
+    # PA_NZ block dimensions are checked when constructing runtime views.
     result = replace(
         spec, dtype=torch.float8_e4m3fn, state_content_bytes=k_dim + v_dim + (k_dim + v_dim) // MXFP8_GROUP_SIZE
     )

@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 import torch_npu
@@ -78,9 +78,6 @@ _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
-    # Standard GQA/MHA kernels (PA, FIA, DCP, and all PD connectors) consume
-    # contiguous K and V component planes within each layer's byte slice.
-    uses_contiguous_cache_components: ClassVar[bool] = True
 
     @staticmethod
     def get_name() -> str:
@@ -128,6 +125,13 @@ class AscendAttentionBackend(AttentionBackend):
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         if cls is not AscendAttentionBackend:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
+        if (
+            spec.tokens_per_state != 1
+            or spec.num_head_slots is not None
+            or spec.state_content_bytes is not None
+            or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR)
+        ):
+            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
         block_size = spec.block_size if kernel_block_size is None else kernel_block_size
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
