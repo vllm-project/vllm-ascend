@@ -31,12 +31,15 @@ def _pack_qsa_group_indices_kernel(
     OUTPUT_WIDTH: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
+    # Widen before multiplying by a stride. A strided view can exceed the
+    # signed int32 offset range even when the row and stride each fit in int32.
+    address_row = row.to(tl.int64)
     columns = tl.arange(0, OUTPUT_WIDTH)
     query_position = tl.load(query_positions_ptr + row)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     sequence_length = tl.load(
-        sequence_lengths_ptr + safe_request * stride_sequence_lengths,
+        sequence_lengths_ptr + safe_request.to(tl.int64) * stride_sequence_lengths,
         mask=(request >= 0) & (request < num_requests),
         other=0,
     )
@@ -51,7 +54,7 @@ def _pack_qsa_group_indices_kernel(
     is_group = columns < BLOCK_TOPK
     safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
     group = tl.load(
-        block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
+        block_indices_ptr + address_row * stride_blocks_row + safe_group_column * stride_blocks_column,
         mask=is_group & (columns < complete_groups),
         other=-1,
     )
@@ -64,7 +67,7 @@ def _pack_qsa_group_indices_kernel(
     valid_tail = (~is_group) & (tail_offset >= 0) & (tail_offset < valid_tail_count)
     packed = tl.where(is_group, group, tl.where(valid_tail, tail, -1))
     tl.store(
-        output_ptr + row * stride_output_row + columns * stride_output_column,
+        output_ptr + address_row * stride_output_row + columns * stride_output_column,
         packed,
         mask=(row < rows) & (columns < OUTPUT_WIDTH),
     )
@@ -99,7 +102,7 @@ def _store_qsa_rows_kernel(
     block = safe_slot // PAGE_SIZE
     token = safe_slot % PAGE_SIZE
     values = tl.load(
-        rows_ptr + row * stride_rows_row + dims * stride_rows_dim,
+        rows_ptr + row.to(tl.int64) * stride_rows_row + dims * stride_rows_dim,
         mask=valid & (dims < WIDTH),
         other=0,
     )
@@ -173,7 +176,7 @@ def _compress_qsa_groups_kernel(
     query_row_end = tl.load(query_start_loc_ptr + safe_request + 1, mask=valid_request, other=0)
     chunk_start_position = end_position - (row - query_row_start)
     compressor_state_block = tl.load(
-        compressor_state_table_ptr + safe_request * stride_compressor_state_table_req,
+        compressor_state_table_ptr + safe_request.to(tl.int64) * stride_compressor_state_table_req,
         mask=valid_request,
         other=-1,
     )
@@ -195,7 +198,7 @@ def _compress_qsa_groups_kernel(
         use_raw = position >= chunk_start_position
         raw_row = query_row_start + position - chunk_start_position
         raw_values = tl.load(
-            raw_keys_ptr + raw_row * stride_raw_row + dims * stride_raw_dim,
+            raw_keys_ptr + raw_row.to(tl.int64) * stride_raw_row + dims * stride_raw_dim,
             mask=valid_row
             & use_raw
             & (raw_row >= query_row_start)
@@ -216,7 +219,7 @@ def _compress_qsa_groups_kernel(
 
     if not FUSE_NORM_STORE:
         tl.store(
-            pooled_ptr + row * stride_pooled_row + dims * stride_pooled_dim,
+            pooled_ptr + row.to(tl.int64) * stride_pooled_row + dims * stride_pooled_dim,
             accumulator / COMPRESS_RATIO,
             mask=(row < num_rows) & (dims < HEAD_DIM),
         )
@@ -227,7 +230,9 @@ def _compress_qsa_groups_kernel(
         first_from_raw = first_position >= chunk_start_position
         raw_first_row = query_row_start + first_position - chunk_start_position
         raw_position_values = tl.load(
-            raw_positions_ptr + raw_first_row * stride_raw_positions_row + position_dims * stride_raw_positions_dim,
+            raw_positions_ptr
+            + raw_first_row.to(tl.int64) * stride_raw_positions_row
+            + position_dims * stride_raw_positions_dim,
             mask=valid_row
             & first_from_raw
             & (raw_first_row >= query_row_start)
@@ -297,7 +302,7 @@ def _compress_qsa_groups_kernel(
         tl.store(destination, values, mask=valid_slot & (dims < HEAD_DIM))
     else:
         tl.store(
-            first_positions_ptr + row * stride_positions_row + position_dims * stride_positions_dim,
+            first_positions_ptr + row.to(tl.int64) * stride_positions_row + position_dims * stride_positions_dim,
             position_values,
             mask=(row < num_rows) & (position_dims < 3),
         )
