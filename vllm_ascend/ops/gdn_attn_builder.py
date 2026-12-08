@@ -32,6 +32,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -337,6 +338,7 @@ def _build_non_spec_chunked_prefill_metadata(
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
+    _kda_3in1_enabled: bool = False
 
     def __init__(
         self,
@@ -391,6 +393,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self.non_spec_actual_seq_lengths = torch.empty(
                 (sequence_index_capacity + 1,), dtype=torch.int32, device=device
             )
+
+        self._kda_3in1_enabled = bool(envs_ascend.VLLM_ASCEND_KDA_3IN1_AIV)
 
     def _init_reorder_batch_threshold(
         self,
@@ -743,6 +747,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     num_spec_decodes,
                 )
 
+        kda_3in1_enabled = self._kda_3in1_enabled
+        spec_max_seq_len_per_req = 0
+        non_spec_decode_max_seq_len_per_req = 0
         if spec_sequence_masks is None:
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
                 m,
@@ -759,12 +766,19 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             non_spec_query_start_loc = query_start_loc
             non_spec_query_start_loc_cpu = query_start_loc_cpu
             num_accepted_tokens = None
+            if kda_3in1_enabled and num_decodes > 0 and query_start_loc_cpu.numel() > num_decodes:
+                dec_lens_cpu = query_start_loc_cpu[1 : num_decodes + 1] - query_start_loc_cpu[:num_decodes]
+                non_spec_decode_max_seq_len_per_req = int(dec_lens_cpu.max().item())
         else:
             query_lens = query_start_loc[1:] - query_start_loc[:-1]
             query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
             assert spec_sequence_masks_cpu is not None
             assert spec_sequence_indices is not None
             assert non_spec_sequence_indices is not None
+
+            if kda_3in1_enabled:
+                spec_lens_cpu = query_lens_cpu[spec_sequence_masks_cpu]
+                spec_max_seq_len_per_req = int(spec_lens_cpu.max().item()) if spec_lens_cpu.numel() > 0 else 0
 
             non_spec_query_lens_cpu = query_lens_cpu[~spec_sequence_masks_cpu]
             num_decodes = (non_spec_query_lens_cpu == 1).sum().item()
@@ -967,6 +981,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self._pad_decode_metadata(attn_metadata, graph_request_count)
             non_spec_conv1d_cache_indices = attn_metadata.non_spec_state_indices_tensor
         # Attach once, using the final graph-stable Tensor references.
+        if kda_3in1_enabled:
+            attn_metadata.spec_max_seq_len_per_req = spec_max_seq_len_per_req
+            attn_metadata.non_spec_decode_max_seq_len_per_req = non_spec_decode_max_seq_len_per_req
         self._attach_non_spec_prefill_metadata(
             attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
         )

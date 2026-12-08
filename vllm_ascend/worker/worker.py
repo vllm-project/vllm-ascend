@@ -492,6 +492,10 @@ class NPUWorker(WorkerBase):
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
         init_device_properties_triton()
+        if envs_ascend.VLLM_ASCEND_KDA_3IN1_AIV:
+            from vllm_ascend.models.glm5next.ops.direct_kda_3in1_a3 import preload_direct_kda_3in1_ext
+
+            preload_direct_kda_3in1_ext(device)
 
         return device
 

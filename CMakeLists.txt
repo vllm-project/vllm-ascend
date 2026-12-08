@@ -78,9 +78,23 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
 endif()
 
-# Sparse KV cache offloading is currently supported on Atlas A3 only.
+# Sparse KV cache offloading and GLM-5.3-Flash A3 vector kernels are supported on Atlas A3 only.
 if(SOC_VERSION MATCHES "ascend910_93.*")
   find_package(OpenMP REQUIRED)
+
+  ascendc_library(glm5next_direct_kda_3in1_kernels SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_kda_3in1_a3.cpp
+  )
+  ascendc_compile_definitions(glm5next_direct_kda_3in1_kernels PRIVATE ASCENDC_DUMP=0)
+  ascendc_compile_options(glm5next_direct_kda_3in1_kernels PRIVATE --cce-auto-sync=off)
+  target_link_options(glm5next_direct_kda_3in1_kernels PRIVATE "-Wl,-Bsymbolic")
+  add_custom_target(patch_glm5next_direct_kda_3in1_host_stub
+    COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_ascendc_host_stub.py
+      "${CMAKE_CURRENT_BINARY_DIR}/auto_gen/glm5next_direct_kda_3in1_kernels/host_stub.cpp"
+    DEPENDS glm5next_direct_kda_3in1_kernels_merge_obj "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_ascendc_host_stub.py"
+    COMMENT "Patching generated host_stub.cpp for glm5next_direct_kda_3in1_kernels"
+  )
+  add_dependencies(glm5next_direct_kda_3in1_kernels_host_stub_obj patch_glm5next_direct_kda_3in1_host_stub)
 endif()
 
 include_directories(
@@ -169,13 +183,13 @@ if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950"))
     target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
 endif()
 
-target_link_directories(
-  vllm_ascend_C
-  PRIVATE
+set(VLLM_ASCEND_C_LIB_DIRS
   ${TORCH_LIBRARY_DIRS}
   ${TORCH_NPU_PATH}/lib/
   ${ASCEND_HOME_PATH}/lib64
 )
+
+target_link_directories(vllm_ascend_C PRIVATE ${VLLM_ASCEND_C_LIB_DIRS})
 
 set(VLLM_ASCEND_C_COMMON_LIBS
   ${TORCH_LIBRARIES}
@@ -210,4 +224,16 @@ if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+endif()
+
+if(SOC_VERSION MATCHES "ascend910_93.*")
+  # Register these operators only when the opt-in runtime loads this module.
+  add_library(glm5next_direct_kda_3in1_ops MODULE csrc/glm5next/direct_kda_3in1_binding.cpp)
+  target_compile_definitions(glm5next_direct_kda_3in1_ops PRIVATE VLLM_ASCEND_A3_SOC_VERSION=${SOC_VERSION})
+  target_link_directories(glm5next_direct_kda_3in1_ops PRIVATE ${VLLM_ASCEND_C_LIB_DIRS})
+  target_link_libraries(glm5next_direct_kda_3in1_ops PRIVATE glm5next_direct_kda_3in1_kernels ${VLLM_ASCEND_C_COMMON_LIBS})
+  target_link_options(glm5next_direct_kda_3in1_ops PRIVATE "-Wl,-rpath,$ORIGIN")
+  # setup.py builds the common extension target before installing all libraries.
+  add_dependencies(vllm_ascend_C glm5next_direct_kda_3in1_ops)
+  install(TARGETS glm5next_direct_kda_3in1_ops glm5next_direct_kda_3in1_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()
