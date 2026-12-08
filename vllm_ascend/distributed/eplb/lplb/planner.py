@@ -1436,7 +1436,12 @@ def init_lplb_planner(eplb_config, moe_layers: list) -> LplbPlanner:
 def _is_graph_capturing() -> bool:
     """ACL Graph 捕获检测（§3.4 级 3：P2 仅 eager 路径启用）。"""
     try:
-        return bool(torch.npu.is_current_stream_capturing())
+        res = torch.npu.is_current_stream_capturing()
+        # In CPU-UT processes some test module may replace torch.npu with a
+        # bare MagicMock, whose call returns a truthy Mock and would trip the
+        # gate for the whole suite (collection imports run before any test).
+        # The real implementation returns a Python bool.
+        return isinstance(res, bool) and res
     except Exception:
         return False
 
