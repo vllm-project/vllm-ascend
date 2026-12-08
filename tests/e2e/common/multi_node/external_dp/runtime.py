@@ -17,6 +17,7 @@ from tests.e2e.common.kv_pool.config import (
     MooncakeKVPoolConfig,
 )
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
+    PROXY_BACKEND_MOTOR,
     ROUTING_DISAGGREGATED_PREFILL,
     ExternalDPConfig,
     NodeTemplate,
@@ -38,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 SERVER_READY_TIMEOUT_SECONDS = 3600
 KV_POOL_READY_TIMEOUT_SECONDS = 300
+MOTOR_READY_MESSAGE = "Coordinator ready with"
+PROXY_READY_POLL_SECONDS = 1
 MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO = 0.9
 MOONCAKE_EVICTION_RATIO = 0.1
 MOONCAKE_DEFAULT_KV_LEASE_TTL = 11000
@@ -543,8 +546,10 @@ class ExternalDPProxyLauncher:
         self.config = config
         self.ranks = ranks
         self.current_node_index = current_node_index
-        self.log_root = log_root
         self.pid: int | None = None
+        self.process: subprocess.Popen | None = None
+        self.log_file = log_root / f"node-{current_node_index}" / "proxy.log"
+        self.log_offset = 0
 
     def start(self) -> None:
         if self.current_node_index != self.config.routing.proxy_node_index:
@@ -552,14 +557,39 @@ class ExternalDPProxyLauncher:
             return
 
         cmd = build_proxy_server_cmd(self.config, self.ranks)
-        log_file = self.log_root / f"node-{self.current_node_index}" / "proxy.log"
-        process = start_logged_process(cmd, {}, log_file)
-        self.pid = process.pid
+        envs = {}
+        if self.config.routing.backend == PROXY_BACKEND_MOTOR:
+            motor_log_dir = self.log_file.parent / "motor"
+            motor_log_dir.mkdir(parents=True, exist_ok=True)
+            envs["MOTOR_LOG_PATH"] = str(motor_log_dir)
+            self.log_offset = self.log_file.stat().st_size if self.log_file.exists() else 0
+        self.process = start_logged_process(cmd, envs, self.log_file)
+        self.pid = self.process.pid
         logger.info("External DP proxy launched: %s", proxy_server_health_url(self.config))
 
     def wait_ready(self, timeout: int = 300) -> None:
-        wait_http_ready(proxy_server_health_url(self.config), timeout=timeout)
-        logger.info("External DP proxy ready: %s", proxy_server_health_url(self.config))
+        url = proxy_server_health_url(self.config)
+        if self.config.routing.backend == PROXY_BACKEND_MOTOR:
+            self._wait_motor_ready(url, timeout)
+        else:
+            wait_http_ready(url, timeout=timeout)
+        logger.info("External DP proxy ready: %s", url)
+
+    def _wait_motor_ready(self, url: str, timeout: int) -> None:
+        assert self.process is not None, "Motor must be started before checking readiness"
+        deadline = time.monotonic() + timeout
+        with self.log_file.open(encoding="utf-8", errors="replace") as log:
+            log.seek(self.log_offset)
+            registered = False
+            while time.monotonic() < deadline:
+                return_code = self.process.poll()
+                if return_code is not None:
+                    raise RuntimeError(f"Motor exited with code {return_code}; see {self.log_file}")
+                registered = registered or MOTOR_READY_MESSAGE in log.read()
+                if registered and is_http_ready(url, timeout=PROXY_READY_POLL_SECONDS):
+                    return
+                time.sleep(PROXY_READY_POLL_SECONDS)
+        raise TimeoutError(f"Motor did not register its P/D instances and serve {url}; see {self.log_file}")
 
     def __enter__(self):
         self.start()
@@ -574,6 +604,7 @@ class ExternalDPProxyLauncher:
         logger.info("Stopping external DP proxy pid=%d", self.pid)
         terminate_process_tree(self.pid)
         self.pid = None
+        self.process = None
 
 
 def build_all_server_commands(config: ExternalDPConfig, ranks: list[RankInfo]) -> list[ServerCommand]:
@@ -595,13 +626,27 @@ def build_dist_envs(cur_ip: str, master_ip: str) -> dict[str, str]:
 
 def build_proxy_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo]) -> list[str]:
     routing = config.routing
-    cmd = [sys.executable, routing.proxy_script, "--host", routing.proxy_host, "--port", str(routing.proxy_port)]
 
     if routing.type == ROUTING_DISAGGREGATED_PREFILL:
         prefiller_ranks = [r for r in ranks if r.role == "prefiller" and not r.is_headless]
         decoder_ranks = [r for r in ranks if r.role == "decoder"]
         if not prefiller_ranks or not decoder_ranks:
             raise ValueError("disaggregated_prefill proxy requires prefiller and decoder ranks")
+        listen_args = ["--host", routing.proxy_host, "--port", str(routing.proxy_port)]
+        if routing.backend == PROXY_BACKEND_MOTOR:
+            return [
+                sys.executable,
+                "-m",
+                "coord",
+                *listen_args,
+                "--dispatch-mode",
+                routing.dispatch_mode,
+                "--prefill",
+                _motor_instance_endpoints(prefiller_ranks),
+                "--decode",
+                _motor_instance_endpoints([rank for rank in decoder_ranks if not rank.is_headless]),
+            ]
+        cmd = [sys.executable, routing.proxy_script, *listen_args]
         cmd.extend(["--prefiller-hosts", *[rank.host for rank in prefiller_ranks]])
         cmd.extend(["--prefiller-ports", *[str(rank.port) for rank in prefiller_ranks]])
         cmd.extend(["--decoder-hosts", *[rank.host for rank in decoder_ranks]])
@@ -611,8 +656,19 @@ def build_proxy_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo]) -> l
     raise ValueError(f"Unsupported routing.type: {routing.type}")
 
 
+def _motor_instance_endpoints(ranks: list[RankInfo]) -> str:
+    if not ranks:
+        raise ValueError("A Motor instance requires at least one non-headless HTTP rank")
+    ports_by_host: dict[str, list[int]] = {}
+    for rank in ranks:
+        ports_by_host.setdefault(rank.host, []).append(rank.port)
+    return ";".join(f"{host}:{','.join(map(str, ports))}" for host, ports in ports_by_host.items())
+
+
 def proxy_server_health_url(config: ExternalDPConfig) -> str:
-    return f"http://{config.routing.proxy_host}:{config.routing.proxy_port}/healthcheck"
+    routing = config.routing
+    path = "/v1/models" if routing.backend == PROXY_BACKEND_MOTOR else "/healthcheck"
+    return f"http://{routing.proxy_host}:{routing.proxy_port}{path}"
 
 
 def rank_health_url(rank: RankInfo) -> str:
