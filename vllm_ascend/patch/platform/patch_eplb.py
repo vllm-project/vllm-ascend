@@ -64,6 +64,7 @@ class _AscendAsyncLayerResult:
     transfer_metadata: Any
     consumed_event: Any
     is_last_result: bool
+    reset_epoch: int = 0
 
 
 class _DeferredConsumedEvent:
@@ -513,6 +514,12 @@ def _wrap_async_rebalance(original_rebalance):
         eplb_state = bound.arguments["eplb_state"]
         communicator = model_state.communicator
         _clear_transfer_target(communicator)
+        # Keep the current placement for a model the foreground excluded from
+        # rebalancing. The worker publishes a no-op result for the foreground
+        # to acknowledge on each rank.
+        if getattr(model_state, "_skip_next_rebalance_cycle", False):
+            model_state._skip_next_rebalance_cycle = False
+            return bound.arguments["physical_to_logical_map_cpu"].clone()
         prepared_stats = getattr(model_state, "_policy_load_stats", None)
         eplb_stats = model_state.eplb_stats
         if (
@@ -605,6 +612,34 @@ def _patch_explicit_transfer_execution() -> None:
         _async_worker.transfer_layer = _wrap_async_transfer(original_async_transfer)
 
 
+def _publish_and_wait_layer_result(state, model_state, result, stream, reset_epoch: int) -> bool:
+    if getattr(state, "ft_reset_epoch", 0) != reset_epoch:
+        return False
+    model_state.pending_result = result
+    if getattr(state, "ft_reset_epoch", 0) != reset_epoch:
+        if model_state.pending_result is result:
+            model_state.pending_result = None
+        return False
+    result.consumed_event.wait(stream=stream)
+    if getattr(state, "ft_reset_epoch", 0) != reset_epoch:
+        if model_state.pending_result is result:
+            model_state.pending_result = None
+        return False
+    assert model_state.pending_result is None
+    return True
+
+
+def _sync_continue_migration(state, model_state, eplb_cpu_group, reset_epoch: int) -> bool:
+    same_epoch = getattr(state, "ft_reset_epoch", 0) == reset_epoch
+    flag = torch.tensor([int(same_epoch and model_state.rebalanced)], dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
+    if int(flag.item()) != eplb_cpu_group.size():
+        if getattr(state, "ft_reset_epoch", 0) == reset_epoch:
+            model_state.rebalanced = False
+        return False
+    return True
+
+
 def _wrap_async_worker(original_worker):
     worker_signature = signature(original_worker)
     worker_stream_parameter = "stream" if "stream" in worker_signature.parameters else "cuda_stream"
@@ -614,9 +649,13 @@ def _wrap_async_worker(original_worker):
     def _run(state, stream, is_profile):
         rank = _async_worker.get_eplb_group().device_group.rank()
         while state.wait_for_rearrangement(stream):
+            reset_epoch = getattr(state, "ft_reset_epoch", 0)
             eplb_group = _async_worker.get_eplb_group().device_group
             eplb_cpu_group = _async_worker.get_eplb_group().cpu_group
             for model_state in state.model_states.values():
+                if getattr(state, "ft_reset_epoch", 0) != reset_epoch:
+                    _sync_continue_migration(state, model_state, eplb_cpu_group, reset_epoch)
+                    continue
                 model_state.communicator.set_stream(stream)
                 previous_consumed_event = None
                 with stream if stream is not None else nullcontext():
@@ -626,13 +665,10 @@ def _wrap_async_worker(original_worker):
                     raise ValueError("EPLB planner changed the mapping shape")
                 changed_layers = torch.nonzero((old_mapping != new_mapping).any(dim=1)).flatten().tolist()
                 if not changed_layers:
-                    flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
-                    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-                    if int(flag.item()) != eplb_cpu_group.size():
-                        model_state.rebalanced = False
+                    if not _sync_continue_migration(state, model_state, eplb_cpu_group, reset_epoch):
                         continue
                     consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
+                    result = _AscendAsyncLayerResult(
                         layer_idx=None,
                         new_physical_to_logical_map=None,
                         new_logical_to_physical_map=None,
@@ -640,9 +676,9 @@ def _wrap_async_worker(original_worker):
                         transfer_metadata=None,
                         consumed_event=consumed_event,
                         is_last_result=True,
+                        reset_epoch=reset_epoch,
                     )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
+                    _publish_and_wait_layer_result(state, model_state, result, stream, reset_epoch)
                     continue
 
                 # Pinning may replace the tensor, and the foreground clears the
@@ -654,10 +690,7 @@ def _wrap_async_worker(original_worker):
                 )
 
                 for index, layer_idx in enumerate(changed_layers):
-                    flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
-                    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-                    if int(flag.item()) != eplb_cpu_group.size():
-                        model_state.rebalanced = False
+                    if not _sync_continue_migration(state, model_state, eplb_cpu_group, reset_epoch):
                         break
                     transfer_kwargs = {
                         "old_layer_indices": old_mapping[layer_idx],
@@ -681,7 +714,7 @@ def _wrap_async_worker(original_worker):
                     with gpu_sync_allowed():
                         stream.synchronize()
                     consumed_event = _async_worker.CpuGpuEvent()
-                    model_state.pending_result = _AscendAsyncLayerResult(
+                    result = _AscendAsyncLayerResult(
                         layer_idx=layer_idx,
                         new_physical_to_logical_map=new_mapping[layer_idx],
                         new_logical_to_physical_map=new_logical_map[layer_idx],
@@ -689,9 +722,10 @@ def _wrap_async_worker(original_worker):
                         transfer_metadata=metadata,
                         consumed_event=consumed_event,
                         is_last_result=index == len(changed_layers) - 1,
+                        reset_epoch=reset_epoch,
                     )
-                    consumed_event.wait(stream=stream)
-                    assert model_state.pending_result is None
+                    if not _publish_and_wait_layer_result(state, model_state, result, stream, reset_epoch):
+                        continue
                     if isinstance(communicator, AscendHixlEplbCommunicator):
                         # record() replaces the underlying event. Capture it only
                         # after wait() has observed the foreground acknowledgement.

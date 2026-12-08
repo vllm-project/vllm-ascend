@@ -3,6 +3,9 @@
 
 import json
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -11,7 +14,9 @@ import pytest
 import torch
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
+from vllm.distributed.eplb.policy import DefaultEplbPolicy
 
+from tests.ut.worker.v2.test_eplb_load_collection_phase import _LoadRecordingMoE, _registered_default_policy_model
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -22,6 +27,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbState,
 )
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
+from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -213,7 +219,9 @@ def test_a5_common_table_refreshes_in_place_and_invalidates_only_changed_layout(
     assert model_state._load_mapping_generation == 1
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize(
+    "device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5, AscendDeviceType._310P]
+)
 def test_add_model_snapshots_the_placement_on_every_profile(monkeypatch, device):
     """Every profile needs the snapshot, not only the AllGather one.
 
@@ -243,6 +251,9 @@ def test_add_model_snapshots_the_placement_on_every_profile(monkeypatch, device)
     snapshot = state.model_states["target"]._allgather_physical_map
     torch.testing.assert_close(snapshot, physical)
     assert snapshot is not physical
+    assert hasattr(state.model_states[key], "_load_mapping_generation") == (
+        device in (AscendDeviceType.A2, AscendDeviceType.A3)
+    )
 
 
 def test_first_commit_discards_load_history_on_a_non_allgather_profile():
@@ -320,6 +331,817 @@ def test_async_allgather_refresh_invalidates_history_without_comparing_device_ma
     assert model_state._load_mapping_generation == 1
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+def test_async_mapping_commit_invalidates_default_policy_fresh_load(monkeypatch, device_type):
+    with _registered_default_policy_model(device_type, is_async=True) as registered:
+        controller, model, model_config, upstream_rearrange = registered
+        state = controller.state
+        assert state is not None and state.is_async
+        assert state.policy is DefaultEplbPolicy or isinstance(state.policy, DefaultEplbPolicy)
+        state.expert_rearrangement_step = 0
+        key = hash_config_cached(model_config)
+        model_state = state.model_states[key]
+        assert model_state._load_mapping_generation == 0
+
+        def commit_layer(model_state, ep_rank):
+            assert ep_rank == 0
+            assert model_state.expert_load_window.tolist() == [[[6, 2]], [[5, 3]]]
+            model_state.physical_to_logical_map.copy_(torch.tensor([[1, 0]]))
+            eplb_state.refresh_model_routing_tables(model_state, layer_idx=0)
+            model_state.rebalanced = False
+
+        move_to_workspace = MagicMock(side_effect=commit_layer)
+        ready = MagicMock(return_value=True)
+        monkeypatch.setattr(upstream_eplb_state, "_move_to_workspace", move_to_workspace)
+        monkeypatch.setattr(state, "_all_ranks_result_ready", ready)
+        captured_windows: list[torch.Tensor] = []
+        upstream_rearrange.side_effect = lambda **_: captured_windows.append(model_state.expert_load_window.clone())
+
+        for _ in range(3):
+            controller.prepare_forward(model_config, 8)
+            model(torch.tensor([6, 2]))
+            controller.step(is_dummy=False)
+
+        controller.prepare_forward(model_config, 8)
+        assert state._has_fresh_recorded_load is True
+        assert state._fresh_load_records == {key: (0, 0, 1)}
+        model(torch.tensor([5, 3]))
+        model_state.rebalanced = True
+        controller.step(is_dummy=False)
+
+        move_to_workspace.assert_called_once_with(model_state=model_state, ep_rank=0)
+        ready.assert_called_once_with(model_state)
+        assert model_state._load_mapping_generation == 1
+        assert model_state.expert_load_window.sum().item() == 0
+        assert model_state.rebalanced is False
+        upstream_rearrange.assert_not_called()
+        assert state._has_fresh_recorded_load is False
+        assert state._fresh_load_records is None
+
+        for counts in ([7, 1], [7, 1], [7, 1], [3, 5]):
+            controller.prepare_forward(model_config, 8)
+            model(torch.tensor(counts))
+            controller.step(is_dummy=False)
+
+        upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+        assert len(captured_windows) == 1
+        assert captured_windows[0].tolist() == [[[7, 1]], [[3, 5]]]
+        assert captured_windows[0].sum().item() == 16
+        assert state._has_fresh_recorded_load is False
+        assert state._fresh_load_records is None
+
+
+@pytest.fixture
+def draft_model_config(monkeypatch):
+    monkeypatch.setattr("vllm.config.utils._config_hash_cache", {}, raising=False)
+    return SimpleNamespace(model="draft", compute_hash=lambda: "draft", compile_factors=lambda: {"identity": "draft"})
+
+
+def test_unregistered_model_forward_does_not_open_fresh_load_gate(draft_model_config):
+    with _registered_default_policy_model(AscendDeviceType.A2, is_async=True) as registered:
+        controller, _, target_config, upstream_rearrange = registered
+        controller.prepare_load()
+        assert controller.maybe_register_model(_LoadRecordingMoE(), draft_model_config)
+        state = controller.state
+        assert list(state.model_states) == [hash_config_cached(draft_model_config)]
+        state.expert_rearrangement_step = 2
+
+        for _ in range(2):
+            controller.prepare_forward(target_config, 8)
+            assert state._has_fresh_recorded_load is False
+            assert state._fresh_load_records is None
+            controller.step(is_dummy=False)
+
+        assert state.expert_rearrangement_step == 0
+        assert state._has_fresh_recorded_load is False
+        assert state._fresh_load_records is None
+        upstream_rearrange.assert_not_called()
+
+
+@contextmanager
+def _log_balancedness_every_step(controller):
+    config = controller.parallel_config.eplb_config
+    config.log_balancedness = True
+    config.log_balancedness_interval = 1
+    with patch.object(controller.state, "_sync_load_pass", return_value=[]), patch.object(torch, "Event"):
+        yield
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("draft_step", [0, 2], ids=["overwritten", "oldest-slot"])
+def test_sliding_window_overwrite_invalidates_stale_model_sample(is_async, draft_step, draft_model_config):
+    with _registered_default_policy_model(AscendDeviceType.A2, is_async) as registered:
+        controller, target_model, target_config, upstream_rearrange = registered
+        state = controller.state
+        draft_model = _LoadRecordingMoE()
+        state.add_model(draft_model, draft_model_config, model_name="draft")
+        target_key = hash_config_cached(target_config)
+        draft_key = hash_config_cached(draft_model_config)
+        target, draft = state.model_states[target_key], state.model_states[draft_key]
+        state.expert_rearrangement_step = 0
+        draft_is_fresh = draft_step == 2
+
+        def rearrange(**_):
+            assert state._window_write_seq == 4
+            assert state._fresh_load_records == {target_key: (0, 0, 3), draft_key: (0, 0, draft_step)}
+            assert target.expert_load_window.sum().item() == 16
+            assert draft.expert_load_window.tolist() == (
+                [[[3, 1]], [[0, 0]]] if draft_is_fresh else [[[0, 0]], [[0, 0]]]
+            )
+            if is_async:
+                assert list(state.model_states) == [target_key, draft_key]
+                assert target._skip_next_rebalance_cycle is False
+                assert draft._skip_next_rebalance_cycle is not draft_is_fresh
+            else:
+                assert list(state.model_states) == ([target_key, draft_key] if draft_is_fresh else [target_key])
+
+        upstream_rearrange.side_effect = rearrange
+        with _log_balancedness_every_step(controller):
+            for step in range(4):
+                controller.prepare_forward(target_config, 8)
+                target_model(torch.tensor([6, 2]))
+                if step == draft_step:
+                    state.prepare_forward(draft_model_config, 4)
+                    draft_model(torch.tensor([3, 1]))
+                controller.step(is_dummy=False)
+
+        upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+        assert state._fresh_load_records is None
+
+
+def _idle_dummy_eplb_step(controller, model_config):
+    with controller.idle_dummy_recording(), controller.suppress():
+        controller.prepare_forward(model_config, 8)
+    controller.step(is_dummy=True)
+
+
+def test_idle_dummy_window_overwrite_invalidates_single_model_sample():
+    with _registered_default_policy_model(AscendDeviceType.A2, is_async=True) as registered:
+        controller, model, model_config, upstream_rearrange = registered
+        state = controller.state
+        key = hash_config_cached(model_config)
+        state.expert_rearrangement_step = 0
+        with _log_balancedness_every_step(controller):
+            controller.prepare_forward(model_config, 8)
+            assert state._fresh_load_records == {key: (0, 0, 0)}
+            model(torch.tensor([6, 2]))
+            controller.step(is_dummy=False)
+            assert state.model_states[key].expert_load_window.sum().item() == 8
+
+            for _ in range(3):
+                _idle_dummy_eplb_step(controller, model_config)
+
+        assert state._window_write_seq == 4
+        assert state.model_states[key].expert_load_window.sum().item() == 0
+        assert state._fresh_load_records is None
+        upstream_rearrange.assert_not_called()
+
+
+@pytest.mark.parametrize("first_post_reset_is_dummy", [True, False], ids=["idle-after-reset", "real-after-reset"])
+def test_fault_recovery_reset_invalidates_default_policy_fresh_load(first_post_reset_is_dummy):
+    with _registered_default_policy_model(AscendDeviceType.A2, is_async=True) as registered:
+        controller, model, model_config, upstream_rearrange = registered
+        state = controller.state
+        key = hash_config_cached(model_config)
+        model_state = state.model_states[key]
+        state.expert_rearrangement_step = 2
+        controller.prepare_forward(model_config, 8)
+        model(torch.tensor([6, 2]))
+        controller.step(is_dummy=False)
+        assert state._fresh_load_records == {key: (0, 0, 0)}
+        assert state._has_local_fresh_recorded_load()
+        assert model_state.expert_load_window.sum().item() == 8
+
+        state.ft_reset_epoch += 1
+        model_state.expert_load_pass.zero_()
+        model_state.expert_load_window.zero_()
+        state.expert_rearrangement_step = state.expert_load_window_step = 0
+        model_state.rebalanced = False
+        assert state._window_write_seq == 1
+        assert not state._has_local_fresh_recorded_load()
+        assert state._should_record_value is True
+        assert state.should_record_tensor.item() is True
+
+        if first_post_reset_is_dummy:
+            for _ in range(4):
+                _idle_dummy_eplb_step(controller, model_config)
+            outside_window_loads = ([0, 0], [0, 0])
+        else:
+            controller.prepare_forward(model_config, 40)
+            assert state._should_record_value is False
+            assert state.should_record_tensor.item() is False
+            model(torch.tensor([40, 0]))
+            assert model_state.expert_load_pass.tolist() == [[0, 0]]
+            controller.step(is_dummy=False)
+            outside_window_loads = ([0, 0],)
+        upstream_rearrange.assert_not_called()
+
+        def rearrange(**_):
+            assert state._fresh_load_records == {key: (0, 1, 4 if first_post_reset_is_dummy else 2)}
+            assert model_state.expert_load_window.tolist() == [[[3, 5]], [[1, 7]]]
+            assert model_state.expert_load_window.sum().item() == 16
+
+        upstream_rearrange.side_effect = rearrange
+        for counts in (*outside_window_loads, [3, 5], [1, 7]):
+            controller.prepare_forward(model_config, 8)
+            model(torch.tensor(counts))
+            controller.step(is_dummy=False)
+        upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+
+
+def test_interrupted_cycle_skip_flag_is_cleared_on_next_async_cycle(draft_model_config):
+    with _registered_default_policy_model(AscendDeviceType.A2, is_async=True) as registered:
+        controller, target_model, target_config, upstream_rearrange = registered
+        state = controller.state
+        draft_model = _LoadRecordingMoE()
+        state.add_model(draft_model, draft_model_config, model_name="draft")
+        target, draft = state.model_states.values()
+        draft._skip_next_rebalance_cycle = True
+        state.expert_rearrangement_step = 3
+        controller.prepare_forward(target_config, 8)
+        target_model(torch.tensor([6, 2]))
+        state.prepare_forward(draft_model_config, 4)
+        draft_model(torch.tensor([3, 1]))
+
+        def rearrange(**_):
+            assert target._skip_next_rebalance_cycle is False
+            assert draft._skip_next_rebalance_cycle is False
+            assert target.expert_load_window.sum().item() == 8
+            assert draft.expert_load_window.sum().item() == 4
+
+        upstream_rearrange.side_effect = rearrange
+        controller.step(is_dummy=False)
+        upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+        assert target._skip_next_rebalance_cycle is False
+        assert draft._skip_next_rebalance_cycle is False
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("is_async", [True, False])
+def test_multi_model_default_policy_commit_rebalances_only_surviving_model(device_type, is_async, draft_model_config):
+    with _registered_default_policy_model(device_type, is_async) as registered:
+        controller, _, target_config, upstream_rearrange = registered
+        state = controller.state
+        assert state is not None
+        target_key = hash_config_cached(target_config)
+        state.add_model(_LoadRecordingMoE(), draft_model_config, model_name="draft")
+        draft_key = hash_config_cached(draft_model_config)
+        assert target_key != draft_key
+        target, draft = state.model_states[target_key], state.model_states[draft_key]
+        saved_states = state.model_states
+        saved_draft_load = torch.tensor([[9, 9]])
+        draft.last_expert_load = saved_draft_load
+
+        controller.prepare_forward(target_config, 8)
+        assert state._fresh_load_records == {target_key: (0, 0, 0)}
+        state.prepare_forward(draft_model_config, 4)
+        assert state._fresh_load_records == {target_key: (0, 0, 0), draft_key: (0, 0, 0)}
+        target.expert_load_window[0, 0] = torch.tensor([6, 2])
+        draft.expert_load_window[0, 0] = torch.tensor([3, 1])
+        draft.physical_to_logical_map.copy_(torch.tensor([[1, 0]]))
+        eplb_state.refresh_model_routing_tables(draft, layer_idx=0)
+        assert draft._load_mapping_generation == 1
+        assert draft.expert_load_window.sum().item() == 0
+        assert target._load_mapping_generation == 0
+        assert target.expert_load_window[0, 0].tolist() == [6, 2]
+
+        def rearrange(**_):
+            if is_async:
+                assert state.model_states is saved_states
+                assert draft._skip_next_rebalance_cycle is True
+                draft.last_expert_load = torch.zeros_like(saved_draft_load)
+            else:
+                assert list(state.model_states) == [target_key]
+
+        upstream_rearrange.side_effect = rearrange
+        with patch.object(
+            eplb_state, "refresh_model_routing_tables", wraps=eplb_state.refresh_model_routing_tables
+        ) as refresh:
+            state.rearrange()
+
+        upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+        assert state.model_states is saved_states
+        assert set(state.model_states) == {target_key, draft_key}
+        if is_async:
+            assert draft._skip_next_rebalance_cycle is True
+            assert getattr(target, "_skip_next_rebalance_cycle", False) is False
+            assert draft.last_expert_load is saved_draft_load
+            assert draft.last_expert_load.tolist() == [[9, 9]]
+            refresh.assert_not_called()
+        else:
+            refresh.assert_called_once_with(target)
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("is_async", [True, False])
+def test_multi_model_default_policy_target_forward_does_not_mark_skipped_draft_fresh(
+    device_type, is_async, draft_model_config
+):
+    with _registered_default_policy_model(device_type, is_async) as registered:
+        controller, _, target_config, upstream_rearrange = registered
+        state = controller.state
+        assert state is not None
+        target_key = hash_config_cached(target_config)
+        state.add_model(_LoadRecordingMoE(), draft_model_config, model_name="draft")
+        draft_key = hash_config_cached(draft_model_config)
+        target, draft = state.model_states[target_key], state.model_states[draft_key]
+
+        controller.prepare_forward(target_config, 8)
+        assert state._fresh_load_records == {target_key: (0, 0, 0)}
+        target.expert_load_window[0, 0] = torch.tensor([6, 2])
+        target.physical_to_logical_map.copy_(torch.tensor([[1, 0]]))
+        eplb_state.refresh_model_routing_tables(target, layer_idx=0)
+        assert target._load_mapping_generation == 1
+        assert target.expert_load_window.sum().item() == draft.expert_load_window.sum().item() == 0
+        state.rearrange()
+        upstream_rearrange.assert_not_called()
+
+        controller.prepare_forward(target_config, 8)
+        assert state._fresh_load_records == {target_key: (1, 0, 0)}
+        state.prepare_forward(draft_model_config, 0)
+        assert state._fresh_load_records == {target_key: (1, 0, 0)}
+        with controller.suppress():
+            state.prepare_forward(draft_model_config, 4)
+        assert state._fresh_load_records == {target_key: (1, 0, 0)}
+        with controller.idle_dummy_recording(), controller.suppress():
+            state.prepare_forward(draft_model_config, 4)
+        assert state._fresh_load_records == {target_key: (1, 0, 0)}
+        assert state._suppressed is False
+        target.expert_load_window[0, 0] = torch.tensor([7, 1])
+
+        def rearrange(**_):
+            if is_async:
+                assert draft._skip_next_rebalance_cycle is True
+                assert not getattr(target, "_skip_next_rebalance_cycle", False)
+            else:
+                assert list(state.model_states) == [target_key]
+
+        upstream_rearrange.side_effect = rearrange
+        state.rearrange()
+        upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+        assert list(state.model_states) == [target_key, draft_key]
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+def test_async_rearrange_exception_rolls_back_rebalanced_and_skip_flags(device_type, draft_model_config):
+    with _registered_default_policy_model(device_type, is_async=True) as registered:
+        controller, _, target_config, upstream_rearrange = registered
+        state = controller.state
+        assert state is not None
+        target = state.model_states[hash_config_cached(target_config)]
+        state.add_model(_LoadRecordingMoE(), draft_model_config, model_name="draft")
+        draft = state.model_states[hash_config_cached(draft_model_config)]
+        saved_load = torch.tensor([[9, 9]])
+        draft.last_expert_load = saved_load
+        controller.prepare_forward(target_config, 8)
+        target.expert_load_window[0, 0] = torch.tensor([6, 2])
+
+        def fail_rearrange(**_):
+            assert draft._skip_next_rebalance_cycle is True
+            target.rebalanced = draft.rebalanced = True
+            draft.last_expert_load = torch.zeros_like(saved_load)
+            raise RuntimeError("boom")
+
+        upstream_rearrange.side_effect = fail_rearrange
+        with pytest.raises(RuntimeError, match="boom"):
+            state.rearrange()
+
+        assert target.rebalanced is False
+        assert draft.rebalanced is False
+        assert draft._skip_next_rebalance_cycle is False
+        assert draft.last_expert_load is saved_load
+
+
+@pytest.mark.parametrize("is_busy", [True, False])
+def test_multi_model_stale_keys_agree_across_busy_and_idle_ep_ranks(monkeypatch, is_busy):
+    target_key, draft_key = "target", "draft"
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.model_states = {
+        target_key: SimpleNamespace(_load_mapping_generation=0),
+        draft_key: SimpleNamespace(_load_mapping_generation=1),
+    }
+    state._has_fresh_recorded_load = is_busy
+    state._fresh_load_records = {target_key: (0, 0, 0), draft_key: (0, 0, 0)} if is_busy else None
+    cpu_group = SimpleNamespace(size=lambda: 2)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(cpu_group=cpu_group))
+
+    def reduce_counts(counts, *, group):
+        assert group is cpu_group
+        assert counts.dtype == torch.int32
+        assert counts.device.type == "cpu"
+        assert counts.tolist() == ([1, 0] if is_busy else [0, 0])
+        if not is_busy:
+            counts.add_(torch.tensor([1, 0], dtype=torch.int32))
+
+    all_reduce = MagicMock(side_effect=reduce_counts)
+    monkeypatch.setattr(eplb_state, "all_reduce", all_reduce)
+
+    assert state._stale_model_keys_across_ep() == {draft_key}
+    all_reduce.assert_called_once()
+
+
+class _CpuEplbEvent:
+    def __init__(self):
+        self._recorded = threading.Event()
+
+    def record(self, stream=None):
+        self._recorded.set()
+
+    def wait(self, stream=None):
+        if not self._recorded.wait(timeout=5):
+            raise TimeoutError("EPLB event was not recorded")
+        self._recorded.clear()
+
+
+class _TwoRankReduction:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pending = None
+        self.inputs: list[list[tuple[bool, list]]] = [[], []]
+
+    def size(self):
+        return 2
+
+    def reduce(self, rank, value, async_op):
+        work = _CpuEplbEvent()
+        with self._lock:
+            self.inputs[rank].append((async_op, value.tolist()))
+            if self._pending is None:
+                self._pending = (rank, value, async_op, work)
+            else:
+                peer_rank, peer, peer_async_op, peer_work = self._pending
+                assert peer_rank != rank and peer_async_op == async_op
+                assert peer.shape == value.shape and peer.dtype == value.dtype
+                total = peer + value
+                peer.copy_(total)
+                value.copy_(total)
+                self._pending = None
+                peer_work.record()
+                work.record()
+        if async_op:
+            return work
+        work.wait()
+        return None
+
+
+class _TwoRankEplbGroup:
+    def __init__(self):
+        self.ep_cpu_group = _TwoRankReduction()
+        self.eplb_cpu_group = _TwoRankReduction()
+        self._ep_device_reduction = _TwoRankReduction()
+        self._ep_groups = self._make_rank_groups(self.ep_cpu_group)
+        self._eplb_groups = self._make_rank_groups(self.eplb_cpu_group)
+        self._rank = threading.local()
+
+    @staticmethod
+    def _make_rank_groups(cpu_group):
+        return [
+            SimpleNamespace(
+                cpu_group=cpu_group,
+                device_group=SimpleNamespace(size=lambda: 2, rank=lambda rank=rank: rank),
+                world_size=2,
+                rank_in_group=rank,
+            )
+            for rank in range(2)
+        ]
+
+    def set_rank(self, rank):
+        self._rank.value = rank
+
+    def get_ep_group(self):
+        return self._ep_groups[self._rank.value]
+
+    def get_eplb_group(self):
+        return self._eplb_groups[self._rank.value]
+
+    def all_reduce(self, value, *, group, async_op=False):
+        assert value.device.type == "cpu"
+        if group is self.ep_cpu_group or group is self.eplb_cpu_group:
+            assert value.dtype == torch.int32
+            reduction = group
+        else:
+            assert group is self.get_ep_group().device_group
+            reduction = self._ep_device_reduction
+        return reduction.reduce(self._rank.value, value, async_op)
+
+    def run_on_ranks(self, states, operation):
+        def run(rank, state):
+            self.set_rank(rank)
+            operation(rank, state)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = [executor.submit(run, rank, state) for rank, state in enumerate(states)]
+            for result in results:
+                result.result(timeout=15)
+
+    @contextmanager
+    def install(self, upstream_rearrange):
+        with (
+            patch.object(upstream_eplb_state.EplbState, "rearrange", upstream_rearrange),
+            patch.object(upstream_eplb_state, "get_ep_group", self.get_ep_group),
+            patch.object(upstream_eplb_state, "get_node_count", return_value=1),
+            patch.object(upstream_eplb_state, "all_reduce", self.all_reduce),
+            patch.object(eplb_state, "get_ep_group", self.get_ep_group),
+            patch.object(eplb_state, "all_reduce", self.all_reduce),
+            patch.object(patch_eplb._async_worker, "get_eplb_group", self.get_eplb_group),
+            patch.object(torch.distributed, "all_reduce", self.all_reduce),
+        ):
+            yield
+
+
+@pytest.mark.parametrize("stale_wait_raises", [False, True], ids=["resolved", "failed-collective"])
+def test_pipelined_readiness_ignores_stale_work_and_stale_result_after_fault_reset(stale_wait_raises):
+    group = _TwoRankEplbGroup()
+    states = []
+    for _ in range(2):
+        state = AscendEplbState.__new__(AscendEplbState)
+        state._hixl_session = None
+        state._close_error = None
+        state.async_worker = None
+        state.ft_reset_epoch = 0
+        state.model_states = {"draft": SimpleNamespace(pending_result=_pending_noop_result(0))}
+        states.append(state)
+
+    def poll_not_ready(rank, state):
+        assert not state._all_ranks_result_ready(state.model_states["draft"])
+
+    with (
+        patch.object(eplb_state, "get_ep_group", group.get_ep_group),
+        patch.object(torch.distributed, "all_reduce", group.all_reduce),
+    ):
+        group.run_on_ranks(states, poll_not_ready)
+        stale_waits = []
+        for rank, state in enumerate(states):
+            model_state = state.model_states["draft"]
+            assert model_state._eplb_ready_epoch == 0
+            assert model_state._eplb_ready_flag.item() == 2
+            wait = MagicMock(side_effect=RuntimeError("stale collective") if stale_wait_raises else None)
+            model_state._eplb_ready_work.wait = wait
+            stale_waits.append(wait)
+            state.ft_reset_epoch = 1
+            model_state.pending_result = None
+            if rank == 1:
+                model_state.pending_result = _pending_noop_result(0)
+
+        group.run_on_ranks(states, poll_not_ready)
+        for state, wait in zip(states, stale_waits):
+            model_state = state.model_states["draft"]
+            wait.assert_not_called()
+            assert model_state._eplb_ready_epoch == 1
+            assert model_state._eplb_ready_flag.item() == 0
+            model_state.pending_result = _pending_noop_result(1)
+
+        group.run_on_ranks(states, poll_not_ready)
+
+        def poll_ready(rank, state):
+            model_state = state.model_states["draft"]
+            assert state._all_ranks_result_ready(model_state)
+            assert model_state.pending_result.reset_epoch == 1
+            assert not hasattr(model_state, "_eplb_ready_epoch")
+
+        group.run_on_ranks(states, poll_ready)
+
+    assert group.ep_cpu_group.inputs == [[(True, [1]), (True, [0]), (True, [1])]] * 2
+
+
+def _pending_noop_result(reset_epoch):
+    return patch_eplb._AscendAsyncLayerResult(
+        layer_idx=None,
+        new_physical_to_logical_map=None,
+        new_logical_to_physical_map=None,
+        new_logical_replica_count=None,
+        transfer_metadata=None,
+        consumed_event=MagicMock(),
+        is_last_result=True,
+        reset_epoch=reset_epoch,
+    )
+
+
+def test_drain_async_acknowledges_stale_result_without_finishing_current_cycle():
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.is_async = True
+    state.ft_reset_epoch = 1
+    state.async_worker = None
+    stale_result = _pending_noop_result(0)
+    live_result = _pending_noop_result(1)
+    work = MagicMock(wait=MagicMock(side_effect=RuntimeError("stale collective")))
+    model_state = SimpleNamespace(
+        rebalanced=True,
+        model=SimpleNamespace(num_moe_layers=1),
+        pending_result=stale_result,
+        _eplb_ready_work=work,
+        _eplb_ready_flag=torch.tensor([2]),
+        _eplb_ready_epoch=0,
+    )
+    state.model_states = {"draft": model_state}
+
+    def publish_current_cycle():
+        assert model_state.rebalanced
+        assert model_state.pending_result is None
+        model_state.pending_result = live_result
+
+    stale_result.consumed_event.record.side_effect = publish_current_cycle
+    state.drain_async()
+
+    assert not model_state.rebalanced
+    assert model_state.pending_result is None
+    assert not hasattr(model_state, "_eplb_ready_work")
+    assert not hasattr(model_state, "_eplb_ready_flag")
+    assert not hasattr(model_state, "_eplb_ready_epoch")
+    work.wait.assert_not_called()
+    stale_result.consumed_event.record.assert_called_once_with()
+    live_result.consumed_event.record.assert_called_once_with()
+
+
+@contextmanager
+def _run_cpu_eplb_workers(group, states):
+    worker = patch_eplb._wrap_async_worker(patch_eplb._async_worker.transfer_run_periodically)
+    errors: list[BaseException | None] = [None, None]
+
+    def run(rank, state):
+        group.set_rank(rank)
+        try:
+            worker(state, MagicMock())
+        except BaseException as error:
+            errors[rank] = error
+
+    workers = [threading.Thread(target=run, args=(rank, state), daemon=True) for rank, state in enumerate(states)]
+    for state, thread in zip(states, workers):
+        state.async_worker = thread
+        thread.start()
+    try:
+        yield
+    finally:
+        for state in states:
+            state._stop_async.set()
+        for thread in workers:
+            thread.join(timeout=6)
+        assert not any(thread.is_alive() for thread in workers)
+    for error in errors:
+        if error is not None:
+            raise error
+
+
+def _record_cpu_rank_load(group, ranks, states, drafts, draft_config):
+    for rank, (controller, target_model, target_config, _) in enumerate(ranks):
+        group.set_rank(rank)
+        state = states[rank]
+        state.expert_rearrangement_step = 2
+        if rank == 0:
+            controller.prepare_forward(target_config, 8)
+            state.prepare_forward(draft_config, 4)
+            target_model(torch.tensor([6, 2]))
+            drafts[rank](torch.tensor([3, 1]))
+        else:
+            with controller.idle_dummy_recording(), controller.suppress():
+                controller.prepare_forward(target_config, 8)
+                state.prepare_forward(draft_config, 4)
+        controller.step(is_dummy=rank != 0)
+        assert state._has_fresh_recorded_load is (rank == 0)
+
+
+def _consume_cpu_eplb_results(rank, state, move_to_workspace, draft_is_stale):
+    for model_state in state.model_states.values():
+        deadline = time.monotonic() + 5
+        while not state._all_ranks_result_ready(model_state):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Rank {rank} did not receive {model_state.model_name} EPLB result")
+            time.sleep(0.001)
+        result = model_state.pending_result
+        assert isinstance(result, patch_eplb._AscendAsyncLayerResult)
+        assert result.is_last_result
+        assert result.layer_idx == (None if model_state.model_name == "draft" and draft_is_stale else 0)
+        move_to_workspace(model_state, rank)
+        assert model_state.rebalanced is False
+        assert model_state.pending_result is None
+        assert not model_state._skip_next_rebalance_cycle
+
+
+def test_two_rank_multi_model_async_rebalance_handshake_and_next_cycle(monkeypatch, draft_model_config):
+    upstream_rearrange = upstream_eplb_state.EplbState.rearrange
+    group = _TwoRankEplbGroup()
+    policy_calls: list[list[str]] = [[], []]
+    transfers: list[list[str]] = [[], []]
+
+    def original_rebalance(model_state, eplb_state, physical_to_logical_map_cpu, stream):
+        policy_calls[group.get_eplb_group().rank_in_group].append(model_state.model_name)
+        return physical_to_logical_map_cpu.flip(-1)
+
+    def transfer_layer(*, communicator, ep_group, stream=None, **kwargs):
+        transfers[ep_group.rank()].append(communicator.model_name)
+
+    def original_move(model_state, ep_rank):
+        raise AssertionError("Expected a pending Ascend result")
+
+    monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", _CpuEplbEvent)
+    monkeypatch.setattr(
+        patch_eplb._async_worker, "run_rebalance_experts", patch_eplb._wrap_async_rebalance(original_rebalance)
+    )
+    monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", transfer_layer)
+    monkeypatch.setattr(patch_eplb, "PIN_MEMORY", False)
+    move_from_buffer = MagicMock()
+    monkeypatch.setattr(upstream_eplb_state, "move_from_buffer", move_from_buffer)
+    move_to_workspace = patch_eplb._wrap_move_to_workspace(original_move)
+
+    with (
+        _registered_default_policy_model(AscendDeviceType.A2, is_async=True) as busy,
+        _registered_default_policy_model(AscendDeviceType.A2, is_async=True) as idle,
+        patch.object(
+            upstream_eplb_state,
+            "create_eplb_communicator",
+            side_effect=lambda **_: SimpleNamespace(owned_expert_buffer=None, set_stream=MagicMock()),
+        ),
+    ):
+        ranks = (busy, idle)
+        states, drafts = [], []
+        draft_key = hash_config_cached(draft_model_config)
+        for controller, target_model, target_config, _ in ranks:
+            controller.prepare_load()
+            state = controller.state
+            draft_model = _LoadRecordingMoE()
+            state.add_model(draft_model, draft_model_config, model_name="draft")
+            assert controller.maybe_register_model(target_model, target_config)
+            assert list(state.model_states) == [draft_key, hash_config_cached(target_config)]
+            state.rearrange_event = _CpuEplbEvent()
+            for model_state in state.model_states.values():
+                model_state.communicator.model_name = model_state.model_name
+            states.append(state)
+            drafts.append(draft_model)
+
+        with group.install(upstream_rearrange), _run_cpu_eplb_workers(group, states):
+            for cycle in (1, 2):
+                _record_cpu_rank_load(group, ranks, states, drafts, draft_model_config)
+                if cycle == 1:
+                    for rank, state in enumerate(states):
+                        group.set_rank(rank)
+                        draft = state.model_states[draft_key]
+                        draft.physical_to_logical_map.copy_(torch.tensor([[1, 0]]))
+                        eplb_state.refresh_model_routing_tables(draft, layer_idx=0)
+                        assert draft._load_mapping_generation == 1
+                        assert draft.expert_load_window.sum().item() == 0
+
+                group.run_on_ranks(states, lambda rank, state: state.rearrange())
+                for state in states:
+                    draft, target = state.model_states.values()
+                    assert draft.rebalanced and target.rebalanced
+                    assert target.eplb_stats.global_expert_load_window.sum().item() == 8
+                    assert draft.eplb_stats.global_expert_load_window.sum().item() == (0 if cycle == 1 else 4)
+                    assert target._skip_next_rebalance_cycle is False
+
+                group.run_on_ranks(
+                    states,
+                    lambda rank, state, draft_is_stale=cycle == 1: _consume_cpu_eplb_results(
+                        rank, state, move_to_workspace, draft_is_stale
+                    ),
+                )
+                for state in states:
+                    draft, target = state.model_states.values()
+                    assert draft._load_mapping_generation == target._load_mapping_generation == cycle
+                    expected_map = [[1, 0]] if cycle == 1 else [[0, 1]]
+                    assert (
+                        draft.physical_to_logical_map.tolist()
+                        == target.physical_to_logical_map.tolist()
+                        == expected_map
+                    )
+                expected_models = ["target"] if cycle == 1 else ["target", "draft", "target"]
+                assert policy_calls == transfers == [expected_models, expected_models]
+
+    assert [[value for async_op, value in inputs if not async_op] for inputs in group.ep_cpu_group.inputs] == [
+        [[1], [0, 1], [1], [1, 1]],
+        [[0], [0, 0], [0], [0, 0]],
+    ]
+    assert all(sum(async_op for async_op, _ in inputs) >= 4 for inputs in group.ep_cpu_group.inputs)
+    assert group.eplb_cpu_group.inputs == [[(False, [1])] * 4] * 2
+    assert move_from_buffer.call_count == 6
+
+
+def test_a5_default_policy_multi_model_commit_preserves_baseline_rearrange(draft_model_config):
+    with _registered_default_policy_model(AscendDeviceType.A5, is_async=True) as registered:
+        controller, _, target_config, upstream_rearrange = registered
+        state = controller.state
+        assert state is not None
+        target = state.model_states[hash_config_cached(target_config)]
+        state.add_model(_LoadRecordingMoE(), draft_model_config, model_name="draft")
+        draft = state.model_states[hash_config_cached(draft_model_config)]
+        state.expert_rearrangement_step = 2
+        controller.prepare_forward(target_config, 8)
+        assert state.allgather_record_tensor is not None
+        state.allgather_record_tensor.fill_(1)
+        state.step()
+        assert state._has_fresh_recorded_load is True
+        assert state._fresh_load_records is None
+
+        draft.physical_to_logical_map.copy_(torch.tensor([[1, 0]]))
+        eplb_state.refresh_model_routing_tables(draft, layer_idx=0)
+        assert not hasattr(draft, "_load_mapping_generation")
+        state.rearrange()
+
+        upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+        assert state._fresh_load_records is None
+        assert getattr(target, "_skip_next_rebalance_cycle", False) is False
+        assert getattr(draft, "_skip_next_rebalance_cycle", False) is False
+
+
 def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
     sentinel = object()
     model_states = {"model": object()}
@@ -362,14 +1184,17 @@ def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
     state._close_error = None
     state._suspended = False
     state.is_async = True
-    state.model_states = {"model": object()}
+    state.model_states = {"model": SimpleNamespace(rebalanced=False)}
 
     state.rearrange(rank_mapping={0: 0})
 
     refresh.assert_not_called()
 
 
-def test_from_mapping_refreshes_final_mapping(monkeypatch):
+@pytest.mark.parametrize(
+    "device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5, AscendDeviceType._310P]
+)
+def test_from_mapping_refreshes_final_mapping(monkeypatch, device):
     # from_mapping also snapshots the placement, so the stand-in needs the map.
     model_state = SimpleNamespace(physical_to_logical_map=torch.zeros(1, 4, dtype=torch.int32))
 
@@ -385,6 +1210,7 @@ def test_from_mapping_refreshes_final_mapping(monkeypatch):
         classmethod(upstream_from_mapping),
     )
     monkeypatch.setattr(eplb_state, "refresh_model_routing_tables", refresh)
+    monkeypatch.setattr(eplb_state, "get_current_hardware_profile", lambda: get_hardware_profile(device))
 
     state = AscendEplbState.from_mapping(
         model=object(),
@@ -398,6 +1224,9 @@ def test_from_mapping_refreshes_final_mapping(monkeypatch):
 
     assert isinstance(state, AscendEplbState)
     refresh.assert_called_once_with(model_state)
+    assert getattr(model_state, "_load_mapping_generation", None) == (
+        0 if device in (AscendDeviceType.A2, AscendDeviceType.A3) else None
+    )
 
 
 def test_from_mapping_forwards_release_valid_expert_count(monkeypatch):

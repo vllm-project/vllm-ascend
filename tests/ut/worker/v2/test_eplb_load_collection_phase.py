@@ -2,14 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import unittest
+from contextlib import contextmanager
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch.nn as nn
+from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.policy import DefaultEplbPolicy
 
 from vllm_ascend.ascend_config import EplbConfig
-from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState, AscendEplbState
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 from vllm_ascend.worker.v2.eplb import (
     AscendEPLBController,
@@ -130,7 +136,149 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
                 self.assertIs(state._has_fresh_recorded_load, expected_record)
 
 
+class _LoadRecordingMoE(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.num_moe_layers = self.num_expert_groups = 1
+        self.num_logical_experts = self.num_routed_experts = 2
+        self.num_shared_experts = self.num_redundant_experts = 0
+        self.update_physical_experts_metadata(2, 2)
+        self.layer_state = AscendEplbLayerState()
+        self.moe_layers = [SimpleNamespace(eplb_state=self.layer_state)]
+        self.register_buffer("expert_weight", torch.zeros((2, 1)))
+        self.expert_weights = [[self.expert_weight]]
+
+    def update_physical_experts_metadata(self, num_physical_experts, num_local_physical_experts):
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+
+    def set_eplb_state(self, expert_load_view, logical_to_physical_map, logical_replica_count):
+        self.layer_state.set_layer_state(0, expert_load_view, logical_to_physical_map, logical_replica_count)
+
+    def forward(self, expert_load):
+        record_gate = self.layer_state.should_record_tensor
+        load_view = self.layer_state.expert_load_view
+        assert record_gate is not None and load_view is not None
+        if bool(record_gate.item()):
+            load_view.add_(expert_load)
+
+
+@contextmanager
+def _registered_default_policy_model(device_type, is_async):
+    parallel_config = SimpleNamespace(
+        enable_eplb=True,
+        enable_elastic_ep=False,
+        num_ubatches=1,
+        eplb_config=SimpleNamespace(
+            policy="default",
+            communicator="torch_gloo",
+            log_balancedness=False,
+            use_async=is_async,
+            step_interval=4,
+            window_size=2,
+        ),
+    )
+    model_config = SimpleNamespace(
+        model="target", compute_hash=lambda: "target", compile_factors=lambda: {"identity": "target"}
+    )
+    group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+    ep_group = SimpleNamespace(world_size=1, rank_in_group=0, device_group=group, cpu_group=group)
+    model = _LoadRecordingMoE()
+    with (
+        patch("vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(device_type)),
+        patch("vllm.distributed.eplb.eplb_state.get_ep_group", return_value=ep_group),
+        patch("vllm.distributed.eplb.eplb_state.get_eplb_group", return_value=ep_group),
+        patch("vllm_ascend.distributed.eplb.eplb_state.get_ep_group", return_value=ep_group),
+        patch(
+            "vllm.distributed.eplb.eplb_state.create_eplb_communicator",
+            return_value=SimpleNamespace(owned_expert_buffer=None),
+        ),
+        patch("vllm.distributed.eplb.eplb_state.EplbState.rearrange") as upstream_rearrange,
+    ):
+        controller = AscendEPLBController(parallel_config, torch.device("cpu"))
+        controller.prepare_load()
+        assert controller.maybe_register_model(model, model_config)
+        yield controller, model, model_config, upstream_rearrange
+
+
 class TestAscendEplbFreshLoadGate(unittest.TestCase):
+    def test_default_policy_non_allgather_prepare_forward_enables_rearrange(self):
+        for device_type, is_async in product((AscendDeviceType.A2, AscendDeviceType.A3), (False, True)):
+            with (
+                self.subTest(device_type=device_type, is_async=is_async),
+                _registered_default_policy_model(device_type, is_async) as registered,
+            ):
+                controller, model, model_config, upstream_rearrange = registered
+                state = controller.state
+                model_state = state.model_states[hash_config_cached(model_config)]
+                real_load = torch.tensor([6, 2])
+                remote_load = torch.tensor([4, 4])
+                state.expert_rearrangement_step = 0
+                assert state.is_async is is_async
+                assert state.should_record_tensor.item() is True
+                assert state._should_record_value is None
+
+                for _ in range(2):
+                    controller.prepare_forward(model_config, 8)
+                    assert state.should_record_tensor.item() is False
+                    assert state._should_record_value is False
+                    model(real_load)
+                    controller.step(is_dummy=False)
+                    assert model_state.expert_load_pass.sum().item() == 0
+                    assert model_state.expert_load_window.sum().item() == 0
+
+                assert state.should_record_tensor.item() is True
+                controller.prepare_forward(model_config, 8)
+                assert state._has_fresh_recorded_load is True
+                model(real_load)
+                assert model_state.expert_load_pass[0].tolist() == [6, 2]
+                controller.step(is_dummy=False)
+                assert model_state.expert_load_window[0, 0].tolist() == [6, 2]
+
+                with controller.idle_dummy_recording(), controller.suppress():
+                    controller.prepare_forward(model_config, 8)
+                    model(remote_load)
+                controller.step(is_dummy=True)
+
+                assert model_state.expert_load_window[1, 0].tolist() == [4, 4]
+                assert model_state.expert_load_window.sum().item() == 16
+                upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+                assert state._has_fresh_recorded_load is False
+
+                for _ in range(4):
+                    with controller.idle_dummy_recording(), controller.suppress():
+                        controller.prepare_forward(model_config, 8)
+                        model(remote_load)
+                    controller.step(is_dummy=True)
+                    assert state._has_fresh_recorded_load is False
+
+                assert state.expert_rearrangement_step == 0
+                upstream_rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
+
+    def test_default_policy_non_allgather_idle_dummy_initializes_first_window_step(self):
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
+            with (
+                self.subTest(device_type=device_type),
+                _registered_default_policy_model(device_type, is_async=False) as registered,
+            ):
+                controller, model, model_config, upstream_rearrange = registered
+                state = controller.state
+                model_state = state.model_states[hash_config_cached(model_config)]
+                state.expert_rearrangement_step = 3
+                assert state._should_record_value is None
+
+                with controller.idle_dummy_recording(), controller.suppress():
+                    controller.prepare_forward(model_config, 8)
+                    assert state.should_record_tensor.item() is True
+                    assert state._should_record_value is True
+                    model(torch.tensor([4, 4]))
+                controller.step(is_dummy=True)
+
+                assert model_state.expert_load_window[0, 0].tolist() == [4, 4]
+                assert state.expert_rearrangement_step == 0
+                assert state._has_fresh_recorded_load is False
+                upstream_rearrange.assert_not_called()
+
     @staticmethod
     def _make_state(*, rearrangement_step=1):
         state = object.__new__(AscendEplbState)
