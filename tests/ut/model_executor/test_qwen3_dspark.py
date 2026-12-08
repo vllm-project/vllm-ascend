@@ -69,8 +69,6 @@ class TestQwen3DSparkWeightLoading:
 
     def test_rotates_internal_format_fc_weights_without_inplace_copy(self, monkeypatch) -> None:
         """FRACTAL_NZ projection weights must be re-cast instead of in-place copied."""
-        import sys
-
         model_cls = qwen3_dspark.AscendQwen3DSparkForCausalLM
         model = model_cls.__new__(model_cls)
         nn.Module.__init__(model)
@@ -90,7 +88,7 @@ class TestQwen3DSparkWeightLoading:
             get_npu_format=MagicMock(return_value=29),
             npu_format_cast=MagicMock(side_effect=lambda tensor, fmt: tensor.clone()),
         )
-        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(quarot_utils, "torch_npu", fake_torch_npu)
         with (
             patch.object(quarot_utils, "is_internal_npu_format", return_value=True),
             patch.object(quarot_utils, "get_rotation_path", return_value="quarot.safetensors"),

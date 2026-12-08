@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 
 import torch
+import torch_npu
 from safetensors import safe_open
 from torch import nn
 from vllm.distributed import get_pp_group
@@ -144,8 +145,6 @@ def align_draft_weights(model, projection, vllm_config):
             # In-place copy_ from an ND tensor into a FRACTAL_NZ weight can
             # trigger an unsupported TransData op on CANN; cast the new tensor
             # to the original internal format and rebind weight.data instead.
-            import torch_npu
-
             npu_format = int(torch_npu.get_npu_format(weight))
             weight.data = torch_npu.npu_format_cast(aligned, npu_format)
         else:
