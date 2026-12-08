@@ -111,13 +111,21 @@ class AclGraphSleepWakeupManager:
 
     @staticmethod
     def reset_model_runner_graph_manager(model_runner: Any) -> None:
-        manager = getattr(model_runner, "cudagraph_manager", None)
-        if manager is None:
-            return
-        if hasattr(manager, "graphs"):
-            manager.graphs.clear()
-        if hasattr(manager, "_graphs_captured"):
-            manager._graphs_captured = False
+        managers = [getattr(model_runner, "cudagraph_manager", None)]
+        speculator = getattr(model_runner, "speculator", None)
+        managers.extend(
+            getattr(speculator, name, None) for name in ("prefill_cudagraph_manager", "decode_cudagraph_manager")
+        )
+        for manager in managers:
+            if manager is None:
+                continue
+            if hasattr(manager, "release_graphs"):
+                manager.release_graphs()
+                continue
+            if hasattr(manager, "graphs"):
+                manager.graphs.clear()
+            if hasattr(manager, "_graphs_captured"):
+                manager._graphs_captured = False
 
     def sleep(self) -> None:
         self.clear_all_attention_workspaces()

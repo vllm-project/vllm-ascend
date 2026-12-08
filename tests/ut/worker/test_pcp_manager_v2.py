@@ -2211,6 +2211,10 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
 
     with (
         patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+        patch(
+            "vllm_ascend.compilation.acl_graph.get_tp_group",
+            return_value=SimpleNamespace(device_communicator=None, world_size=1),
+        ),
         patch.object(aclgraph_module, "communicator_switch", nullcontext),
         patch.object(aclgraph_module, "model_capture_wrapper", lambda *_: nullcontext()),
         patch.object(aclgraph_module.CudaGraphManager, "capture", capture_one),

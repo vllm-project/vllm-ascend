@@ -277,6 +277,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.speculator = object()
     manager.is_draft_model_prefill = True
+    manager._draft_graph_groups = {}
     manager.max_num_reqs = 4
     manager.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
     forward_fn = MagicMock()
@@ -307,6 +308,10 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
             "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.CudaGraphManager.capture",
             side_effect=capture_side_effect,
         ),
+        patch(
+            "vllm_ascend.compilation.acl_graph.get_tp_group",
+            return_value=SimpleNamespace(world_size=1, device_communicator=None),
+        ),
     ):
         manager.capture(
             forward_fn, model_state, input_buffers, block_tables, attn_groups, kv_cache_config, pcp_manager=pcp_manager
@@ -331,6 +336,7 @@ def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.speculator = SimpleNamespace(num_speculative_steps=3)
     manager.is_draft_model_prefill = False
+    manager._draft_graph_groups = {}
     manager.max_num_reqs = 3
     # vLLM #53934 turned `dp_size` into a read-only property backed by
     # `vllm_config.parallel_config.data_parallel_size`.
@@ -369,6 +375,10 @@ def test_capture_draft_decode_prepares_inputs_and_runs_forward():
             "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.CudaGraphManager.capture",
             side_effect=capture_side_effect,
         ),
+        patch(
+            "vllm_ascend.compilation.acl_graph.get_tp_group",
+            return_value=SimpleNamespace(world_size=1, device_communicator=None),
+        ),
     ):
         manager.capture(forward_fn, model_state, input_buffers, block_tables, attn_groups, kv_cache_config)
 
@@ -403,6 +413,7 @@ def test_graph_replay_updates_full_graph_params():
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.update_stream = MagicMock()
     manager.is_draft_model_prefill = False
+    manager._draft_graph_groups = {}
     draft_attn_metadatas = [{"draft": object()}]
     speculative_config = object()
     manager.speculator = SimpleNamespace(
@@ -450,6 +461,10 @@ def test_graph_replay_updates_full_graph_params():
         patch(
             "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.update_full_graph_params"
         ) as update_params,
+        patch(
+            "vllm_ascend.compilation.acl_graph.get_tp_group",
+            return_value=SimpleNamespace(world_size=1, device_communicator=None),
+        ),
     ):
         result = manager._graph_replay(
             desc,
@@ -482,6 +497,7 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.update_stream = MagicMock()
     manager.is_draft_model_prefill = is_prefill
+    manager._draft_graph_groups = {}
     desc = MagicMock(num_reqs=2)
     graph = MagicMock()
     resolved_tasks = object()
@@ -510,6 +526,10 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
             "run_fullgraph",
             return_value="result",
         ) as parent_replay,
+        patch(
+            "vllm_ascend.compilation.acl_graph.get_tp_group",
+            return_value=SimpleNamespace(world_size=1, device_communicator=None),
+        ),
     ):
         result = manager._updatable_graph_replay(desc, steps)
 

@@ -2028,9 +2028,10 @@ class TestNPUWorker(TestBase):
     def test_acl_graph_sleep_wakeup_manager_sleep_resets_acl_graph_state(self):
         from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
 
-        model_runner = MagicMock()
+        model_runner = MagicMock(spec=["use_aclgraph", "cudagraph_manager", "speculator"])
         model_runner.use_aclgraph = True
-        graph_manager = MagicMock()
+        model_runner.speculator = None
+        graph_manager = MagicMock(spec=["graphs", "pool", "_graphs_captured"])
         graph_manager.graphs = MagicMock()
         graph_manager.pool = None
         model_runner.cudagraph_manager = graph_manager
