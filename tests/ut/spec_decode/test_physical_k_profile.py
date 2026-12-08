@@ -46,7 +46,8 @@ def record_native(manager, values, batch):
 def single_tp_rank(monkeypatch):
     group = NS(broadcast_object=lambda value, src: value)
     monkeypatch.setattr(native_av, "get_tp_group", lambda: group)
-
+    monkeypatch.setattr("vllm_ascend.worker.v2.spec_decode.av_budget.get_tp_group", lambda: group)
+    monkeypatch.setenv("VLLM_ASCEND_AV_SCORE_TOLERANCE", "0")
 
 
 def make_manager(width=7):
@@ -138,3 +139,16 @@ def test_profile_uses_captured_graph_timings():
             sample.full_cudagraph = False
     manager.set_initial_cost_curves(samples)
     assert manager._physical_k_draft_costs[3] == {1: 10.0}
+
+
+@pytest.mark.parametrize("tolerance,budget,recommended_k", [(0, 3, 4), (0.01, 4, 3)])
+def test_cost_and_confidence_select_physical_k(monkeypatch, tolerance, budget, recommended_k):
+    monkeypatch.setenv("VLLM_ASCEND_AV_SCORE_TOLERANCE", str(tolerance))
+    manager = make_manager(width=4)
+    manager.cost_tables = (np.ones(3), np.array([0.0, 0.5, 0.7, 0.9, 1.0, 1.096]))
+    manager._physical_k_draft_costs = {3: {1: 0.945}, 4: {1: 1.0}}
+    record(manager, 4)
+    record(manager, 4)
+    manager._stale_confidences[manager._stale_idx].np[0] = [0.8, 0.5, 0.5, 0.5]
+    assert get(manager, 4) == (1, recommended_k)
+    assert manager._batch_budget[2] == budget
