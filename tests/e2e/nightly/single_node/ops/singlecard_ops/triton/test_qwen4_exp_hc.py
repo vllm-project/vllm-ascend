@@ -297,7 +297,7 @@ def test_hc_combine_norm_row_wise_matches_legacy_kernel(
 
     for actual_output, legacy_output, expected_output in zip(actual, legacy, (expected_combined, expected_normalized)):
         # Automatic batching may choose different floating-point schedules.
-        assert_dcp_close(actual_output, legacy_output)
+        torch.testing.assert_close(actual_output, legacy_output, rtol=2**-6, atol=2**-6)
         assert_dcp_close(actual_output, expected_output)
         assert_dcp_close(legacy_output, expected_output)
 
