@@ -351,6 +351,12 @@ def test_kv_store_aligns_mamba_cache_for_prefix_caching():
 def test_store_aligns_blocks_without_enabling_hbm_prefix_cache():
     config = _config(connector=SimpleNamespace(kv_connector="AscendStoreConnector"))
     _run(config)
+    assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+    if not vllm_version_is("0.34.0"):
+        from vllm.config import VllmConfig
+
+        # This validator runs after the model config hook in real startup.
+        assert VllmConfig.validate_mamba_block_size(config) is config
     with patch.object(Platform, "update_block_size_for_backend"):
         NPUPlatform.update_block_size_for_backend(config)
     assert get_mamba_cache_mode(config) == "align"
