@@ -160,6 +160,9 @@ estimated_times:
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_step5_ipc.py: 300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_qwen_hccl.py: 1500
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_deepseek_hccl.py: 1200
+  tests/e2e/pull_request/one_card/rlhf/weight_transfer/checkpoint/test_deepseek_v4_direct_reload.py: 600
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_deepseek_v4_hccl.py: 600
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_deepseek_v4_ipc.py: 550
   tests/e2e/pull_request/two_card/test_xlite.py: 840
   tests/e2e/pull_request/two_card/_310p/test_dense_model_310p.py: 230
   tests/e2e/pull_request/two_card/_310p/test_moe_model_310p.py: 250
