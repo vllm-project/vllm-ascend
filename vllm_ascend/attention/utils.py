@@ -46,6 +46,7 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import QSAIndexerMetadataBatch
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
@@ -491,6 +492,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    qsa_indexer_metadata_batch: "QSAIndexerMetadataBatch | None" = None
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":

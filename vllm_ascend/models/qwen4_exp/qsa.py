@@ -31,11 +31,13 @@ from vllm.logger import logger
 # this submodule is imported directly, independently of lazy package exports.
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     get_dtype_size,
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -51,6 +53,10 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
+)
+from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import (
+    QSAIndexerCacheOutput,
+    build_qsa_indexer_metadata,
 )
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
@@ -863,12 +869,92 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 # required before LightningIndexer or the Triton QSA selector consumes them.
 QSAIndexerBackend.uses_descriptor_cache_view = True
 
-# The indexer module selects its Triton metadata builder at import time. The
-# upstream kernel uses CUDA PDL intrinsics, so Ascend uses the Torch path.
+# The generic builder remains available as a reference. Its Triton kernel uses
+# CUDA PDL intrinsics, so use Torch when the Ascend builder falls back to it.
 qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
 
-class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
+class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
+    def build(
+        self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata, fast_build: bool = False
+    ) -> qsa_indexer.QSAIndexerMetadata:
+        common = common_attn_metadata
+        if (
+            not HAS_TRITON
+            or common.query_start_loc.device.type != "npu"
+            or common._token_to_req_indices_cache is not None
+        ):
+            return super().build(common_prefix_len, common, fast_build)
+
+        threshold = self.reorder_batch_threshold
+        assert threshold is not None
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
+            common, decode_threshold=threshold, require_uniform=True
+        )
+        assert num_decodes + num_prefills == common.num_reqs
+        assert num_decode_tokens + num_prefill_tokens == common.num_actual_tokens
+        decode_query_len = 0
+        if num_decodes:
+            decode_lens = common.query_start_loc_cpu[: num_decodes + 1].diff()
+            active_lens = decode_lens[decode_lens > 0]
+            if active_lens.numel():
+                decode_query_len = int(active_lens[0])
+                assert torch.all(active_lens == decode_query_len)
+
+        rows = common.num_actual_tokens
+        ring_size = self.kv_cache_spec.block_size if self.is_circular_buffer else 0
+        slot_mapping = (
+            self.slot_mapping_buffer[:rows] if ring_size or self.compress_ratio != 1 else common.slot_mapping[:rows]
+        )
+        output = QSAIndexerCacheOutput(
+            block_table=common.block_table_tensor,
+            common_slots=common.slot_mapping,
+            token_to_req=self.token_to_req_buffer[:rows],
+            logical_positions=self.logical_positions_buffer[:rows],
+            slot_mapping=slot_mapping,
+            ring_size=ring_size,
+            compress_ratio=self.compress_ratio,
+            storage_block_size=self.storage_block_size,
+        )
+        if rows:
+            num_mapped_tokens = int(common.query_start_loc_cpu[-1])
+            batch = getattr(common, "qsa_indexer_metadata_batch", None)
+            if batch is not None:
+                batch.add(common, num_mapped_tokens, output)
+            else:
+                raw, compressed = (output, None) if ring_size else (None, output)
+                build_qsa_indexer_metadata(common, num_mapped_tokens, raw, compressed)
+
+        # Ascend uses per-request LightningIndexer lengths and computes
+        # compression directly from the coordinates and cache slots.
+        return qsa_indexer.QSAIndexerMetadata(
+            block_table=common.block_table_tensor,
+            slot_mapping=slot_mapping,
+            seq_lens=common.seq_lens,
+            query_start_loc=common.query_start_loc,
+            token_to_req=output.token_to_req,
+            logical_positions=output.logical_positions,
+            visible_blocks=self.visible_blocks_buffer[:0],
+            k_work_metadata=self.k_work_metadata_buffer[:0],
+            num_actual_tokens=rows,
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decode_tokens,
+            num_prefills=num_prefills,
+            num_prefill_tokens=num_prefill_tokens,
+            max_query_len=common.max_query_len,
+            decode_query_len=decode_query_len,
+            max_seq_len=common.max_seq_len,
+            storage_block_size=self.storage_block_size,
+            compress_ratio=self.compress_ratio,
+        )
+
+
+# Both the default side-cache backend and the 512-token compressed backend
+# inherit this builder. Keep their backend identities and page geometry.
+QSAIndexerBackend.get_builder_cls = staticmethod(lambda: AscendQSAStateMetadataBuilder)  # type: ignore[method-assign]
+
+
+class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         # Read metadata addresses the local prefill segments. Write
         # metadata needs separate buffers and the original requests.
@@ -876,7 +962,7 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
         local_config.scheduler_config = copy(vllm_config.scheduler_config)
         local_config.scheduler_config.max_num_seqs *= 2
         super().__init__(kv_cache_spec, layer_names, local_config, device)
-        self.write_builder = QSAIndexerMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
+        self.write_builder = AscendQSAStateMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         context = common_attn_metadata.pcp_context

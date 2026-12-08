@@ -110,6 +110,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     make_qsa_kernel_page_cache,
     make_slab_view,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import QSAIndexerMetadataBatch
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -491,6 +492,7 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     step_metadata_builders: list[tuple[list[str], Any]] = []
+    qsa_indexer_metadata_batch: QSAIndexerMetadataBatch | None = None
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
@@ -610,6 +612,10 @@ def build_attn_metadata(
                     # Replay needs the captured row count. The indexer's CPU
                     # query boundary still marks the end of the live rows.
                     layer_common = layer_common.replace(num_actual_tokens=num_input_tokens)
+            if is_qsa_indexer and query_start_loc_gpu.device.type == "npu":
+                if qsa_indexer_metadata_batch is None:
+                    qsa_indexer_metadata_batch = QSAIndexerMetadataBatch()
+                layer_common = layer_common.replace(qsa_indexer_metadata_batch=qsa_indexer_metadata_batch)
             metadata_variants = [(attn_group.layer_names, layer_common)]
             if is_sfa_builder and draft_layer_names:
                 target_names = [name for name in attn_group.layer_names if name not in draft_layer_names]
@@ -685,6 +691,8 @@ def build_attn_metadata(
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
+    if qsa_indexer_metadata_batch is not None:
+        qsa_indexer_metadata_batch.flush()
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()
