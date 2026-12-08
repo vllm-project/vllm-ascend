@@ -575,9 +575,11 @@ def _ascend_max_memory_usage_bytes_from_groups(
     full_mla_spec = kv_cache_groups[0].kv_cache_spec
     assert isinstance(full_mla_spec, UniformTypeKVCacheSpecs)
     layer_tuple_bytes = sum(_page_sizes(full_mla_spec))
-    # Reuse the planner geometry so admission and pool sizing cannot drift:
-    # bucket slots plus the trailing MTP (draft) slots.
-    _, _, _, _, num_layer_tuples = _get_deepseek_v4_cache_layout(kv_cache_groups)
+    num_layer_tuples = max(
+        _get_max_layers_per_page_size(group.kv_cache_spec)
+        for group in kv_cache_groups
+        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+    )
     return sum(
         num_layer_tuples * group.kv_cache_spec.max_memory_usage_pages(vllm_config) * layer_tuple_bytes
         for group in kv_cache_groups
