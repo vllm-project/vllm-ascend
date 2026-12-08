@@ -283,17 +283,16 @@ def register_triton_kernels() -> None:
     from vllm.triton_utils.dispatcher import register_kernels
 
     overrides = TRITON_KERNEL_OVERRIDES
-    if not vllm_version_is("0.34.0"):
-        # The main sampler's public wrapper otherwise selects a GPU-only
-        # Triton path or a generic fallback before it reaches the NPU override.
-        overrides = {
-            **overrides,
-            "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p": apply_top_k_top_p,
-        }
+    if not vllm_version_is("0.35.0rc0"):
+        # vLLM #66792 only dispatches the inner kernel on CUDA and ROCm.
+        # On the verified main pin Ascend must override the public wrapper.
+        overrides = dict(overrides)
+        del overrides["vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"]
+        overrides["vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"] = apply_top_k_top_p
     register_kernels(overrides)
     logger.info(
         "Registered %d NPU Triton kernel overrides",
-        len(TRITON_KERNEL_OVERRIDES),
+        len(overrides),
     )
 
 
