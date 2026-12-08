@@ -40,6 +40,8 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD r
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 Select the image for your target hardware.
@@ -334,6 +336,7 @@ Before starting:
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
         --host 0.0.0.0 \
@@ -373,6 +376,7 @@ Before starting:
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
         --host 0.0.0.0 \
@@ -544,6 +548,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -702,6 +707,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
     export PYTHONHASHSEED=0
@@ -800,7 +806,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     Run Prefill and Decode in separate terminals. Start the proxy after both APIs are ready. Port 8087 is also used by the colocated example, so stop that service before starting this proxy.
 
-    These commands retain `VLLM_VERSION=0.32.0` from the validated runtime. This variable overrides vLLM version detection; it does not install or upgrade vLLM. Initialize CANN/ATB as described in Section 4.1.
+    Initialize CANN/ATB as described in Section 4.1. Both roles unset `VLLM_VERSION` so vLLM Ascend detects the installed vLLM version.
 
     **Prefill:**
 
@@ -819,7 +825,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export GLOO_SOCKET_IFNAME="${nic_name}"
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
-    export VLLM_VERSION=0.32.0
+    unset VLLM_VERSION
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
@@ -889,7 +895,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export GLOO_SOCKET_IFNAME="${nic_name}"
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
-    export VLLM_VERSION=0.32.0
+    unset VLLM_VERSION
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
@@ -1088,6 +1094,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     unset VLLM_PP_LAYER_PARTITION
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
+    export HCCL_OP_EXPANSION_MODE=AIV
 
     for rank in 0 1 2 3; do
         first_device=$((rank * 2))
@@ -1240,6 +1247,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     unset VLLM_PP_LAYER_PARTITION
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
+    export HCCL_OP_EXPANSION_MODE=AIV
 
     for rank in 0 1 2 3; do
         first_device=$((8 + rank * 2))
@@ -1521,6 +1529,7 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -1668,6 +1677,7 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -2081,6 +2091,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -2274,6 +2285,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -2800,6 +2812,10 @@ For MemCache three-tier pooling, A2 uses the basic PD token budgets above. Use t
 
 Refer to the [Public Performance Tuning Documentation](../../developer_guide/performance_and_debug/optimization_and_tuning.md) for tuning methods and the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) for feature descriptions.
 
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
+
 #### 9.2.1 Tool-Assisted Tuning with msmodeling
 
 MindStudio-Modeling (msmodeling) tunes serving and benchmark parameters using measured results and its knowledge base.
@@ -2813,3 +2829,7 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 ## 10 FAQ
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

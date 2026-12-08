@@ -1,5 +1,5 @@
 from copy import copy
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
@@ -27,6 +27,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -79,7 +80,6 @@ from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_context_rows,
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     uses_sfa_dspark_kv_transfer,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.quantization.methods import (
@@ -95,6 +95,8 @@ from vllm_ascend.utils import (
     enable_sfa,
     is_pd_decode_recompute_scheduler_enabled,
     maybe_trans_nz,
+    speculator_uses_target_hidden_states,
+    vllm_version_is,
 )
 
 BUILD_METADATA_STEP_PREFILL = 0
@@ -179,11 +181,40 @@ class AscendMLAAttention(MLAAttention):
 
     supports_pcp_dcp: ClassVar[bool] = True
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendMLAAttentionSpec:
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            config = super().get_kv_cache_config(vllm_config)
+            is_draft = config.is_draft or self.is_draft_layer
+            spec = self._get_ascend_cache_layout(vllm_config, config.spec, is_draft)
+            manager_config = config.manager_config
+            if isinstance(spec, AscendMLAAttentionSpec):
+                spec = replace(
+                    spec,
+                    is_draft=is_draft,
+                    non_causal_multi_token_decode=self.non_causal_multi_token_decode,
+                )
+                speculative_config = getattr(vllm_config, "speculative_config", None)
+                if (
+                    is_draft
+                    and config.manager_cls is SlidingWindowManager
+                    and getattr(speculative_config, "method", None) == "dflash"
+                ):
+                    # DFlash precomputes every context row. Its attention kernel applies the window.
+                    manager_config = FullAttentionManager.config()
+            return replace(config, spec=spec, manager_config=manager_config, is_draft=is_draft)
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpec:
         """Publish the complete cache demand using the selected execution format."""
+        if not vllm_version_is("0.34.0"):
+            return self.get_kv_cache_config(vllm_config).spec
         spec = super().get_kv_cache_spec(vllm_config)
-        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-            return spec
+        return self._get_ascend_cache_layout(vllm_config, spec, spec.is_draft)
+
+    def _get_ascend_cache_layout(self, vllm_config: VllmConfig, spec: MLAAttentionSpec, is_draft: bool):
+        if (hisparse_cache := getattr(self, "hisparse_cache", None)) is not None:
+            assert isinstance(spec, MLAAttentionSpec)
+            return self._get_hisparse_kv_cache_spec(spec, hisparse_cache)
         values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
         if isinstance(spec, SlidingWindowMLASpec):
             # DFlash precomputes every context row. Retain the full KV cache
@@ -192,17 +223,17 @@ class AscendMLAAttention(MLAAttention):
             allowed = {field.name for field in fields(AscendMLAAttentionSpec) if field.init}
             values = {name: value for name, value in values.items() if name in allowed}
         model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", None)
-        storage_heads = self.num_heads
-        if model_type in ("kimi_linear", "glm_moe_dsa"):
-            # Use the upstream storage slot count for the cache layout.
-            storage_heads = spec.num_heads
+        query_heads = self.num_heads
+        if model_type == "kimi_linear":
+            # Preserve the existing Kimi Linear cache head-count contract.
+            query_heads = spec.num_heads
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
             spec
         )
         speculative_config = getattr(vllm_config, "speculative_config", None)
         draft_config = getattr(speculative_config, "draft_model_config", None)
         if (
-            (spec.is_draft or self.is_draft_layer)
+            (is_draft or self.is_draft_layer)
             and getattr(speculative_config, "method", None) == "dspark"
             and getattr(getattr(draft_config, "hf_config", None), "model_type", None) == "k3_dspark"
             and not (use_sfa_turboquant or use_sfa_c8 or use_sfa_hif8 or getattr(self.impl, "fa_quant_layer", False))
@@ -218,7 +249,9 @@ class AscendMLAAttention(MLAAttention):
         # Preserve upstream metadata and apply all owner fields together.
         # Reuse the physical packing selected by the execution implementation.
         values.update(
-            num_heads=storage_heads,
+            num_query_heads=query_heads,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
             model_version=spec.model_version or getattr(self, "model_version", None),
             indexes_kv_by_block_stride=bool(
                 getattr(spec, "indexes_kv_by_block_stride", False) or getattr(self, "indexes_kv_by_block_stride", False)
@@ -231,7 +264,7 @@ class AscendMLAAttention(MLAAttention):
                 # device-resident; an MTP head under another method has no
                 # DSPARK_DRAFT_KV path and must ride the host pipeline (the
                 # blanket is_draft exclusion broke non-dspark MTP PD).
-                not ((spec.is_draft or self.is_draft_layer) and uses_sfa_dspark_kv_transfer(vllm_config))
+                not ((is_draft or self.is_draft_layer) and uses_sfa_dspark_kv_transfer(vllm_config))
                 and getattr(self.impl, "store_kv_cache_on_host", False)
             ),
             head_size=head_size,
@@ -239,6 +272,22 @@ class AscendMLAAttention(MLAAttention):
             cache_dtype_str=cache_dtype_str,
         )
         return AscendMLAAttentionSpec(**values)
+
+    def _get_hisparse_kv_cache_spec(self, spec: MLAAttentionSpec, hisparse_cache: Any) -> MLAAttentionSpec:
+        """Publish Core's row-packed source spec and index-group leadership."""
+        head_size = spec.head_size
+        dtype = spec.dtype
+        if getattr(self.impl, "enable_sparse_sfa_c8", False):
+            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+            head_size = C8_ROW_BYTES
+            dtype = self.impl.c8_cache_dtype
+        return replace(
+            spec,
+            head_size=head_size,
+            dtype=dtype,
+            is_index_group_leader=hisparse_cache.runtime.is_group_leader,
+        )
 
     def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:
         """Resolve cache dimensions, dtype and SFA flags from the execution format."""
@@ -1491,7 +1540,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         attn_module = config.compilation_config.static_forward_context.get(self.layer_name)
         if not isinstance(attn_module, MLAAttention):
             return
-        cache_spec = attn_module.get_kv_cache_spec(config)
+        if vllm_version_is("0.34.0"):
+            cache_spec = attn_module.get_kv_cache_spec(config)
+        else:
+            cache_spec = attn_module.get_kv_cache_config(config).spec
         if supports_strided_mla_cache(config, attn_module, cache_spec):
             self._prepare_prolog_v3_weights()
 
@@ -1851,7 +1903,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             "actual_seq_lengths": actual_seq_lengths_q,
             "actual_seq_lengths_kv": actual_seq_lengths_kv,
         }
-        record_attention_compute_start()
 
         if self.head_padding > 0:
             query = torch.cat((q_nope, q_pe), dim=-1)
@@ -3185,9 +3236,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 "dequant_scale_value": self.fak_descale_float,
             }
             common_kwargs.update(extra_fa_args)
-        # Record the save boundary and release prefetches if the earlier
-        # connector wait did not open their load gate.
-        record_attention_compute_start()
         if _EXTRA_CTX.capturing:
             workspace = get_capture_resource(
                 ("mla_fia_v2_workspace", num_tokens),
@@ -3209,7 +3257,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             assert isinstance(self.layer_name, str)
             is_draft_model = _EXTRA_CTX.is_draft_model
             eagle_spec_multiple = None
-            if not is_draft_model and self.speculative_config is not None and self.speculative_config.use_eagle():
+            if (
+                not is_draft_model
+                and self.speculative_config is not None
+                and speculator_uses_target_hidden_states(self.speculative_config)
+            ):
                 eagle_spec_multiple = self.speculative_config.num_speculative_tokens + 1
             provider = MLAParamProvider(
                 layer_name=self.layer_name,
@@ -3262,7 +3314,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                     "k_descale": self.fak_descale_float.view(1),
                 }
             query = packed_query
-        record_attention_compute_start()
         latent, _ = flash.adapter.attention(
             query,
             fused_cache,

@@ -17,7 +17,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-from typing import Any, cast
+
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -40,6 +41,10 @@ from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
     _entropy_verify,
 )
 from vllm_ascend.ops.triton.spec_decode.resample import resample
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 _ENTROPY_EPSILON = 1e-10
 
@@ -308,8 +313,9 @@ def _probabilistic_rejection_kernel(
 def rejection_sample(
     # [num_logits, V]
     target_logits: torch.Tensor,
-    # [max_num_reqs, num_speculative_steps, V]
-    draft_logits: torch.Tensor | None,
+    # [max_num_reqs, num_speculative_steps, V] raw tensor, or the
+    # upstream DraftLogitsCache object.
+    draft_logits_cache: "torch.Tensor | DraftLogitsCache | None",
     # [num_logits]
     draft_sampled: torch.Tensor,
     # [num_reqs + 1]
@@ -343,12 +349,16 @@ def rejection_sample(
     fly_window_size: int = 0,
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
-    use_entropy_verify: bool | None = None,
-    posterior_threshold: float = 0.95,
-    posterior_alpha: float = 0.4,
     # vLLM #65100 hints that masked vocab blocks may be skipped. The NPU
     # resampler keeps its full residual scan, which preserves the same result.
     skip_masked_vocab_blocks: bool = False,
+    # NPU-only entropy-verify knobs (#19460), kept in the tail so a
+    # keyword-only ``[grid]`` relaunch would still bind every upstream
+    # argument to its positional slot; plain calls bind by name and do
+    # not care about position.
+    use_entropy_verify: bool | None = None,
+    posterior_threshold: float = 0.95,
+    posterior_alpha: float = 0.4,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Upstream passes logits after applying sampling parameters. Resolve the
     # worker configuration here to keep its sampler and chunking flow unchanged.
@@ -356,18 +366,17 @@ def rejection_sample(
     if use_fp64:
         raise NotImplementedError("FP64 rejection sampling is not supported on NPU.")
     # Upstream passes a `DraftLogitsCache` (values plus an optional per-row
-    # mapping) in the same positional slot.
-    draft_logits_cache = cast(Any, draft_logits)
+    # mapping); public callers (and the frozen one-card E2E) still pass
+    # the raw per-step tensor, which never carries a per-row mapping.
     if draft_logits_cache is None:
         draft_logits = None
         draft_logits_row_mapping = None
     elif isinstance(draft_logits_cache, torch.Tensor):
-        # Public callers (and the frozen one-card E2E) still pass the raw
-        # per-step tensor, which never carries a per-row mapping.
+        draft_logits = draft_logits_cache
         draft_logits_row_mapping = None
     else:
-        draft_logits = draft_logits_cache.values
         draft_logits_row_mapping = draft_logits_cache.row_mapping
+        draft_logits = draft_logits_cache.values
     if draft_logits_row_mapping is not None:
         # vLLM #63554 can shard the draft logits cache across TP ranks;
         # the NPU kernels index it by request state, so reject sharding.
@@ -400,6 +409,7 @@ def rejection_sample(
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
     has_draft_logits = draft_logits is not None
+    draft_vocab_size = vocab_size
 
     # Both upstream kernels detect bonus rows using the total logit count.
     stats_num_logits = num_logits
@@ -410,9 +420,13 @@ def rejection_sample(
         # will never read from it when HAS_DRAFT_LOGITS=False.
         draft_logits = target_logits.new_empty(1, 1, 1)
     else:
-        # In some cases (e.g. MiMo v2.5 Pro + DFlash) the target model's
-        # vocab size is larger than the draft's due to padding.
-        vocab_size = min(vocab_size, draft_logits.size(-1))
+        draft_vocab_size = draft_logits.size(-1)
+        if vllm_version_is("0.34.0"):
+            vocab_size = min(vocab_size, draft_vocab_size)
+        else:
+            assert draft_vocab_size <= vocab_size
+    # vLLM #61152 adds the draft width to each upstream kernel launch.
+    draft_vocab_args = () if vllm_version_is("0.34.0") else (draft_vocab_size,)
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential
@@ -441,6 +455,7 @@ def rejection_sample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        *draft_vocab_args,
         draft_logits_row_mapping,
         expanded_idx_mapping,
         expanded_local_pos,
@@ -490,6 +505,7 @@ def rejection_sample(
             draft_logits,
             draft_logits.stride(0),
             draft_logits.stride(1),
+            *draft_vocab_args,
             draft_logits_row_mapping,
             draft_local_max,
             draft_local_max.stride(0),
@@ -519,6 +535,7 @@ def rejection_sample(
                     draft_logits,
                     draft_logits.stride(0),
                     draft_logits.stride(1),
+                    *draft_vocab_args,
                     draft_logits_row_mapping,
                     draft_local_max,
                     draft_local_max.stride(0),

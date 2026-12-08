@@ -69,6 +69,8 @@ communication environment according to
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image based on your machine type and start the Docker image on your
 node. Refer to [using a prebuilt image](../../getting_started/installation.md#installation-prebuilt-image).
 
@@ -621,6 +623,10 @@ actual workload.
 
 ### 9.2 Tuning Guidelines
 
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
+
 #### 9.2.1 General Tuning Reference
 
 Refer to
@@ -681,3 +687,7 @@ No. Keep `enable_thinking=true`. The response starts with reasoning in a
 Select TP, PP, DP, and EP together according to model compatibility, weight
 memory, KV-cache capacity, and communication performance. Validate the
 complete topology on the target cluster.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

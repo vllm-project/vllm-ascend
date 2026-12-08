@@ -33,12 +33,17 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.quantization.nz import mxfp8_nz
-from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
+from vllm_ascend.quantization.utils import (
+    DynamicMXQuantScaleAlg,
+    can_use_gmm_swiglu_oai_mx_quant,
+    get_dynamic_mx_quant_scale_alg,
+)
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     FP8_METHOD,
     _should_trans_nz,
     dispose_tensor,
+    is_internal_npu_format,
     maybe_trans_nz,
     maybe_trans_nz_with_scale,
 )
@@ -52,6 +57,8 @@ from ..base import (
     require_mx_weight_format,
 )
 from ..registry import register_scheme
+
+_MIN_AVG_ROWS_PER_EXPERT = 513
 
 
 @register_scheme("W8A8_MXFP8", "linear")
@@ -379,6 +386,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
+        self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
+        self._swiglu_oai_weight_ready = False
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         # Only MiniMax's A5 CEIL-scale MXFP8 path has been validated with the
@@ -530,9 +539,14 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                 "w2_weight_scale": tuple(layer.w2_weight_scale.data.shape),
             }
 
-        use_mega_moe = use_cann_megamoe(get_current_vllm_config())
+        vllm_config = get_current_vllm_config()
+        use_mega_moe = use_cann_megamoe(vllm_config)
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)
+            _, k, n = layer.w13_weight.shape
+            self._swiglu_oai_weight_ready = is_internal_npu_format(
+                layer.w13_weight
+            ) and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
             layer._mxfp8_transformed = True
             return
 
@@ -576,6 +590,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             dispose_tensor(parameter)
             delattr(layer, tensor_name)
 
+        self._swiglu_oai_weight_ready = False
         layer._mxfp8_transformed = True
         torch.npu.empty_cache()
 
@@ -663,6 +678,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             raise RuntimeError(err_msg)
 
         orig_shapes = layer._mxfp8_original_shapes
+        self._swiglu_oai_weight_ready = False
         if hasattr(layer, "_mxfp8_moe_buffers"):
             for weight_name in ("w13_weight", "w2_weight"):
                 scale_name = f"{weight_name}_scale"
@@ -715,6 +731,32 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         return [getattr(layer, name)]
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
+        layer = getattr(mlp_compute_input, "layer", None)
+        if (
+            layer is not None
+            and self._swiglu_oai_weight_ready
+            and mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
+            and mlp_compute_input.swiglu_limit > 0
+            # PR 16147 selects TensorAPI only when floor(M/E) exceeds 512.
+            and mlp_compute_input.hidden_states.shape[0] >= _MIN_AVG_ROWS_PER_EXPERT * layer.w13_weight.shape[0]
+        ):
+            hidden_states, pertoken_scale = self._quant_hidden_states(
+                mlp_compute_input.hidden_states, mlp_compute_input.dynamic_scale
+            )
+            out, out_scale = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant(
+                hidden_states,
+                [layer.w13_weight],
+                [layer.w13_weight_scale],
+                pertoken_scale,
+                mlp_compute_input.group_list,
+                mlp_compute_input.group_list_type,
+                mlp_compute_input.swiglu_limit,
+                mlp_compute_input.swiglu_alpha,
+                mlp_compute_input.swiglu_beta,
+            )
+            dispose_tensor(mlp_compute_input.hidden_states)
+            return out, maybe_normalize_mxfp_scale_layout(out_scale)
+
         if mlp_compute_input.activation in (MoEActivation.SWIGLUOAI_UNINTERLEAVE, MoEActivation.SWIGLUSTEP):
             # Both modes consume GMM's contiguous [gate | up] BF16 output;
             # mode 1 would instead interpret alternating gate/up elements.
@@ -751,7 +793,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
-        layer = mlp_compute_input.layer
         assert layer is not None
 
         hidden_states, out_scale = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
@@ -873,23 +914,23 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         return params_dict
 
     def process_weights_after_loading(self, layer):
-        if self.quant_method == ASCEND_QUANTIZATION_METHOD:
-            self._process_modelslim_weights(layer)
-            return
-        if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
-            layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
-        else:
-            layer.weight_scale.data = layer.weight_scale.data.view(torch.int32) >> 23 & 0xFF
-            layer.weight_scale.data = layer.weight_scale.data.to(torch.uint8)
         if self.block_size % self.group_size != 0:
             raise ValueError(
                 "MXFP8 weight block size must be divisible by the "
                 f"runtime group size, got block_size={self.block_size}, "
                 f"group_size={self.group_size}"
             )
-        input_repeat = self.block_size // self.group_size
-        layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
-        layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+        if self.quant_method != ASCEND_QUANTIZATION_METHOD:
+            if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
+                layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
+            else:
+                layer.weight_scale.data = layer.weight_scale.data.view(torch.int32) >> 23 & 0xFF
+                layer.weight_scale.data = layer.weight_scale.data.to(torch.uint8)
+
+            input_repeat = self.block_size // self.group_size
+            layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
+            layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+
         n_dim, k_dim = layer.weight_scale.data.shape
         layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
         layer.weight.data = layer.weight.data.transpose(0, 1)
@@ -913,27 +954,3 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             # dimension, which requires contiguous HCCL inputs.
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.contiguous()
-
-    def _process_modelslim_weights(self, layer):
-        wo_a_3d = getattr(layer, "prefix", "").endswith("wo_a") and getattr(layer, "o_lora_rank", 0) > 0
-        if not wo_a_3d:
-            super().process_weights_after_loading(layer)
-            return
-        if getattr(layer, "_mxfp8_transformed", False):
-            return
-
-        n_dim, k_dim = layer.weight_scale.data.shape
-        if layer.weight_scale.data.shape[-1] % 2 != 0:
-            reshaped_scale = F.pad(layer.weight_scale.data, (0, 1), mode="constant", value=0)
-            reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
-        else:
-            reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-
-        n_local_groups = layer.weight.data.shape[0] // layer.o_lora_rank
-        layer.weight.data = (
-            layer.weight.data.reshape(n_local_groups, layer.o_lora_rank, -1).transpose(1, 2).contiguous()
-        )
-        layer.weight_scale.data = (
-            reshaped_scale.reshape(n_local_groups, layer.o_lora_rank, -1, 2).transpose(1, 2).contiguous()
-        )
-        layer._mxfp8_transformed = True

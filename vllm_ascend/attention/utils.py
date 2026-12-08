@@ -22,18 +22,20 @@ from vllm.v1.attention.backend import MLAAttentionImpl
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    CrossAttentionSpec,
-    FullAttentionSpec,
     KVCacheSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    CrossAttentionSpec,
+    FullAttentionSpec,
+    SlidingWindowMLASpec,
+)
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_prefetch_start
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_load_kv
 from vllm_ascend.ops.triton.attention_update import prepare_attention_update
 from vllm_ascend.utils import (
     _is_glm_model,
@@ -79,7 +81,8 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 
-RuntimeComponentShape = tuple[int, int, int, int]
+# Block, head, token and page-internal content dimensions, with the last in bytes.
+RuntimeComponentShape = tuple[int, ...]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 
 
@@ -215,7 +218,6 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"
-    MLAPO = "mlapo"
 
 
 def mark_fused_preprocess_weights(impl: MLAAttentionImpl) -> None:
@@ -704,7 +706,7 @@ def wait_for_kv_layer_from_connector(layer_name: str):
         layer_connector.wait_for_layer_load(layer_name)
         prefetch_gate_ready |= _supports_attention_prefetch_gate(layer_connector)
     if prefetch_gate_ready:
-        record_attention_prefetch_start()
+        record_attention_load_kv()
 
 
 def maybe_save_kv_layer_to_connector(
@@ -731,12 +733,13 @@ def notify_kv_cache_written(layer_name: str = ""):
     """Notify the connector that the paged KV cache for ``layer_name`` has been
     written for the current step.
 
-    The attention layer calls this unconditionally; each connector decides whether
+    Attention backends may call this after writing KV; each connector decides whether
     it needs to record a synchronization primitive (e.g. a compute-stream event
     later waited on by the resharding stream to overlap the outgoing KV copy).
-    The AscendStore pool and SFA-PD connectors implement
-    ``on_kv_cache_written`` to dispatch a layerwise save or PD-pull
-    notification at scatter time. Other connectors can omit the hook.
+    PD connectors can implement ``on_kv_cache_written`` for their transfer
+    notifications. AscendStore does not implement this hook; it submits PUTs
+    through ``save_kv_layer`` at the layer-end boundary.
+    Other connectors can omit the hook.
     """
     if not has_kv_transfer_group() or not is_v1_kv_transfer_group():
         return
@@ -753,30 +756,18 @@ def round_up(val: int, align: int) -> int:
     return -(val // -align) * align
 
 
-def trans_rope_weight(weight, rope_dim):
-    if rope_dim == 0:
-        return weight.contiguous()
-    nope_part = weight[..., :-rope_dim, :]
-    rope_part = weight[..., -rope_dim:, :]
-    reordered_rope_part = torch.cat((rope_part[..., ::2, :], rope_part[..., 1::2, :]), dim=-2)
-    return torch.cat((nope_part, reordered_rope_part), dim=-2).contiguous()
+SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIC = 9
+SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV = 8
+SPARSE_FLASH_MLA_PLAN_ALIGNMENT = 1024
 
 
-def transdata(nd_mat, block_size: tuple = (16, 16)):
-    r = round_up(nd_mat.shape[0], block_size[0])
-    c = round_up(nd_mat.shape[1], block_size[1])
-    r_pad = r - nd_mat.shape[0]
-    c_pad = c - nd_mat.shape[1]
-    nd_mat = F.pad(nd_mat, (0, r_pad, 0, c_pad))
-    nz_mat = torch.permute(
-        torch.reshape(
-            nd_mat,
-            (r // block_size[0], block_size[0], c // block_size[1], block_size[1]),
-        ),
-        [2, 0, 1, 3],
+def get_sparse_flash_mla_plan_buffer_size(device: torch.device) -> int:
+    properties = torch.npu.get_device_properties(device)
+    entries = (
+        SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIC * properties.cube_core_num
+        + SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV * properties.vector_core_num
     )
-    nz_mat = torch.reshape(nz_mat, (nz_mat.shape[0], nz_mat.shape[1] * nz_mat.shape[2], nz_mat.shape[3]))
-    return nz_mat
+    return round_up(entries, SPARSE_FLASH_MLA_PLAN_ALIGNMENT)
 
 
 def enabling_mlapo(vllm_config: VllmConfig) -> bool:

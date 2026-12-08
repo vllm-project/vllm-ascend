@@ -49,8 +49,8 @@ class _ByteBackend:
     def batch_is_readable(self, keys):
         return [key in self.readable for key in keys]
 
-    def batch_get_key_info(self, keys, for_load=False):
-        self.calls.append(("info", tuple(keys), for_load))
+    def batch_get_key_info(self, keys):
+        self.calls.append(("info", tuple(keys)))
         return [_KeyInfo(self.buffers[key], key in self.readable) if key in self.buffers else None for key in keys]
 
     def batch_alloc(self, keys, sizes, ttl):
