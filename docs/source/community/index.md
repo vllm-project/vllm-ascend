@@ -20,4 +20,4 @@ Welcome to the vLLM Ascend community! This section covers governance, contributi
 
 ## Blog
 
-- **[vLLM Ascend Blog](https://vllm-ascend.github.io/blog/)** — Engineering practices, performance analysis, and community articles on inference with Ascend NPUs
+- **[vLLM Ascend Blog](https://docs.vllm.ai/projects/ascend/blog/)** — Engineering practices, performance analysis, and community articles on inference with Ascend NPUs

@@ -62,6 +62,6 @@ msgid "## Blog"
 msgstr "## 博客"
 
 msgid ""
-"- **[vLLM Ascend Blog](https://vllm-ascend.github.io/blog/)** — "
+"- **[vLLM Ascend Blog](https://docs.vllm.ai/projects/ascend/blog/)** — "
 "Engineering practices, performance analysis, and community articles on inference with Ascend NPUs"
-msgstr "- **[vLLM Ascend 博客](https://vllm-ascend.github.io/blog/)** — 昇腾推理的工程实践、性能分析与社区文章"
+msgstr "- **[vLLM Ascend 博客](https://docs.vllm.ai/projects/ascend/blog/)** — 昇腾推理的工程实践、性能分析与社区文章"
