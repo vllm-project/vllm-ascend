@@ -303,6 +303,7 @@ class KVCacheSendingThread(threading.Thread):
         self.port_send_num: dict[str, int] = {}
 
         self.task_tracker = KVCacheTaskTracker()
+        self.recovery_lock = threading.Lock()
 
     def get_and_clear_finished_requests(self) -> set[str]:
         """
@@ -391,19 +392,20 @@ class KVCacheSendingThread(threading.Thread):
                     sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
-                    request_id = msg[1]
-                    remote_port_send_num = msg[2]
-                    if remote_port_send_num:
-                        if request_id not in self.port_send_num:
-                            self.port_send_num[request_id] = 0
-                        self.port_send_num[request_id] += 1
-                        device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
-                        handshake_port = self.side_channel_port + device_index
-                        if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                    with self.recovery_lock:
+                        request_id = msg[1]
+                        remote_port_send_num = msg[2]
+                        if remote_port_send_num and request_id in self.task_tracker.reqs_to_process:
+                            if request_id not in self.port_send_num:
+                                self.port_send_num[request_id] = 0
+                            self.port_send_num[request_id] += 1
+                            device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
+                            handshake_port = self.side_channel_port + device_index
+                            if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                                self.task_tracker.update_done_task_count(request_id)
+                                del self.port_send_num[request_id]
+                        else:
                             self.task_tracker.update_done_task_count(request_id)
-                            del self.port_send_num[request_id]
-                    else:
-                        self.task_tracker.update_done_task_count(request_id)
                     # Acknowledge the request completion.
                     while True:
                         try:

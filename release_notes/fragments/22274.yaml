@@ -9,6 +9,8 @@ entries:
       device reset, which waits for a coordinated recovery command.
       Retry rebuilds PD transfer resources on all participating workers, including
       non-HBM retries; scale-down leaves connectors unchanged.
+      Abort retries also release requests held by interrupted PD transfers,
+      preventing retained KV blocks from blocking prefix-cache reset.
       MooncakeHybridConnector, MooncakeConnectorV1 and MooncakeConnectorV2
       ordinary pull mode support recovery. Pulls reuse cached peer metadata; with
       fault tolerance enabled, failed transfers invalidate stale metadata for the

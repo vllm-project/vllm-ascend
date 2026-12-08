@@ -311,6 +311,19 @@ class WorkerSentinel(GPUWorkerSentinel):
             workers.append(worker)
         return workers
 
+    def clear_cancelled_transfer_requests(self):
+        """Drop producer completions after an abort retry has drained old I/O."""
+        for worker in self._recovery_connector_workers():
+            sender = getattr(worker, "kv_send_thread", None)
+            if sender is None or not hasattr(sender, "task_tracker"):
+                continue
+            tracker = sender.task_tracker
+            with sender.recovery_lock, tracker.done_task_lock:
+                tracker.reqs_to_process.clear()
+                tracker.finished_requests.clear()
+                tracker.delayed_free_requests.clear()
+                sender.port_send_num.clear()
+
     def retry(self, ft_request: FaultToleranceRequest):
         """Coordinate device, worker and transfer recovery before leaving quarantine."""
         if self._recovery_in_progress or self.prefix_reset_required:

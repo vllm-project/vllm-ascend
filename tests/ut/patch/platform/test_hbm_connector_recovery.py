@@ -297,3 +297,37 @@ def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
         assert "peer" not in recv.remote_metadata
     else:
         assert recv.remote_metadata["peer"] is cached
+
+
+@pytest.mark.parametrize("path", [PD, V1])
+def test_abort_clears_producer_tracker_and_ignores_late_done(path):
+    clear = load_method(SENTINEL, "WorkerSentinel", "clear_cancelled_transfer_requests")
+    complete = load_method(path, "KVCacheTaskTracker", "update_done_task_count")
+    tracker = NS(
+        done_task_lock=threading.Lock(),
+        reqs_to_process={"old"},
+        finished_requests={"done"},
+        delayed_free_requests={"old": 0},
+    )
+    sender = NS(task_tracker=tracker, recovery_lock=threading.Lock(), port_send_num={"old": 1})
+    sentinel = NS(_recovery_connector_workers=lambda: [NS(kv_send_thread=sender)])
+    clear(sentinel)
+    tracker.update_done_task_count = lambda req_id: complete(tracker, req_id)
+    serve = load_method(path, "KVCacheSendingThread", "run_busy_loop")
+    serve.__globals__.update(
+        msgspec=msgspec, logging=logging, zmq=Mock(), GET_META_MSG=b"get_meta_msg", DONE_RECVING_MSG=b"done_recving_msg"
+    )
+    sender.metadata = {}
+    sender.tp_rank = sender.pp_rank = sender.pcp_rank = 0
+    sender.tp_size = sender.pcp_size = 1
+    sender.side_channel_port = 123
+    sock = Mock()
+    sock.recv_multipart.side_effect = [
+        [b"client", b"", msgspec.msgpack.encode((b"done_recving_msg", "old", {123: {"num": 2}}))],
+        SystemExit(),
+    ]
+    with pytest.raises(SystemExit):
+        serve(sender, sock)
+    assert sock.send_multipart.call_args.args[0][-1] == b"ACK"
+    assert not tracker.finished_requests and not tracker.reqs_to_process
+    assert not tracker.delayed_free_requests and not sender.port_send_num

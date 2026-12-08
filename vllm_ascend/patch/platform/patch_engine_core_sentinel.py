@@ -13,6 +13,10 @@ def take_prefix_reset_required(worker):
     return required
 
 
+def clear_cancelled_transfer_requests(worker):
+    worker.worker_sentinel.clear_cancelled_transfer_requests()
+
+
 class AscendEngineCoreSentinel(EngineCoreSentinel):
     def __init__(self, engine, parallel_config):
         self._check_prefix_cache = False
@@ -46,12 +50,73 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             # A partial RPC may already have consumed some workers' reset flags.
             self._prefix_reset_failed = True
             raise
+        self._prefix_reset_failed = any(hits)
+        self._release_cancelled_transfer_requests()
+        self._release_cancelled_step_blocks()
         if any(hits):
-            self._prefix_reset_failed = True
-            self._release_cancelled_step_blocks()
             if not self.engine.scheduler.reset_prefix_cache():
                 raise RuntimeError("Failed to reset the affected DP prefix cache")
         self._prefix_reset_failed = False
+
+    def _release_cancelled_transfer_requests(self):
+        """Retire aborted PD ownership after workers have drained old transfers."""
+        scheduler = self.engine.scheduler
+        connector = scheduler.connector
+        if connector is None:
+            return
+        # Abort must precede this cleanup; never free an active/recomputed request.
+        if any(not request.is_finished() for request in scheduler.requests.values()):
+            raise RuntimeError("Active requests remain after abort recovery")
+        if scheduler.requests and getattr(scheduler, "ec_connector", None) is not None:
+            raise RuntimeError("Cancelled encoder transfers require separate recovery")
+        self.engine.model_executor.collective_rpc(clear_cancelled_transfer_requests)
+        self._clear_connector_request_tracking(connector)
+        self._clear_transfer_completion_outputs()
+        self._free_cancelled_requests()
+
+    def _clear_connector_request_tracking(self, connector):
+        """Retire scheduler-side PD leases, notifications and pending submissions."""
+        for child in getattr(connector, "sub_connectors", (connector,)):
+            state = getattr(child, "connector_scheduler", None)
+            if state is None or not hasattr(state, "_reqs_in_batch"):
+                continue
+            # V2 owns producer leases and consumer heartbeats in EngineCore.
+            for req_id, remote in getattr(state, "_reqs_recv_info", {}).items():
+                if state._heartbeat_thread is not None:
+                    state._heartbeat_thread.remove_request(req_id)
+                state._recving_thread.add_request(*remote)
+            sender = getattr(state, "_sending_thread", None)
+            if sender is not None:
+                with sender.state_lock:
+                    sender.delayed_free_requests.clear()
+                    sender.renewed_requests.clear()
+                    while not sender.finished_requests.empty():
+                        sender.finished_requests.get_nowait()
+            for name in ("_reqs_need_recv", "_reqs_need_send", "_reqs_in_batch", "_reqs_recv_info"):
+                pending = getattr(state, name, None)
+                if pending is not None:
+                    pending.clear()
+
+    def _clear_transfer_completion_outputs(self):
+        """Discard failed-batch completions and partial worker counts before freeing requests."""
+        aggregator = getattr(self.engine.model_executor, "kv_output_aggregator", None)
+        if aggregator is not None:
+            aggregator._recv_remaining_count.clear()
+            aggregator._send_remaining_count.clear()
+            aggregator._failed_recving_pending.clear()
+            aggregator._salvaged_outputs.clear()
+
+    def _free_cancelled_requests(self):
+        """Return finished requests' blocks through the scheduler's normal free path."""
+        scheduler = self.engine.scheduler
+        for request in list(scheduler.requests.values()):
+            scheduler._free_blocks(request)
+        scheduler._aborted_kv_loads.clear()
+        scheduler.finished_recving_kv_req_ids.clear()
+        scheduler.failed_recving_kv_req_ids.clear()
+        # Newer schedulers also track outstanding producer/consumer transfers.
+        if hasattr(scheduler, "_kv_transfer_req_ids"):
+            scheduler._kv_transfer_req_ids.clear()
 
     def _release_cancelled_step_blocks(self):
         # Retry stopped old writes; failed futures left their release fences pending.
