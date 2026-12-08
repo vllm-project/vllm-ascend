@@ -848,6 +848,102 @@ class TestSnapshotParamLifecycle(unittest.TestCase):
             self.assertEqual(kernel_parameters(model.linear), {"weight_packed": model.linear.weight_packed})
             self.assertTrue(torch.equal(model.linear.weight_packed.data, packed))
 
+    @patch("torch.distributed.get_world_size", return_value=1)
+    @patch("torch.distributed.get_rank", return_value=0)
+    def test_same_param_alias_descriptor_mismatch_rejected_and_rebuilt(self, _r, _w):
+        packed = torch.tensor([[11], [22], [33], [44]], dtype=torch.int32)
+        scale = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.float32)
+        vllm_config = SimpleNamespace(
+            device_config=SimpleNamespace(device="cpu"),
+            load_config=SimpleNamespace(device=None),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                enable_expert_parallel=False,
+                data_parallel_size=1,
+            ),
+            additional_config={},
+            compilation_config=None,
+        )
+        model_config = SimpleNamespace(model="flatquant-alias-check", dtype=torch.float32, quantization="ascend")
+        fp = BigTensorLoader._fingerprint(vllm_config, model_config)
+
+        def build_model() -> torch.nn.Module:
+            root = torch.nn.Module()
+            root.linear = torch.nn.Module()
+            root.linear.register_parameter(
+                "weight",
+                torch.nn.Parameter(torch.arange(32, dtype=torch.int8).reshape(4, 8), requires_grad=False),
+            )
+            root.linear.register_parameter("weight_scale", torch.nn.Parameter(scale.clone(), requires_grad=False))
+            return root
+
+        def apply_pwal(model: torch.nn.Module) -> None:
+            move_parameter(model.linear, "weight", "weight_packed")
+            model.linear.weight_packed.data = packed.clone()
+            model.linear.weight_packed.__dict__.pop("retired", None)
+
+        src = build_model()
+        apply_pwal(src)
+        self.loader._save_snapshot_async(src, fingerprint=fp)
+        manifest_path = os.path.join(self._tmpdir, "0.json")
+        with open(manifest_path) as f:
+            valid_manifest = f.read()
+
+        for label, fields in (
+            ("shape_mismatch", {"shape": [2, 2]}),
+            ("bool_shape_dim", {"shape": [4, True]}),
+            ("float_shape_dim", {"shape": [4, 1.0]}),
+            ("dtype_mismatch", {"dtype": "float32"}),
+            ("wrong_primary_target", {"alias_of": "linear.weight_scale"}),
+        ):
+            with self.subTest(case=label):
+                tampered = json.loads(valid_manifest)
+                tampered["tensors"]["linear.weight_packed"].update(fields)
+                with open(manifest_path, "w") as f:
+                    json.dump(tampered, f)
+                target = build_model()
+                with self.assertRaisesRegex(RuntimeError, "manifest has"):
+                    self.loader.restore_snapshot(target, torch.device("cpu"), fingerprint=fp)
+                self.assertNotIn("weight_packed", target.linear._parameters)
+
+        # Reuse the last tampered manifest (wrong_primary_target) to verify load_model() rebuild.
+        self.loader._config = BigTensorConfig(
+            fast_restore=True, checkpoint_path=self._tmpdir, bulk_h2d=True, bulk_chunk_mb=1
+        )
+        created: list[torch.nn.Module] = []
+        processed: list[torch.nn.Module] = []
+
+        def fake_init(**_):
+            model = build_model()
+            created.append(model)
+            return model
+
+        def fake_process(model, *_):
+            processed.append(model)
+            apply_pwal(model)
+
+        btl = "vllm_ascend.model_loader.bigtensorloader.bigtensorloader"
+        with (
+            patch(f"{btl}.initialize_model", side_effect=fake_init),
+            patch(f"{btl}.process_weights_after_loading", side_effect=fake_process),
+            patch.object(BigTensorLoader, "load_weights", return_value=None),
+        ):
+            fallback = self.loader.load_model(vllm_config, model_config)
+            deadline = time.monotonic() + 10
+            while not os.path.exists(manifest_path) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(manifest_path))
+            restored = self.loader.load_model(vllm_config, model_config)
+
+        with open(manifest_path) as f:
+            regenerated = json.load(f)
+        self.assertEqual((len(created), processed), (3, [created[1]]))
+        self.assertEqual(regenerated["tensors"]["linear.weight_packed"]["alias_of"], "linear.weight")
+        for model in (fallback, restored):
+            self.assertIs(model.linear.weight, model.linear.weight_packed)
+            self.assertTrue(torch.equal(model.linear.weight_packed.data, packed))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1164,6 +1164,21 @@ class BigTensorLoader(BigTensorDefaultLoader):
                         f"snapshot restore: same-parameter alias {name!r} references "
                         f"{alias_of!r} which is not a restored nn.Parameter."
                     )
+                raw_dtype = e.get("dtype")
+                expected_dtype = getattr(torch, raw_dtype, None) if isinstance(raw_dtype, str) else None
+                if not isinstance(expected_dtype, torch.dtype):
+                    raise RuntimeError(
+                        f"snapshot restore: unsupported dtype {raw_dtype!r} for same-parameter alias {name!r}."
+                    )
+                raw_shape = e.get("shape")
+                is_int_shape = isinstance(raw_shape, list) and all(type(dim) is int for dim in raw_shape)
+                expected_shape = tuple(raw_shape) if is_int_shape else raw_shape
+                if expected_shape != tuple(primary_param.shape) or expected_dtype != primary_param.dtype:
+                    raise RuntimeError(
+                        f"snapshot restore: same-parameter alias {name}: manifest has "
+                        f"{expected_shape}/{expected_dtype} but primary {alias_of} "
+                        f"restored as {tuple(primary_param.shape)}/{primary_param.dtype}. Re-run convert."
+                    )
                 with torch.no_grad():
                     module_name, _, local_name = name.rpartition(".")
                     module = name_to_module.get(module_name)
