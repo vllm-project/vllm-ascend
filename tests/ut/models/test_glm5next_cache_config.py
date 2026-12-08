@@ -511,7 +511,7 @@ def test_glm5_next_collector_aligned_planner_characterization():
         for name, spec in specs.items()
     }
     builder = AscendKVCacheConfigBuilder()
-    aligned_inputs = aligned if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned)
+    aligned_inputs = make_layer_cache_configs(aligned)
     groups = builder.get_kv_cache_groups(config, aligned_inputs)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=4)
 
@@ -554,8 +554,8 @@ def test_glm5_next_planner_is_identical_and_pure_across_raw_and_aligned_specs():
         name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
         for name, spec in raw_specs.items()
     }
-    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
-    aligned_inputs = aligned_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned_specs)
+    raw_inputs = make_layer_cache_configs(raw_specs)
+    aligned_inputs = make_layer_cache_configs(aligned_specs)
     raw_snapshot = dict(raw_inputs)
     aligned_snapshot = dict(aligned_inputs)
 
