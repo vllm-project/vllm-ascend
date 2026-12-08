@@ -33,6 +33,7 @@ import regex as re
 import torch
 import torch_npu  # noqa: F401
 from packaging.version import InvalidVersion, Version
+from safetensors import safe_open
 from safetensors.torch import load_file
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
@@ -2050,6 +2051,16 @@ def get_optional_path(model_path: str) -> Path:
     return Path(model_path) / "optional"
 
 
+def _has_global_rotation_tensor(optional_path: Path) -> bool:
+    for weights_path in optional_path.rglob("*.safetensors"):
+        if weights_path.is_file():
+            with safe_open(weights_path, framework="pt") as weights:
+                tensor_keys = weights.keys()
+            if "global_rotation" in tensor_keys:
+                return True
+    return False
+
+
 def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     quant_config = vllm_config.quant_config
     if quant_config is None:
@@ -2059,7 +2070,7 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):
-        if get_optional_path(target_model_path).is_dir():
+        if _has_global_rotation_tensor(get_optional_path(target_model_path)):
             raise ValueError(
                 f"Invalid model weights for {target_model_path}. "
                 "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."

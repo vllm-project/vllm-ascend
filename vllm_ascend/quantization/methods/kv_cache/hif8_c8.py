@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
+from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.device import WeightFormat, get_current_hardware_profile
 
@@ -81,12 +82,12 @@ class AscendHIF8KVCacheAttentionMethod(AscendAttentionScheme):
             module.register_parameter("scale", scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        q_descale = layer.fa_q.scale.detach()
-        kv_descale = layer.fa_k.scale.detach()
-        layer.hif8_q_descale = torch.nn.Parameter(q_descale, requires_grad=False)
-        layer.hif8_kv_descale = torch.nn.Parameter(kv_descale, requires_grad=False)
-        layer.hif8_q_scale_reciprocal = torch.nn.Parameter(q_descale.reciprocal(), requires_grad=False)
-        layer.hif8_kv_scale_reciprocal = torch.nn.Parameter(kv_descale.reciprocal(), requires_grad=False)
+        q_descale = layer.fa_q.scale.detach().clone()
+        kv_descale = layer.fa_k.scale.detach().clone()
+        replace_parameter(layer, "hif8_q_descale", q_descale)
+        replace_parameter(layer, "hif8_kv_descale", kv_descale)
+        replace_parameter(layer, "hif8_q_scale_reciprocal", q_descale.reciprocal())
+        replace_parameter(layer, "hif8_kv_scale_reciprocal", kv_descale.reciprocal())
         layer.hif8_quant_layer = True
 
     def apply(
