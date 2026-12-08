@@ -253,14 +253,17 @@ class Qwen4ExpPreparedInputAdapter:
                 full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
-            kv_format = layer_kv_format(layer)
-            if getattr(main, "qsa_request_plan", None) is None:
+            # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
+            # its existing per-span fallback; the hot decode-only path has no
+            # host request plan and can safely reuse one prepared schedule.
+            # HiSparse prepares GBSA against the pages produced by the connector.
+            if getattr(main, "qsa_request_plan", None) is None and getattr(layer, "hisparse_cache", None) is None:
                 self._prepare_gbsa(
                     layer,
                     main,
                     raw,
                     full_graph=full_graph,
-                    kv_format=kv_format,
+                    kv_format=layer_kv_format(layer),
                     prepared_this_step=prepared_this_step,
                 )
 

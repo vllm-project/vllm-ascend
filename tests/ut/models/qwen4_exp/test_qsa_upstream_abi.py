@@ -462,6 +462,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
     expected_rows = 56 if full_graph else live_tokens
     spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(max_num_seqs=14, max_num_batched_tokens=56),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3, parallel_drafting=False, max_num_new_slots_for_drafting=0
@@ -688,6 +689,7 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
     parallel_config.decode_context_parallel_size = 1
     parallel_config.tensor_parallel_size = 1
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=parallel_config,
         cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_key_heads=4, linear_num_value_heads=4)),
@@ -822,8 +824,8 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
         slot_mapping=torch.arange(5),
         is_prefilling=torch.zeros(2, dtype=torch.bool),
     )
-    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
-    builder.kv_cache_spec = None
+    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    builder = qsa.AscendQSAMetadataBuilder(None, ["main"], config, torch.device("cpu"))
     main = builder.build(0, common)
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0, 0, 0, 1, 1]),

@@ -61,6 +61,7 @@ def _make_qsa(monkeypatch, *, skip=False, head_dim=256):
         cache_config=SimpleNamespace(
             cache_dtype="mxfp8", block_size=256, kv_cache_dtype_skip_layers=["0"] if skip else []
         ),
+        attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
     )
@@ -279,7 +280,10 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch):
     builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
     layer, config = _make_qsa(monkeypatch)
     builder.kv_cache_spec = layer.get_kv_cache_spec(config)
-    builder.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False))
+    builder.vllm_config = SimpleNamespace(
+        attention_config=config.attention_config,
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+    )
     monkeypatch.setattr(
         qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
         "build",
