@@ -200,6 +200,9 @@ class AscendDSAV41Metadata(AttentionMetadata):
     is_compressor_state: bool
     flat_slot_mapping: torch.Tensor | None = None
     dcp_read_layout: DCPReadLayout | None = None
+    reuse_dcp_long_kv: bool = False
+    # Scoped to this batch's source metadata; kernels still use each consumer's page table.
+    dcp_long_kv_snapshot: tuple[str, torch.Tensor] | None = None
     packed_read_layout: PackedPageReadLayout | None = None
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
@@ -370,6 +373,7 @@ class AscendDSAV41Impl:
         self.swa_prefix = f"{prefix}.swa_cache"
         self.long_kv_source_prefix = long_kv_source_prefix
         self.index_k_source_prefix = index_k_source_prefix
+        self.last_dcp_consumer = None
         self.compressor_state_prefix = (
             f"{prefix}.compressor.state_cache" if role.is_kv_source and role.compress_ratio == 2 else None
         )
@@ -721,13 +725,34 @@ class AscendDSAV41Impl:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
         return shared.topk_indices[:num_tokens]
 
+    def _read_dcp_long_kv(self, attention, source_cache):
+        layout = attention.dcp_read_layout
+        if not getattr(attention, "reuse_dcp_long_kv", False):
+            return layout.gather(source_cache, get_dcp_group())
+
+        # Source layers have just finished writing this chunk. Always refresh
+        # there, even if a previous execution using this metadata was interrupted.
+        if self.last_dcp_consumer is None:
+            self.last_dcp_consumer = self.topology.kv_consumers(self.role.kv_source_layer)[-1]
+        snapshot = attention.dcp_long_kv_snapshot
+        if self.role.is_kv_source or snapshot is None or snapshot[0] != self.long_kv_source_prefix:
+            pages = layout.gather(source_cache, get_dcp_group())
+        else:
+            pages = snapshot[1]
+
+        if self.role.layer_idx == self.last_dcp_consumer:
+            attention.dcp_long_kv_snapshot = None
+        else:
+            attention.dcp_long_kv_snapshot = (self.long_kv_source_prefix, pages)
+        return pages
+
     def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
         """Run SparseFlashMla with the same PA metadata for both operator stages."""
         if source_cache is None and self.role.has_long_context:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
         attention = metadata.attention
         if attention is not None and (layout := attention.dcp_read_layout) is not None:
-            source_cache = layout.gather(source_cache, get_dcp_group())
+            source_cache = self._read_dcp_long_kv(attention, source_cache)
             metadata = replace(metadata, attention=replace(attention, block_table=layout.block_table))
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
@@ -861,9 +886,9 @@ class AscendDSAV41Impl:
             # Match its index-plane collectives followed by its long-KV collective.
             if metadata.indexer is not None and metadata.indexer.cache.dcp_read_layout and self.role.is_index_source:
                 self._read_index_cache(attn, metadata.indexer.cache)
-            if metadata.attention is not None and (layout := metadata.attention.dcp_read_layout) is not None:
+            if metadata.attention is not None and metadata.attention.dcp_read_layout is not None:
                 source = forward_context.no_compile_layers[self.long_kv_source_prefix].kv_cache
-                layout.gather(source, get_dcp_group())
+                self._read_dcp_long_kv(metadata.attention, source)
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
         self._project_output(attn, attention_output, hidden_states, projected=output)
