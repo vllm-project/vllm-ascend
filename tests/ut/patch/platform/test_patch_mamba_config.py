@@ -34,7 +34,7 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _using_kv_store,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import uses_external_mamba_prefix_cache
+from vllm_ascend.utils import get_mamba_cache_mode
 
 
 def _model_config(**text_config):
@@ -371,12 +371,10 @@ def test_extract_hidden_states_does_not_force_align_mode():
 
 
 @pytest.mark.parametrize(
-    "disable_hybrid, speculative_method, external_prefix_cache",
-    [(False, None, True), (True, None, False), (False, "extract_hidden_states", False)],
+    "disable_hybrid, speculative_method",
+    [(False, None), (True, None), (False, "extract_hidden_states")],
 )
-def test_kv_store_respects_external_prefix_cache_without_local_reuse(
-    disable_hybrid, speculative_method, external_prefix_cache
-):
+def test_kv_store_without_prefix_caching_keeps_native_mamba_policy(disable_hybrid, speculative_method):
     config = _config(
         connector=SimpleNamespace(kv_connector="AscendStoreConnector"),
         disable_hybrid=disable_hybrid,
@@ -387,7 +385,7 @@ def test_kv_store_respects_external_prefix_cache_without_local_reuse(
 
     assert not config.cache_config.enable_prefix_caching
     assert config.cache_config.mamba_block_size == config.model_config.max_model_len
-    assert uses_external_mamba_prefix_cache(config) is external_prefix_cache
+    assert get_mamba_cache_mode(config.cache_config) == "none"
 
 
 @pytest.mark.parametrize("legacy_mode", ["none", "align", "all"])
