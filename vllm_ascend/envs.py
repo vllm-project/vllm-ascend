@@ -115,6 +115,18 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_LPLB_RELIEF_MAX_DUP": lambda: int(
         os.getenv("VLLM_ASCEND_LPLB_RELIEF_MAX_DUP") or 4
     ),
+    # LPLB native route: which solver the unified-route operator uses when the
+    # optional lplb_npu extension is loaded. "gj" (default) or "relief";
+    # anything else is rejected at planner construction. Not sensitive.
+    "VLLM_ASCEND_LPLB_ROUTE_SOLVER": lambda: os.getenv(
+        "VLLM_ASCEND_LPLB_ROUTE_SOLVER", "gj"
+    ),
+    # LPLB native route: relaxation passes per relief route call when
+    # VLLM_ASCEND_LPLB_ROUTE_SOLVER=relief. Positive integer; default 1.
+    # Not sensitive.
+    "VLLM_ASCEND_LPLB_RELIEF_PASSES": lambda: int(
+        os.getenv("VLLM_ASCEND_LPLB_RELIEF_PASSES") or 1
+    ),
 }
 
 # end-env-vars-definition

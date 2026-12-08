@@ -140,10 +140,10 @@ class LplbPlanner:
         # torch 回退路径；扩展缺 route 算子时 _has_unified_route=False 自动旁路
         self._native_route_tables = {}
         self._relief_plans = {}
-        self._route_solver = os.environ.get("LPLB_ROUTE_SOLVER", "gj")
+        self._route_solver = envs.VLLM_ASCEND_LPLB_ROUTE_SOLVER
         if self._route_solver not in ("gj", "relief"):
             raise ValueError(f"Unknown native route solver: {self._route_solver}")
-        self._relief_passes = int(os.environ.get("LPLB_RELIEF_PASSES", "1"))
+        self._relief_passes = envs.VLLM_ASCEND_LPLB_RELIEF_PASSES
         # 多副本上限（12-01 任意放置适配）：envs 集中定义，内核硬上限 8，
         # 生产默认 4；K>上限的组在构 plan 时降级静态绑定（D4/D6）
         self._relief_max_dup = max(2, min(8, int(envs.VLLM_ASCEND_LPLB_RELIEF_MAX_DUP)))
@@ -157,14 +157,14 @@ class LplbPlanner:
                 if self.fail_fast:
                     raise RuntimeError(
                         "[lplb] fail_fast=true but the lplb_npu extension is "
-                        "unavailable: LPLB_ROUTE_SOLVER=relief requires it"
+                        "unavailable: VLLM_ASCEND_LPLB_ROUTE_SOLVER=relief requires it"
                     ) from None
                 # Native route entry points are all gated on _has_unified_route /
                 # device==npu, so a missing extension only means redirect falls
                 # back to the torch solvers. Relief truth-bookkeeping (l2p_full /
                 # slots_per_rank contracts) stays enforced either way.
                 logger.warning(
-                    "[lplb] LPLB_ROUTE_SOLVER=relief but the lplb_npu extension "
+                    "[lplb] VLLM_ASCEND_LPLB_ROUTE_SOLVER=relief but the lplb_npu extension "
                     "is unavailable; the native route stays disabled and redirect "
                     "falls back to the torch solvers"
                 )

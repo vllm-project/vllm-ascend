@@ -104,7 +104,15 @@ def test_presolve_equivalence_with_full_path():
 def _worker_presolve(gmap, l2p, heat, q, iters):
     torch.set_num_threads(1)
     r = presolve_layer(gmap, l2p, heat, iters)
-    q.put(None if r is None else (r["tables"].edge_expert, r["tables"].phy_copy))
+    if r is None:
+        q.put(None)
+    else:
+        # bytes 内联 pickle（不走 resource_sharer）：父端 join 后收取时
+        # 无需回连子进程 listener（tensor 载荷会，子进程已退出则拒连）
+        q.put((
+            r["tables"].edge_expert.numpy().tobytes(),
+            r["tables"].phy_copy.numpy().tobytes(),
+        ))
 
 
 def test_presolve_determinism_across_processes():
@@ -120,15 +128,16 @@ def test_presolve_determinism_across_processes():
              for _ in range(8)]
     for p in procs:
         p.start()
-    results = [q.get(timeout=180) for _ in procs]
+    # join 全部后再收队列：并发 q.get 在子进程 feeder 写入途中偶发
+    # ConnectionReset（aarch64 实录）；先 join 也让 worker 死亡以退出码
+    # 报告而非连接异常
     for p in procs:
-        p.join(timeout=60)
-        assert p.exitcode == 0
+        p.join(timeout=180)
+        assert p.exitcode == 0, f"worker died: exitcode={p.exitcode}"
+    results = [q.get(timeout=30) for _ in procs]
     assert all(r is not None for r in results)
     for r in results[1:]:
-        assert len(r) == len(results[0])
-        for a, b in zip(results[0], r):
-            assert torch.equal(a, b), "跨进程预解结果不一致"
+        assert r == results[0], "跨进程预解结果不一致"
 
 
 def test_presolve_ipc_roundtrip():

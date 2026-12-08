@@ -178,7 +178,7 @@ class TestPlannerReliefContract(unittest.TestCase):
     def _planner(self):
         from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
 
-        with mock.patch.dict(os.environ, {"LPLB_ROUTE_SOLVER": "relief"}):
+        with mock.patch.dict(os.environ, {"VLLM_ASCEND_LPLB_ROUTE_SOLVER": "relief"}):
             with mock.patch("torch.ops.load_library"):  # CPU 环境不加载 NPU DSO
                 return LplbPlanner(self.cfg)
 

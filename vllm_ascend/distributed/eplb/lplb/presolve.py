@@ -107,7 +107,7 @@ def presolve_layer(
         # worker 子进程继承引擎 env，各 rank 一致
         from vllm_ascend import envs
 
-        relief_arm = os.environ.get("LPLB_ROUTE_SOLVER", "gj") == "relief"
+        relief_arm = envs.VLLM_ASCEND_LPLB_ROUTE_SOLVER == "relief"
         relief_max_dup = max(2, min(8, int(envs.VLLM_ASCEND_LPLB_RELIEF_MAX_DUP)))
         if relief_arm:
             reduced_map, n_dropped, n_total = global_expert_map, 0, 0
