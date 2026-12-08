@@ -416,6 +416,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             num_speculative_tokens=num_spec,
+            num_spec_tokens_for_verification=num_spec,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         device_metadata=None,
@@ -486,6 +487,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             num_speculative_tokens=3,
+            num_spec_tokens_for_verification=3,
             speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive),
             parallel_config=SimpleNamespace(),
         ),
