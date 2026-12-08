@@ -34,22 +34,28 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.models.glm5next.cache_views import (
-    allocate_glm5next_kpool_tail_tensor,
+    allocate_glm5next_kpool_tail_tensor as try_allocate_kpool_tail_kv_cache_tensor,  # noqa: F401
+)
+from vllm_ascend.models.glm5next.cache_views import (
     can_use_glm_unified_kv_cache,
     reshape_glm5next_kv_cache_layer,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
     Qwen4KVCacheLayout,
-    allocate_qwen4_kv_cache,
     build_qwen4_kv_cache_layout,
     reshape_qwen4_kv_cache_layer,
+)
+from vllm_ascend.models.qwen4_exp.cache_config import (
+    allocate_qwen4_kv_cache as try_allocate_model_slab_kv_cache,  # noqa: F401
 )
 from vllm_ascend.models.step5.cache_config import (
     allocate_step_kv_cache_tensor,
     is_step5_aux_layer,
-    is_step5_summary_layer,
     is_step_model_config,
     reshape_step5_aux_kv_cache,
+)
+from vllm_ascend.models.step5.cache_config import (
+    is_step5_summary_layer as is_excluded_from_hybrid_attention_alignment,  # noqa: F401
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 
@@ -78,11 +84,6 @@ def _get_hf_model_type(vllm_config: VllmConfig) -> str | None:
 # ---------------------------------------------------------------------------
 # Spec alignment & unified-pool routing hooks
 # ---------------------------------------------------------------------------
-
-
-def is_excluded_from_hybrid_attention_alignment(layer_name: str) -> bool:
-    """Whether a layer's auxiliary spec should skip dense attention page alignment."""
-    return is_step5_summary_layer(layer_name)
 
 
 def uses_unconditional_unified_kv_cache(vllm_config: VllmConfig) -> bool:
@@ -222,14 +223,6 @@ def try_allocate_model_kv_cache(
     return None
 
 
-def try_allocate_model_slab_kv_cache(
-    kv_cache_config: KVCacheConfig,
-    allocate_fn: Callable[[int], torch.Tensor],
-) -> dict[str, torch.Tensor] | None:
-    """Allocate model-owned slab-based KV caches (e.g. Qwen4 QSA hybrid) if active."""
-    return allocate_qwen4_kv_cache(kv_cache_config, allocate_fn)
-
-
 @dataclass
 class ModelTensorAllocationState:
     """Per-call state shared across KVCacheTensor entries during allocation."""
@@ -240,21 +233,6 @@ class ModelTensorAllocationState:
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> ModelTensorAllocationState:
         return cls(is_step_model=is_step_model_config(vllm_config))
-
-
-def try_allocate_kpool_tail_kv_cache_tensor(
-    kv_cache_tensor: KVCacheTensor,
-    shared_names: list[str],
-    layer_kv_cache_spec: dict[str, KVCacheSpec],
-    allocate_fn: Callable[[int], torch.Tensor],
-) -> dict[str, torch.Tensor] | None:
-    """Allocate shared small-page backing for GLM5Next KPool tail layers."""
-    return allocate_glm5next_kpool_tail_tensor(
-        kv_cache_tensor,
-        shared_names,
-        layer_kv_cache_spec,
-        allocate_fn,
-    )
 
 
 def try_allocate_step_kv_cache_tensor(
@@ -278,24 +256,16 @@ def try_allocate_step_kv_cache_tensor(
     return None
 
 
-@dataclass(frozen=True)
-class ModelReshapeState:
-    """Precomputed model layout metadata shared across layers during reshape."""
-
-    qwen4_cache_layout: Qwen4KVCacheLayout | None = None
-
-    @classmethod
-    def from_kv_cache_config(cls, kv_cache_config: KVCacheConfig) -> ModelReshapeState:
-        return cls(
-            qwen4_cache_layout=build_qwen4_kv_cache_layout(
-                kv_cache_config.kv_cache_groups,
-                kv_cache_config.num_blocks,
-            )
-        )
+def build_model_reshape_layout(kv_cache_config: KVCacheConfig) -> Qwen4KVCacheLayout | None:
+    """Build per-call model KV reshape layout once before iterating layers."""
+    return build_qwen4_kv_cache_layout(
+        kv_cache_config.kv_cache_groups,
+        kv_cache_config.num_blocks,
+    )
 
 
 def try_reshape_model_kv_cache_before_generic(
-    reshape_state: ModelReshapeState,
+    model_reshape_layout: Qwen4KVCacheLayout | None,
     layer_name: str,
     kv_cache_spec: KVCacheSpec,
     raw_cache: Any,
@@ -306,9 +276,9 @@ def try_reshape_model_kv_cache_before_generic(
     has_layerwise_reuse: bool,
 ) -> Any | None:
     """Model view reconstruction that runs before generic spec dispatch (Qwen4)."""
-    if reshape_state.qwen4_cache_layout is not None:
+    if model_reshape_layout is not None:
         return reshape_qwen4_kv_cache_layer(
-            reshape_state.qwen4_cache_layout,
+            model_reshape_layout,
             layer_name,
             kv_cache_spec,
             raw_cache,
@@ -361,6 +331,48 @@ def try_reshape_model_kv_cache_before_attention_spec(
 # ---------------------------------------------------------------------------
 
 
+def build_turboquant_formatted_slot_mappings(
+    attn_groups: Sequence[Sequence[AttentionGroup]],
+    kv_cache_groups: Sequence[Any],
+    slot_mappings: torch.Tensor,
+    num_input_tokens: int,
+) -> torch.Tensor | None:
+    """Format per-group DSA slot mappings when TurboQuant groups are active."""
+    if not uses_turboquant_groups(kv_cache_groups):
+        return None
+    dsa_builder = next(
+        (
+            builder
+            for cache_group in attn_groups
+            for attn_group in cache_group
+            if isinstance(builder := attn_group.get_metadata_builder(0), AscendDSAMetadataBuilder)
+        ),
+        None,
+    )
+    # TurboQuant is also the packed SFA main cache, which has no DSA
+    # metadata builder and does not consume a formatted slot mapping.
+    if dsa_builder is None:
+        return None
+    block_sizes = getattr(dsa_builder, "tq_group_block_sizes", None)
+    if block_sizes is None or block_sizes.dtype != slot_mappings.dtype or block_sizes.device != slot_mappings.device:
+        # Group geometry is fixed for this builder. Keep one device tensor
+        # so metadata preparation does not add an H2D copy on every step.
+        block_sizes = torch.tensor(
+            [
+                (layout.first_spec if isinstance(layout, UniformTypeKVCacheSpecs) else layout).num_states
+                for layout in map(get_group_layout, kv_cache_groups)
+            ],
+            dtype=slot_mappings.dtype,
+            device=slot_mappings.device,
+        ).unsqueeze(1)
+        dsa_builder.tq_group_block_sizes = block_sizes
+    plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
+    return plan.format_dsa_slot_mapping(
+        slot_mappings[:, :num_input_tokens],
+        block_sizes,
+    )
+
+
 @dataclass
 class ModelAttnMetadataStepContext:
     """Encapsulates model/builder-specific metadata quirks per forward step.
@@ -382,72 +394,6 @@ class ModelAttnMetadataStepContext:
     common_ratio_to_sas_metadata: dict[Any, Any] = field(default_factory=dict)
     common_v41_batch_metadata: dict[str, Any] = field(default_factory=dict)
     formatted_slot_mappings: torch.Tensor | None = None
-
-    @classmethod
-    def create(
-        cls,
-        *,
-        attn_groups: Sequence[Sequence[AttentionGroup]],
-        kv_cache_groups: Sequence[Any],
-        slot_mappings: torch.Tensor,
-        num_reqs: int,
-        num_actual_reqs: int,
-        num_actual_tokens: int,
-        num_input_tokens: int,
-        pcp_context: Any,
-        full_graph_mode: bool,
-        for_cudagraph_capture: bool,
-        skip_ring_state_update: bool,
-        draft_layer_names: set[str] | None,
-    ) -> ModelAttnMetadataStepContext:
-        formatted_slot_mappings = None
-        if uses_turboquant_groups(kv_cache_groups):
-            dsa_builder = next(
-                (
-                    builder
-                    for cache_group in attn_groups
-                    for attn_group in cache_group
-                    if isinstance(builder := attn_group.get_metadata_builder(0), AscendDSAMetadataBuilder)
-                ),
-                None,
-            )
-            # TurboQuant is also the packed SFA main cache, which has no DSA
-            # metadata builder and does not consume a formatted slot mapping.
-            if dsa_builder is not None:
-                block_sizes = getattr(dsa_builder, "tq_group_block_sizes", None)
-                if (
-                    block_sizes is None
-                    or block_sizes.dtype != slot_mappings.dtype
-                    or block_sizes.device != slot_mappings.device
-                ):
-                    # Group geometry is fixed for this builder. Keep one device tensor
-                    # so metadata preparation does not add an H2D copy on every step.
-                    block_sizes = torch.tensor(
-                        [
-                            (layout.first_spec if isinstance(layout, UniformTypeKVCacheSpecs) else layout).num_states
-                            for layout in map(get_group_layout, kv_cache_groups)
-                        ],
-                        dtype=slot_mappings.dtype,
-                        device=slot_mappings.device,
-                    ).unsqueeze(1)
-                    dsa_builder.tq_group_block_sizes = block_sizes
-                plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
-                formatted_slot_mappings = plan.format_dsa_slot_mapping(
-                    slot_mappings[:, :num_input_tokens],
-                    block_sizes,
-                )
-        return cls(
-            num_reqs=num_reqs,
-            num_actual_reqs=num_actual_reqs,
-            num_actual_tokens=num_actual_tokens,
-            num_input_tokens=num_input_tokens,
-            pcp_context=pcp_context,
-            full_graph_mode=full_graph_mode,
-            for_cudagraph_capture=for_cudagraph_capture,
-            skip_ring_state_update=skip_ring_state_update,
-            draft_layer_names=draft_layer_names,
-            formatted_slot_mappings=formatted_slot_mappings,
-        )
 
     def prepare_group_variants_and_kwargs(
         self,

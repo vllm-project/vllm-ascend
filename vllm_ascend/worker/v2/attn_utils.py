@@ -89,9 +89,10 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.models.common.kv_cache_isolation import (
     ModelAttnMetadataStepContext,
-    ModelReshapeState,
     ModelTensorAllocationState,
     allocate_shared_attention_kv_cache,  # noqa: F401
+    build_model_reshape_layout,
+    build_turboquant_formatted_slot_mappings,
     can_share_full_and_sliding_kv_cache,  # noqa: F401
     is_excluded_from_hybrid_attention_alignment,
     requires_model_hybrid_backing,
@@ -485,10 +486,7 @@ def build_attn_metadata(
     attn_metadata: dict[str, Any] = {}
     step_metadata_builders: list[tuple[list[str], Any]] = []
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    model_metadata_ctx = ModelAttnMetadataStepContext.create(
-        attn_groups=attn_groups,
-        kv_cache_groups=kv_cache_groups,
-        slot_mappings=slot_mappings,
+    model_metadata_ctx = ModelAttnMetadataStepContext(
         num_reqs=num_reqs,
         num_actual_reqs=num_actual_reqs,
         num_actual_tokens=num_actual_tokens,
@@ -498,6 +496,12 @@ def build_attn_metadata(
         for_cudagraph_capture=for_cudagraph_capture,
         skip_ring_state_update=skip_ring_state_update,
         draft_layer_names=draft_layer_names,
+        formatted_slot_mappings=build_turboquant_formatted_slot_mappings(
+            attn_groups,
+            kv_cache_groups,
+            slot_mappings,
+            num_input_tokens,
+        ),
     )
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
@@ -1532,7 +1536,7 @@ def _reshape_kv_cache_v2(
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     kv_caches: dict[str, Any] = {}
-    model_reshape_state = ModelReshapeState.from_kv_cache_config(kv_cache_config)
+    model_reshape_layout = build_model_reshape_layout(kv_cache_config)
     has_layerwise_reuse = get_layerwise_reuse_layout(kv_cache_config) is not None
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
@@ -1558,7 +1562,7 @@ def _reshape_kv_cache_v2(
                 continue
 
             model_view = try_reshape_model_kv_cache_before_generic(
-                model_reshape_state,
+                model_reshape_layout,
                 layer_name,
                 kv_cache_spec,
                 kv_cache_raw_tensors[layer_name],

@@ -754,12 +754,9 @@ def allocate_qwen4_kv_cache(
         if cache_owner.role in (PLE, HIDDEN):
             # PLE indexed updates require dense blocks; r2's larger
             # stride would materialize the entire state pool.
-            size = (
-                cache_owner.spec.state_content_size_bytes
-                if isinstance(cache_owner.spec, MambaSpec)
-                else cache_owner.spec.page_size_bytes
+            kv_cache_raw_tensors[cache_owner.layer_name] = allocate_fn(
+                kv_cache_config.num_blocks * _private_page_bytes(cache_owner)
             )
-            kv_cache_raw_tensors[cache_owner.layer_name] = allocate_fn(kv_cache_config.num_blocks * size)
         else:
             kv_cache_raw_tensors[cache_owner.layer_name] = backing
     return kv_cache_raw_tensors
