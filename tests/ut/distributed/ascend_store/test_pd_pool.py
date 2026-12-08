@@ -842,10 +842,12 @@ def test_pd_allocation_failure_propagates_and_cleans_up(monkeypatch, full):
     good = PoolPDRequest(
         "good", length, "good", [[2]], [b"g2", b"g4"], handoff_ttl_s=60, handoff_id="755f85c2723bb39381c7379a604160d8"
     )
+    tail_keys = {plan.key for plan in worker._plans(good, tail_only=True, writing=True)}
     bad_keys = set(worker._plans(bad, tail_only=False, writing=True, keys_only=True))
     alloc = backend.batch_alloc
 
     def reject_bad(keys, sizes, ttl):
+        assert ttl > 0
         return [0] * len(keys) if bad_keys.intersection(keys) else alloc(keys, sizes, ttl)
 
     monkeypatch.setattr(backend, "batch_alloc", reject_bad)
@@ -873,7 +875,13 @@ def test_pd_allocation_failure_propagates_and_cleans_up(monkeypatch, full):
         with pytest.raises(MemCacheAllocationError):
             worker.prepare(metadata)
     assert not bad_keys.intersection(backend.readable)
-    assert not backend.leases
+    if full:
+        assert not backend.leases
+    else:
+        # An unpublished allocation keeps its write lease until the backend TTL.
+        assert tail_keys and backend.leases == tail_keys
+        assert tail_keys.isdisjoint(backend.readable)
+    assert not common.io._references
     assert not worker.tails
     assert not worker.handoff_requests
 
@@ -954,11 +962,9 @@ def test_deferred_draft_publication_propagates_pin_failure(monkeypatch, fail_pin
     connector = object.__new__(LayerwisePoolConnector)
     connector.worker = worker
     connector._connector_metadata = metadata
-    runtime = object.__new__(ActiveKVConnector)
-    runtime._mrope_position_deltas = {}
-    runtime._disabled = False
-    runtime._pending_load_kwargs = None
-    runtime.kv_connector = connector
+    monkeypatch.setattr("vllm.v1.worker.gpu.kv_connector.get_kv_transfer_group", lambda: connector)
+    monkeypatch.setattr(connector, "register_kv_caches", MagicMock())
+    runtime = ActiveKVConnector(MagicMock(), {})
     if fail_pin:
         monkeypatch.setattr(backend, "soft_pin_add", lambda keys, ttl: [-3102] * len(keys))
 

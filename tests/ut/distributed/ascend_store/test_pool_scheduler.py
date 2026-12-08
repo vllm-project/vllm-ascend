@@ -999,13 +999,13 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         scheduler.shared_pool_enabled = True
         tracker = RequestTracker("r1", 48, allocated_block_ids=[[1, 2, 3, 4]])
         tokens = list(range(64))
-        hashes = [b"hash"] * 4
-        first = scheduler._build_req_meta(tracker, hashes, LoadSpec(0, 32, True), tokens, False)
+        request = SimpleNamespace(block_hashes=[b"hash"] * 4, all_token_ids=tokens)
+        first = scheduler._build_req_meta(tracker, request, LoadSpec(0, 32, True), tokens, False)
         self.assertFalse(first.can_save)
         self.assertEqual(first.shared_pool_prefix_end, 32)
 
         tracker.token_len = 64
-        second = scheduler._build_req_meta(tracker, hashes, None, tokens, False)
+        second = scheduler._build_req_meta(tracker, request, None, tokens, False)
         self.assertTrue(second.can_save)
         self.assertIsNone(second.load_spec)
         self.assertEqual(second.shared_pool_prefix_end, 32)
