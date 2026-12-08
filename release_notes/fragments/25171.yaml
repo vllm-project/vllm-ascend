@@ -1,0 +1,7 @@
+pr: 25171
+entries:
+  - category: performance
+    text: >-
+      PCP MXFP8 O-projections now keep one ND weight shard for local computation
+      and weight all-gather, avoiding repeated conversion from NZ without
+      allocating a separate ND communication copy.
