@@ -108,6 +108,19 @@ def build_tables(tokenizer_json, *, model_vocab_size: int, think_end: int = -1):
             norm[i] = ids.setdefault(("special", i), len(ids) + 1)
             chars[i] = len(piece)
             continue
+        # ByteLevel maps this prefix to an ASCII space and leaves ASCII
+        # letters and digits unchanged.
+        leading_space = piece.startswith("Ġ")
+        word = piece[1:] if leading_space else piece
+        if word.isascii() and word.isalnum():
+            chars[i] = min(len(piece), 32767)
+            ws[i] = int(leading_space)
+            if not leading_space and word == word[0] * len(word):
+                run_char[i] = ord(word[0])
+            key = word.lower()
+            norm[i] = ids.setdefault(key, len(ids) + 1)
+            marker[i] = key in MARKERS
+            continue
         try:
             s = bytes(bd[c] for c in piece).decode("utf-8")
         except (KeyError, UnicodeDecodeError):

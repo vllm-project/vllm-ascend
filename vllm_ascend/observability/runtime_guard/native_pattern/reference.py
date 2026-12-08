@@ -109,9 +109,10 @@ class Ngrams:
             self.outgoing_weight = _u64(self.outgoing_weight * HASH_BASE)
         self.positions: dict[int, deque[int]] = {}
         self.history: deque[tuple[int, int]] = deque()
-        self.counts = [Ring(1089) for _ in range(4)]
+        self.counts = [Ring(1089 if i in ((0, 1, 3) if size == 4 else (2,)) else 0) for i in range(4)]
         for r in self.counts:
-            r.push(0)
+            if r.a:
+                r.push(0)
 
     def push(self, id_: int, answer: int) -> None:
         if self.m >= (1 << 24):
@@ -144,10 +145,12 @@ class Ngrams:
                 d2 = self.m - q[-2]
             q.append(self.m)
             self.history.append((self.m, key))
-        self.counts[0].add(int(count >= 3))
-        self.counts[1].add(int(count >= 5))
-        self.counts[2].add(int(count >= 2 and abs(d2 - 2 * d1) <= (d1 >> 3)))
-        self.counts[3].add(int(count == 0))
+        if self.ng == 4:
+            self.counts[0].add(int(count >= 3))
+            self.counts[1].add(int(count >= 5))
+            self.counts[3].add(int(count == 0))
+        else:
+            self.counts[2].add(int(count >= 2 and abs(d2 - 2 * d1) <= (d1 >> 3)))
         self.m += 1
 
 
@@ -193,8 +196,6 @@ class _RefState:
     n8: Ngrams = field(default_factory=lambda: Ngrams(8))
     raw: Ring = field(default_factory=lambda: Ring(RAW_KEEP))
     sep: Ring = field(default_factory=lambda: Ring(321))
-    chars: Ring = field(default_factory=lambda: Ring(321))
-    ws: Ring = field(default_factory=lambda: Ring(321))
     repeat: Ring = field(default_factory=lambda: Ring(2113))
     marker: Ring = field(default_factory=lambda: Ring(1089))
     duplicate: Ring = field(default_factory=lambda: Ring(81))
@@ -211,7 +212,7 @@ class _RefState:
     def __post_init__(self):
         self.seen = bytearray(self.tables.norm_id_span // 8 + 1)
         self.streak = [0] * self.tables.num_rules
-        for r in (self.sep, self.chars, self.ws, self.repeat, self.marker, self.duplicate):
+        for r in (self.sep, self.repeat, self.marker, self.duplicate):
             r.push(0)
 
     @property
@@ -283,8 +284,6 @@ class _RefState:
                 self.close_sentence()
             self.raw.push(id_)
             self.sep.add(int(norm == -1))
-            self.chars.add(ch)
-            self.ws.add(int(tables.ws[id_]))
             self.marker.add(int(tables.marker[id_]))
             if rc < 0:
                 self.run_char = -1
