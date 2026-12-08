@@ -36,8 +36,6 @@ def _patch_model_config_validation() -> None:
     from vllm.config.model import ModelConfig
     from vllm.config.speculative import MTPModelTypes
 
-    from vllm_ascend.utils import get_model_dcp_validator
-
     original_verify = ModelConfig.verify_with_parallel_config
     if getattr(original_verify, "_vllm_ascend_pp_mtp_patched", False):
         return
@@ -46,16 +44,6 @@ def _patch_model_config_validation() -> None:
 
     @wraps(original_verify)
     def _patched_verify_with_parallel_config(self, parallel_config):
-        if (
-            parallel_config.decode_context_parallel_size > 1
-            and (validator := get_model_dcp_validator(self)) is not None
-            and validator.supports_topology(parallel_config)
-        ):
-            # PCP ranks share the TP KV heads. Only upstream's TP-head check
-            # needs a different view; the worker still receives the real DCP.
-            # TODO: Remove this QSA workaround once the main2main pin includes vllm-project/vllm#70610.
-            parallel_config = copy.copy(parallel_config)
-            parallel_config.decode_context_parallel_size = 1
         hf_config = getattr(self, "hf_config", None)
         model_type = getattr(hf_config, "model_type", None)
         architectures = getattr(self, "architectures", ())
