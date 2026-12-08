@@ -26,6 +26,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import RecurrentConfig
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -46,6 +47,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
+from .pcp import PCPBlockLayoutMixin, configure_pcp_block_layout
 from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
@@ -98,12 +100,25 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
+class AscendQwen4ExpDecoderLayer(PCPBlockLayoutMixin, upstream_model.Qwen4ExpDecoderLayer):
+    """Add opt-in PCP block boundaries around the upstream decoder."""
+
+
+# The upstream layer factory resolves this global at model construction time.
+# Keep its forward authoritative; remove this binding when upstream exposes
+# recurrent block layout hooks for hardware plugins.
+upstream_model.Qwen4ExpDecoderLayer = AscendQwen4ExpDecoderLayer
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
     """Qwen4Exp backbone with Ascend-safe graph shape annotations."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
+        recurrent_config = RecurrentConfig.from_additional_config(getattr(vllm_config, "additional_config", None) or {})
+        recurrent_config.validate_runtime(vllm_config)
+        self._pcp_block_layout_enabled = recurrent_config.enable_pcp_block_layout
         if use_pcp:
             if parallel.decode_context_parallel_size != 1:
                 raise NotImplementedError("Qwen4Exp PCP requires DCP=1")
@@ -124,6 +139,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
             for layer in self.layers[self.start_layer : self.end_layer]:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+            if self._pcp_block_layout_enabled:
+                configure_pcp_block_layout(self.layers[self.start_layer : self.end_layer])
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.
@@ -175,6 +192,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
         """Adapt the upstream PP boundary to Ascend's full-token transport."""
+        if self._pcp_block_layout_enabled and kwargs.get("deepstack_input_embeds") is not None:
+            raise ValueError("recurrent_config.enable_pcp_block_layout does not support DeepStack inputs")
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]

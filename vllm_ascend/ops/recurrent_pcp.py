@@ -84,33 +84,75 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         return self._attach_pcp(metadata, getattr(common_attn_metadata, "pcp_context", None))
 
 
-def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+def pcp_gather_tokens(
+    hidden_states: torch.Tensor, pcp_size: int, layer_name: str, restore_order: bool = True
+) -> torch.Tensor:
     """All-gather token rows and restore request order at the padded extent."""
     context = get_forward_context()
     gathered = get_pcp_group().all_gather(hidden_states.contiguous(), dim=0)
     metadata = (context.attn_metadata or {}).get(layer_name)
-    if metadata is None:
-        # Profiling may omit the recurrent metadata. Keep the gathered extent.
+    if metadata is None or not restore_order:
+        # Profiling may omit the recurrent metadata. Logical shards are already ordered.
         return gathered
     output = gathered.index_select(0, metadata.pcp_restore_idx)
     return output.masked_fill(~metadata.pcp_restore_mask[:, None], 0)
 
 
-def pcp_gather_tokens_fake(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+def pcp_gather_tokens_fake(
+    hidden_states: torch.Tensor, pcp_size: int, layer_name: str, restore_order: bool = True
+) -> torch.Tensor:
     return hidden_states.new_empty((hidden_states.shape[0] * pcp_size, hidden_states.shape[1]))
 
 
-def pcp_scatter_tokens(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+def pcp_scatter_tokens(
+    output: torch.Tensor, pcp_size: int, layer_name: str, logical_shards: bool = False
+) -> torch.Tensor:
     """Select and pad the current rank's rows from a restored tensor."""
     metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
+    if logical_shards:
+        local_tokens = output.shape[0] // pcp_size
+        start = get_pcp_group().rank_in_group * local_tokens
+        local_output = output[start : start + local_tokens]
+        if metadata is None:
+            return local_output.clone()
+        return local_output.masked_fill(~metadata.pcp_restore_mask[start : start + local_tokens, None], 0)
     if metadata is None:
         return output[: output.shape[0] // pcp_size].clone()
     local_output = output.index_select(0, metadata.pcp_local_idx)
     return local_output.masked_fill(~metadata.pcp_local_mask[:, None], 0)
 
 
-def pcp_scatter_tokens_fake(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+def pcp_scatter_tokens_fake(
+    output: torch.Tensor, pcp_size: int, layer_name: str, logical_shards: bool = False
+) -> torch.Tensor:
     return output.new_empty((output.shape[0] // pcp_size, output.shape[1]))
+
+
+def pcp_relayout_tokens(hidden_states: torch.Tensor, layer_name: str, to_logical: bool) -> torch.Tensor:
+    """Redistribute a local HC residual at a recurrent-block boundary.
+
+    Only TP1 is supported. Metadata buffers are refreshed by the builder and
+    remain at stable addresses. Invalid destinations are explicitly zeroed.
+    No cache state or request ownership is changed by this activation layout.
+    """
+    metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
+    if metadata is None:
+        return hidden_states.clone()
+    group = get_pcp_group()
+    gathered = group.all_gather(hidden_states.contiguous(), dim=0)
+    if to_logical:
+        start = group.rank_in_group * hidden_states.shape[0]
+        stop = start + hidden_states.shape[0]
+        indices = metadata.pcp_restore_idx[start:stop]
+        mask = metadata.pcp_restore_mask[start:stop]
+    else:
+        indices = metadata.pcp_local_idx
+        mask = metadata.pcp_local_mask
+    return gathered.index_select(0, indices).masked_fill(~mask[:, None], 0)
+
+
+def pcp_relayout_tokens_fake(hidden_states: torch.Tensor, layer_name: str, to_logical: bool) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
 
 
 # Fake shapes depend only on input shapes and configured parallel size. Python
@@ -127,4 +169,11 @@ direct_register_custom_op(
     op_func=pcp_scatter_tokens,
     mutates_args=[],
     fake_impl=pcp_scatter_tokens_fake,
+)
+
+direct_register_custom_op(
+    op_name="pcp_relayout_tokens",
+    op_func=pcp_relayout_tokens,
+    mutates_args=[],
+    fake_impl=pcp_relayout_tokens_fake,
 )

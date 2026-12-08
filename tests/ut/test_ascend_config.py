@@ -42,6 +42,7 @@ from vllm_ascend.ascend_config import (
     FinegrainedTPConfig,
     KVPPConfig,
     QuantizedAllReduceConfig,
+    RecurrentConfig,
     RejectionSamplerConfig,
     RlConfig,
     SchedulerConfig,
@@ -57,6 +58,48 @@ from vllm_ascend.ascend_config import (
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
+
+
+def test_recurrent_config_schema():
+    assert not RecurrentConfig.from_additional_config({}).enable_pcp_block_layout
+    assert RecurrentConfig.from_additional_config(
+        {"recurrent_config": {"enable_pcp_block_layout": True}}
+    ).enable_pcp_block_layout
+    for values in ({"recurrent_config": None}, {"recurrent_config": []}, {"recurrent_config": {"unexpected": True}}):
+        try:
+            RecurrentConfig.from_additional_config(values)
+        except ValueError:
+            continue
+        raise AssertionError(f"Invalid configuration accepted: {values!r}")
+
+
+def test_recurrent_config_runtime_constraints():
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, tensor_parallel_size=1, use_ubatching=False),
+        model_config=SimpleNamespace(enforce_eager=True),
+        lora_config=None,
+    )
+    config.parallel_config.enable_eplb = False
+    recurrent = RecurrentConfig(enable_pcp_block_layout=True)
+    recurrent.validate_runtime(config)
+    for owner, key, value in (
+        (config.parallel_config, "prefill_context_parallel_size", 1),
+        (config.parallel_config, "tensor_parallel_size", 2),
+        (config.parallel_config, "use_ubatching", True),
+        (config.model_config, "enforce_eager", False),
+        (config, "lora_config", SimpleNamespace()),
+        (config.parallel_config, "enable_eplb", True),
+    ):
+        previous = getattr(owner, key)
+        setattr(owner, key, value)
+        try:
+            recurrent.validate_runtime(config)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Unsupported runtime accepted: {key}={value}")
+        RecurrentConfig().validate_runtime(config)
+        setattr(owner, key, previous)
 
 
 def test_shared_engram_config_schema():

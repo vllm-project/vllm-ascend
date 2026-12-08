@@ -1,0 +1,10 @@
+pr: 25047
+entries:
+  - category: config
+    text: >-
+      Added the experimental recurrent_config.enable_pcp_block_layout option
+      for Qwen3.8-Flash-Next with TP1, PCP, and eager execution. It reduces
+      intermediate token permutations across consecutive recurrent decoder
+      layers, with additional HC communication at block boundaries; it is
+      disabled by default and requires workload-specific performance validation.
+    model: qwen3.8-flash-next

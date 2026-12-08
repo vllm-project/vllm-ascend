@@ -71,6 +71,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
+| `recurrent_config` | dict | `{}` | Experimental recurrent-block execution options. See [Recurrent block layout](#recurrent-block-layout). |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
@@ -80,6 +81,32 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
+
+<span id="recurrent-block-layout"></span>**Recurrent block layout**
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `recurrent_config.enable_pcp_block_layout` | bool | `False` | Keep consecutive Qwen3.8-Flash-Next GDN decoder layers, including their HC and MoE computations, in logical contiguous PCP token shards. Requires PCP > 1, TP = 1, `--enforce-eager`, and no ubatching, DeepStack inputs, LoRA, or EPLB. |
+
+Enable this experimental path with
+`--additional-config '{"recurrent_config":{"enable_pcp_block_layout":true}}'`.
+Existing PCP projection-sharding and sequence-parallel options do not control
+the token layout across decoder layers, so they cannot select this experiment.
+
+Each run of at least two GDN layers converts its HC state at entry and exit.
+Within the run, PCP all-gather already produces logical token order, so GDN
+does not launch separate input row-permutation operations. After the existing
+output projection and reduction, GDN selects contiguous logical token shards.
+PLE, full attention, and PP stage boundaries terminate runs. Single GDN layers
+and layers containing PLE retain the original execution path. No cache or
+request ownership changes. DeepStack input is rejected before model execution.
+
+The boundary conversions gather the wider HC residual and materialize pending
+HC updates. They may cost more than the permutations they remove. This option
+is disabled by default until real-weight accuracy, latency, throughput, and
+memory comparisons qualify it on the target hardware. Compare the same workload
+with the option off and on; CPU layout tests do not establish NPU accuracy or
+performance. Removing these kernels does not eliminate the per-layer collectives.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
