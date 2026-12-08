@@ -110,6 +110,8 @@ class PrefillMoEGraphs:
                 graph = torch.npu.NPUGraph()
                 with torch.npu.graph(graph, pool=self.pool):
                     result = layer._forward_with_preselected_comm(hidden_states=x, router_logits=logits, input_ids=ids)
+                if hasattr(graph, "super_kernel_optimize"):
+                    graph.super_kernel_optimize(optimize_options={"dcci_after_kernel_end": [".*"]})
             finally:
                 _EXTRA_CTX.in_profile_run = True
             self.graphs[graph_key] = (graph, result)

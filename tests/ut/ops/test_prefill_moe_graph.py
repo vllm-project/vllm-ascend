@@ -72,6 +72,39 @@ def test_replay_clears_idle_padding_and_returns_owned_outputs_and_milestones():
         assert len(cache.buffers) == len(cache.graphs) == 1
 
 
+def test_capture_enables_super_kernel_optimize():
+    cache = PrefillMoEGraphs.__new__(PrefillMoEGraphs)
+    cache.sizes, cache.cut, cache.pool, cache.buffers, cache.graphs = (1024, 128), 20, object(), {}, {}
+    out = torch.ones(128, 4, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        layer_name="language_model.model.layers.21.mlp.experts",
+        quant_type=QuantType.W4A8,
+        router=SimpleNamespace(eplb_state=None),
+        _forward_with_preselected_comm=Mock(return_value=out),
+    )
+    graph = Mock()
+    fake_npu = SimpleNamespace(
+        synchronize=Mock(),
+        NPUGraph=Mock(return_value=graph),
+        graph=Mock(return_value=Mock(__enter__=Mock(), __exit__=Mock(return_value=False))),
+    )
+    ctx = SimpleNamespace(
+        max_tokens_across_dp=128,
+        is_draft_model=False,
+        moe_comm_type=MoECommType.ALLGATHER,
+        in_profile_run=True,
+    )
+    with (
+        patch("vllm_ascend.ops.fused_moe.prefill_graph._EXTRA_CTX", ctx),
+        patch.object(prefill_graph.torch, "npu", fake_npu, create=True),
+    ):
+        result = cache.run(layer, torch.ones(128, 4, dtype=torch.bfloat16), torch.ones(128, 2), torch.arange(128))
+    torch.testing.assert_close(result, out)
+    graph.super_kernel_optimize.assert_called_once_with(optimize_options={"dcci_after_kernel_end": [".*"]})
+    graph.replay.assert_called_once_with()
+    assert ctx.in_profile_run is True
+
+
 def test_graph_cache_is_model_owned_even_with_a_shared_communicator():
     method, layer = Mock(), Mock()
     first, second = [SimpleNamespace(prefill_moe_graph_plan=((1024, 128), 20)) for _ in range(2)]
