@@ -13,6 +13,13 @@ and writes the speculative correction and key/gate records. Serving also writes
 the decay and normalized-key caches for commit. The checkpoint stays read-only
 during verification.
 
+The decode kernels use TileLang SIMD vector functions for the convolution,
+gates, reductions and record conversion. The uniform verifier uses a Cube
+matrix multiply for the checkpoint projection on A5. Single-request windows
+of up to four tokens use SIMD for this projection. For two- and three-position
+windows, up to ten requests use the SIMD projection in both entry points.
+Each vector block projects one head across requests.
+
 ## Calling the kernel
 
 ```python
@@ -44,15 +51,30 @@ Any batch containing prefill, including chunked or resumed prefill, uses native 
 
 Ordinary decode updates the FP32 checkpoint. Speculative verification writes
 request-ordered records for the commit step. Each replay reads the current
-request lengths, cache page IDs and accepted-token counts. For MTP5 and MTP7
-with 11–100 requests, capture reuses one compiled uniform verifier per window
-and cache layout across batch sizes. Padded rows produce zero activations and
+request lengths, cache page IDs and accepted-token counts. For MTP5 and MTP7,
+capture reuses a compiled verifier within each multi-request batch range
+(2–10 and 11–100) for a given window and cache layout. Padded rows produce zero activations and
 leave cache pages untouched.
 
 ### A5 decode measurements
 
-The chart compares native KDA, the previous TileLang schedule at `766aae8`,
-and the wide-batch schedule on one Ascend 950DT 9581. Each point measures
+The SIMD measurements compare the decode kernels with PR revision `77e6cfd`
+on one Ascend 950DT 9581. Each point measures one post-projection KDA layer
+with a 131,072-token synthetic prefix and one accepted token per request.
+Both the graph and eager entry points are captured for device-event timing.
+Each replay contains eight calls. After four warm-ups, the benchmark takes
+31 paired samples, alternating which implementation runs first. When the
+initial P50s differ by at most 1% in either direction, four additional
+captures bring the total to 155 samples per implementation for that point.
+
+![Ordinary decode, MTP5 and MTP7 device P50 across batches 1 to 100](decode_simd_a5.png)
+
+![Device P50 for both entry points and the remaining supported windows across batches 1 to 10](decode_simd_short_a5.png)
+
+#### Earlier wide-batch measurements
+
+The chart below compares native KDA, the TileLang schedule at `766aae8`,
+and the wide-batch schedule at `0c1a1c4` on the same A5 model. Each point measures
 post-projection KDA for a single layer using a checkpoint from a 131,072-token
 synthetic prefix. Each request accepts one token. The plotted value is the
 median of 21 interleaved device-event samples per implementation, with eight

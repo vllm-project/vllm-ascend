@@ -70,7 +70,7 @@ def inputs(rows, batch):
 
 
 @pytest.mark.parametrize("tokens", range(1, 17))
-@pytest.mark.parametrize("batch", [1, 2, 4, 7, 10])
+@pytest.mark.parametrize("batch", [1, 2, 4, 7, 10, 11])
 @pytest.mark.parametrize("records_by_request", [True, False])
 def test_projected_inputs_and_cache_binding(kda, operator, batch, tokens, records_by_request):
     operator._records_by_request = records_by_request
@@ -80,20 +80,23 @@ def test_projected_inputs_and_cache_binding(kda, operator, batch, tokens, record
     projected, f_gate, g_gate, metadata, out = inputs(batch * tokens, batch)
     with patch.object(kda, "compile_verify") as compiler:
         assert operator(projected, f_gate, g_gate, metadata, out) is out
+    strided_history = batch > 1 or tokens in (2, 3, 4, 6)
     compiler.assert_called_once_with(
         *operator.config,
         tokens,
         single_request=batch == 1,
-        simd=batch >= 10 or (batch >= 7 and tokens == 6) or (batch > 1 and 9 <= tokens <= 11),
-        vector_checkpoint=batch == 1 and tokens <= 4,
-        reuse_weights=batch in kda.WEIGHT_REUSE_BATCHES_BY_TOKENS.get(tokens, ()),
+        vector_checkpoint=(batch == 1 and tokens <= 4) or (batch <= 10 and tokens in (2, 3)),
+        reuse_weights=(batch > 1 and tokens in (2, 5, 6, 8)) or batch > 10,
         records_by_request=records_by_request,
-        strided_history=batch > 1,
+        strided_history=strided_history,
+        direct_mtp_records=(tokens == 6 and batch <= 10)
+        or (tokens == 5 and 1 < batch <= 10)
+        or (tokens == 8 and batch > 1),
     )
     compiler.return_value.assert_called_once()
     args = compiler.return_value.call_args.args
     assert args[:4] == (projected, f_gate, g_gate, operator.cw)
-    assert args[4] is operator.conv if batch == 1 else args[4]._base is operator.conv
+    assert args[4]._base is operator.conv if strided_history else args[4] is operator.conv
     assert args[5:] == (
         operator.state,
         metadata,
@@ -108,9 +111,20 @@ def test_projected_inputs_and_cache_binding(kda, operator, batch, tokens, record
 
 
 @pytest.mark.parametrize(
-    ("single_request", "tokens", "simd"), [(True, 6, False), (True, 9, False), (False, 6, False), (False, 6, True)]
+    ("single_request", "tokens", "lower_bound", "direct_mtp_records", "graph_batch", "precompute_keys"),
+    [
+        (True, 6, -5, False, 0, True),
+        (True, 8, -20, False, 0, False),
+        (True, 9, -5, False, 0, False),
+        (False, 6, -5, True, 0, False),
+        (False, 8, -5, True, 0, True),
+        (False, 6, -5, True, None, True),
+        (True, 8, -5, True, 1, False),
+    ],
 )
-def test_middle_compiles_tilelang_program(kda, single_request, tokens, simd):
+def test_middle_compiles_tilelang_program(
+    kda, single_request, tokens, lower_bound, direct_mtp_records, graph_batch, precompute_keys
+):
     layout = (12 * 197 + 3, 197, 8192, 64 * 16, 64 * 16, 16, 16)
     compile_tilelang = Mock()
     kda.compile_verify.cache_clear()
@@ -121,14 +135,15 @@ def test_middle_compiles_tilelang_program(kda, single_request, tokens, simd):
         try:
             result = kda.compile_verify(
                 1e-6,
-                -5,
+                lower_bound,
                 layout,
                 tokens,
                 single_request=single_request,
-                simd=simd,
                 vector_checkpoint=False,
                 reuse_weights=not single_request,
                 records_by_request=True,
+                graph_batch=graph_batch,
+                direct_mtp_records=direct_mtp_records,
             )
         finally:
             kda.compile_verify.cache_clear()
@@ -137,8 +152,8 @@ def test_middle_compiles_tilelang_program(kda, single_request, tokens, simd):
     assert config.batch == (1 if single_request else 2)
     assert selected.call_args.kwargs == dict(
         page_layout=layout,
-        simd_convolution=simd,
         fast_math=True,
+        precompute_keys=precompute_keys,
         reuse_weights=not single_request,
         strided_history=False,
     )
@@ -184,6 +199,13 @@ def test_request_record_capacity(kda, operator):
     ("batch", "tokens", "capacity", "tuned", "prepared"),
     [
         (10, 6, 100, True, True),
+        (1, 6, 100, True, True),
+        (2, 8, 100, True, True),
+        (2, 4, 100, True, True),
+        (4, 2, 100, True, True),
+        (4, 3, 100, True, True),
+        (4, 5, 100, True, True),
+        (4, 7, 100, True, True),
         (11, 6, 100, True, True),
         (100, 8, 100, True, True),
         (101, 8, 101, True, False),
@@ -202,7 +224,15 @@ def test_uniform_graph_batch_limits(kda, operator, batch, tokens, capacity, tune
     assert ((batch, tokens) in operator._uniform_graphs) == prepared
     if prepared:
         compiler.assert_called_once()
-        assert compiler.call_args.kwargs["graph_batch"] == (batch if batch <= 10 else None)
+        shared = tuned and batch > 1 and tokens in (5, 6, 7, 8)
+        assert compiler.call_args.kwargs["graph_batch"] == (None if shared else batch)
+        assert compiler.call_args.kwargs["reuse_weights"] is (shared or (tuned and batch > 1 and tokens == 2))
+        assert compiler.call_args.kwargs["vector_checkpoint"] is (
+            tuned and (batch == 1 and tokens <= 4 or batch <= 10 and tokens in (2, 3))
+        )
+        assert compiler.call_args.kwargs["direct_mtp_records"] is (
+            tuned and batch <= 10 and (tokens in (6, 8) or (batch > 1 and tokens in (5, 7)))
+        )
     else:
         compiler.assert_not_called()
 

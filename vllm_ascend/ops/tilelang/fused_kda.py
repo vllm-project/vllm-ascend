@@ -22,7 +22,6 @@ _PACKED_INPUTS_KEY = "glm53_flash_fused_kda_inputs"
 _MAX_BATCH = 10
 _MAX_MTP_GRAPH_BATCH = 100
 _MAX_VERIFY_TOKENS = 8
-WEIGHT_REUSE_BATCHES_BY_TOKENS = {2: range(3, 6), 5: range(2, 5)}
 
 
 def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group=None, graph_batch=0, graph_rows=None):
@@ -98,7 +97,6 @@ def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group
 def kda_verify_program(
     c,
     *,
-    simd_convolution=False,
     reuse_weights=False,
     fast_math=False,
     precompute_keys=False,
@@ -110,10 +108,10 @@ def kda_verify_program(
     # Use the hardware FP32 SFU on the measured verify schedules.
     six_token_shape = (c.tokens, c.hidden, c.heads, c.dim) == (6, 4096, 64, 128)
     sfu_precision = "ftz_true" if six_token_shape or fast_math else None
-    direct_history = six_token_shape and c.batch == 1
     single_wave = c.batch == 1
     vector_checkpoint = getattr(c, "vector_checkpoint", False)
     records_by_request = getattr(c, "records_by_request", False)
+    direct_mtp_records = getattr(c, "direct_mtp_records", False)
     graph_batch = getattr(c, "graph_batch", 0)
     B, L, H, D = graph_batch or T.dynamic("B"), c.tokens, c.heads, c.dim
     # Wide graphs share one JIT program per token window. Read the physical
@@ -121,6 +119,12 @@ def kda_verify_program(
     graph_rows = T.dynamic("graph_rows") if graph_batch is None else None
     if graph_rows is not None:
         B = graph_rows // L
+    # Read aligned beta rows when all head scalars can share a DMA transfer.
+    beta_width = H if (graph_batch == 0 and L == 8) or (direct_mtp_records and L in (5, 7)) else 1
+    if L == 5 and graph_batch is None:
+        # One 64-byte read supplies the BF16 beta scalars for half the heads.
+        beta_width = 32
+    projection_steps = 1 if single_wave and L == 2 else L
     # Both query and key rows are packed into the same Cube operand.
     state_rows = 16 if L <= 8 else 32
 
@@ -158,8 +162,7 @@ def kda_verify_program(
         )
 
     def head_grid():
-        # A vector-only checkpoint has no Cube task to launch the second
-        # MixedKernel sub-block. Bind both head coordinates to the block grid.
+        # Each vector block owns one head and reuses its weights across requests.
         return T.Kernel(H) if vector_checkpoint else T.MixedKernel(32, sids=2)
 
     def head_indices(block):
@@ -168,6 +171,8 @@ def kda_verify_program(
     def jobs(core):
         if single_wave:
             return T.Unroll(1)
+        if direct_mtp_records:
+            return T.Pipelined(B, num_stages=3, annotations={"enable_offset": True})
         return T.Pipelined(T.ceildiv(B * (H // 2) - core, 32), num_stages=3, annotations={"enable_offset": True})
 
     @T.macro
@@ -177,15 +182,11 @@ def kda_verify_program(
             g0 = T.alloc_shared((L, D), "bfloat16")
             g1 = T.alloc_shared((L, D), "bfloat16")
             window = T.alloc_shared((3, L + 3, D), "bfloat16")
-            cache = T.alloc_shared((3, L + 2, D), "bfloat16")
             cw = T.alloc_shared((3, 4, D), "bfloat16")
             conv = T.alloc_shared((3, L, D), "bfloat16")
             gate_weights = T.alloc_shared((L, D), "float32")
-            if not simd_convolution:
-                betaf = T.alloc_shared((L,), "float32")
-            beta = T.alloc_shared((L, 1), "bfloat16")
+            beta = T.alloc_shared((L, beta_width), "bfloat16")
             bs = T.alloc_shared((L,), "float32")
-            ac = T.alloc_shared((1,), "int32")
             alog = T.alloc_shared((1,), "float32")
             dt = T.alloc_shared((D,), "float32")
             nw = T.alloc_shared((D,), "bfloat16")
@@ -205,7 +206,8 @@ def kda_verify_program(
             cq = T.alloc_shared((L, L), "float32")
             T.set_hf32_mode(None)
             corr = T.alloc_shared((L, D), "float32")
-            kg = T.alloc_shared((L, 2 * D), "bfloat16")
+            if not direct_mtp_records:
+                kg = T.alloc_shared((L, 2 * D), "bfloat16")
             if paged and records_by_request:
                 commit_values = T.alloc_shared((2, L, D), "bfloat16")
             y = T.alloc_shared((L, D), "bfloat16")
@@ -219,22 +221,21 @@ def kda_verify_program(
             # Each Cube core owns one head pair in the single-wave case.
             for it in jobs(bx):
                 job = it * 32 + bx
-                b = it if reuse_weights else (0 if single_wave else job // (H // 2))
-                hp = bx if single_wave or reuse_weights else job % (H // 2)
+                b = it if direct_mtp_records or reuse_weights else (0 if single_wave else job // (H // 2))
+                hp = bx if direct_mtp_records or single_wave or reuse_weights else job % (H // 2)
                 h = hp * 2 + sid
                 if active(Accepted, b, CS, State, Correction, KG):
                     if vector_checkpoint:
                         first = field(Accepted, 1, b) * state_stride + h * D
                         T.copy(State[first : first + D, :], state_ub)
-                    if not direct_history and not paged:
-                        T.copy(Accepted[b : b + 1], ac)
                     T.copy(FGate[b * L : (b + 1) * L, h * D : (h + 1) * D], g0)
                     T.copy(GGate[b * L : (b + 1) * L, h * D : (h + 1) * D], g1)
                     if not reuse_weights:
                         T.copy(CW[h, :, :, :], cw)
                         T.copy(A[h : h + 1], alog)
                         T.copy(DT[h, :], dt)
-                    T.copy(P[b * L : (b + 1) * L, 3 * H * D + h : 3 * H * D + h + 1], beta)
+                    beta_start = 3 * H * D + (h // beta_width) * beta_width
+                    T.copy(P[b * L : (b + 1) * L, beta_start : beta_start + beta_width], beta)
                     for q in T.Serial(3):
                         T.copy(P[b * L : (b + 1) * L, (q * H + h) * D : (q * H + h + 1) * D], window[q, 3 : L + 3, :])
                         if strided_history:
@@ -253,61 +254,44 @@ def kda_verify_program(
                                     + h
                                 )
                                 T.copy(CS[offset, :], window[q, tap, :])
-                        elif direct_history:
+                        else:
                             # The accepted prefix selects three consecutive rows from the rollback cache.
                             start = Accepted[b] - 1
                             T.copy(
                                 CS[b + 1, start : start + 3, (q * H + h) * D : (q * H + h + 1) * D], window[q, :3, :]
                             )
-                        else:
-                            T.copy(CS[b + 1, :, (q * H + h) * D : (q * H + h + 1) * D], cache[q, :, :])
-                    if not direct_history and not paged:
-                        with T.SimtVF(threads=128):
-                            for q, t, j in T.Parallel(3, 3, D):
-                                window[q, t, j] = cache[q, ac[0] - 1 + t, j]
-                    if simd_convolution:
-                        with T.SimdVF():
-                            one = T.simd.vdup(T.float32(1), "float32")
-                            for q in T.Serial(3):
-                                for j in T.Unroll(2):
-                                    kernels = T.simd.alloc_local((4,), "float32")
-                                    for tap in T.Unroll(4):
-                                        kernels[tap] = T.simd.vcvt(
-                                            T.simd.vld(cw[q, tap, j * 64], dist="UNPK_B16"), "float32"
-                                        )
-                                    for t in T.Serial(L):
-                                        cvreg = T.simd.alloc_local((1,), "float32")
-                                        cvreg[0] = T.simd.vdup(T.float32(0), "float32")
-                                        for tap in T.Unroll(4):
-                                            x = T.simd.vcvt(
-                                                T.simd.vld(window[q, t + tap, j * 64], dist="UNPK_B16"), "float32"
-                                            )
-                                            T.simd.vmula(cvreg[0], x, kernels[tap])
-                                        x = T.simd.vcvt(
-                                            T.simd.vdiv(
-                                                cvreg[0],
-                                                T.simd.vadd(
-                                                    one, T.simd.vexp(T.simd.vneg(cvreg[0]), precision=sfu_precision)
-                                                ),
-                                                precision=sfu_precision,
-                                            ),
-                                            "bfloat16",
-                                        )
-                                        T.simd.vsts(conv[q, t, j * 64], x, dist="PK_B32", extent=64)
-                                        if q == 1:
-                                            T.simd.vsts(kg[t, j * 64], x, dist="PK_B32", extent=64)
-                    else:
-                        with T.SimtVF(threads=128):
-                            cv = T.alloc_fragment((3, L, D), "float32")
-                            for q, t, j in T.Parallel(3, L, D):
-                                cv[q, t, j] = 0
-                            for tap in T.Unroll(4):
-                                for q, t, j in T.Parallel(3, L, D):
-                                    cv[q, t, j] += T.cast(window[q, t + tap, j], "float32") * T.cast(
-                                        cw[q, tap, j], "float32"
+                    with T.SimdVF():
+                        one = T.simd.vdup(T.float32(1), "float32")
+                        for q in T.Serial(3):
+                            for j in T.Unroll(2):
+                                kernels = T.simd.alloc_local((4,), "float32")
+                                for tap in T.Unroll(4):
+                                    kernels[tap] = T.simd.vcvt(
+                                        T.simd.vld(cw[q, tap, j * 64], dist="UNPK_B16"), "float32"
                                     )
-                            for q, t, j in T.Parallel(3, L, D):
-                                conv[q, t, j] = cv[q, t, j] / (1 + T.exp(-cv[q, t, j]))
+                                samples = T.simd.alloc_local((L + 3,), "float32")
+                                for row in T.Unroll(L + 3):
+                                    samples[row] = T.simd.vcvt(
+                                        T.simd.vld(window[q, row, j * 64], dist="UNPK_B16"), "float32"
+                                    )
+                                for t in T.Unroll(L):
+                                    cvreg = T.simd.alloc_local((1,), "float32")
+                                    cvreg[0] = T.simd.vmul(samples[t], kernels[0])
+                                    for tap in T.Unroll(3):
+                                        T.simd.vmula(cvreg[0], samples[t + tap + 1], kernels[tap + 1])
+                                    x = T.simd.vcvt(
+                                        T.simd.vdiv(
+                                            cvreg[0],
+                                            T.simd.vadd(
+                                                one, T.simd.vexp(T.simd.vneg(cvreg[0]), precision=sfu_precision)
+                                            ),
+                                            precision=sfu_precision,
+                                        ),
+                                        "bfloat16",
+                                    )
+                                    T.simd.vsts(conv[q, t, j * 64], x, dist="PK_B32", extent=64)
+                                    if not direct_mtp_records and q == 1:
+                                        T.simd.vsts(kg[t, j * 64], x, dist="PK_B32", extent=64)
                     for q in T.Serial(3):
                         if strided_history:
                             offset = field(Accepted, 0, b) * conv_stride + q * H + h
@@ -321,13 +305,6 @@ def kda_verify_program(
                                 T.copy(window[q, row + 1, :], CS[offset, :])
                         else:
                             T.copy(window[q, 1 : L + 3, :], CS[b + 1, :, (q * H + h) * D : (q * H + h + 1) * D])
-                    if not simd_convolution:
-                        with T.SimtVF(threads=128):
-                            for t, j in T.Parallel(L, D):
-                                kg[t, j] = conv[1, t, j]
-                                kg[t, D + j] = g0[t, j]
-                            for t in T.Parallel(L):
-                                betaf[t] = beta[t, 0]
                     with T.SimdVF():
                         one = T.simd.vdup(T.float32(1), "float32")
                         zero = T.simd.vdup(T.float32(0), "float32")
@@ -349,12 +326,10 @@ def kda_verify_program(
                                 norm_weight = T.simd.vcvt(T.simd.vld(nw[j * 64], dist="UNPK_B16"), "float32")
                                 weight = T.simd.vdiv(norm_weight, denominator, precision=sfu_precision)
                                 T.simd.vsts(gate_weights[t, j * 64], weight)
-                                if simd_convolution:
-                                    gate_bf = T.simd.vld(g0[t, j * 64], dist="UNPK_B16")
+                                gate_bf = T.simd.vld(g0[t, j * 64], dist="UNPK_B16")
+                                if not direct_mtp_records:
                                     T.simd.vsts(kg[t, D + j * 64], gate_bf, dist="PK_B32")
-                                    gate_f = T.simd.vcvt(gate_bf, "float32")
-                                else:
-                                    gate_f = T.simd.vcvt(T.simd.vld(g0[t, j * 64], dist="UNPK_B16"), "float32")
+                                gate_f = T.simd.vcvt(gate_bf, "float32")
                                 gg = T.simd.vadd(gate_f, T.simd.vld(dt[j * 64]))
                                 den = T.simd.vadd(
                                     one, T.simd.vexp(T.simd.vneg(T.simd.vmul(av, gg)), precision=sfu_precision)
@@ -364,6 +339,10 @@ def kda_verify_program(
                                 )
                                 decay_value = T.simd.vexp(gate, precision=sfu_precision)
                                 T.simd.vsts(decay[t, j * 64], decay_value)
+                                if paged and records_by_request:
+                                    T.simd.vsts(
+                                        commit_values[0, t, j * 64], T.simd.vcvt(decay_value, "bfloat16"), dist="PK_B32"
+                                    )
                                 running[j] = T.simd.vmul(running[j], decay_value)
                             for q in T.Serial(2):
                                 c0 = T.simd.vcvt(T.simd.vld(conv[q, t, 0], dist="UNPK_B16"), "float32")
@@ -378,6 +357,17 @@ def kda_verify_program(
                                 scale = T.simd.vmuls(inv, T.if_then_else(q == 0, T.float32(D**-0.5), T.float32(1)))
                                 T.simd.vsts(knq[q, t, 0], T.simd.vmul(c0, scale))
                                 T.simd.vsts(knq[q, t, 64], T.simd.vmul(c1, scale))
+                                if paged and records_by_request and q == 1:
+                                    T.simd.vsts(
+                                        commit_values[1, t, 0],
+                                        T.simd.vcvt(T.simd.vmul(c0, scale), "bfloat16"),
+                                        dist="PK_B32",
+                                    )
+                                    T.simd.vsts(
+                                        commit_values[1, t, 64],
+                                        T.simd.vcvt(T.simd.vmul(c1, scale), "bfloat16"),
+                                        dist="PK_B32",
+                                    )
                                 if precompute_keys and q == 1:
                                     T.simd.vsts(
                                         adjk[t, 0],
@@ -389,10 +379,7 @@ def kda_verify_program(
                                     )
                                 T.simd.vsts(qk[(1 - q) * L + t, 0], T.simd.vmul(T.simd.vmul(c0, scale), running[0]))
                                 T.simd.vsts(qk[(1 - q) * L + t, 64], T.simd.vmul(T.simd.vmul(c1, scale), running[1]))
-                            if simd_convolution:
-                                bv = T.simd.vcvt(T.simd.vld(beta[t, 0], dist="BRC_B16"), "float32")
-                            else:
-                                bv = T.simd.vld(betaf[t], dist="BRC_B32")
+                            bv = T.simd.vcvt(T.simd.vld(beta[t, h % beta_width], dist="BRC_B16"), "float32")
                             bb = T.simd.vdiv(
                                 one,
                                 T.simd.vadd(one, T.simd.vexp(T.simd.vneg(bv), precision=sfu_precision)),
@@ -403,18 +390,34 @@ def kda_verify_program(
                         # Each timestep contributes a decay-weighted key and query vector.
                         with T.SimdVF():
                             first_lane = T.simd.pset(32, "PAT_VL1")
-                            for t in T.Unroll(L):
-                                k0 = T.simd.vld(qk[t, 0])
-                                k1 = T.simd.vld(qk[t, 64])
-                                q0 = T.simd.vld(qk[t + L, 0])
-                                q1 = T.simd.vld(qk[t + L, 64])
+                            for start in T.Unroll(L // projection_steps):
+                                vectors = T.simd.alloc_local((4 * projection_steps,), "float32")
+                                for i in T.Unroll(projection_steps):
+                                    t = start * projection_steps + i
+                                    vectors[4 * i] = T.simd.vld(qk[t, 0])
+                                    vectors[4 * i + 1] = T.simd.vld(qk[t, 64])
+                                    vectors[4 * i + 2] = T.simd.vld(qk[t + L, 0])
+                                    vectors[4 * i + 3] = T.simd.vld(qk[t + L, 64])
+                                # Reuse each checkpoint row across the positions held in registers.
                                 for row in T.Serial(D):
                                     s0 = T.simd.vld(state_ub[row, 0])
                                     s1 = T.simd.vld(state_ub[row, 64])
-                                    sk = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, k0), T.simd.vmul(s1, k1)))
-                                    sq = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, q0), T.simd.vmul(s1, q1)))
-                                    T.simd.vsts(proj[t, sid * D + row], sk, first_lane, dist="ONEPT_B32", extent=1)
-                                    T.simd.vsts(proj[t + L, sid * D + row], sq, first_lane, dist="ONEPT_B32", extent=1)
+                                    for i in T.Unroll(projection_steps):
+                                        t = start * projection_steps + i
+                                        sk = T.simd.vcadd(
+                                            T.simd.vadd(
+                                                T.simd.vmul(s0, vectors[4 * i]), T.simd.vmul(s1, vectors[4 * i + 1])
+                                            )
+                                        )
+                                        sq = T.simd.vcadd(
+                                            T.simd.vadd(
+                                                T.simd.vmul(s0, vectors[4 * i + 2]), T.simd.vmul(s1, vectors[4 * i + 3])
+                                            )
+                                        )
+                                        T.simd.vsts(proj[t, sid * D + row], sk, first_lane, dist="ONEPT_B32", extent=1)
+                                        T.simd.vsts(
+                                            proj[t + L, sid * D + row], sq, first_lane, dist="ONEPT_B32", extent=1
+                                        )
                     else:
                         T.dual_copy(qk, qkl1)
                         if paged:
@@ -529,18 +532,21 @@ def kda_verify_program(
                         cr = record * corr_stride + h * corr_head_stride
                         kr = record * kg_stride + h * kg_head_stride
                         T.copy(corr, Correction[cr : cr + L, :])
-                        T.copy(kg, KG[kr : kr + L, :])
+                        if direct_mtp_records:
+                            T.copy(conv[1, :, :], KG[kr : kr + L, :D])
+                            T.copy(g0, KG[kr : kr + L, D:])
+                        else:
+                            T.copy(kg, KG[kr : kr + L, :])
                         if records_by_request:
-                            # Reuse the recurrence's FP32 values and round once at the commit-cache boundary.
-                            with T.SimtVF(threads=128):
-                                for t, j in T.Parallel(L, D):
-                                    commit_values[0, t, j] = decay[t, j]
-                                    commit_values[1, t, j] = knq[1, t, j]
                             T.copy(commit_values[0, :, :], CommitDecay[kr : kr + L, :])
                             T.copy(commit_values[1, :, :], CommitKey[kr : kr + L, :])
                     else:
                         T.copy(corr, Correction[b + 1, h, :, :])
-                        T.copy(kg, KG[b + 1, h, :, :])
+                        if direct_mtp_records:
+                            T.copy(conv[1, :, :], KG[b + 1, h, :, :D])
+                            T.copy(g0, KG[b + 1, h, :, D:])
+                        else:
+                            T.copy(kg, KG[b + 1, h, :, :])
                 elif graph_batch != 0:
                     with T.SimdVF():
                         z = T.simd.vdup(T.float32(0), "float32")
@@ -605,7 +611,6 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity):
             delta = T.alloc_shared((dim,), "float32")
             core = T.alloc_shared((dim,), "float32")
             y = T.alloc_shared((dim,), "bfloat16")
-            key_gate = T.alloc_shared((2, dim), "bfloat16")
             commit = T.alloc_shared((2, dim), "bfloat16")
             desc = T.alloc_shared((8,), "int32")
             header = T.alloc_shared((8,), "int32")
@@ -642,11 +647,15 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity):
                                 offset = cp * cs_page + (accepted - 1 + tap) * cs_row + q * heads + h
                                 T.copy(CS[offset, :], hist[q, tap, :])
                         else:
-                            with T.SimtVF(threads=128):
-                                for v, k in T.Parallel(dim, dim):
-                                    state[v, k] = 0
-                                for q, tap, j in T.Parallel(3, 3, dim):
-                                    hist[q, tap, j] = 0
+                            with T.SimdVF():
+                                zero = T.simd.vdup(T.float32(0), "float32")
+                                zero_bf16 = T.simd.vcvt(zero, "bfloat16")
+                                for v in T.serial(dim):
+                                    T.simd.vsts(state[v, 0], zero)
+                                    T.simd.vsts(state[v, 64], zero)
+                                for q, tap in T.grid(3, 3):
+                                    for j in T.unroll(2):
+                                        T.simd.vsts(hist[q, tap, j * 64], zero_bf16, dist="PK_B32")
 
                         if record >= 0:
                             for q, tap in T.grid(3, 2):
@@ -663,19 +672,25 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity):
                             T.copy(F[row, h * dim : (h + 1) * dim], fg)
                             T.copy(G[row, h * dim : (h + 1) * dim], gg)
                             T.copy(P[row, 3 * heads * dim + h : 3 * heads * dim + h + 1], beta)
-                            with T.SimtVF(threads=128):
-                                for q, j in T.Parallel(3, dim):
-                                    total = (
-                                        T.cast(hist[q, 0, j], "float32") * T.cast(cw[q, 0, j], "float32")
-                                        + T.cast(hist[q, 1, j], "float32") * T.cast(cw[q, 1, j], "float32")
-                                        + T.cast(hist[q, 2, j], "float32") * T.cast(cw[q, 2, j], "float32")
-                                        + T.cast(hist[q, 3, j], "float32") * T.cast(cw[q, 3, j], "float32")
-                                    )
-                                    conv[q, j] = total / (1 + T.exp(-total))
-                                    for tap in T.unroll(3):
-                                        hist[q, tap, j] = hist[q, tap + 1, j]
                             with T.SimdVF():
                                 one = T.simd.vdup(T.float32(1), "float32")
+                                for q in T.serial(3):
+                                    for j in T.unroll(2):
+                                        total = T.simd.alloc_local((1,), "float32")
+                                        total[0] = T.simd.vdup(T.float32(0), "float32")
+                                        for tap in T.unroll(4):
+                                            value = T.simd.vld(hist[q, tap, j * 64], dist="UNPK_B16")
+                                            weight = T.simd.vld(cw[q, tap, j * 64], dist="UNPK_B16")
+                                            T.simd.vmula(
+                                                total[0], T.simd.vcvt(value, "float32"), T.simd.vcvt(weight, "float32")
+                                            )
+                                            if tap > 0:
+                                                T.simd.vsts(hist[q, tap - 1, j * 64], value, dist="PK_B32")
+                                        activated = T.simd.vdiv(
+                                            total[0], T.simd.vadd(one, T.simd.vexp(T.simd.vneg(total[0])))
+                                        )
+                                        T.simd.vsts(conv[q, j * 64], T.simd.vcvt(activated, "bfloat16"), dist="PK_B32")
+                                T.simd.mem_bar("VST_VLD")
                                 zero = T.simd.vdup(T.float32(0), "float32")
                                 mask = T.simd.pset(32, "PAT_VL1")
                                 qv = T.simd.alloc_local((2,), "float32")
@@ -713,21 +728,23 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity):
                                     kv[j] = T.simd.vmul(kv[j], ki)
                                     T.simd.vsts(commit[0, j * 64], T.simd.vcvt(decay[j], "bfloat16"), dist="PK_B32")
                                     T.simd.vsts(commit[1, j * 64], T.simd.vcvt(kv[j], "bfloat16"), dist="PK_B32")
-                                for v in T.serial(dim):
-                                    s0 = T.simd.vmul(T.simd.vld(state[v, 0]), decay[0])
-                                    s1 = T.simd.vmul(T.simd.vld(state[v, 64]), decay[1])
-                                    pred = T.simd.vdupv(
-                                        T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, kv[0]), T.simd.vmul(s1, kv[1])))
-                                    )
-                                    vv = T.simd.vcvt(T.simd.vld(conv[2, v], dist="BRC_B16"), "float32")
-                                    dv = T.simd.vmul(b, T.simd.vsub(vv, pred))
-                                    T.simd.vsts(delta[v], dv, mask, dist="ONEPT_B32", extent=1)
-                                    s0 = T.simd.vadd(s0, T.simd.vmul(dv, kv[0]))
-                                    s1 = T.simd.vadd(s1, T.simd.vmul(dv, kv[1]))
-                                    T.simd.vsts(state[v, 0], s0)
-                                    T.simd.vsts(state[v, 64], s1)
-                                    ov = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, qv[0]), T.simd.vmul(s1, qv[1])))
-                                    T.simd.vsts(core[v], ov, mask, dist="ONEPT_B32", extent=1)
+                                for group in T.serial(dim // 4):
+                                    for lane in T.unroll(4):
+                                        v = group * 4 + lane
+                                        s0 = T.simd.vmul(T.simd.vld(state[v, 0]), decay[0])
+                                        s1 = T.simd.vmul(T.simd.vld(state[v, 64]), decay[1])
+                                        pred = T.simd.vdupv(
+                                            T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, kv[0]), T.simd.vmul(s1, kv[1])))
+                                        )
+                                        vv = T.simd.vcvt(T.simd.vld(conv[2, v], dist="BRC_B16"), "float32")
+                                        dv = T.simd.vmul(b, T.simd.vsub(vv, pred))
+                                        T.simd.vsts(delta[v], dv, mask, dist="ONEPT_B32", extent=1)
+                                        s0 = T.simd.vadd(s0, T.simd.vmul(dv, kv[0]))
+                                        s1 = T.simd.vadd(s1, T.simd.vmul(dv, kv[1]))
+                                        T.simd.vsts(state[v, 0], s0)
+                                        T.simd.vsts(state[v, 64], s1)
+                                        ov = T.simd.vcadd(T.simd.vadd(T.simd.vmul(s0, qv[0]), T.simd.vmul(s1, qv[1])))
+                                        T.simd.vsts(core[v], ov, mask, dist="ONEPT_B32", extent=1)
                                 T.simd.mem_bar("VST_VLD")
                                 o0 = T.simd.vcvt(T.simd.vcvt(T.simd.vld(core[0]), "bfloat16"), "float32")
                                 o1 = T.simd.vcvt(T.simd.vcvt(T.simd.vld(core[64]), "bfloat16"), "float32")
@@ -748,12 +765,8 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity):
                                 cr = record * corr_page + h * corr_head + t
                                 kr = record * kg_page + h * kg_head + t
                                 T.copy(delta, Correction[cr, :])
-                                with T.SimtVF(threads=128):
-                                    for j in T.Parallel(dim):
-                                        key_gate[0, j] = conv[1, j]
-                                        key_gate[1, j] = fg[j]
-                                T.copy(key_gate[0, :], KG[kr, :dim])
-                                T.copy(key_gate[1, :], KG[kr, dim:])
+                                T.copy(conv[1, :], KG[kr, :dim])
+                                T.copy(fg, KG[kr, dim:])
                                 T.copy(commit[0, :], CommitDecay[kr, :])
                                 T.copy(commit[1, :], CommitKey[kr, :])
                         if record < 0:
@@ -762,14 +775,16 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity):
                                 offset = cp * cs_page + tap * cs_row + q * heads + h
                                 T.copy(hist[q, tap, :], CS[offset, :])
                     else:
-                        with T.SimtVF(threads=128):
-                            for j in T.Parallel(dim):
-                                y[j] = 0
+                        with T.SimdVF():
+                            zero = T.simd.vcvt(T.simd.vdup(T.float32(0), "float32"), "bfloat16")
+                            for j in T.unroll(2):
+                                T.simd.vsts(y[j * 64], zero, dist="PK_B32")
                         for t in T.serial(end - start):
                             T.copy(y, Y[start + t, h * dim : (h + 1) * dim])
-            with T.SimtVF(threads=128):
-                for j in T.Parallel(dim):
-                    y[j] = 0
+            with T.SimdVF():
+                zero = T.simd.vcvt(T.simd.vdup(T.float32(0), "float32"), "bfloat16")
+                for j in T.unroll(2):
+                    T.simd.vsts(y[j * 64], zero, dist="PK_B32")
             for t in T.serial(rows - header[1]):
                 T.copy(y, Y[header[1] + t, h * dim : (h + 1) * dim])
 
@@ -795,13 +810,13 @@ def compile_verify(
     tokens,
     *,
     single_request,
-    simd,
     vector_checkpoint,
     reuse_weights,
     records_by_request,
     strided_history=False,
     graph_batch=0,
     history_capacity=0,
+    direct_mtp_records=False,
 ):
     config = SimpleNamespace(
         eps=eps,
@@ -809,6 +824,7 @@ def compile_verify(
         batch=1 if single_request else 2,
         graph_batch=graph_batch,
         history_capacity=history_capacity,
+        direct_mtp_records=direct_mtp_records,
         tokens=tokens,
         heads=64,
         hidden=4096,
@@ -820,8 +836,11 @@ def compile_verify(
         kda_verify_program(
             config,
             page_layout=layout,
-            simd_convolution=simd,
             fast_math=True,
+            # Limit the inverse cumulative decay to exp(40) for these windows.
+            precompute_keys=tokens in (6, 8)
+            and lower_bound >= -5.0
+            and (not direct_mtp_records or graph_batch is None or (graph_batch == 0 and tokens == 8)),
             reuse_weights=reuse_weights,
             strided_history=strided_history,
         )
@@ -1020,29 +1039,42 @@ class FusedKDAVerify:
         return out
 
     def _uniform_kernel(self, batch, tokens, graph):
-        tuned_six_token_batch = self.tuned_a5 and 7 <= batch <= 10 and tokens == 6
-        small_long_window = 2 <= batch <= 10 and 9 <= tokens <= 11
-        simd = batch >= 10 or tuned_six_token_batch or small_long_window
-
         # Each core can keep its convolution, decay and bias weights across requests.
-        reuse_weights = self.tuned_a5 and batch in WEIGHT_REUSE_BATCHES_BY_TOKENS.get(tokens, ())
+        single_eager_mtp7 = not graph and batch == 1 and tokens == 8
+        short_batch = 1 < batch <= _MAX_BATCH
+        short_records = short_batch and (tokens == 5 or (graph and tokens == 7))
+        direct_mtp_records = self.tuned_a5 and (
+            short_records
+            or (tokens in (6, 8) and (batch <= _MAX_BATCH or (not graph and tokens == 8)) and not single_eager_mtp7)
+        )
+        shared_mtp = self.tuned_a5 and (short_records or (batch > 1 and tokens in (6, 8)))
+        reuse_weights = self.tuned_a5 and ((short_batch and tokens == 2) or shared_mtp or batch > _MAX_BATCH)
         conv = self.conv
         conv_row = self.config[2][1]
         # Group complete history rows so TileLang can transfer a head across several rows at once.
-        strided_history = self.tuned_a5 and batch > 1 and conv_row > 0 and conv.shape[0] % conv_row == 0
+        strided_history = (
+            self.tuned_a5
+            and (batch > 1 or tokens in (2, 3, 4, 6, 8) or (graph and tokens in (5, 7)))
+            and not single_eager_mtp7
+            and conv_row > 0
+            and conv.shape[0] % conv_row == 0
+        )
         if strided_history:
             conv = conv.view(-1, conv_row, 128)
         middle = compile_verify(
             *self.config,
             tokens,
             single_request=batch == 1,
-            simd=simd,
-            vector_checkpoint=self.tuned_a5 and batch == 1 and tokens <= 4,
+            vector_checkpoint=self.tuned_a5 and ((batch == 1 and tokens <= 4) or (short_batch and tokens in (2, 3))),
             reuse_weights=reuse_weights,
             records_by_request=self._records_by_request,
             strided_history=strided_history,
+            direct_mtp_records=direct_mtp_records,
             **(
-                {"graph_batch": batch if batch <= _MAX_BATCH else None, "history_capacity": self.tokens_capacity}
+                {
+                    "graph_batch": None if shared_mtp or batch > _MAX_BATCH else batch,
+                    "history_capacity": self.tokens_capacity,
+                }
                 if graph
                 else {}
             ),
