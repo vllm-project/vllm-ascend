@@ -28,13 +28,7 @@ from typing import Any
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
 from vllm_ascend.observability.runtime_guard.io import decode_token_ids, is_int_list, is_list_of_int_lists
-from vllm_ascend.observability.runtime_guard.paths import (
-    escape_json_surrogates,
-    kv_dump_req_dir,
-    open_contained_write,
-    report_file_parts,
-    resolve_contained_path,
-)
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_req_dir, report_file_path
 
 logger = init_logger_ascend(__name__)
 
@@ -349,7 +343,7 @@ def dumps_report_json(obj: Any, *, indent: int = 2) -> str:
             return "[\n" + ",\n".join(parts) + f"\n{sp}]"
         return json.dumps(value, ensure_ascii=False, default=_json_default)
 
-    return escape_json_surrogates(_format(obj, 0))
+    return _format(obj, 0)
 
 
 class ReportWriter:
@@ -480,8 +474,10 @@ class ReportWriter:
                 wrote_count = 1
         try:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-            report_parts = report_file_parts(incident_type=incident_type, stamp=stamp, req_id=req_id, pid=os.getpid())
-            report_path = resolve_contained_path(self.report_dir, *report_parts)
+            report_path = report_file_path(
+                self.report_dir, incident_type=incident_type, stamp=stamp, req_id=req_id, pid=os.getpid()
+            )
+            report_path.parent.mkdir(parents=True, exist_ok=True)
             safe_detail = _order_detail_tail(
                 sanitize_report_detail(
                     detail,
@@ -492,6 +488,11 @@ class ReportWriter:
                     tokenizer=tokenizer if self.decode_token_ids else None,
                 )
             )
+            dump_root = (
+                Path(self._dump_root_provider())
+                if self._dump_root_provider is not None
+                else self.report_dir / "kv_cache"
+            )
             itype = str(incident_type or "unknown")
             dump_req_ids = _kv_dump_req_ids_for_report(
                 req_id=req_id,
@@ -500,28 +501,7 @@ class ReportWriter:
             # Req root only (no wave_*). Arm wave ≠ drain wave when dump is
             # deferred (manual / next-flush); tools must pick wave_* with .pt.
             # ``dump_arm_wave`` remains the arm-time hint.
-            dump_dirs: list[str] = []
-            try:
-                dump_root = (
-                    Path(self._dump_root_provider())
-                    if self._dump_root_provider is not None
-                    else self.report_dir / "kv_cache"
-                )
-            except (OSError, ValueError, RuntimeError) as exc:
-                logger.warning(
-                    "[runtime_guard report] invalid dump root incident_type=%s req_id=%s: %s", itype, req_id, exc
-                )
-            else:
-                for rid in dump_req_ids:
-                    try:
-                        dump_dirs.append(str(kv_dump_req_dir(dump_root, incident_type=itype, req_id=rid)))
-                    except (OSError, ValueError) as exc:
-                        logger.warning(
-                            "[runtime_guard report] invalid dump_dir skipped incident_type=%s req_id=%s: %s",
-                            itype,
-                            rid,
-                            exc,
-                        )
+            dump_dirs = [str(kv_dump_req_dir(dump_root, incident_type=itype, req_id=rid)) for rid in dump_req_ids]
             record: dict[str, Any] = {
                 "ts": datetime.now().isoformat(timespec="milliseconds"),
                 "incident_type": incident_type,
@@ -532,7 +512,7 @@ class ReportWriter:
                 "dump_count": int(dump_count) if dump_count is not None else None,
                 "dump_max_times": int(dump_max_times) if dump_max_times is not None else None,
                 # Req-id landing root(s); ``wave_*`` appears after flush.
-                "dump_dir": dump_dirs[0] if dump_dirs else None,
+                "dump_dir": dump_dirs[0],
                 "decode_token_ids": self.decode_token_ids and self.save_sensitive_info,
                 "max_prompt_token_ids": self.max_prompt_token_ids,
                 "max_output_token_ids": self.max_output_token_ids,
@@ -548,7 +528,7 @@ class ReportWriter:
             if len(dump_dirs) > 1:
                 record["dump_dirs"] = dump_dirs
             text = dumps_report_json(record, indent=2)
-            with open_contained_write(self.report_dir, *report_parts, mode="w", encoding="utf-8") as f:
+            with report_path.open("w", encoding="utf-8") as f:
                 f.write(text + "\n")
             logger.info(
                 "[runtime_guard report] incident_type=%s req_id=%s path=%s dump_attempted=%s "
