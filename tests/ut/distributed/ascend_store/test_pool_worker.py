@@ -5756,7 +5756,7 @@ class TestLazyInitGate(unittest.TestCase):
         worker.use_sparse = False
         worker.hf_config = SimpleNamespace(architectures=[])
         worker.vllm_config = SimpleNamespace(
-            additional_config={"memcache_key_format": "compact-deterministic-v1"},
+            additional_config={"memcache_key_format": "compact-template-sha256-128"},
             cache_config=SimpleNamespace(cache_dtype="auto"),
         )
         backend_cls = MagicMock()

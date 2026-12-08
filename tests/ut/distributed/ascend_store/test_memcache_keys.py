@@ -21,7 +21,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import Ke
 
 _DIGEST = bytes(range(32))
 _DIGEST_HEX = _DIGEST.hex()
-_COMPACT_FORMAT = "compact-deterministic-v1"
+_COMPACT_FORMAT = "compact-template-sha256-128"
 
 
 def _ordinary_key(model: str = "model", rank: int = 0, digest: str = _DIGEST_HEX) -> str:

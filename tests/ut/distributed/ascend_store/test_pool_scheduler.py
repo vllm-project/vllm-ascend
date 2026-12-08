@@ -396,7 +396,7 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
 
 def test_memcache_scheduler_constructs_store_with_key_codec():
     config = make_config(extra_config={"backend": "memcache"})
-    config.additional_config = {"memcache_key_format": "compact-deterministic-v1"}
+    config.additional_config = {"memcache_key_format": "compact-template-sha256-128"}
 
     KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
 

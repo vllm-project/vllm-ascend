@@ -279,10 +279,10 @@ class TestAscendConfig(TestBase):
     def test_memcache_key_format_schema(self):
         self.assertEqual(AscendConfig(sparse_kv_offload_config=None).memcache_key_format, "legacy")
         compact = AscendConfig(
-            memcache_key_format="compact-deterministic-v1",
+            memcache_key_format="compact-template-sha256-128",
             sparse_kv_offload_config=None,
         )
-        self.assertEqual(compact.memcache_key_format, "compact-deterministic-v1")
+        self.assertEqual(compact.memcache_key_format, "compact-template-sha256-128")
         with self.assertRaises(ValueError):
             AscendConfig(memcache_key_format="compact", sparse_kv_offload_config=None)
 

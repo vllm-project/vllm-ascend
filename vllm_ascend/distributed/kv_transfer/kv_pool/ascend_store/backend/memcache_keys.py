@@ -27,7 +27,7 @@ _LAYERWISE_FULL_KEY = re.compile(
 )
 _SUPPORTED_KEY_PATTERNS = (_ORDINARY_FULL_KEY, _LAYERWISE_FULL_KEY)
 _KEY_FORMAT_CONFIG = "memcache_key_format"
-_COMPACT_FORMAT = "compact-deterministic-v1"
+_COMPACT_FORMAT = "compact-template-sha256-128"
 _SHARD_ID_BYTES = 16
 _SHARD_ID_DOMAIN = b"vllm-ascend:memcache-key-compaction:v1\0"
 _LENGTH_BYTES = 8
