@@ -87,5 +87,16 @@ namespace vllm_ascend {
         uint32_t output_hidden_dim,
         uint32_t slice_offset,
         uint32_t output_full_dim);
+    extern void sharded_indexer_merge_owner_impl(
+        void *stream,
+        void *packed,
+        void *output,
+        uint32_t rows,
+        uint32_t world,
+        uint32_t owner,
+        uint32_t interleave,
+        uint32_t k,
+        uint32_t aiv_num);
+
 
 }

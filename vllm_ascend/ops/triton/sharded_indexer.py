@@ -5,6 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.sparse_index_remap import _sort
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -15,6 +16,14 @@ PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
 MIN_GROUPED_MERGE_SAVING_PERCENT = 10
 MIN_FUSED_SORT_ROW_PERCENT = 75
+
+
+def _use_ascendc_merge_owner() -> bool:
+    """Use direct AscendC owner-prefix merge on A2/A3 when compiled in."""
+    if is_950():
+        return False
+    ops_ns = getattr(torch.ops, "_C_ascend", None)
+    return ops_ns is not None and hasattr(ops_ns, "sharded_indexer_merge_owner")
 
 
 @triton.jit
@@ -606,11 +615,26 @@ def merge_packed_candidates(
     # Smaller K can trigger consolidateToTail in the A5 VF compiler.
     # Keep the existing fallback outside the validated Kimi Top-K shape.
     if topk == MAX_FUSED_TOPK:
-        init_device_properties_triton()
-        cores = get_vectorcore_num()
-        programs = min(rows, cores)
-        block = MAX_FUSED_TOPK  # The supported fused shape already is a power of two.
         if presorted and owner_sharded and local_rank is not None and 0 <= local_rank < world_size and local_k == topk:
+            if (
+                _use_ascendc_merge_owner()
+                and 1 <= world_size <= 32
+                and interleave >= 1
+                and packed.device.type == "npu"
+                and packed.dtype == torch.int32
+                and packed.is_contiguous()
+                and output.device == packed.device
+                and output.dtype == torch.int32
+                and output.is_contiguous()
+            ):
+                torch.ops._C_ascend.sharded_indexer_merge_owner(
+                    packed, output, rows, world_size, local_rank, interleave, topk
+                )
+                return output
+            init_device_properties_triton()
+            cores = get_vectorcore_num()
+            programs = min(rows, cores)
+            block = MAX_FUSED_TOPK  # The supported fused shape already is a power of two.
             tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
             _merge_owner_prefix[(programs,)](
                 packed,
@@ -625,6 +649,10 @@ def merge_packed_candidates(
                 multibuffer=False,
             )
             return output
+        init_device_properties_triton()
+        cores = get_vectorcore_num()
+        programs = min(rows, cores)
+        block = MAX_FUSED_TOPK  # The supported fused shape already is a power of two.
         owners = world_size
         # These are host integers. Triton's constexpr wrappers add measurable
         # Python dispatch overhead to small eager batches.

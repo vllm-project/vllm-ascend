@@ -727,6 +727,59 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
 }
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+static uint32_t get_current_device_core_num(aclDeviceInfo info_type, uint32_t fallback)
+{
+    int32_t device_id = 0;
+    if (aclrtGetDevice(&device_id) != ACL_SUCCESS) {
+        device_id = 0;
+    }
+    int64_t core_num = 0;
+    if (aclGetDeviceCapability(device_id, info_type, &core_num) != ACL_SUCCESS || core_num <= 0) {
+        return fallback;
+    }
+    return static_cast<uint32_t>(core_num);
+}
+
+void sharded_indexer_merge_owner(
+    const at::Tensor &packed,
+    at::Tensor &output,
+    int64_t rows,
+    int64_t world_size,
+    int64_t local_rank,
+    int64_t interleave,
+    int64_t topk)
+{
+    TORCH_CHECK(packed.scalar_type() == torch::kInt32 && packed.is_contiguous(),
+                "packed must be contiguous int32");
+    TORCH_CHECK(output.scalar_type() == torch::kInt32 && output.is_contiguous(),
+                "output must be contiguous int32");
+    TORCH_CHECK(world_size >= 1 && world_size <= 32, "world_size must be in [1, 32]");
+    TORCH_CHECK(local_rank >= 0 && local_rank < world_size, "local_rank out of range");
+    TORCH_CHECK(interleave >= 1, "interleave must be >= 1");
+    TORCH_CHECK(topk >= 64 && topk <= 2048 && (topk % 64 == 0), "topk must be a multiple of 64 in [64, 2048]");
+    TORCH_CHECK(rows >= 0 && packed.numel() >= world_size * rows * topk * 2, "packed buffer too small");
+    TORCH_CHECK(output.numel() >= rows * topk, "output buffer too small");
+    if (rows == 0) {
+        return;
+    }
+
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("sharded_indexer_merge_owner");
+    cmd.SetCustomHandler([packed, output, stream, rows, world_size, local_rank, interleave, topk]() -> int {
+        uint32_t aiv = get_current_device_core_num(ACL_DEVICE_INFO_VECTOR_CORE_NUM, 48u);
+        sharded_indexer_merge_owner_impl(
+            stream, packed.data_ptr(), output.data_ptr(), static_cast<uint32_t>(rows),
+            static_cast<uint32_t>(world_size), static_cast<uint32_t>(local_rank),
+            static_cast<uint32_t>(interleave), static_cast<uint32_t>(topk), aiv);
+        return 0;
+    });
+    cmd.Run();
+}
+
+#endif
+
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -3068,6 +3121,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
+
+    ops.def(
+        "sharded_indexer_merge_owner(Tensor packed, Tensor(a!) output, int rows,"
+        "                            int world_size, int local_rank, int interleave, int topk) -> ()");
+    ops.impl("sharded_indexer_merge_owner", torch::kPrivateUse1, &vllm_ascend::sharded_indexer_merge_owner);
 #endif
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
