@@ -758,15 +758,12 @@ def _collect_perf(
                 continue
             if reset_local_cache:
                 _reset_local_prefix_cache(runner)
-            retry_prompts = [
-                timed_prompt(timed_start_indices[index] + offset) for offset in range(AB_CONCURRENCY)
-            ]
+            retry_prompts = [timed_prompt(timed_start_indices[index] + offset) for offset in range(AB_CONCURRENCY)]
             retry_begin = time.perf_counter()
             runner.generate_greedy(retry_prompts, 1)
             retry_elapsed = time.perf_counter() - retry_begin
             print(
-                f"[kv_pool_perf] re-measure timed_wave={index + 1} "
-                f"old={slow_elapsed:.3f}s new={retry_elapsed:.3f}s",
+                f"[kv_pool_perf] re-measure timed_wave={index + 1} old={slow_elapsed:.3f}s new={retry_elapsed:.3f}s",
                 flush=True,
             )
             if retry_elapsed < slow_elapsed:
