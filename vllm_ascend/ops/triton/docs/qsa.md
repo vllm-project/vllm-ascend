@@ -1,0 +1,110 @@
+# Qwen4 Exp FP8 indexer and MXFP8 KV cache writes
+
+## Description
+
+Qwen3.8-Flash-Next uses two scale formats on Ascend A5. The optional FP8
+LightningIndexerV2 ranks four-token groups with one FP32 scale per indexer
+row and head. The main attention cache stores E4M3 keys and values with
+E8M0 scales. Both paths use [QSA Triton kernels](../qwen4_exp/qsa.py).
+
+For an MXFP8 layer, a prefill-only KV producer can restore selected history
+to a temporary BF16 workspace and overlay the current K/V rows. Direct GBSA
+consumes the persistent MXFP8 cache in quantization mode 6, including during
+decode. Layers skipped by the cache recipe can keep BF16 KV. A2/A3 INT8
+execution is reserved for future work. See [Union prefill](union_cache.md)
+and [GBSA input preparation](qwen4_exp_qsa_dispatch.md).
+
+## Parameters
+
+### `quantize_qsa_indexer_rows(x)`
+
+| Parameter | Direction | Shape and dtype | Layout |
+| --- | --- | --- | --- |
+| `x` | Input | BF16 `[N, H, 128]` | Token, index head, channel. The kernel reads all three strides. |
+| Codes | Output | E4M3 `[N, H, 128]` | Contiguous |
+| Scale | Output | FP32 `[N, H, 1]` | Contiguous |
+
+For each row and head, compute `s = max(abs(float32(x))) / 448`, using
+`s = 1` for an all-zero vector. Return `E4M3(x / s)` and `s`. The wrapper
+launches one program per vector below 2,048 tokens and tiles 32 vectors per
+program from 2,048 tokens onward. Empty input returns empty outputs.
+
+The compressed index key needs 132 bytes per state for one KV head. A packed
+page holds all 128-byte code vectors followed by all four-byte FP32 scales.
+The scale region requires four-byte alignment. The indexer also accepts
+separate code and scale views. See [indexer cache views](../../../models/qwen4_exp/lightning_indexer.py).
+
+### `try_store_qsa_mxfp8_kv(key, value, scale, key_cache, value_cache, scale_cache, slots)`
+
+The caller dynamically quantizes K in groups of 32 channels and quantizes V
+with the reciprocal of the checkpoint's per-channel scale. The Triton kernel
+copies the resulting bytes in one launch. Here `P` counts 128-token kernel
+pages and `D` is the head dimension. Each TP rank owns one KV head.
+
+| Parameter | Direction | Shape and dtype | Layout |
+| --- | --- | --- | --- |
+| `key`, `value` | Input | E4M3 `[N, 1, D]` each | Contiguous |
+| `scale` | Input | E8M0 bytes (uint8) `[N, 1, D/32]` | Contiguous dynamic K scales |
+| `slots` | Input | Integer `[S]` | Unit stride, physical token IDs |
+| `key_cache`, `value_cache` | In-place output | E4M3 `[P, 128, 1, D]` each | Contiguous within a page. Each tensor supplies its own page stride. |
+| `scale_cache` | In-place output | uint8 `[P, 128, 1, D/32]` | Contiguous K scale region |
+| Return | Output | Python bool | True when the fused path handles the update, including an empty update |
+
+For the first `min(N, S)` rows, slot `s` addresses page `s // 128` and token
+`s % 128`. The kernel skips slots outside `[0, 128 * P)`. Valid destinations
+must be unique within the launch. Other slots keep their previous contents.
+The fused store requires A5, Triton and `D = 256`. When the wrapper returns
+False, the model issues separate K-scale, K and V stores. This also covers
+the supported `D = 192` geometry.
+
+## Constraints
+
+The allocator exposes K and V as strided views and reserves two contiguous
+scale regions. A manager block may span multiple kernel pages. Use the view
+strides when addressing payloads. The scale regions have these byte layouts
+for one kernel page.
+
+| Region | Bytes per page | Interpretation |
+| --- | ---: | --- |
+| K scales | `128 * D / 32` | One exponent per token and 32 channels. GBSA views the last axis as `[D/64, 2]`. |
+| V scales | `4 * D` | Two 64-token groups, each holding two copies of each channel exponent. GBSA sees `[2, 1, D, 2]` per page. |
+
+An E8M0 byte `b` represents `2 ** (b - 127)` for `0 <= b <= 254`. Byte
+255 denotes NaN. During V calibration loading, QSA rejects 255 and maps
+zero-absmax channels encoded as byte 0 to unit scale (127) before computing
+reciprocals. For example, D256 uses 2,048 K-scale bytes and 1,024
+V-scale bytes per page, in addition to 32,768 bytes each for K and V.
+The decode query is dynamically quantized with the same grouping as K.
+
+V scales are static across tokens. Bind, resident weight reload and wake-up
+populate the same dedicated pages. Weight updates refresh the reciprocal
+in place so captured decode graphs keep a valid address. A weights-only wake
+defers page writes until KV storage is mapped. Recycling a shared Mamba page
+leaves the dedicated QSA V scales intact. The store uses device slot IDs,
+which can change on graph replay with fixed tensor geometry.
+
+## Origin and differences
+
+These Ascend kernels implement the Qwen4 Exp indexer and cache contracts.
+The model handles quantization and dispatch for the main K/V cache, and
+Triton fuses the three cache writes for D256. See the [model caller](../../../models/qwen4_exp/qsa.py),
+[allocator](../../../models/qwen4_exp/cache_config.py) and [JIT analysis](qwen4_exp_jit.md).
+
+## Test cases
+
+From the repository root, run the layout and scale lifecycle tests. The last
+command requires an A5 device and checks a captured cache write after reload.
+
+```bash
+pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
+pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py
+pytest -q tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py
+```
+
+For an independent indexer reference, apply the FP32 formula above with
+PyTorch, then cast to `torch.float8_e4m3fn`. Compare scale arithmetic using
+the [FP32 accuracy criteria](../../../../docs/source/developer_guide/contribution/triton_operators.md#reference-accuracy-criteria).
+Check the cache store byte-for-byte against indexing the three source tensors
+by valid destination slots. Use distinct channel scales to expose axis swaps
+and verify untouched pages separately. The graph test compares replay bytes
+with eager execution after changing the calibration.
