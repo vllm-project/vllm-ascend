@@ -120,7 +120,9 @@ def ensure_memcache_transfer(protocol: str, local_rank_size: int) -> None:
         else:
             elapsed = time.monotonic() - started
             if completed.returncode == 0:
-                print(f"[{gate}] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} passed in {elapsed:.1f}s", flush=True)
+                print(
+                    f"[{gate}] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} passed in {elapsed:.1f}s", flush=True
+                )
                 return
             last_failure = (
                 f"rc={completed.returncode} after {elapsed:.1f}s: "
@@ -962,11 +964,7 @@ def run_pool_ab(
             f"B={perf_probe['b']['hits']}; the A/B throughput is not comparable",
             flush=True,
         )
-    perf_bad = (not perf_invalid) and (
-        a.result is not None
-        and b.result is not None
-        and a_result.throughput < b_result.throughput * throughput_limit
-    )
+    perf_bad = (not perf_invalid) and (a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_limit)
     if token_diff:
         _report_token_diff(a_result, b_result)
     acc_bad = False
