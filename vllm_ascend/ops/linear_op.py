@@ -396,14 +396,21 @@ class OProjRowParallelOp(CustomRowParallelOp):
         # Prepare tensors for all-to-all communication
         local_batch_size = input_parallel.size(0)
         chunk_size = self.input_size_per_partition
-        total_batch_size = local_batch_size * self.tp_size
 
         # Reshape tensor for efficient cross-device transfer:
         # [batch, dim] -> [tp_size, batch, chunk] -> flattened
         send_buf = input_parallel.reshape(-1, self.tp_size, chunk_size).transpose(0, 1).contiguous().view(-1)
+        return self.apply_from_send_buf(send_buf, local_batch_size)
 
-        # Create receive buffer
-        recv_buf = torch.empty(total_batch_size * chunk_size, dtype=input_parallel.dtype, device=input_parallel.device)
+    def apply_from_send_buf(
+        self,
+        send_buf: torch.Tensor,
+        local_batch_size: int,
+    ) -> tuple[torch.Tensor, Parameter | None]:
+        # The caller supplies a flattened [tp, capacity, chunk] buffer.
+        chunk_size = self.input_size_per_partition
+        total_batch_size = local_batch_size * self.tp_size
+        recv_buf = torch.empty(total_batch_size * chunk_size, dtype=send_buf.dtype, device=send_buf.device)
 
         # Perform all-to-all communication
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
@@ -416,7 +423,7 @@ class OProjRowParallelOp(CustomRowParallelOp):
 
         # otp-specific: Combine partial results across devices
         output = self.comm_group.reduce_scatter(output_parallel, dim=0)
-        output = output.view(input_.shape[0], self.layer.output_size)
+        output = output.view(local_batch_size, self.layer.output_size)
 
         # Handle bias return based on configuration
         output_bias = self.bias if self.skip_bias_add else None

@@ -47,6 +47,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
@@ -267,6 +268,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         super().__init__(config, vllm_config, prefix)
         parallel_config = getattr(vllm_config, "parallel_config", None)
         self.pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        self._use_rank_local_fused_norm = (
+            uses_mixed_projection
+            and self.pcp_size == 1
+            and getattr(parallel_config, "tensor_parallel_size", 1) == 8
+            and getattr(parallel_config, "decode_context_parallel_size", 1) == 8
+        )
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
         self.pcp_rank = self.pcp_group.rank_in_group if self.pcp_group is not None else 0
         if self.pcp_size > 1:
@@ -504,9 +511,33 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         quantized = self._quantize_fused_qkv(q_hidden)
         qkv = self._matmul_fused_qkv(quantized)
         beta = self.b_proj(q_hidden)[0]
-        core_out = hidden.new_zeros((1, capacity, self.local_num_heads, self.head_dim))
 
         gate_layout = self.gate_layout
+        fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        o_proj = getattr(self.o_proj, "custom_op", None)
+        activation = getattr(self.o_norm, "activation", "sigmoid")
+        use_fused_norm = (
+            fused_norm is not None
+            and gate_layout.group is not None
+            and isinstance(o_proj, OProjRowParallelOp)
+            and o_proj.input_is_parallel
+            and o_proj.tp_size == gate_layout.size
+            and o_proj.input_size_per_partition == gate_layout.width
+            and self.head_dim == 128
+            and 0 < gate_layout.heads <= 12
+            and hidden.dtype == torch.bfloat16
+            and getattr(self.o_norm, "bias", None) is None
+            and getattr(self.o_norm, "norm_before_gate", True)
+            and activation in ("sigmoid", "silu", "swish")
+            and self.o_norm.weight.dtype in (torch.float32, torch.bfloat16)
+        )
+        core_shape = (1, capacity, self.local_num_heads, self.head_dim)
+        if use_fused_norm:
+            # The fused kernel writes zero padding into the packed send buffer.
+            core_out = hidden.new_empty(core_shape)
+        else:
+            core_out = hidden.new_zeros(core_shape)
+
         gate_hidden = owner
         if gate_layout.group is layout.group:
             gate_hidden = q_hidden
@@ -560,6 +591,21 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             main.wait_stream(aux)
             assert received_gate is not None
             received_gate.record_stream(main)
+        if use_fused_norm:
+            assert fused_norm is not None and isinstance(o_proj, OProjRowParallelOp) and received_gate is not None
+            rank_major_gate = received_gate.view(gate_layout.size, capacity, gate_layout.heads, gate_layout.head_dim)
+            send_buf = fused_norm(
+                norm_input.contiguous() if norm_input is not None else core_out,
+                rank_major_gate,
+                self.o_norm.weight,
+                norm_input.shape[1] if norm_input is not None else 0,
+                self.o_norm.eps,
+                activation in ("silu", "swish"),
+            )
+            if norm_input is not None:
+                maybe_save_kv_layer_to_connector("", [])
+            projected = o_proj.apply_from_send_buf(send_buf.view(-1), capacity)[0]
+            return projected[: hidden.shape[0]]
         if norm_input is not None:
             assert received_gate is not None
             owner_gate = gate_layout.restore_gate(received_gate, capacity)
@@ -864,8 +910,52 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta_is_preprocessed=beta_is_preprocessed,
         )
         if norm_input is not None:
-            self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
+            if not (
+                getattr(self, "_use_rank_local_fused_norm", False)
+                and self._try_rank_local_fused_norm(norm_input, g2, core_attn_out)
+            ):
+                self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
             maybe_save_kv_layer_to_connector("", [])
+
+    def _try_rank_local_fused_norm(self, norm_input: torch.Tensor, gate: torch.Tensor, output: torch.Tensor) -> bool:
+        # This operator is registered by the ascend950 native build.
+        fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        activation = getattr(self.o_norm, "activation", "sigmoid")
+        if (
+            fused_norm is None
+            or norm_input.device.type != "npu"
+            or norm_input.dtype != torch.bfloat16
+            or gate.dtype != norm_input.dtype
+            or output.dtype != norm_input.dtype
+            or self.head_dim != 128
+            or self.local_num_heads != 12
+            or gate.shape != output.shape[1:]
+            or getattr(self.o_norm, "bias", None) is not None
+            or not getattr(self.o_norm, "norm_before_gate", True)
+            or activation not in ("sigmoid", "silu", "swish")
+            or self.o_norm.weight.dtype not in (torch.float32, torch.bfloat16)
+        ):
+            return False
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict) or attn_metadata[self.prefix].num_prefills:
+            return False
+
+        # One layout segment on this rank. Breakable graph replay requires
+        # the caller's output allocation to keep the same address.
+        norm_args = (
+            norm_input,
+            gate.unsqueeze(0),
+            self.o_norm.weight,
+            norm_input.shape[1],
+            self.o_norm.eps,
+            activation in ("silu", "swish"),
+        )
+        fused_norm_out = getattr(fused_norm, "out", None)
+        if fused_norm_out is not None and output.is_contiguous():
+            fused_norm_out(*norm_args, output)
+        else:
+            output.copy_(fused_norm(*norm_args))
+        return True
 
     def _forward_core(self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None):
         """Original conv/spec/recurrent dispatch, with no dependency on output G."""
