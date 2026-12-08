@@ -2354,7 +2354,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         prolog_num_heads = getattr(self, "num_heads", weight_uk.shape[0])
         if quant_type is None:
             # Native Linear stores [out, in], while PROLOG_V3 consumes [in, out].
+            fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
             fused_weight = fused_weight.T
+            weight_uq_qr = torch_npu.npu_format_cast(weight_uq_qr, ACL_FORMAT_FRACTAL_ND)
             weight_uq_qr = weight_uq_qr.T
             if getattr(self, "head_padding", 0) > 0:
                 weight_uq_qr = weight_uq_qr.view(

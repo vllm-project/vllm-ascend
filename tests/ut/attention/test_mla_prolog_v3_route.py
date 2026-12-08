@@ -541,6 +541,58 @@ def test_prolog_v3_weights_pad_native_query_heads(monkeypatch):
     assert prepared["weight_uk"].shape == (4, impl.qk_nope_head_dim, NOPE_DIM)
 
 
+@pytest.mark.parametrize("heads", [4, 6])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("private_format", [False, True], ids=["ND", "NZ"])
+@pytest.mark.parametrize("fused_gate", [False, True])
+def test_native_prolog_unpacks_weights_before_views(monkeypatch, heads, dtype, private_format, fused_gate):
+    class PrivateWeight(torch.Tensor):
+        @classmethod
+        def __torch_function__(cls, func, types, args=(), kwargs=None):
+            if func in (torch.nn.functional.pad, torch.Tensor.__getitem__):
+                raise RuntimeError("padding/slicing does not support internal format")
+            return super().__torch_function__(func, types, args, kwargs or {})
+
+    impl = object.__new__(AscendMLAImpl)
+    impl.q_lora_rank = 4
+    impl.kv_lora_rank = 4
+    impl.qk_rope_head_dim = 2
+    impl.qk_head_dim = 4
+    impl.num_heads = heads
+    impl.num_heads_padded = 1 << (heads - 1).bit_length()
+    impl.head_padding = impl.num_heads_padded - heads
+    impl.qkv_a_gate_fused = fused_gate
+    impl.q_a_layernorm = impl.kv_a_layernorm = object()
+    impl._get_context_prolog_quant_method = lambda _layer: None
+    fused = torch.arange((10 + int(fused_gate)) * 8, dtype=dtype).reshape(-1, 8)
+    query = torch.arange(heads * 4 * 4, dtype=dtype).reshape(heads * 4, 4)
+    uk = torch.arange(heads * 2 * 4, dtype=dtype).reshape(heads, 2, 4)
+    fused_source = fused.as_subclass(PrivateWeight) if private_format else fused
+    query_source = query.as_subclass(PrivateWeight) if private_format else query
+    impl.fused_qkv_a_proj = SimpleNamespace(weight=fused_source)
+    impl.q_proj = SimpleNamespace(weight=query_source)
+    impl.mlapo_W_UK_T = uk
+
+    def format_cast(tensor, layout):
+        if layout == mla_v1.ACL_FORMAT_FRACTAL_ND:
+            return tensor.as_subclass(torch.Tensor)
+        assert layout == mla_v1.ACL_FORMAT_FRACTAL_NZ
+        return tensor
+
+    monkeypatch.setattr(mla_v1.torch_npu, "npu_format_cast", format_cast)
+    prepared = impl._build_prolog_v3_weights()
+    expected_query = torch.nn.functional.pad(query.T.reshape(4, heads, 4), (0, 0, 0, impl.head_padding))
+    expected_uk = torch.nn.functional.pad(uk, (0, 0, 0, 0, 0, impl.head_padding))
+    torch.testing.assert_close(prepared["weight_dq"], fused.T[:, :4], rtol=0, atol=0)
+    torch.testing.assert_close(prepared["weight_dkv_kr"], fused.T[:, 4:10], rtol=0, atol=0)
+    torch.testing.assert_close(prepared["weight_uq_qr"], expected_query.reshape(4, -1), rtol=0, atol=0)
+    torch.testing.assert_close(prepared["weight_uk"], expected_uk, rtol=0, atol=0)
+    assert impl.fused_qkv_a_proj.weight is fused_source
+    assert impl.q_proj.weight is query_source
+    torch.testing.assert_close(fused_source.as_subclass(torch.Tensor), fused, rtol=0, atol=0)
+    torch.testing.assert_close(query_source.as_subclass(torch.Tensor), query, rtol=0, atol=0)
+
+
 def test_prolog_v3_weights_reuse_prepared_weights_after_source_free():
     impl = _make_impl()
     impl._prolog_v3_weights = None

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""A3 numerical regression for native MLA Q_B head padding before NZ conversion."""
+"""Numerical regressions for native MLA weight preparation and head padding."""
 
 from types import SimpleNamespace
 
@@ -11,6 +11,52 @@ import torch_npu
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 
 pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="requires Ascend NPU")
+
+
+@pytest.mark.parametrize("heads", [4, 6, 96])
+@pytest.mark.parametrize("source_format", [2, 29], ids=["ND", "NZ"])
+def test_native_projection_preparation_preserves_source_weights(heads, source_format):
+    prior_internal_format = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT")
+    torch.npu.config.allow_internal_format = True
+    try:
+        generator = torch.Generator().manual_seed(211 + heads)
+        fused_cpu = torch.randn(2112, 7168, generator=generator).bfloat16()
+        query_cpu = torch.randn(heads * 192, 1536, generator=generator).bfloat16()
+        uk_cpu = torch.randn(heads, 128, 512, generator=generator).bfloat16()
+        fused = torch_npu.npu_format_cast(fused_cpu.npu(), source_format)
+        query = torch_npu.npu_format_cast(query_cpu.npu(), source_format)
+        assert torch_npu.get_npu_format(fused) == source_format
+        assert torch_npu.get_npu_format(query) == source_format
+        impl = object.__new__(AscendMLAImpl)
+        impl.fused_qkv_a_proj = SimpleNamespace(weight=fused)
+        impl.q_proj = SimpleNamespace(weight=query)
+        impl.q_a_layernorm = impl.kv_a_layernorm = object()
+        impl.q_lora_rank = 1536
+        impl.num_heads = heads
+        impl.num_heads_padded = 1 << (heads - 1).bit_length()
+        impl.head_padding = impl.num_heads_padded - heads
+        impl.qk_head_dim = 192
+        impl.mlapo_W_UK_T = uk_cpu.npu()
+        prepared = impl._build_prolog_v3_weights()
+        expected_query = torch.nn.functional.pad(query_cpu.T.reshape(1536, heads, 192), (0, 0, 0, impl.head_padding))
+        expected_uk = torch.nn.functional.pad(uk_cpu, (0, 0, 0, 0, 0, impl.head_padding))
+        expected = {
+            "weight_dq": fused_cpu.T[:, :1536],
+            "weight_dkv_kr": fused_cpu.T[:, 1536:],
+            "weight_uq_qr": expected_query.reshape(1536, -1),
+            "weight_uk": expected_uk,
+        }
+        for name, reference in expected.items():
+            actual = torch_npu.npu_format_cast(prepared[name], 2).cpu()
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        assert impl.fused_qkv_a_proj.weight is fused
+        assert impl.q_proj.weight is query
+        assert torch_npu.get_npu_format(fused) == source_format
+        assert torch_npu.get_npu_format(query) == source_format
+        torch.testing.assert_close(torch_npu.npu_format_cast(fused, 2).cpu(), fused_cpu, rtol=0, atol=0)
+        torch.testing.assert_close(torch_npu.npu_format_cast(query, 2).cpu(), query_cpu, rtol=0, atol=0)
+    finally:
+        torch.npu.config.allow_internal_format = prior_internal_format in (b"enable", "enable")
 
 
 @pytest.mark.parametrize("heads", [4, 6, 8, 12])
