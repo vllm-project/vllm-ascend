@@ -1842,3 +1842,80 @@ def test_v41_query_bound_is_independent_of_adaptive_policy(method, enabled, num_
 def test_v41_query_bound_without_speculation():
     config = SimpleNamespace(speculative_config=None)
     assert AscendDSAV41MetadataBuilder.get_varlen_cudagraph_max_query_len(config, object()) == 1
+
+
+@pytest.mark.parametrize(
+    "device,cache_dtype,packed",
+    [("A3", "int8", True), ("A3", "auto", False), ("A5", "int8", False), ("A2", "int8", False)],
+)
+def test_int8_kv_cache_is_scoped_to_a3(device, cache_dtype, packed, monkeypatch):
+    from vllm_ascend.device import device_op
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models.deepseek_v41 import cache_config as cc
+
+    profile = get_hardware_profile(AscendDeviceType[device])
+    monkeypatch.setattr(cc, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: profile)
+
+    assert cc.uses_int8_packed_cache(cache_dtype) is packed
+    adaptor = device_op.A5DeviceAdaptor if device == "A5" else device_op.BaseDeviceAdaptor
+    backend = adaptor.get_dsv41_packed_cache_ops(cache_dtype)
+    assert bool(getattr(backend, "uses_int8_packed_cache", False)) is packed
+    if device == "A5":
+        assert backend is adaptor.get_dsv41_packed_cache_ops()
+
+    window_args = dict(block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16)
+    target = cc.make_swa_cache_spec(**window_args, cache_dtype=cache_dtype, packed_int8=packed)
+    unquantized = cc.make_swa_cache_spec(**window_args, cache_dtype="auto")
+    draft = cc.make_swa_cache_spec(**window_args, cache_dtype=cache_dtype)
+    if packed:
+        assert (target.dtype, target.head_size) == (torch.int8, 608)
+        assert draft == unquantized
+    else:
+        assert (target.dtype, target.head_size) == (unquantized.dtype, unquantized.head_size)
+    for ratio in (1, 2):
+        args = dict(block_size=128, head_size=512, compress_ratio=ratio)
+        long_kv = cc.make_mla_cache_spec(**args, cache_dtype=cache_dtype)
+        if packed:
+            assert (long_kv.dtype, long_kv.head_size, long_kv.tokens_per_state) == (torch.int8, 608, ratio)
+        else:
+            assert long_kv == cc.make_mla_cache_spec(**args)
+
+
+def test_int8_plans_keep_swa_replay_and_compressed_lengths_separate():
+    builder = object.__new__(dsa_v41.AscendDSAV41AttentionMetadataBuilder)
+    builder._device_metadata_in_graph = False
+    builder._device_metadata_enabled = False
+    builder.common_v41_smla_metadata = {}
+    plans = {ratio: torch.empty(1024, dtype=torch.int32) for ratio in (0, 1, 2)}
+    builder._int8_smla_metadata = plans
+    op = Mock(side_effect=[torch.full_like(plan, ratio) for ratio, plan in plans.items()])
+    builder._device_backend = SimpleNamespace(build_smla_metadata=op)
+    query_start = torch.tensor([0, 1], dtype=torch.int32)
+    seq_lens = torch.tensor([9], dtype=torch.int32)
+    replay_lens = torch.tensor([5], dtype=torch.int32)
+    req = SimpleNamespace(
+        num_actual_tokens=1,
+        num_reqs=1,
+        seq_lens=seq_lens,
+        replay_seq_lens=replay_lens,
+        max_query_len=1,
+        max_seq_len=9,
+        ori_mask_mode=4,
+        ori_win_left=127,
+        ori_win_right=0,
+    )
+
+    builder._build_int8_smla_plans(SimpleNamespace(query_start_loc=query_start), req, 5, 16, 512, 512)
+
+    assert op.call_count == 3
+    for ratio, call in enumerate(op.call_args_list):
+        args = call.kwargs
+        assert req.int8_smla_plans[ratio] is plans[ratio]
+        assert args["compress_ratio"] == ratio
+        assert args["max_seqlen_ori_kv"] == 5
+        torch.testing.assert_close(args["seq_lens"], replay_lens)
+        torch.testing.assert_close(args["cmp_seq_lens"], seq_lens // ratio if ratio else None)
+        torch.testing.assert_close(args["cmp_residual"], seq_lens % ratio if ratio == 2 else None)
+        torch.testing.assert_close(plans[ratio], torch.full_like(plans[ratio], ratio))

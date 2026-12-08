@@ -39,6 +39,7 @@ from vllm_ascend.attention.dsa_v1 import (
 )
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
+    get_sparse_flash_mla_plan_buffer_size,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
@@ -50,7 +51,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.cache_config import INT8_KV_RECORD_BYTES, STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -240,6 +241,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_cache_offsets: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
+    int8_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
@@ -765,6 +767,9 @@ class AscendDSAV41Impl:
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
+            int8_kwargs = {}
+            if getattr(backend, "uses_int8_packed_cache", False):
+                int8_kwargs = {"compress_ratio": self.role.compress_ratio, "index_topk": self.topology.index_topk}
             return backend.qsmla(
                 q,
                 attn.dsa_attn.swa_cache_layer.kv_cache,
@@ -775,6 +780,7 @@ class AscendDSAV41Impl:
                 window_size=attn.window_size,
                 sinks=attn.attn_sink,
                 softmax_scale=attn.softmax_scale,
+                **int8_kwargs,
             )
         has_compressed = self.role.compress_ratio in (1, 2)
         ratio = self.role.compress_ratio if has_compressed else 0
@@ -944,8 +950,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
-        self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
-        self._uses_a5_packed_cache = self._device_backend is not None
+        cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", None)
+        self._device_backend = (
+            DeviceOperator.get_dsv41_packed_cache_ops(cache_dtype)
+            if cache_dtype == "int8"
+            else DeviceOperator.get_dsv41_packed_cache_ops()
+        )
+        self._uses_a5_packed_cache = self._device_backend is not None and not getattr(
+            self._device_backend, "uses_int8_packed_cache", False
+        )
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -982,6 +995,20 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             self._a5_causal_swa_lengths = None
             self._a5_smla_metadata = None
             self._a5_smla_length_rows = None
+        self._int8_smla_metadata: dict[int, torch.Tensor] = {}
+        if (
+            self._supports_device_ops
+            and self._device_backend is not None
+            and not self._uses_a5_packed_cache
+            and self._build_query_metadata
+            and self._cache_kind == "swa"
+            and kv_cache_spec.dtype == torch.int8
+            and kv_cache_spec.head_size == INT8_KV_RECORD_BYTES
+        ):
+            size = get_sparse_flash_mla_plan_buffer_size(device)
+            ratios = tuple(dict.fromkeys(_config_value(text_config, "compress_ratios", (0, 1, 2))))
+            for ratio in ratios:
+                self._int8_smla_metadata[ratio] = torch.empty(size, dtype=torch.int32, device=device)
         self._a5_smla_plans: dict[int, torch.Tensor] = {}
         self._a5_smla_plan_lengths: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._c2_ring_metadata = torch.zeros(5 * compressor_reqs, dtype=torch.int32, device=device)
@@ -1714,6 +1741,12 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 )
             req.smla_metadata = req.a5_smla_plans.get(0)
 
+        if req.cache_kind == "swa" and getattr(self, "_int8_smla_metadata", None):
+            AscendDSAV41AttentionMetadataBuilder._build_int8_smla_plans(
+                self, common, req, max_ori_seq_len, n_local_heads, head_dim, index_topk
+            )
+            return
+
         if self._supports_device_ops and not self._uses_a5_packed_cache and req.cache_kind in {"swa", "long_kv"}:
             has_compressed = operator_ratio in (1, 2)
             cmp_seq_lens = req.cache_seq_lens if has_compressed else None
@@ -1757,6 +1790,46 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 self._smla_metadata,
                 DeviceMetadataStage.ATTENTION,
                 build_smla_metadata,
+            )
+
+    def _build_int8_smla_plans(self, common, req, max_ori_seq_len, num_query_heads, head_dim, index_topk):
+        assert self._device_backend is not None
+        req.int8_smla_plans = {}
+        metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
+        seq_lens = req.seq_lens[: req.num_reqs]
+        ori_lens = seq_lens if req.replay_seq_lens is None else req.replay_seq_lens[: req.num_reqs]
+
+        def build_plan(ratio, buffer):
+            if metadata_tokens == 0 or req.num_reqs == 0:
+                buffer.zero_()
+                return
+            plan = self._device_backend.build_smla_metadata(
+                num_heads_q=num_query_heads,
+                head_dim=head_dim,
+                num_reqs=req.num_reqs,
+                cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                seq_lens=ori_lens,
+                cmp_seq_lens=torch.div(seq_lens, ratio, rounding_mode="floor") if ratio else None,
+                cmp_residual=seq_lens.remainder(ratio) if ratio == 2 else None,
+                max_seqlen_q=req.max_query_len,
+                max_seqlen_ori_kv=max_ori_seq_len,
+                max_seqlen_cmp_kv=req.max_seq_len // ratio if ratio else 0,
+                index_topk=index_topk,
+                compress_ratio=ratio,
+                ori_mask_mode=req.ori_mask_mode,
+                ori_win_left=req.ori_win_left,
+                ori_win_right=req.ori_win_right,
+            )
+            buffer.copy_(plan)
+
+        # SWA and CSA layers can share a cache group while using distinct plans.
+        for ratio, buffer in self._int8_smla_metadata.items():
+            req.int8_smla_plans[ratio] = self._publish_task(
+                self.common_v41_smla_metadata,
+                f"smla:int8:c{ratio}",
+                buffer,
+                DeviceMetadataStage.ATTENTION,
+                lambda ratio=ratio, buffer=buffer: build_plan(ratio, buffer),
             )
 
 

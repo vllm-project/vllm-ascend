@@ -40,7 +40,10 @@ from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_sc
 
 if TYPE_CHECKING:
     from vllm_ascend.attention.indexer import QLIMetadataConfig
-    from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
+    from vllm_ascend.models.deepseek_v41.mixed_quant_attention import (
+        Int8MixedQuantPackedCacheOps,
+        MixedQuantPackedCacheOps,
+    )
 
 ACL_HOST_REG_MAPPED = 0x2
 ACL_HOST_REG_PINNED = 0x10000000
@@ -193,9 +196,15 @@ class BaseDeviceAdaptor:
         )
 
     @staticmethod
-    def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
+    def get_dsv41_packed_cache_ops(
+        cache_dtype: str | None = None,
+    ) -> type["MixedQuantPackedCacheOps"] | type["Int8MixedQuantPackedCacheOps"] | None:
         """Return the packed-cache ABI implementation, or use standard caches."""
-        return None
+        if cache_dtype != "int8" or not get_current_hardware_profile().supports(HardwareCapability.DSV41_INT8_CSA):
+            return None
+        from vllm_ascend.models.deepseek_v41.mixed_quant_attention import Int8MixedQuantPackedCacheOps
+
+        return Int8MixedQuantPackedCacheOps
 
     @staticmethod
     def host_register_flags() -> int:
@@ -1212,7 +1221,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
-    def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
+    def get_dsv41_packed_cache_ops(cache_dtype: str | None = None) -> type["MixedQuantPackedCacheOps"]:
         from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 
         return MixedQuantPackedCacheOps
