@@ -1,0 +1,8 @@
+pr: 25213
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a fatal NPU error (80C98001) on Ascend 910B4-1 when static kernels
+      are enabled: MatMulV2 is no longer statically compiled and falls back
+      to the dynamic aclnnMm kernel, so the device no longer locks up
+      requiring an npu-smi reset.
