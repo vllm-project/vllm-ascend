@@ -577,6 +577,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             pcp_group is not None
             and metadata is not None
             and not self.out_proj.reduce_results
+            and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
         if pcp_group is not None:
