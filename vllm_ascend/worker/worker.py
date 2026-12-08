@@ -50,7 +50,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
-from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.parallel_state import get_ep_group, get_pp_group, get_tp_group, get_world_group
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -1189,6 +1189,9 @@ class NPUWorker(GPUWorker):
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
 
+        if has_kv_transfer_group():
+            self._initialize_decode_pool_after_warmup()
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
@@ -1202,6 +1205,35 @@ class NPUWorker(GPUWorker):
                 0.0,
             ),
         )
+
+    def _initialize_decode_pool_after_warmup(self) -> None:
+        parallel = self.parallel_config
+        if not (parallel.enable_expert_parallel and parallel.data_parallel_size > 1):
+            return
+
+        # Import only on KV-transfer workers.
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+        group = get_kv_transfer_group()
+        consumers = [
+            connector
+            for connector in getattr(group, "sub_connectors", (group,))
+            if isinstance(connector, AscendStoreConnector)
+            and connector.kv_role == "kv_consumer"
+            and connector.backend_name == "memcache"
+        ]
+        if not consumers or parallel.is_moe_model is False:
+            return
+
+        # Finish all device work before a potentially slow host allocation. Both
+        # barriers use the EP CPU group, so early ranks never wait in a device kernel.
+        torch.npu.synchronize()
+        ep = get_ep_group()
+        ep.barrier()
+        for connector in consumers:
+            assert connector.connector_worker is not None
+            connector.connector_worker.m_store.ensure_initialized()
+        ep.barrier()
 
     def _warm_up_atb(self):
         x = torch.rand((2, 4), dtype=torch.float16).npu()

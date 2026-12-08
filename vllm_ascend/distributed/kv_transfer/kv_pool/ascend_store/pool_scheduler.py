@@ -705,6 +705,7 @@ class BaseKVPoolScheduler(ABC):
             scheduler_output.preempted_req_ids,
             self._async_loading_req_ids.copy(),
             cancelled_load_req_ids=cancelled_load_req_ids,
+            has_scheduled_tokens=bool(scheduler_output.total_num_scheduled_tokens),
         )
 
         for request in scheduler_output.scheduled_new_reqs:
