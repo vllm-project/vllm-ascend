@@ -89,16 +89,17 @@ class EngramModelState(AscendModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
-        # PCP represents each prefill's front/back chunks as separate local
-        # requests. Only the gathered replay metadata uses that local layout.
+        layers = getattr(model, "decoder_replay_layers", None)
+        self.decoder_replay_state = DecoderReplayState(vllm_config, layers, device) if layers is not None else None
+        # PCP represents each prefill segment as a separate local request.
         max_num_local_reqs = self.max_num_reqs
-        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        if self.decoder_replay_state is not None:
+            max_num_local_reqs = self.decoder_replay_state.max_num_local_reqs
+        elif vllm_config.parallel_config.prefill_context_parallel_size > 1:
             max_num_local_reqs *= 2
         self._replay_start = CpuGpuBuffer(max_num_local_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self._global_replay_start = CpuGpuBuffer(self.max_num_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self._replay_groups: tuple[int, torch.Tensor] | None = None
-        layers = getattr(model, "decoder_replay_layers", None)
-        self.decoder_replay_state = DecoderReplayState(vllm_config, layers, device) if layers is not None else None
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None
