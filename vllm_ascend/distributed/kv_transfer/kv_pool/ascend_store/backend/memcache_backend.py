@@ -2,6 +2,7 @@
 import os
 import threading
 import time
+from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
@@ -212,6 +213,55 @@ def _make_session_replicate_config(session_ids: list[str]) -> Any:
     config = ReplicateConfig()
     config.sessionIds = list(session_ids)
     return config
+
+
+# Capability of the installed memcache_hybrid SDK. ``None`` until probed; ``False`` means the
+# SDK predates per-key session placement, so the backend keeps using the legacy call shapes.
+_session_placement_supported: bool | None = None
+_session_placement_probe_lock = threading.Lock()
+
+
+def _probe_session_placement() -> bool:
+    """Return whether ``ReplicateConfig`` exposes the per-key ``sessionIds`` placement hint."""
+    global _session_placement_supported
+    if _session_placement_supported is None:
+        with _session_placement_probe_lock:
+            if _session_placement_supported is None:
+                try:
+                    from memcache_hybrid import ReplicateConfig  # type: ignore
+
+                    _session_placement_supported = hasattr(ReplicateConfig(), "sessionIds")
+                except (ImportError, AttributeError):
+                    _session_placement_supported = False
+    return _session_placement_supported
+
+
+def _disable_session_placement(reason: BaseException) -> None:
+    global _session_placement_supported
+    _session_placement_supported = False
+    logger.warning(
+        "memcache_hybrid does not support per-key session placement (%s: %s); "
+        "falling back to default KV placement. Upgrade memcache_hybrid to keep session affinity.",
+        type(reason).__name__,
+        reason,
+    )
+
+
+def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any], *args: Any) -> Any:
+    """Call ``func(*args, replicate_config)`` when the SDK supports session placement.
+
+    Every store path passes ``session_ids`` for writes, so an older ``memcache_hybrid``
+    that neither accepts the extra ``ReplicateConfig`` argument nor exposes
+    ``sessionIds`` must not break the backend: the call is retried once without the
+    config and later calls go straight to the legacy shape (without affinity).
+    """
+    if not _probe_session_placement():
+        return func(*args)
+    try:
+        return func(*args, _make_session_replicate_config(session_ids))
+    except (TypeError, ImportError, AttributeError) as exc:
+        _disable_session_placement(exc)
+        return func(*args)
 
 
 class MemcacheBackend(Backend):
@@ -578,8 +628,7 @@ class MemcacheBackend(Backend):
         self.ensure_initialized()
         assert self.store is not None
         if session_ids is not None:
-            config = _make_session_replicate_config(session_ids)
-            return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms, config)
+            return _call_with_session_placement(session_ids, self.store.batch_alloc, keys, sizes, 1, lease_ttl_ms)
         return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
 
     def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
@@ -656,6 +705,8 @@ class MemcacheBackend(Backend):
         addr: list[list[int]],
         size: list[list[int]],
         session_ids: list[str] | None = None,
+        *,
+        memory_location: MemoryLocation | None = None,
     ) -> list[bool] | bool:
         """Store a batch, optionally co-locating keys of the same request.
 
@@ -665,14 +716,21 @@ class MemcacheBackend(Backend):
         """
         if session_ids is not None and len(session_ids) != len(key):
             raise ValueError(f"session_ids must have the same length as keys: {len(session_ids)} != {len(key)}")
+        if memory_location is not None and not (len(key) == len(addr) == len(size)):
+            logger.error("Invalid HiSparse MemCache PUT metadata: expected one address and size per key")
+            return False
         self.ensure_initialized()
         assert self.store is not None
         try:
+            direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
             if session_ids is not None:
-                config = _make_session_replicate_config(session_ids)
-                res = self.store.batch_put_from_layers(key, addr, size, MmcDirect.COPY_L2G.value, config)
+                res = _call_with_session_placement(
+                    session_ids, self.store.batch_put_from_layers, key, addr, size, direction.value
+                )
             else:
-                res = self.store.batch_put_from_layers(key, addr, size, MmcDirect.COPY_L2G.value)
+                res = self.store.batch_put_from_layers(key, addr, size, direction.value)
+            if memory_location is not None:
+                res = require_aligned_batch_results("HiSparse Memcache PUT", key, res)
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -720,8 +778,7 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         try:
             if session_id is not None:
-                config = _make_session_replicate_config([session_id])
-                res = self.store.put_from(key, addr, size, direction, config)
+                res = _call_with_session_placement([session_id], self.store.put_from, key, addr, size, direction)
             else:
                 res = self.store.put_from(key, addr, size, direction)
             if res != 0:

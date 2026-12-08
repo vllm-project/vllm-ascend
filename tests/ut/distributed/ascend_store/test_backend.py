@@ -2231,6 +2231,66 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertEqual(args[:4], ("k1", 100, 10, MmcDirect.COPY_L2G.value))
         self.assertEqual(args[4].sessionIds, ["req-1"])
 
+    def test_session_ids_fall_back_to_legacy_call_shape_on_legacy_sdk(self):
+        b = self._make_backend()
+        b.store.batch_put_from_layers.return_value = [0]
+        b.store.batch_alloc.return_value = [4096]
+        b.store.put_from.return_value = 0
+
+        with patch.object(memcache_module, "_session_placement_supported", False):
+            self.assertEqual(b.put(["k1"], [[100]], [[10]], ["req-1"]), [True])
+            self.assertEqual(b.batch_alloc(["k1"], [64], 0, ["req-1"]), [4096])
+            self.assertEqual(b.put_from("k1", 100, 10, session_id="req-1"), 0)
+
+        self.assertEqual(
+            b.store.batch_put_from_layers.call_args.args,
+            (["k1"], [[100]], [[10]], MmcDirect.COPY_L2G.value),
+        )
+        self.assertEqual(b.store.batch_alloc.call_args.args, (["k1"], [64], 1, 0))
+        b.store.put_from.assert_called_once_with("k1", 100, 10, MmcDirect.COPY_L2G.value)
+
+    def test_probe_disables_session_placement_when_sdk_lacks_session_ids(self):
+        class LegacyReplicateConfig:
+            # pybind11-style class without dynamic attributes: setting
+            # ``sessionIds`` raises AttributeError, like memcache_hybrid < session support.
+            __slots__ = ()
+
+        legacy_sdk = SimpleNamespace(ReplicateConfig=LegacyReplicateConfig)
+        with (
+            patch.dict(sys.modules, {"memcache_hybrid": legacy_sdk}),
+            patch.object(memcache_module, "_session_placement_supported", None),
+        ):
+            self.assertFalse(memcache_module._probe_session_placement())
+            b = self._make_backend()
+            b.store.batch_put_from_layers.return_value = [0]
+
+            self.assertEqual(b.put(["k1"], [[100]], [[10]], ["req-1"]), [True])
+
+            self.assertEqual(len(b.store.batch_put_from_layers.call_args.args), 4)
+
+    def test_put_retries_without_config_when_sdk_rejects_replicate_config(self):
+        b = self._make_backend()
+
+        def legacy_only(*args):
+            if len(args) == 5:
+                raise TypeError("batch_put_from_layers() takes 4 positional arguments but 5 were given")
+            return [0, 0]
+
+        b.store.batch_put_from_layers.side_effect = legacy_only
+        with (
+            patch.object(memcache_module, "_session_placement_supported", True),
+            patch.object(memcache_module, "logger") as mock_logger,
+        ):
+            self.assertEqual(b.put(["k1", "k2"], [[100], [200]], [[10], [20]], ["req-1", "req-1"]), [True, True])
+            self.assertFalse(memcache_module._session_placement_supported)
+
+        self.assertEqual(b.store.batch_put_from_layers.call_count, 2)
+        self.assertEqual(
+            b.store.batch_put_from_layers.call_args.args,
+            (["k1", "k2"], [[100], [200]], [[10], [20]], MmcDirect.COPY_L2G.value),
+        )
+        self.assertIn("session placement", _format_log_call(mock_logger.warning.call_args))
+
 
 # =========================================================================
 # MemcacheBackend QoS validation (MF_DEVICE_UB_QOS)
