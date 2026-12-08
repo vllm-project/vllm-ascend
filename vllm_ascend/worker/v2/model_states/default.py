@@ -756,3 +756,14 @@ class AscendModelState(DefaultModelState):
             )
 
         return self.attn_metadata
+
+    def reserve_extra_graph_memory(self, worker: Any, available_bytes: int) -> int:
+        """Reserve startup memory for model-state-owned auxiliary graphs before KV allocation."""
+        return available_bytes
+
+    def capture_extra_graphs(self, runner: Any) -> int:
+        """Capture model-state-owned auxiliary graphs after target/draft warmup."""
+        return 0
+
+    def close_extra_graphs(self) -> None:
+        """Release model-state-owned auxiliary graphs before re-init or shutdown."""

@@ -593,6 +593,8 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        if getattr(self, "model_state", None) is not None:
+            self.model_state.close_extra_graphs()
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
@@ -808,6 +810,8 @@ class NPUModelRunner(GPUModelRunner):
             )
 
     def shutdown(self) -> None:
+        if getattr(self, "model_state", None) is not None:
+            self.model_state.close_extra_graphs()
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
         expert_offload.shutdown(self)
