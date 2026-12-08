@@ -23,6 +23,7 @@ import torch
 
 try:
     from lplb_npu.relief_plan import build_relief_plan_multi
+
     HAS_LPLB_NPU = True
 except ImportError:
     HAS_LPLB_NPU = False
@@ -53,7 +54,6 @@ def mixed_lists():
 
 @unittest.skipUnless(HAS_LPLB_NPU, "需要 lplb_npu 扩展（PYTHONPATH 指向 lplb-native）")
 class TestReliefPlanMulti(unittest.TestCase):
-
     def test_plan_encoding_invariants(self):
         rank_lists, phy_lists = mixed_lists()
         plan, tbl, nw = build_relief_plan_multi(rank_lists, phy_lists, G, MAXD)
@@ -65,10 +65,10 @@ class TestReliefPlanMulti(unittest.TestCase):
         start = plan[: E + 1].tolist()
         self.assertTrue(all(b > a for a, b in zip(start, start[1:])))
         self.assertEqual((start[0], start[-1]), (0, T))
-        slots = [v for v in plan[E + 1 + T: E + 1 + 2 * T].tolist() if v >= 0]
+        slots = [v for v in plan[E + 1 + T : E + 1 + 2 * T].tolist() if v >= 0]
         self.assertEqual(len(slots), len(set(slots)))
         self.assertTrue(all(0 <= v < nw for v in slots))
-        moves = plan[E + 1 + 2 * T:].tolist()
+        moves = plan[E + 1 + 2 * T :].tolist()
         self.assertEqual(len(moves), 2 * M)
         self.assertTrue(all(0 <= v < T for v in moves))
         # K=1 条目 slot=-1
@@ -95,7 +95,7 @@ class TestReliefPlanMulti(unittest.TestCase):
                 self.assertTrue(all(v == -1 for v in wslots))
             else:
                 self.assertEqual(wslots[: k - 1].count(-1), 0)
-                self.assertEqual(wslots[k - 1:].count(-1), 4 - k)
+                self.assertEqual(wslots[k - 1 :].count(-1), 4 - k)
             self.assertEqual(int(tbl[7, e]), k)
 
     def test_over_max_dup_rejected_and_degrade_contract(self):
@@ -105,20 +105,18 @@ class TestReliefPlanMulti(unittest.TestCase):
         big_ranks = [0, 1, 2, 3, 4]
         big_phys = [r * S + r for r in big_ranks]
         with self.assertRaises(ValueError):
-            build_relief_plan_multi([big_ranks] + rank_lists[1:],
-                                    [big_phys] + phy_lists[1:], G, MAXD)
+            build_relief_plan_multi([big_ranks] + rank_lists[1:], [big_phys] + phy_lists[1:], G, MAXD)
         # 调用方降级（K>max → 静态单副本）后可入
         static_phy = big_phys[0]
         degraded = ([static_phy // S], [static_phy])
-        plan, tbl, nw = build_relief_plan_multi(
-            [degraded[0]] + rank_lists[1:], [degraded[1]] + phy_lists[1:], G, MAXD)
+        plan, tbl, nw = build_relief_plan_multi([degraded[0]] + rank_lists[1:], [degraded[1]] + phy_lists[1:], G, MAXD)
         self.assertEqual(int(tbl[7, 0]), 1)
         self.assertTrue(all(int(tbl[4 + j, 0]) == -1 for j in range(3)))
 
     def test_error_paths(self):
         rl, pl = mixed_lists()
         with self.assertRaises(ValueError):
-            build_relief_plan_multi(rl[:-1], pl, G, MAXD)          # 长度不齐
+            build_relief_plan_multi(rl[:-1], pl, G, MAXD)  # 长度不齐
         with self.assertRaises(ValueError):
             build_relief_plan_multi([[]] + rl[1:], [[]] + pl[1:], G, MAXD)  # k=0
         with self.assertRaises(ValueError):

@@ -50,7 +50,7 @@ def _make_tables(edges, n_logical=16, out_of_scope=None):
     for e, o, c in edges:
         slots[o].append(e)
         slots[c].append(e)
-    for e, ranks in (out_of_scope or []):
+    for e, ranks in out_of_scope or []:
         for r in ranks:
             slots[r].append(e)
     n_slots = max(len(v) for v in slots.values())
@@ -107,8 +107,11 @@ class TestCountMapKernel(unittest.TestCase):
         self.device = torch.device("npu:0")
         torch.npu.set_device(self.device)
         cfg = types.SimpleNamespace(
-            lplb_min_tokens=1, lplb_dikin_iters=5, lplb_debug=False,
-            lplb_use_npu_solve=True, lplb_use_npu_count_map=True,
+            lplb_min_tokens=1,
+            lplb_dikin_iters=5,
+            lplb_debug=False,
+            lplb_use_npu_solve=True,
+            lplb_use_npu_count_map=True,
         )
         self.planner = LplbPlanner(cfg)
         self.planner.device = self.device

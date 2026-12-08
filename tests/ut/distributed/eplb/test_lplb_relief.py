@@ -25,10 +25,8 @@
 - 配置：lplb_relief_passes 校验
 """
 
-import os
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 
 import numpy as np
 import torch
@@ -62,9 +60,7 @@ def _ring_case(g_size, n_logical, slots_per_rank, n_replica):
         global_map[e % g_size, e] = e // g_size
     per_rank = n_replica // g_size
     for e in range(n_replica):
-        global_map[(e % g_size + 1) % g_size, e] = (
-            slots_per_rank - per_rank + (e // g_size) % per_rank
-        )
+        global_map[(e % g_size + 1) % g_size, e] = slots_per_rank - per_rank + (e // g_size) % per_rank
     log2phy = torch.tensor(
         [(e % g_size) * slots_per_rank + e // g_size for e in range(n_logical)],
         dtype=torch.int32,
@@ -94,7 +90,7 @@ def _maxload(ratio, counts, tables):
     """ratio_to_orig → 最大 rank 负载（原件 ratio·tok + 副本 (1−ratio)·tok + 固定）。"""
     n_edges = tables.n_edges
     edge_tok = counts[tables.edge_expert.numpy()].astype(np.float64)
-    loads = (tables.f_mat.numpy().astype(np.float64) @ counts.astype(np.float64))
+    loads = tables.f_mat.numpy().astype(np.float64) @ counts.astype(np.float64)
     np_ratio = np.asarray(ratio, dtype=np.float64)
     for k in range(n_edges):
         o, c = int(tables.w_rows[k]), int(tables.w_rows[n_edges + k])
@@ -127,8 +123,11 @@ def _lp_opt_maxload(counts, tables):
     c_vec = np.zeros(n_edges + 1)
     c_vec[-1] = 1.0
     res = linprog(
-        c_vec, A_ub=np.array(a_mat), b_ub=np.array(b_vec),
-        bounds=[(0.0, 1.0)] * n_edges + [(0.0, None)], method="highs",
+        c_vec,
+        A_ub=np.array(a_mat),
+        b_ub=np.array(b_vec),
+        bounds=[(0.0, 1.0)] * n_edges + [(0.0, None)],
+        method="highs",
     )
     assert res.success, res.message
     return _maxload(res.x[:n_edges], counts, tables)
@@ -153,9 +152,7 @@ class TestReliefRounds(unittest.TestCase):
 
     def test_round_edges_are_rank_disjoint(self):
         for rd in self.rounds:
-            ranks = {int(self.origins[k]) for k in rd.tolist()} | {
-                int(self.copies[k]) for k in rd.tolist()
-            }
+            ranks = {int(self.origins[k]) for k in rd.tolist()} | {int(self.copies[k]) for k in rd.tolist()}
             self.assertEqual(len(ranks), 2 * len(rd), "同轮边共享 rank 会破坏向量化等价性")
 
     def test_rounds_deterministic(self):
@@ -163,9 +160,7 @@ class TestReliefRounds(unittest.TestCase):
         self.assertEqual([rd.tolist() for rd in self.rounds], [rd.tolist() for rd in again])
 
     def test_same_rank_pair_gets_own_round_each(self):
-        rounds = build_relief_rounds(
-            torch.zeros(5, dtype=torch.int64), torch.ones(5, dtype=torch.int64)
-        )
+        rounds = build_relief_rounds(torch.zeros(5, dtype=torch.int64), torch.ones(5, dtype=torch.int64))
         self.assertEqual(len(rounds), 5)
         self.assertTrue(all(len(rd) == 1 for rd in rounds))
 
@@ -176,9 +171,7 @@ class TestReliefRounds(unittest.TestCase):
 
 class TestReliefSolve(unittest.TestCase):
     def setUp(self):
-        self.global_map, self.log2phy = _ring_case(
-            G_RING, N_RING, SLOTS_RING, N_REPLICA_RING
-        )
+        self.global_map, self.log2phy = _ring_case(G_RING, N_RING, SLOTS_RING, N_REPLICA_RING)
         self.tables = _tables_of(self.global_map, self.log2phy)
         self.n_edges = self.tables.n_edges
         self.origins = self.tables.w_rows[: self.n_edges]
@@ -188,12 +181,8 @@ class TestReliefSolve(unittest.TestCase):
     def _solve(self, counts, n_passes=PASS_DEFAULT):
         counts_t = torch.tensor(counts)
         tok = counts_t[self.tables.edge_expert].to(torch.int64)
-        fixed = torch.round(
-            self.tables.f_mat.to(torch.float64) @ counts_t.to(torch.float64)
-        ).to(torch.int64)
-        return relief_solve(
-            tok, fixed, self.origins, self.copies, self.rounds, n_passes
-        )
+        fixed = torch.round(self.tables.f_mat.to(torch.float64) @ counts_t.to(torch.float64)).to(torch.int64)
+        return relief_solve(tok, fixed, self.origins, self.copies, self.rounds, n_passes)
 
     def test_contract_and_range(self):
         counts = _scenario_counts(N_RING, DRAWS, "ramp", N_REPLICA_RING, seed=11)
@@ -236,15 +225,15 @@ class TestReliefVsLp(unittest.TestCase):
         counts = _scenario_counts(N_RING, DRAWS, scen, N_REPLICA_RING, seed=seed)
         counts_t = torch.tensor(counts)
         tok = counts_t[tables.edge_expert].to(torch.int64)
-        fixed = torch.round(
-            tables.f_mat.to(torch.float64) @ counts_t.to(torch.float64)
-        ).to(torch.int64)
-        rounds = build_relief_rounds(
-            tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :]
-        )
+        fixed = torch.round(tables.f_mat.to(torch.float64) @ counts_t.to(torch.float64)).to(torch.int64)
+        rounds = build_relief_rounds(tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :])
         ratio, _ = relief_solve(
-            tok, fixed, tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :],
-            rounds, n_passes,
+            tok,
+            fixed,
+            tables.w_rows[: tables.n_edges],
+            tables.w_rows[tables.n_edges :],
+            rounds,
+            n_passes,
         )
         t_relief = _maxload(ratio.numpy(), counts, tables)
         t_lp = _lp_opt_maxload(counts, tables)
@@ -260,9 +249,7 @@ class TestReliefVsLp(unittest.TestCase):
                 self.assertGreaterEqual(self._attainment(scen, PASS_DEFAULT), floor)
 
     def test_more_passes_monotonically_improve(self):
-        attainments = [
-            self._attainment("hot16_50", n_passes) for n_passes in (PASS_DEFAULT, 6, PASS_CONVERGE)
-        ]
+        attainments = [self._attainment("hot16_50", n_passes) for n_passes in (PASS_DEFAULT, 6, PASS_CONVERGE)]
         for lo, hi in zip(attainments, attainments[1:]):
             self.assertGreaterEqual(hi, lo - 1e-9, "pass 数增加不应劣化（论文消融）")
         self.assertGreaterEqual(attainments[-1], ATTAIN_FLOOR_CONVERGE)
@@ -273,15 +260,15 @@ class TestReliefVsLp(unittest.TestCase):
         counts = _scenario_counts(N_RING, DRAWS, "ramp", N_REPLICA_RING, seed=11)
         counts_t = torch.tensor(counts)
         tok = counts_t[tables.edge_expert].to(torch.int64)
-        fixed = torch.round(
-            tables.f_mat.to(torch.float64) @ counts_t.to(torch.float64)
-        ).to(torch.int64)
-        rounds = build_relief_rounds(
-            tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :]
-        )
+        fixed = torch.round(tables.f_mat.to(torch.float64) @ counts_t.to(torch.float64)).to(torch.int64)
+        rounds = build_relief_rounds(tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :])
         ratio, _ = relief_solve(
-            tok, fixed, tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :],
-            rounds, PASS_DEFAULT,
+            tok,
+            fixed,
+            tables.w_rows[: tables.n_edges],
+            tables.w_rows[tables.n_edges :],
+            rounds,
+            PASS_DEFAULT,
         )
         t_relief = _maxload(ratio.numpy(), counts, tables)
         t_no_split = _maxload(np.ones(tables.n_edges), counts, tables)
@@ -316,11 +303,7 @@ class TestPlannerRelief(unittest.TestCase):
 
     def _true_instances(self):
         return [
-            sorted(
-                int(r * SLOTS_RING + self.global_map[r, e])
-                for r in range(G_RING)
-                if self.global_map[r, e] != -1
-            )
+            sorted(int(r * SLOTS_RING + self.global_map[r, e]) for r in range(G_RING) if self.global_map[r, e] != -1)
             for e in range(self.n_logical)
         ]
 
@@ -333,9 +316,7 @@ class TestPlannerRelief(unittest.TestCase):
         self.assertIn(0, self.planner.relief_rounds)
 
     def test_solve_relief_contract(self):
-        counts = torch.tensor(
-            _scenario_counts(N_RING, DRAWS, "ramp", N_REPLICA_RING, seed=11)
-        )
+        counts = torch.tensor(_scenario_counts(N_RING, DRAWS, "ramp", N_REPLICA_RING, seed=11))
         solves_before = int(self.planner.solve_count.item())
         ratio = self.planner._solve_relief(0, self.tables, counts.to(torch.int32))
         self.assertEqual(ratio.shape, (self.tables.n_edges,))
@@ -358,9 +339,7 @@ class TestPlannerRelief(unittest.TestCase):
         out = self.planner.redirect(0, topk_ids, need_all_reduce=False, ep_group=None)
         self.assertIsNotNone(out)
         true = self._true_instances()
-        for logical, physical in zip(
-            topk_ids.reshape(-1).tolist(), out.reshape(-1).tolist()
-        ):
+        for logical, physical in zip(topk_ids.reshape(-1).tolist(), out.reshape(-1).tolist()):
             self.assertIn(physical, true[logical], f"e{logical} 落到物理 {physical}")
         flat_hot = out.reshape(-1)[topk_ids.reshape(-1) == hot_expert]
         hot_true = true[hot_expert]
@@ -384,9 +363,7 @@ class TestPlannerRelief(unittest.TestCase):
         out = planner.redirect(0, topk_ids, need_all_reduce=False, ep_group=None)
         self.assertIsNotNone(out)
         true = self._true_instances()
-        for logical, physical in zip(
-            topk_ids.reshape(-1).tolist(), out.reshape(-1).tolist()
-        ):
+        for logical, physical in zip(topk_ids.reshape(-1).tolist(), out.reshape(-1).tolist()):
             self.assertIn(physical, true[logical])
 
 

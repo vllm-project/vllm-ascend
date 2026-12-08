@@ -45,7 +45,6 @@ def make_map(groups: dict[int, list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class TestMultiReplicaTables(unittest.TestCase):
-
     def test_k_boundaries_and_scope(self):
         # 0/1/2/3/4/5 副本各一个专家 + 两个单副本凑满
         groups = {0: [0], 1: [1], 2: [2, 3], 3: [4, 5, 6], 4: [7, 0, 1, 2], 5: [3, 4, 5, 6, 7]}
@@ -55,13 +54,13 @@ class TestMultiReplicaTables(unittest.TestCase):
         t = build_layer_tables(gem, log2phy, SLOTS, relief_max_dup=4)
         self.assertEqual(int(t.group_of_expert[0]), -1)  # K=1 静态
         self.assertEqual(int(t.group_of_expert[1]), -1)
-        self.assertEqual(int(t.group_of_expert[2]), 0)   # K=2 首组
+        self.assertEqual(int(t.group_of_expert[2]), 0)  # K=2 首组
         self.assertEqual(int(t.group_of_expert[3]), 1)
         self.assertEqual(int(t.group_of_expert[4]), 2)
-        self.assertEqual(int(t.group_of_expert[5]), 3)   # K=5 仍是组（CSR 记真值）
+        self.assertEqual(int(t.group_of_expert[5]), 3)  # K=5 仍是组（CSR 记真值）
         self.assertEqual(t.n_replica_groups, 4)
         self.assertEqual(t.max_k, 5)
-        self.assertEqual(t.n_out_of_scope_relief, 1)     # 只有 K=5>4 出域
+        self.assertEqual(t.n_out_of_scope_relief, 1)  # 只有 K=5>4 出域
         # 旧口径不回归：K≥3 计 3 个（K=3/4/5），K=2 走边
         self.assertEqual(t.n_out_of_scope, 3)
         self.assertEqual(t.n_edges, 1)
@@ -96,7 +95,7 @@ class TestMultiReplicaTables(unittest.TestCase):
         t = build_layer_tables(gem, log2phy, SLOTS, relief_max_dup=4)
         for e in (0, 1, 2):
             lo = int(t.replica_start[e])
-            self.assertEqual(int(t.replica_phy[lo]), int(t.phy_orig[e]))   # 较小物理 id
+            self.assertEqual(int(t.replica_phy[lo]), int(t.phy_orig[e]))  # 较小物理 id
             self.assertEqual(int(t.replica_phy[lo + 1]), int(t.phy_copy[e]))
             self.assertEqual(int(t.replica_rank[lo]), int(t.replica_phy[lo]) // SLOTS)
 

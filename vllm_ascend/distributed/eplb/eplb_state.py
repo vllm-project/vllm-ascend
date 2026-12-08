@@ -313,8 +313,13 @@ def refresh_model_routing_tables(
             if isinstance(layer_state, AscendEplbLayerState):
                 global_map, log2phy_static, l2p_full, local_count = _lplb_placement_views(layer_state)
                 planner.update_layer_tables(
-                    layer_id, global_map, log2phy_static, None, None,
-                    l2p_full=l2p_full, slots_per_rank=local_count,
+                    layer_id,
+                    global_map,
+                    log2phy_static,
+                    None,
+                    None,
+                    l2p_full=l2p_full,
+                    slots_per_rank=local_count,
                 )
     if hasattr(model_state, "_allgather_physical_map"):
         current_map = model_state.physical_to_logical_map

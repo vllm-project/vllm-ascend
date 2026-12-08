@@ -67,8 +67,7 @@ def _validate_model_entry(entry: Any, role: str, ep_size: int) -> None:
                 # Global coverage and ID-range invariants above stay hard checks;
                 # downgrading this one keeps the stage-report export chain alive.
                 logger.warning(
-                    "EPLB %s layer %d places duplicate logical experts on rank %d "
-                    "(hixl target semantics)",
+                    "EPLB %s layer %d places duplicate logical experts on rank %d (hixl target semantics)",
                     role,
                     layer_idx,
                     rank,

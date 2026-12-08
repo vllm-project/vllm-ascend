@@ -27,10 +27,10 @@ its own overhead (2026-11-26; see lplb-work NOTES_benefit_ceiling).
 Config schema (hot-reloaded on mtime change, checked at most once per second)::
 
     {
-      "share": 0.2,                       # fraction of tokens whose slot 0 is rewritten
-      "period_steps": 8,                  # hot expert rotation period in forward steps (0 = never)
-      "seed": 1234,                       # identical on every rank -> one coherent pattern
-      "hot_experts": [[17, 33, 5, 48, 26, 60, 9, 41], ...]  # per layer: one hot expert per card
+        "share": 0.2,  # fraction of tokens whose slot 0 is rewritten
+        "period_steps": 8,  # hot expert rotation period in forward steps (0 = never)
+        "seed": 1234,  # identical on every rank -> one coherent pattern
+        "hot_experts": [[17, 33, 5, 48, 26, 60, 9, 41], ...],  # per layer: one hot expert per card
     }
 
 Semantics: a token is rewritten only when the hot expert is not already in its
@@ -98,8 +98,14 @@ def _load() -> dict | None:
             cfg["hot_experts"] = [[int(e) for e in row] for row in cfg.get("hot_experts", [])]
             cfg["_active"] = bool(cfg["hot_experts"]) and cfg["share"] > 0.0
             _state["cfg"], _state["mtime"] = cfg, mtime
-            logger.info("route-override: config loaded share=%s period_steps=%s rows=%d active=%s (%s)",
-                        cfg["share"], cfg["period_steps"], len(cfg["hot_experts"]), cfg["_active"], path)
+            logger.info(
+                "route-override: config loaded share=%s period_steps=%s rows=%d active=%s (%s)",
+                cfg["share"],
+                cfg["period_steps"],
+                len(cfg["hot_experts"]),
+                cfg["_active"],
+                path,
+            )
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         _state["cfg"], _state["mtime"] = None, -1.0
     return _state["cfg"]
@@ -157,11 +163,16 @@ def apply(topk_ids: torch.Tensor, layer_name: str) -> torch.Tensor:
     gen.manual_seed((cfg["seed"] * SEED_MIX + layer_idx * 97 + phase) & 0x7FFF_FFFF_FFFF)
     u = torch.rand(ids.shape[0], generator=gen).to(device=ids.device, non_blocking=True)
     hot_t = torch.tensor(hot, dtype=ids.dtype, device=ids.device)
-    if layer_idx not in _state["applied"]:       # 首次生效即报——仪器静默失效无法排查
+    if layer_idx not in _state["applied"]:  # 首次生效即报——仪器静默失效无法排查
         _state["applied"].add(layer_idx)
-        logger.info("route-override: first apply layer=%d hot=%d share=%.2f tokens=%d",
-                    layer_idx, hot, float(cfg["share"]), int(ids.shape[0]))
+        logger.info(
+            "route-override: first apply layer=%d hot=%d share=%.2f tokens=%d",
+            layer_idx,
+            hot,
+            float(cfg["share"]),
+            int(ids.shape[0]),
+        )
     sel = ~(ids == hot_t).any(dim=1) & (u < cfg["share"])
-    out = ids.clone()                  # 输入不动（route probe 还要看原 id）
-    out[sel, 0] = hot_t                # 只改 slot-0；整行替换会产生重复 id
+    out = ids.clone()  # 输入不动（route probe 还要看原 id）
+    out[sel, 0] = hot_t  # 只改 slot-0；整行替换会产生重复 id
     return out.reshape(topk_ids.shape)

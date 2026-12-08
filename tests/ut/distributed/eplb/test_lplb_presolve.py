@@ -60,7 +60,7 @@ def _heat(seed: int = 7) -> torch.Tensor:
     return (torch.rand(N_LOGICAL, generator=g) * 100 + 1.0).to(torch.float32)
 
 
-def _fake_config(**kw) -> "torch._C._NamespaceLike":  # type: ignore[name-defined]
+def _fake_config(**kw) -> torch._C._NamespaceLike:  # type: ignore[name-defined]
     from types import SimpleNamespace
 
     base = dict(
@@ -81,7 +81,7 @@ def _assert_tables_equal(a: LayerTables, b: LayerTables) -> None:
     for k in ka:
         va, vb = vars(a)[k], vars(b)[k]
         if torch.is_tensor(va):
-            assert torch.equal(va, vars(b)[k]), f"tensor {k} 不一致"
+            assert torch.equal(va, vb), f"tensor {k} 不一致"
 
 
 def test_presolve_equivalence_with_full_path():
@@ -109,10 +109,12 @@ def _worker_presolve(gmap, l2p, heat, q, iters):
     else:
         # bytes 内联 pickle（不走 resource_sharer）：父端 join 后收取时
         # 无需回连子进程 listener（tensor 载荷会，子进程已退出则拒连）
-        q.put((
-            r["tables"].edge_expert.numpy().tobytes(),
-            r["tables"].phy_copy.numpy().tobytes(),
-        ))
+        q.put(
+            (
+                r["tables"].edge_expert.numpy().tobytes(),
+                r["tables"].phy_copy.numpy().tobytes(),
+            )
+        )
 
 
 def test_presolve_determinism_across_processes():
@@ -124,8 +126,7 @@ def test_presolve_determinism_across_processes():
     gmap, l2p, heat = _default_global_map(), _log2phy_from(_default_global_map()), _heat()
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    procs = [ctx.Process(target=_worker_presolve, args=(gmap, l2p, heat, q, DIKIN_ITERS))
-             for _ in range(8)]
+    procs = [ctx.Process(target=_worker_presolve, args=(gmap, l2p, heat, q, DIKIN_ITERS)) for _ in range(8)]
     for p in procs:
         p.start()
     # join 全部后再收队列：并发 q.get 在子进程 feeder 写入途中偶发
@@ -170,7 +171,7 @@ def test_scatter_slot_heat_layout_contract():
     import numpy as np
 
     gmap = _default_global_map()
-    G, E, S = 8, 64, 9
+    G, E = 8, 64
     S_ROUTE = 8  # 路由槽 8（冗余槽无计数器）
     vals = np.arange(G * S_ROUTE, dtype=np.float64).reshape(G, S_ROUTE)  # rank g 槽 s 热度 = g*8+s
     heat = scatter_slot_heat(gmap, vals)
@@ -194,7 +195,10 @@ def test_planner_guard_rejects_mismatched_presolve():
     assert pre is not None
     planner = LplbPlanner(_fake_config())
     planner.update_layer_tables(
-        0, gmap.clone(), l2p.clone(), heat.clone(),
+        0,
+        gmap.clone(),
+        l2p.clone(),
+        heat.clone(),
         presolved={"tables": pre["tables"], "n_dropped": 0, "n_total": 0},
     )
     assert 0 in planner.tables and planner.tables[0].n_edges > 0
@@ -202,7 +206,10 @@ def test_planner_guard_rejects_mismatched_presolve():
     planner2 = LplbPlanner(_fake_config())
     bad_map = gmap.clone()[:4]  # 4 rank：守卫拒绝预解成品，回退全量重建
     planner2.update_layer_tables(
-        0, bad_map, l2p.clone(), heat.clone(),
+        0,
+        bad_map,
+        l2p.clone(),
+        heat.clone(),
         presolved={"tables": pre["tables"], "n_dropped": 0, "n_total": 0},
     )
     assert 0 in planner2.tables
@@ -215,7 +222,6 @@ def test_worker_layout_end_to_end():
     阶段炸 out-of-bounds（size 9 / index 10-49）；修复后整链产出合法
     ratio_static。放置用默认反向环（等价 local2global 输出的专家主序视图）。
     """
-    import numpy as np
 
     gmap = _default_global_map()
     # 模拟 moe_load：rank g 路由槽 s 热度（正数，热点在 rank0 前几槽）
@@ -223,9 +229,7 @@ def test_worker_layout_end_to_end():
     vals = (torch.rand(8, 8, generator=g) * 1000 + 1).numpy()
     heat_l = scatter_slot_heat(gmap, vals)
     assert heat_l is not None and len(heat_l) == 64
-    pre = presolve_layer(
-        gmap, _log2phy_from(gmap), torch.tensor(heat_l, dtype=torch.float32), DIKIN_ITERS
-    )
+    pre = presolve_layer(gmap, _log2phy_from(gmap), torch.tensor(heat_l, dtype=torch.float32), DIKIN_ITERS)
     assert pre is not None, "修复后端到端预解必须成功"
     t = pre["tables"]
     assert t.replica_start[-1] == t.replica_phy.numel()  # CSR 覆盖一致

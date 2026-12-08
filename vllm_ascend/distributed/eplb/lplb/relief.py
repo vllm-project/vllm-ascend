@@ -55,9 +55,7 @@ from vllm_ascend.distributed.eplb.lplb.tables import FALLBACK_RATIO
 RELIEF_EPS = 1
 
 
-def build_relief_rounds(
-    origins: torch.Tensor, copies: torch.Tensor
-) -> list[torch.Tensor]:
+def build_relief_rounds(origins: torch.Tensor, copies: torch.Tensor) -> list[torch.Tensor]:
     """贪心边着色：同轮内边两两不共享任何 rank（冲突图独立集）。
 
     按边下标顺序、每条边取不与已着色邻边冲突的最小轮号——确定性，与
@@ -82,9 +80,7 @@ def build_relief_rounds(
         rank_rounds.setdefault(copy_list[k], set()).add(round_id)
     n_rounds = max(edge_round) + 1
     return [
-        torch.tensor(
-            [k for k in range(n_edges) if edge_round[k] == round_id], dtype=torch.int64
-        )
+        torch.tensor([k for k in range(n_edges) if edge_round[k] == round_id], dtype=torch.int64)
         for round_id in range(n_rounds)
     ]
 
@@ -144,7 +140,8 @@ def relief_solve(
 
     tok_f = tok.to(torch.float32)
     ratio = torch.where(
-        tok > 0, mass.to(torch.float32) / tok_f.clamp(min=1.0),
+        tok > 0,
+        mass.to(torch.float32) / tok_f.clamp(min=1.0),
         torch.full_like(tok_f, FALLBACK_RATIO),
     )
     return ratio, avail

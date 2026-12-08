@@ -129,14 +129,11 @@ def build_layer_tables(
         # 正是 139 main 窗物理 id 全错的根因——校验放在推断之前
         if slots_per_rank is None:
             raise ValueError(
-                "l2p_full requires explicit slots_per_rank "
-                "(inference under-counts when rank 0 hosts duplicate slots)"
+                "l2p_full requires explicit slots_per_rank (inference under-counts when rank 0 hosts duplicate slots)"
             )
         l2p_cpu = l2p_full.to(torch.int64).cpu()
         if l2p_cpu.ndim != 2 or l2p_cpu.shape[0] != n_logical:
-            raise ValueError(
-                f"l2p_full shape {tuple(l2p_cpu.shape)} incompatible with n_logical={n_logical}"
-            )
+            raise ValueError(f"l2p_full shape {tuple(l2p_cpu.shape)} incompatible with n_logical={n_logical}")
         truth_pairs = []
         for e in range(n_logical):
             phys = sorted(int(v) for v in l2p_cpu[e].tolist() if v >= 0)
@@ -308,9 +305,7 @@ def edge_pairs_of_layer(
         ndup: [n_logical] int64，每逻辑专家实例数。
     """
     flat = dep_layer.reshape(-1).to(torch.int64)
-    ranks = torch.arange(dep_layer.shape[0], dtype=torch.int64).repeat_interleave(
-        dep_layer.shape[1]
-    )
+    ranks = torch.arange(dep_layer.shape[0], dtype=torch.int64).repeat_interleave(dep_layer.shape[1])
     ndup = torch.bincount(flat, minlength=n_logical)
     edges: list[tuple[int, int, int]] = []
     for e in range(n_logical):
@@ -322,9 +317,7 @@ def edge_pairs_of_layer(
     return edges, ndup
 
 
-def _side_degrees(
-    pairs: list[tuple[int, int]], flips: list[int], ep_size: int
-) -> tuple[list[int], list[int]]:
+def _side_degrees(pairs: list[tuple[int, int]], flips: list[int], ep_size: int) -> tuple[list[int], list[int]]:
     """定向后的 (out_deg, in_deg)。flip=1 表示交换（r_b 作原件方）。"""
     out_deg = [0] * ep_size
     in_deg = [0] * ep_size
@@ -391,9 +384,7 @@ def _orient_search(pairs: list[tuple[int, int]], ep_size: int) -> tuple[int, ...
     return search(0, (MAX_SIDE_DEG,) * ep_size, (MAX_SIDE_DEG,) * ep_size)
 
 
-def orient_edges(
-    pairs: list[tuple[int, int]], ep_size: int
-) -> list[int] | None:
+def orient_edges(pairs: list[tuple[int, int]], ep_size: int) -> list[int] | None:
     """求满足单侧度 ≤ MAX_SIDE_DEG 的定向；不可行返回 None。
 
     返回 flips：flip[k]=1 表示第 k 条边交换朝向（pairs 中 r_b 作原件方）。
@@ -469,11 +460,7 @@ def reduce_to_mappable(
     ep_size, n_logical = m.shape
     log2phy = log2phy_static.to(torch.int64).cpu()
     slots_per_rank = slots_per_rank_of(global_expert_map)
-    weight = (
-        heat.detach().cpu().float().flatten()[:n_logical]
-        if heat is not None
-        else torch.ones(n_logical)
-    )
+    weight = heat.detach().cpu().float().flatten()[:n_logical] if heat is not None else torch.ones(n_logical)
 
     def pair_list() -> list[tuple[int, int, int]]:
         placed = m != -1

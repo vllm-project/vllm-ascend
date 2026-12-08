@@ -29,8 +29,7 @@ torch.where 在 device 上选择，avail 失败计数存 device 张量，读取�
 - 打散不用原 kernel 的 % N_e 形式，天然规避 gcd(499, N_e)≠1 的非置换缺陷
 """
 
-import json
-import os
+import contextlib
 import threading
 import time
 
@@ -152,6 +151,7 @@ class LplbPlanner:
                 raise ValueError("Relief requires positive pass count")
             try:
                 from lplb_npu.relief_plan import load_relief
+
                 load_relief()
             except Exception:
                 if self.fail_fast:
@@ -180,17 +180,17 @@ class LplbPlanner:
         self._generic_route_calls = 0
         self._generic_plans = {}
         self._fused_tabs: dict[int, tuple] = {}  # layer_id -> (view, wk_src32, wk_idx32, ow_slot32)
-        self.npu_views: dict[int, "NpuSolveView"] = {}
+        self.npu_views: dict[int, NpuSolveView] = {}
         self._wk_buffer: torch.Tensor | None = None  # [max N_LOGICAL] int32，solve 输入复用缓冲（按内核几何取前缀）
-        self._ar_buffer: torch.Tensor | None = None  # [n_logical] int32，all_reduce 复用缓冲（省每层 clone 分配；hist 本地值 map/log 仍要用）
+        self._ar_buffer: torch.Tensor | None = (
+            None  # [n_logical] int32，all_reduce 复用缓冲（省每层 clone 分配；hist 本地值 map/log 仍要用）
+        )
         self._npu_avail: torch.Tensor | None = None  # int32 标量，内核原地累计可用组数
         self._npu_solve_calls = 0  # host 侧调用计数（配合 _npu_avail 求失败率）
         self._last_debug: dict = {}  # 逐次调试信息（torch 路径在 _solve 写，内核路径在 _solve_npu 写）
         if self.use_npu_solve and not kernel_available():
             if self.fail_fast:
-                raise RuntimeError(
-                    "[lplb] fail_fast=true 而 lplb_npu 扩展不可用：拒绝静默回退 torch solve"
-                )
+                raise RuntimeError("[lplb] fail_fast=true 而 lplb_npu 扩展不可用：拒绝静默回退 torch solve")
             logger.warning("[lplb] lplb_use_npu_solve=true 但 lplb_npu 扩展不可用，回退 torch solve")
             self.use_npu_solve = False
         if self.use_npu_solve:
@@ -203,7 +203,8 @@ class LplbPlanner:
             elif self._refine_from != 1:
                 logger.warning(
                     "[lplb] lplb_refine_from=%d 需要新版 lplb_npu 扩展（五参 schema），"
-                    "当前扩展不支持，按 1（每步精化）运行", self._refine_from,
+                    "当前扩展不支持，按 1（每步精化）运行",
+                    self._refine_from,
                 )
             if self.use_fused_solve:
                 try:
@@ -213,26 +214,21 @@ class LplbPlanner:
                 if not has_fused:
                     if self.fail_fast:
                         raise RuntimeError(
-                            "[lplb] fail_fast=true 而加载的 lplb_npu 扩展无 solve_fused 算子："
-                            "拒绝静默按 False 运行"
+                            "[lplb] fail_fast=true 而加载的 lplb_npu 扩展无 solve_fused 算子：拒绝静默按 False 运行"
                         )
                     logger.warning(
-                        "[lplb] lplb_use_fused_solve=true 但加载的 lplb_npu 扩展无 "
-                        "solve_fused 算子，按 False 运行"
+                        "[lplb] lplb_use_fused_solve=true 但加载的 lplb_npu 扩展无 solve_fused 算子，按 False 运行"
                     )
                     self.use_fused_solve = False
         # count/map 内核档（§P4）：虚拟部署视图（NpuMapView），依赖 solve 视图的
         # 定向+染色簿记；solve 视图不存在时自动整层回退 torch count/map
-        self.use_npu_count_map: bool = bool(
-            getattr(eplb_config, "lplb_use_npu_count_map", False)
-        ) and self.use_npu_solve
+        self.use_npu_count_map: bool = (
+            bool(getattr(eplb_config, "lplb_use_npu_count_map", False)) and self.use_npu_solve
+        )
         if getattr(eplb_config, "lplb_use_npu_count_map", False) and not self.use_npu_solve:
-            logger.warning(
-                "[lplb] lplb_use_npu_count_map 依赖 lplb_use_npu_solve，已禁用 count/map 内核档"
-            )
+            logger.warning("[lplb] lplb_use_npu_count_map 依赖 lplb_use_npu_solve，已禁用 count/map 内核档")
         self._has_unified_route = (
-            self.use_npu_count_map and self.use_fused_solve
-            and hasattr(torch.ops.lplb_npu, "route")
+            self.use_npu_count_map and self.use_fused_solve and hasattr(torch.ops.lplb_npu, "route")
         )
         self._segmented_width = None
         if self._has_unified_route:
@@ -240,16 +236,14 @@ class LplbPlanner:
             meta_ids = torch.empty(0, dtype=torch.int64, device="meta")
             legacy_hist, _ = torch.ops.lplb_npu.count_idx(meta_ids, 1, 256)
             self._segmented_width = legacy_hist.numel()
-        self.npu_map_views: dict[int, "NpuMapView"] = {}
+        self.npu_map_views: dict[int, NpuMapView] = {}
         self._n_sms: int = 24  # count/map 内核段切分（A3 单 die 24 AI core）
         # 周期汇总日志改由后台线程触发（2026-11-10 trace 归因：原来挂在
         # lplb_redirect 高频路径上，压测首请求时刻 8 个 worker 的节流同时到期，
         # .item() 同步 + 日志写在 profiler with_stack 下每 rank 停 ~1.6s，
         # 再被热度 allGather 放大成全员集合等待）。后台线程独立睡眠/触发，
         # forward 关键路径不再承担任何 stats 开销。
-        self._stats_thread = threading.Thread(
-            target=self._stats_logger_loop, name="lplb-stats-logger", daemon=True
-        )
+        self._stats_thread = threading.Thread(target=self._stats_logger_loop, name="lplb-stats-logger", daemon=True)
         self._stats_thread.start()
 
     @property
@@ -312,9 +306,7 @@ class LplbPlanner:
         kernel_info = ""
         if self._npu_avail is not None:
             kernel_fail = self._npu_solve_calls - int(self._npu_avail.item())
-            kernel_info = (
-                f" kernel_solve={self._npu_solve_calls} kernel_avail_fail={kernel_fail}"
-            )
+            kernel_info = f" kernel_solve={self._npu_solve_calls} kernel_avail_fail={kernel_fail}"
         logger.info(
             "[lplb] stats: solve=%d avail_fail=%d(%.3f%%) out_of_scope=%d gate_reject=%s%s%s "
             "host_avg=%.3fms host_max=%.3fms host_calls=%d",
@@ -324,11 +316,14 @@ class LplbPlanner:
             self.out_of_scope_experts,
             self.gate_reject,
             kernel_info,
-            (f" relief_groups={self.replica_groups} max_k={self.max_replica_k}"
-             f" out_of_scope_relief={self.out_of_scope_relief_experts}"
-             f" pruned_groups={self.pruned_replica_groups}"
-             f" pruned_load_aware={self.pruned_load_aware}")
-            if self._route_solver == "relief" else "",
+            (
+                f" relief_groups={self.replica_groups} max_k={self.max_replica_k}"
+                f" out_of_scope_relief={self.out_of_scope_relief_experts}"
+                f" pruned_groups={self.pruned_replica_groups}"
+                f" pruned_load_aware={self.pruned_load_aware}"
+            )
+            if self._route_solver == "relief"
+            else "",
             self._host_sum_ms / max(self._host_n, 1),
             self._host_max_ms,
             self._host_n,
@@ -382,13 +377,12 @@ class LplbPlanner:
         self.device = first.log2phy.device
         self.solve_count = torch.zeros((), dtype=torch.int64, device=self.device)
         self.avail_fail_count = torch.zeros((), dtype=torch.int64, device=self.device)
-        self._ar_buffer = torch.zeros(
-            first.log2phy.numel(), dtype=torch.int32, device=self.device
-        )
+        self._ar_buffer = torch.zeros(first.log2phy.numel(), dtype=torch.int32, device=self.device)
         if self.use_npu_solve:
             self._wk_buffer = torch.zeros(
                 max(g["n_logical"] for g in _KERNEL_GEOMETRY.values()),
-                dtype=torch.int32, device=self.device,
+                dtype=torch.int32,
+                device=self.device,
             )
             self._npu_avail = torch.zeros(1, dtype=torch.int32, device=self.device)
         n_inactive = 0
@@ -399,7 +393,9 @@ class LplbPlanner:
                 n_inactive += 1
                 continue
             self.update_layer_tables(
-                layer_id, global_map, layer.get_log2phy_map(),
+                layer_id,
+                global_map,
+                layer.get_log2phy_map(),
                 l2p_full=getattr(layer, "lplb_l2p_full", None),
                 slots_per_rank=getattr(layer, "lplb_slots_per_rank", None),
             )
@@ -411,8 +407,13 @@ class LplbPlanner:
         )
 
     def _prune_replicas(
-        self, phys: list[int], ranks: list[int], layer_id: int, e: int,
-        tok: int = 0, rank_base: list[float] | None = None,
+        self,
+        phys: list[int],
+        ranks: list[int],
+        layer_id: int,
+        e: int,
+        tok: int = 0,
+        rank_base: list[float] | None = None,
     ) -> tuple[list[int], list[int]]:
         """K>max_dup 组的子集选择（12-06，替代降级静态绑定）。
 
@@ -454,7 +455,9 @@ class LplbPlanner:
         return [by_rank[r] for r in sel], sel
 
     def _relief_group_lists(
-        self, tables, layer_id: int,
+        self,
+        tables,
+        layer_id: int,
     ) -> tuple[list[list[int]], list[list[int]], int, int]:
         """由放置表 CSR 构造 build_relief_plan_multi 的 (rank_lists, phy_lists)。
 
@@ -469,11 +472,7 @@ class LplbPlanner:
         """
         hist = self._last_hist.get(layer_id)
         sel_over: dict[int, tuple[list[int], list[int]]] = {}
-        if (
-            hist is not None
-            and len(hist) == tables.n_logical
-            and tables.max_k > self._relief_max_dup
-        ):
+        if hist is not None and len(hist) == tables.n_logical and tables.max_k > self._relief_max_dup:
             try:
                 h = hist.tolist()
             except Exception:  # 设备同步失败等：信号不可用，整体回退轮转
@@ -494,7 +493,10 @@ class LplbPlanner:
                     sel_over[e] = self._prune_replicas(
                         tables.replica_phy[lo:hi].tolist(),
                         ranks_all[lo:hi],
-                        layer_id, e, tok=h[e], rank_base=rank_base,
+                        layer_id,
+                        e,
+                        tok=h[e],
+                        rank_base=rank_base,
                     )
                 if over:
                     self.pruned_load_aware += len(over)
@@ -527,29 +529,36 @@ class LplbPlanner:
             # D2（12-01 多副本）：relief 臂与 dup=2 视图机器解耦——plan/table
             # 直接由放置表 CSR 构建（build_relief_plan_multi），不受 gj 的
             # r2o 单侧度 ≤2 约束；K>上限或未放置的组降级静态绑定（D6）。
-            if (not self._has_unified_route
-                    or not (0 < tables.n_logical <= 512 and tables.n_logical % 8 == 0)
-                    or tables.ep_size not in (8, 16)
-                    or tables.n_replica_groups == 0
-                    or local_slots is None):
+            if (
+                not self._has_unified_route
+                or not (0 < tables.n_logical <= 512 and tables.n_logical % 8 == 0)
+                or tables.ep_size not in (8, 16)
+                or tables.n_replica_groups == 0
+                or local_slots is None
+            ):
                 return
             from lplb_npu.relief_plan import build_relief_plan_multi
-            rank_lists, phy_lists, entries, moves = self._relief_group_lists(
-                tables, layer_id
-            )
-            plan, tbl, n_weights = build_relief_plan_multi(
-                rank_lists, phy_lists, tables.ep_size, self._relief_max_dup
-            )
+
+            rank_lists, phy_lists, entries, moves = self._relief_group_lists(tables, layer_id)
+            plan, tbl, n_weights = build_relief_plan_multi(rank_lists, phy_lists, tables.ep_size, self._relief_max_dup)
             self._relief_plans[layer_id] = (
-                plan.contiguous().to(self.device), tbl.contiguous().to(self.device),
-                tables.ep_size, n_weights, entries, moves,
+                plan.contiguous().to(self.device),
+                tbl.contiguous().to(self.device),
+                tables.ep_size,
+                n_weights,
+                entries,
+                moves,
             )
             return
-        if (not self._has_unified_route
-                or view is None or map_view is None
-                or not (0 < tables.n_logical <= 512 and tables.n_logical % 8 == 0)
-                or tables.ep_size not in (8, 16) or view.dup != 2
-                or sorted(view.ratio_idx.tolist()) != list(range(tables.ep_size * view.dup))):
+        if (
+            not self._has_unified_route
+            or view is None
+            or map_view is None
+            or not (0 < tables.n_logical <= 512 and tables.n_logical % 8 == 0)
+            or tables.ep_size not in (8, 16)
+            or view.dup != 2
+            or sorted(view.ratio_idx.tolist()) != list(range(tables.ep_size * view.dup))
+        ):
             return
         fake = map_view.log2fake
         rank, lane = fake // 32, fake % 32
@@ -559,9 +568,17 @@ class LplbPlanner:
         replica[split] = map_view.out_translate[map_view.o2r[rank[split], lane[split]].long() * 34 + 32 + lane[split]]
         slot = torch.where(split, rank * 2 + lane, -1)
         table = torch.stack((home, replica, slot)).int()
-        v = (table, view.wk_src.int(), view.wk_idx.int(), view.wk_scale, view.r2o,
-             view.phy2log, map_view.ow_idx[torch.argsort(view.ratio_idx)].int())
+        v = (
+            table,
+            view.wk_src.int(),
+            view.wk_idx.int(),
+            view.wk_scale,
+            view.r2o,
+            view.phy2log,
+            map_view.ow_idx[torch.argsort(view.ratio_idx)].int(),
+        )
         from lplb_npu.matrix_plan import build_matrix_plan
+
         v = (*v, build_matrix_plan(view.r2o))
         self._native_route_tables[layer_id] = tuple(t.contiguous().to(self.device) for t in v)
 
@@ -603,7 +620,7 @@ class LplbPlanner:
             # Only the complete placement yields the physical stride when inactive replicas are dropped.
             local_slots = None
         self._rebuild_epoch += 1
-        tables: "LayerTables" | None = None
+        tables: LayerTables | None = None
         if (
             self._route_solver == "relief"
             and isinstance(presolved, dict)
@@ -612,17 +629,11 @@ class LplbPlanner:
             # 12-06：relief 预解成品尚未接 l2p 真值链路，一律弃用回全量路径
             # （relief 全量路径无 CPU LP，重建代价本就低；正确性优先）
             presolved = None
-        if (
-            isinstance(presolved, dict)
-            and isinstance(presolved.get("tables"), LayerTables)
-        ):
+        if isinstance(presolved, dict) and isinstance(presolved.get("tables"), LayerTables):
             pt = presolved["tables"]
             # 结构一致性守卫：预解所用放置与本次下发不一致（IPC 错位等）
             # 则弃用，回退全量路径
-            if (
-                pt.ep_size == global_expert_map.shape[0]
-                and pt.n_logical == global_expert_map.shape[1]
-            ):
+            if pt.ep_size == global_expert_map.shape[0] and pt.n_logical == global_expert_map.shape[1]:
                 tables = pt
                 n_dropped = int(presolved.get("n_dropped", 0))
                 n_total = int(presolved.get("n_total", 0))
@@ -630,15 +641,17 @@ class LplbPlanner:
                     logger.info(
                         "[lplb] layer=%s 放置不可定向 → 边子集抽取：丢 %d/%d 条边"
                         "（死副本，流量走静态绑定；worker 预解）",
-                        layer_id, n_dropped, n_total,
+                        layer_id,
+                        n_dropped,
+                        n_total,
                     )
         if tables is None:
             # 每卡槽数必须取自丢边前的表：丢边会抹掉 rank 0 的格子，丢后再数偏小；
             # relief 臂用显式真值（local_slots），gj 臂保持推断口径
             stride = (
-                local_slots if local_slots is not None
-                else (slots_per_rank if slots_per_rank is not None
-                      else slots_per_rank_of(global_expert_map))
+                local_slots
+                if local_slots is not None
+                else (slots_per_rank if slots_per_rank is not None else slots_per_rank_of(global_expert_map))
             )
             # D2（12-01 多副本）：relief 臂不吃 gj 的可定向性抽取——丢边会灭掉
             # 分流候选（死副本语义），多副本 plan 直接由原始放置构建
@@ -649,19 +662,20 @@ class LplbPlanner:
             )
             if n_dropped:
                 logger.info(
-                    "[lplb] layer=%s 放置不可定向 → 边子集抽取：丢 %d/%d 条边"
-                    "（死副本，流量走静态绑定）",
-                    layer_id, n_dropped, n_total,
+                    "[lplb] layer=%s 放置不可定向 → 边子集抽取：丢 %d/%d 条边（死副本，流量走静态绑定）",
+                    layer_id,
+                    n_dropped,
+                    n_total,
                 )
                 global_expert_map = reduced_map
             tables = build_layer_tables(
-                global_expert_map, log2phy, stride,
+                global_expert_map,
+                log2phy,
+                stride,
                 relief_max_dup=self._relief_max_dup,
                 l2p_full=l2p_full,
             )
-        if tables.n_edges == 0 and not (
-            self._route_solver == "relief" and tables.n_replica_groups > 0
-        ):
+        if tables.n_edges == 0 and not (self._route_solver == "relief" and tables.n_replica_groups > 0):
             # 无入域边：该层退化为纯静态绑定（relief 臂有多副本组时除外——
             # 分流不经边表，K≥2 组仍可劈）
             self._generic_plans.pop(layer_id, None)
@@ -673,7 +687,8 @@ class LplbPlanner:
             self.relief_rounds.pop(layer_id, None)
             logger.info(
                 "[lplb] layer=%s tables rebuilt: edges=0 out_of_scope=%d → 退化为静态绑定",
-                layer_id, tables.n_out_of_scope,
+                layer_id,
+                tables.n_out_of_scope,
             )
             return
         # 表重建 host 开销打点（每 MoE 层数一次聚合）：预解注入命中数与
@@ -686,9 +701,9 @@ class LplbPlanner:
         self._rebuild_hit += 1 if presolved is not None and tables is presolved.get("tables") else 0
         if self._rebuild_host_n >= _REBUILD_LOG_EVERY:
             logger.info(
-                "[lplb] rebuild host cost: %d layers, presolve_hit=%d, "
-                "avg %.2fms/layer (max %.2fms)",
-                self._rebuild_host_n, self._rebuild_hit,
+                "[lplb] rebuild host cost: %d layers, presolve_hit=%d, avg %.2fms/layer (max %.2fms)",
+                self._rebuild_host_n,
+                self._rebuild_hit,
                 self._rebuild_host_ms / self._rebuild_host_n,
                 self._rebuild_host_max,
             )
@@ -703,17 +718,11 @@ class LplbPlanner:
             map_view = None
         else:
             view = build_npu_view(tables) if self.use_npu_solve else None
-            map_view = (
-                build_map_view(tables, view)
-                if (self.use_npu_count_map and view is not None)
-                else None
-            )
+            map_view = build_map_view(tables, view) if (self.use_npu_count_map and view is not None) else None
         # Relief 轮次表：贪心边着色（host 一次，随放置刷新重建）；relief 未
         # 开启时清缓存。空轮次表（无边）在上面的 n_edges==0 分支已清。
         if self.use_relief_solve:
-            rounds = build_relief_rounds(
-                tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :]
-            )
+            rounds = build_relief_rounds(tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :])
         else:
             rounds = None
             self.relief_rounds.pop(layer_id, None)
@@ -728,12 +737,18 @@ class LplbPlanner:
                 rounds = [r.to(self.device) for r in rounds]
         if rounds is not None:
             self.relief_rounds[layer_id] = rounds
-        if (self._has_unified_route and view is None and map_view is None
-                and self._route_solver != "relief"
-                and self.device is not None and self.device.type == "npu"):
+        if (
+            self._has_unified_route
+            and view is None
+            and map_view is None
+            and self._route_solver != "relief"
+            and self.device is not None
+            and self.device.type == "npu"
+        ):
             # generic（LP 静态表）计划只服务 gj 臂；relief 臂被劫持到这里会
             # 抢在 relief_multi 分支之前——12-01 policy-2 接线修正
             from lplb_npu.generic_route import make_plan
+
             self._generic_plans[layer_id] = make_plan(tables)
         else:
             self._generic_plans.pop(layer_id, None)
@@ -749,13 +764,18 @@ class LplbPlanner:
             self.npu_map_views.pop(layer_id, None)
         logger.info(
             "[lplb] layer=%s tables rebuilt: edges=%d out_of_scope=%d npu_solve=%s npu_map=%s%s",
-            layer_id, tables.n_edges, tables.n_out_of_scope,
+            layer_id,
+            tables.n_edges,
+            tables.n_out_of_scope,
             "on" if view is not None else "off",
             "on" if map_view is not None else "off",
-            (f" relief_groups={tables.n_replica_groups} max_k={tables.max_k}"
-             f" out_of_scope_relief={tables.n_out_of_scope_relief} (max_dup={self._relief_max_dup})"
-             f" hist_signal={'on' if layer_id in self._last_hist else 'off'}")
-            if self._route_solver == "relief" else "",
+            (
+                f" relief_groups={tables.n_replica_groups} max_k={tables.max_k}"
+                f" out_of_scope_relief={tables.n_out_of_scope_relief} (max_dup={self._relief_max_dup})"
+                f" hist_signal={'on' if layer_id in self._last_hist else 'off'}"
+            )
+            if self._route_solver == "relief"
+            else "",
         )
 
     # ---------------- 高频：redirect ----------------
@@ -813,19 +833,20 @@ class LplbPlanner:
         if tables is None:
             return None
         generic = self._generic_plans.get(layer_id)
-        if (generic is not None and not self.debug
-                and topk_ids.numel() > 0):
+        if generic is not None and not self.debug and topk_ids.numel() > 0:
             if need_all_reduce:
                 from lplb_npu.generic_route import direct_ids
+
                 prefix = None
-                if direct_ids(topk_ids,tables.n_logical):
-                    local,prefix = torch.ops.lplb_npu.route_prepare(topk_ids,tables.n_logical)
+                if direct_ids(topk_ids, tables.n_logical):
+                    local, prefix = torch.ops.lplb_npu.route_prepare(topk_ids, tables.n_logical)
                 else:
                     local = torch.bincount(topk_ids.reshape(-1).long(), minlength=tables.n_logical).int()
                 global_counts = local.clone()
                 dist.all_reduce(global_counts, group=getattr(ep_group, "device_group", ep_group))
                 out, ratio, avail = torch.ops.lplb_npu.route_finish.generic(
-                    topk_ids, local, global_counts, generic, self.dikin_iters, prefix)
+                    topk_ids, local, global_counts, generic, self.dikin_iters, prefix
+                )
             else:
                 out, ratio, avail = torch.ops.lplb_npu.route.generic(topk_ids, generic, self.dikin_iters)
             self.count_calls += 1
@@ -833,13 +854,16 @@ class LplbPlanner:
             self.solve_count += 1
             self.avail_fail_count += (~avail).long()
             return out
-        relief_multi = (
-            self._relief_plans.get(layer_id) if self._route_solver == "relief" else None
-        )
-        if (relief_multi is not None and self.use_fused_solve and not self.debug
-                and topk_ids.dtype == torch.int32
-                and topk_ids.is_contiguous() and 0 < topk_ids.numel() <= 2147483647 // 499
-                and self._n_sms == 24):
+        relief_multi = self._relief_plans.get(layer_id) if self._route_solver == "relief" else None
+        if (
+            relief_multi is not None
+            and self.use_fused_solve
+            and not self.debug
+            and topk_ids.dtype == torch.int32
+            and topk_ids.is_contiguous()
+            and 0 < topk_ids.numel() <= 2147483647 // 499
+            and self._n_sms == 24
+        ):
             # relief_multi（12-01 任意放置）：count(route_prepare) → 求解+分流
             # 一次内核调用；K=1..4 混合层统一承载，静态列在 table 行内（K=1）
             plan, tbl8, ep_size, n_weights, entries, moves = relief_multi
@@ -851,8 +875,17 @@ class LplbPlanner:
                 # 缓存：不是全 rank 视角，作负载信号会偏。
                 self._last_hist[layer_id] = hist
             out, _weights = torch.ops.lplb_npu.relief_finish_multi(
-                topk_ids, prefix, hist, tbl8, plan, self._npu_avail,
-                ep_size, n_weights, entries, moves, self._relief_passes,
+                topk_ids,
+                prefix,
+                hist,
+                tbl8,
+                plan,
+                self._npu_avail,
+                ep_size,
+                n_weights,
+                entries,
+                moves,
+                self._relief_passes,
             )
             self.count_calls += 1
             self._relief_calls += 1
@@ -860,10 +893,15 @@ class LplbPlanner:
             self._native_route_calls += 1
             return out
         route_tables = self._native_route_tables.get(layer_id)
-        if (route_tables is not None and self.use_fused_solve and not self.debug
-                and topk_ids.dtype == torch.int32
-                and topk_ids.is_contiguous() and 0 < topk_ids.numel() <= 2147483647 // 499
-                and self._n_sms == 24):
+        if (
+            route_tables is not None
+            and self.use_fused_solve
+            and not self.debug
+            and topk_ids.dtype == torch.int32
+            and topk_ids.is_contiguous()
+            and 0 < topk_ids.numel() <= 2147483647 // 499
+            and self._n_sms == 24
+        ):
             args = (*route_tables[:-1], self._npu_avail, self._refine_from, route_tables[-1])
             if need_all_reduce:
                 hist, prefix = torch.ops.lplb_npu.route_prepare(topk_ids, tables.n_logical)
@@ -887,8 +925,11 @@ class LplbPlanner:
         t0 = self._tick()
         view = self.npu_views.get(layer_id)
         map_view = self.npu_map_views.get(layer_id) if self.use_npu_count_map else None
-        if (view is not None and self._segmented_width is not None
-                and _KERNEL_GEOMETRY[tables.ep_size]["n_logical"] != self._segmented_width):
+        if (
+            view is not None
+            and self._segmented_width is not None
+            and _KERNEL_GEOMETRY[tables.ep_size]["n_logical"] != self._segmented_width
+        ):
             # Special modes that bypass route must not launch a differently sized legacy kernel.
             view = map_view = None
         fake_flat: torch.Tensor | None = None
@@ -897,7 +938,9 @@ class LplbPlanner:
             try:
                 fake_flat = map_view.log2fake[flat]
                 total_256, matrix = torch.ops.lplb_npu.count_idx(
-                    fake_flat, self._n_sms, 256  # block_dim：分段并行参数，非 N_LOGICAL
+                    fake_flat,
+                    self._n_sms,
+                    256,  # block_dim：分段并行参数，非 N_LOGICAL
                 )
                 # 内核计数在假逻辑空间；翻译回真实逻辑空间（gather 即反置换）
                 hist = total_256[map_view.log2fake].to(torch.int32)
@@ -959,9 +1002,7 @@ class LplbPlanner:
         t2 = self._tick()
 
         # ③ map（§4.3）：精确整数分流，确定性打散（提取为 _map_stage 新老路径共用）
-        out = self._map_stage(
-            layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix,
-            fused=fused)
+        out = self._map_stage(layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix, fused=fused)
         t3 = self._tick()
 
         if self.debug:
@@ -972,14 +1013,15 @@ class LplbPlanner:
         """v4 持久 map 缓冲（ratio/ow）：形状随表重建变，惰性重建。
         消除 map 段 zeros/full 的分配+Fill 位点（慢相位分配停等）。"""
         bufs = self._map_bufs.get(layer_id)
-        if (bufs is None
-                or bufs["ratio"].numel() != tables.n_logical
-                or bufs["ow"].numel() != tables.ep_size * 2
-                or bufs["ratio"].device != device):
+        if (
+            bufs is None
+            or bufs["ratio"].numel() != tables.n_logical
+            or bufs["ow"].numel() != tables.ep_size * 2
+            or bufs["ratio"].device != device
+        ):
             bufs = {
                 "ratio": torch.zeros(tables.n_logical, dtype=torch.float32, device=device),
-                "ow": torch.full(
-                    (tables.ep_size * 2,), FALLBACK_RATIO, dtype=torch.float32, device=device),
+                "ow": torch.full((tables.ep_size * 2,), FALLBACK_RATIO, dtype=torch.float32, device=device),
             }
             self._map_bufs[layer_id] = bufs
         return bufs
@@ -1063,10 +1105,8 @@ class LplbPlanner:
         if not self.debug:
             return 0.0
         if self.device is not None and self.device.type != "cpu":
-            try:
+            with contextlib.suppress(Exception):
                 torch.npu.synchronize()
-            except Exception:
-                pass
         return time.perf_counter()
 
     def _log_call(
@@ -1086,7 +1126,7 @@ class LplbPlanner:
         """逐次调用日志 + map 自检（逐边比对实际/期望原件分流数）。"""
         # map 自检：对输出按物理 id 做直方图，逐边验证精确分流。
         # 内核 map 档：打散式 (cnt*499+41)%n 在 499|n 时退化为 499 量子化
-        #（§2.5 原实现缺陷，内核忠实继承），自检容差放宽到 min(n,499)+1
+        # （§2.5 原实现缺陷，内核忠实继承），自检容差放宽到 min(n,499)+1
         kernel_map = layer_id in self.npu_map_views
         phys_space = int(max(t.phy_orig.max(), t.phy_copy.max(), t.log2phy_static.max())) + 1
         hist_out = torch.bincount(out_flat.to(torch.int64), minlength=phys_space)
@@ -1103,8 +1143,7 @@ class LplbPlanner:
         # ref = 原始 topk_ids 直接 bincount（独立于 count 链）；hist = count 链产物
         # （含 log2fake 翻译/内核计数）。hdiff≠0 ⇒ count 链 bug；一致且集中 ⇒ 路由塌缩。
         # pt 逐 token 统计：min==max ⇒ 每 token 确定性地同一入域次数（零涨落实锤）。
-        ref_hist = torch.bincount(
-            topk_ids.reshape(-1).to(torch.int64), minlength=t.n_logical)
+        ref_hist = torch.bincount(topk_ids.reshape(-1).to(torch.int64), minlength=t.n_logical)
         hist_diff = int((hist.to(torch.int64) - ref_hist).abs().sum())
         _k = min(6, t.n_logical)
         _hv, _hi = torch.topk(hist, k=_k)
@@ -1195,15 +1234,18 @@ class LplbPlanner:
             # 内核不暴露 m/d_max/resid/x_M；avail 读计数器增量（debug 才付同步代价）
             self._last_debug = {
                 "avail": int(self._npu_avail.item()) > avail_before,
-                "m": float("nan"), "d_max": float("nan"),
-                "residual": float("nan"), "x_M": float("nan"),
+                "m": float("nan"),
+                "d_max": float("nan"),
+                "residual": float("nan"),
+                "x_M": float("nan"),
             }
         # 内核比例是视图空间（视图原件方向）语义；flip 边翻回 tables 原件方向
         p = probs.view(-1)[view.ratio_idx]
         return torch.where(view.flip, 1.0 - p, p)
 
-    def _solve_npu_fused(self, layer_id: int, view: NpuSolveView, map_view, w_hist: torch.Tensor,
-                         o_weight: torch.Tensor) -> None:
+    def _solve_npu_fused(
+        self, layer_id: int, view: NpuSolveView, map_view, w_hist: torch.Tensor, o_weight: torch.Tensor
+    ) -> None:
         """solve 融合档：一次内核调用替代「wk 构建 + solve + o_weight 填充/散射」。
 
         内核算术与 Python 链路位级等价（int32 截断、IPM 步数、refine_from 均同
@@ -1221,16 +1263,28 @@ class LplbPlanner:
                 # 概率槽与边不满一一对应时融合散射无定义，退逐算子路径
                 raise ValueError(f"ratio_idx 不是 [0, {e}) 置换，融合档不可用")
             inv = torch.argsort(view.ratio_idx)
-            tabs = (view,
-                    view.wk_src.to(torch.int32),
-                    view.wk_idx.to(torch.int32),
-                    map_view.ow_idx[inv].to(torch.int32))
+            tabs = (
+                view,
+                view.wk_src.to(torch.int32),
+                view.wk_idx.to(torch.int32),
+                map_view.ow_idx[inv].to(torch.int32),
+            )
             self._fused_tabs[layer_id] = tabs
         _, wk_src, wk_idx, ow_slot = tabs
         n_log = _KERNEL_GEOMETRY[view.r2o.shape[0]]["n_logical"]
         torch.ops.lplb_npu.solve_fused(
-            w_hist, wk_src, wk_idx, view.wk_scale, view.r2o, view.phy2log,
-            self._npu_avail, ow_slot, o_weight, n_log // view.r2o.shape[0], *self._solve_extra)
+            w_hist,
+            wk_src,
+            wk_idx,
+            view.wk_scale,
+            view.r2o,
+            view.phy2log,
+            self._npu_avail,
+            ow_slot,
+            o_weight,
+            n_log // view.r2o.shape[0],
+            *self._solve_extra,
+        )
 
     @staticmethod
     def _solve_lp(t: LayerTables, w: torch.Tensor, dikin_iters: int) -> tuple[torch.Tensor, torch.Tensor, dict]:
@@ -1319,8 +1373,12 @@ class LplbPlanner:
         tok = w[t.edge_expert].to(torch.int64)
         fixed = torch.round(t.f_mat.to(torch.float64) @ w.to(torch.float64)).to(torch.int64)
         ratio, _avail = relief_solve(
-            tok, fixed, t.w_rows[: t.n_edges], t.w_rows[t.n_edges :],
-            rounds, self.relief_passes,
+            tok,
+            fixed,
+            t.w_rows[: t.n_edges],
+            t.w_rows[t.n_edges :],
+            rounds,
+            self.relief_passes,
         )
         return ratio
 

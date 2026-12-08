@@ -38,6 +38,7 @@ from vllm_ascend.distributed.eplb.lplb.tables import build_layer_tables
 
 try:
     from lplb_npu.relief_plan import build_relief_plan_multi
+
     HAS_LPLB_NPU = True
 except ImportError:
     HAS_LPLB_NPU = False
@@ -83,9 +84,7 @@ class TestBuildLayerTablesTruth(unittest.TestCase):
         self.gem = _map_from_l2p(self.l2p)
 
     def test_intra_rank_duplicates_preserved(self):
-        t = build_layer_tables(
-            self.gem, self.log2phy, SLOTS, relief_max_dup=4, l2p_full=self.l2p
-        )
+        t = build_layer_tables(self.gem, self.log2phy, SLOTS, relief_max_dup=4, l2p_full=self.l2p)
         self.assertEqual(t.max_k, 9)
         self.assertEqual(t.n_replica_groups, 2)
         self.assertEqual(t.n_out_of_scope_relief, 2)  # 两个 K=9 > 4
@@ -146,9 +145,7 @@ class TestPlacementViewFold(unittest.TestCase):
 
         l2p, _ = _hot_case()
         fake_group = SimpleNamespace(world_size=G, rank_in_group=0)
-        layer_state = SimpleNamespace(
-            logical_to_physical_map=l2p, local_expert_count=SLOTS
-        )
+        layer_state = SimpleNamespace(logical_to_physical_map=l2p, local_expert_count=SLOTS)
         with mock.patch.object(es, "get_ep_group", return_value=fake_group):
             gem, log2phy, l2p_out, slots = es._lplb_placement_views(layer_state)
         self.assertEqual(slots, SLOTS)
@@ -178,9 +175,11 @@ class TestPlannerReliefContract(unittest.TestCase):
     def _planner(self):
         from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
 
-        with mock.patch.dict(os.environ, {"VLLM_ASCEND_LPLB_ROUTE_SOLVER": "relief"}):
-            with mock.patch("torch.ops.load_library"):  # CPU 环境不加载 NPU DSO
-                return LplbPlanner(self.cfg)
+        with (
+            mock.patch.dict(os.environ, {"VLLM_ASCEND_LPLB_ROUTE_SOLVER": "relief"}),
+            mock.patch("torch.ops.load_library"),  # CPU 环境不加载 NPU DSO
+        ):
+            return LplbPlanner(self.cfg)
 
     def test_missing_truth_raises(self):
         planner = self._planner()
@@ -190,8 +189,11 @@ class TestPlannerReliefContract(unittest.TestCase):
     def test_truth_flows_to_tables(self):
         planner = self._planner()
         planner.update_layer_tables(
-            0, self.gem, self.log2phy.clone(),
-            l2p_full=self.l2p, slots_per_rank=SLOTS,
+            0,
+            self.gem,
+            self.log2phy.clone(),
+            l2p_full=self.l2p,
+            slots_per_rank=SLOTS,
         )
         t = planner.tables[0]
         self.assertEqual(t.max_k, 9)
@@ -233,16 +235,14 @@ class TestPlannerReliefContract(unittest.TestCase):
         planner.pruned_replica_groups = 0
         p, r = planner._prune_replicas(phys, ranks, 0, 0, tok=50, rank_base=base)
         self.assertEqual(r, [4, 5, 6, 7])  # 最轻 4 个 rank（升序返回）
-        self.assertEqual(p, [4 * SLOTS + 16, 5 * SLOTS + 16,
-                             6 * SLOTS + 16, 7 * SLOTS + 16])
+        self.assertEqual(p, [4 * SLOTS + 16, 5 * SLOTS + 16, 6 * SLOTS + 16, 7 * SLOTS + 16])
         self.assertEqual(planner.pruned_replica_groups, 1)
         # tok/cap 计入已选 rank（原地改写 base）：50/4=12.5 →
         # r7=42.5 r6=52.5 r5=62.5 r4=72.5（r3=70 反超 r4）→ 下一组选 {3,5,6,7}
         _, r2 = planner._prune_replicas(phys, ranks, 0, 1, tok=100, rank_base=base)
         self.assertEqual(r2, [3, 5, 6, 7])
         # 无流量信号（tok=0）→ 轮转兜底，不按负载
-        _, r3 = planner._prune_replicas(phys, ranks, 3, 0,
-                                        tok=0, rank_base=[0.0] * 8)
+        _, r3 = planner._prune_replicas(phys, ranks, 3, 0, tok=0, rank_base=[0.0] * 8)
         self.assertEqual(r3, [1, 3, 5, 7])  # (3+0)%8 起点、步长 2
         # 确定性（rank_base 会被原地改写，两份独立拷贝对比）
         b1 = [100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0]
@@ -264,7 +264,8 @@ class TestPlannerReliefContract(unittest.TestCase):
         plan, tbl, n_weights = build_relief_plan_multi(
             [list(r)] + [[e % G] for e in range(1, N)],
             [list(p)] + [[(e % G) * SLOTS + e // G] for e in range(1, N)],
-            G, 4,
+            G,
+            4,
         )
         self.assertEqual(int(tbl[7, 0]), 4)  # K 行
         self.assertTrue(bool((tbl[:4, 0] >= 0).all()))
@@ -282,8 +283,11 @@ class TestPlannerReliefContract(unittest.TestCase):
         """
         planner = self._planner()
         planner.update_layer_tables(
-            0, self.gem, self.log2phy.clone(),
-            l2p_full=self.l2p, slots_per_rank=SLOTS,
+            0,
+            self.gem,
+            self.log2phy.clone(),
+            l2p_full=self.l2p,
+            slots_per_rank=SLOTS,
         )
         t = planner.tables[0]
         self.assertEqual(t.max_k, 9)
@@ -309,13 +313,12 @@ class TestPlannerReliefContract(unittest.TestCase):
                     self.assertEqual(ranks, t.replica_rank[lo:hi].tolist())
                     self.assertEqual(phys, t.replica_phy[lo:hi].tolist())
                 else:  # 超帽组：选出的 (rank, phy) 必须是原组真实成员
-                    members = set(zip(
-                        t.replica_rank[lo:hi].tolist(),
-                        t.replica_phy[lo:hi].tolist()))
+                    members = set(zip(t.replica_rank[lo:hi].tolist(), t.replica_phy[lo:hi].tolist()))
                     self.assertTrue(set(zip(ranks, phys)) <= members, (e, ranks, phys))
             plan, tbl, n_weights = build_relief_plan_multi(rank_lists, phy_lists, G, 4)
             self.assertEqual(
-                tbl[7].tolist(), [len(r) for r in rank_lists],
+                tbl[7].tolist(),
+                [len(r) for r in rank_lists],
             )  # 内核表 K 行与列表一致且 ≤ cap
             return entries, moves
 

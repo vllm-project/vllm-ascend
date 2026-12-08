@@ -49,8 +49,10 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_ascend.distributed.eplb.lplb.tables import orient_edges  # 自 placement_repair 迁入（repair 已抽离）
-from vllm_ascend.distributed.eplb.lplb.tables import LayerTables
+from vllm_ascend.distributed.eplb.lplb.tables import (
+    LayerTables,
+    orient_edges,  # 自 placement_repair 迁入（repair 已抽离）
+)
 
 # 内核几何表：每种内核构建对应一组 (GROUP_SIZE, N_LOGICAL)；视图按
 # tables.ep_size 选择，内核侧 TORCH_CHECK 把关，不匹配该层回退 torch。
@@ -81,10 +83,7 @@ class NpuSolveView:
     wk_scale: torch.Tensor  # [M] float32：1.0 或 1/ndup（出域分摊）
 
     def to_device(self, device: torch.device) -> "NpuSolveView":
-        moved = {
-            name: value.to(device) if torch.is_tensor(value) else value
-            for name, value in vars(self).items()
-        }
+        moved = {name: value.to(device) if torch.is_tensor(value) else value for name, value in vars(self).items()}
         return NpuSolveView(**moved)
 
 
@@ -99,10 +98,7 @@ class NpuMapView:
     out_translate: torch.Tensor  # [G * 34] int64：假物理槽 → 真实全局物理 id
 
     def to_device(self, device: torch.device) -> "NpuMapView":
-        moved = {
-            name: value.to(device) if torch.is_tensor(value) else value
-            for name, value in vars(self).items()
-        }
+        moved = {name: value.to(device) if torch.is_tensor(value) else value for name, value in vars(self).items()}
         return NpuMapView(**moved)
 
 
@@ -219,9 +215,7 @@ def build_npu_view(tables: LayerTables) -> NpuSolveView | None:
     # 值域断言（host 一次性）：solve plugin 不再每调用做 D2H 校验（~380µs/层
     # 的队列排空 + rank 间失步源），改由本构建期保证内核索引安全。
     assert int(r2o.min()) >= 0 and int(r2o.max()) < G, "r2o 值域 [0, group_size) 越界"
-    assert int(phy2log.min()) >= 0 and int(phy2log.max()) < n_log, (
-        f"phy2log 值域 [0, {n_log}) 越界"
-    )
+    assert int(phy2log.min()) >= 0 and int(phy2log.max()) < n_log, f"phy2log 值域 [0, {n_log}) 越界"
 
     return NpuSolveView(
         dup=dup,
@@ -261,7 +255,6 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
     copies = view.edge_c.tolist()
     colors = view.edge_color.tolist()
     flips = view.flip.tolist()
-    pairs = list(zip(origins, copies))
     dup = view.dup
 
     # 假逻辑 id 分配：入域边 ℓ=o*32+d（(o,d) 唯一性由染色保证）
@@ -272,11 +265,7 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
     n_logical = tables.n_logical
     edge_experts = set(tables.edge_expert.tolist())
     # 自由池：ℓ%32 ≥ 2（避开各 rank 平衡区槽 0/1，防误分流）
-    pool = [
-        fake
-        for fake in range(n_log)
-        if fake % local >= _MAP_DUP and fake not in used
-    ]
+    pool = [fake for fake in range(n_log) if fake % local >= _MAP_DUP and fake not in used]
     free_experts = [e for e in range(n_logical) if e not in edge_experts]
     if len(free_experts) > len(pool):
         return None
@@ -295,34 +284,26 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
     # o2r = r2o 每列的逆置换（dup==1 时先补第二列恒等置换——map 内核只有
     # D=2 实例化，该列全哑；补列后再求逆，保证每列都是真置换）
     if dup < _MAP_DUP:
-        r2o_full = torch.cat(
-            [view.r2o, torch.arange(G, dtype=torch.int32).unsqueeze(1)], dim=1
-        )
+        r2o_full = torch.cat([view.r2o, torch.arange(G, dtype=torch.int32).unsqueeze(1)], dim=1)
     else:
         r2o_full = view.r2o
     o2r = r2o_full.argsort(dim=0).to(torch.int32).contiguous()
 
     # o_weight 填充位置与输出翻译表
-    ow_idx = torch.tensor(
-        [o * _MAP_DUP + d for o, d in zip(origins, colors)], dtype=torch.int64
-    )
+    ow_idx = torch.tensor([o * _MAP_DUP + d for o, d in zip(origins, colors)], dtype=torch.int64)
     out_translate = torch.zeros(G * n_local, dtype=torch.int64)
     for k, e in enumerate(tables.edge_expert.tolist()):
-        o, c, d, f = origins[k], copies[k], colors[k], flips[k]
+        c, d, f = copies[k], colors[k], flips[k]
         phy_view_orig = int(tables.phy_copy[e] if f else tables.phy_orig[e])
         phy_view_copy = int(tables.phy_orig[e] if f else tables.phy_copy[e])
         fake = edge_fake[k]
         out_translate[(fake // local) * n_local + fake % local] = phy_view_orig
         out_translate[c * n_local + local + d] = phy_view_copy
     for e, fake in zip(free_experts, pool):
-        out_translate[(fake // local) * n_local + fake % local] = int(
-            tables.log2phy_static[e]
-        )
+        out_translate[(fake // local) * n_local + fake % local] = int(tables.log2phy_static[e])
 
     # 值域断言（host 一次性，与 solve 视图同理——plugin 热路径不再做 D2H 校验）
-    assert int(phy2log.min()) >= 0 and int(phy2log.max()) < n_log, (
-        f"map phy2log 值域 [0, {n_log}) 越界"
-    )
+    assert int(phy2log.min()) >= 0 and int(phy2log.max()) < n_log, f"map phy2log 值域 [0, {n_log}) 越界"
     assert int(o2r.min()) >= 0 and int(o2r.max()) < G, "o2r 值域 [0, group_size) 越界"
 
     return NpuMapView(

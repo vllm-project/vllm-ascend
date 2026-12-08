@@ -232,7 +232,7 @@ class AscendEPLBController(EPLBController):
         moe_model = _unwrap_moe(model)
         layers = list(getattr(moe_model, "moe_layers", ()) or ())
         try:
-            init_lplb_planner(get_ascend_config().eplb_config, [_LplbMainLayerView(l) for l in layers])
+            init_lplb_planner(get_ascend_config().eplb_config, [_LplbMainLayerView(layer) for layer in layers])
         except Exception as e:  # noqa: BLE001 —— LPLB 失败不击穿 EPLB 控制器
             logger.warning("[lplb] planner init failed, LPLB disabled: %s", e)
         else:

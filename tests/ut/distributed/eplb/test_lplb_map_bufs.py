@@ -46,11 +46,13 @@ def _make_planner():
     global_map, log2phy = _two_layer_case()
     layers = []
     for _ in range(2):
-        layers.append(SimpleNamespace(
-            global_expert_map=global_map.clone(),
-            log2phy=log2phy.clone(),
-            get_log2phy_map=lambda: log2phy.clone(),
-        ))
+        layers.append(
+            SimpleNamespace(
+                global_expert_map=global_map.clone(),
+                log2phy=log2phy.clone(),
+                get_log2phy_map=lambda: log2phy.clone(),
+            )
+        )
     planner.build_all_layers(layers)
     planner.update_layer_tables(0, global_map, log2phy.clone(), heat=torch.ones(8))
     planner.update_layer_tables(1, global_map, log2phy.clone(), heat=torch.ones(8))
@@ -62,8 +64,7 @@ def _concentrated():
 
 
 def _run_step(planner, batch):
-    return [planner.redirect(0, batch, False, None),
-            planner.redirect(1, batch, False, None)]
+    return [planner.redirect(0, batch, False, None), planner.redirect(1, batch, False, None)]
 
 
 class TestMapBufPersistence(unittest.TestCase):

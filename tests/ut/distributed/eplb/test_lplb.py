@@ -282,8 +282,7 @@ class TestSolve(unittest.TestCase):
         self.planner.avail_fail_count = torch.zeros((), dtype=torch.int64)
 
     @staticmethod
-    def _random_placement(ep_size=8, n_logical=32, n_redundant=8, seed=0):
-        g = torch.Generator().manual_seed(seed)
+    def _random_placement(ep_size=8, n_logical=32, n_redundant=8):
         slots_per_rank = (n_logical + n_redundant) // ep_size
         rank_slots = [[] for _ in range(ep_size)]
         for e in range(n_logical):  # 原件线性铺开

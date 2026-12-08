@@ -38,8 +38,9 @@ from vllm_ascend.distributed.eplb.lplb.tables import build_layer_tables
 EP = 8
 
 
-def _make_tables(edges: list[tuple[int, int, int]], n_logical: int = 16,
-                 out_of_scope: list[tuple[int, list[int]]] | None = None):
+def _make_tables(
+    edges: list[tuple[int, int, int]], n_logical: int = 16, out_of_scope: list[tuple[int, list[int]]] | None = None
+):
     """构造 LayerTables（每 rank 等槽数，不足用哑固定专家补齐）。
 
     edges: (专家 id, 原件 rank, 副本 rank)。注意 build_layer_tables 的原件约定
@@ -57,7 +58,7 @@ def _make_tables(edges: list[tuple[int, int, int]], n_logical: int = 16,
     for e, o, c in edges:
         slots[o].append(e)
         slots[c].append(e)
-    for e, ranks in (out_of_scope or []):
+    for e, ranks in out_of_scope or []:
         for r in ranks:
             slots[r].append(e)
     # 每 rank 等槽数：用哑固定专家（单实例、测试负载恒 0）补齐
@@ -100,7 +101,7 @@ class TestBuildNpuView(unittest.TestCase):
 
     def test_shared_origin_dup2(self):
         # 同一原件 rank 出两条边 → 朝向优化翻一条边后单侧度全 1 → D=1
-        #（定向自由变量：LP 对原件/副本对称，翻转不改变优化问题，§P4）
+        # （定向自由变量：LP 对原件/副本对称，翻转不改变优化问题，§P4）
         tables = _make_tables([(0, 0, 1), (1, 0, 2), (2, 3, 4)])
         view = build_npu_view(tables)
         self.assertIsNotNone(view)
@@ -165,7 +166,9 @@ class TestNpuSolveParity(unittest.TestCase):
         self.device = torch.device("npu:0")
         torch.npu.set_device(self.device)
         cfg = types.SimpleNamespace(
-            lplb_min_tokens=1, lplb_dikin_iters=5, lplb_debug=False,
+            lplb_min_tokens=1,
+            lplb_dikin_iters=5,
+            lplb_debug=False,
             lplb_use_npu_solve=True,
         )
         self.planner = LplbPlanner(cfg)

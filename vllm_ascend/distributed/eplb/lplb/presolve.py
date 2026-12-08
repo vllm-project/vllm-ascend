@@ -23,11 +23,9 @@ heat D2H + to_device，每层 ~20ms host 停顿 × 26 层 ≈ 0.5s/周期，
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
 
-from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
 from vllm_ascend.distributed.eplb.lplb.tables import (
     build_layer_tables,
     reduce_to_mappable,
@@ -37,7 +35,7 @@ from vllm_ascend.distributed.eplb.lplb.tables import (
 logger = logging.getLogger(__name__)
 
 
-def scatter_slot_heat(cmap: "torch.Tensor", vals) -> "list[float] | None":
+def scatter_slot_heat(cmap: torch.Tensor, vals) -> list[float] | None:
     """worker 侧逐层热度散射：路由槽热度 → 逐逻辑专家热度。
 
     布局契约（2026-11-16 窗口 v5 实测纠错，曾致预解全量失败）：
@@ -98,7 +96,8 @@ def presolve_layer(
         if heat_t.numel() != global_expert_map.shape[1]:
             logger.warning(
                 "[lplb/presolve] 热度长度 %d != 逻辑专家数 %d，回退主进程全量路径",
-                heat_t.numel(), global_expert_map.shape[1],
+                heat_t.numel(),
+                global_expert_map.shape[1],
             )
             return None
 
@@ -112,9 +111,7 @@ def presolve_layer(
         if relief_arm:
             reduced_map, n_dropped, n_total = global_expert_map, 0, 0
         else:
-            reduced_map, n_dropped, n_total = reduce_to_mappable(
-                global_expert_map, log2phy, heat_t
-            )
+            reduced_map, n_dropped, n_total = reduce_to_mappable(global_expert_map, log2phy, heat_t)
         # 每卡槽数必须取自丢边前的表：丢边会抹掉 rank 0 的格子，丢后再数偏小
         tables = build_layer_tables(
             reduced_map,

@@ -64,9 +64,7 @@ class TestOnKernelFallback(unittest.TestCase):
         self._raise_inside_except()
         self._raise_inside_except()
         self.assertEqual(self.planner.gate_reject["npu_solve_error"], 3)
-        warned_calls = [
-            c for c in self.warning_mock.call_args_list if "npu_solve_error" in str(c)
-        ]
+        warned_calls = [c for c in self.warning_mock.call_args_list if "npu_solve_error" in str(c)]
         self.assertEqual(len(warned_calls), 1, "同原因只打首次告警，避免回退风暴刷屏")
 
     def test_distinct_reasons_warn_independently(self):
@@ -75,9 +73,7 @@ class TestOnKernelFallback(unittest.TestCase):
             raise RuntimeError("map 异常")
         except RuntimeError:
             self.planner._on_kernel_fallback("npu_map_error")
-        self.assertEqual(
-            self.planner.gate_reject, {"npu_solve_error": 1, "npu_map_error": 1}
-        )
+        self.assertEqual(self.planner.gate_reject, {"npu_solve_error": 1, "npu_map_error": 1})
         self.assertEqual(self.warning_mock.call_count, 2)
 
     def test_fail_fast_reraises_active_exception(self):
@@ -95,9 +91,8 @@ class TestFailFastStartup(unittest.TestCase):
     """fail_fast=true 时内核/算子缺失必须在启动期拒绝，不静默降级。"""
 
     def test_missing_extension_rejected(self):
-        with mock.patch.object(planner_mod, "kernel_available", lambda: False):
-            with self.assertRaises(RuntimeError):
-                LplbPlanner(_cfg(lplb_use_npu_solve=True, lplb_fail_fast=True))
+        with mock.patch.object(planner_mod, "kernel_available", lambda: False), self.assertRaises(RuntimeError):
+            LplbPlanner(_cfg(lplb_use_npu_solve=True, lplb_fail_fast=True))
 
     def test_missing_extension_falls_back_without_fail_fast(self):
         with mock.patch.object(planner_mod, "kernel_available", lambda: False):
@@ -106,14 +101,14 @@ class TestFailFastStartup(unittest.TestCase):
 
     def test_missing_fused_op_rejected(self):
         # 五参 schema 的 solve 算子存在（走完 refine_from 探测），但无 solve_fused
-        fake_solve = SimpleNamespace(
-            default=SimpleNamespace(_schema=SimpleNamespace(arguments=[1] * 5))
-        )
+        fake_solve = SimpleNamespace(default=SimpleNamespace(_schema=SimpleNamespace(arguments=[1] * 5)))
         fake_ops = SimpleNamespace(solve=fake_solve)
-        with mock.patch.object(planner_mod, "kernel_available", lambda: True), \
-             mock.patch.object(planner_mod.torch.ops, "lplb_npu", fake_ops, create=True):
-            with self.assertRaises(RuntimeError):
-                LplbPlanner(_cfg(lplb_use_npu_solve=True, lplb_use_fused_solve=True, lplb_fail_fast=True))
+        with (
+            mock.patch.object(planner_mod, "kernel_available", lambda: True),
+            mock.patch.object(planner_mod.torch.ops, "lplb_npu", fake_ops, create=True),
+            self.assertRaises(RuntimeError),
+        ):
+            LplbPlanner(_cfg(lplb_use_npu_solve=True, lplb_use_fused_solve=True, lplb_fail_fast=True))
 
 
 if __name__ == "__main__":
