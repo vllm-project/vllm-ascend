@@ -840,9 +840,7 @@ class NPUModelRunner(GPUModelRunner):
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
-        eplb = getattr(self, "eplb", None)
-        suppress_eplb = eplb.suppress() if eplb is not None else nullcontext()
-        with torch_cuda_wrapper(), communicator_switch(), suppress_eplb:
+        with torch_cuda_wrapper(), communicator_switch():
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")

@@ -3,7 +3,6 @@
 
 import json
 import threading
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,7 +11,6 @@ import pytest
 import torch
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
-from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
 
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -24,7 +22,6 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbState,
 )
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
-from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 
@@ -349,15 +346,9 @@ class _LoadRecordingMoE(torch.nn.Module):
             load.add_(torch.tensor(counts))
 
 
-def _register_draft(state):
-    config = SimpleNamespace(model="draft", compute_hash=lambda: "draft", compile_factors=lambda: {"identity": "draft"})
-    model = _LoadRecordingMoE()
-    state.add_model(model, config, model_name="draft")
-    return model, config
-
-
-@contextmanager
-def _registered_default_policy_model(device_type, is_async, *, log_balancedness=False):
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_default_policy_non_allgather_prepare_forward_enables_rearrange(device_type, is_async):
     parallel_config = SimpleNamespace(
         enable_eplb=True,
         enable_elastic_ep=False,
@@ -365,7 +356,7 @@ def _registered_default_policy_model(device_type, is_async, *, log_balancedness=
         eplb_config=SimpleNamespace(
             policy="default",
             communicator="torch_gloo",
-            log_balancedness=log_balancedness,
+            log_balancedness=False,
             log_balancedness_interval=1,
             use_async=is_async,
             step_interval=4,
@@ -384,6 +375,7 @@ def _registered_default_policy_model(device_type, is_async, *, log_balancedness=
         patch.object(upstream_eplb_state, "get_ep_group", return_value=ep_group),
         patch.object(upstream_eplb_state, "get_eplb_group", return_value=ep_group),
         patch.object(eplb_state, "get_ep_group", return_value=ep_group),
+        patch.object(upstream_eplb_state, "CpuGpuEvent", MagicMock),
         patch.object(upstream_eplb_state, "create_eplb_communicator", return_value=communicator),
         patch.object(upstream_eplb_state.EplbState, "rearrange") as rearrange,
     ):
@@ -391,188 +383,70 @@ def _registered_default_policy_model(device_type, is_async, *, log_balancedness=
         controller.prepare_load()
         model = _LoadRecordingMoE()
         assert controller.maybe_register_model(model, config)
-        window = controller.state.model_states[hash_config_cached(config)].expert_load_window
-        rearrange.side_effect = lambda **_: rearrange.window_at_dispatch(window.tolist())
-        yield controller, model, config, rearrange
-
-
-def _record_load(eplb, model, config, counts):
-    eplb.prepare_forward(config, sum(counts))
-    model(counts)
-
-
-def _idle_dummy_step(controller, model, config, counts=(0, 0)):
-    with controller.idle_dummy_recording(), controller.suppress():
-        controller.prepare_forward(config, 8)
-        model(counts)
-    controller.step(is_dummy=True)
-
-
-def _record_planner_calls(state, rearrange):
-    planned, visited = [], []
-
-    def plan(model_state, eplb_state, physical_to_logical_map_cpu, stream):
-        planned.append((model_state.model_name, model_state.expert_load_window.sum().item()))
-        return physical_to_logical_map_cpu
-
-    planner = patch_eplb._wrap_async_rebalance(plan) if state.is_async else plan
-
-    def dispatch(**_):
-        for model_state in state.model_states.values():
-            visited.append(model_state.model_name)
-            placement = model_state.physical_to_logical_map
-            torch.testing.assert_close(placement.clone(), planner(model_state, state, placement, None))
-
-    rearrange.side_effect = dispatch
-    return planned, visited
-
-
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
-@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-def test_default_policy_non_allgather_prepare_forward_enables_rearrange(device_type, is_async):
-    with _registered_default_policy_model(device_type, is_async) as (controller, model, config, rearrange):
         state = controller.state
+        assert isinstance(state, AscendEplbState)
+        record_gate = state.should_record_tensor
+        assert record_gate is not None
         model_state = state.model_states[hash_config_cached(config)]
         window = model_state.expert_load_window
+        windows_at_rearrange = []
+        rearrange.side_effect = lambda **_: windows_at_rearrange.append(window.tolist())
+
+        def _idle_dummy_step(is_sampling: bool) -> None:
+            with controller.idle_dummy_recording(), controller.suppress():
+                controller.prepare_forward(config, 8)
+                assert record_gate.item() is is_sampling
+                assert state._should_record_value is is_sampling
+                model([4, 4])
+            controller.step(is_dummy=True)
+
+        state.expert_rearrangement_step = 0
+        assert state._should_record_value is None
+        assert record_gate.item() is True
+        _idle_dummy_step(False)
+        assert not window.any()
+        assert not state._has_fresh_recorded_load
+        rearrange.assert_not_called()
+
         state.expert_rearrangement_step = 0
         controller.load_collection_phase = "prefill"
         controller.set_batch_phase(batch_has_prefill=False)
+
         for _ in range(2):
-            _record_load(controller, model, config, [6, 2])
-            assert model_state.expert_load_pass.sum().item() == 0
+            controller.prepare_forward(config, 8)
+            model([6, 2])
+            assert not model_state.expert_load_pass.any()
+            assert not state._has_fresh_recorded_load
             controller.step(is_dummy=False)
-            assert window.sum().item() == 0
+            assert not window.any()
 
-        _record_load(controller, model, config, [6, 2])
+        with controller.suppress():
+            controller.prepare_forward(config, 8)
+            assert not record_gate.item()
+            assert not state._has_fresh_recorded_load
+        controller.prepare_forward(config, 0)
+        assert not state._has_fresh_recorded_load
+
+        controller.prepare_forward(config, 8)
+        model([6, 2])
         controller.step(is_dummy=False)
-        _idle_dummy_step(controller, model, config, [4, 4])
+        _idle_dummy_step(True)
         rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
-        rearrange.window_at_dispatch.assert_called_once_with([[[6, 2]], [[4, 4]]])
-        for _ in range(4):
-            _idle_dummy_step(controller, model, config, [4, 4])
-        assert window.sum().item() == 16
+        assert windows_at_rearrange == [[[[6, 2]], [[4, 4]]]]
+
+        with patch.object(record_gate, "fill_", wraps=record_gate.fill_) as fill_gate:
+            _idle_dummy_step(False)
+        fill_gate.assert_not_called()
+        _idle_dummy_step(False)
+
+        record_gate.fill_(False)
+        state._should_record_value = None
+        _idle_dummy_step(True)
+        assert window[0].tolist() == [[4, 4]]
+        assert not state._has_fresh_recorded_load
+        _idle_dummy_step(True)
+        assert window.tolist() == [[[4, 4]], [[4, 4]]]
         rearrange.assert_called_once()
-
-    with _registered_default_policy_model(device_type, is_async) as (controller, model, config, rearrange):
-        controller.state.expert_rearrangement_step = 3
-        _idle_dummy_step(controller, model, config, [4, 4])
-        window = controller.state.model_states[hash_config_cached(config)].expert_load_window
-        assert window.tolist() == [[[4, 4]], [[0, 0]]]
-        rearrange.assert_not_called()
-
-
-def test_async_mapping_commit_invalidates_default_policy_fresh_load(monkeypatch):
-    with _registered_default_policy_model(AscendDeviceType.A2, True) as (controller, model, config, rearrange):
-        state = controller.state
-        model_state = state.model_states[hash_config_cached(config)]
-        state.expert_rearrangement_step = 2
-        monkeypatch.setattr(upstream_eplb_state, "move_from_buffer", MagicMock())
-        wrapped_move = patch_eplb._wrap_move_to_workspace(upstream_eplb_state._move_to_workspace)
-        monkeypatch.setattr(upstream_eplb_state, "_move_to_workspace", wrapped_move)
-        _record_load(controller, model, config, [6, 2])
-        controller.step(is_dummy=False)
-        _record_load(controller, model, config, [5, 3])
-        new_placement = torch.tensor([1, 0], dtype=model_state.physical_to_logical_map.dtype)
-        model_state.pending_result = patch_eplb._AscendAsyncLayerResult(
-            layer_idx=0,
-            new_physical_to_logical_map=new_placement,
-            new_logical_to_physical_map=model_state.logical_to_physical_map[0].flip(0),
-            new_logical_replica_count=model_state.logical_replica_count[0],
-            transfer_metadata=None,
-            consumed_event=MagicMock(),
-            is_last_result=True,
-        )
-        model_state.rebalanced = True
-        controller.step(is_dummy=False)
-        assert model_state.physical_to_logical_map.tolist() == [[1, 0]]
-        assert not model_state.expert_load_window.any()
-        rearrange.assert_not_called()
-
-        for counts in ([4, 4], [4, 4], [7, 1], [3, 5]):
-            _record_load(controller, model, config, counts)
-            controller.step(is_dummy=False)
-        rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
-        rearrange.window_at_dispatch.assert_called_once_with([[[7, 1]], [[3, 5]]])
-
-
-def test_fault_recovery_reset_invalidates_default_policy_fresh_load():
-    with _registered_default_policy_model(AscendDeviceType.A2, True) as (controller, model, config, rearrange):
-        state = controller.state
-        state.expert_rearrangement_step = 2
-        _record_load(controller, model, config, [6, 2])
-        controller.step(is_dummy=False)
-        assert state.model_states[hash_config_cached(config)].expert_load_window.sum().item() == 8
-        reset_eplb_async_state(SimpleNamespace(eplb_state=state))
-        state.rearrange()
-        rearrange.assert_not_called()
-
-        for counts in ([40, 0], [0, 0], [3, 5], [1, 7]):
-            _record_load(controller, model, config, counts)
-            controller.step(is_dummy=False)
-        rearrange.assert_called_once_with(is_profile=False, rank_mapping=None)
-        rearrange.window_at_dispatch.assert_called_once_with([[[3, 5]], [[1, 7]]])
-
-
-@pytest.mark.parametrize("mode,idle_rank", [("sync", False), ("async", False), ("sync", True)])
-def test_multi_model_default_policy_skips_inactive_draft_and_rebalances_when_active(monkeypatch, mode, idle_rank):
-    with _registered_default_policy_model(AscendDeviceType.A2, mode == "async") as registered:
-        controller, target, config, rearrange = registered
-        state = controller.state
-        draft, draft_config = _register_draft(state)
-        planned, visited = _record_planner_calls(state, rearrange)
-        state.expert_rearrangement_step = 3
-        if idle_rank:
-            ep_group = SimpleNamespace(cpu_group=SimpleNamespace(size=lambda: 2), rank_in_group=0)
-            monkeypatch.setattr(eplb_state, "get_ep_group", lambda: ep_group)
-
-            def add_busy_rank_vote(flags, *, group):
-                flags[0] += 1
-
-            monkeypatch.setattr(eplb_state, "all_reduce", add_busy_rank_vote)
-            controller.step(is_dummy=True)
-            assert planned == [("target", 0)]
-            return
-
-        _record_load(controller, target, config, [6, 2])
-        controller.step(is_dummy=False)
-        assert planned == [("target", 8)]
-        assert visited == (["target", "draft"] if mode == "async" else ["target"])
-
-        for _ in range(4):
-            _record_load(controller, target, config, [6, 2])
-            _record_load(state, draft, draft_config, [3, 1])
-            controller.step(is_dummy=False)
-        assert planned == [("target", 8), ("target", 16), ("draft", 8)]
-
-
-@pytest.mark.parametrize(
-    "draft_step", [0, 2, None], ids=["overwritten-draft", "oldest-slot-draft", "idle-overwritten-single"]
-)
-def test_sliding_window_overwrite_invalidates_stale_model_sample(draft_step):
-    with _registered_default_policy_model(AscendDeviceType.A2, True, log_balancedness=True) as registered:
-        controller, target, config, rearrange = registered
-        state = controller.state
-        if draft_step is not None:
-            draft, draft_config = _register_draft(state)
-        planned, _ = _record_planner_calls(state, rearrange)
-        state.expert_rearrangement_step = 0
-        with patch.object(state, "_sync_load_pass", return_value=[]), patch.object(torch, "Event"):
-            for step in range(4):
-                if draft_step is None and step > 0:
-                    _idle_dummy_step(controller, target, config)
-                    continue
-                _record_load(controller, target, config, [6, 2])
-                if step == draft_step:
-                    _record_load(state, draft, draft_config, [3, 1])
-                controller.step(is_dummy=False)
-
-        if draft_step is None:
-            assert not state.model_states[hash_config_cached(config)].expert_load_window.any()
-            rearrange.assert_not_called()
-        else:
-            draft_window = state.model_states[hash_config_cached(draft_config)].expert_load_window
-            assert draft_window.tolist() == ([[[3, 1]], [[0, 0]]] if draft_step == 2 else [[[0, 0]], [[0, 0]]])
-            assert planned == ([("target", 16), ("draft", 4)] if draft_step == 2 else [("target", 16)])
 
 
 def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
@@ -617,7 +491,7 @@ def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
     state._close_error = None
     state._suspended = False
     state.is_async = True
-    state.model_states = {"model": SimpleNamespace(rebalanced=False)}
+    state.model_states = {"model": object()}
 
     state.rearrange(rank_mapping={0: 0})
 

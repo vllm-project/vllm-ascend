@@ -2,7 +2,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # This file is a part of the vllm-ascend project.
 
-import inspect
 from collections.abc import Mapping
 from typing import Any
 
@@ -17,24 +16,8 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 
-_PROPOSE_SIGNATURE = inspect.signature(StandaloneARSpeculator.propose)
-
 
 class AscendStandaloneARSpeculator(StandaloneARSpeculator):
-    @torch.inference_mode()
-    def propose(self, *args: Any, **kwargs: Any) -> torch.Tensor:
-        bound = _PROPOSE_SIGNATURE.bind(self, *args, **kwargs)
-        bound.apply_defaults()
-        draft_vllm_config = getattr(self, "_draft_vllm_config", None)
-        draft_eplb_enabled = draft_vllm_config is None or draft_vllm_config.parallel_config.enable_eplb
-        if (
-            draft_eplb_enabled
-            and not bound.arguments.get("dummy_run", False)
-            and not bound.arguments.get("is_profile", False)
-        ):
-            self._prepare_eplb_forward(bound.arguments["input_batch"].num_tokens)
-        return super().propose(*args, **kwargs)
-
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
         return False

@@ -57,14 +57,6 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
 
 
-def _is_operator_counted_moe_profile() -> bool:
-    """Return whether the active profile records MoE load from operator counts."""
-    return get_current_hardware_profile().moe_comm_policy in (
-        MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
-        MoECommPolicy.FUSED_OR_CAPACITY,
-    )
-
-
 @contextmanager
 def _configured_upstream_policy(name: str, policy: AbstractEplbPolicy | None) -> Iterator[None]:
     """Expose an Ascend policy only while upstream initializes its state."""
@@ -298,8 +290,6 @@ class AscendEplbState(_eplb_state.EplbState):
     cuda_device_index: int | None
     device_index: int | None
     async_worker: threading.Thread | None
-    _should_record_value: bool | None
-    model_states: dict[str, _eplb_state.EplbModelState]
 
     def __init__(
         self,
@@ -313,9 +303,6 @@ class AscendEplbState(_eplb_state.EplbState):
             self.policy = policy
         self.static_mode = False
         self._has_fresh_recorded_load = False
-        self._fresh_load_records: dict[str, tuple[int, int, int]] | None = None
-        self._window_write_seq: int = 0
-        self._suppressed = False
         self._is_load_sampling_step = False
         self._should_collect_local_load = False
         self.allgather_record_tensor: torch.Tensor | None = None
@@ -389,55 +376,6 @@ class AscendEplbState(_eplb_state.EplbState):
     def _tracks_load_sample_axis(self) -> bool:
         return self.uses_custom_load_stats or getattr(self, "_exporter", None) is not None
 
-    @property
-    def _uses_default_per_model_fresh_load(self) -> bool:
-        return (
-            not self.uses_custom_load_stats
-            and not getattr(self, "static_mode", False)
-            and getattr(self, "_exporter", None) is None
-            and _is_operator_counted_moe_profile()
-        )
-
-    def _mark_model_fresh_recorded_load(self, model_config: Any) -> None:
-        if not self._uses_default_per_model_fresh_load:
-            self._has_fresh_recorded_load = True
-            return
-        model_states = getattr(self, "model_states", None)
-        key = hash_config_cached(model_config)
-        model_state = model_states.get(key) if model_states else None
-        if model_state is None:
-            return
-        self._has_fresh_recorded_load = True
-        records = getattr(self, "_fresh_load_records", None)
-        if records is None:
-            records = {}
-            self._fresh_load_records = records
-        records[key] = (
-            getattr(model_state, "_load_mapping_generation", 0),
-            getattr(self, "ft_reset_epoch", 0),
-            getattr(self, "_window_write_seq", 0),
-        )
-
-    def prepare_forward(
-        self,
-        model_config,
-        num_unpadded_tokens: int,
-        ubatch_slices: list | None = None,
-    ) -> None:
-        """Prepare upstream state and record per-model freshness for default EPLB."""
-        super().prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
-        # Target forwards enter via the controller while speculative drafts call
-        # state.prepare_forward directly; recording freshness per model prevents
-        # a skipped draft from admitting an empty load window.
-        if (
-            self._uses_default_per_model_fresh_load
-            and self.should_record_tensor is not None
-            and not getattr(self, "_suppressed", False)
-            and num_unpadded_tokens > 0
-            and self._should_record_current_step(log_stats=self.parallel_config.eplb_config.log_balancedness)
-        ):
-            self._mark_model_fresh_recorded_load(model_config)
-
     def add_model(self, model, model_config, model_name: str | None = None) -> None:
         """Build the EP-aware layout and initialize custom load statistics."""
         if self._hixl_session is not None:
@@ -462,8 +400,6 @@ class AscendEplbState(_eplb_state.EplbState):
         model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
         if self._tracks_load_sample_axis:
             self._initialize_load_stats_state(model_state)
-        elif self._uses_default_per_model_fresh_load:
-            model_state._load_mapping_generation = 0
         role = "draft" if model_name is not None else "target"
         roles = getattr(self, "_placement_model_roles", None)
         if roles is None:
@@ -797,14 +733,17 @@ class AscendEplbState(_eplb_state.EplbState):
                 self._has_fresh_recorded_load = True
         elif is_dummy and allgather_record is None and self._should_record_value:
             # Operator-counted paths (MC2, FusedMC2 and All2All) have no
-            # gathered decision, and idle DP dummy forwards record tokens
-            # dispatched by other ranks without enabling ``should_collect`` in
-            # ``prepare_forward``. The execute_dummy_batch forward keeps the
-            # record gate alive, so those counts sit in ``expert_load_pass``
-            # while the host mirror holds the gate they were recorded under.
-            # Passing the dummy step upstream would zero the pass and drop that
-            # load; keep it and mark the slot complete instead without marking
-            # the dummy forward as fresh load.
+            # gathered decision, and a dummy forward never passes through the
+            # controller, so ``should_collect`` holds the cleared value here.
+            # An idle DP rank still dispatches the tokens the other ranks
+            # sent, and its experts execute them: the execute_dummy_batch
+            # forward keeps the record gate alive, so the counts sit in
+            # ``expert_load_pass`` while the host mirror holds the very gate
+            # they were recorded under. Passing the dummy step upstream would
+            # zero the pass and drop that load; keep it and mark the slot
+            # complete instead. The fresh-load flag stays off, so a group
+            # where no rank executed real tokens never rearranges on this
+            # data.
             is_dummy = False
             is_sampling = True
             should_collect = True
@@ -825,14 +764,6 @@ class AscendEplbState(_eplb_state.EplbState):
                         self._load_stats_window_start_index + 1
                     ) % self.expert_load_window_size
                 self._load_stats_window_write_index = (index + 1) % self.expert_load_window_size
-        if (
-            allgather_record is None
-            and self._uses_default_per_model_fresh_load
-            and not is_dummy
-            and not is_profile
-            and self._should_record_current_step(log_stats=log_stats)
-        ):
-            self._window_write_seq = getattr(self, "_window_write_seq", 0) + 1
         super().step(
             is_dummy=is_dummy,
             is_profile=is_profile,
@@ -936,66 +867,15 @@ class AscendEplbState(_eplb_state.EplbState):
             model_state.rebalanced = True
         self.rearrange_event.record()
 
-    def _is_model_fresh(self, key: str, model_state: Any, records: dict[str, tuple[int, int, int]]) -> bool:
-        record = records.get(key)
-        if record is None:
-            return False
-        recorded_gen, recorded_reset_epoch, recorded_write_seq = record
-        if recorded_gen != getattr(model_state, "_load_mapping_generation", 0) or recorded_reset_epoch != getattr(
-            self, "ft_reset_epoch", 0
-        ):
-            return False
-        return getattr(self, "_window_write_seq", 0) - recorded_write_seq <= getattr(self, "expert_load_window_size", 1)
-
-    def _has_local_fresh_recorded_load(self) -> bool:
-        if not self._has_fresh_recorded_load:
-            return False
-        records = getattr(self, "_fresh_load_records", None)
-        if records is None:
-            return True
-        # Drop freshness once a placement commit, fault reset, or subsequent
-        # window overwrite invalidates the recorded sample.
-        model_states = getattr(self, "model_states", None)
-        if not model_states:
-            return False
-        return any(self._is_model_fresh(key, ms, records) for key, ms in model_states.items())
-
-    def _stale_model_keys_across_ep(self) -> set[str]:
-        """Return model keys with no live fresh load on any EP rank."""
-        model_keys = list(self.model_states)
-        records = getattr(self, "_fresh_load_records", None)
-        if not self._has_fresh_recorded_load:
-            counts = [0] * len(model_keys)
-        elif records is None:
-            counts = [1] * len(model_keys)
-        else:
-            counts = [int(self._is_model_fresh(key, self.model_states[key], records)) for key in model_keys]
-
-        ep_group = get_ep_group()
-        cpu_group = getattr(ep_group, "cpu_group", None)
-        if cpu_group is not None:
-            if cpu_group.size() > 1:
-                flags = torch.tensor(counts, dtype=torch.int32, device="cpu")
-                all_reduce(flags, group=cpu_group)
-                counts = flags.tolist()
-        else:
-            device_group = ep_group.device_group
-            if device_group.size() > 1:
-                flags = torch.tensor(counts, dtype=torch.int32, device=self.device)
-                all_reduce(flags, group=device_group)
-                counts = flags.tolist()
-        return {key for key, count in zip(model_keys, counts) if count == 0}
-
     def _has_global_fresh_recorded_load(self) -> bool:
         """Synchronize whether any EP rank recorded load since rearranging."""
-        has_local_fresh_load = self._has_local_fresh_recorded_load()
         ep_group = get_ep_group()
         cpu_group = getattr(ep_group, "cpu_group", None)
         if cpu_group is not None:
             if cpu_group.size() <= 1:
-                return has_local_fresh_load
+                return self._has_fresh_recorded_load
             flag = torch.tensor(
-                (has_local_fresh_load,),
+                (self._has_fresh_recorded_load,),
                 dtype=torch.int32,
                 device="cpu",
             )
@@ -1004,9 +884,9 @@ class AscendEplbState(_eplb_state.EplbState):
 
         device_group = ep_group.device_group
         if device_group.size() <= 1:
-            return has_local_fresh_load
+            return self._has_fresh_recorded_load
         flag = torch.tensor(
-            (has_local_fresh_load,),
+            (self._has_fresh_recorded_load,),
             dtype=torch.int32,
             device=self.device,
         )
@@ -1030,11 +910,8 @@ class AscendEplbState(_eplb_state.EplbState):
             and not self.parallel_config.enable_elastic_ep
         )
         if should_gate and not self._has_global_fresh_recorded_load():
-            self._has_fresh_recorded_load = False
-            self._fresh_load_records = None
             return None
 
-        stale_keys: set[str] = set()
         if use_custom_async_stats:
             self._last_included_load_steps = None
             global_load_stats = self.collect_global_load_stats()
@@ -1044,87 +921,36 @@ class AscendEplbState(_eplb_state.EplbState):
                 self.publish_async_load_stats(global_load_stats)
             result = None
         else:
-            if should_gate and len(self.model_states) > 1 and self._uses_default_per_model_fresh_load:
-                stale_keys = self._stale_model_keys_across_ep()
-                if len(stale_keys) == len(self.model_states):
-                    self._has_fresh_recorded_load = False
-                    self._fresh_load_records = None
-                    return None
             if getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None:
                 self._maybe_evaluate_and_export_placement(included_steps=self._resolve_included_load_steps())
-            if self.is_async and self._uses_default_per_model_fresh_load:
-                # Keep stale models in the async worker's loop so all ranks stay
-                # in lockstep, but skip policy rebalancing and restore flags on
-                # failure.
-                saved_last_loads = {
-                    key: self.model_states[key].last_expert_load
-                    for key in stale_keys
-                    if hasattr(self.model_states[key], "last_expert_load")
-                }
-                saved_rebalanced = {key: model_state.rebalanced for key, model_state in self.model_states.items()}
-                for key, model_state in self.model_states.items():
-                    model_state._skip_next_rebalance_cycle = key in stale_keys
-                try:
-                    result = super().rearrange(is_profile=is_profile, rank_mapping=rank_mapping)
-                except BaseException:
-                    for model_state in self.model_states.values():
-                        model_state._skip_next_rebalance_cycle = False
-                    for key, was_rebalanced in saved_rebalanced.items():
-                        self.model_states[key].rebalanced = was_rebalanced
-                    raise
-                finally:
-                    for key, saved_load in saved_last_loads.items():
-                        self.model_states[key].last_expert_load = saved_load
-            elif stale_keys:
-                saved_model_states = self.model_states
-                try:
-                    self.model_states = {key: ms for key, ms in saved_model_states.items() if key not in stale_keys}
-                    result = super().rearrange(is_profile=is_profile, rank_mapping=rank_mapping)
-                finally:
-                    self.model_states = saved_model_states
-            else:
-                result = super().rearrange(is_profile=is_profile, rank_mapping=rank_mapping)
+            result = super().rearrange(
+                is_profile=is_profile,
+                rank_mapping=rank_mapping,
+            )
         if not is_profile and not self.is_async:
-            for key, model_state in self.model_states.items():
-                if key not in stale_keys:
-                    refresh_model_routing_tables(model_state)
+            for model_state in self.model_states.values():
+                refresh_model_routing_tables(model_state)
         if not is_profile:
             self._has_fresh_recorded_load = False
-            self._fresh_load_records = None
         return result
-
-    def _has_live_pending_result(self, model_state: Any) -> bool:
-        result = model_state.pending_result
-        if result is None:
-            return False
-        result_epoch = getattr(result, "reset_epoch", None)
-        return result_epoch is None or result_epoch == getattr(self, "ft_reset_epoch", 0)
 
     def drain_async(self) -> None:
         """Acknowledge changed-layer and no-op results through one lifecycle."""
         if not self.is_async:
             return
-        current_epoch = getattr(self, "ft_reset_epoch", 0)
         deadline = time.monotonic() + _EPLB_CLOSE_TIMEOUT_SECONDS
         for model_state in self.model_states.values():
             work = getattr(model_state, "_eplb_ready_work", None)
             if work is not None:
-                if getattr(model_state, "_eplb_ready_epoch", current_epoch) == current_epoch:
-                    work.wait(timeout=timedelta(seconds=_EPLB_CLOSE_TIMEOUT_SECONDS))
+                work.wait(timeout=timedelta(seconds=_EPLB_CLOSE_TIMEOUT_SECONDS))
                 del model_state._eplb_ready_work
                 del model_state._eplb_ready_flag
-                vars(model_state).pop("_eplb_ready_epoch", None)
             while model_state.rebalanced:
                 _raise_if_async_worker_stopped(self)
                 if time.monotonic() >= deadline:
                     raise TimeoutError("EPLB migration could not be drained; worker must terminate")
                 result = model_state.pending_result
                 if result is not None:
-                    if getattr(result, "reset_epoch", None) not in (None, current_epoch):
-                        if model_state.pending_result is result:
-                            model_state.pending_result = None
-                        result.consumed_event.record()
-                        continue
                     if getattr(
                         result,
                         "is_last_result",
@@ -1142,50 +968,37 @@ class AscendEplbState(_eplb_state.EplbState):
         _raise_if_async_worker_stopped(self)
         model_state._eplb_migration_span_steps = getattr(model_state, "_eplb_migration_span_steps", 0) + 1
         group = get_ep_group().cpu_group
-        current_epoch = getattr(self, "ft_reset_epoch", 0)
-        has_pending = self._has_live_pending_result(model_state)
         if group.size() <= 1:
-            ready = has_pending
+            ready = model_state.pending_result is not None
         else:
-            ready = self._poll_pipelined_readiness(
-                model_state, group, reset_epoch=current_epoch, has_pending=has_pending
-            )
+            ready = self._poll_pipelined_readiness(model_state, group)
         if not ready:
             model_state._eplb_migration_deferred_steps = getattr(model_state, "_eplb_migration_deferred_steps", 0) + 1
         return ready
 
     @staticmethod
-    def _poll_pipelined_readiness(
-        model_state: Any, group: Any, reset_epoch: int = 0, has_pending: bool | None = None
-    ) -> bool:
-        if has_pending is None:
-            has_pending = model_state.pending_result is not None
+    def _poll_pipelined_readiness(model_state: Any, group: Any) -> bool:
         previous_work = getattr(model_state, "_eplb_ready_work", None)
         if previous_work is not None:
-            ready = False
-            if getattr(model_state, "_eplb_ready_epoch", reset_epoch) == reset_epoch:
-                wait_started_at = time.perf_counter()
-                previous_work.wait()
-                ready = int(model_state._eplb_ready_flag.item()) == group.size()
-                model_state._eplb_foreground_wait_ms = (
-                    getattr(model_state, "_eplb_foreground_wait_ms", 0.0)
-                    + (time.perf_counter() - wait_started_at) * 1000
-                )
+            wait_started_at = time.perf_counter()
+            previous_work.wait()
+            ready = int(model_state._eplb_ready_flag.item()) == group.size()
+            model_state._eplb_foreground_wait_ms = (
+                getattr(model_state, "_eplb_foreground_wait_ms", 0.0) + (time.perf_counter() - wait_started_at) * 1000
+            )
             del model_state._eplb_ready_work
             del model_state._eplb_ready_flag
-            vars(model_state).pop("_eplb_ready_epoch", None)
             if ready:
                 return True
 
         flag = torch.tensor(
-            (int(has_pending),),
+            (int(model_state.pending_result is not None),),
             dtype=torch.int32,
             device="cpu",
         )
         work = torch.distributed.all_reduce(flag, group=group, async_op=True)
         model_state._eplb_ready_flag = flag
         model_state._eplb_ready_work = work
-        model_state._eplb_ready_epoch = reset_epoch
         return False
 
     def update_mapping(self, model_config, expanded_physical_to_logical: torch.Tensor) -> None:
@@ -1230,6 +1043,4 @@ class AscendEplbState(_eplb_state.EplbState):
             # Elastic EP builds the state here instead of through add_model, so
             # seed the placement snapshot on the same terms.
             model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
-            if state._tracks_load_sample_axis or state._uses_default_per_model_fresh_load:
-                model_state._load_mapping_generation = 0
         return state

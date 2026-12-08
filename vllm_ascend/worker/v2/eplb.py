@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.eplb_utils import (
 
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
-from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState, _get_pp_topology, _is_operator_counted_moe_profile
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState, _get_pp_topology
 from vllm_ascend.distributed.eplb.placement import (
     ACTIVE_STATIC_CONTROLLER,
     apply_static_rows_to_model,
@@ -227,9 +227,7 @@ class AscendEPLBController(EPLBController):
         # The upstream controller checks target EPLB, which can differ from
         # the replicated draft's setting.
         if speculator is not None:
-            draft_vllm_config = getattr(speculator, "draft_vllm_config", None) or getattr(
-                speculator, "_draft_vllm_config", None
-            )
+            draft_vllm_config = getattr(speculator, "draft_vllm_config", None)
             draft_parallel_config = (
                 draft_vllm_config.parallel_config
                 if draft_vllm_config is not None
@@ -250,28 +248,19 @@ class AscendEPLBController(EPLBController):
             return
         supports_allgather = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
         if not state.uses_custom_load_stats or supports_allgather:
-            was_state_suppressed = getattr(state, "_suppressed", False)
-            state._suppressed = self.suppressed
-            try:
-                state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
-            finally:
-                state._suppressed = was_state_suppressed
+            state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
             if not supports_allgather and self.mode != "static" and self.expert_placement_path is None:
-                # Refresh both recording gates before forward when the current
-                # sampling decision differs from the cached value (such as
-                # after initialization or fault recovery); AscendEplbState
-                # marks per-model freshness inside prepare_forward above.
-                if (
-                    _is_operator_counted_moe_profile()
-                    and state.should_record_tensor is not None
-                    and (not self.suppressed or self._idle_dummy_recording)
-                ):
-                    is_sampling = state._should_record_current_step(
-                        log_stats=self.parallel_config.eplb_config.log_balancedness
+                # Default policy keeps the upstream sampling schedule without phase
+                # filtering; sync the gate only when out of step and mark fresh load.
+                if state.should_record_tensor is not None and (not self.suppressed or self._idle_dummy_recording):
+                    is_sampling = bool(
+                        state._should_record_current_step(log_stats=self.parallel_config.eplb_config.log_balancedness)
                     )
                     if getattr(state, "_should_record_value", None) is not is_sampling:
                         state.should_record_tensor.fill_(is_sampling)
                         state._should_record_value = is_sampling
+                    if not self.suppressed and is_sampling and num_unpadded_tokens > 0:
+                        state._has_fresh_recorded_load = True
                 return
         if supports_allgather:
             state._uses_phase_filter = self.mode != "static" and self.load_collection_phase != "all"
@@ -314,13 +303,13 @@ class AscendEPLBController(EPLBController):
         """Mirror the upstream suppression onto the host-side record gate.
 
         Upstream clears ``should_record_tensor`` for the suppressed forwards
-        and restores it afterwards. Suppressed dummy forwards do not enable
-        local load collection, so ``step`` reads the host mirror instead of
-        the device tensor to decide whether an idle DP rank's dummy counts
-        were actually recorded; keeping the mirror in lockstep avoids a
-        device read on the stepping hot path. An idle dummy forward opts out
-        via ``idle_dummy_recording`` and keeps both gates, since its counts
-        are the load it really executed.
+        and restores it afterwards. Dummy forwards never pass through
+        ``prepare_forward``, so ``step`` reads the host mirror instead of the
+        device tensor to decide whether an idle DP rank's dummy counts were
+        actually recorded; keeping the mirror in lockstep avoids a device
+        read on the stepping hot path. An idle dummy forward opts out via
+        ``idle_dummy_recording`` and keeps both gates, since its counts are
+        the load it really executed.
         """
         state = self.state
         if state is None:
@@ -330,28 +319,22 @@ class AscendEPLBController(EPLBController):
             return
         if self._idle_dummy_recording:
             # Hold off stepping without touching the gates: the forward
-            # records with the current recording gate, and step() reads the
-            # same value on the host mirror.
+            # records with the gate left by the last step, and step() reads
+            # the same value on the host mirror.
             was_suppressed = self.suppressed
-            was_state_suppressed = getattr(state, "_suppressed", False)
             self.suppressed = True
-            state._suppressed = True
             try:
                 yield
             finally:
                 self.suppressed = was_suppressed
-                state._suppressed = was_state_suppressed
             return
         was_recording = state._should_record_value
-        was_state_suppressed = getattr(state, "_suppressed", False)
         state._should_record_value = False
-        state._suppressed = True
         try:
             with super().suppress():
                 yield
         finally:
             state._should_record_value = was_recording
-            state._suppressed = was_state_suppressed
 
     # The two supported upstream revisions intentionally expose different signatures.
     def setup_from_mapping(
