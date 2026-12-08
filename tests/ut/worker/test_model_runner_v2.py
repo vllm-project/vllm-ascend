@@ -2373,19 +2373,24 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids):
     assert torch.equal(raw, before)
 
 
-def test_init_kv_zero_meta_wraps_tuple_aware_zeroer_for_mxfp8():
+def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
     import vllm_ascend.worker.v2.model_runner as model_runner_mod
 
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp8"))
+    _, views, layer, runner, _ = _c8_packet(ratio=1)
+    dense = views[3]
+    dedicated = torch.full_like(dense, 37)
+
+    class QSA:
+        def get_mxfp_v_scale_cache_entry(self):
+            return layer.v_cache_scale, dedicated, None
+
+    runner.compilation_config.static_forward_context["qsa"] = QSA()
+    runner._fill_c8_mxfp_v_scale_caches()
+    assert len(runner._c8_mxfp_v_scale_caches) == 2
     runner.device = torch.device("cpu")
     runner.attn_groups = []
     runner.kernel_block_sizes = [512]
-    runner.cache_config = SimpleNamespace(cache_dtype="mxfp8")
-    runner.compilation_config = SimpleNamespace(static_forward_context={})
-    runner.kv_cache_config = SimpleNamespace(num_blocks=2)
-    entries = [C8VScaleCacheEntry(MagicMock(), MagicMock(), 1, MagicMock())]
-    runner._c8_mxfp_v_scale_caches = entries
+    runner.cache_config = runner.vllm_config.cache_config
 
     with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
         runner._init_kv_zero_meta()
@@ -2396,7 +2401,12 @@ def test_init_kv_zero_meta_wraps_tuple_aware_zeroer_for_mxfp8():
     assert kwargs["kernel_block_sizes"] == [512]
     assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
     assert runner.kv_block_zeroer.delegate is cls.return_value
-    assert runner.kv_block_zeroer.entries is entries
+    expected = dense[1].clone()
+    dense.zero_()
+    runner.kv_block_zeroer.zero_block_ids([1])
+    assert torch.equal(dense[1], expected)
+    assert not dense[0].any()
+    assert torch.all(dedicated == 37)
 
 
 def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():

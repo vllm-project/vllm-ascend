@@ -44,6 +44,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -1354,11 +1355,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         else:
             self.register_buffer("v_cache_scale_reciprocal", reciprocal, persistent=False)
         if kv_resident:
-            self._fill_v_scale_pages(self.kv_cache[3])
+            fill_mxfp_v_scale_cache(scale, self._v_scale_view(self.kv_cache[3]))
 
-    def _fill_v_scale_pages(self, pages: torch.Tensor) -> None:
-        scale = self.attn.v_cache_scale.view(1, 1, self.num_kv_heads, self.head_dim, 1)
-        pages.unflatten(-1, (self.head_dim, 2)).copy_(scale)
+    def _v_scale_view(self, pages: torch.Tensor) -> torch.Tensor:
+        """Expose QSA channel pairs in the axis order expected by fill_mxfp_v_scale_cache."""
+        return pages.unflatten(-1, (self.head_dim // 16, 16, 2)).permute(0, 2, 3, 1, 4, 5)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         if layer_kv_format(self) is QSAKVCacheFormat.BF16:
@@ -1393,8 +1394,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         """Expose the GBSA scale storage in the axis order used by the page restorer."""
         if layer_kv_format(self) is not QSAKVCacheFormat.MXFP8_C8:
             return None
-        cache = self.kv_cache[3].unflatten(-1, (self.head_dim // 16, 16, 2))
-        return self.attn.v_cache_scale, cache.permute(0, 2, 3, 1, 4, 5), self._refresh_mxfp_v_scale
+        return self.attn.v_cache_scale, self._v_scale_view(self.kv_cache[3]), self._refresh_mxfp_v_scale
 
     def _main_fused_norm_rope_eligible(
         self,
@@ -1451,7 +1451,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8:
             if len(kv_cache) != 4:
                 raise ValueError("QSA MXFP8 requires K/V and two scale caches")
-            self._fill_v_scale_pages(kv_cache[3])
+            fill_mxfp_v_scale_cache(self.attn.v_cache_scale, self._v_scale_view(kv_cache[3]))
         self.kv_cache = kv_cache
 
     def _run_qsa(
