@@ -470,8 +470,8 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | Parameter | Prefill | Decode |
     | --- | --- | --- |
     | Visible devices | 0,1 | 2,3 |
-    | TP × PP × DP | 2 × 1 × 1 | 2 × 1 × 1 |
-    | API port | 18511 | 18513 |
+    | TP × PP × DP | 1 × 2 × 1 | 1 × 1 × 2 |
+    | API port | 18911 | 18913 |
     | DP RPC port | 19511 | 19513 |
     | Master port | 29610 | 29630 |
     | Mooncake role / KV port | `kv_producer` / 33610 | `kv_consumer` / 33630 |
@@ -507,7 +507,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
-        --port 18511 \
+        --port 18911 \
         --served-model-name Qwen4-35B-A3B \
         --trust-remote-code \
         --quantization ascend \
@@ -517,8 +517,8 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --reasoning-parser qwen4 \
         --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}' \
         --data-parallel-size 1 \
-        --tensor-parallel-size 2 \
-        --pipeline-parallel-size 1 \
+        --tensor-parallel-size 1 \
+        --pipeline-parallel-size 2 \
         --enable-expert-parallel \
         --data-parallel-address "${local_ip}" \
         --data-parallel-rpc-port 19511 \
@@ -535,7 +535,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --additional-config '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
     **Decode:**
@@ -566,7 +566,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
-        --port 18513 \
+        --port 18913 \
         --served-model-name Qwen4-35B-A3B \
         --trust-remote-code \
         --quantization ascend \
@@ -575,8 +575,8 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
         --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}' \
-        --data-parallel-size 1 \
-        --tensor-parallel-size 2 \
+        --data-parallel-size 2 \
+        --tensor-parallel-size 1 \
         --pipeline-parallel-size 1 \
         --enable-expert-parallel \
         --data-parallel-address "${local_ip}" \
@@ -588,11 +588,12 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}' \
+        --no-enable-prefix-caching \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32]}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --additional-config '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
     **Proxy:**
@@ -606,9 +607,9 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --host 127.0.0.1 \
         --port 18510 \
         --prefiller-hosts 127.0.0.1 \
-        --prefiller-ports 18511 \
+        --prefiller-ports 18911 \
         --decoder-hosts 127.0.0.1 \
-        --decoder-ports 18513
+        --decoder-ports 18913
     ```
 
     **Service Verification:**
@@ -616,8 +617,8 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     Check that both APIs list `Qwen4-35B-A3B` before starting the proxy:
 
     ```bash
-    curl --fail "http://127.0.0.1:18511/v1/models"
-    curl --fail "http://127.0.0.1:18513/v1/models"
+    curl --fail "http://127.0.0.1:18911/v1/models"
+    curl --fail "http://127.0.0.1:18913/v1/models"
     ```
 
     Once the proxy is listening, verify the complete PD path:
@@ -772,9 +773,9 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
 **A3 series key parameters:**
 
-- Prefill (`0,1`) and Decode (`2,3`) each run TP2 × PP1 × DP1 with `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
-- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]`.
-- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false`), three-token MTP, shared expert DP, shared expert multistream overlap, and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
+- Prefill runs TP1 × PP2 × DP1 on devices `0,1`. Decode runs TP1 × PP1 × DP2 on devices `2,3`. Both roles use `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 64`, and `--max-num-batched-tokens 8192`.
+- Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode disables prefix caching and uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32]`.
+- Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, and shared expert multistream overlap. Both set `enable_shared_expert_dp=true` and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 **950DT products key parameters:**
@@ -893,8 +894,8 @@ Use the configuration for your hardware. The table summarizes the deployment con
 | 950DT products | Colocated | 2 | 1 × 1 × 1 | 131072 | 8 | 8192 |
 | A2 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
 | A2 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
-| A3 series | Prefill (basic PD) | 0–1 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
-| A3 series | Decode (basic PD) | 2–3 | 2 × 1 × 1 | 1048576 | 64 | 8192 |
+| A3 series | Prefill (basic PD) | 0–1 | 1 × 2 × 1 | 1048576 | 64 | 8192 |
+| A3 series | Decode (basic PD) | 2–3 | 1 × 1 × 2 | 1048576 | 64 | 8192 |
 | 950DT products | Prefill (basic PD) | 2 | 1 × 1 × 1 | 1010000 | 8 | 8192 |
 | 950DT products | Decode (basic PD) | 3 | 1 × 1 × 1 | 1010000 | 8 | 8192 |
 
