@@ -23,49 +23,63 @@ from vllm.model_executor.models.utils import PPMissingLayer, extract_layer_index
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.v1.attention.backend import AttentionType
 
-from vllm_ascend.models.common.ops.fused_qknorm_rope import maybe_fused_qknorm_rope, prepare_qknorm_rope_fusion
+from vllm_ascend.models.common.ops.fused_qknorm_rope import (
+    QKNormRoPEFusionState,
+    maybe_fused_qknorm_rope,
+    prepare_qknorm_rope_fusion,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
+def _forward_with_qknorm_rope_fusion(
+    attention: Qwen3Attention | Qwen3MoeAttention,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    state: QKNormRoPEFusionState,
+) -> torch.Tensor:
+    qkv, _ = attention.qkv_proj(hidden_states)
+    fused = maybe_fused_qknorm_rope(
+        qkv,
+        positions,
+        attention.q_norm,
+        attention.k_norm,
+        attention.rotary_emb,
+        attention.q_size,
+        attention.kv_size,
+        attention.head_dim,
+        state,
+    )
+    if fused is None:
+        q, k, v = qkv.split([attention.q_size, attention.kv_size, attention.kv_size], dim=-1)
+        q = attention.q_norm(q.view(*q.shape[:-1], -1, attention.head_dim)).view(q.shape)
+        k = attention.k_norm(k.view(*k.shape[:-1], -1, attention.head_dim)).view(k.shape)
+        q, k = attention.rotary_emb(positions, q, k)
+    else:
+        q, k, v = fused
+    attn_output = attention.attn(q, k, v)
+    output, _ = attention.o_proj(attn_output)
+    return output
+
+
 class _AscendQwen3AttentionMixin:
-    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        state = getattr(self, "_qknorm_rope_fusion_state", None)
-        if state is None:
-            return super().forward(positions, hidden_states)
-
-        qkv, _ = self.qkv_proj(hidden_states)
-        fused = maybe_fused_qknorm_rope(
-            qkv,
-            positions,
-            self.q_norm,
-            self.k_norm,
-            self.rotary_emb,
-            self.q_size,
-            self.kv_size,
-            self.head_dim,
-            state,
-        )
-        if fused is None:
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            q = self.q_norm(q.view(*q.shape[:-1], -1, self.head_dim)).view(q.shape)
-            k = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim)).view(k.shape)
-            q, k = self.rotary_emb(positions, q, k)
-        else:
-            q, k, v = fused
-        attn_output = self.attn(q, k, v)
-        output, _ = self.o_proj(attn_output)
-        return output
-
     def process_weights_after_loading(self) -> None:
         self._qknorm_rope_fusion_state = prepare_qknorm_rope_fusion(self)
 
 
 class AscendQwen3Attention(_AscendQwen3AttentionMixin, Qwen3Attention):
-    pass
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        state = getattr(self, "_qknorm_rope_fusion_state", None)
+        if state is None:
+            return super().forward(positions, hidden_states)
+        return _forward_with_qknorm_rope_fusion(self, positions, hidden_states, state)
 
 
 class AscendQwen3MoeAttention(_AscendQwen3AttentionMixin, Qwen3MoeAttention):
-    pass
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        state = getattr(self, "_qknorm_rope_fusion_state", None)
+        if state is None:
+            return super().forward(positions, hidden_states)
+        return _forward_with_qknorm_rope_fusion(self, positions, hidden_states, state)
 
 
 class AscendQwen3DecoderLayer(Qwen3DecoderLayer):
@@ -220,6 +234,8 @@ class AscendQwen3ForCausalLM(Qwen3ForCausalLM):
 
 
 class AscendQwen3MoeForCausalLM(Qwen3MoeForCausalLM):
+    packed_modules_mapping: dict[str, list[str]]
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
         config = vllm_config.model_config.hf_text_config
