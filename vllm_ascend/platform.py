@@ -837,7 +837,7 @@ class NPUPlatform(Platform):
         additional_config = vllm_config.additional_config if isinstance(vllm_config.additional_config, dict) else {}
         configure_ascend_file_logging(
             additional_config.get("ascend_log_path"),
-            file_log_section(additional_config.get("ascend_log")),
+            file_log_section(additional_config),
         )
         configure_ascend_logging()
 

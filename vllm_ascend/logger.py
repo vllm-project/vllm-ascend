@@ -82,12 +82,15 @@ def _non_negative_int(value: Any, field: str) -> int:
     return value
 
 
-def file_log_section(section: dict | None) -> dict:
-    """File-log options from the ``ascend_log`` section (AscendConfig field).
+def file_log_section(additional_config: dict | None) -> dict:
+    """File-log options from ``--additional-config``.
 
-    Reads ``section.file`` directly. The file sink is created in
-    ``NPUPlatform.check_and_update_config``.
+    Only ``additional_config.ascend_log.file`` is read. The file sink is created
+    in ``NPUPlatform.check_and_update_config``.
     """
+    if not isinstance(additional_config, dict):
+        return {}
+    section = additional_config.get("ascend_log")
     if section is None:
         return {}
     elif not isinstance(section, dict):

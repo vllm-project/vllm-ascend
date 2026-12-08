@@ -551,28 +551,28 @@ class TestLoggerModule(TestBase):
             finally:
                 handler.close()
 
-    def test_file_log_section_reads_section_directly(self):
+    def test_file_log_section_reads_additional_config(self):
         from vllm_ascend.logger import file_log_section
 
         file_cfg = {"enabled": False}
-        # None → {}
+        # None or a non-dict → {}
         self.assertEqual(file_log_section(None), {})
-        # dict with file key → returns file
-        self.assertIs(file_log_section({"file": file_cfg}), file_cfg)
-        # empty dict (no file key) → {}
+        self.assertEqual(file_log_section("off"), {})
+        # additional_config.ascend_log.file → that file object
+        self.assertIs(file_log_section({"ascend_log": {"file": file_cfg}}), file_cfg)
+        # missing ascend_log, or an explicit null section → {}
         self.assertEqual(file_log_section({}), {})
-        # file is None → {}
-        self.assertEqual(file_log_section({"file": None}), {})
-        # non-dict section → raise
+        self.assertEqual(file_log_section({"ascend_log": None}), {})
+        self.assertEqual(file_log_section({"ascend_log": {"file": None}}), {})
+        # ascend_log or file is not an object → raise
         with self.assertRaises(ValueError):
-            file_log_section("off")
+            file_log_section({"ascend_log": "off"})
         with self.assertRaises(ValueError):
-            file_log_section(["off"])
-        # file is not dict → raise
+            file_log_section({"ascend_log": ["off"]})
         with self.assertRaises(ValueError):
-            file_log_section({"file": False})
+            file_log_section({"ascend_log": {"file": False}})
         with self.assertRaises(ValueError):
-            file_log_section({"file": "off"})
+            file_log_section({"ascend_log": {"file": "off"}})
 
     def test_clearing_stays_off_unless_enable_prune(self):
         from vllm_ascend.logger import resolve_file_log_settings
