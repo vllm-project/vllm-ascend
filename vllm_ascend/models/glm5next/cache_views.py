@@ -14,8 +14,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
-from vllm_ascend.quantization.utils import enable_fa_quant
-from vllm_ascend.utils import is_c8_mxfp_kv_quant
 
 
 def _row_major_strides(shape: tuple[int, ...]) -> list[int]:
@@ -212,32 +210,17 @@ def reshape_glm5next_kv_cache_layer(
 
 
 def can_use_glm_unified_kv_cache(
-    vllm_config,
     kv_cache_config,
     attn_groups,
     kernel_block_sizes,
     *,
-    uses_specialized_allocator: bool | Callable[[], bool],
+    uses_specialized_allocator: Callable[[], bool],
     runtime_cache_groups,
-    c8_mxfp_enabled: bool | Callable[[], bool] | None = None,
-    fa_quant_enabled: bool | Callable[[], bool] | None = None,
+    c8_mxfp_enabled: Callable[[], bool],
+    fa_quant_enabled: Callable[[], bool],
 ) -> bool:
     """Gate GLM's unified-pool path while legacy specialized modes remain active."""
-    if uses_specialized_allocator() if callable(uses_specialized_allocator) else uses_specialized_allocator:
-        return False
-    is_c8_mxfp = (
-        is_c8_mxfp_kv_quant(vllm_config)
-        if c8_mxfp_enabled is None
-        else (c8_mxfp_enabled() if callable(c8_mxfp_enabled) else c8_mxfp_enabled)
-    )
-    if is_c8_mxfp:
-        return False
-    is_fa_quant = (
-        enable_fa_quant(vllm_config)
-        if fa_quant_enabled is None
-        else (fa_quant_enabled() if callable(fa_quant_enabled) else fa_quant_enabled)
-    )
-    if is_fa_quant:
+    if uses_specialized_allocator() or c8_mxfp_enabled() or fa_quant_enabled():
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(

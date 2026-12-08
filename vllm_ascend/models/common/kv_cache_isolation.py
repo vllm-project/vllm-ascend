@@ -95,16 +95,15 @@ def uses_gated_unified_kv_cache(
     attn_groups: Sequence[AttentionGroup],
     kernel_block_sizes: Sequence[int],
     *,
-    uses_specialized_allocator: bool | Callable[[], bool],
+    uses_specialized_allocator: Callable[[], bool],
     runtime_cache_groups: Callable[[Sequence[AttentionGroup], Sequence[int]], Iterable[tuple[AttentionGroup, int]]],
-    c8_mxfp_enabled: bool | Callable[[], bool] | None = None,
-    fa_quant_enabled: bool | Callable[[], bool] | None = None,
+    c8_mxfp_enabled: Callable[[], bool],
+    fa_quant_enabled: Callable[[], bool],
 ) -> bool:
     """Models that use unified_allocate_kv_cache when backend invariants hold."""
     if _get_text_model_type(vllm_config) != _GLM_UNIFIED_MODEL_TYPE:
         return False
     return can_use_glm_unified_kv_cache(
-        vllm_config,
         kv_cache_config,
         attn_groups,
         kernel_block_sizes,
