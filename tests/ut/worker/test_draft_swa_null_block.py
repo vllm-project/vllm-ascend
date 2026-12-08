@@ -11,7 +11,14 @@ from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
 @pytest.mark.parametrize("pages_per_manager_block", [1, 9])
-def test_clear_draft_swa_null_block(pages_per_manager_block):
+@pytest.mark.parametrize("use_fa3", [False, True], ids=["fia", "fa3"])
+def test_clear_draft_swa_null_block(pages_per_manager_block, use_fa3):
+    fa3 = SimpleNamespace(
+        full_cls_name=lambda: ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"),
+    )
+    other_backend = SimpleNamespace(full_cls_name=lambda: ("other_module", "OtherBackend"))
+    backend = fa3 if use_fa3 else AscendAttentionBackend
+
     def make_cache(dtype):
         pages = 2 * pages_per_manager_block
         # K and V are strided views of the same backing, as in a hybrid cache.
@@ -34,8 +41,8 @@ def test_clear_draft_swa_null_block(pages_per_manager_block):
     )
     runner.speculator = SimpleNamespace(
         attn_groups=[
-            [make_group(0, AscendAttentionBackend, "draft", "int8"), make_group(0, object, "other_backend")],
-            [make_group(1, AscendAttentionBackend, "full_attention")],
+            [make_group(0, backend, "draft", "int8"), make_group(0, other_backend, "other_backend")],
+            [make_group(1, backend, "full_attention")],
         ],
     )
     runner.kv_caches_by_layer = {

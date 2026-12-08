@@ -852,14 +852,18 @@ class NPUModelRunner(GPUModelRunner):
 
     def _clear_draft_swa_null_pages(self) -> None:
         # Dummy GDN forwards can overwrite reserved block zero in the shared
-        # hybrid cache. FIA can load NaNs from masked SWA tiles even though
+        # hybrid cache. Paged attention can load NaNs from masked tiles even though
         # those tokens cannot contribute to attention.
         for groups in getattr(self.speculator, "attn_groups", ()):
             for group in groups:
                 group_id = group.kv_cache_group_id
                 if (
-                    group.backend is not AscendAttentionBackend
-                    or not self.block_tables._sliding_window_reach[group_id]
+                    not self.block_tables._sliding_window_reach[group_id]
+                    or (
+                        group.backend is not AscendAttentionBackend
+                        and group.backend.full_cls_name()
+                        != ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+                    )
                 ):
                     continue
                 # One manager block can span several physical FIA pages.
