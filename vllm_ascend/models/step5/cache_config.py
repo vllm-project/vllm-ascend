@@ -39,15 +39,18 @@ layouts use.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import replace
 
+import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
+    compute_layer_kv_cache_shape_bytes,
 )
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
@@ -291,3 +294,74 @@ def get_step5_kv_cache_config_from_groups(
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(vllm_config.cache_config.prefix_cache_retention_interval),
     )
+
+
+STEP_MODEL_TYPES: tuple[str, ...] = (
+    "step3p5",
+    "step3p7",
+    "step5",
+    "step5_vl",
+    "step5_mtp",
+)
+
+
+def is_step_model_config(vllm_config: VllmConfig) -> bool:
+    text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    return getattr(text_config, "model_type", None) in STEP_MODEL_TYPES
+
+
+def is_step5_aux_layer(layer_name: str) -> bool:
+    return layer_name.endswith(_STEP5_AUX_SUFFIXES)
+
+
+def is_step5_summary_layer(layer_name: str) -> bool:
+    return layer_name.endswith(_STEP5_SUMMARY_SUFFIX)
+
+
+def allocate_step_kv_cache_tensor(
+    kv_cache_tensor: KVCacheTensor,
+    shared_names: list[str],
+    layer_kv_cache_spec: dict[str, KVCacheSpec],
+    kv_cache_config: KVCacheConfig,
+    step_backings: dict[int, torch.Tensor],
+    allocate_fn: Callable[[int], torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Allocate interleaved full/sliding and Step5 per-page-size backings."""
+    backing_key = kv_cache_tensor.size
+    step_backing = step_backings.get(backing_key)
+    if step_backing is None:
+        step_backing = allocate_fn(kv_cache_tensor.size)
+        step_backings[backing_key] = step_backing
+    allocated: dict[str, torch.Tensor] = {}
+    for layer_idx, layer_name in enumerate(shared_names):
+        layer_spec = layer_kv_cache_spec[layer_name]
+        layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+        if kv_cache_tensor.layer_stride != layer_size or kv_cache_tensor.block_stride != layer_spec.page_size_bytes:
+            raise ValueError(f"Step KV cache requires contiguous per-layer views for {layer_name}.")
+        start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
+        end = start + layer_size
+        if end > step_backing.numel():
+            raise ValueError(f"Step KV cache view for {layer_name} exceeds the backing allocation.")
+        allocated[layer_name] = step_backing[start:end]
+    return allocated
+
+
+def reshape_step5_aux_kv_cache(
+    layer_name: str,
+    kv_cache_spec: KVCacheSpec,
+    raw_cache: object,
+    num_blocks: int,
+) -> torch.Tensor | None:
+    """Build typed page views for Step5 CSA tail-ring and sparse-summary layers."""
+    if not is_step5_aux_layer(layer_name):
+        return None
+    if not isinstance(raw_cache, torch.Tensor):
+        raise ValueError(f"Step5 auxiliary cache for {layer_name} must use one raw tensor.")
+    page_bytes = kv_cache_spec.page_size_bytes
+    shape = compute_layer_kv_cache_shape_bytes(kv_cache_spec, num_blocks)
+    if math.prod(shape[1:]) > page_bytes:
+        raise ValueError(
+            f"Step5 auxiliary cache view for {layer_name} must fit inside one {page_bytes}-byte physical page."
+        )
+    strides = (page_bytes, *torch.empty(shape[1:], device="meta").stride())
+    return torch.as_strided(raw_cache, shape, strides).view(kv_cache_spec.dtype)

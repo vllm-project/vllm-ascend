@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pooled-cache physical views for GLM-Next."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
@@ -165,3 +165,70 @@ def view_glm5_next_cache(
         if v_dim == 0:
             return _view_nope_main_mla_cache(kv_cache_spec, raw_cache, attn_backend, kernel_block_size)
     return None
+
+
+def allocate_glm5next_kpool_tail_tensor(
+    kv_cache_tensor,
+    shared_names: list[str],
+    layer_kv_cache_spec: dict[str, KVCacheSpec],
+    allocate_fn: Callable[[int], torch.Tensor],
+) -> dict[str, torch.Tensor] | None:
+    """Allocate the shared small-page backing for GLM5Next KPool tail slots."""
+    if not any(isinstance(layer_kv_cache_spec[name], AscendIndexerKPoolTailSpec) for name in shared_names):
+        return None
+    raw_tensor = allocate_fn(kv_cache_tensor.size)
+    return {layer_name: raw_tensor for layer_name in shared_names}
+
+
+def reshape_glm5next_kv_cache_layer(
+    layer_name: str,
+    kv_cache_spec: KVCacheSpec,
+    raw_cache: torch.Tensor | tuple[torch.Tensor, ...],
+    *,
+    attn_backend: AttentionBackend | None,
+    num_blocks: int,
+    kernel_block_size: int,
+) -> list[torch.Tensor] | tuple[torch.Tensor, ...] | None:
+    """Build GLM5Next KPool tail and compressed indexer views in MRV2."""
+    if isinstance(kv_cache_spec, AscendIndexerKPoolTailSpec):
+        return view_kpool_tail_cache(layer_name, kv_cache_spec, raw_cache, num_blocks)
+    if (
+        isinstance(kv_cache_spec, AscendMLAAttentionSpec)
+        and getattr(kv_cache_spec, "model_version", None) == "glm5_next"
+        and get_kv_cache_compression_ratio(kv_cache_spec) > 1
+    ):
+        if attn_backend is None:
+            raise ValueError(f"Compressed indexer cache for {layer_name} requires an attention backend.")
+        return view_compressed_indexer_cache(
+            layer_name,
+            kv_cache_spec,
+            raw_cache,
+            attn_backend,
+            kernel_block_size * get_kv_cache_compression_ratio(kv_cache_spec),
+        )
+    return None
+
+
+def can_use_glm_unified_kv_cache(
+    kv_cache_config,
+    runtime_cache_groups: Iterable[tuple],
+    *,
+    uses_specialized_allocator: Callable[[], bool],
+    c8_mxfp_enabled: Callable[[], bool],
+    fa_quant_enabled: Callable[[], bool],
+) -> bool:
+    """Gate GLM's unified-pool path while legacy specialized modes remain active."""
+    if uses_specialized_allocator() or c8_mxfp_enabled() or fa_quant_enabled():
+        return False
+    strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
+    return all(
+        hasattr(g.backend, "get_runtime_shapes")
+        and (
+            not getattr(g.backend, "uses_contiguous_cache_components", False)
+            or (
+                getattr(g.kv_cache_spec, "page_size_padded", None) is None
+                and all(strides.get(name) == g.kv_cache_spec.page_size_bytes for name in g.layer_names)
+            )
+        )
+        for g, _ in runtime_cache_groups
+    )
