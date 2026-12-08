@@ -1,6 +1,18 @@
 {
-  "bad_utf8": [],
-  "bad_utf8_late": [],
+  "bad_utf8": [
+    {
+      "fired_at": 2,
+      "reason": "bad_utf8",
+      "tier": "strict"
+    }
+  ],
+  "bad_utf8_late": [
+    {
+      "fired_at": 5,
+      "reason": "bad_utf8",
+      "tier": "strict"
+    }
+  ],
   "finish_flush": [
     {
       "fired_at": 1,

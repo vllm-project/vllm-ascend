@@ -231,6 +231,37 @@ class RuntimeGuardBusMixin:
 
         # Previous wave must already be drained at end-of-wave; belt-and-suspenders.
         RuntimeGuardBusMixin._drain_merged_bus(self, warn_if_pending=True)
+        # Review Major 4: that drain consumes a leftover src-inline result
+        # whenever ``_merged_bus_inflight`` is still set, but a residual
+        # state can reach this point — an interleaved drain flipped inflight
+        # off while the result (and the previous wave's armed dump jobs, in
+        # ``_pending_merged_bus_*``) were never applied. Recover explicitly
+        # BEFORE this wave's pending snapshot overwrites them: surface the
+        # outcome, refund the stale arms, start this wave clean.
+        stale = getattr(self, "_bus_inline_result", None)
+        if stale is not None:
+            stale_jobs = list(self._pending_merged_bus_dump_jobs)
+            self._pending_merged_bus_dump_jobs = []
+            self._pending_merged_bus_can_dump = False
+            self._pending_merged_bus_is_first = False
+            self._pending_prev_needs_sample_hooks = None
+            self._merged_bus_inflight = False
+            if getattr(stale, "error", None) is not None:
+                logger.error(
+                    "[runtime_guard sync] discarding undrained merged-bus result from a previous wave: %r",
+                    stale.error,
+                )
+            else:
+                logger.warning(
+                    "[runtime_guard sync] discarding undrained merged-bus result "
+                    "from a previous wave (config apply skipped; a later due "
+                    "wave re-broadcasts)"
+                )
+            try:
+                self._refund_dropped_dump_arms(stale_jobs)
+            except Exception:
+                logger.exception("[runtime_guard sync] refund of stale dump arms failed")
+            self._bus_inline_result = None
         cfg = self.runtime_config
         build = cfg.build_config_sync_payload if is_first else None
         self._pending_merged_bus_dump_jobs = list(dump_jobs)

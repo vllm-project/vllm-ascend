@@ -41,7 +41,6 @@ import json
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -78,13 +77,14 @@ def _load_rare_algo_config() -> tuple[dict[str, Any], str, bool]:
     return cfg, think_end, alert_monitor
 
 
-def _rare_cfg_fingerprint() -> str:
-    """G3: content fingerprint of rare.json so algorithm edits rebind the engine."""
-    try:
-        blob = Path(CONFIG_RARE).read_bytes()
-    except OSError:
-        return "?"
-    return hashlib.blake2b(blob, digest_size=8).hexdigest()
+# NOTE (review follow-up): the old G3 content fingerprint of rare.json was
+# removed from the engine key. It was cached once per session and never
+# recomputed, so it could never observe a runtime edit (rare.json is not
+# hot-reloadable — it ships with the package); within a session it was a
+# constant that no key comparison could distinguish. The real rebind
+# triggers are the surviving key parts: corpus_key (tokenizer/table rebuild)
+# and think_end_id (config edit). An engine rebuild re-reads rare.json via
+# _load_rare_algo_config().
 
 
 def last_sampled_token_ids(sampled_token_ids: torch.Tensor) -> torch.Tensor:
@@ -168,6 +168,23 @@ def align_sampled_token_ids_to_logits(
     if num_logit_rows == num_reqs:
         return last_sampled_token_ids(ids), 1, None
     # Adaptive / varlen: scatter through cu_num_logits.
+    if isinstance(cu_num_logits, torch.Tensor) and cu_num_logits.device.type != "cpu":
+        # Review Major 5: the device tensor is the truth when the host mirror
+        # is stale (adaptive verification). Converting it here would sync the
+        # whole stream on the after-sample path; scatter on device instead.
+        # Full validation runs in the feed worker after the D2H (fail-closed).
+        cu_dev = cu_num_logits.detach().reshape(-1).to(dtype=torch.int64)
+        if int(cu_dev.shape[0]) != num_reqs + 1:
+            return None
+        try:
+            flat = _align_adaptive_on_device(ids, num_reqs, slots, num_logit_rows, cu_dev)
+        except Exception:
+            # Unsupported device op or device mismatch: fail closed (the
+            # caller logs the align miss and skips this step's collect).
+            return None
+        if flat is None:
+            return None
+        return flat, 0, cu_dev
     cu = _as_cu_num_logits_list(cu_num_logits, num_reqs)
     if cu is None or cu[-1] != num_logit_rows:
         return None
@@ -182,6 +199,37 @@ def align_sampled_token_ids_to_logits(
         take = min(span, slots)
         flat[start : start + take] = ids64[i, :take]
     return flat, 0, cu
+
+
+def _align_adaptive_on_device(
+    ids: torch.Tensor,
+    num_reqs: int,
+    slots: int,
+    num_logit_rows: int,
+    cu_dev: torch.Tensor,
+) -> torch.Tensor | None:
+    """Scatter adaptive-verification ids onto logit rows with device arithmetic.
+
+    Mirrors the host-loop scatter (``take = min(span, slots)``, ``-1`` pads)
+    without reading any ``cu`` value on the host: row assignment comes from
+    ``searchsorted`` over the boundaries, position-in-span from a gather
+    subtract. Positions outside every span (or beyond the tail boundary)
+    stay ``-1``; the feed worker validates the converted ``cu`` list and
+    drops the wave fail-closed if the layout was bad.
+    """
+    if cu_dev.device != ids.device:
+        return None
+    pos = torch.arange(num_logit_rows, device=cu_dev.device)
+    row = torch.searchsorted(cu_dev[1:], pos, right=True).clamp(max=num_reqs - 1)
+    start = cu_dev[row]
+    span = (cu_dev[1:] - cu_dev[:-1])[row]
+    pos_in = pos - start
+    valid = (pos_in >= 0) & (pos_in < span) & (pos_in < slots)
+    idx = pos_in.clamp(min=0, max=slots - 1)
+    ids64 = ids.to(dtype=torch.int64)
+    flat_ids = ids64.reshape(-1)
+    vals = flat_ids[(row * slots + idx)]
+    return torch.where(valid, vals, torch.full_like(vals, -1))
 
 
 def expand_req_ids_for_logit_rows(
@@ -327,10 +375,15 @@ class RareCharsSession:
     warmed: bool = False
     warmup_failed: bool = False
     engine: RareDetector | None = None
-    # (corpus_key, rare.json fingerprint, think_end_id): any change rebinds.
+    # (corpus_key, think_end_id): any change rebinds. rare.json content is
+    # not part of the key — it is not hot-reloadable and is re-read on every
+    # engine rebuild (see the NOTE near _load_rare_algo_config).
     engine_key: tuple[Any, ...] | None = None
     corpus_key: str | None = None
-    algo_fp: str | None = None
+    # Packaged rare.json ``feed_interval`` (P11 feed coalescing), refreshed at
+    # every engine bind. Lives here — not in runtime_config — because the knob
+    # ships with the algorithm config (review Major 3, option B).
+    feed_interval: int = 1
     row_batch: RareRowBatch | None = None
     row_by_req: dict[str, int] = field(default_factory=dict)
     states: dict[str, RareCharsReqState] = field(default_factory=dict)
@@ -384,17 +437,10 @@ class RareCharsDetector(ConfigBackedDetector):
         help="Detect garbled / foreign-script / illegal UTF-8 via (top1, chosen) logprobs.",
         fields=(
             ConfigField("enabled", False, "bool", help="Master switch"),
-            ConfigField(
-                "feed_interval",
-                1,
-                "int",
-                min_value=1,
-                help=(
-                    "Feed the detector every N waves as one batched job "
-                    "(1 = per-step feed). Larger N trades detection latency "
-                    "(up to N-1 waves) for less feed-thread CPU contention."
-                ),
-            ),
+            # Review Major 3 (option B): ``feed_interval`` moved to packaged
+            # rare.json — the runtime_config detector section is exactly
+            # ``enabled`` again, matching the documented surface. The knob is
+            # read at engine bind (see feed_interval / _ensure_engine_locked).
         ),
     )
 
@@ -453,6 +499,19 @@ class RareCharsDetector(ConfigBackedDetector):
     @_corpus_key.setter
     def _corpus_key(self, value: str | None) -> None:
         self._session.corpus_key = value
+
+    @property
+    def feed_interval(self) -> int:
+        """Packaged rare.json ``feed_interval``, clamped to >= 1 (default 1).
+
+        Feed coalescing (P11): N > 1 batches N waves into one feed-queue job,
+        trading up to N-1 waves of detection latency for less feed-thread CPU
+        contention. Read at engine bind; not hot-reloadable (review Major 3).
+        """
+        try:
+            return max(1, int(self._session.feed_interval))
+        except Exception:
+            return 1
 
     @property
     def _row_batch(self) -> RareRowBatch | None:
@@ -613,9 +672,7 @@ class RareCharsDetector(ConfigBackedDetector):
         self._session.mark_ready()
 
     def _engine_key_locked(self) -> tuple[Any, ...]:
-        if self._session.algo_fp is None:
-            self._session.algo_fp = _rare_cfg_fingerprint()
-        return (self._session.corpus_key, self._session.algo_fp, self._think_end_id)
+        return (self._session.corpus_key, self._think_end_id)
 
     def clear_finished(self, req_id: str) -> None:
         with self._lock:
@@ -629,6 +686,10 @@ class RareCharsDetector(ConfigBackedDetector):
             return self._session.engine
         if algo_cfg is None:
             algo_cfg, self._think_end_cfg, self._alert_monitor = _load_rare_algo_config()
+        try:
+            self._session.feed_interval = max(1, int(algo_cfg.get("feed_interval", 1)))
+        except Exception:
+            self._session.feed_interval = 1
         engine = RareDetector(self._session.corpus_key, algo_cfg, think_end=self._think_end_id)
         self._session.rebind_rows(engine, key)
         logger.info(
@@ -650,7 +711,21 @@ class RareCharsDetector(ConfigBackedDetector):
         """Feed rare_chars from host pairs. Caller runs this off the sample return path."""
         if not self._precheck():
             return []
-        n = min(len(req_ids), len(token_ids), len(top1_logprobs), len(chosen_logprobs))
+        # Review Critical 1: the contract is parallel arrays — req_ids[i] owns
+        # token_ids[i] (duplicate ids are the MTP layout). The old
+        # n = min(...) shaping silently truncated mismatched inputs to the
+        # shortest, which once dropped every token after the first and froze
+        # the miss into the golden baseline. A mismatch is a caller bug: fail
+        # loudly. Production call sites wrap feed_precomputed in try/except
+        # (fail closed, logged) and the two-strike feed-failure latch bounds
+        # the damage, so a raise cannot crash the worker or the engine.
+        n = len(token_ids)
+        if len(req_ids) != n or len(top1_logprobs) != n or len(chosen_logprobs) != n:
+            raise ValueError(
+                "rare_chars feed_precomputed requires parallel arrays of equal length "
+                f"(req_ids[i] owns token_ids[i]): req_ids={len(req_ids)} token_ids={n} "
+                f"top1_logprobs={len(top1_logprobs)} chosen_logprobs={len(chosen_logprobs)}"
+            )
         if n <= 0:
             return []
         # Hot-enable: tokenizer load + table build must not run under the feed

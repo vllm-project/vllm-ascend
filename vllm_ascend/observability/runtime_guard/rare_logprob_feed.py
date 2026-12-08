@@ -22,6 +22,7 @@ jobs and a short ActionQueue cannot drop rare_chars feeds under high concurrency
 from __future__ import annotations
 
 import atexit
+import contextlib
 import queue
 import threading
 from collections.abc import Callable
@@ -100,9 +101,15 @@ class RareLogprobFeedQueue:
         """Stop the worker without holding ``_lock`` across blocking calls.
 
         Sets the shutdown event, drains the queue (observability data is
-        droppable; reaped requests keep the ``max_deferred_waves`` force-clear
-        backstop for dangling pins), then joins. ``submit`` during the stop
+        droppable), then joins. ``submit`` during the stop
         window returns False instead of racing a second worker onto the FIFO.
+
+        Review Major 8: a drained job's ``finally`` never runs, so its feed
+        pins would dangle until the ``max_deferred_waves`` force-clear
+        backstop (unbounded request-state retention during shutdown). Jobs
+        may carry a ``rare_drop`` attribute (set by the processor when the
+        job is created) that finishes those pins and notes the stream gap;
+        it is invoked here for every drained job.
         """
         with self._lock:
             if not self._started:
@@ -115,8 +122,12 @@ class RareLogprobFeedQueue:
         dropped_jobs = 0
         while True:
             try:
-                self._jobs.get_nowait()
+                job = self._jobs.get_nowait()
                 dropped_jobs += 1
+                drop = getattr(job, "rare_drop", None)
+                if callable(drop):
+                    with contextlib.suppress(Exception):
+                        drop()
                 self._jobs.task_done()
             except queue.Empty:
                 break

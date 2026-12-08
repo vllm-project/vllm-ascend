@@ -362,6 +362,79 @@ def test_mtp_duplicate_req_allocates_one_row():
         RequestGuardStore.reset_for_tests()
 
 
+def test_feed_precomputed_rejects_mismatched_parallel_arrays():
+    """Review Critical 1: mismatched parallel arrays must fail loudly.
+
+    The old n = min(...) shaping silently truncated a single-req-id feed to
+    its first token, which froze a false-negative golden baseline (only
+    finish_flush fired online). The raise happens before any state change, so
+    the detector stays consistent for later feeds; production callers wrap
+    feed_precomputed in try/except (fail closed, logged).
+    """
+    _require_native()
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        cfg = RuntimeConfig(
+            config_path=Path("/tmp/rg-rare-guard.json"),
+            report_dir=Path("/tmp/rg-rare-guard-r"),
+            ensure_file=False,
+            hot_reload=False,
+        )
+        cfg._data.setdefault("detector", {})["rare_chars"] = {"enabled": True}
+        cfg._invalidate_hot_path_gates()
+        key = register_rare_table("ut_guard", build_from_token_bytes([b"a", b"\x80", b"b"]))
+        det = RareCharsDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0, input_batch=None))
+        det._corpus_key = key
+        det._think_end_cfg = "none"
+        det._think_end_id = None
+        det._alert_monitor = False
+        det._session.corpus_key = key
+        det._session.mark_ready()
+        det._ensure_engine_locked()
+        store = RequestGuardStore.get()
+        store.get_or_create("r")
+
+        # The historical generator shape: one req id, two tokens.
+        with pytest.raises(ValueError, match="parallel arrays"):
+            det.feed_precomputed(
+                req_ids=["r"],
+                token_ids=[0, 1],
+                top1_logprobs=[0.0, 0.0],
+                chosen_logprobs=[0.0, 0.0],
+            )
+        for bad in (
+            {"req_ids": ["r"]},
+            {"top1_logprobs": [0.0]},
+            {"chosen_logprobs": [0.0]},
+        ):
+            kw = {
+                "req_ids": ["r", "r"],
+                "token_ids": [0, 1],
+                "top1_logprobs": [0.0, 0.0],
+                "chosen_logprobs": [0.0, 0.0],
+            }
+            kw.update(bad)
+            with pytest.raises(ValueError, match="parallel arrays"):
+                det.feed_precomputed(**kw)
+
+        # The raise fired before any row allocation: no partial state.
+        assert det._row_by_req == {}
+        assert det._states == {}
+
+        # A well-formed feed still works afterwards (detector not corrupted).
+        det.feed_precomputed(
+            req_ids=["r", "r"],
+            token_ids=[0, 1],
+            top1_logprobs=[0.0, 0.0],
+            chosen_logprobs=[0.0, 0.0],
+        )
+        assert list(det._row_by_req.keys()) == ["r"]
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
 def test_incident_tier_from_result_not_reason_substring():
     """#9: monitor tier comes from which Result fired, not 'gb>' in reason text."""
     from vllm_ascend.observability.runtime_config.config import RuntimeConfig
@@ -567,30 +640,73 @@ def test_rebind_rows_clears_states():
     assert sess.states == {}
 
 
-def test_engine_key_includes_corpus_and_cfg_fingerprint():
-    """G3: corpus and rare.json fingerprints must both rebind the engine."""
-    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
-        RareCharsSession,
-        _rare_cfg_fingerprint,
-    )
+def test_engine_key_includes_corpus_and_think_end():
+    """G3 (revised): corpus and think_end are the rebind triggers.
+
+    The old rare.json content fingerprint was removed from the key: it was
+    cached once per session and never recomputed, so it could not observe a
+    runtime edit (rare.json ships with the package and is not hot-reloadable).
+    An engine rebuild always re-reads rare.json via _load_rare_algo_config(),
+    which is where algorithm edits take effect.
+    """
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import RareCharsSession
 
     det = object.__new__(RareCharsDetector)
     det._session = RareCharsSession()
     det._session.corpus_key = "served:A"
-    det._session.algo_fp = "cfg1"
     det._think_end_id = None
 
     k1 = det._engine_key_locked()
+    assert k1 == ("served:A", None)
+
     det._session.corpus_key = "served:B"
     assert det._engine_key_locked() != k1  # table change rebinds
 
     det._session.corpus_key = "served:A"
-    det._session.algo_fp = None
+    det._think_end_id = 12345
     k3 = det._engine_key_locked()
-    assert k3 == ("served:A", _rare_cfg_fingerprint(), None)  # cfg fp from rare.json
+    assert k3 == ("served:A", 12345)  # think_end change rebinds
+    assert k3 != k1
 
-    det._session.algo_fp = "cfg2"
-    assert det._engine_key_locked() != k3  # algo edit rebinds
+    # The key never consults rare.json content: no fingerprint attribute.
+    assert not hasattr(det._session, "algo_fp")
+
+
+def test_feed_interval_comes_from_packaged_rare_json():
+    """Review Major 3 (option B): the knob ships in rare.json, read at bind."""
+    _require_native()
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        cfg = RuntimeConfig(
+            config_path=Path("/tmp/rg-rare-fi.json"),
+            report_dir=Path("/tmp/rg-rare-fi-r"),
+            ensure_file=False,
+            hot_reload=False,
+        )
+        cfg._data.setdefault("detector", {})["rare_chars"] = {"enabled": True}
+        cfg._invalidate_hot_path_gates()
+        key = register_rare_table("ut_fi", build_from_token_bytes([b"a"]))
+        det = RareCharsDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0, input_batch=None))
+        det._corpus_key = key
+        det._think_end_cfg = "none"
+        det._think_end_id = None
+        det._alert_monitor = False
+        det._session.corpus_key = key
+        det._session.mark_ready()
+        det._ensure_engine_locked()
+        # The engine bind read the packaged rare.json: default 1 (per-step).
+        assert det.feed_interval == 1
+
+        det._session.feed_interval = 5
+        assert det.feed_interval == 5  # engine-bind snapshot
+        det._session.feed_interval = 0
+        assert det.feed_interval == 1  # clamped
+        det._session.feed_interval = "junk"
+        assert det.feed_interval == 1  # unparseable → default
+    finally:
+        RequestGuardStore.reset_for_tests()
 
 
 def test_warmup_builds_table_outside_feed_lock():
@@ -1150,3 +1266,47 @@ def test_manager_finish_rare_chars_uses_batched_path():
 
     mgr._rare_chars_det.finish_requests.assert_called_once_with(["a", "b"])
     mgr._rare_chars_det.finish_request.assert_not_called()
+
+
+def test_adaptive_device_scatter_matches_host_loop():
+    """Review Major 5: the device-arithmetic scatter mirrors the host loop.
+
+    The device path exists so the after-sample hook never has to read
+    ``cu_num_logits`` on the host (a stream-wide sync). This test pins its
+    arithmetic to the reference host-loop scatter on CPU tensors (the NPU
+    behavior of the ops themselves is covered by E2E).
+    """
+    import torch
+
+    from vllm_ascend.observability.runtime_guard.detector.rare_chars import (
+        _align_adaptive_on_device,
+        align_sampled_token_ids_to_logits,
+    )
+
+    rng = torch.Generator().manual_seed(7)
+    checked = 0
+    for _ in range(50):
+        num_reqs = int(torch.randint(1, 9, (1,), generator=rng))
+        slots = int(torch.randint(1, 6, (1,), generator=rng))
+        spans = torch.randint(0, slots + 2, (num_reqs,), generator=rng)
+        cu = torch.zeros(num_reqs + 1, dtype=torch.int64)
+        cu[1:] = torch.cumsum(spans, 0)
+        total = int(cu[-1])
+        if total == 0:
+            continue
+        ids = torch.randint(0, 100, (num_reqs, slots), dtype=torch.int64, generator=rng)
+        # Reference: the host-loop branch of the public align. Random spans
+        # can coincide with the fixed-slot / per-request layouts (e.g. total
+        # == num_reqs); those iterations exercise other branches — skip them.
+        got_ref = align_sampled_token_ids_to_logits(ids, total, cu_num_logits=cu.tolist())
+        assert got_ref is not None
+        flat_ref, slots_ref, cu_ref = got_ref
+        if slots_ref != 0:
+            continue
+        assert list(cu_ref) == cu.tolist()
+        # New: the device-arithmetic scatter (same tensor inputs).
+        flat_dev = _align_adaptive_on_device(ids, num_reqs, slots, total, cu)
+        assert flat_dev is not None
+        assert torch.equal(flat_dev, flat_ref)
+        checked += 1
+    assert checked >= 20

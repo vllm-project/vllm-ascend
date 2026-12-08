@@ -28,8 +28,12 @@ the upstream repository, not this tree.
 Frozen artifacts and SHA-256 (enforced by
 tests/ut/runtime_guard/test_rare_artifacts_hashes.py):
   tables/rare_gb.npz  a8a3e40fe7ba9764292c71c9099cab207f488741ad226ce30864a3408f7af018
-  rare.json           a7e3a3a7060e5713d0a9e132d809939ad861687f30555d0f104ee45073088222
+  rare.json           5bc176f8dd7149b298431672c6ca99879f752dc3572d26a324a1bb9b7b49d18f
   rare_feed_native.c  c85a5bb29be6b3e83b3247f398e45064f835aafa89c8d9175a7b66be52045320
+
+rare.json note: the hash was regenerated when ``feed_interval`` moved from
+runtime_config into the packaged config (review Major 3, option B); the
+rules/thresholds/model are unchanged.
 """
 
 from __future__ import annotations

@@ -790,3 +790,75 @@ def test_p10_inline_error_surfaces_at_drain():
         assert proc._pending_merged_bus_dump_jobs == []
     finally:
         worker.stop()
+
+
+def test_wave_head_recovers_undrained_inline_result():
+    """Review Major 4: an undrained src-inline result is recovered, not lost.
+
+    Residual state: ``_merged_bus_inflight`` already False (an interleaved
+    drain flipped it off) while ``_bus_inline_result`` and the previous
+    wave's armed dump jobs were never applied. The wave head must surface
+    the outcome and refund the stale arms instead of silently clearing them.
+    """
+    from vllm_ascend.observability.runtime_guard.bus_worker import MergedBusResult
+
+    cfg = MagicMock()
+    cfg.hot_reload_enabled = False
+    cfg.build_config_sync_payload = None
+
+    proc = SimpleNamespace(
+        runner=SimpleNamespace(),
+        runtime_config=cfg,
+        _kv_dump_jobs=[],
+        _deferred_kv_dump_jobs=[],
+        _apply_config_cascade=MagicMock(),
+        needs_sample_hooks=lambda: False,
+        needs_sample_phase_hooks=lambda: False,
+        _bus_wave_seq=0,
+        _merged_bus_warn_ts=0.0,
+        _refund_dropped_dump_arms=MagicMock(),
+        _drop_pending_dump_jobs=MagicMock(),
+    )
+    worker = attach_bus_worker(proc)
+    try:
+        # The residual state the review flagged: inflight already False, but
+        # the src-inline result and the previous wave's armed jobs survive.
+        proc._bus_inline_result = MergedBusResult(error=RuntimeError("collective boom"))
+        proc._merged_bus_inflight = False
+        proc._pending_merged_bus_dump_jobs = [{"arm": "stale"}]
+        proc._pending_merged_bus_can_dump = True
+        proc._pending_merged_bus_is_first = True
+        proc._pending_prev_needs_sample_hooks = True
+
+        group = MagicMock()
+        group.world_size = 2
+        group.is_first_rank = False
+        group.rank_in_group = 1
+
+        with (
+            patch(
+                "vllm_ascend.observability.runtime_guard.processor_bus.should_dump_kv_on_rank",
+                return_value=False,
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src",
+                return_value=[False, False],
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_when_due",
+                return_value=None,
+            ),
+        ):
+            assert proc._wave_head_merged_bus(group) is False
+
+        # The stale arms were refunded (not silently overwritten).
+        proc._refund_dropped_dump_arms.assert_called_once()
+        refunded_jobs = proc._refund_dropped_dump_arms.call_args[0][0]
+        assert refunded_jobs == [{"arm": "stale"}]
+        # The stale result is gone; the new wave started clean (submit path:
+        # async, so no new inline result).
+        assert proc._bus_inline_result is None
+        assert proc._merged_bus_inflight is True  # new async wave in flight
+        assert proc._pending_merged_bus_dump_jobs == []
+    finally:
+        worker.stop()

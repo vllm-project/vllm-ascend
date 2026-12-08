@@ -69,6 +69,109 @@ class _RareFeedBuffer:
 _RARE_FEED_BUF_INIT_LOCK = threading.Lock()
 
 
+# ---- Review Major 7: pooled pinned host staging for the D2H --------------
+#
+# A pinned allocation (cudaHostAlloc / aclrtMallocHost family) is an OS-level
+# page-lock operation — tens of µs to ms — and page-locked pages cannot be
+# moved, so size churn on a long-running server fragments host memory. The
+# pool hands out exact-shape views of power-of-two bucketed base buffers
+# (LIFO reuse) bounded by a total-bytes cap; over-cap acquires and hosts
+# where pinning raises fall back to one-shot allocation, so correctness never
+# depends on the pool. Reuse is safe by construction: _copy_rare_batch_to_host
+# synchronizes the copy event before the values are read, and buffers are
+# only given back after the owning feed job has consumed them synchronously
+# (the native feed copies what it needs during the call).
+_RARE_PIN_POOL_MAX_BYTES = 64 << 20
+_RARE_PIN_POOL_MIN_BUCKET = 8
+_RARE_PIN_POOL_INIT_LOCK = threading.Lock()
+
+
+def _rare_bucket(rows: int) -> int:
+    b = _RARE_PIN_POOL_MIN_BUCKET
+    while b < rows:
+        b <<= 1
+    return b
+
+
+class _RarePinnedPool:
+    """Pinned-host buffer pool keyed by (bucket rows, cols, dtype).
+
+    ``cols=0`` marks a 1-D buffer. ``take`` returns an exact-shape view;
+    ``give`` returns the underlying base to the free list. Bases checked out
+    are exclusive (popped from the free list), and views are registered so
+    ``give`` can recover the base. Counters ``reused`` / ``allocated`` /
+    ``bytes_live`` observe the pool for tests and logs.
+    """
+
+    def __init__(self, max_bytes: int = _RARE_PIN_POOL_MAX_BYTES) -> None:
+        self._lock = threading.Lock()
+        self._free: dict[tuple, list] = {}
+        self._out: dict[int, Any] = {}
+        self._live = 0
+        self.max_bytes = int(max_bytes)
+        self.reused = 0
+        self.allocated = 0
+
+    @property
+    def bytes_live(self) -> int:
+        with self._lock:
+            return int(self._live)
+
+    def _alloc(self, bucket: int, cols: int, dtype) -> Any | None:
+        import torch
+
+        nbytes = bucket * max(1, cols) * torch.empty((), dtype=dtype).element_size()
+        if self._live + nbytes > self.max_bytes:
+            return None  # over cap: caller falls back to one-shot
+        try:
+            shape = (bucket,) if cols <= 0 else (bucket, cols)
+            base = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        except Exception:
+            # Hosts without a usable pinning path (e.g. CPU-only UT hosts with
+            # unregistered accelerator hooks): one-shot unpinned staging.
+            return None
+        with self._lock:
+            self._live += nbytes
+            self.allocated += 1
+        return base
+
+    def take(self, rows: int, cols: int, dtype) -> Any:
+        """An exact-shape (rows, cols[cols=0 → 1-D]) staging tensor view."""
+        import torch
+
+        rows = int(rows)
+        bucket = _rare_bucket(rows)
+        key = (bucket, int(cols), dtype)
+        base = None
+        with self._lock:
+            free = self._free.get(key)
+            if free:
+                base = free.pop()
+                self.reused += 1
+        if base is None:
+            base = self._alloc(bucket, int(cols), dtype)
+        if base is None:
+            shape = (rows,) if cols <= 0 else (rows, int(cols))
+            return torch.empty(shape, dtype=dtype, device="cpu")
+        view = base[:rows]
+        with self._lock:
+            self._out[id(view)] = base
+        return view
+
+    def give(self, view: Any) -> None:
+        """Return a ``take``-issued view's base to the free list."""
+        if view is None:
+            return
+        with self._lock:
+            base = self._out.pop(id(view), None)
+        if base is None:
+            return  # one-shot fallback buffer: let refcount free it
+        bucket = _rare_bucket(int(view.shape[0]))
+        key = (bucket, int(view.shape[1]) if view.dim() == 2 else 0, view.dtype)
+        with self._lock:
+            self._free.setdefault(key, []).append(base)
+
+
 class RuntimeGuardRareMixin:
     """Guard-side rare_chars stash → Triton collect → async D2H feed."""
 
@@ -347,7 +450,14 @@ class RuntimeGuardRareMixin:
         return pending
 
     def _copy_rare_batch_to_host(self, batch: Any) -> tuple[Any, Any] | None:
-        """Wait for collect, then D2H pairs (+ optional aligned token ids)."""
+        """Wait for collect, then D2H pairs (+ optional aligned token ids).
+
+        Review Major 7: the two pinned staging buffers come from the pool
+        instead of a fresh pin per step. Review Major 5: a device-tensor
+        ``cu_num_logits`` is converted to a host list HERE — after
+        ``ready_event.synchronize()``, off the engine thread — rather than
+        synchronizing the stream on the after-sample path.
+        """
         import torch
         from vllm.v1.worker.gpu.async_utils import stream as copy_stream_ctx
 
@@ -356,15 +466,36 @@ class RuntimeGuardRareMixin:
         ready_event = batch.ready_event
         if ready_event is not None:
             ready_event.synchronize()
+        # Major 5: worker-side cu conversion (the engine stashed the device
+        # tensor; the producing kernels are complete once the event is set).
+        cu = getattr(batch, "cu_num_logits", None)
+        if isinstance(cu, torch.Tensor):
+            try:
+                cu_h = cu.detach()
+                if cu_h.device.type != "cpu":
+                    cu_h = cu_h.cpu()
+                batch.cu_num_logits = [int(x) for x in cu_h.reshape(-1).tolist()]
+            except Exception:
+                logger.exception("[runtime_guard: rare_chars] cu_num_logits D2H failed")
+                batch.cu_num_logits = None
         if packed is None:
             return None
         runner = self.runner
         copy_stream = getattr(runner, "output_copy_stream", None)
         main_stream = getattr(runner, "main_stream", None)
-        cpu = torch.empty(packed.shape, dtype=torch.float32, device="cpu", pin_memory=True)
+        pool = self._rare_pin_pool()
+        shape = tuple(packed.shape)
+        if len(shape) == 2 and int(shape[1]) > 0:
+            cpu = pool.take(int(shape[0]), int(shape[1]), torch.float32)
+        else:  # pragma: no cover - contract is [rows, 2]
+            cpu = torch.empty(shape, dtype=torch.float32, device="cpu")
         cpu_tok = None
         if isinstance(token_ids, torch.Tensor):
-            cpu_tok = torch.empty(token_ids.shape, dtype=torch.int64, device="cpu", pin_memory=True)
+            tok_shape = tuple(token_ids.shape)
+            if len(tok_shape) == 1:
+                cpu_tok = pool.take(int(tok_shape[0]), 0, torch.int64)
+            else:  # pragma: no cover - stash keeps the aligned 1-D ids
+                cpu_tok = torch.empty(tok_shape, dtype=torch.int64, device="cpu")
         if copy_stream is None or main_stream is None:
             cpu.copy_(packed)
             if cpu_tok is not None:
@@ -434,11 +565,20 @@ class RuntimeGuardRareMixin:
                 slots_per_req=slots_per_req,
                 cu_num_logits=cu_num_logits,
             ) -> None:
+                # Major 7: pooled staging views to give back in the finally.
+                host_bufs: list = []
                 try:
                     copied = self._copy_rare_batch_to_host(rare_batch)
+                    # Major 5: a device-tensor cu was converted in place on
+                    # the batch (worker side); prefer the converted value.
+                    cu_num_logits = getattr(rare_batch, "cu_num_logits", cu_num_logits)
                     del rare_batch
                     if copied is not None and n_req > 0:
                         cpu, cpu_tok = copied
+                        if cpu is not None:
+                            host_bufs.append(cpu)
+                        if cpu_tok is not None:
+                            host_bufs.append(cpu_tok)
                         self._pack_and_feed_rare(
                             cpu,
                             sampled,
@@ -451,11 +591,25 @@ class RuntimeGuardRareMixin:
                 except Exception:
                     logger.exception("[runtime_guard: rare_chars] async feed finish failed")
                 finally:
+                    self._rare_release_host_bufs(host_bufs)
                     if pinned_ids:
                         RequestGuardStore.get().finish_rare_feed_jobs(pinned_ids)
                     # Idle servers: last pin drop must still flush finish/look-ahead.
                     with contextlib.suppress(Exception):
                         self._reap_finished_requests()
+
+            # Review Major 8: if stop() drains this job before the worker runs
+            # it, its finally never executes — the pins would sit until the
+            # max_deferred_waves force-clear backstop. The drop callback
+            # finishes the pins and notes the stream gap instead.
+            def _drop_late_feed(pinned_ids=pinned, req_ids=req_ids) -> None:
+                if pinned_ids:
+                    with contextlib.suppress(Exception):
+                        RequestGuardStore.get().finish_rare_feed_jobs(pinned_ids)
+                with contextlib.suppress(Exception):
+                    self._note_rare_stream_gap(req_ids)
+
+            _finish_feed.rare_drop = _drop_late_feed  # type: ignore[attr-defined]
 
             from vllm_ascend.observability.runtime_guard.rare_logprob_feed import (
                 get_rare_logprob_feed_queue,
@@ -487,13 +641,21 @@ class RuntimeGuardRareMixin:
             self._note_rare_stream_gap(req_ids)
             logger.exception("[runtime_guard: rare_chars] feed submit failed")
 
-    # ---- P11: feed coalescing (detector.rare_chars.feed_interval) --------
+    # ---- P11: feed coalescing (rare.json feed_interval via the detector) --
 
     def _rare_feed_interval(self) -> int:
-        """``detector.rare_chars.feed_interval`` clamped to >= 1 (default 1)."""
+        """Packaged rare.json ``feed_interval`` via the detector, clamped >= 1.
+
+        Review Major 3 (option B): the knob moved out of runtime_config —
+        read it from the detector's engine-bind snapshot instead. Absent,
+        unparseable, or detector-less states all fall back to 1 (per-step
+        feed), the previous default.
+        """
         try:
-            raw = self.runtime_config.detector_get("rare_chars", "feed_interval", 1)
-            return max(1, int(raw))
+            detector = (self.detectors or {}).get("rare_chars")
+            if detector is None:
+                return 1
+            return max(1, int(getattr(detector, "feed_interval", 1)))
         except Exception:
             return 1
 
@@ -516,6 +678,27 @@ class RuntimeGuardRareMixin:
             state.entries = []
             state.req_ids = set()
             return entries
+
+    def _rare_pin_pool(self) -> _RarePinnedPool:
+        """Per-instance pinned staging pool, created lazily (bare harnesses)."""
+        pool = getattr(self, "_rare_pinned_pool", None)
+        if pool is None:
+            with _RARE_PIN_POOL_INIT_LOCK:
+                pool = getattr(self, "_rare_pinned_pool", None)
+                if pool is None:
+                    pool = _RarePinnedPool()
+                    self._rare_pinned_pool = pool  # type: ignore[attr-defined]
+        return pool
+
+    def _rare_release_host_bufs(self, bufs: list) -> None:
+        """Return pooled staging views; never raises into a job's finally."""
+        pool = None
+        with contextlib.suppress(Exception):
+            pool = self._rare_pin_pool()
+        for buf in bufs:
+            if buf is not None:
+                with contextlib.suppress(Exception):
+                    pool.give(buf)
 
     def _rare_feed_buffer_wave(
         self,
@@ -594,6 +777,8 @@ class RuntimeGuardRareMixin:
 
         def _finish_feed_coalesced(entries=entries) -> None:
             arrays = []
+            # Major 7: pooled staging views to give back in the finally.
+            host_bufs: list = []
             try:
                 for entry in entries:
                     try:
@@ -601,10 +786,17 @@ class RuntimeGuardRareMixin:
                     except Exception:
                         logger.exception("[runtime_guard: rare_chars] coalesced D2H failed")
                         copied = None
+                    # Major 5: a device-tensor cu was converted in place on
+                    # the batch (worker side); refresh the entry's value.
+                    entry.cu_num_logits = getattr(entry.batch, "cu_num_logits", entry.cu_num_logits)
                     entry.batch = None
                     if copied is None or entry.n_req <= 0:
                         continue
                     cpu, cpu_tok = copied
+                    if cpu is not None:
+                        host_bufs.append(cpu)
+                    if cpu_tok is not None:
+                        host_bufs.append(cpu_tok)
                     try:
                         arrays.append(
                             self._build_rare_feed_arrays(
@@ -623,6 +815,7 @@ class RuntimeGuardRareMixin:
             except Exception:
                 logger.exception("[runtime_guard: rare_chars] coalesced feed failed")
             finally:
+                self._rare_release_host_bufs(host_bufs)
                 store = RequestGuardStore.get()
                 for entry in entries:
                     if entry.pinned_ids:
@@ -632,6 +825,21 @@ class RuntimeGuardRareMixin:
                 # Idle servers: last pin drop must still flush finish/look-ahead.
                 with contextlib.suppress(Exception):
                     self._reap_finished_requests()
+
+        # Review Major 8: stop() may drain this job before the worker runs it;
+        # the drop callback releases the pins and notes the stream gaps.
+        def _drop_coalesced(entries=entries) -> None:
+            store = RequestGuardStore.get()
+            for entry in entries:
+                if entry.pinned_ids:
+                    with contextlib.suppress(Exception):
+                        store.finish_rare_feed_jobs(entry.pinned_ids)
+                with contextlib.suppress(Exception):
+                    self._note_rare_stream_gap(entry.req_ids)
+                entry.batch = None
+                entry.sampled = None
+
+        _finish_feed_coalesced.rare_drop = _drop_coalesced  # type: ignore[attr-defined]
 
         return _finish_feed_coalesced
 

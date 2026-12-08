@@ -148,10 +148,15 @@ def run_corpus() -> dict[str, list[dict]]:
 
             n = len(rest)
             if n:
+                # Parallel arrays: one req_ids entry per token (duplicates are
+                # the MTP contract). The previous single-id form silently
+                # truncated to the first token via feed_precomputed's old
+                # n = min(...) shaping, freezing a false-negative baseline
+                # (review Critical 1): only finish_flush ever fired online.
                 fired += [
                     _incident_snapshot(a)
                     for a in det.feed_precomputed(
-                        req_ids=[req],
+                        req_ids=[req] * n,
                         token_ids=rest,
                         top1_logprobs=[TOP1_LP] * n,
                         chosen_logprobs=[CHOSEN_LP] * n,

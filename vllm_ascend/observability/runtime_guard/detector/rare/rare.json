@@ -1,12 +1,13 @@
 {
  "name": "rare",
  "label": "rare_chars",
- "note": "rare_chars: two tiers in one pass. Rules without \"tier\" form the strict tier (per-corpus false-positive-rate target ~0.1%); \"tier\": \"monitor\" rules are added for the monitoring tier (~0.5%). Fixed rules + one learned-score (gb) rule per tier. gb scores gated tokens only (fs < 0.05 or bad_utf8); look-ahead by one token so alerts fire on the token after the trigger. lp1/lpc are log10 of top-1 / chosen probability; gap = lp1 - lpc. Uses ref=cats (no frequency reference tables).",
+ "note": "rare_chars: two tiers in one pass. Rules without \"tier\" form the strict tier (per-corpus false-positive-rate target ~0.1%); \"tier\": \"monitor\" rules are added for the monitoring tier (~0.5%). Fixed rules + one learned-score (gb) rule per tier. gb scores gated tokens only (fs < 0.05 or bad_utf8); look-ahead by one token so alerts fire on the token after the trigger. lp1/lpc are log10 of top-1 / chosen probability; gap = lp1 - lpc. Uses ref=cats (no frequency reference tables). feed_interval (default 1 = per-step feed) batches N waves into one feed job: larger N trades up to N-1 waves of detection latency for less feed-thread CPU contention (read at engine bind, not hot-reloadable).",
  "gb": "rare_gb.npz",
  "gate": "fs",
  "ref": "cats",
  "think_end": "auto",
  "alert_monitor": false,
+ "feed_interval": 1,
  "rules": [
   {"and": [{"f": "lpc", "lt": -4.0}, {"f": "fs", "lt": 0.002}, {"f": "caseless_after_latin"}]},
   {"and": [{"f": "bad_utf8"}]},

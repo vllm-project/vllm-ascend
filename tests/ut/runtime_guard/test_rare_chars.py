@@ -85,8 +85,9 @@ def test_catalog_includes_rare_chars_defaults():
 
     assert "rare_chars" in DETECTOR_SECTIONS
     sec = _DEFAULTS["detector"]["rare_chars"]
-    # P11: feed_interval (1 = per-step feed) joins the defaults.
-    assert sec == {"enabled": False, "feed_interval": 1}
+    # Review Major 3 (option B): feed_interval moved to packaged rare.json —
+    # the runtime_config section is exactly the master switch again.
+    assert sec == {"enabled": False}
 
 
 def test_narrow_collect_formula_matches_log_softmax():

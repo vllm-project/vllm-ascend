@@ -369,11 +369,13 @@ class RequestGuardStore:
         self.max_deferred_waves = MAX_DEFERRED_REAP_WAVES
         self._reaped_ring: deque[str] = deque()
         self._reaped_set: set[str] = set()
-        # Ids whose rare pins were force-dropped past ``max_deferred_waves``.
-        # Unlike the bounded reaped ring this never expires: a late FeedQueue
-        # job for a force-cleared request must be rejected even after the id
-        # was evicted from the ring (S2). Cleared on same-id new request.
-        self._force_cleared: set[str] = set()
+        # Review Major 6: force-cleared ids are NOT tracked in an unbounded
+        # tombstone set. The per-request ``rare_feed_force_cleared`` flag
+        # rejects late feeds while the request is alive, and the state-None
+        # check in accept_rare_feed / add_rare_feed_jobs rejects them after
+        # clear (S2) even once the bounded reaped ring evicts the id. This
+        # counter only observes how often force-clear fires.
+        self.force_cleared_total: int = 0
         # B1: replaces the dead store-side sample-wave FIFO — the processor
         # injects WaveTracker.pending so reap waits for async output drains.
         self._drain_probe: Callable[[str], bool] | None = None
@@ -396,7 +398,6 @@ class RequestGuardStore:
         next eviction of that duplicate would un-mark a still-tracked id (G9).
         """
         self._reaped_set.discard(rid)
-        self._force_cleared.discard(rid)
         with contextlib.suppress(ValueError):
             self._reaped_ring.remove(rid)
 
@@ -534,13 +535,14 @@ class RequestGuardStore:
                 if not raw:
                     continue
                 rid = str(raw)
-                if rid in self._reaped_set or rid in self._force_cleared:
+                if rid in self._reaped_set:
                     continue
                 state = self._by_req.get(rid)
                 if state is None:
                     # Unknown late pin (S2): never seen live and not finished.
                     # Creating state here would orphan it — ``list_reapable``
-                    # only scans ``_finished``.
+                    # only scans ``_finished``. This also rejects late pins for
+                    # already-cleared ids after the reaped ring evicted them.
                     continue
                 if state.rare_feed_force_cleared:
                     continue
@@ -554,13 +556,15 @@ class RequestGuardStore:
         id at feed time is a late job for an already-cleared request — possibly
         evicted from the bounded reaped ring. Rejecting it keeps the detector
         from allocating a row that ``list_reapable`` will never free.
-        Reaped / force-cleared ids are likewise rejected.
+        Reaped ids are likewise rejected, and force-cleared-but-alive requests
+        via the per-request ``rare_feed_force_cleared`` flag — no unbounded
+        tombstone set is needed (review Major 6).
         """
         if not req_id:
             return False
         rid = str(req_id)
         with self._lock:
-            if rid in self._reaped_set or rid in self._force_cleared:
+            if rid in self._reaped_set:
                 return False
             state = self._by_req.get(rid)
             if state is None:
@@ -642,9 +646,13 @@ class RequestGuardStore:
                 )
             state.rare_feed_jobs = 0
             state.rare_feed_force_cleared = True
-            # Remember past the ring: this request still has a queued FeedQueue
-            # job that must be rejected whenever it finally runs (S2).
-            self._force_cleared.add(state.req_id)
+            # The flag rejects this request's queued FeedQueue job while the
+            # request is alive; after clear, the state-None check in
+            # accept_rare_feed / add_rare_feed_jobs (S2) keeps rejecting it
+            # even once the bounded reaped ring evicts the id — no unbounded
+            # tombstone set is needed (review Major 6). The counter is the
+            # observable metric for how often this backstop fires.
+            self.force_cleared_total += 1
         if state.cpu_jobs > 0 or state.dump_jobs > 0:
             if int(current_wave) - mark < int(self.max_deferred_waves):
                 return False

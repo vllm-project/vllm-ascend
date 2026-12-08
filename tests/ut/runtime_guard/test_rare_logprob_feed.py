@@ -197,7 +197,7 @@ def test_per_step_rare_batch_survives_overlapping_sample():
         RequestGuardStore.reset_for_tests()
 
 
-# ---- P11: feed coalescing (detector.rare_chars.feed_interval) ------------
+# ---- P11: feed coalescing (rare.json feed_interval via the detector) ------
 
 
 def _coalesce_proc(interval: int):
@@ -212,12 +212,12 @@ def _coalesce_proc(interval: int):
         return []
 
     detector.feed_precomputed.side_effect = _feed
+    # Review Major 3 (option B): the interval now comes from the detector's
+    # engine-bind snapshot (packaged rare.json), not runtime_config.
+    detector.feed_interval = interval
     p.detectors = MagicMock()
     p.detectors.get.return_value = detector
     p.runtime_config = MagicMock()
-    p.runtime_config.detector_get.side_effect = (
-        lambda section, key, default=None: interval if key == "feed_interval" else default
-    )
     p.wave_tracker = SimpleNamespace(current_wave=lambda: 1, discard_many=lambda *_: None)
     p._handle_alert = MagicMock()
     p._reap_finished_requests = lambda: None  # type: ignore[method-assign]
@@ -261,13 +261,15 @@ def _submit_wave(p, req_ids: list[str]) -> None:
 def test_feed_interval_reads_and_clamps():
     p, _, _ = _coalesce_proc(4)
     assert p._rare_feed_interval() == 4
-    p.runtime_config = MagicMock()
-    p.runtime_config.detector_get.side_effect = lambda s, k, d=None: 0
+    detector = p.detectors.get.return_value
+    detector.feed_interval = 0
     assert p._rare_feed_interval() == 1  # clamped
-    p.runtime_config.detector_get.side_effect = lambda s, k, d=None: "junk"
+    detector.feed_interval = "junk"
     assert p._rare_feed_interval() == 1  # parse failure → default
-    p.runtime_config.detector_get.side_effect = lambda s, k, d=None: d
+    detector.feed_interval = None
     assert p._rare_feed_interval() == 1  # absent → default
+    p.detectors.get.return_value = None
+    assert p._rare_feed_interval() == 1  # no detector → default
 
 
 def test_feed_interval_batches_four_waves_into_one_feed(monkeypatch):
@@ -464,3 +466,123 @@ def test_reap_terminal_flush_runs_on_cpu_queue_not_engine_thread():
             queue.stop()
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+# ---- Review Major 7 / 8: pooled pinned staging + stop-drop pin release -----
+
+
+def test_rare_pinned_pool_reuses_and_falls_back():
+    """M7: power-of-two buckets reuse bases; over-cap takes are one-shot."""
+    import torch
+
+    from vllm_ascend.observability.runtime_guard.processor_rare import _RarePinnedPool
+
+    pool = _RarePinnedPool(max_bytes=1 << 20)
+    a = pool.take(5, 2, torch.float32)
+    assert tuple(a.shape) == (5, 2)
+    assert a.dtype == torch.float32
+    a[:] = 7.0
+    pool.give(a)
+    b = pool.take(6, 2, torch.float32)  # same bucket (8), different rows
+    assert tuple(b.shape) == (6, 2)
+    # Reuse: same underlying storage, one allocation for both takes.
+    assert b.data_ptr() == a.data_ptr()
+    assert pool.allocated == 1
+    assert pool.reused == 1
+    pool.give(b)
+
+    c = pool.take(4, 0, torch.int64)  # 1-D int64 bucket
+    assert tuple(c.shape) == (4,)
+    assert c.dtype == torch.int64
+    assert pool.allocated == 2
+    pool.give(c)
+
+    # Over the cap: one-shot fallback (works, unregistered, give is a no-op).
+    tiny = _RarePinnedPool(max_bytes=64)
+    t = tiny.take(64, 2, torch.float32)  # 512 bytes > 64 cap
+    assert tuple(t.shape) == (64, 2)
+    assert tiny.allocated == 0
+    tiny.give(t)  # must not raise
+
+
+def test_stop_drains_job_and_releases_pins():
+    """M8: a job drained by stop() runs its rare_drop instead of leaking pins."""
+    import time
+
+    RequestGuardStore.reset_for_tests()
+    shutdown_rare_logprob_feed_queue()
+    try:
+        store = RequestGuardStore.get()
+        store.get_or_create("r")
+        store.add_rare_feed_jobs(["r"])
+        assert store.get_state("r").rare_feed_jobs == 1
+
+        q = get_rare_logprob_feed_queue()
+        gate = threading.Event()
+        blocker_started = threading.Event()
+        seen: list[str] = []
+
+        def blocker():
+            blocker_started.set()
+            gate.wait(timeout=10)
+
+        def queued_job():
+            seen.append("ran")
+
+        def drop():
+            seen.append("dropped")
+            store.finish_rare_feed_jobs(["r"])
+
+        assert q.submit(blocker) is True
+        deadline = time.monotonic() + 5
+        while q._q.qsize() > 0 or not blocker_started.is_set():
+            assert time.monotonic() < deadline, "worker did not pick the blocker"
+            time.sleep(0.01)
+        queued_job.rare_drop = drop
+        assert q.submit(queued_job) is True
+        assert q._q.qsize() == 1  # parked behind the blocker
+
+        # Release the blocker shortly into stop()'s join window so the worker
+        # exits promptly; the drained job must never run.
+        timer = threading.Timer(0.3, gate.set)
+        timer.start()
+        q.stop()
+        timer.join()
+        gate.set()
+
+        assert seen == ["dropped"]
+        assert store.get_state("r").rare_feed_jobs == 0  # pins not leaked
+    finally:
+        shutdown_rare_logprob_feed_queue()
+        RequestGuardStore.reset_for_tests()
+
+
+def test_copy_rare_batch_converts_cu_and_pools_staging():
+    """M5+M7: worker-side cu conversion + pooled staging round-trip."""
+    import torch
+
+    p = object.__new__(RuntimeGuardProcessor)
+    p.runner = SimpleNamespace()
+    ev = MagicMock()
+    packed = torch.randn(3, 2)
+    tok = torch.tensor([5, 6, 7], dtype=torch.int64)
+    batch = SimpleNamespace(
+        device_logprobs=packed,
+        ready_event=ev,
+        device_token_ids=tok,
+        cu_num_logits=torch.tensor([0, 1, 3, 3], dtype=torch.int64),
+    )
+    out = p._copy_rare_batch_to_host(batch)
+    assert out is not None
+    cpu, cpu_tok = out
+    assert torch.allclose(cpu, packed)
+    assert list(cpu_tok.tolist()) == [5, 6, 7]
+    ev.synchronize.assert_called()
+    # M5: the cu tensor became a host list on the worker side.
+    assert batch.cu_num_logits == [0, 1, 3, 3]
+    # M7: the staging views came from the pool and can be given back.
+    pool = p._rare_pin_pool()
+    pool.give(cpu)
+    pool.give(cpu_tok)
+    nxt = pool.take(3, 2, torch.float32)
+    assert nxt.data_ptr() == cpu.data_ptr()

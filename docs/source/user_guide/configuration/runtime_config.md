@@ -126,8 +126,11 @@ Deferred alert-batch queue cap is a fixed internal constant, not a JSON field.
 | `enabled` | bool | `false` | Alert on visible garbled / foreign-script / illegal UTF-8 |
 
 Algorithm knobs live in packaged ``detector/rare/rare.json`` (not runtime_config):
-``think_end`` (default ``auto``, resolved from the served tokenizer) and
-``alert_monitor`` (default ``false`` = strict-tier alerts only). The
+``think_end`` (default ``auto``, resolved from the served tokenizer),
+``alert_monitor`` (default ``false`` = strict-tier alerts only), and
+``feed_interval`` (default ``1`` = per-step feed; larger N batches N waves into
+one feed job, trading up to N−1 waves of detection latency for less feed-thread
+CPU contention; read at engine bind, not hot-reloadable). The
 per-tokenizer rare table is always built at model warmup from the served
 tokenizer; the shared GB model (`rare_gb.npz`) ships with the package.
 
