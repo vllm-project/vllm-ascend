@@ -2726,6 +2726,20 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
                         param = params_dict[name]
                         weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                        # ModelSlim engram wkv stores 32x32 block scales
+                        # ([N/32, K/32]); expand to the per-output-row layout
+                        # expected by the MXFP8 linear weight_scale param.
+                        if (
+                            "engram.wkv.weight_scale" in name
+                            and loaded_weight.dim() == 2
+                            and param.dim() == 2
+                            and loaded_weight.shape[0] != param.shape[0]
+                            and loaded_weight.shape[0] > 0
+                            and param.shape[0] % loaded_weight.shape[0] == 0
+                        ):
+                            loaded_weight = loaded_weight.repeat_interleave(
+                                param.shape[0] // loaded_weight.shape[0], dim=0
+                            )
                         weight_loader(param, loaded_weight)
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
