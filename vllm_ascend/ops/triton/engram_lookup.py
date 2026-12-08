@@ -822,14 +822,30 @@ def _gather_adaptive_mapped_rows(
 
 
 def gather_flash_engram_rows(
-    hashes, weight_ptrs, scale_ptrs, head_start, head_end, vocab_start, vocab_end, *, width, chunk_rows, contiguous_bf16
+    hashes,
+    weight_ptrs,
+    scale_ptrs,
+    head_start,
+    head_end,
+    vocab_start,
+    vocab_end,
+    *,
+    width,
+    chunk_rows,
+    contiguous_bf16,
+    out=None,
 ):
-    """Gather FP32 rows from HY4 host mappings, optionally applying one BF16 scale per FP8 row."""
+    """Gather FP32 rows from HY4 host mappings into an optional graph buffer."""
     from vllm_ascend.device.device_config import is_950
     from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
     tokens, local_heads = hashes.size(0), head_end - head_start
-    output = torch.empty((tokens, local_heads, width), dtype=torch.float32, device=hashes.device)
+    shape = (tokens, local_heads, width)
+    if out is None:
+        out = torch.empty(shape, dtype=torch.float32, device=hashes.device)
+    elif out.shape != shape or out.dtype != torch.float32 or out.device != hashes.device or not out.is_contiguous():
+        raise ValueError("HY4 mapped Engram output must be a contiguous FP32 tensor on the hash device")
+    output = out
     if output.numel():
         init_device_properties_triton()
         # Mapped gather kernels address adjacent hash columns with unit stride.

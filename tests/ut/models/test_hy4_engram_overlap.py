@@ -235,3 +235,27 @@ def test_join_failure_clears_ticket_and_does_not_repeat_upload():
         state._finish_engram_rows(upload=True)
     assert state._engram_pending_rows is None
     state._finish_engram_rows(upload=True)
+
+
+@pytest.mark.parametrize("mapped", [(True, True), (True, False), (False, False)])
+def test_prepare_engram_rows_uses_uva_only_when_every_layer_is_mapped(mapped):
+    calls = []
+    prepare = load_definition(
+        "model_state.py",
+        "_prepare_engram_rows",
+        {
+            "logger": SimpleNamespace(info_once=lambda *_: None),
+            "try_prepare_engram_rows": lambda *_, **__: calls.append("cpu") or True,
+        },
+        True,
+    )
+    embeddings = tuple(
+        SimpleNamespace(
+            has_decode_bf16_mapping=enabled,
+            prefetch_rows=lambda hashes, *, out: calls.append((hashes, out)),
+        )
+        for enabled in mapped
+    )
+    state = SimpleNamespace(_engram_embeddings=embeddings, _decode_optimizations=True)
+    prepare(state, ("hash0", "hash1"), ("out0", "out1"))
+    assert calls == ([("hash0", "out0"), ("hash1", "out1")] if all(mapped) else ["cpu"])

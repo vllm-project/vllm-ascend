@@ -1,0 +1,4 @@
+pr: 32
+entries:
+  - category: performance
+    text: HY4 Flash dedicated Decode on Ascend 950 can opt into direct reads of CPU-offloaded BF16 Engram weights with `enable_decode_engram_uva` in additional config. The option is disabled by default.

@@ -27,6 +27,7 @@ from vllm.models.hy_v4_flash.nvidia.engram import FlashNgramHashState as Upstrea
 from vllm.models.hy_v4_flash.nvidia.engram import head_range
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 
 from .attention_metadata import get_flash_attention_metadata
@@ -419,7 +420,9 @@ class PageableEngramBuffer:
 
 
 class FlashEmbedding(nn.Module):
-    def __init__(self, sizes, dim, dtype, cpu_offload, dp_shared_memory=False, *, map_host_weight=False):
+    def __init__(
+        self, sizes, dim, dtype, cpu_offload, dp_shared_memory=False, *, map_host_weight=False, map_decode_bf16=False
+    ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.head_start, self.head_end = head_range(sizes, self.tp_size, get_tensor_model_parallel_rank())
@@ -432,6 +435,7 @@ class FlashEmbedding(nn.Module):
         self._shared_group = None
         self._host_buffers = {}
         self.map_host_weight = map_host_weight
+        self.map_decode_bf16 = map_decode_bf16
         if dp_shared_memory:
             if not cpu_offload:
                 raise ValueError("Flash Engram dp_shared_memory requires CPU offload")
@@ -469,8 +473,9 @@ class FlashEmbedding(nn.Module):
                 set_weight_attrs(parameter, {"weight_loader": self._load_shard})
 
     def _allocate_storage(self, shape, dtype, leaf):
+        map_weight = self.map_host_weight or (self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16)
         if self._shared_group is not None and shape[0]:
-            if not self.map_host_weight:
+            if not map_weight:
                 buffer = PageableEngramBuffer(shape, dtype, self._shared_group)
             else:
                 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
@@ -494,7 +499,7 @@ class FlashEmbedding(nn.Module):
                 buffer.shm.name,
             )
             return buffer.tensor
-        if self.map_host_weight and shape[0]:
+        if map_weight and shape[0]:
             from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer
 
             try:
@@ -634,7 +639,17 @@ class FlashEmbedding(nn.Module):
         rows = rows.masked_fill(~owned.unsqueeze(-1).to(rows.device), 0)
         return rows.to(hashes.device)
 
-    def prefetch_rows(self, hashes):
+    @property
+    def has_decode_bf16_mapping(self):
+        weight = self._host_buffers.get("weight")
+        return (
+            self.map_decode_bf16
+            and self.embedding.weight.dtype == torch.bfloat16
+            and weight is not None
+            and getattr(weight, "ptrs", None) is not None
+        )
+
+    def prefetch_rows(self, hashes, *, out=None):
         from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
         from vllm_ascend.ops.triton.engram_lookup import gather_flash_engram_rows
 
@@ -654,6 +669,7 @@ class FlashEmbedding(nn.Module):
             chunk_rows=CHUNK_ROWS,
             contiguous_bf16=isinstance(weight, (HostUvaBuffer, SharedUvaBuffer))
             and weight.tensor.dtype == torch.bfloat16,
+            out=out,
         )
 
     def gather_rows(self, hashes):
@@ -692,6 +708,14 @@ class FlashEngram(nn.Module):
             if storage.dp_shared_memory:
                 raise ValueError("Flash Engram DP shared memory requires checkpoint loading")
             dtype = torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
+        map_decode_bf16 = (
+            storage.cpu_offload
+            and HAS_TRITON
+            and is_950()
+            and is_decode_consumer(vllm_config)
+            and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            and get_ascend_config().enable_decode_engram_uva
+        )
         self.multi_head_embedding = FlashEmbedding(
             sizes,
             layout.head_dim,
@@ -699,6 +723,7 @@ class FlashEngram(nn.Module):
             storage.cpu_offload,
             storage.dp_shared_memory,
             map_host_weight=storage.cpu_offload and HAS_TRITON and is_950() and uses_prefill_ops(vllm_config),
+            map_decode_bf16=map_decode_bf16,
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         self._use_small_aiv = HAS_TRITON and is_950() and uses_prefill_ops(vllm_config)

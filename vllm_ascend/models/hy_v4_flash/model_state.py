@@ -1068,6 +1068,12 @@ class FlashModelState(AscendModelState):
         return {"lookback_token_ids": history}
 
     def _prepare_engram_rows(self, hashes, rows, *, packed_hashes=None):
+        embeddings = self._engram_embeddings
+        if self._decode_optimizations and rows and all(embedding.has_decode_bf16_mapping for embedding in embeddings):
+            for embedding, layer_hashes, output in zip(embeddings, hashes, rows, strict=True):
+                embedding.prefetch_rows(layer_hashes, out=output)
+            logger.info_once("HYV4 Decode uses mapped NPU BF16 Engram lookup")
+            return
         if self._decode_optimizations:
             executor = self._engram_lookup_executor if getattr(self, "_engram_defer_lookup", False) else None
             result = try_prepare_engram_rows(self, hashes, rows, packed_hashes, executor=executor)
@@ -1075,7 +1081,6 @@ class FlashModelState(AscendModelState):
                 if executor is not None and result is not True:
                     self._engram_pending_rows = result
                 return
-        embeddings = self._engram_embeddings
         if rows and all(
             output.shape == rows[0].shape
             and embedding.embedding.weight.device.type == "cpu"
