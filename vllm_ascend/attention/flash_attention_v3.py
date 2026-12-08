@@ -201,10 +201,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.parallel_config = vllm_config.parallel_config
-        if self.parallel_config.prefill_context_parallel_size > 1:
-            spec = vllm_config.speculative_config
-            self.reorder_batch_threshold = 1 + (spec.num_speculative_tokens if spec else 0)
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
@@ -335,7 +333,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = tiling
         num_decode_tokens = 0
         slots = common.slot_mapping[: common.num_actual_tokens]
-        if uses_pcp_sharded_layout(common, self.parallel_config.prefill_context_parallel_size > 1):
+        if uses_pcp_sharded_layout(common, self.vllm_config.parallel_config.prefill_context_parallel_size > 1):
             slots = common.slot_mapping
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common, decode_threshold=self.reorder_batch_threshold, treat_short_extends_as_decodes=False
