@@ -95,7 +95,7 @@ def test_host_lookup_chunk_boundary_and_graph(width, mxfp8):
 @pytest.mark.parametrize("mxfp8", [False, True])
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 def test_host_lookup_dynamic_shapes_without_recompilation(mxfp8, id_dtype, monkeypatch):
-    """After eager priming, token count and shard offsets stay dynamic.
+    """After one eager specialization, token count and shard offsets stay dynamic.
 
     The 160-wide rows are the model shape. Counts cover decode, batched decode,
     MTP-shaped inputs and prefill; sliced IDs exercise unaligned/noncontiguous
@@ -117,14 +117,6 @@ def test_host_lookup_dynamic_shapes_without_recompilation(mxfp8, id_dtype, monke
         ids = torch.tensor([0], dtype=id_dtype, device=device)
         output = torch.empty((1, width), dtype=torch.bfloat16, device=device)
         lookup_quantized(codes.ptrs, scales, ids, output, 0, rows, CHUNK_ROWS, is_mxfp8=mxfp8)
-        torch.npu.synchronize()
-
-        # TA automatic batching uses a separate cache entry beyond one core wave.
-        # Prime a representative prefill launch, not every shape checked below.
-        prefill_rows = 4096
-        prefill_ids = torch.zeros(prefill_rows, dtype=id_dtype, device=device)
-        prefill_output = torch.empty((prefill_rows, width), dtype=torch.bfloat16, device=device)
-        lookup_quantized(codes.ptrs, scales, prefill_ids, prefill_output, 0, rows, CHUNK_ROWS, is_mxfp8=mxfp8)
         torch.npu.synchronize()
 
         def forbid_compile(*args, **kwargs):
