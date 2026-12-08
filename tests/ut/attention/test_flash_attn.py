@@ -317,7 +317,7 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
-        ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FIA),
+        ("Qwen3ForCausalLM", "DFlash2DraftModel", "dflash_head", FIA),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
     ],
@@ -339,6 +339,117 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
     monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
     assert platform.NPUPlatform._select_attn_backend_cls(selector) == expected
+
+
+@pytest.mark.parametrize("device", ["A2", "A3", "A5", "_310P"])
+@pytest.mark.parametrize(
+    ("target_arch", "target_model_type"),
+    [
+        ("Qwen4ExpForCausalLM", "qwen4_exp_text"),
+        ("Qwen4ExpForConditionalGeneration", "qwen4_exp_text"),
+        ("Qwen4MoeForConditionalGeneration", "qwen4_moe_text"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("method", "draft_arch", "loader_tag", "head_size"),
+    [
+        ("dflash", "DFlash2DraftModel", "dflash_head", 128),
+        ("dspark", "Qwen3DSparkModel", "dspark_head", 256),
+    ],
+)
+@pytest.mark.parametrize("load_draft", [True, False])
+def test_qwen4_draft_device_tiling_routing(
+    monkeypatch,
+    dflash2_config,
+    device,
+    target_arch,
+    target_model_type,
+    method,
+    draft_arch,
+    loader_tag,
+    head_size,
+    load_draft,
+):
+    from vllm_ascend import platform
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    config = dflash2_config
+    config.model_config.hf_config.architectures = [target_arch]
+    config.model_config.hf_text_config = SimpleNamespace(model_type=target_model_type)
+    config.speculative_config.method = method
+    config.speculative_config.target_model_config = config.model_config
+    config.speculative_config.draft_model_config.architectures = [draft_arch]
+    config.speculative_config.enable_adaptive_verification = False
+    config.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=2, prefill_context_parallel_size=1, decode_context_parallel_size=1
+    )
+    config.quant_config = SimpleNamespace(enable_c8_quant=True)
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr("vllm.compilation.backends.model_tag", loader_tag if load_draft else "backbone")
+    monkeypatch.setattr(
+        platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType[device])
+    )
+    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
+    selector = AttentionSelectorConfig(head_size=head_size, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
+    actual = platform.NPUPlatform._select_attn_backend_cls(selector)
+    if not load_draft:
+        expected = "vllm_ascend._310p.attention.attention_v1.AscendAttentionBackend310" if device == "_310P" else FIA
+    elif device in ("A2", "A3"):
+        expected = FA3
+    elif device == "A5":
+        expected = "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+    else:
+        expected = "vllm_ascend._310p.attention.attention_v1.AscendAttentionBackend310"
+    assert actual == expected
+
+
+@pytest.mark.parametrize("device", ["A2", "A3", "A5"])
+@pytest.mark.parametrize(
+    "fault",
+    ["missing_fa3", "use_pcp", "use_dcp", "kv_cache_dtype", "dtype", "adaptive", "unsupported_head_a5"],
+)
+def test_qwen4_draft_device_tiling_negative_guards(monkeypatch, dflash2_config, device, fault):
+    from vllm_ascend import platform
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    config = dflash2_config
+    config.model_config.hf_config.architectures = ["Qwen4MoeForConditionalGeneration"]
+    config.model_config.hf_text_config = SimpleNamespace(model_type="qwen4_moe_text")
+    config.speculative_config.method = "dspark" if fault != "unsupported_head_a5" else "dflash"
+    config.speculative_config.target_model_config = config.model_config
+    config.speculative_config.draft_model_config.architectures = [
+        "Qwen3DSparkModel" if config.speculative_config.method == "dspark" else "DFlash2DraftModel"
+    ]
+    config.speculative_config.enable_adaptive_verification = fault == "adaptive"
+    tag = "dspark_head" if config.speculative_config.method == "dspark" else "dflash_head"
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
+    monkeypatch.setattr(
+        platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType[device])
+    )
+    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(
+        platform, "util", SimpleNamespace(find_spec=lambda _: None if fault == "missing_fa3" else object())
+    )
+    selector = AttentionSelectorConfig(
+        head_size=160 if fault == "unsupported_head_a5" else 256,
+        dtype=torch.float32 if fault == "dtype" else torch.bfloat16,
+        kv_cache_dtype="fp8" if fault == "kv_cache_dtype" else "auto",
+        block_size=128,
+        use_pcp=fault == "use_pcp",
+        use_dcp=fault == "use_dcp",
+        use_adaptive_verification=fault == "adaptive" and tag == "dflash_head",
+    )
+    actual = platform.NPUPlatform._select_attn_backend_cls(selector)
+    if fault == "missing_fa3" and device == "A5":
+        assert actual == "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+    elif fault == "unsupported_head_a5" and device in ("A2", "A3"):
+        assert actual == FA3
+    else:
+        assert actual == FIA
 
 
 @pytest.mark.parametrize(

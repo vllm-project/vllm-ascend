@@ -2150,24 +2150,39 @@ def _disable_expandable_segments() -> None:
         logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
 
 
-def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
+def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None, *, qwen4_only: bool = False) -> bool:
     """Match supported target/draft pairs against the live loader tag."""
     # V2 keeps the target model_config while loading the draft. Match the live
     # loader tag so the target and other auxiliary models retain their backend.
-    target = spec.target_model_config
+    if spec.method not in ("dflash", "dspark"):
+        return False
+    target = getattr(spec, "target_model_config", None)
+    if target is None:
+        return False
+    target_text_config = getattr(target, "hf_text_config", None)
+    target_model_type = getattr(target_text_config, "model_type", None)
+    target_architectures = getattr(getattr(target, "hf_config", None), "architectures", None) or ()
+    qwen4_targets = (
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+    )
+    is_qwen4_target = target_model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text") or not set(
+        qwen4_targets
+    ).isdisjoint(target_architectures)
     if spec.method == "dflash":
-        target_text_config = getattr(target, "hf_text_config", None)
+        glm_target = not qwen4_only and target_model_type in ("glm_moe_dsa", "glm5_next_text")
         return (
             model_tag == "dflash_head"
-            and target_text_config is not None
-            and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text")
+            and (glm_target or is_qwen4_target)
             and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
         )
     if spec.method == "dspark":
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
+        legacy_target = not qwen4_only and not supported_target_architectures.isdisjoint(target_architectures)
         return (
             model_tag == "dspark_head"
-            and not supported_target_architectures.isdisjoint(target.hf_config.architectures or ())
+            and (legacy_target or is_qwen4_target)
             and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
         )
     return False
@@ -2211,7 +2226,9 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
             or selector.use_rswa
             or selector.use_batch_invariant
             or selector.use_per_head_quant_scales
+            or getattr(selector, "use_adaptive_verification", False)
         )
+        and not getattr(spec, "enable_adaptive_verification", False)
     )
 
 
@@ -2290,9 +2307,8 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     """Select optional FA3 for compatible MiniMax, Step5, Qwen, or local GLM DFlash2 attention."""
-    if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
-        HardwareCapability.FLASH_ATTN_NPU_3
-    ):
+    profile = get_current_hardware_profile()
+    if backend_key != (False, False, False) or not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3):
         return False
 
     # Model configuration imports platforms during initialization.
@@ -2304,18 +2320,26 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         return False
     from vllm.compilation import backends
 
-    local_glm_dflash = (
-        spec.method == "dflash"
-        and _is_supported_flash_attn_draft(spec, getattr(backends, "model_tag", None))
+    model_tag = getattr(backends, "model_tag", None)
+    local_qwen4_draft = (
+        FlashAttentionNpu3Model.QWEN in profile.flash_attn_npu_3_models
+        and _is_supported_flash_attn_draft(spec, model_tag, qwen4_only=True)
         and not getattr(selector, "use_pcp", False)
     )
+    local_glm_dflash = (
+        spec.method == "dflash"
+        and _is_supported_flash_attn_draft(spec, model_tag)
+        and not _is_supported_flash_attn_draft(spec, model_tag, qwen4_only=True)
+        and not getattr(selector, "use_pcp", False)
+    )
+    local_draft = local_glm_dflash or local_qwen4_draft
     if config is None or config.model_config is None:
         return False
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
+    if not (local_draft or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(
         config,
-        allow_local_draft=local_glm_dflash,
+        allow_local_draft=local_draft,
     )
 
 

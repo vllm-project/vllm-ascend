@@ -1553,6 +1553,10 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         if getattr(self, "_skip_fa3_cpu_length_sync", False):
+            if callable(model_can_skip):
+                # Model states defining a target length-sync policy retain
+                # ownership instead of letting draft FA3 bypass it.
+                return False
             architecture = getattr(self.model_config, "architecture", None)
             if architecture in QWEN_FA3_TARGETS:
                 # Only this Qwen hybrid has been validated without the runner's CPU length snapshot.
