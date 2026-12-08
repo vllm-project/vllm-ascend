@@ -13,12 +13,13 @@ For the underlying architecture and implementation details, see
 ### Layerwise Prefill Offload
 
 The shared-buffer planner selects a reuse policy based on the text model's
-`model_type`. The table lists the Store backends for the documented model
-configurations.
+`model_type`. The table lists the Store backends enabled for these model types
+in v0.34.0. See each model's deployment guide for hardware, cache format, and
+parallelism requirements.
 
 | Model | Text config type | AscendStore backend |
 | :--- | :--- | :--- |
-| [GLM-5.1](../../tutorials/models/GLM5.md), [GLM-5.2 and GLM-5.3](../../tutorials/models/GLM5.2.md) | `glm_moe_dsa` | MemCache or Mooncake Store |
+| [GLM-5.2 and GLM-5.3](../../tutorials/models/GLM5.2.md) | `glm_moe_dsa` | MemCache or Mooncake Store |
 | [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md) | `glm5_next_text` | MemCache or Mooncake Store |
 | [DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md) | `deepseek_v4` | MemCache |
 | [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | `deepseek_v4` | MemCache |
@@ -27,8 +28,7 @@ configurations.
 ### Sparse Decode Offload
 
 Examples of models for the SFA Remote D2H path on A3 include
-[GLM-5.1](../../tutorials/models/GLM5.md),
-[GLM-5.2](../../tutorials/models/GLM5.2.md), and
+[GLM-5.2](../../tutorials/models/GLM5.2.md) and
 [DeepSeek-V3.2](../../tutorials/models/DeepSeek-V3.2.md).
 Use an SFA model with `index_topk`, no `compress_ratios`, and a BF16 main KV
 cache. DeepSeek-V3.2 can use sparse Decode offload with resident Prefill KV
