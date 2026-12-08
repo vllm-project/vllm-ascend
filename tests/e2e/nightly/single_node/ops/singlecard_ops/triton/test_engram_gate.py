@@ -109,23 +109,41 @@ def test_engram_gate_replay_reads_updated_inputs():
 
 @pytest.mark.skipif(INTERPRET, reason="Dispatch coverage requires real NPU tensors")
 @pytest.mark.parametrize(
-    "hardware,rotated,expected_call",
+    "hardware,rotation_layout,strided_channels,expected_call",
     [
-        ("A3", True, "fused_engram_gate_a3"),
-        ("A5", False, "fused_engram_gate"),
-        ("A3", False, "engram_gate"),
-        ("A5", True, "engram_gate"),
-        ("A2", True, "engram_gate"),
-        ("A2", False, "engram_gate"),
+        ("A3", "shared", False, "fused_engram_gate_a3"),
+        ("A5", "none", False, "fused_engram_gate"),
+        ("A3", "none", False, "engram_gate"),
+        ("A5", "shared", False, "engram_gate"),
+        ("A2", "shared", False, "fused_engram_gate_a3"),
+        ("A2", "none", False, "engram_gate"),
+        ("A2", "per_block", False, "engram_gate"),
+        ("A3", "per_block", False, "engram_gate"),
+        ("A2", "shared", True, "engram_gate"),
     ],
 )
 @torch.inference_mode()
-def test_engram_gate_dispatch_preserves_hardware_paths(monkeypatch, hardware, rotated, expected_call):
+def test_engram_gate_dispatch_preserves_hardware_paths(
+    monkeypatch, hardware, rotation_layout, strided_channels, expected_call
+):
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
     from vllm_ascend.models.deepseek_v41.engram import layer as layer_module
 
     hidden, kv, q, k, mask, rotation = _inputs(2, 96, torch.bfloat16, False, "npu")
+    if strided_channels:
+        strided_hidden = hidden.new_empty((*hidden.shape[:-1], hidden.shape[-1] * 2))[..., ::2]
+        hidden = strided_hidden.copy_(hidden)
+    if rotation_layout == "per_block":
+        rotation = torch.stack((rotation, rotation.T, -rotation))
+        original = torch.einsum(
+            "...bi,bji->...bj", hidden.cpu().float().unflatten(-1, (3, 32)), rotation.cpu()
+        ).flatten(-2)
+    elif rotation_layout == "shared":
+        original = _inverse_rotate(hidden.cpu(), rotation.cpu())
+    else:
+        rotation = None
+        original = hidden.cpu().float()
     layer = object.__new__(layer_module.AscendEngram)
     torch.nn.Module.__init__(layer)
     # Supply an already projected tensor so this test exercises gate dispatch
@@ -145,8 +163,7 @@ def test_engram_gate_dispatch_preserves_hardware_paths(monkeypatch, hardware, ro
             return _function(*args, **kwargs)
 
         monkeypatch.setattr(layer_module, name, record_call)
-    actual = layer(hidden, kv, mask, rotation if rotated else None)
-    original = _inverse_rotate(hidden, rotation) if rotated else hidden.float()
+    actual = layer(hidden, kv, mask, rotation)
     expected = _reference(*(x.cpu() for x in (hidden, kv, q, k, mask, original)))
     assert calls == [expected_call]
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)

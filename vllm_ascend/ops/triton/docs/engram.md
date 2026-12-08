@@ -16,6 +16,7 @@ table layout or arithmetic.
 | `engram_hash.py` | Map tokens to requests, read preceding tokens from the current chunk, lookback window or slot cache, then calculate per-layer n-gram hashes. Image/dead tokens stop valid history. Empty requests must not steal another request's tokens. |
 | `engram_lookback.py` | Gather the tokens preceding each request's chunk from device token history. Respect request-state reordering and fill missing history and padded requests with `-1`. |
 | `engram_gate.py` | Fuse the FP32 normalization, key/query weighting, gate and residual addition used by native A5 Engram checkpoints. Retain the unfused operation order rather than contracting the residual into an FMA. |
+| `engram_gate_a3.py` | Fuse the post-rotation normalization, weighting, gate, mask and residual on A2/A3. Keep the FP32 inverse-rotation MatMul and project values in the checkpoint residual basis. |
 
 ## Current hardware usage
 
@@ -25,6 +26,13 @@ Lookup also serves A3 BF16/INT8 tables; its MXFP8 path is selected by
 selected by `ENGRAM_UNROTATED_GATE`, also currently an A5 capability. Moving
 these kernels into `ops/triton` does not change their hardware routing. These
 call-path descriptions do not establish A3 runtime validation or CI coverage.
+
+`AscendEngram.forward` uses `ENGRAM_ROTATED_GATE` for a shared 2-D checkpoint
+rotation block and contiguous hidden/KV channels on A2/A3. Per-block rotation
+tables and other layouts use the PyTorch gate. The fused path reuses the
+existing 1,024-channel Triton tile and specialization keys; changing the token
+count changes the launch grid. The nightly `triton/test_engram_gate.py` covers
+numerics, hardware dispatch and ACLGraph replay.
 
 An explicit `engram_offload` pool uses the encode, native `entry_gather`, and
 decode sequence on A2/A5, and as a fallback when mapped addresses are unavailable.
