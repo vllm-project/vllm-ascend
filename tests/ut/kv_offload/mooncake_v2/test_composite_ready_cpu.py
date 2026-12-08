@@ -128,6 +128,7 @@ def test_push_advertises_the_worker_layout(configuration):
             "queue": queue,
             "SizedDict": Mock(),
             "LRUCache": Mock(),
+            "REMOTE_ENGINE_CACHE_MAX_SIZE": 16000,
         },
         OWNER,
     )

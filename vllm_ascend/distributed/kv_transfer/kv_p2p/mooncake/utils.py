@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+# Count remote DP engine identities, not their individual ranks or layers.
+REMOTE_ENGINE_CACHE_MAX_SIZE = 16000
 
 
 class MooncakeMetaserverClient:
@@ -422,6 +424,7 @@ def ensure_zmq_recv(
 
 
 __all__ = [
+    "REMOTE_ENGINE_CACHE_MAX_SIZE",
     "SizedDict",
     "as_kv_cache_tensors",
     "collect_configured_register_regions",
