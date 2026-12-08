@@ -145,6 +145,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
 
+    def has_pending_block_frees(self) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.has_pending_block_frees()
+
     def request_finished(
         self,
         request: "Request",

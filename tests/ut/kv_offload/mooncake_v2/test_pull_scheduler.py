@@ -2101,3 +2101,26 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
+
+
+def test_has_pending_block_frees_tracks_delayed_send_requests() -> None:
+    scheduler = make_pull_scheduler()
+    connector = MooncakePullConnector.__new__(MooncakePullConnector)
+    connector.connector_scheduler = scheduler
+
+    assert scheduler.has_pending_block_frees() is False
+    assert connector.has_pending_block_frees() is False
+
+    scheduler._sending_thread = MagicMock()
+    scheduler._sending_thread.get_and_clear_finished_requests.return_value = {"request-p"}
+    scheduler._reqs_need_send["request-p"] = time.time()
+
+    assert scheduler.has_pending_block_frees() is True
+    assert connector.has_pending_block_frees() is True
+
+    output = SimpleNamespace(finished_recving=None, finished_sending=None, failed_recving=set())
+    scheduler.update_connector_output(output)  # type: ignore[arg-type]
+
+    assert output.finished_sending == {"request-p"}
+    assert scheduler.has_pending_block_frees() is False
+    assert connector.has_pending_block_frees() is False

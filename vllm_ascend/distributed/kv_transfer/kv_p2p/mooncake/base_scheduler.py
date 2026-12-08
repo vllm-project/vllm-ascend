@@ -583,6 +583,9 @@ class MooncakeBaseConnectorScheduler:
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         raise NotImplementedError
 
+    def has_pending_block_frees(self) -> bool:
+        return False
+
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
         """Return remote prompt tokens, allowing subclasses to defer admission."""
         params = request.kv_transfer_params

@@ -684,6 +684,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "last_token_id": request.output_token_ids[-1],
         }
 
+    def has_pending_block_frees(self) -> bool:
+        return bool(self._reqs_need_send)
+
     def update_connector_output(
         self,
         connector_output: KVConnectorOutput,
