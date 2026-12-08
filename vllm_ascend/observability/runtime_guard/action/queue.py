@@ -53,7 +53,9 @@ class ActionQueue:
     ) -> None:
         if maxsize is None:
             maxsize = ACTION_QUEUE_MAX_SIZE
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=maxsize)
+        self._maxsize = maxsize
+        # One additional slot for the processor's single in-flight reap.
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=maxsize + 1 if maxsize > 0 else maxsize)
         self._name = name
         self._thread: threading.Thread | None = None
         self._started = False
@@ -78,7 +80,7 @@ class ActionQueue:
         logger.info(
             "[runtime_guard] action worker started name=%s maxsize=%d",
             self._name,
-            self._queue.maxsize,
+            self._maxsize,
         )
 
     def stop(self, *, timeout: float = 2.0) -> None:
@@ -120,6 +122,7 @@ class ActionQueue:
         *,
         heavy: bool = False,
         dedupe_key: Any | None = None,
+        reserve_reap_slot: bool = False,
     ) -> bool:
         """Enqueue ``job``. Return True if queued or run; False if dropped.
 
@@ -130,7 +133,7 @@ class ActionQueue:
         ``dedupe_key``: if another job with the same key is already queued or
         running, return False without enqueueing.
         """
-        drop = bool(heavy)
+        drop = heavy or reserve_reap_slot
         run_inline = False
         with self._lock:
             if self._stopping:
@@ -166,6 +169,8 @@ class ActionQueue:
                             self._pending_keys.discard(_key)
 
             try:
+                if not reserve_reap_slot and 0 < self._maxsize <= self._queue.qsize():
+                    raise queue.Full
                 self._queue.put_nowait(_wrapped)
                 return True
             except queue.Full:
@@ -174,12 +179,12 @@ class ActionQueue:
                 if drop:
                     logger.warning(
                         "[runtime_guard] action queue full (maxsize=%d); dropping job (never inline)",
-                        self._queue.maxsize,
+                        self._maxsize,
                     )
                     return False
                 logger.warning(
                     "[runtime_guard] action queue full (maxsize=%d); running light sink inline",
-                    self._queue.maxsize,
+                    self._maxsize,
                 )
                 run_inline = True
         if run_inline:

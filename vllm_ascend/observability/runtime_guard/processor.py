@@ -413,11 +413,8 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
         The terminal token_repeat flush plus Store cleanup runs native work
         (tail folding over unread suffixes) and report IO (alert delivery).
-        Submit it to the CPU action queue — at most one job in flight — so the
-        engine thread pays only a queue submit. Fallbacks run inline exactly
-        as before: queue stopped/full, or a stand-in queue whose ``submit``
-        does not return the real ActionQueue contract. Reap is idempotent
-        under ``_reap_lock``, so double execution is harmless.
+        Submit at most one reap to the worker using its reserved queue slot.
+        Only test doubles without the ActionQueue contract run inline.
         """
         with self._reap_lock:
             if self._reap_job_inflight:
@@ -425,14 +422,15 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             self._reap_job_inflight = True
         try:
             queue = self.action_executor.action_queue
-            ok = queue.submit(self._reap_job, heavy=False)
+            ok = queue.submit(self._reap_job, reserve_reap_slot=True)
         except Exception:
             ok = None
         if ok is True:
             return  # queued; _reap_job clears the flag in its finally
         with self._reap_lock:
             self._reap_job_inflight = False
-        self._run_reap_locked()
+        if ok is not False:
+            self._run_reap_locked()
 
     def _reap_job(self) -> None:
         retained: list[Any] = []

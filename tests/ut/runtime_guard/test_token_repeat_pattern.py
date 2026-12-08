@@ -274,7 +274,7 @@ class ProductionPatternTests(_PatternFixture):
                         with self.assertLogs(
                             "vllm_ascend.observability.runtime_guard.processor", level="WARNING"
                         ) as logs:
-                            processor._reap_finished_requests()
+                            processor._run_reap_locked()
                         self.assertIn("forced reap skips terminal token_repeat check", " ".join(logs.output))
                         self.assertIsNone(store.get_state("queued"))
                     else:
@@ -299,7 +299,7 @@ class ProductionPatternTests(_PatternFixture):
         store = RequestGuardStore.get()
         processor = self.processor()
         self.replace_method(processor, "_current_wave", return_value=1)
-        queue = ActionQueue(maxsize=4)
+        queue = ActionQueue(maxsize=1)
         processor.action_executor = SimpleNamespace(action_queue=queue)
         finish_threads: list[int] = []
         flushed = Event()
@@ -318,7 +318,10 @@ class ProductionPatternTests(_PatternFixture):
         self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5)), heavy=True))
         self.assertTrue(entered.wait(2))
         try:
-            # Engine-thread reap only submits: no inline native drain / clear.
+            # Fill the ordinary queue while the first task is still running.
+            self.assertTrue(queue.submit(lambda: None, heavy=True))
+            self.assertFalse(queue.submit(lambda: None, heavy=True))
+            # The reserved terminal task must execute without another submission.
             processor._reap_finished_requests()
             self.assertIsNotNone(store.get_state("a"))
             self.assertEqual(finish_threads, [])
