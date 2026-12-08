@@ -254,16 +254,20 @@ def test_async_variant_is_async_scheduler():
 
 # ---------------------------------------------------------------- P0-h semantic
 @pytest.mark.parametrize(
-    "local_tokens, ext, expected",
+    "local_tokens, arg_tokens, ext, expected",
     [
-        (30000, 2048, 0),     # 总长按旧口径会 LOAD；按 ext 应 RECOMPUTE
-        (1536, 512, 512),     # 总长按旧口径会 RECOMPUTE；按 ext 应 LOAD
-        (1024, 1024, 1024),   # ext == tau1，边界 LOAD
-        (1024, 1025, 0),      # ext 刚进入窗口，RECOMPUTE
-        (30000, 23296, 23296),# ext == tau2，边界 LOAD
+        (30000, 0, 2048, 0),      # 总长按旧口径会 LOAD；按 ext 应 RECOMPUTE
+        (1536, 0, 512, 512),      # 总长按旧口径会 RECOMPUTE；按 ext 应 LOAD
+        (1024, 0, 1024, 1024),    # ext == tau1，边界 LOAD
+        (1024, 0, 1025, 0),       # ext 刚进入窗口，RECOMPUTE
+        (30000, 0, 23296, 23296), # ext == tau2，边界 LOAD
+        # 真实链路里本地命中走参数侧（request.num_computed_tokens 常为 0）：
+        # 参数侧同样必须被忽略，仅看 ext
+        (0, 30000, 2048, 0),
     ],
 )
-def test_window_uses_incremental_external_tokens_only(monkeypatch, local_tokens, ext, expected):
+def test_window_uses_incremental_external_tokens_only(
+        monkeypatch, local_tokens, arg_tokens, ext, expected):
     """决策输入只取 connector 的增量外部命中 ext，不含本地 prefix-cache 命中。"""
     from types import SimpleNamespace
 
@@ -274,7 +278,7 @@ def test_window_uses_incremental_external_tokens_only(monkeypatch, local_tokens,
         num_computed_tokens=local_tokens,
     )
     proxy = _WindowedConnector(inner, TAU1, TAU2)
-    assert proxy.get_num_new_matched_tokens(request, 0) == (expected, False)
+    assert proxy.get_num_new_matched_tokens(request, arg_tokens) == (expected, False)
 
 # ---------------------------------------------------------------- P0-i async guard
 def test_async_scheduler_does_not_shadow_schedule():

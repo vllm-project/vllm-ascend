@@ -1596,10 +1596,13 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
             raise ValueError(
                 "prefix_recompute_window cannot be combined with other "
                 "specialized schedulers: " + ", ".join(_sched_conflicts))
-        vllm_config.scheduler_config.scheduler_cls = (
-            "vllm_ascend.core.prefix_window_scheduler.AsyncPrefixWindowScheduler"
-            if vllm_config.scheduler_config.async_scheduling
-            else "vllm_ascend.core.prefix_window_scheduler.PrefixWindowScheduler")
+        # Single registration path: build through the config class (mirrors the
+        # RecomputeSchedulerConfig pattern); scheduler_cls names live in one place.
+        from vllm_ascend.core.prefix_window_scheduler import (
+            PrefixWindowSchedulerConfig,
+        )
+        vllm_config.scheduler_config = (
+            PrefixWindowSchedulerConfig.initialize_from_config(vllm_config))
 
 def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     kv_transfer_config = vllm_config.kv_transfer_config

@@ -79,7 +79,7 @@ class _WindowedConnector(KVConnectorBase_V1):
             return None, load_async
         ext = int(ext)
         if ext > 0 and self._tau1 < ext < self._tau2:
-            logger.info(
+            logger.debug(
                 "prefix_window: force recompute req=%s ext=%d window=(%d,%d)",
                 request.request_id, ext, self._tau1, self._tau2)
             return 0, False                  # force recompute: no external load
