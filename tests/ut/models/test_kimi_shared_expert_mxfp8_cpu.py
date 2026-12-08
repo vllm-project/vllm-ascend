@@ -23,7 +23,9 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def load_nodes(path, names, scope):
     tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
-    nodes = [n for n in tree.body if getattr(n, "name", None) in names]
+    nodes = [
+        n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names
+    ]
     assert {n.name for n in nodes} == set(names)
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[future, *nodes], type_ignores=[])), path, "exec"), scope)
@@ -168,11 +170,8 @@ def test_installation_preserves_unsupported_or_specialized_methods(runtime, case
     elif case == "non_mxfp8":
         layer.quant_method.quant_method = object()
     elif case == "specialized_mxfp8":
-
-        class SpecializedMXFP8(type(layer.quant_method.quant_method)):
-            pass
-
-        layer.quant_method.quant_method = SpecializedMXFP8()
+        specialized_mxfp8 = type("SpecializedMXFP8", (type(layer.quant_method.quant_method),), {})
+        layer.quant_method.quant_method = specialized_mxfp8()
     elif case == "other_adapter":
         layer.quant_method = SimpleNamespace(quant_method=layer.quant_method.quant_method)
     else:
