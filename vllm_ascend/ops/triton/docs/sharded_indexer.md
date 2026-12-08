@@ -46,11 +46,13 @@ Each least-significant-digit pass extracts ID bits first, followed by the encode
 
 Local IDs use a fixed 20-bit field under the input contract above. The logical key is `[descending score key | ascending local ID]`: 36 bits for BF16 and 52 bits for FP32. With K2048, the shared compile-time radix loop therefore takes three passes for BF16 or four for FP32. No per-row maximum-ID reduction, ID-width selection or large-ID comparison fallback is needed. `SCORE_BITS` is supplied by the wrapper, so dtype selection adds no per-row branch.
 
-The wrapper keeps grid selection and routing outside the kernel. Fusion requires K2048, a minimum ratio of rows to vector cores, and enough downstream merge levels to amortize local sorting. The minimum is 25% for A3 context-parallel groups of size 8 or 16 and 75% for other configurations. Workloads below the minimum or the merge-work gate keep separate sorting and packing. Runtime `num_rows` does not specialize the fused kernel. Score width, strides, topology and block size do.
+The wrapper keeps grid selection and routing outside the kernel. Fusion requires K2048, a minimum ratio of rows to vector cores, and enough downstream merge levels to amortize local sorting. The minimum is 25% for A3 context-parallel groups of size 8 or 16 and 75% for other configurations. On the 48-vector-core A3 used for validation, the 25% threshold admits 12 rows. It enables the faster fused path for the measured T24/DCP8 and T32/DCP16 cases. Workloads below the minimum or the merge-work gate keep separate sorting and packing. Runtime `num_rows` does not specialize the fused kernel. Score width, strides, topology and block size do.
 
 ## Test Cases
 
-Actual K2048 deployment shapes include T48/DCP16 and T128/DCP8. Shared tests also cover generic K, partial tiles, non-power-of-two DCP, ties, near-ULP scores, invalid owners, strided input, exact score bits, the local-ID limit `2**20 - 1`, large mapped global IDs and changing-input graph replay. BF16 and FP32 tests poison empty-history and padding rows and change their visibility on graph replay. The QLI accuracy tests cover A3 BF16 output with initialization enabled and disabled.
+K2048 tests cover small T24/DCP8 and T32/DCP16 shapes alongside T48/DCP16 and T128/DCP8. The tests compare the selected pack path with a CPU reference that sorts by descending score and ascending ID, maps the IDs, and packs the FP32 score bits. The expected result is an exact match for both packed INT32 fields for BF16 and FP32 inputs.
+
+Shared tests also cover generic K, partial tiles, non-power-of-two DCP, ties, near-ULP scores, invalid owners, strided input, exact score bits, the local-ID limit `2**20 - 1`, large mapped global IDs and changing-input graph replay. BF16 and FP32 tests poison empty-history and padding rows and change their visibility on graph replay. The QLI accuracy tests cover A3 BF16 output with initialization enabled and disabled.
 
 ```bash
 pytest -q tests/ut/attention/test_sharded_indexer.py

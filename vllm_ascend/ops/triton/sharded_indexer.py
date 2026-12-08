@@ -539,7 +539,9 @@ def pack_local_candidates(
             min_row_percent = MIN_FUSED_SORT_ROW_PERCENT
             if world_size in SMALL_BATCH_FUSED_SORT_WORLD_SIZES:
                 profile = get_current_hardware_profile()
-                min_row_percent = profile.sharded_indexer_small_batch_fused_sort_min_row_percent or min_row_percent
+                small_batch_min_row_percent = profile.sharded_indexer_small_batch_fused_sort_min_row_percent
+                if small_batch_min_row_percent is not None:
+                    min_row_percent = small_batch_min_row_percent
             if rows * 100 >= cores * min_row_percent and serial_merge_levels >= local_sort_levels:
                 _pack_sorted_candidates[(min(rows, cores),)](
                     indices,

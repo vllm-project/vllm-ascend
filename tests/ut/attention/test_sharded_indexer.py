@@ -2,6 +2,7 @@
 """DCP candidate collective boundaries and shared-index coordinate contracts."""
 
 import sys
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock
@@ -44,22 +45,26 @@ def test_candidate_memory_budget(world, expected):
 
 
 @pytest.mark.parametrize(
-    "device_type,world,rows,expect_fused",
+    "device_type,world,rows,expect_fused,min_row_override",
     [
-        (AscendDeviceType.A3, 16, 32, True),
-        (AscendDeviceType.A3, 8, 24, True),
-        (AscendDeviceType.A3, 16, 16, True),
-        (AscendDeviceType.A3, 16, 15, False),
-        (AscendDeviceType.A3, 4, 48, False),
-        (AscendDeviceType.A3, 32, 32, False),
-        (AscendDeviceType.A5, 16, 32, False),
-        (AscendDeviceType.A5, 16, 48, True),
+        (AscendDeviceType.A3, 16, 32, True, None),
+        (AscendDeviceType.A3, 8, 24, True, None),
+        (AscendDeviceType.A3, 16, 16, True, None),
+        (AscendDeviceType.A3, 16, 15, False, None),
+        (AscendDeviceType.A3, 4, 48, False, None),
+        (AscendDeviceType.A3, 32, 32, False, None),
+        (AscendDeviceType.A5, 16, 32, False, None),
+        (AscendDeviceType.A5, 16, 48, True, None),
+        pytest.param(AscendDeviceType.A3, 16, 1, True, 0, id="zero-disables-row-floor"),
     ],
 )
-def test_fused_candidate_sort_occupancy(monkeypatch, device_type, world, rows, expect_fused):
+def test_fused_candidate_sort_occupancy(monkeypatch, device_type, world, rows, expect_fused, min_row_override):
     from vllm_ascend.ops.triton import sharded_indexer as ops
 
-    monkeypatch.setattr(ops, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    profile = get_hardware_profile(device_type)
+    if min_row_override is not None:
+        profile = replace(profile, sharded_indexer_small_batch_fused_sort_min_row_percent=min_row_override)
+    monkeypatch.setattr(ops, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(ops, "init_device_properties_triton", Mock())
     monkeypatch.setattr(ops, "get_vectorcore_num", lambda: 64)
     fused = MagicMock()
