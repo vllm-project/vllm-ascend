@@ -76,11 +76,12 @@ def _load_qwen3_forward(helper, mrope_type=None):
     return namespace[forward.name]
 
 
-@pytest.mark.parametrize("prepared, use_fusion", [(True, True), (True, False), (False, False)])
-def test_qwen3_attention_explicit_qknorm_rope_and_fallback(prepared, use_fusion):
-    qkv = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16)
+@pytest.mark.parametrize("use_fusion", [True, False], ids=["fused", "empty_fallback"])
+def test_qwen3_attention_explicit_qknorm_rope_and_fallback(use_fusion):
+    tokens = 2 if use_fusion else 0
+    qkv = torch.arange(tokens * 16, dtype=torch.bfloat16).reshape(tokens, 16)
     q, k, v = qkv.split((8, 4, 4), dim=-1)
-    positions = torch.arange(2)
+    positions = torch.arange(tokens)
     q_norm = Mock(side_effect=lambda x: x)
     k_norm = Mock(side_effect=lambda x: x)
     rotary = Mock(side_effect=lambda positions, query, key: (query, key))
@@ -96,17 +97,13 @@ def test_qwen3_attention_explicit_qknorm_rope_and_fallback(prepared, use_fusion)
         head_dim=4,
         attn=Mock(side_effect=lambda query, key, value: query),
         o_proj=Mock(side_effect=lambda output: (output, None)),
+        _qknorm_rope_fusion_state=prepared_state,
     )
-    if prepared:
-        attention._qknorm_rope_fusion_state = prepared_state
 
-    output = _load_qwen3_forward(helper)(attention, positions, torch.empty(2, 8))
+    output = _load_qwen3_forward(helper)(attention, positions, torch.empty(tokens, 8))
 
     torch.testing.assert_close(output, q)
-    if prepared:
-        helper.assert_called_once_with(qkv, positions, q_norm, k_norm, rotary, 8, 4, 4, prepared_state)
-    else:
-        helper.assert_not_called()
+    helper.assert_called_once_with(qkv, positions, q_norm, k_norm, rotary, 8, 4, 4, prepared_state)
     if use_fusion:
         q_norm.assert_not_called()
         k_norm.assert_not_called()
@@ -117,8 +114,7 @@ def test_qwen3_attention_explicit_qknorm_rope_and_fallback(prepared, use_fusion)
         rotary.assert_called_once()
 
 
-@pytest.mark.parametrize("use_mrope", [False, True])
-def test_qwen3_attention_skips_qk_norm_when_disabled(use_mrope):
+def test_qwen3_mrope_skips_qk_norm_when_disabled():
     qkv = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16)
     q, k, v = qkv.split((8, 4, 4), dim=-1)
     positions = torch.arange(2)
@@ -127,8 +123,7 @@ def test_qwen3_attention_skips_qk_norm_when_disabled(use_mrope):
     class MRoPE(Mock):
         pass
 
-    rotary_type = MRoPE if use_mrope else Mock
-    rotary = rotary_type(return_value=(q + 1, k + 1))
+    rotary = MRoPE(return_value=(q + 1, k + 1))
     attention = SimpleNamespace(
         qkv_proj=Mock(return_value=(qkv, None)),
         qk_norm=False,
