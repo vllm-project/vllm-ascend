@@ -1369,6 +1369,7 @@ class TestX86HostNumaBinding(unittest.TestCase):
             patch("vllm_ascend.cpu_binding.os.access") as mock_access,
         ):
             plan = bind_cpus(2, npu_id=5, early=True)
+            assert plan is not None
             self.assertEqual(allocator.assign_main, {5: [2, 5]})
             self.assertEqual(masks[999], {2, 5})
             mode, mask_ref, maxnode = mock_libnuma.set_mempolicy.call_args.args

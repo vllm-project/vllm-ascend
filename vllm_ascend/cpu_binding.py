@@ -872,10 +872,10 @@ class CpuAlloc:
 def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True, early: bool = False) -> CpuAlloc | None:
     """Return the resolved early plan for the worker to reapply after warmup."""
     if early and not is_x86_cpu():
-        return
+        return None
     if not (is_arm_cpu() or is_x86_cpu()):
         logger.info_once("CPU binding skipped: unsupported CPU architecture (%s).", platform.machine())
-        return
+        return None
     binder = CpuAlloc(rank_id, npu_id=npu_id)
     binder.run_all(migrate_memory=migrate_memory)
     return binder if early and binder.assign_main else None

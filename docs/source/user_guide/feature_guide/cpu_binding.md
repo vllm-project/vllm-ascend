@@ -146,7 +146,7 @@ sudo systemctl start irqbalance
 
 | Message | Meaning | Action |
 | --- | --- | --- |
-| `Skipping x86_64 host NUMA binding: no allowed CPUs` | The NPU topology affinity is missing or has no CPUs in the worker’s allowed list. | Compare `npu-smi info -t topo` with `Cpus_allowed_list` in the worker’s `/proc/<pid>/status`. |
+| `Skipping x86_64 host NUMA binding: no allowed CPUs` | The NPU topology affinity is missing or has no CPUs in the worker's allowed list. | Compare `npu-smi info -t topo` with `Cpus_allowed_list` in the worker's `/proc/<pid>/status`. |
 | `Can not get running npu info.` | No running NPU was found, or `ASCEND_RT_VISIBLE_DEVICES` filtered all NPUs. | Check visible NPU IDs and `npu-smi info`. |
 | `Insufficient CPUs for binding...` | Fewer CPUs are available than the role split requires. Devices with IRQ binding need at least 5 CPUs per logical NPU. 950PR&950DT Products needs one full cluster per worker. | Expand the cpuset or reduce visible NPUs. |
 | `NPU topo affinity not found...` | Topology affinity is unavailable. | On 950PR&950DT Products, worker CPU binding is skipped. On other topo-affinity devices, vLLM Ascend falls back to `global_slice`. Check `npu-smi info -t topo` when topology affinity is expected. |
