@@ -300,7 +300,6 @@ def test_encoder_only_cache_publication_uses_scheduled_window(scheduler_cls, run
     connector.commit_local_encode.assert_not_called()
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Check the main scheduler admission order")
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 @pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
 def test_mamba_alignment_limits_the_encoder_window(scheduler_cls, running):
@@ -316,8 +315,9 @@ def test_mamba_alignment_limits_the_encoder_window(scheduler_cls, running):
 
     scheduler.max_num_scheduled_tokens = 16
     scheduler.need_mamba_block_aligned_split = True
-    with patch.object(scheduler, "_mamba_block_aligned_split", return_value=4):
+    with patch.object(scheduler, "_mamba_block_aligned_split", return_value=4) as align:
         output = scheduler.schedule()
+    align.assert_called_once()
     assert output.num_scheduled_tokens == {request.request_id: 4}
     assert output.scheduled_encoder_inputs == {request.request_id: [1 if running else 0]}
 
@@ -338,7 +338,6 @@ def test_encoder_budget_cannot_split_a_full_prefill(scheduler_cls):
     assert output.num_scheduled_tokens[successor.request_id] == successor.num_prompt_tokens
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Check main speculative padding after Mamba alignment")
 @pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 def test_clipped_speculative_padding_schedules_one_token(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
