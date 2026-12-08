@@ -175,6 +175,7 @@ def test_bilateral_chunks_copy_each_token_once(
             sender.start_load_kv(meta)
             sender.save_kv_layer("model.layers.0.attn")
             sender.wait_for_save()
+            test_push_sending.wait_for_completions(sender)
             assert all(call.args[1] is None for call in sender._send_done.call_args_list)
             if end < 29:
                 for destination in sender._reqs_send_state["d-request"].destinations.values():
@@ -224,6 +225,8 @@ def test_mamba_dcp_preserves_tp_state_bytes(
     """DCP must neither drop TP state shards nor apply attention token stripes."""
     backends = SimpleNamespace(MAMBA1="MAMBA1", MAMBA2="MAMBA2", GDN_ATTN="GDN_ATTN")
     monkeypatch.setattr(base_worker, "MambaAttentionBackendEnum", backends)
+    if mamba_type == "MAMBA1":
+        monkeypatch.setattr(base_worker, "vllm_version_is", lambda version: version == "0.34.0")
     monkeypatch.setattr(
         base_worker, "torch", SimpleNamespace(tensor=lambda *args, **kwargs: SimpleNamespace(element_size=lambda: 1))
     )
@@ -307,6 +310,7 @@ def test_mamba_dcp_preserves_tp_state_bytes(
             )
             sender.start_load_kv(meta)
             sender.wait_for_save()
+            test_push_sending.wait_for_completions(sender)
             if end < 8:
                 sender.engine.batch_transfer_sync_write.assert_not_called()
                 # Redundant replicas may finish early; required state shards may not.
@@ -339,6 +343,7 @@ def test_invalid_producer_interleave_is_rejected(worker, monkeypatch, p_dcp, d_d
     worker.transfer_metadata = replace(worker.transfer_metadata, cp_kv_cache_interleave_size=2)
     worker.start_load_kv(metadata(0, 8, prompt=8, tp=d_dcp))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
     assert len(worker._send_done.call_args_list) == d_dcp
     assert all("P page size" in call.args[1] for call in worker._send_done.call_args_list)
@@ -378,6 +383,7 @@ def test_receiver_waits_for_last_source_shard(worker, monkeypatch, producers, wr
         for rank, sender in enumerate(senders):
             if rank != delayed_rank:
                 sender.wait_for_save()
+                test_push_sending.wait_for_completions(sender)
         # Non-owner replicas send DONE too, but cannot substitute for shard 1.
         senders[delayed_rank]._send_done.assert_not_called()
         assert not worker.get_transfer_results().finished_recving
@@ -387,6 +393,7 @@ def test_receiver_waits_for_last_source_shard(worker, monkeypatch, producers, wr
     finally:
         release.set()
     senders[delayed_rank].wait_for_save()
+    test_push_sending.wait_for_completions(senders[delayed_rank])
     result = worker.get_transfer_results()
     assert result.finished_recving == {"d-request"}
     assert result.failed_recving == ({"d-request"} if write_fails else set())

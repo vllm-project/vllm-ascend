@@ -21,7 +21,7 @@ from vllm.v1.attention.backend import (
     MLAAttentionImpl,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -83,6 +83,7 @@ from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     dispose_layer,
+    enable_custom_op,
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp,
     enable_sp,
@@ -537,6 +538,14 @@ class AscendSFABackend(AttentionBackend):
 
             return AscendSFADCPImpl
         return AscendSFAImpl
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if type(spec) is MLAAttentionSpec and spec.cache_role is SparseCacheRole.SPARSE:
+            from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
+
+            return customize_hisparse_source_spec(spec)
+        return spec
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
@@ -1030,6 +1039,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
         self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
+        self.use_glm_int8_qsfa = (
+            getattr(hf_text_config, "model_type", None) == "glm_moe_dsa"
+            and get_current_hardware_profile().supports(HardwareCapability.GLM_DSA_PACKED_INT8_QSFA)
+            and enable_custom_op()
+        )
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
                 self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config

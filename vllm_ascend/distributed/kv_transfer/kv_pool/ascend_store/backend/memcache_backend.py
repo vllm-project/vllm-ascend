@@ -586,8 +586,9 @@ class MemcacheBackend(Backend):
                 continue
             try:
                 size = int(key_info.size())
-                gvas = key_info.gva_list()
-                readable.append(size > 0 and bool(gvas) and int(gvas[0]) > 0)
+                raw_gvas = key_info.gva_list()
+                gvas = [int(gva) for gva in raw_gvas] if raw_gvas else []
+                readable.append(size > 0 and any(gva > 0 for gva in gvas))
             except (AttributeError, IndexError, TypeError, ValueError) as exc:
                 raise BatchResultShapeError("batch_get_key_info returned invalid key metadata") from exc
         return readable
