@@ -54,6 +54,7 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     validate_expert_checkpoint_layout,
     validate_expert_reload_methods,
 )
+from vllm_ascend.worker.sentinel.graph_recovery import recover_acl_graphs
 from vllm_ascend.worker.sentinel.uce_fault import (
     HbmUceNonKvFault,
     HbmUceUnrecoverableFault,
@@ -72,6 +73,7 @@ def _agree_retry(
 ) -> bytes:
     """Agree before restart so no rank rebuilds collectives while a peer rejects retry.
 
+    All DP/TP participants also need the same graph-recapture decision.
     compare_set prevents late reports from reversing a timeout or rejection.
     """
     store.set(rank_key, report)
@@ -270,7 +272,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         self.worker_faulted = False
         self.fault_info: str | None = None
         self._fault_lock = threading.Lock()
-        # Remains set on any recovery failure, including connector failure.
+        # Remains set on any recovery failure, including connector or graph failure.
         self._recovery_in_progress = False
         self._recovery_connectors = []
         self._recovery_regions = []
@@ -322,8 +324,9 @@ class WorkerSentinel(GPUWorkerSentinel):
         )
         # Upstream scale_down also calls retry with its original instruction.
         is_retry = ft_request.instruction == "retry"
+        hbm_detected = False
         if is_retry:
-            self._prepare_retry(ft_request)
+            hbm_detected = self._prepare_retry(ft_request)
         self.reset_device()
         super().retry(ft_request)
         if use_cann_megamoe(self.worker.vllm_config):
@@ -331,10 +334,10 @@ class WorkerSentinel(GPUWorkerSentinel):
             torch.npu.synchronize()
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         if is_retry:
-            self._restore_kv_connector_after_retry()
+            self._restore_after_retry(ft_request.request_id, hbm_detected)
         self._complete_worker_recovery(ft_request.request_id)
 
-    def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
+    def _prepare_retry(self, ft_request: FaultToleranceRequest) -> bool:
         """Classify UCE and agree on recovery before restarting devices.
 
         EngineCore separately votes on recovery completion and prefix reset.
@@ -382,6 +385,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
         self._prepare_retry_transfers(store, dp_rank, local_size, rank_key, members, timeout)
+        return decision == b"kv"
 
     def _prepare_retry_transfers(self, store, dp_rank, local_size, rank_key, members, timeout) -> None:
         """Release transfers on every retry participant before any rank restarts."""
@@ -428,6 +432,13 @@ class WorkerSentinel(GPUWorkerSentinel):
         runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
         if hasattr(runner_connector, "set_disabled"):
             runner_connector.set_disabled(False)
+
+    def _restore_after_retry(self, request_id: str, hbm_detected: bool) -> None:
+        """Restore transfers before HBM graph capture can issue dummy forwards."""
+        self._restore_kv_connector_after_retry()
+        # All participants use the agreed decision to preserve MC2 collective order.
+        if hbm_detected:
+            recover_acl_graphs(self.worker, request_id)
 
     def _complete_worker_recovery(self, request_id: str) -> None:
         """Clear temporary recovery state and leave quarantine after all stages succeed."""
