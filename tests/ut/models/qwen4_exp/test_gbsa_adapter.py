@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -65,6 +66,7 @@ def test_qsa_gbsa_uses_kernel_paged_cache(dtype, tail_tokens, storage_page_size,
 
     namespace = {
         "torch": torch,
+        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "generic_block_sparse_attention_metadata": metadata,
         "generic_block_sparse_attention": attention,
@@ -154,6 +156,7 @@ def test_qsa_gbsa_reuses_step_zero_mtp_tail():
 
     namespace = {
         "torch": torch,
+        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "generic_block_sparse_attention_metadata": metadata,
         "generic_block_sparse_attention": attention,
@@ -213,6 +216,7 @@ def test_qsa_gbsa_preserves_all_512_groups_with_implicit_tail(tail):
 
     namespace = {
         "torch": torch,
+        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "generic_block_sparse_attention_metadata": metadata,
         "generic_block_sparse_attention": attention,
@@ -380,6 +384,7 @@ def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len():
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
     namespace = {
         "torch": torch,
+        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "generic_block_sparse_attention_metadata": lambda *args, **kwargs: torch.empty(0),
         "generic_block_sparse_attention": lambda query, *args, **kwargs: (torch.zeros_like(query), torch.empty(0)),

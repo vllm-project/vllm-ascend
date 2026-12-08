@@ -22,6 +22,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import torch
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
@@ -723,7 +724,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     and all(end >= start for start, end in zip(starts, starts[1:]))
                 ):
                     metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
-        if for_capture or full_pcp_graph:
+        # BI uses row-wise packed KV for prefill and decode alike.
+        if for_capture or full_pcp_graph or envs.VLLM_BATCH_INVARIANT:
             return metadata
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
@@ -770,6 +772,10 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     @staticmethod
     def get_name() -> str:
         return "QWEN4_EXP_QSA_ASCEND"
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
 
     @classmethod
     def supports_pcp(cls) -> bool:
