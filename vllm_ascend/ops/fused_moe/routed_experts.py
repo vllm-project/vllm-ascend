@@ -564,6 +564,28 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         return topk_weights, topk_ids
 
+    def _can_route_on_owner(self, moe_comm_method, enable_force_load_balance: bool) -> bool:
+        return (
+            self.quant_type == QuantType.W4A8
+            and not enable_force_load_balance
+            and not _EXTRA_CTX.is_draft_model
+            and _EXTRA_CTX.max_tokens_across_dp > 0
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+            and not self.moe_config.is_sequence_parallel
+            and moe_comm_method.prepare_finalize.can_use_flat_ep()
+            and type(self.router) is AscendFusedTopKRouter
+            and self.router.eplb_state is None
+            and self.router.capture_fn is None
+            and self.router.custom_routing_function is None
+            and self.router._expert_pool_binding is None
+            and self.router.scoring_func == "sqrtsoftplus"
+            and not self.apply_router_weight_on_input
+            and not self.mix_placement
+            and not get_ascend_config().enable_force_eplb
+            and self.moe_config.num_experts < 2**24
+        )
+
     def forward_impl(
         self,
         *,
@@ -611,26 +633,47 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
         ):
             prepare_quant_type = QuantType.NONE
-        prepare_output = moe_comm_method.prepare(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            # The SP model wrapper already shards and gathers the MoE sequence.
-            replace_allreduce=self.moe_config.is_sequence_parallel,
-            quant_type=prepare_quant_type,
-        )
-        hidden_states = prepare_output.hidden_states
-        router_logits = prepare_output.router_logits
-        mc2_mask = prepare_output.mc2_mask
-        padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
-        pertoken_scale = prepare_output.pertoken_scale
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
+        if self._can_route_on_owner(moe_comm_method, enable_force_load_balance):
+            assert isinstance(self.router, AscendFusedTopKRouter)
+            assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+            padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
+            local_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, padding)) if padding else router_logits
+            local_ids = (
+                torch.nn.functional.pad(input_ids, (0, padding)) if padding and input_ids is not None else input_ids
+            )
+            weights, ids = self.router._compute_native_routing(
+                hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True
+            )
+            hidden_states, topk_weights, topk_ids, pertoken_scale = (
+                moe_comm_method.prepare_finalize.prepare_owner_routes(hidden_states, weights, ids)
+            )
+            # Ordinary hash layers in this segment still consume the shared IDs.
+            if self.router.is_routing_input_ids_producer and self.router.routing_input_ids_buffer is not None:
+                assert input_ids is not None
+                self.router._prepare_routing_input_ids(input_ids, hidden_states.shape[0])
+            mc2_mask = None
+            padded_hidden_states_shape = None
+        else:
+            prepare_output = moe_comm_method.prepare(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                # The SP model wrapper already shards and gathers the MoE sequence.
+                replace_allreduce=self.moe_config.is_sequence_parallel,
+                quant_type=prepare_quant_type,
+            )
+            hidden_states = prepare_output.hidden_states
+            router_logits = prepare_output.router_logits
+            mc2_mask = prepare_output.mc2_mask
+            padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
+            pertoken_scale = prepare_output.pertoken_scale
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
