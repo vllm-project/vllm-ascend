@@ -9,7 +9,7 @@ import torch_npu
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops, needs_plain_qli_compat
 from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
 bootstrap_custom_op_env(include_vendor_lib=True)
@@ -402,7 +402,11 @@ def _check_qli_candidate_vector_repeats(queries, context, ratio, mode, topk):
         )
         candidate_output = None
     else:
-        qli, qli_metadata = get_cann_qli_ops()
+        if mode == 3 and needs_plain_qli_compat(heads, ratio):
+            qli = torch.ops._C_ascend.npu_quant_lightning_indexer_v2
+            qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata
+        else:
+            qli, qli_metadata = get_cann_qli_ops()
         candidate_args = dict(candidate_topk_blocks=2048, candidate_block_size=8) if mode == 1 else {}
         metadata = qli_metadata(heads, 1, width, topk, 2, **candidate_args, **metadata_args)
         result = qli(

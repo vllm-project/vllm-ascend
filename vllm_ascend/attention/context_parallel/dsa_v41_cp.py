@@ -373,6 +373,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._device_metadata_tasks = ()
         self._smla_metadata.zero_()
         self._qli_metadata.zero_()
+        if self._qli_local_metadata is not None:
+            self._qli_local_metadata.zero_()
         self._c2_ring_metadata.zero_()
         if self._a5_smla_metadata is not None:
             self._a5_smla_metadata.zero_()

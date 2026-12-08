@@ -366,6 +366,37 @@ class TestSharedPCPMetadata:
         assert result[PREFIXES["compressor_state"]].c2_ring_metadata is not None
         assert result[PREFIXES["compressor_state"]].global_metadata.c2_ring_metadata is not None
 
+    @pytest.mark.parametrize("has_candidate_source", [False, True])
+    def test_a3_qli_compat_metadata_keeps_native_candidate_metadata(self, builders, monkeypatch, has_candidate_source):
+        owners = builders(specialized=True, ratio=2)
+        builder = owners["index_k"]
+        config = builder.vllm_config.model_config.hf_text_config
+        config.index_n_heads = 32
+        config.index_head_dim = 128
+        config.compress_ratios = [2]
+        config.candidate_source_layer_id = 0 if has_candidate_source else -1
+        config.candidate_topk_blocks = 64
+        config.candidate_block_size = 8
+        builder._supports_device_ops = True
+        local = Mock(return_value=torch.full((dsa_v41.V41_METADATA_BUFFER_SIZE,), 1, dtype=torch.int32))
+        native = Mock(return_value=torch.full((dsa_v41.V41_METADATA_BUFFER_SIZE,), 2, dtype=torch.int32))
+        monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", local, raising=False)
+        monkeypatch.setattr(dsa_v41, "get_cann_qli_ops", lambda: (None, native))
+
+        metadata = _build_planes(owners, _batch(2, 0, "prefill"))[PREFIXES["index_k"]]
+
+        local.assert_called_once()
+        assert "candidate_topk_blocks" not in local.call_args.kwargs
+        torch.testing.assert_close(metadata.qli_local_metadata, local.return_value)
+        if has_candidate_source:
+            native.assert_called_once()
+            assert native.call_args.kwargs["candidate_topk_blocks"] == 64
+            torch.testing.assert_close(metadata.qli_metadata, native.return_value)
+            assert metadata.qli_metadata.data_ptr() != metadata.qli_local_metadata.data_ptr()
+        else:
+            native.assert_not_called()
+            assert metadata.qli_metadata is None
+
     def test_direct_build_without_batch_cache(self, builders):
         builder = builders(specialized=True)["swa"]
         batch = _batch(2, 0, "prefill")

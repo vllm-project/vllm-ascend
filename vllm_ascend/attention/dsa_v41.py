@@ -50,7 +50,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
-from vllm_ascend.ops.cann_qli import get_cann_qli_ops
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops, needs_plain_qli_compat
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -241,6 +241,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
+    qli_local_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
     c2_complete_mask: torch.Tensor | None = None
@@ -942,6 +943,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
+        self._qli_local_metadata = (
+            torch.zeros_like(self._qli_metadata)
+            if build_query_metadata and self._cache_kind == "index_k" and not self._uses_a5_packed_cache
+            else None
+        )
         if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
@@ -1813,15 +1819,11 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                     )
                     self._qli_metadata.copy_(value)
             else:
+                num_heads = int(_config_value(text_config, "index_n_heads"))
+                args = (num_heads, 1, int(_config_value(text_config, "index_head_dim")), index_topk, 2)
 
-                def build_qli_metadata() -> None:
-                    _, qli_metadata = get_cann_qli_ops()
-                    value = qli_metadata(
-                        int(_config_value(text_config, "index_n_heads")),
-                        1,
-                        int(_config_value(text_config, "index_head_dim")),
-                        index_topk,
-                        2,
+                def metadata_kwargs():
+                    return dict(
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
                         seqused_k=req.cache_seq_lens,
                         cmp_residual_k=residual,
@@ -1832,6 +1834,31 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         layout_k="PA_BBND",
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
+                    )
+
+                if needs_plain_qli_compat(num_heads, req.compress_ratio):
+                    local_metadata = self._qli_local_metadata
+                    assert local_metadata is not None
+
+                    def build_local_metadata() -> None:
+                        value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(*args, **metadata_kwargs())
+                        local_metadata.copy_(value)
+
+                    req.qli_local_metadata = self._publish_task(
+                        self.common_v41_batch_metadata,
+                        f"qli_local:c{req.compress_ratio}",
+                        local_metadata,
+                        DeviceMetadataStage.INDEXER,
+                        build_local_metadata,
+                    )
+                    if not emits_candidates:
+                        return
+
+                def build_qli_metadata() -> None:
+                    _, qli_metadata = get_cann_qli_ops()
+                    value = qli_metadata(
+                        *args,
+                        **metadata_kwargs(),
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
                     )

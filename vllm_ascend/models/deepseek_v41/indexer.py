@@ -21,7 +21,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
-from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops, needs_plain_qli_compat
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
@@ -354,6 +354,15 @@ class DeepseekV41Indexer(nn.Module):
                 candidate_block_indices=candidates,
                 candidate_block_length=candidate_lengths,
                 candidate_block_size=candidate_block_size,
+                **common,
+            )
+        elif not is_candidate_source and needs_plain_qli_compat(quantized_query.shape[1], self.compress_ratio):
+            op_metadata = source_metadata.qli_local_metadata
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+            selected, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+                *indexer_inputs,
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
                 **common,
             )
         else:
