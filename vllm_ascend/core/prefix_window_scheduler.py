@@ -64,6 +64,12 @@ class _WindowedConnector(KVConnectorBase_V1):
     Exists only for the duration of one ``Scheduler.schedule()`` call. All
     other calls/attributes are delegated to the real connector; ``None``
     lookups (async KV not ready yet) are passed through untouched.
+
+    NOTE: forcing recompute zeroes the external increment. This relies on the
+    inner connector NOT holding a reservation between
+    ``get_num_new_matched_tokens`` and ``update_state_after_alloc(0)`` (the
+    vLLM offloading connector releases its sync-load budget there; the LMCache
+    connector holds none, so this is a no-op on the target stack).
     """
 
     def __init__(self, inner, tau1: int, tau2: int):
@@ -183,14 +189,15 @@ class PrefixWindowScheduler(Scheduler):
         self._pw_tau1 = int(getattr(_cfg, "tau1", 1024))
         self._pw_tau2 = int(getattr(_cfg, "tau2", 23296))
 
-    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+    def schedule(self, *args, **kwargs) -> SchedulerOutput:
+        # Forward verbatim so an upstream signature change cannot break us.
         if not self._pw_enabled or self.connector is None:
-            return super().schedule(throttle_prefills)
+            return super().schedule(*args, **kwargs)
         original = self.connector
         self.connector = _WindowedConnector(
             original, self._pw_tau1, self._pw_tau2)
         try:
-            return super().schedule(throttle_prefills)
+            return super().schedule(*args, **kwargs)
         finally:
             self.connector = original
 

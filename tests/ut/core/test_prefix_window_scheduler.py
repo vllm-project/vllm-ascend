@@ -76,6 +76,9 @@ def test_window_hit_forces_recompute(monkeypatch):
     assert out.num_scheduled_tokens[req.request_id] == 9000
     assert req.num_computed_tokens == 9000
     assert _saw_window(lg), "window decision log missing"
+    # the proxy must forward connector entry points (a base-class method would
+    # otherwise shadow the inner connector and silently drop the metadata)
+    assert connector.build_connector_meta.called
 
 
 # ---------------------------------------------------------------- P0-b
@@ -286,3 +289,13 @@ def test_async_scheduler_does_not_shadow_schedule():
     instead of silently losing the window (the async path must call super())."""
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
     assert "schedule" not in AsyncScheduler.__dict__
+
+
+# ---------------------------------------------------------------- P0-j delegation
+def test_proxy_delegates_connector_attributes():
+    """Non-callable base-class attributes must come from the inner connector."""
+    inner = MagicMock()
+    inner.role = "kv_producer"
+    proxy = _WindowedConnector(inner, TAU1, TAU2)
+    assert proxy.role == "kv_producer"
+    assert proxy._inner is inner
