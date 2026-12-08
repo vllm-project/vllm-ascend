@@ -100,10 +100,11 @@ RUN case "$TARGETPLATFORM" in \
   *) echo "Unsupported platform: $TARGETPLATFORM" && exit 1 ;; \
 esac
 
-# ===== Install FLA =====
+# ===== Install NPU runtime dependencies =====
 ARG FLA_VERSION="26.11.0.dev20261126"
 ARG FLA_PACKAGE="flash-linear-attention-npu-a5"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0"
+ARG UCM_VERSION="0.10.0"
 RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     # Install memfabric_hybrid kernels
@@ -116,6 +117,8 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
         "flash-attn-npu==${FLASH_ATTN_NPU_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
+    # Install UCM for prefix caching
+    python3 -m pip install "uc-manager[cann921-a5]==${UCM_VERSION}" && \
     python3 -m pip cache purge
 
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \

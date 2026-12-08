@@ -55,6 +55,9 @@ defaults:
   run:
     shell: bash -el {0}
 
+env:
+  UCM_E2E_TEST: tests/e2e/pull_request/one_card/test_ucm_prefix_cache.py
+
 concurrency:
   # Only opening/reopening the PR or requesting CI may replace its current run.
   group: >-
@@ -291,6 +294,15 @@ jobs:
               - 'tests/e2e/*.sh'
               - 'tools/**'
               - 'CMakeLists.txt'
+              # Runtime recipe and engine pin changes also exercise the A2 UCM gate.
+              - 'Dockerfile'
+              - 'Dockerfile.openEuler'
+              - 'Dockerfile.a3'
+              - 'Dockerfile.a3.openEuler'
+              - 'Dockerfile.a5'
+              - 'Dockerfile.a5.openEuler'
+              - '.github/vllm-release-tag.commit'
+              - '.github/vllm-main-verified.commit'
               # Requires a run-enabling label, but stays out of ci_pipeline so
               # ready-precise is not escalated to the full suite.
               - '.github/workflows/scripts/test_selector.py'
@@ -597,6 +609,10 @@ jobs:
             echo "No ${EXTRA_OBJECT} on OBS (HTTP ${http_code}); skipped"
             rm -f extra_recommended_tests.obs.yaml
           fi
+
+      - name: Include the A2 UCM E2E for source changes
+        if: needs.pre-commit.outputs.src == 'true'
+        run: printf '\n%s\n' "$UCM_E2E_TEST" >> recommended_pytest_paths.txt
 
       - name: Export coverage paths output
         id: export-paths
@@ -1125,6 +1141,7 @@ jobs:
           HAS_MAIN2MAIN_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'main2main') }}
           HAS_READY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-precise') }}
           HAS_READY_A5_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
+          SELECTED_GROUPS: ${{ needs.select-tests.outputs.test_groups }}
           SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
           MATCHED_MODULES: ${{ needs.select-tests.outputs.matched_modules }}
           # The in-job CODEOWNERS gate steps above; 'skipped' on lint-failed
@@ -1294,6 +1311,14 @@ jobs:
                   fi
                 fi
               fi
+            fi
+          fi
+
+          if [ "$PRE_COMMIT_RESULT" = success ] && { [ "$SRC_FILTER" = true ] || [ "$CI_PIPELINE_LOGIC_FILTER" = true ]; }; then
+            if ! jq -e --arg path "$UCM_E2E_TEST" \
+                'any(.[]; .npu_type == "a2" and .num_npus == 1 and (.tests | split(" ") | index($path)) != null)' \
+                <<< "${SELECTED_GROUPS:-[]}" >/dev/null || [ "${{ needs.run-selected-tests.result }}" != success ]; then
+              add "The A2 UCM prefix-cache test must be selected and its NPU job must succeed."
             fi
           fi
 

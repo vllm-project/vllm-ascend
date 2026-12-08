@@ -299,9 +299,16 @@ jobs:
         if: ${{ matrix.group.npu_type != 'cpu' }}
         env:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
+          TEST_UCM: ${{ contains(matrix.group.tests, 'tests/e2e/pull_request/one_card/test_ucm_prefix_cache.py') }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
-          pip install uc-manager
+          if [ "$TEST_UCM" = true ]; then
+            ucm_version=$(sed -n 's/^ARG UCM_VERSION="\([^"]*\)"$/\1/p' Dockerfile)
+            ucm_package=$(sed -n 's/.*pip install "\(uc-manager\[[^]]*\]\)==[^"]*".*/\1/p' Dockerfile)
+            pip install "${ucm_package:?Missing A2 UCM extra}==${ucm_version:?Missing A2 UCM version}"
+          else
+            pip install uc-manager
+          fi
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
