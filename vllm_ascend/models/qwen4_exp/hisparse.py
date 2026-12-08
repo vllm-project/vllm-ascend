@@ -238,7 +238,8 @@ def run_qsa_hisparse(
             block_size = resident.shape[1]
             logical_pages = logical // block_size
             page_indices = logical_pages.clamp(0, block_table.shape[1] - 1).long()
-            pages = block_table.index_select(0, states.clamp_min(0).long()).gather(1, page_indices)
+            state_rows = states.clamp_min(0).long()
+            pages = block_table[state_rows[:, None], page_indices]
             physical = pages * (resident.stride(0) // resident.stride(1)) + logical.remainder(block_size)
             # Core reserves resident block zero for unmapped pages.
             valid = (states[:, None] >= 0) & (pages > 0) & (logical_pages < block_table.shape[1]) & (logical >= 0)

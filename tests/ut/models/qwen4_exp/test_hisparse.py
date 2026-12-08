@@ -36,7 +36,7 @@ def test_triton_indexer_metadata_only_used_for_scoped_single_token_decode(monkey
     )
     vars(common).update(overrides)
 
-    with qsa.use_triton_qsa_indexer_metadata(True):
+    with qsa.qsa_metadata_build_scope(full_graph=False, use_triton_indexer=True):
         assert qsa.qsa_indexer.build_qsa_metadata(common) == ("torch" if overrides else "triton")
     assert qsa.qsa_indexer.build_qsa_metadata(common) == "torch"
 
@@ -264,8 +264,10 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
 @pytest.mark.parametrize("for_capture", [False, True], ids=["eager", "capture"])
 def test_resident_decode_dispatch(monkeypatch, for_capture):
     query = torch.zeros(2, 1, 8)
-    # The backing has one padding row between pages.
-    resident = torch.arange(4 * 129 * 16, dtype=torch.float32).reshape(4, 129, 16)[:, :128]
+    # Keep a padding row between pages and distinguish the hot and resident rows.
+    backing = torch.arange(4 * 129 * 16, dtype=torch.float32).reshape(4, 129, 16)
+    resident = backing[:, :128]
+    hot = (backing + backing.numel())[:, :128]
     slots = torch.empty(0, dtype=torch.int64)
     cache = Mock(
         all_context_pages_resident=True,
@@ -278,7 +280,7 @@ def test_resident_decode_dispatch(monkeypatch, for_capture):
         dtype=torch.int32,
     )
     group = Mock(logical_topk_indices=torch.empty(2, 11, dtype=torch.int32))
-    group.physical_kv_cache.return_value = resident
+    group.physical_kv_cache.return_value = hot
     layer = SimpleNamespace(
         index_group=group, hisparse_cache=cache, num_kv_heads=1, indexer=SimpleNamespace(token_topk=8)
     )
@@ -299,11 +301,13 @@ def test_resident_decode_dispatch(monkeypatch, for_capture):
 
     if for_capture:
         cache.swap_in.assert_called_once()
+        expected_cache = hot
     else:
         cache.swap_in.assert_not_called()
+        expected_cache = resident
     attend.assert_called_once()
     _, keys, values, _, _, _, _, lengths, _ = attend.call_args.args
     assert lengths.tolist() == [6, 5]
     packed = torch.cat((keys, values), dim=-1)[:, :, 0]
-    torch.testing.assert_close(packed[0, :6], torch.cat((resident[3, 124:128], resident[2, :2])))
-    torch.testing.assert_close(packed[1, :5], resident[2, :5])
+    torch.testing.assert_close(packed[0, :6], torch.cat((expected_cache[3, 124:128], expected_cache[2, :2])))
+    torch.testing.assert_close(packed[1, :5], expected_cache[2, :5])

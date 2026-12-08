@@ -26,16 +26,17 @@ from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
-
-from .qsa import use_triton_qsa_indexer_metadata
 
 
 class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
@@ -132,12 +133,20 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
 
-    def prepare_attn(self, input_batch: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    def prepare_attn(
+        self,
+        input_batch: AscendInputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope
 
-        cudagraph_mode = kwargs.get("cudagraph_mode")
-        if cudagraph_mode is None and args:
-            cudagraph_mode = args[0]
         full_graph = cudagraph_mode == CUDAGraphMode.FULL
         # FULL padding inserts dummy query boundaries. The Torch builder
         # uses the live CPU boundaries to keep those rows unmapped.
@@ -145,14 +154,21 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             self._use_triton_indexer_metadata
             and cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
             and not input_batch.is_dummy
-            and not kwargs.get("for_capture", False)
+            and not for_capture
             and (not full_graph or input_batch.num_tokens == input_batch.num_tokens_after_padding)
         )
-        with (
-            qsa_metadata_build_scope(full_graph=full_graph),
-            use_triton_qsa_indexer_metadata(use_triton_indexer),
-        ):
-            metadata = super().prepare_attn(input_batch, *args, **kwargs)
+        with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+            metadata = super().prepare_attn(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 

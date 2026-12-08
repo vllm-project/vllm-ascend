@@ -618,16 +618,19 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
 
 _qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
+_use_triton_indexer_metadata = ContextVar("qwen4_use_triton_indexer_metadata", default=False)
 
 
 @contextmanager
-def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
-    """Expose the Qwen model state's replay mode during the parent metadata build."""
-    token = _qsa_full_graph_replay.set(full_graph)
+def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = False) -> Iterator[None]:
+    """Expose the Qwen model state's replay mode and Indexer builder choice."""
+    graph_token = _qsa_full_graph_replay.set(full_graph)
+    indexer_token = _use_triton_indexer_metadata.set(use_triton_indexer)
     try:
         yield
     finally:
-        _qsa_full_graph_replay.reset(token)
+        _use_triton_indexer_metadata.reset(indexer_token)
+        _qsa_full_graph_replay.reset(graph_token)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -866,20 +869,9 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 # required before LightningIndexer or the Triton QSA selector consumes them.
 QSAIndexerBackend.uses_descriptor_cache_view = True
 
+
 # The upstream builder resolves the metadata function from its module globals.
 # Scope the Triton path to the active model's attention preparation.
-_use_triton_indexer_metadata = ContextVar("qwen4_use_triton_indexer_metadata", default=False)
-
-
-@contextmanager
-def use_triton_qsa_indexer_metadata(enabled: bool) -> Iterator[None]:
-    token = _use_triton_indexer_metadata.set(enabled)
-    try:
-        yield
-    finally:
-        _use_triton_indexer_metadata.reset(token)
-
-
 def _build_qsa_indexer_metadata(common: CommonAttentionMetadata, *buffers, **kwargs):
     if (
         _use_triton_indexer_metadata.get()
