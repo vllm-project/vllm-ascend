@@ -274,6 +274,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             and self.pcp_size == 1
             and getattr(parallel_config, "tensor_parallel_size", 1) == 8
             and getattr(parallel_config, "decode_context_parallel_size", 1) == 8
+            and self.head_dim == 128
+            and self.local_num_heads == 12
         )
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
         self.pcp_rank = self.pcp_group.rank_in_group if self.pcp_group is not None else 0
@@ -520,7 +522,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         gate_layout = self.gate_layout
         fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
         o_proj = getattr(self.o_proj, "custom_op", None)
-        activation = getattr(self.o_norm, "activation", "sigmoid")
         use_fused_norm = (
             fused_norm is not None
             and gate_layout.group is not None
@@ -531,9 +532,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             and self.head_dim == 128
             and 0 < gate_layout.heads <= 12
             and hidden.dtype == torch.bfloat16
-            and getattr(self.o_norm, "bias", None) is None
-            and getattr(self.o_norm, "norm_before_gate", True)
-            and activation in ("sigmoid", "silu", "swish")
             and self.o_norm.weight.dtype in (torch.float32, torch.bfloat16)
         )
         core_shape = (1, capacity, self.local_num_heads, self.head_dim)
@@ -599,13 +597,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if use_fused_norm:
             assert fused_norm is not None and isinstance(o_proj, OProjRowParallelOp) and received_gate is not None
             rank_major_gate = received_gate.view(gate_layout.size, capacity, gate_layout.heads, gate_layout.head_dim)
+            # Kimi KDA constructs its output norm with sigmoid gating.
             send_buf = fused_norm(
                 norm_input.contiguous() if norm_input is not None else core_out,
                 rank_major_gate,
                 self.o_norm.weight,
                 norm_input.shape[1] if norm_input is not None else 0,
                 self.o_norm.eps,
-                activation in ("silu", "swish"),
             )
             if norm_input is not None:
                 maybe_save_kv_layer_to_connector("", [])
@@ -925,19 +923,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     def _try_rank_local_fused_norm(self, norm_input: torch.Tensor, gate: torch.Tensor, output: torch.Tensor) -> bool:
         # This operator is registered by the ascend950 native build.
         fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
-        activation = getattr(self.o_norm, "activation", "sigmoid")
         if (
             fused_norm is None
-            or norm_input.device.type != "npu"
-            or norm_input.dtype != torch.bfloat16
-            or gate.dtype != norm_input.dtype
-            or output.dtype != norm_input.dtype
-            or self.head_dim != 128
-            or self.local_num_heads != 12
-            or gate.shape != output.shape[1:]
-            or getattr(self.o_norm, "bias", None) is not None
-            or not getattr(self.o_norm, "norm_before_gate", True)
-            or activation not in ("sigmoid", "silu", "swish")
+            or not (norm_input.dtype == gate.dtype == torch.bfloat16)
             or self.o_norm.weight.dtype not in (torch.float32, torch.bfloat16)
         ):
             return False
@@ -953,11 +941,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.o_norm.weight,
             norm_input.shape[1],
             self.o_norm.eps,
-            activation in ("silu", "swish"),
         )
         fused_norm_out = getattr(fused_norm, "out", None)
         if fused_norm_out is not None and output.is_contiguous():
-            fused_norm_out(*norm_args, output)
+            fused_norm_out(*norm_args, False, output)
         else:
             output.copy_(fused_norm(*norm_args))
         return True

@@ -23,8 +23,8 @@ def setup():
     output = torch.zeros((1, 7, 12, 128), dtype=torch.bfloat16)
     fused = Mock(return_value=torch.ones_like(output), out=Mock())
     ops = SimpleNamespace(fused_transpose_gated_rmsnorm=fused)
-    norm = SimpleNamespace(weight=torch.ones(128), eps=1e-6, activation="sigmoid")
-    layer = SimpleNamespace(o_norm=norm, prefix="kda", head_dim=128, local_num_heads=12)
+    norm = SimpleNamespace(weight=torch.ones(128), eps=1e-6)
+    layer = SimpleNamespace(o_norm=norm, prefix="kda")
     meta = SimpleNamespace(num_prefills=0)
     runtime = SimpleNamespace(Tensor=torch.Tensor, bfloat16=torch.bfloat16, float32=torch.float32)
     runtime.ops = SimpleNamespace(_C_ascend=ops)
@@ -33,13 +33,13 @@ def setup():
         "get_forward_context": lambda: SimpleNamespace(attn_metadata={"kda": meta}),
     }
     exec(compile(ast.Module(body=[selector], type_ignores=[]), str(path), "exec"), scope)
-    x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=output.shape)
+    x = SimpleNamespace(dtype=torch.bfloat16, shape=output.shape)
     gate = torch.zeros_like(output[0])
     run_selector = scope[selector.name]
     assert callable(run_selector)
 
-    def run():
-        return run_selector(layer, x, gate, output)
+    def run(gate_input: torch.Tensor = gate):
+        return run_selector(layer, x, gate_input, output)
 
     return SimpleNamespace(run=run, fused=fused, ops=ops, layer=layer, meta=meta, x=x, gate=gate, output=output)
 
@@ -60,18 +60,22 @@ def test_rank_local_uses_allocation_when_out_is_unavailable(setup):
     setup.fused.out = None
     assert setup.run()
     setup.fused.assert_called_once()
+    assert setup.fused.call_args.args[3:] == (7, 1e-6)
     assert torch.equal(setup.output, setup.fused.return_value)
 
 
-@pytest.mark.parametrize("reason", ["operator unavailable", "prefill", "head dimension"])
+@pytest.mark.parametrize("reason", ["operator unavailable", "prefill", "norm dtype", "gate dtype"])
 def test_rank_local_declines_unsupported_input(setup, reason):
+    gate = setup.gate
     if reason == "operator unavailable":
         del setup.ops.fused_transpose_gated_rmsnorm
     elif reason == "prefill":
         setup.meta.num_prefills = 1
+    elif reason == "norm dtype":
+        setup.x.dtype = torch.float16
     else:
-        setup.layer.head_dim = 64
+        gate = gate.half()
 
-    assert not setup.run()
+    assert not setup.run(gate)
     setup.fused.assert_not_called()
     setup.fused.out.assert_not_called()

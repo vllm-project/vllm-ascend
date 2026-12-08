@@ -3344,7 +3344,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &vllm_ascend::npu_qsa_union_inputs);
 #ifdef VLLM_ASCEND_ACLNN_FUSED_TRANSPOSE_GATED_RMSNORM
     ops.def("fused_transpose_gated_rmsnorm(Tensor x, Tensor received_gate, Tensor weight, "
-            "int num_actual_tokens, float eps, bool is_silu) -> Tensor");
+            "int num_actual_tokens, float eps, bool is_silu=False) -> Tensor");
     ops.def("fused_transpose_gated_rmsnorm.out(Tensor x, Tensor received_gate, Tensor weight, "
             "int num_actual_tokens, float eps, bool is_silu, Tensor(a!) out) -> Tensor(a!)");
     ops.impl("fused_transpose_gated_rmsnorm.out", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnormImpl);
