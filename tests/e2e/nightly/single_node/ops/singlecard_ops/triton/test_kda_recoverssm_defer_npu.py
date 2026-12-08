@@ -226,8 +226,12 @@ def test_deferred_steps_match_stock_pipeline(modes):
         modes=modes, accepted_per_step=_accepted([[2, 1]] * len(modes))
     )
     for step, (out, out_ref) in enumerate(zip(outputs, outputs_ref)):
-        torch.testing.assert_close(out.float(), out_ref.float(), rtol=1e-3, atol=1e-3)
-    torch.testing.assert_close(layer.kv_cache[1], layer_ref.kv_cache[1], rtol=1e-3, atol=1e-3)
+        # Same arithmetic through two kernel arrangements: the deferred fold
+        # must reproduce the stock pipeline bit-for-bit on the bf16 output
+        # and within 1e-5 on the fp32 checkpoint (the live-engine check
+        # measured zero logprob drift).
+        torch.testing.assert_close(out.float(), out_ref.float(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(layer.kv_cache[1], layer_ref.kv_cache[1], rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.skip_global_cleanup
@@ -263,6 +267,9 @@ def test_deferred_pipeline_matches_fp64_reference(record_property):
         context.stage_replay(batch, request_indices, state_indices, None)
         output = _verify(layer, *inputs, state_indices, query_start_loc)
         assert_accuracy(output, expected_out, record_property, f"step{step}/verify")
+        # Retain the stronger regression checks alongside the common criteria,
+        # at the tolerances the stock pipeline's nightly holds them to.
+        torch.testing.assert_close(output.cpu().float(), expected_out.to(output.dtype).float(), atol=1e-4, rtol=2e-4)
         with _deferred_mode(deferred):
             context.commit(
                 num_accepted_tokens=_slot_buffer(
@@ -273,6 +280,7 @@ def test_deferred_pipeline_matches_fp64_reference(record_property):
                 request_indices=request_indices,
             )
     assert_accuracy(layer.kv_cache[1], golden_state, record_property, "final_checkpoint")
+    torch.testing.assert_close(layer.kv_cache[1].cpu(), golden_state.to(layer.kv_cache[1].dtype), atol=2e-6, rtol=2e-5)
 
 
 @pytest.mark.skip_global_cleanup
