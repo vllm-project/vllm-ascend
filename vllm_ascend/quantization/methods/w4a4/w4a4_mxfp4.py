@@ -25,6 +25,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -335,6 +336,8 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         ]
 
     def process_weights_after_loading(self, layer):
+        if hasattr(layer, "deepgemm_w4a4_w13_weight"):
+            raise ValueError("deepgemm_w4a4 does not support runtime weight reload; restart the service")
         self._swiglu_oai_weight_ready = False
         _rename_packed_weight_parameter(layer, "w13_weight")
         _rename_packed_weight_parameter(layer, "w2_weight")
@@ -359,6 +362,11 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # transposes everything below.
         vllm_config = get_current_vllm_config()
         if use_cann_megamoe(vllm_config):
+            if get_ascend_config().megamoe_backend == "deepgemm_w4a4":
+                from vllm_ascend.ops.fused_moe.deepgemm_w4a4 import prepare_weights
+
+                prepare_weights(layer)
+                return
             # MegaMoe (FUSED_MC2) on A5 uses the packed FP4 weight format directly
             layer.cann_mega_moe_w13_weight_list = [
                 torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ) for weight in layer.w13_weight.data

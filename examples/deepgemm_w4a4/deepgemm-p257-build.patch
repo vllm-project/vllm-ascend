@@ -1,0 +1,34 @@
+--- a/deep_gemm/__init__.py
++++ b/deep_gemm/__init__.py
+@@ -162,6 +162,8 @@
+ )
+
+ # TileLang kernel implementations
+-from .tilelang_ops import tf32_hc_prenorm_gemm
++def tf32_hc_prenorm_gemm(*args, **kwargs):
++    from .tilelang_ops import tf32_hc_prenorm_gemm as impl
++    return impl(*args, **kwargs)
+
+ _C.init(__version__, get_library_root_path())
+--- a/deep_gemm/include/deep_gemm/common.hpp
++++ b/deep_gemm/include/deep_gemm/common.hpp
+@@ -15,7 +15,7 @@
+ // from host translation units. Keep it dependency-free.
+
+ #include <cstdint>
+-#include <utility>
++#include <type_traits>
+
+ // The device compiler (bisheng) defines __CCE__ and provides __aicore__ / __gm__. On the
+ // host these are not keywords, so define them away — this lets a handful of small types
+--- a/csrc/apis/aclnn.hpp
++++ b/csrc/apis/aclnn.hpp
+@@ -288,7 +288,7 @@
+     uint64_t ws_size = 0;
+     aclOpExecutor* executor = nullptr;
+     DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
+-        t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
++        t_a, t_d, nullptr, zero, false, "full", 0, &ws_size, &executor
+     ));
+
+     void* ws_ptr = nullptr;
