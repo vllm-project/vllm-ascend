@@ -80,14 +80,16 @@ def test_qwen4_exp_is_wired_only_through_mrv2() -> None:
     model = _source("vllm_ascend/models/qwen4_exp/model.py")
     model_state = _source("vllm_ascend/models/qwen4_exp/model_state.py")
     v2_attn = _source("vllm_ascend/worker/v2/attn_utils.py")
+    model_isolation = _source("vllm_ascend/models/common/kv_cache_isolation.py")
     v2_speculator = _source("vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py")
 
     assert "get_model_state_cls" in model
     assert "AscendQwen4ExpModelState" in model
     assert "Qwen4ExpModelState" in model_state
     assert "AscendMambaHybridModelState" in model_state
-    assert "build_qwen4_kv_cache_layout" in v2_attn
-    assert "QSAMetadataBuilder" in v2_attn
+    assert "ModelAttnMetadataStepContext" in v2_attn
+    assert "build_qwen4_kv_cache_layout" in model_isolation
+    assert "QSAMetadataBuilder" in model_isolation
     assert "AscendQSABackend" in v2_speculator
     assert 'self.attn_architecture = "QSA"' in v2_speculator
 
@@ -111,14 +113,14 @@ def test_qsa_hot_paths_do_not_add_host_tensor_syncs() -> None:
 
 
 def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
-    attn_utils = _source("vllm_ascend/worker/v2/attn_utils.py")
-    branch_start = attn_utils.index("isinstance(attn_metadata_builder, QSAMetadataBuilder)")
-    branch_end = attn_utils.index("metadata_variants =", branch_start)
-    branch = attn_utils[branch_start:branch_end]
+    model_isolation = _source("vllm_ascend/models/common/kv_cache_isolation.py")
+    branch_start = model_isolation.index("isinstance(attn_metadata_builder, QSAMetadataBuilder)")
+    branch_end = model_isolation.index("metadata_variants", branch_start)
+    branch = model_isolation[branch_start:branch_end]
 
-    assert "num_reqs > num_actual_reqs" in branch
+    assert "self.num_reqs > self.num_actual_reqs" in branch
     assert "query_start_loc_cpu=layer_common.query_start_loc_cpu[" in branch
-    assert ": num_actual_reqs + 1" in branch
+    assert ": self.num_actual_reqs + 1" in branch
 
 
 def test_qsa_uses_fused_sparse_backends_and_upstream_qkv_projection() -> None:
