@@ -178,7 +178,7 @@ def _create_pp_broadcast_group() -> torch.distributed.ProcessGroup:
 
     if get_current_hardware_profile().use_aicpu_for_cross_node_pp_broadcast:
         cross_node = torch.zeros(len(group_ranks), dtype=torch.int32, device="cpu")
-        local_group_index = group_ranks.index(pp_group.ranks)
+        local_group_index = next(i for i, ranks in enumerate(group_ranks) if pp_group.rank in ranks)
         cross_node[local_group_index] = int(not all(in_the_same_node_as(pp_group.cpu_group)))
         torch.distributed.all_reduce(
             cross_node,
@@ -193,13 +193,11 @@ def _create_pp_broadcast_group() -> torch.distributed.ProcessGroup:
         ranks_to_create = [ranks for ranks, flag in zip(group_ranks, use_aicpu_by_group) if flag == use_aicpu]
         if not ranks_to_create:
             continue
-        options = create_hccl_pg_options("pp_broadcast")
-        if use_aicpu:
-            # Keep Vector Cores available while PP waits for the sampler.
-            options.hccl_config = {
-                **options.hccl_config,
-                "hccl_op_expansion_mode": _HCCL_AI_CPU_EXPANSION_MODE,
-            }
+        # Keep Vector Cores available while PP waits for the sampler.
+        options = create_hccl_pg_options(
+            "pp_broadcast",
+            hccl_op_expansion_mode=_HCCL_AI_CPU_EXPANSION_MODE if use_aicpu else None,
+        )
         subgroup, _ = torch.distributed.new_subgroups_by_enumeration(
             ranks_to_create,
             timeout=get_distributed_timeout_or_none(),

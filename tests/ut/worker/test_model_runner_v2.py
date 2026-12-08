@@ -1474,19 +1474,23 @@ def test_create_pp_broadcast_group(monkeypatch, rank, device_type, cross_node_gr
 
     create = Mock(side_effect=create_subgroups)
     reduce = Mock(side_effect=all_reduce)
-    get_options = Mock(
-        side_effect=lambda name: SimpleNamespace(hccl_config={"group_name": name, "hccl_buffer_size": 200})
+    monkeypatch.setattr(
+        "vllm_ascend.utils.torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options",
+        lambda: SimpleNamespace(hccl_config=None),
     )
+    monkeypatch.setattr("vllm_ascend.utils.calculate_dp_buffer_size", lambda: 50)
     prefix = "vllm_ascend.worker.v2.model_runner"
     monkeypatch.setattr(f"{prefix}.get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(
         f"{prefix}.get_pp_group",
-        lambda: SimpleNamespace(ranks=local_ranks, group_ranks=group_ranks, cpu_group=pp_cpu_group),
+        # Subgroup enumeration and the local member view may order ranks differently.
+        lambda: SimpleNamespace(
+            rank=rank, ranks=tuple(reversed(local_ranks)), group_ranks=group_ranks, cpu_group=pp_cpu_group
+        ),
     )
     monkeypatch.setattr(f"{prefix}.in_the_same_node_as", same_node)
     monkeypatch.setattr(f"{prefix}.get_world_group", get_world_group)
     monkeypatch.setattr(f"{prefix}.get_distributed_timeout_or_none", lambda: timeout)
-    monkeypatch.setattr(f"{prefix}.create_hccl_pg_options", get_options)
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     monkeypatch.setattr(torch.distributed, "new_subgroups_by_enumeration", create)
 

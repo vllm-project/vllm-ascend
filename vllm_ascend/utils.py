@@ -1344,10 +1344,12 @@ def npu_stream_switch(target_stream: torch.npu.Stream, *, enabled: bool = True):
     return torch.npu.stream(target_stream)
 
 
-def create_hccl_pg_options(group_name: str):
+def create_hccl_pg_options(group_name: str, *, hccl_op_expansion_mode: int | None = None):
     options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
     hccl_config = get_hccl_config_for_pg_options(group_name) or {}
     hccl_config["group_name"] = group_name
+    if hccl_op_expansion_mode is not None:
+        hccl_config["hccl_op_expansion_mode"] = hccl_op_expansion_mode
     options.hccl_config = hccl_config
     return options
 
