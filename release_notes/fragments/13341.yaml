@@ -1,0 +1,4 @@
+pr: 13341
+entries:
+  - category: bugfix
+    text: The disaggregated prefill load-balancing proxy now accounts for ongoing prefill work when routing requests. With equal KV cache pressure, it prefers a prefiller that has finished computing.

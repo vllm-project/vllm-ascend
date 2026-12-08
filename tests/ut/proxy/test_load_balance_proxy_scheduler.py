@@ -1,9 +1,36 @@
 import asyncio
 from contextlib import aclosing
+from types import SimpleNamespace
 
 import pytest
 
 from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
+
+
+class _RecordingRuntime:
+    def __init__(self, scheduler: proxy.SharedProxyScheduler, *, decode_client_error: BaseException | None = None):
+        self.scheduler = scheduler
+        self.decode_client_error = decode_client_error
+        self.scheduled_methods: list[str] = []
+
+    async def schedule(self, method: str, /, *args, **kwargs):
+        self.scheduled_methods.append(method)
+        return getattr(self.scheduler, method)(*args, **kwargs)
+
+    async def get_client(self, role: proxy.ServerRole, _key: str):
+        if role is proxy.ServerRole.DECODE and self.decode_client_error is not None:
+            raise self.decode_client_error
+        return SimpleNamespace(base_url=f"http://{role.value}/v1")
+
+
+def _setup_assign(monkeypatch, scheduler: proxy.SharedProxyScheduler, send_fn, *, decode_client_error=None):
+    runtime = _RecordingRuntime(scheduler, decode_client_error=decode_client_error)
+    monkeypatch.setattr(proxy, "runtime", runtime)
+    monkeypatch.setattr(
+        proxy, "global_args", SimpleNamespace(max_retries=1, retry_delay=0.0, enable_prefill_affinity=False)
+    )
+    monkeypatch.setattr(proxy, "send_request_to_service", send_fn)
+    return runtime
 
 
 def test_replayed_first_chunk_closes_preopened_decoder_on_retry():
@@ -43,7 +70,13 @@ def test_failed_reassignment_releases_previous_decoder_once(monkeypatch, failure
     prefiller_score = 100.0
     decoder_score = 1000.0
     prefiller = scheduler.begin_request(prefiller_score)
-    decoder = scheduler.pick_decoder(decoder_score)
+    decoder = scheduler.finish_prefill_and_pick_decoder(prefiller["key"], prefiller_score, decoder_score)
+    scheduler.release_prefill_kv(prefiller["key"], prefiller_score)
+
+    # A second request on the same decoder makes a duplicate release observable even with zero clamping.
+    concurrent_decoder_score = 250.0
+    concurrent = scheduler.begin_request(prefiller_score)
+    scheduler.finish_prefill_and_pick_decoder(concurrent["key"], prefiller_score, concurrent_decoder_score)
     previous_instance = proxy.InstanceInfo(
         request_id="request-0",
         prefiller_key=prefiller["key"],
@@ -73,5 +106,117 @@ def test_failed_reassignment_releases_previous_decoder_once(monkeypatch, failure
     asyncio.run(run_reassignment_and_cleanup())
 
     decoder_state = scheduler.decoders[decoder["key"]]
-    assert decoder_state.active_tokens == 0.0
+    assert decoder_state.active_tokens == concurrent_decoder_score
+    assert scheduler.request_num == 1
+
+
+def test_prefiller_active_tokens_routing_and_clamping():
+    scheduler = proxy.SharedProxyScheduler(
+        [("127.0.0.1", 8100), ("127.0.0.1", 8101)],
+        [("127.0.0.1", 8200)],
+    )
+
+    busy = scheduler.begin_request(10.0)
+    kv_only = scheduler.reserve_prefill_kv(10.0)
+    assert scheduler.prefillers[kv_only["key"]].active_tokens == 10.0
+    assert (scheduler.prefillers[busy["key"]].active_tokens, scheduler.prefillers[busy["key"]].active_kv_cache) == (
+        10.0,
+        10.0,
+    )
+
+    decoder = scheduler.finish_prefill_and_pick_decoder(kv_only["key"], 10.0, 25.0)
+    assert (
+        scheduler.prefillers[kv_only["key"]].active_tokens,
+        scheduler.prefillers[kv_only["key"]].active_kv_cache,
+    ) == (0.0, 10.0)
+    assert scheduler.decoders[decoder["key"]].active_tokens == 25.0
+
+    # Prefiller holding only KV pressure should be preferred over one still computing.
+    assert scheduler.reserve_prefill_kv(10.0)["key"] == kv_only["key"]
+
+    # Repeated releases must clamp at zero.
+    for _ in range(2):
+        scheduler.release_decoder(decoder["key"], 25.0)
+        scheduler.abort_prefill(busy["key"], 10.0, is_initial_request=True)
+    assert scheduler.prefillers[busy["key"]].active_tokens == 0.0
+    assert scheduler.decoders[decoder["key"]].active_tokens == 0.0
     assert scheduler.request_num == 0
+
+
+def test_assign_instances_transfers_prefill_tokens_without_extra_rpc(monkeypatch):
+    scheduler = proxy.SharedProxyScheduler([("127.0.0.1", 8100)], [("127.0.0.1", 8200)])
+
+    async def send_ok(*_args, **_kwargs):
+        return SimpleNamespace(json=lambda: {})
+
+    runtime = _setup_assign(monkeypatch, scheduler, send_ok)
+    info = asyncio.run(proxy.assign_instances("/completions", {}, 100, is_initial_request=True))
+
+    assert runtime.scheduled_methods == ["begin_request", "finish_prefill_and_pick_decoder"]
+    assert scheduler.prefillers[info.prefiller_key].active_tokens == 0.0
+    assert scheduler.prefillers[info.prefiller_key].active_kv_cache > 0.0
+    assert scheduler.decoders[info.decoder_key].active_tokens == 100.0
+
+
+@pytest.mark.parametrize(
+    ("mode", "is_initial_request", "expected_exc"),
+    [
+        ("prefill-error", True, RuntimeError),
+        ("invalid-json", True, ValueError),
+        ("no-decoder", True, RuntimeError),
+        ("cancelled", False, asyncio.CancelledError),
+    ],
+    ids=["prefill-error", "invalid-json", "no-decoder", "recompute-cancelled"],
+)
+def test_assign_instances_aborts_prefill_before_decoder_selection(monkeypatch, mode, is_initial_request, expected_exc):
+    decoders = [] if mode == "no-decoder" else [("127.0.0.1", 8200)]
+    scheduler = proxy.SharedProxyScheduler([("127.0.0.1", 8100)], decoders)
+    if not is_initial_request:
+        scheduler.request_num = 1
+
+    async def send_stub(*_args, **_kwargs):
+        if mode == "prefill-error":
+            raise RuntimeError("prefill failed")
+        if mode == "cancelled":
+            raise asyncio.CancelledError
+        if mode == "invalid-json":
+            return SimpleNamespace(json=lambda: (_ for _ in ()).throw(ValueError("invalid JSON")))
+        return SimpleNamespace(json=lambda: {})
+
+    runtime = _setup_assign(monkeypatch, scheduler, send_stub)
+    with pytest.raises(expected_exc):
+        asyncio.run(proxy.assign_instances("/completions", {}, 100, is_initial_request=is_initial_request))
+
+    prefiller = next(iter(scheduler.prefillers.values()))
+    assert (prefiller.active_tokens, prefiller.active_kv_cache) == (0.0, 0.0)
+    assert scheduler.request_num == (0 if is_initial_request else 1)
+    assert runtime.scheduled_methods[-1] == "abort_prefill"
+
+
+@pytest.mark.parametrize(
+    ("is_initial_request", "failure"),
+    [
+        (True, RuntimeError("decoder client unavailable")),
+        (False, asyncio.CancelledError()),
+    ],
+    ids=["initial-client-error", "recompute-cancelled"],
+)
+def test_assign_instances_aborts_after_decoder_selection_without_double_release(
+    monkeypatch, is_initial_request, failure
+):
+    scheduler = proxy.SharedProxyScheduler([("127.0.0.1", 8100)], [("127.0.0.1", 8200)])
+    # Keep a concurrent in-flight prefill so double-releasing active_tokens would be exposed.
+    concurrent = scheduler.begin_request(50.0)
+
+    async def send_ok(*_args, **_kwargs):
+        return SimpleNamespace(json=lambda: {})
+
+    _setup_assign(monkeypatch, scheduler, send_ok, decode_client_error=failure)
+    with pytest.raises(type(failure)):
+        asyncio.run(proxy.assign_instances("/completions", {}, 100, is_initial_request=is_initial_request))
+
+    prefiller = scheduler.prefillers[concurrent["key"]]
+    decoder = next(iter(scheduler.decoders.values()))
+    assert (prefiller.active_tokens, prefiller.active_kv_cache) == pytest.approx((50.0, 50.0))
+    assert decoder.active_tokens == 0.0
+    assert scheduler.request_num == 1

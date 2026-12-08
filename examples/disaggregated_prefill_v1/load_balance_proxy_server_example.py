@@ -557,26 +557,49 @@ class SharedProxyScheduler:
             return
         entry = self._pool(role).servers[key]
         if active_tokens:
-            entry.active_tokens -= load
+            entry.active_tokens = max(0.0, entry.active_tokens - load)
         if kv_cache:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
         self._push_heap(role, key)
 
     def begin_request(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
-        """Pick a prefiller, reserve KV pressure, and count this as an active request."""
+        """Pick a prefiller, reserve token/KV pressure, and count this as an active request."""
         with self._lock:
-            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
+            picked = self._pick_server(
+                ServerRole.PREFILL, load, active_tokens=True, kv_cache=True, affinity_key=affinity_key
+            )
             self.request_num += 1
             return picked
 
     def reserve_prefill_kv(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
-        """Pick a prefiller for recompute without bumping the active request count."""
+        """Pick a prefiller for recompute and reserve token/KV pressure."""
         with self._lock:
-            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
+            return self._pick_server(
+                ServerRole.PREFILL, load, active_tokens=True, kv_cache=True, affinity_key=affinity_key
+            )
 
     def pick_decoder(self, load: float) -> dict[str, Any]:
         with self._lock:
             return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
+
+    def finish_prefill_and_pick_decoder(
+        self,
+        prefiller_key: str,
+        prefiller_load: float,
+        decoder_load: float,
+    ) -> dict[str, Any]:
+        """Atomically move load accounting from prefill compute to decode."""
+        with self._lock:
+            decoder = self._pick_server(ServerRole.DECODE, decoder_load, active_tokens=True)
+            self._release_load(ServerRole.PREFILL, prefiller_key, prefiller_load, active_tokens=True)
+            return decoder
+
+    def abort_prefill(self, key: str, load: float, is_initial_request: bool) -> None:
+        """Release token and KV pressure reserved before decoder selection."""
+        with self._lock:
+            self._release_load(ServerRole.PREFILL, key, load, active_tokens=True, kv_cache=True)
+            if is_initial_request:
+                self.request_num = max(0, self.request_num - 1)
 
     def release_prefill_kv(self, key: str, load: float) -> None:
         with self._lock:
@@ -1075,10 +1098,7 @@ async def _abort_prefill_selection(
     *,
     is_initial_request: bool,
 ) -> None:
-    if is_initial_request:
-        await runtime.schedule("finish_request", prefiller_key, prefiller_score, None, 0.0, release_prefill_kv=True)
-    else:
-        await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
+    await runtime.schedule("abort_prefill", prefiller_key, prefiller_score, is_initial_request)
 
 
 async def _finish_instance(runtime: WorkerRuntime, info: InstanceInfo, *, release_prefill_kv: bool) -> None:
@@ -1119,34 +1139,40 @@ async def assign_instances(
         prefiller = await runtime.schedule(pick_prefill, prefiller_score)
     prefiller_key = prefiller["key"]
 
+    decoder_key = None
     try:
+        prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         response = await send_request_to_service(
-            await runtime.get_client(ServerRole.PREFILL, prefiller_key),
+            prefiller_client,
             api,
             req_data,
             request_id,
             max_retries=args.max_retries,
             base_delay=args.retry_delay,
         )
-    except (Exception, asyncio.CancelledError):
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
-        raise
+        response_json = response.json()
+        kv_transfer_params = response_json.get("kv_transfer_params", {})
+        if kv_transfer_params:
+            req_data["kv_transfer_params"] = kv_transfer_params
+        prefiller_cached_tokens = extract_cached_tokens(response_json)
 
-    response_json = response.json()
-    kv_transfer_params = response_json.get("kv_transfer_params", {})
-    if kv_transfer_params:
-        req_data["kv_transfer_params"] = kv_transfer_params
-    prefiller_cached_tokens = extract_cached_tokens(response_json)
-
-    decoder_key = None
-    try:
-        decoder = await runtime.schedule("pick_decoder", decoder_score)
+        decoder = await runtime.schedule(
+            "finish_prefill_and_pick_decoder",
+            prefiller_key,
+            prefiller_score,
+            decoder_score,
+        )
         decoder_key = decoder["key"]
-        prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
     except (Exception, asyncio.CancelledError):
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
-        if decoder_key is not None:
+        if decoder_key is None:
+            await _abort_prefill_selection(
+                runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request
+            )
+        elif is_initial_request:
+            await runtime.schedule("finish_request", prefiller_key, prefiller_score, decoder_key, decoder_score, True)
+        else:
+            await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
         raise
 
