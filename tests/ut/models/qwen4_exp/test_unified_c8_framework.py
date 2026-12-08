@@ -328,14 +328,27 @@ def test_mxfp8_owner_and_reassigned_page_v_scale_restore(monkeypatch) -> None:
         compilation_config=SimpleNamespace(static_forward_context={"gbsa": owner}),
     )
     NPUModelRunner._fill_c8_mxfp_v_scale_caches(cast(Any, runner))
+    reciprocal = owner.v_cache_scale_reciprocal
+    assert torch.all(reciprocal == 1)
+    owner.attn.v_cache_scale.data.fill_(128)
+    owner.process_weights_after_loading()
+    assert reciprocal.data_ptr() == owner.v_cache_scale_reciprocal.data_ptr()
+    assert torch.all(reciprocal == 0.5)
+    NPUModelRunner.refresh_c8_mxfp_v_scale_cpu_copies(cast(Any, runner), kv_resident=True)
+    assert torch.all(cache == 128)
     expected = cache.clone()
     cache.zero_()
     expected[:2].zero_()
     expected[4:].zero_()
     C8KVBlockZeroer(cast(Any, None), runner._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache).zero_block_ids([1])
     assert torch.equal(cache, expected)
-    owner.attn.v_cache_scale.data.zero_()
     cache.zero_()
+    # A weights-only wake must defer page writes until the KV pool is mapped.
+    owner.attn.v_cache_scale.data.fill_(127)
+    NPUModelRunner.refresh_c8_mxfp_v_scale_cpu_copies(cast(Any, runner), kv_resident=False)
+    assert torch.all(reciprocal == 1)
+    assert torch.count_nonzero(cache) == 0
+    owner.attn.v_cache_scale.data.zero_()
     NPUModelRunner.restore_c8_mxfp_v_scale_caches(cast(Any, runner))
     assert torch.all(cache == 127)
 
@@ -377,6 +390,7 @@ def test_a3_int8_c8_framework_hooks_and_todo_stubs(monkeypatch) -> None:
             torch.tensor([0], dtype=torch.int64),
             torch.zeros(slots.numel(), dtype=torch.int64),
             torch.zeros(num_pages, dtype=torch.int32),
+            None,
         ),
     )
     plan = build_qsa_request_plan(torch.tensor([0, 635], dtype=torch.int32), 635, torch.tensor([True]))

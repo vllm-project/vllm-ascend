@@ -77,6 +77,7 @@ def _scale(byte):
 @triton.jit
 def _restore_mxfp8_pages(
     pages,
+    restore_indices,
     k,
     v,
     ks,
@@ -90,6 +91,10 @@ def _restore_mxfp8_pages(
 ):
     tile = tl.program_id(0)
     dst_page = tile // (128 // ROWS)
+    if restore_indices is not None:
+        dst_page = tl.load(restore_indices + dst_page)
+        if dst_page < 0:
+            return
     src_page = tl.load(pages + dst_page).to(tl.int64)
     row = tile % (128 // ROWS) * ROWS + tl.arange(0, ROWS)
     col = tl.arange(0, WIDTH)
@@ -134,11 +139,30 @@ def uses_request_superset_pages(
     )
 
 
+def _request_page_mask(num_pages, table, lengths, cols):
+    used = torch.zeros(num_pages, dtype=torch.int32, device=table.device)
+    if table.shape[0] and cols:
+        _mark_request_pages[(table.shape[0], triton.cdiv(cols, 64))](
+            table,
+            lengths.contiguous(),
+            used,
+            table.stride(0),
+            table.stride(1),
+            cols,
+            num_pages,
+            TILE=64,
+        )
+    return used
+
+
 @triton.jit
-def _invert_page_map(mapping, pages, count, TILE: tl.constexpr):
+def _compact_pages(mapping, history_rank, pages, restore_indices, count, TILE: tl.constexpr):
     physical = tl.program_id(0) * TILE + tl.arange(0, TILE)
     compact = tl.load(mapping + physical, physical < count, other=-1)
+    rank = tl.load(history_rank + physical, physical < count, other=-1)
     tl.store(pages + tl.maximum(compact, 0), physical, compact >= 0)
+    if restore_indices is not None:
+        tl.store(restore_indices + tl.maximum(rank, 0), compact, rank >= 0)
 
 
 def prepare_union_pages(
@@ -151,13 +175,13 @@ def prepare_union_pages(
     table,
     request_page_limit,
     *,
+    history_lengths=None,
     active_table_cols: int = 0,
     superset_page_budget_ok: bool = False,
 ):
     if num_pages <= 0:
         raise ValueError("Union page pool must be nonempty")
     groups = indices.shape[1] - 3
-    used = torch.zeros(num_pages, dtype=torch.int32, device=table.device)
     use_request_superset = uses_request_superset_pages(
         indices,
         table,
@@ -168,46 +192,47 @@ def prepare_union_pages(
         cols = min(request_page_limit, table.shape[1]) if request_page_limit else table.shape[1]
         if active_table_cols > 0:
             cols = min(cols, active_table_cols)
-        if table.shape[0] > 0 and cols > 0:
-            _mark_request_pages[(table.shape[0], triton.cdiv(cols, 64))](
-                table,
+        used = _request_page_mask(num_pages, table, lengths, cols)
+    else:
+        used = torch.zeros(num_pages, dtype=torch.int32, device=table.device)
+        if indices.shape[0] > 0 and table.shape[0] > 0 and table.shape[1] > 0 and groups > 0:
+            # TODO(A2/A3): Add non-conflicting sparse fallback for extreme batches
+            # exceeding `_ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT`.
+            _mark_pages[(indices.shape[0],)](
+                indices,
+                positions.contiguous(),
                 lengths.contiguous(),
+                requests.contiguous(),
+                table,
                 used,
+                indices.stride(0),
                 table.stride(0),
                 table.stride(1),
-                cols,
+                table.shape[0],
+                table.shape[1],
                 num_pages,
-                TILE=64,
+                GROUPS=groups,
+                TILE=triton.next_power_of_2(groups),
             )
-    elif indices.shape[0] > 0 and table.shape[0] > 0 and table.shape[1] > 0 and groups > 0:
-        # TODO(A2/A3): Add non-conflicting sparse fallback for extreme batches
-        # exceeding `_ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT`.
-        _mark_pages[(indices.shape[0],)](
-            indices,
-            positions.contiguous(),
-            lengths.contiguous(),
-            requests.contiguous(),
-            table,
-            used,
-            indices.stride(0),
-            table.stride(0),
-            table.stride(1),
-            table.shape[0],
-            table.shape[1],
-            num_pages,
-            GROUPS=groups,
-            TILE=triton.next_power_of_2(groups),
-        )
     page_map = torch.where(used.bool(), used.cumsum(0, dtype=torch.int32) - 1, -1)
-    # Bound padding for shared-prefix batches. Only the compact prefix is
-    # addressable through page_map. Unused restore rows safely read page zero.
-    capacity = min(num_pages, table.shape[0] * active_table_cols)
-    if use_request_superset and 0 < capacity <= 2048 and table.device.type == "npu":
-        pages = torch.zeros(capacity, dtype=torch.int64, device=table.device)
-        _invert_page_map[(triton.cdiv(num_pages, 256),)](page_map, pages, num_pages, TILE=256)
-    else:
+    if history_lengths is None:
         pages = torch.nonzero(used).flatten()
-    return pages, compact_current_destinations(num_pages, slots, page_map), page_map
+        restore_indices = None
+    else:
+        # Shared pages need restoration if any request reads their history.
+        # Read both counts together once per layout to size the BF16 workspace
+        # and the restore launch independently of the logical page count.
+        cols = min(active_table_cols, table.shape[1]) if active_table_cols else table.shape[1]
+        history = _request_page_mask(num_pages, table, history_lengths, cols) & used
+        history_rank = torch.where(history.bool(), history.cumsum(0, dtype=torch.int32) - 1, -1)
+        count, restore_count = torch.stack((used.sum(), history.sum())).tolist()
+        pages = torch.empty(count, dtype=torch.int64, device=table.device)
+        restore_indices = torch.empty(restore_count, dtype=torch.int32, device=table.device)
+        if count:
+            _compact_pages[(triton.cdiv(num_pages, 256),)](
+                page_map, history_rank, pages, restore_indices if restore_count else None, num_pages, TILE=256
+            )
+    return pages, compact_current_destinations(num_pages, slots, page_map), page_map, restore_indices
 
 
 def compact_current_destinations(num_pages, slots, page_map):
@@ -217,7 +242,7 @@ def compact_current_destinations(num_pages, slots, page_map):
     return torch.where(valid_slot & (page >= 0), page * 128 + slot.remainder(128), -1)
 
 
-def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scale=None):
+def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scale=None, restore_indices=None):
     """Restore selected C8 pages (MXFP8 on A5; INT8 on A2/A3) to BF16 and overlay fresh rows."""
     if cache[0].dtype == torch.int8:
         return materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale=v_scale)
@@ -230,19 +255,22 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
         out_v = current_v.new_empty(shape)
         dim = k.shape[-1]
         width = triton.next_power_of_2(dim)
-        _restore_mxfp8_pages[(n * 4,)](
-            pages,
-            k.view(torch.uint8),
-            v.view(torch.uint8),
-            ks,
-            vs,
-            out_k,
-            out_v,
-            PAGE_STRIDE=k.stride(0),
-            DIM=dim,
-            WIDTH=width,
-            ROWS=32,
-        )
+        restore_count = n if restore_indices is None else restore_indices.numel()
+        if restore_count:
+            _restore_mxfp8_pages[(restore_count * 4,)](
+                pages,
+                restore_indices,
+                k.view(torch.uint8),
+                v.view(torch.uint8),
+                ks,
+                vs,
+                out_k,
+                out_v,
+                PAGE_STRIDE=k.stride(0),
+                DIM=dim,
+                WIDTH=width,
+                ROWS=32,
+            )
         rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
         if rows:
             _scatter_current[(rows,)](
