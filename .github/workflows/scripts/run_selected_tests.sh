@@ -196,6 +196,15 @@ all_tests_skipped() {
     ! echo "${summary}" | grep -Eq '[0-9]+ (passed|failed|errors?)'
 }
 
+environment_gate_skip() {
+  # Only an environment gate (e.g. the pool memcache transfer probe) must fail
+  # when every test skips; hardware/feature skips (FA3 on A2, A5-only files
+  # selected for a full-suite run) are expected and must stay green. Gates
+  # announce themselves through _skip_gate as "[<name>_gate] <reason>".
+  local log_file="$1"
+  grep -Eq '\[[a-z_]+_gate\]' "${log_file}"
+}
+
 run_pytest_target() {
   local target="$1"
   test_index=$((test_index + 1))
@@ -237,11 +246,11 @@ run_pytest_target() {
   fi
   echo "::endgroup::"
   if [ "${status}" -eq 0 ]; then
-    if all_tests_skipped "${log_file}"; then
-      # pytest exits 0 when every test is skipped. Treat that as a failure so
-      # a gate-blocked run cannot report a green job.
+    if all_tests_skipped "${log_file}" && environment_gate_skip "${log_file}"; then
+      # pytest exits 0 when every test is skipped. A target skipped by an
+      # environment gate must not report a green job; other skips are expected.
       test_results+=("${target}|SKIPPED|${log_file}")
-      echo "::error title=No tests executed::${target} was skipped; see ${log_file}"
+      echo "::error title=No tests executed::${target} was skipped by an environment gate; see ${log_file}"
       if [ "${overall_status}" -eq 0 ]; then
         overall_status=6
       fi
