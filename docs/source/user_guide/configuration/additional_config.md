@@ -71,7 +71,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
-| `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
+| `rejection_sampler_config`          | dict | `{}`    | Configures speculative verification and fused target-logits processing. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -355,6 +355,18 @@ For deployment requirements, tuning, and diagnostics, see the
 
 **rejection_sampler_config**
 
+Set `enable_fused_target_sampling=true` to opt in to fused temperature and top-p
+processing for Model Runner V2 speculative verification on Ascend 950. This
+requires TileLang and `tile_kernels`. Native sampling remains the default;
+verification chunks with FP16 logits, active top-k requests, or watermarking
+retain native processing, as do all-greedy batches. This switch selects a
+target-logits transform independently of the verification method and does not
+enable entropy verification. Configure it through `--additional-config`:
+
+```bash
+--additional-config '{"rejection_sampler_config":{"enable_fused_target_sampling":true}}'
+```
+
 Enable Entropy Verify with `enable_entropy_verify=true` and `speculative_config.rejection_sample_method="standard"`. Entropy Verify and upstream `"block"` verification are mutually exclusive. See [Block Verify and Entropy Verify](../feature_guide/speculative_decoding.md#entropy-verify) for usage and sampling semantics.
 
 > **Note**: Entropy verify improves speculative decoding performance (higher acceptance rate, lower latency) at the cost of reduced sampling precision. A larger `posterior_alpha` makes the adjustment more aggressive — it further lowers the acceptance threshold for high-entropy tokens, improving throughput but degrading output quality. Users should tune these parameters based on their specific model weights and application scenario to find the right trade-off between performance and precision.
@@ -363,6 +375,7 @@ Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
+| `enable_fused_target_sampling` | bool | `False` | Fuse temperature scaling and top-p masking for eligible MRv2 target logits. Requires TileLang on Ascend 950; FP16, active top-k, watermarking, and all-greedy verification chunks retain native processing. |
 | `enable_entropy_verify` | bool  | `False` | Whether to enable entropy verify mode. Entropy verify adjusts the acceptance threshold based on the entropy of the target distribution — higher entropy (uncertain) tokens get a lower threshold (easier to accept), while lower entropy (confident) tokens get a stricter threshold. |
 | `posterior_threshold`   | float | `0.95`  | Upper bound for the entropy-adjusted acceptance threshold. Must be in (0, 1]. The effective threshold is `min(exp(-entropy * posterior_alpha), posterior_threshold)`. |
 | `posterior_alpha`       | float | `0.4`   | Scaling factor for entropy in the threshold computation. Must be >= 0. Higher values make the threshold more sensitive to entropy — high-entropy tokens become much easier to accept, improving performance but reducing precision. |

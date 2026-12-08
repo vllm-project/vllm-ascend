@@ -41,7 +41,6 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_local_logits_stats_kernel as _compute_block_stats_kernel,
 )
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
     _entropy_partials_kernel,
@@ -100,9 +99,14 @@ def verify_with_fused_target_sampling(
     """
     states = self.sampler.sampling_states
     if (
-        not envs.VLLM_ASCEND_FUSED_TARGET_SAMPLING
+        not get_ascend_config().rejection_sampler_config.enable_fused_target_sampling
+        or logits.dtype not in (torch.bfloat16, torch.float32)
         or np.all(states.temperature.np[idx_mapping_np] == 0)
         or self.watermark_key is not None
+        # Native TopK uses a logit threshold (including boundary ties), and
+        # TopP normalizes after that mask. Keep the whole verification chunk
+        # native if any selected request needs TopK; CPU metadata avoids sync.
+        or np.any((states.top_k.np[idx_mapping_np] >= 0) & (states.top_k.np[idx_mapping_np] < logits.shape[-1]))
     ):
         return _ORIGINAL_VERIFY(
             self,
@@ -158,11 +162,9 @@ def verify_with_fused_target_sampling(
     # Use request CPU metadata; never read device parameters back to the host.
     selected = idx_mapping_np
     top_p = states.top_p.gpu if np.any(states.top_p.np[selected] < 1) else None
-    selected_top_k = states.top_k.np[selected]
-    top_k = states.top_k.gpu if np.any((selected_top_k >= 0) & (selected_top_k < logits.shape[-1])) else None
     selected_temperature = states.temperature.np[selected]
     needs_temperature = temperature is not None and np.any((selected_temperature != 0) & (selected_temperature != 1))
-    if top_p is not None or top_k is not None or needs_temperature:
+    if top_p is not None or needs_temperature:
         # Keep optional TileLang imports out of default worker startup.
         from vllm_ascend.worker.v2.sample.target_sampling_deepinfer import fused_target_logits
 
@@ -170,7 +172,7 @@ def verify_with_fused_target_sampling(
             processed,
             temperature if needs_temperature else None,
             top_p,
-            top_k,
+            None,
             row_to_request=expanded_idx_mapping,
         )
     sampled, num_sampled = rejection_sample(

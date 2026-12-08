@@ -334,7 +334,7 @@ class EplbConfig:
 
 @config
 class RejectionSamplerConfig:
-    """Configuration for Block Verify and Entropy Verify in Rejection Sampler.
+    """Configuration for speculative verification and target-logits processing.
 
     Migrated to ``@config`` (pydantic dataclass). Type checks (bool/float) are
     now handled by pydantic field types; range checks moved to an ``after``
@@ -343,6 +343,7 @@ class RejectionSamplerConfig:
 
     enable_block_verify: bool = False
     enable_entropy_verify: bool = False
+    enable_fused_target_sampling: bool = False
     posterior_threshold: float = 0.95
     posterior_alpha: float = 0.4
 
@@ -661,6 +662,7 @@ class AscendConfig:
             },
             "rejection_sampler_config": {
                 "enable_entropy_verify": false,
+                "enable_fused_target_sampling": false,
                 "posterior_threshold": 0.95,
                 "posterior_alpha": 0.4
             },

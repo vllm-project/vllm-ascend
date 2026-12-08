@@ -49,11 +49,6 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
-    # MRv2 fused target-logits transform. Default 0; valid values: 0/1.
-    # Not sensitive. Fuses temperature scaling and sort-free TopK/TopP
-    # filtering, returning FP32 masked logits to the existing reject sampler.
-    # All-greedy batches and identity transforms retain native processing.
-    "VLLM_ASCEND_FUSED_TARGET_SAMPLING": lambda: os.getenv("VLLM_ASCEND_FUSED_TARGET_SAMPLING", "0") == "1",
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

@@ -1,0 +1,9 @@
+pr: 25007
+entries:
+  - category: performance
+    text: >-
+      Added opt-in fused temperature and top-p processing for Model Runner V2
+      speculative decoding on Ascend 950, reducing separate logits-processing
+      passes. Enable rejection_sampler_config.enable_fused_target_sampling
+      through --additional-config; FP16 and active top-k requests retain native
+      sampling behavior. Requires TileLang and tile_kernels.

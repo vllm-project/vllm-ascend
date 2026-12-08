@@ -5,6 +5,7 @@ Adapted from DeepInfer commit 68f0edbe7f273b2465303b014a5b763b0d3643df.
 Only the target transform path is exposed by this module.
 """
 
+from functools import lru_cache
 from typing import Any
 
 import tile_kernels
@@ -200,9 +201,10 @@ def fused_target_logits_tl(
     temp_stride = T.dynamic("temp_stride") if has_temperature else 1
     probs_stride = T.dynamic("probs_stride")
     mapping_stride = T.dynamic("mapping_stride") if has_row_to_request else 1
-    temperature_rows = T.dynamic("temperature_rows") if has_row_to_request and has_temperature else total_q
-    top_p_rows = T.dynamic("top_p_rows") if has_row_to_request and has_top_p else total_q
-    top_k_rows = T.dynamic("top_k_rows") if has_row_to_request and has_top_k else total_q
+    temperature_rows = (T.dynamic("temperature_rows") if has_row_to_request else total_q) if has_temperature else 1
+    top_p_rows = (T.dynamic("top_p_rows") if has_row_to_request else total_q) if has_top_p else 1
+    top_k_rows = (T.dynamic("top_k_rows") if has_row_to_request else total_q) if has_top_k else 1
+    mapping_rows = total_q if has_row_to_request else 1
 
     num_cores = tile_kernels.get_num_vec_cores()
     VL = VECTOR_WIDTH
@@ -266,7 +268,7 @@ def fused_target_logits_tl(
         top_p: T.StridedTensor((top_p_rows,), (p_stride,), T.float),  # type: ignore
         top_k: T.StridedTensor((top_k_rows,), (k_stride,), top_k_dtype),  # type: ignore
         probs: T.StridedTensor((total_q, vocab_size), (probs_stride, 1), T.float),  # type: ignore
-        row_to_request: T.StridedTensor((total_q,), (mapping_stride,), mapping_dtype),  # type: ignore
+        row_to_request: T.StridedTensor((mapping_rows,), (mapping_stride,), mapping_dtype),  # type: ignore
     ) -> None:
         T.assume(logits_stride % SCALAR_BUFFER_ELEMENTS == 0)
         T.assume(probs_stride % SCALAR_BUFFER_ELEMENTS == 0)
@@ -721,6 +723,48 @@ def fused_target_logits_tl(
     return _fused_target_logits
 
 
+@lru_cache
+def _target_sampling_placeholders(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Cache three one-element buffers per device for this worker process.
+
+    Only disabled, compile-time-specialized parameters use these buffers.
+    Kernels never read or write them, so sharing across calls/streams is safe.
+    Reuse avoids allocator traffic in the sampling hot path.
+    """
+    return (
+        torch.empty(1, dtype=torch.float32, device=device),
+        torch.empty(1, dtype=torch.int32, device=device),
+        torch.empty(1, dtype=torch.int64, device=device),
+    )
+
+
+def _target_sampling_kernel_inputs(logits, temperatures, top_p, top_k, target_logits, row_to_request):
+    """Keep tensor arguments valid even when their specialization is disabled."""
+    if any(value is None for value in (temperatures, top_p, top_k, row_to_request)):
+        dummy_float, dummy_int32, dummy_int64 = _target_sampling_placeholders(logits.device)
+        temperatures = temperatures if temperatures is not None else dummy_float
+        top_p = top_p if top_p is not None else dummy_float
+        top_k = top_k if top_k is not None else dummy_int32
+        row_to_request = row_to_request if row_to_request is not None else dummy_int64
+    return logits, temperatures, top_p, top_k, target_logits, row_to_request
+
+
+def _native_target_logits(logits, temperatures, top_p, top_k, row_to_request):
+    """Preserve native TopK ties and TopK-before-TopP normalization."""
+    from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
+
+    if row_to_request is not None:
+        temperatures = temperatures[row_to_request] if temperatures is not None else None
+        top_p = top_p[row_to_request] if top_p is not None else None
+        top_k = top_k[row_to_request]
+    scaled = logits.to(torch.float32, copy=True)
+    if temperatures is not None:
+        scaled.div_(torch.where(temperatures == 0, 1.0, temperatures).unsqueeze(1))
+    # Standalone callers can use -1 to disable TopK. Serving stores vocab_size.
+    top_k = torch.where((top_k < 0) | (top_k > logits.shape[1]), logits.shape[1], top_k).to(torch.int32)
+    return apply_top_k_top_p(scaled, k=top_k, p=top_p)
+
+
 def fused_target_logits(
     logits: torch.Tensor,
     temperatures: torch.Tensor | None = None,
@@ -734,7 +778,10 @@ def fused_target_logits(
     Parameters are indexed by row unless ``row_to_request`` is provided, in
     which case they are indexed by persistent request slot. ``None`` disables
     TopP/TopK or selects temperature 1. Greedy temperature 0 is handled in the
-    kernel. Device parameter values are never read back by this wrapper.
+    kernel. Supplying ``top_k`` uses native filtering, preserving TopK ties
+    and TopK-before-TopP semantics. Device parameter values are never read
+    back by this wrapper. Disabled kernel inputs use cached tensor buffers
+    matching their specialized one-element buffer declarations.
     """
     if logits.ndim != 2 or logits.dtype not in (
         torch.float32,
@@ -769,6 +816,8 @@ def fused_target_logits(
             raise ValueError(f"{name} must be a supported row/request vector on the logits device")
     if rows == 0:
         return torch.empty_like(logits, dtype=torch.float32)
+    if top_k is not None:
+        return _native_target_logits(logits, temperatures, top_p, top_k, row_to_request)
 
     vector_width = VECTOR_WIDTH
     aligned_vocab_size = (vocab_size + vector_width - 1) // vector_width * vector_width
@@ -799,14 +848,8 @@ def fused_target_logits(
         has_top_k=top_k is not None,
         top_k_dtype="int64" if top_k is not None and top_k.dtype == torch.int64 else "int32",
     )
-    kernel(
-        logits,
-        temperatures,
-        top_p,
-        top_k,
-        target_logits,
-        row_to_request,
-    )
+    kernel(*_target_sampling_kernel_inputs(logits, temperatures, top_p, top_k, target_logits, row_to_request))
     if aligned_vocab_size == vocab_size:
         return target_logits
-    return target_logits[:, :vocab_size].contiguous()
+    # Consumers accept a padded row stride; the vocabulary axis stays contiguous.
+    return target_logits[:, :vocab_size]
