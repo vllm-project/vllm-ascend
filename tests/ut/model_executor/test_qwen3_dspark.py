@@ -67,6 +67,41 @@ class TestQwen3DSparkWeightLoading:
         torch.testing.assert_close(model.model.embed_tokens.weight, embed_before)
         torch.testing.assert_close(model.lm_head.weight, head_before)
 
+    def test_rotates_internal_format_fc_weights_without_inplace_copy(self, monkeypatch) -> None:
+        """FRACTAL_NZ projection weights must be re-cast instead of in-place copied."""
+        import sys
+
+        model_cls = qwen3_dspark.AscendQwen3DSparkForCausalLM
+        model = model_cls.__new__(model_cls)
+        nn.Module.__init__(model)
+        model.model = nn.Module()
+        model.model.fc = nn.Linear(2, 2, bias=False)
+        model.has_own_embed_tokens = model.has_own_lm_head = True
+        rotation_matrix = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+        fc_weight = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        model.model.fc.weight.data.copy_(fc_weight)
+        config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace()))
+
+        def forbid_copy_(*args, **kwargs):
+            raise AssertionError("in-place copy_ must not be called on internal-format weights")
+
+        monkeypatch.setattr(model.model.fc.weight, "copy_", forbid_copy_)
+        fake_torch_npu = SimpleNamespace(
+            get_npu_format=MagicMock(return_value=29),
+            npu_format_cast=MagicMock(side_effect=lambda tensor, fmt: tensor.clone()),
+        )
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        with (
+            patch.object(quarot_utils, "is_internal_npu_format", return_value=True),
+            patch.object(quarot_utils, "get_rotation_path", return_value="quarot.safetensors"),
+            patch.object(quarot_utils, "get_rotation_matrix", return_value=rotation_matrix),
+        ):
+            model.post_process(config)
+
+        fake_torch_npu.get_npu_format.assert_called_once_with(model.model.fc.weight)
+        assert fake_torch_npu.npu_format_cast.call_args.args[1] == 29
+        torch.testing.assert_close(model.model.fc.weight, fc_weight @ rotation_matrix)
+
 
 @pytest.mark.parametrize(
     "embed_name",
