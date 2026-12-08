@@ -1,0 +1,9 @@
+pr: 25093
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in experimental staged W4A4 backend for Ascend 950
+      prefill-only serving through `megamoe_backend=deepgemm_w4a4`
+      in additional config, requiring a separately installed DeepGEMM-Ascend.
+      CANN remains the default; historical experiments were slower than CANN,
+      and this backend is intended for further validation and experimentation.
