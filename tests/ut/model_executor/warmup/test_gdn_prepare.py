@@ -105,7 +105,8 @@ def test_keys_cover_runtime_thresholds_without_duplicate_tiles(tp, dtype):
     owner = ops.GdnPrepareKernel()
     keys = owner.get_warmup_keys(descriptor(tp=tp, maximum=32768, dtype=dtype, ba_dtype=torch.float32))
     warmed = {ops._prepare_config(k.tokens, k.width, k.heads * k.dim, k.dtype) for k in keys}
-    assert len(keys) == len(warmed)
+    assert len(keys) == 2 * len(warmed)
+    assert {k.zero_output for k in keys} == {True, False}
     assert all(k.ba_dtype == torch.float32 for k in keys)
     for tokens in (1, 15, 16, 17, 1023, 1024, 1025, 8191, 8192, 8193, 32768):
         assert ops._prepare_config(tokens, 8192 // tp, 4096 // tp, dtype) in warmed
@@ -117,15 +118,15 @@ def test_scheduler_capture_and_pcp_bounds_limit_keys():
     describe = registered_descriptor
     initial = describe(model)
     assert initial is not None
-    assert [k.tokens for k in owner.get_warmup_keys(initial)] == [1]
+    assert [k.tokens for k in owner.get_warmup_keys(initial) if k.zero_output] == [1]
     model.vllm_config.compilation_config.cudagraph_capture_sizes = [16, 4096]
     captured = describe(model)
     assert captured is not None
-    assert [k.tokens for k in owner.get_warmup_keys(captured)] == [1, 16]
+    assert [k.tokens for k in owner.get_warmup_keys(captured) if k.zero_output] == [1, 16]
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
     gathered = describe(model)
     assert gathered is not None
-    assert [k.tokens for k in owner.get_warmup_keys(gathered)] == [1, 16, 8192]
+    assert [k.tokens for k in owner.get_warmup_keys(gathered) if k.zero_output] == [1, 16, 8192]
 
 
 @pytest.mark.parametrize("case", ["separate", "interleaved", "replicated", "heads", "dtype"])
@@ -280,6 +281,7 @@ def assert_compile_metadata_matches_runtime_launches(owner, keys, tokens_to_chec
         "BLOCK_COLS",
         "BLOCK_CORE",
         "BLOCK_HEADS",
+        "ZERO_OUTPUT",
     )
 
     def bound(call):

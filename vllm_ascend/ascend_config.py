@@ -524,6 +524,14 @@ class ExpertOffloadConfig:
 
 
 @config
+class GDNPrefillConfig:
+    """Opt-in A3 fused AscendC ChunkGDN prefill."""
+
+    backend: Literal["auto", "ascendc"] = "auto"
+    fuse_norm: bool = True
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -751,6 +759,7 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    gdn_prefill_config: GDNPrefillConfig = dataclasses.field(default_factory=GDNPrefillConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)

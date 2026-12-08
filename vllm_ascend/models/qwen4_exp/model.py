@@ -18,7 +18,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
-from typing_extensions import Self
+from typing_extensions import Self  # noqa: UP035 - retain Python 3.10 compatibility
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
@@ -118,6 +118,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Bind only this target model's local GDN instances, preserving weights.
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        config = get_ascend_config().gdn_prefill_config
+        if config.backend == "ascendc":
+            from .gdn import bind_fused_gdn_prefill
+
+            bind_fused_gdn_prefill(self.layers[self.start_layer : self.end_layer], config, vllm_config)
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 

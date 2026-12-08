@@ -462,3 +462,35 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## A3 AscendC ChunkGDN prefill
+
+`gdn_prefill_config` selects the optional native Chunk64 backend:
+
+| Key | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `backend` | `Literal["auto", "ascendc"]` | `"auto"` | Opt into native prefill for controlled validation; existing settings do not select this backend. |
+| `fuse_norm` | `bool` | `true` | Fuse compatible gated RMSNorm; otherwise keep the model norm. |
+
+```json
+{"gdn_prefill_config": {"backend": "ascendc", "fuse_norm": true}}
+```
+
+The default `backend="auto"` keeps the existing FLA path. The native backend is
+built with the normal extension on A3; it requires neither TileLang nor external
+artifact files. It targets Qwen Next eager prefill with per-rank HK8/HV24, head
+dimension 128, BF16 Q/K/V/beta and FP32 gate/state. Decode, speculative batches,
+PCP, microbatch overlap, checkpointed layers and unsupported shapes retain FLA.
+Each call supports up to 8192 tokens and 128 sequences, including empty sequences.
+
+Prepare fuses Q/K normalization and strided loads. The recurrent kernel retains
+FP32 state and fuses H/O, BF16 rounding and optional sigmoid-gated RMSNorm. Norm
+falls back independently when its parameters do not match. State is still
+scattered by the framework; connector hooks and PP ownership are unchanged.
+Workspace is reserved per stream through the vLLM workspace manager during
+memory profiling, including explicit KV-cache budgets. No compilation occurs
+during serving. Validate on one free A3 device before running model benchmarks:
+
+```bash
+pytest -q tests/e2e/pull_request/one_card/test_ascendc_chunk_gdn.py
+```

@@ -223,6 +223,17 @@ else()
   )
 endif()
 
+if(SOC_VERSION MATCHES "ascend910_93.*")
+  set(ASCEND_KERNEL_LAUNCH_ONLY ON)
+  ascendc_library(chunk_gdn STATIC csrc/kernels/chunk_gdn/gdn.cpp)
+  set(ASCEND_KERNEL_LAUNCH_ONLY OFF)
+  target_compile_options(chunk_gdn_host_stub_obj PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/chunk_gdn/params.h)
+  ascendc_include_directories(chunk_gdn PRIVATE
+    "${ASCEND_HOME_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common/catlass/include")
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ENABLE_ASCENDC_GDN)
+  target_link_libraries(vllm_ascend_C PRIVATE chunk_gdn)
+endif()
+
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
 # A3 shared host Engram uses the optional CANN Fabric-handle API.

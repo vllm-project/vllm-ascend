@@ -137,9 +137,20 @@ def launch(monkeypatch):
     node.returns = None
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), ns)
 
-    def launch_wrapper(qkv, b, a, core, x, ba, tokens, width, heads, core_width):
+    def launch_wrapper(qkv, b, a, core, x, ba, tokens, width, heads, core_width, zero_output=True):
         ns["__call__"](
-            SimpleNamespace(kernel=Kernel(), _warming=False), qkv, b, a, core, x, ba, tokens, width, heads, core_width
+            SimpleNamespace(kernel=Kernel(), _warming=False),
+            qkv,
+            b,
+            a,
+            core,
+            x,
+            ba,
+            tokens,
+            width,
+            heads,
+            core_width,
+            zero_output,
         )
 
     monkeypatch.setitem(ns, "_GDN_PREPARE_KERNEL", launch_wrapper)
@@ -163,7 +174,7 @@ def test_launcher_grid_strides_and_empty_batch(launch, tokens):
     rows = 1 if tokens < 16 else 2
     assert grid == ((tokens + rows - 1) // rows, 1)
     assert (count, xs, bs) == (tokens, x.stride(0), ba.stride(0))
-    assert tiles == {"BLOCK_ROWS": rows, "BLOCK_COLS": 8192, "BLOCK_CORE": 4096, "BLOCK_HEADS": 32}
+    assert tiles == {"BLOCK_ROWS": rows, "BLOCK_COLS": 8192, "BLOCK_CORE": 4096, "BLOCK_HEADS": 32, "ZERO_OUTPUT": True}
 
 
 @pytest.mark.parametrize("tokens,replicated", [(1, False), (4, False), (1024, False), (1025, False), (1024, True)])
@@ -238,3 +249,11 @@ def test_large_batch_dispatch_limits(launch, dtype, width, prefill):
     assert len(launch) == 1
     assert launch[0][4]["BLOCK_ROWS"] == (2 if prefill else 1)
     assert launch[0][4]["BLOCK_COLS"] == (8192 if prefill else 1024)
+
+
+@pytest.mark.parametrize("zero_output", [True, False])
+def test_output_initialization_specialization(launch, zero_output):
+    x, ba = inputs(tokens=65, heads=24, width=5120)
+    _, _, _, core = ns["_prepare"](x, ba, 5120, 24, 128, zero_output)
+    assert core.shape == (65, 24, 128)
+    assert launch[0][-1]["ZERO_OUTPUT"] is zero_output
