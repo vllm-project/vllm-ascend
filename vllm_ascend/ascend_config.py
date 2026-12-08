@@ -1213,7 +1213,7 @@ class AscendConfig:
         if importlib.util.find_spec("deep_gemm") is None:
             raise ValueError("deepgemm_w4a4 requires the optional DeepGEMM-Ascend package")
         logger.warning_once(
-            "deepgemm_w4a4 is an experimental staged backend; historical tests were slower than CANN. "
+            "deepgemm_w4a4 is an experimental fused backend requiring the packed-FP4 DeepGEMM extension. "
             "Upstream-port NPU validation remains pending."
         )
 

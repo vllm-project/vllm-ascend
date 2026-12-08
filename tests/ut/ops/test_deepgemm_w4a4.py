@@ -17,9 +17,16 @@ class TestDeepGemmW4A4(unittest.TestCase):
         module_path = Path(__file__).parents[3] / "vllm_ascend/ops/fused_moe/deepgemm_w4a4.py"
         spec = importlib.util.spec_from_file_location("w4a4_adapter_under_test", module_path)
         self.adapter = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {"torch": self.torch, "torch_npu": self.npu, "deep_gemm": self.gemm}):
+        dependencies = {
+            "torch": self.torch,
+            "torch_npu": self.npu,
+            "deep_gemm": self.gemm,
+            "vllm_ascend.distributed.parallel_state": MagicMock(),
+        }
+        with patch.dict(sys.modules, dependencies):
             spec.loader.exec_module(self.adapter)
         self.layer = SimpleNamespace(
+            deepgemm_w4a4_moe_shape=(2, 1024, 1024),
             deepgemm_w4a4_w13_weight=SimpleNamespace(shape=(2, 2048, 512)),
             deepgemm_w4a4_w13_scale=object(),
             deepgemm_w4a4_w2_weight=object(),
@@ -32,23 +39,26 @@ class TestDeepGemmW4A4(unittest.TestCase):
             hidden_states=self.hidden,
             activation="silu",
             routing=SimpleNamespace(apply_router_weight_on_input=False, global_redundant_expert_num=0),
-            topk_ids=MagicMock(),
+            topk_ids=MagicMock(shape=(257, 2)),
             topk_weights=MagicMock(),
         )
         self.dispatcher = SimpleNamespace(
             ep_world_size=8, ep_rank_id=0, moe_all_to_all_group_name="test_ep", max_num_tokens_per_rank=2048
         )
         self.weights = SimpleNamespace(shared_w1=None)
+        self.npu.npu_dynamic_mx_quant.return_value = (MagicMock(), MagicMock())
 
     def run_rejected(self, message):
         with self.assertRaisesRegex(ValueError, message):
             self.adapter.run_megamoe(self.dispatcher, self.inp, self.weights)
         self.npu.npu_moe_distribute_dispatch_v2.assert_not_called()
-        self.gemm.m_grouped_fp8_fp4_gemm_nt_contiguous.assert_not_called()
+        self.gemm.fp8_fp4_mega_moe.assert_not_called()
 
-    def test_empty_input_rejected_before_collective(self):
+    def test_empty_rank_participates_without_quantizing_empty_input(self):
         self.hidden.shape = (0, 1024)
-        self.run_rejected("nonempty")
+        self.adapter.run_megamoe(self.dispatcher, self.inp, self.weights)
+        self.npu.npu_dynamic_mx_quant.assert_not_called()
+        self.gemm.fp8_fp4_mega_moe.assert_called_once()
 
     def test_capacity_overflow_rejected(self):
         self.hidden.shape = (2049, 1024)
@@ -67,7 +77,7 @@ class TestDeepGemmW4A4(unittest.TestCase):
         self.run_rejected("router weighting")
 
     def test_missing_prepared_weights_rejected(self):
-        del self.layer.deepgemm_w4a4_w13_weight
+        del self.layer.deepgemm_w4a4_moe_shape
         self.run_rejected("prepared W4A4")
 
     def test_redundant_experts_rejected(self):
@@ -76,7 +86,8 @@ class TestDeepGemmW4A4(unittest.TestCase):
 
     def test_shared_fp4_rejected(self):
         self.weights.shared_w1 = [SimpleNamespace(dtype=self.torch.uint8, ndim=2)]
-        self.run_rejected("MXFP8 shared")
+        self.weights.shared_w1_scale = [object()]
+        self.run_rejected("MXFP8 weights")
 
     def test_reload_rejected(self):
         with self.assertRaisesRegex(ValueError, "reload"):
@@ -91,42 +102,43 @@ class TestDeepGemmW4A4(unittest.TestCase):
             self.adapter.prepare_weights(layer)
         self.assertFalse(hasattr(layer, "deepgemm_w4a4_w13_weight"))
 
-    def test_chunk_tail_counts_and_shared_scaling(self):
-        self.weights.shared_w1 = [SimpleNamespace(dtype=self.torch.float8_e4m3fn, ndim=2)]
-        self.weights.shared_w2 = [SimpleNamespace(dtype=self.torch.float8_e4m3fn, ndim=2)]
-        self.weights.shared_w1_scale = [object()]
-        self.weights.shared_w2_scale = [object()]
-        chunks = [object(), object()]
-        self.hidden.__getitem__.side_effect = chunks
-        dispatched = [object(), object()]
-        self.npu.npu_moe_distribute_dispatch_v2.side_effect = [
-            (dispatched[0], "sf1", "assist1", 3, "ep1", None, "scales1"),
-            (dispatched[1], "sf2", "assist2", 5, "ep2", None, "scales2"),
-        ]
-        routed = [object(), object()]
-        self.npu.npu_moe_distribute_combine_v2.side_effect = routed
-        with patch.object(self.adapter, "expert_mlp") as mlp, patch.object(self.adapter, "shared_mlp") as shared:
-            output, counts = self.adapter.run_megamoe(self.dispatcher, self.inp, self.weights)
-        self.assertEqual(counts, 8)
-        self.assertEqual(self.hidden.__getitem__.call_args_list[0].args, (slice(0, 256),))
-        self.assertEqual(self.hidden.__getitem__.call_args_list[1].args, (slice(256, 512),))
-        self.assertEqual(mlp.call_count, 2)
-        self.torch.cat.assert_called_once_with(routed, dim=0)
-        self.inp.topk_weights.to.return_value.__mul__.assert_called_once_with(2.5)
-        shared.assert_called_once_with(
-            self.hidden,
-            self.weights.shared_w1[0],
-            self.weights.shared_w1_scale[0],
-            self.weights.shared_w2[0],
-            self.weights.shared_w2_scale[0],
-        )
-        self.assertIs(output, self.torch.cat.return_value.__add__.return_value)
-        for call in self.npu.npu_moe_distribute_dispatch_v2.call_args_list:
-            self.assertIs(call.kwargs["y_dtype"], self.npu.float4_e2m1fn_x2)
-            self.assertEqual(call.kwargs["ep_world_size"], 8)
-        for index, call in enumerate(self.npu.npu_moe_distribute_combine_v2.call_args_list, 1):
-            self.assertEqual(call.kwargs["ep_send_counts"], f"ep{index}")
-            self.assertEqual(call.kwargs["assist_info_for_combine"], f"assist{index}")
+    def test_tail_tokens_use_one_fused_call_with_fp4_input(self):
+        self.adapter.run_megamoe(self.dispatcher, self.inp, self.weights)
+        self.gemm.fp8_fp4_mega_moe.assert_called_once()
+        self.assertTrue(self.gemm.fp8_fp4_mega_moe.call_args.kwargs["cann_compatible"])
+        self.assertEqual(self.gemm.SymmBuffer.call_args.kwargs["mma_type"], "fp4xfp4")
+        self.assertIs(self.npu.npu_dynamic_mx_quant.call_args.kwargs["dst_type"], self.npu.float4_e2m1fn_x2)
+        self.npu.npu_moe_distribute_dispatch_v2.assert_not_called()
+        self.npu.npu_moe_distribute_combine_v2.assert_not_called()
+        self.gemm.m_grouped_fp8_fp4_gemm_nt_contiguous.assert_not_called()
+
+    def test_sequential_layers_reuse_symmetric_buffer(self):
+        self.adapter.run_megamoe(self.dispatcher, self.inp, self.weights)
+        self.adapter.run_megamoe(self.dispatcher, self.inp, self.weights)
+        self.gemm.SymmBuffer.assert_called_once()
+        self.assertEqual(self.gemm.fp8_fp4_mega_moe.call_count, 2)
+
+    def test_changed_buffer_configuration_rejected(self):
+        self.dispatcher.deepgemm_w4a4_symm_buffer = object()
+        self.dispatcher.deepgemm_w4a4_buffer_shape = (16, 2048, 2, 1024, 2048, 0)
+        self.run_rejected("same registered buffer configuration")
+
+    def test_shared_expert_keeps_fp8_input_and_output_router_scaling(self):
+        self.weights.shared_w1 = [MagicMock(dtype=self.torch.float8_e4m3fn, ndim=2, shape=(2048, 1024))]
+        self.weights.shared_w2 = [MagicMock(dtype=self.torch.float8_e4m3fn, ndim=2, shape=(1024, 1024))]
+        self.weights.shared_w1_scale = [MagicMock()]
+        self.weights.shared_w2_scale = [MagicMock()]
+        shared = ((SimpleNamespace(shape=(8, 256, 1024)), object()), (object(), object()))
+        self.gemm.transform_weights_for_mega_moe.return_value = shared
+        self.adapter.run_megamoe(self.dispatcher, self.inp, self.weights)
+        self.assertEqual(self.npu.npu_dynamic_mx_quant.call_count, 2)
+        self.assertIs(self.npu.npu_dynamic_mx_quant.call_args_list[0].kwargs["dst_type"], self.npu.float4_e2m1fn_x2)
+        self.assertIs(self.npu.npu_dynamic_mx_quant.call_args_list[1].kwargs["dst_type"], self.torch.float8_e4m3fn)
+        self.inp.topk_weights.__mul__.assert_called_once_with(2.5)
+        self.assertEqual(self.gemm.fp8_fp4_mega_moe.call_args.kwargs["shared_l1_weights"], shared[0])
+        self.gemm.SymmBuffer.return_value.shared_l1_acts.__getitem__.return_value.copy_.assert_called_once()
+        self.adapter.run_megamoe(self.dispatcher, self.inp, self.weights)
+        self.gemm.transform_weights_for_mega_moe.assert_called_once()
 
 
 if __name__ == "__main__":

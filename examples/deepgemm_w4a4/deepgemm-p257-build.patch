@@ -1,6 +1,194 @@
+diff --git a/csrc/apis/aclnn.hpp b/csrc/apis/aclnn.hpp
+index b00efdb..943bb09 100644
+--- a/csrc/apis/aclnn.hpp
++++ b/csrc/apis/aclnn.hpp
+@@ -288,7 +288,7 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+     uint64_t ws_size = 0;
+     aclOpExecutor* executor = nullptr;
+     DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
+-        t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
++        t_a, t_d, nullptr, zero, false, "full", 0, &ws_size, &executor
+     ));
+
+     void* ws_ptr = nullptr;
+diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
+index 95c388b..2dc37a9 100644
+--- a/csrc/apis/mega_moe.hpp
++++ b/csrc/apis/mega_moe.hpp
+@@ -27,7 +27,7 @@ namespace py = pybind11;
+
+ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
+                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
+-                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts) {
++                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts, bool input_fp4 = false) {
+     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
+     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
+     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
+@@ -40,7 +40,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
+     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
+                    layout::kCountArrivalBit);
+     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
+-                              num_topk, hidden, intermediate_hidden}};
++                              num_topk, hidden, intermediate_hidden, false, input_fp4}};
+ }
+
+ // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
+@@ -88,9 +88,9 @@ static auto get_symm_buffer_size_for_mega_moe(
+     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
+     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
+     const std::string& activation, uint32_t num_shared_experts = 0) {
+-    DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
++    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp8xfp8" or mma_type == "fp4xfp4") and activation == "swiglu");
+     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+-                                         hidden, intermediate_hidden, num_shared_experts);
++                                         hidden, intermediate_hidden, num_shared_experts, mma_type == "fp4xfp4");
+     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
+         const auto workspace = handle.get_workspace(config);
+         const auto& buffer = handle.buffer;
+@@ -99,12 +99,17 @@ static auto get_symm_buffer_size_for_mega_moe(
+         const int64_t hidden = config.hidden, intermediate_hidden = config.intermediate_hidden;
+         const int64_t num_ring_tokens = config.num_ring_rows;
+         const int64_t shared_intermediate_hidden = config.shared_intermediate_hidden;
+-        auto x = slice_buffer(buffer, workspace.input.acts.data.offset, {num_tokens, hidden}, torch::kFloat8_e4m3fn);
++        auto x = slice_buffer(buffer, workspace.input.acts.data.offset, {num_tokens, hidden / (config.input_fp4 ? 2 : 1)},
++                              config.input_fp4 ? torch::kInt8 : torch::kFloat8_e4m3fn);
+         auto x_sf = slice_buffer(buffer, workspace.input.acts.sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16);
+         auto topk_idx = slice_buffer(buffer, workspace.input.topk_idx.offset, {num_tokens, config.num_topk}, torch::kInt64);
+         auto topk_weights = slice_buffer(buffer, workspace.input.topk_weights.offset, {num_tokens, config.num_topk}, torch::kFloat32);
+
+-        auto shared_l1_acts_sf = config.num_shared_experts > 0 ? x_sf : torch::Tensor();
++        auto shared_l1_acts = config.input_fp4 and config.num_shared_experts > 0 ?
++            slice_buffer(buffer, workspace.shared_l1_acts.data.offset, {num_tokens, hidden}, torch::kFloat8_e4m3fn) : x;
++        auto shared_l1_acts_sf = config.num_shared_experts == 0 ? torch::Tensor() :
++            (config.input_fp4 ? slice_buffer(buffer, workspace.shared_l1_acts.sf.offset,
++                {num_tokens, config.num_input_sf_pairs}, torch::kInt16) : x_sf);
+         auto shared_l2_acts = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.data.offset,
+             {num_tokens, shared_intermediate_hidden}, torch::kFloat8_e4m3fn) : torch::Tensor();
+         // Linear2 SFs are physical storage: [M-block, K-pair, M] with fixed BLOCK_M
+@@ -118,22 +123,23 @@ static auto get_symm_buffer_size_for_mega_moe(
+         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
+             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
+         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
+-                               x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
++                               shared_l1_acts, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
+                                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);
+     };
+     return std::make_tuple(workspace.num_aligned_bytes, std::function(slice_input_buffers));
+ }
+
+ static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
+-                                           uint32_t num_k, uint32_t num_experts_per_rank = 0) {
++                                           uint32_t num_k, uint32_t num_experts_per_rank = 0, bool routed_fp8 = false) {
+     const auto& [weights, weights_sf] = weights_tuple;
+     const bool is_shared = num_experts_per_rank == 0;
+-    DJ_HOST_ASSERT(weights.scalar_type() == (is_shared ? torch::kFloat8_e4m3fn : torch::kInt8) and weights.is_contiguous());
++    const bool is_fp8 = is_shared or routed_fp8;
++    DJ_HOST_ASSERT(weights.scalar_type() == (is_fp8 ? torch::kFloat8_e4m3fn : torch::kInt8) and weights.is_contiguous());
+     DJ_HOST_ASSERT(weights_sf.scalar_type() == torch::kInt16 and weights_sf.is_contiguous());
+     DJ_HOST_ASSERT(weights.device().type() == c10::DeviceType::PrivateUse1 and
+                    weights_sf.device().type() == c10::DeviceType::PrivateUse1);
+     // Shared weights omit the expert dimension and store unpacked FP8 data
+-    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (is_shared ? 1 : 2)};
++    const int64_t weight_shape[]{num_experts_per_rank, num_n_blocks, layout::BLOCK_N, num_k / (is_fp8 ? 1 : 2)};
+     const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
+     DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
+     DJ_HOST_ASSERT(weights_sf.sizes() == torch::IntArrayRef(sf_shape + is_shared, 4 - is_shared));
+@@ -158,7 +164,9 @@ static void fp8_fp4_mega_moe(
+     const bool& fast_math,
+     const std::optional<torch::Tensor>& rms_weight,
+     const std::optional<float>& rms_eps,
+-    const std::optional<bool>& low_latency
++    const std::optional<bool>& low_latency,
++    const bool& cann_compatible,
++    const bool& input_fp4
+ ) {
+     // Config checks
+     const auto [rm, rn, rk] = recipe;
+@@ -169,7 +177,7 @@ static void fp8_fp4_mega_moe(
+     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
+     // Use the registered layout dimensions, then validate tensors against them
+     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+-                                                              hidden, intermediate_hidden, num_shared_experts).config);
++                                                              hidden, intermediate_hidden, num_shared_experts, input_fp4).config);
+     const auto& sym_buffer = handle.buffer;
+     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
+     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
+@@ -203,9 +211,12 @@ static void fp8_fp4_mega_moe(
+         DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->device() == y.device());
+     }
+
+-    // Check transformed weights and scales
+-    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank);
+-    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank);
++    // Check transformed weights and scales. CANN mode weights the BF16 Linear2 output.
++    DJ_HOST_ASSERT(not cann_compatible or num_topk < 32);
++    const bool routed_fp8 = std::get<0>(l1_weights_tuple).scalar_type() == torch::kFloat8_e4m3fn;
++    DJ_HOST_ASSERT(not input_fp4 or (not routed_fp8 and cann_compatible));
++    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, routed_fp8);
++    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, routed_fp8);
+     layout::LinearWeights shared_l1{}, shared_l2{};
+     if (num_shared_experts > 0) {
+         shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
+@@ -228,6 +239,8 @@ static void fp8_fp4_mega_moe(
+         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
+         .rms_eps = rms_eps.value_or(0.0f),
+         .low_latency = low_latency,
++        .routed_fp8 = routed_fp8,
++        .cann_compatible = cann_compatible,
+     });
+ }
+
+@@ -250,7 +263,7 @@ static void register_apis(py::module_& m) {
+           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
+           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
+           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
++          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(), py::arg("cann_compatible") = false, py::arg("input_fp4") = false);
+ }
+
+ } // namespace deep_gemm::mega_moe
+diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
+index d4db1bb..51b4ffd 100644
+--- a/csrc/jit_kernels/mega_moe.hpp
++++ b/csrc/jit_kernels/mega_moe.hpp
+@@ -20,6 +20,8 @@ struct MegaMoEArgs {
+     void* rms_weight;
+     float rms_eps;
+     std::optional<bool> low_latency;
++    bool routed_fp8;
++    bool cann_compatible;
+ };
+
+ static void launch_mega_moe(const MegaMoEArgs& args) {
+@@ -43,7 +45,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
+ #include <deep_gemm/mega_moe.hpp>
+
+ static void __instantiate() {{
+-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+
+ )",
+@@ -51,7 +53,7 @@ static void __instantiate() {{
+         config.num_topk, config.hidden, config.intermediate_hidden,
+         is_low_latency, workspace.num_max_progress_blocks,
+         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
+-        args.rms_weight != nullptr);
++        args.rms_weight != nullptr, args.routed_fp8, args.cann_compatible, config.input_fp4);
+     if (runtime->get_dry_run()) {
+         jit->compile_without_load("mega_moe", code);
+         return;
+diff --git a/deep_gemm/__init__.py b/deep_gemm/__init__.py
+index 841a287..637b7a4 100644
 --- a/deep_gemm/__init__.py
 +++ b/deep_gemm/__init__.py
-@@ -162,6 +162,8 @@
+@@ -1,4 +1,4 @@
+-__version__ = '0.1.6'
++__version__ = '0.1.6+ascend28.p257'
+
+ import os
+ import torch
+@@ -162,6 +162,8 @@ from .locality_domain import (
  )
 
  # TileLang kernel implementations
@@ -10,6 +198,8 @@
 +    return impl(*args, **kwargs)
 
  _C.init(__version__, get_library_root_path())
+diff --git a/deep_gemm/include/deep_gemm/common.hpp b/deep_gemm/include/deep_gemm/common.hpp
+index 2890375..d2e88eb 100644
 --- a/deep_gemm/include/deep_gemm/common.hpp
 +++ b/deep_gemm/include/deep_gemm/common.hpp
 @@ -15,7 +15,7 @@
@@ -21,14 +211,513 @@
 
  // The device compiler (bisheng) defines __CCE__ and provides __aicore__ / __gm__. On the
  // host these are not keywords, so define them away — this lets a handful of small types
---- a/csrc/apis/aclnn.hpp
-+++ b/csrc/apis/aclnn.hpp
-@@ -288,7 +288,7 @@
-     uint64_t ws_size = 0;
-     aclOpExecutor* executor = nullptr;
-     DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
--        t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
-+        t_a, t_d, nullptr, zero, false, "full", 0, &ws_size, &executor
-     ));
+diff --git a/deep_gemm/include/deep_gemm/layout/mega_moe.hpp b/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
+index 464fac8..3705d59 100644
+--- a/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
+@@ -53,6 +53,9 @@ struct Config {
+     uint32_t num_topk;
+     uint32_t hidden;
+     uint32_t intermediate_hidden;
++    // Preserve GLM/CANN: BF16 SwiGLU intermediate and output router weighting.
++    bool cann_compatible = false;
++    bool input_fp4 = false;
 
-     void* ws_ptr = nullptr;
+     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
+     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
+@@ -188,8 +191,8 @@ public:
+         Buffer<fp8_t> data;
+         Buffer<int16_t> sf;
+
+-        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols):
+-            data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
++        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, bool packed_fp4 = false):
++            data{offset, num_rows * num_cols / (packed_fp4 ? 2 : 1), kNumBufferAlignmentBytes},
+             sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
+     };
+
+@@ -229,7 +232,7 @@ public:
+         Buffer<int64_t> topk_idx;
+         Buffer<float> topk_weights;
+     } input{
+-        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden},
++        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.input_fp4},
+         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
+         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
+     };
+@@ -257,6 +260,10 @@ public:
+         next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+         kNumBufferAlignmentBytes};
+
++    // FP4 routed inputs cannot also represent the shared expert's FP8 inputs.
++    FP8Buffer shared_l1_acts{next_offset, config.input_fp4 and config.num_shared_experts > 0 ?
++        config.num_max_tokens_per_rank : 0, config.hidden};
++
+     // Shared Linear2 inputs; Linear1 reads original tokens
+     FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden};
+
+diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
+index f9f2847..d9518fe 100644
+--- a/deep_gemm/include/deep_gemm/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
+@@ -126,7 +126,7 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_add
+     constexpr uint32_t kNumInputs = kConfig.num_topk + (kConfig.num_shared_experts > 0);
+     // Extra FP32 OFF output storage in BF16 row units
+     constexpr uint32_t kNumOutputBF16Rows = not kRMSNorm and std::is_same_v<rmsnorm_type, float> ? sizeof(rmsnorm_type) / sizeof(bfloat16_t) : 0;
+-    constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows;
++    constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows + uint32_t{kConfig.cann_compatible};
+     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+     constexpr uint32_t kReservedBytes = kRMSNorm ? (1 + kFinalCombine) * kConfig.hidden * sizeof(rmsnorm_type) + sizeof(vector_float) : 0;
+     const uint32_t num_available_bytes = addr + kReservedBytes <= end_addr ? end_addr - addr - kReservedBytes : 0;
+@@ -161,7 +161,14 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+     const auto combine_input = kWorkspace.combine_input.get_ptr(buffer);
+     auto& stage_idx = state.stage_idx;
+     const auto emit_chunk = [&](uint32_t reduce_stage_idx, uint32_t token_idx, uint32_t channel_base,
+-                                uint32_t num_inputs, uint32_t num_channels) __aicore__ {
++                                uint32_t num_inputs, uint32_t num_channels, uint32_t valid_mask) __aicore__ {
++        __ubuf__ float* ub_weights = nullptr;
++        if constexpr (kConfig.cann_compatible) {
++            ub_weights = reinterpret_cast<__ubuf__ float*>(ub_reduce_inputs[reduce_stage_idx].ptr() +
++                (ub_reduce_inputs.shape_m - 1) * num_chunk_channels);
++            copy_gm_to_ub(ub_weights, kWorkspace.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk),
++                          1, kConfig.num_topk, kConfig.num_topk * sizeof(float));
++        }
+         notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
+         // Accumulate in FP32; keep widening stores separate from unread inputs
+         const auto ub_inputs = ub_reduce_inputs[reduce_stage_idx].ptr();
+@@ -177,7 +184,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+             if (channel_base == 0)
+                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
+         }
+-        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
++        vf_combine_reduce<kRMSNorm, kConfig.cann_compatible>(ub_inputs, ub_output, num_inputs, num_channels,
++            ub_square_sum.ptr(), channel_base == 0, ub_weights, valid_mask, kConfig.num_topk);
+         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
+         if constexpr (kRMSNorm) {
+             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
+@@ -248,7 +256,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+                     }
+                 }
+                 if (slot.tok != ~0u and slot.pending == 0) {
+-                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
++                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden, slot.valid);
+                     slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
+                 }
+             }
+@@ -300,7 +308,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+                 wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
+
+             // Pack valid routed inputs, then shared output, preserving accumulation order.
+-            uint32_t num_inputs = 0;
++            uint32_t num_inputs = 0, valid_mask = 0;
+             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kNumInputs; ++ topk_slot_idx) {
+                 if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
+                         buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
+@@ -308,9 +316,11 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
+                 const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
+                 copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
+                               src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
++                if constexpr (kConfig.cann_compatible)
++                    valid_mask |= 1u << topk_slot_idx;
+                 ++ num_inputs;
+             }
+-            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
++            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels, valid_mask);
+             stage_idx = (stage_idx + 1) % kNumReduceStages;
+
+             // Save the resume position
+@@ -482,7 +492,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
+ }
+
+ // AIC: shared and routed GEMMs
+-template <const auto& kWorkspace, bool kLowLatency>
++template <const auto& kWorkspace, bool kLowLatency, bool kRoutedFP8>
+ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
+                                          const layout::Weights& weights, uint32_t core_idx) {
+     constexpr auto& kConfig = kWorkspace.config;
+@@ -559,7 +569,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+         const auto task_weights = is_linear1 ? (is_shared ? weights.shared_l1 : weights.l1) : (is_shared ? weights.shared_l2 : weights.l2);
+
+         // Hand L1B over to AIV0 after shared tasks
+-        if (not is_shared and not routed_l1b_initialized) {
++        if (not is_shared and not kRoutedFP8 and not routed_l1b_initialized) {
+             l1_stage_idx = 0;
+             notify_intra_block<PIPE_MTE1, 0, kNumL1BStages>(kL1BEmpty);
+             routed_l1b_initialized = true;
+@@ -568,7 +578,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+         // Select input data and scales
+         const uint32_t input_block_idx = is_shared ? pool_block_idx : kConfig.get_ring_block_idx(pool_block_idx);
+         const auto input_layout = is_linear1 ?
+-            (is_shared ? kWorkspace.input.acts : kWorkspace.routed.l1_acts) :
++            (is_shared ? (kConfig.input_fp4 ? kWorkspace.shared_l1_acts : kWorkspace.input.acts) : kWorkspace.routed.l1_acts) :
+             (is_shared ? kWorkspace.shared_l2_acts : kWorkspace.routed.l2_acts);
+         const uint64_t input_m_idx = static_cast<uint64_t>(input_block_idx) * BLOCK_M;
+         const auto input = input_layout.data.get_ptr(buffer, input_m_idx * num_k);
+@@ -585,15 +595,15 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                 const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
+                 const uint32_t num_chunk_pairs = min(kNumSFPairsPerChunk, num_sf_pairs - sf_pair_idx);
+
+-                // Load shared FP8 weights
+-                if (is_shared) {
++                // FP8 routed/shared weights load directly; no FP4 expansion pipeline.
++                if (is_shared or kRoutedFP8) {
+                     wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                     const uint64_t weight_offset = weight_block_idx * BLOCK_N * num_k;
+                     asc_set_gm2l1_loop_size(1, 1);
+                     asc_copy_gm2l1_align(l1b[l1_stage_idx].template ptr<uint8_t>(),
+                                          const_cast<__gm__ uint8_t*>(task_weights.data + weight_offset + k_idx * BLOCK_N),
+                                          1, BLOCK_N * valid_k, 0, 0, false,
+-                                         reuse_shared_weights ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP,
++                                         weight_sf_l2_hint,
+                                          BLOCK_N * BLOCK_K, BLOCK_N * BLOCK_K);
+                 }
+
+@@ -613,7 +623,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                                                      is_linear1 ? kNumAICores : num_linear1_n_blocks);
+
+                 // Load activations and scales
+-                if (not is_shared)
++                if (not is_shared and not kRoutedFP8)
+                     wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                 copy_gm_to_l1(l1a[l1_stage_idx],
+                               gm_ptr<float8_e4m3_t, Major::K>(num_k, reinterpret_cast<uintptr_t>(input + k_idx)),
+@@ -637,7 +647,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+
+                 // Wait for L1 inputs
+                 wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
+-                if (not is_shared)
++                if (not is_shared and not kRoutedFP8)
+                     wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
+
+                 // Double-buffer A and B across K
+@@ -702,7 +712,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
+                 }
+
+                 // Release L1 after the last L0 load
+-                if (not is_shared)
++                if (not is_shared and not kRoutedFP8)
+                     notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
+                 notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                 l1_stage_idx = (l1_stage_idx + 1) % kNumL1AStages;
+@@ -778,8 +788,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+     constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
+     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
+                                          ub_pull_token.offset(kNumPullStages));
++    constexpr ub_ptr<uint8_t> ub_pull_fp4(1, kConfig.input_fp4 ? kConfig.hidden / 2 : 0,
++                                        ub_pull_sf.offset(kNumPullStages));
+
+-    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kNumPullStages), kNumUBAlignmentBytes));
++    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_fp4.offset(kNumPullStages), kNumUBAlignmentBytes));
+
+     // Progress stays separate; push and early reduction share only the optional stages
+     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
+@@ -916,16 +928,31 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
+
+             // Pull token data and scales
+-            copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
+-                          kConfig.hidden, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
++            if constexpr (kConfig.input_fp4) {
++                copy_gm_to_ub(ub_pull_fp4[stage_idx],
++                    kWorkspace.input.acts.data.template get_ptr<uint8_t>(remote_base, static_cast<uint64_t>(src_token_idx) * (kConfig.hidden / 2)),
++                    kConfig.hidden / 2, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
++            } else {
++                copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
++                              kConfig.hidden, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
++            }
+             copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
+                           kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+                           1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
+                           kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+-            notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
++            if constexpr (kConfig.input_fp4) {
++                notify<PIPE_MTE2, PIPE_V>(kPullFull, stage_idx);
++                wait<PIPE_MTE2, PIPE_V>(kPullFull, stage_idx);
++                vf_cast_fp4_to_fp8_scaled<kConfig.hidden, true>(ub_pull_fp4[stage_idx].ptr(),
++                    reinterpret_cast<__ubuf__ uint8_t*>(ub_pull_token[stage_idx].ptr()));
++                notify<PIPE_V, PIPE_MTE3>(kPullFull, stage_idx);
++                wait<PIPE_V, PIPE_MTE3>(kPullFull, stage_idx);
++            } else {
++                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
++                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
++            }
+
+             // Stage routed inputs
+-            wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+             copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden),
+                           ub_pull_token[stage_idx].ptr(), 1, kConfig.hidden,
+                           kConfig.hidden, kWriteThroughShare);
+@@ -1007,7 +1034,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
+             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
+             // Load route weights and wait for FIX
+-            if (not is_shared) {
++            if (not is_shared and not kConfig.cann_compatible) {
+                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
+                     buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
+                 wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+@@ -1016,7 +1043,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
+             }
+             wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
+-            if (not is_shared)
++            if (not is_shared and not kConfig.cann_compatible)
+                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
+
+             // Apply SwiGLU and quantize one epilogue stage in place
+@@ -1024,14 +1051,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
+             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
+             if (is_shared) {
+-                vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
++                vf_swiglu_quant<false, STORE_BLOCK_M, kConfig.cann_compatible>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+             } else {
+-                vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
++                vf_swiglu_quant<not kConfig.cann_compatible, STORE_BLOCK_M, kConfig.cann_compatible>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
+             }
+             epi.m_idx_in_block += stage_valid_m;
+
+             // Finish GM stores before FIX reuses this UB stage
+-            if (not is_shared)
++            if (not is_shared and not kConfig.cann_compatible)
+                 notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+             notify<PIPE_V, PIPE_MTE3>(kQuantFull);
+             wait<PIPE_V, PIPE_MTE3>(kQuantFull);
+@@ -1207,13 +1234,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
+ // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
+ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
+           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
+-          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false>
++          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
++          bool kRoutedFP8 = false, bool kCANNCompatible = false, bool kInputFP4 = false>
+ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
+                                             layout::SymBuffer sym_buffer,
+                                             __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+     static constexpr layout::Workspace kWorkspace{
+-        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden}, kNumMaxProgressBlocks};
++        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kCANNCompatible, kInputFP4}, kNumMaxProgressBlocks};
++    static_assert(not kInputFP4 or (not kRoutedFP8 and kCANNCompatible));
+     constexpr auto& kConfig = kWorkspace.config;
+     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
+
+@@ -1238,7 +1267,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+
+     // AIC clears controls while AIV finishes vector computation and output stores.
+     if ASCEND_IS_AIC {
+-        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx);
++        aic_gemm_pipeline<kWorkspace, kLowLatency, kRoutedFP8>(buffer, num_tokens, rank_idx, weights, core_idx);
+         return;
+     }
+
+@@ -1277,7 +1306,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__
+         asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
+         notify_intra_block<PIPE_S, 0>(kMetadataFull);
+
+-        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
++        if constexpr (not kRoutedFP8)
++            aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps);
+         if constexpr (kLowLatency) {
+             if constexpr (not kRMSNorm)
+                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
+diff --git a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp b/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
+index 5c7efb6..e4e7531 100644
+--- a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
++++ b/deep_gemm/include/deep_gemm/simd/mega_moe.hpp
+@@ -8,10 +8,11 @@
+ namespace deep_gemm::mega_moe {
+
+ // Expand FP4 to FP8 divided by 64, preserving element order; weight SFs compensate with +6
+-template <uint32_t kNumElements>
++template <uint32_t kNumElements, bool kUnscaled = false>
+ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+     constexpr uint32_t kNumPackedBytesPerVector = sizeof(vector_int8_t) / 2;
+-    constexpr uint32_t kNumVectors = 8;
++    constexpr uint32_t kNumVectors = kNumElements < 2048 ? kNumElements / 256 : 8;
++    static_assert(kNumElements >= 256 and kNumElements % 256 == 0);
+     static_assert(kNumElements / 2 % (kNumVectors * kNumPackedBytesPerVector) == 0);
+     const auto mask = asc_create_mask_b8(PAT_ALL);
+     vector_int8_t shift_right, shift_left, fp8_mask;
+@@ -30,13 +31,31 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
+             asc_shiftleft(value, value, shift_left, mask);
+             asc_shiftright(value, value, shift_right, mask);
+             asc_and(value, value, fp8_mask, mask);
++            if constexpr (kUnscaled) {
++                // Exact E2M1 -> E4M3 expansion: no requantization or SF adjustment.
++                // Magnitudes 0,.5,1,1.5,2,3,4,6 map to 00,30,38,3c,40,44,48,4c.
++                vector_uint8_t mag, sign, mag_mask, sign_mask, zero, half, expanded;
++                vector_bool is_zero, is_half;
++                asc_duplicate_scalar(mag_mask, static_cast<uint8_t>(0x1c));
++                asc_duplicate_scalar(sign_mask, static_cast<uint8_t>(0x80));
++                asc_duplicate_scalar(zero, static_cast<uint8_t>(0));
++                asc_duplicate_scalar(half, static_cast<uint8_t>(0x30));
++                asc_and(mag, reinterpret_cast<vector_uint8_t&>(value), mag_mask, mask);
++                asc_and(sign, reinterpret_cast<vector_uint8_t&>(value), sign_mask, mask);
++                asc_add_scalar(expanded, mag, static_cast<uint8_t>(0x30), mask);
++                asc_eq_scalar(is_zero, mag, static_cast<uint8_t>(0), mask);
++                asc_eq_scalar(is_half, mag, static_cast<uint8_t>(4), mask);
++                asc_select(expanded, zero, expanded, is_zero);
++                asc_select(expanded, half, expanded, is_half);
++                asc_or(reinterpret_cast<vector_uint8_t&>(value), expanded, sign, mask);
++            }
+             asc_storealign_postupdate(dst_ptr, reinterpret_cast<vector_uint8_t&>(value), sizeof(vector_uint8_t), mask);
+         }
+     }
+ }
+
+ // Linear1 epilogue: SwiGLU and FP8 quantization
+-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
++template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kRoundToBF16 = false>
+ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
+                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
+                                         uint32_t valid_m, float activation_clamp) {
+@@ -101,6 +120,11 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
+             asc_mul(value[pair_idx], value[pair_idx], up[pair_idx], pair_mask_b32);
+             if constexpr (kApplyRouteWeight)
+                 asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
++            if constexpr (kRoundToBF16) {
++                vector_bfloat16_t rounded;
++                asc_float2bfloat16_rn(rounded, value[pair_idx], pair_mask_b32, ASC_POSITION_EVEN);
++                asc_bfloat162float(value[pair_idx], rounded, asc_create_mask_b16(PAT_ALL), ASC_POSITION_EVEN);
++            }
+         }
+
+         // Reduce amax for both 32-channel groups in each SF pair
+@@ -115,17 +139,31 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
+             asc_duplicate(bits[0], bits[0], pair_mask_b32);
+             asc_duplicate(bits[1], bits[1], pair_mask_b32);
+
+-            // Round max(amax, 1e-4) / 448 up to a power of two
+             asc_select(bits[0], bits[0], bits[1], group_mask_b32);
+-            asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);  // FP32 bits of 1e-4
+-            asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);  // Carry when significand > 1.75
+-            asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
+-            asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
+-                           reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);  // Subtract 8 from exponent
+-            asc_min_scalar(bits[0], bits[0], 0x7f000000u, pair_mask_b32);
+             vector_uint32_t inv_scale_bits;
+-            asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
++            if constexpr (kRoundToBF16) {
++                // CANN scale_alg=0 uses floor(log2(amax)) - 8, including saturation.
++                // This differs from the upstream ceil(log2(amax / 448)) convention.
++                asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
++                asc_max_scalar(bits[0], bits[0], 0x04000000u, pair_mask_b32);
++                asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
++                               reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);
++                asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
++            } else {
++                // Round max(amax, 1e-4) / 448 up to a power of two.
++                asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);
++                asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);
++                asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
++                asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
++                               reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);
++                asc_min_scalar(bits[0], bits[0], 0x7f000000u, pair_mask_b32);
++                asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
++            }
+             asc_mul(value[pair_idx], value[pair_idx], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
++            if constexpr (kRoundToBF16) {
++                asc_min_scalar(value[pair_idx], value[pair_idx], 448.0f, pair_mask_b32);
++                asc_max_scalar(value[pair_idx], value[pair_idx], -448.0f, pair_mask_b32);
++            }
+
+             // Store FP8 and UE8M0 scales
+             vector_fp8_e4m3fn_t value_fp8;
+@@ -158,9 +196,10 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
+ }
+
+ // Combine BF16 inputs in their fixed route order; input stride is num_channels
+-template <bool kRMSNorm, typename rmsnorm_type>
++template <bool kRMSNorm, bool kApplyRouteWeight = false, typename rmsnorm_type>
+ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
+-                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
++                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk,
++                                          __ubuf__ float* route_weights = nullptr, uint32_t valid_mask = 0, uint32_t num_topk = 0) {
+     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+@@ -181,6 +220,7 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__
+         asc_duplicate_scalar(sum0, 0.0f);
+         asc_duplicate_scalar(sum1, 0.0f);
+         auto input_ptr = inputs + channel_idx;
++        uint32_t route_idx = 0;
+         for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
+             vector_bfloat16_t value;
+             vector_float value0, value1;
+@@ -188,6 +228,18 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__
+
+             // Widen BF16 exactly with zero low bits
+             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
++            if constexpr (kApplyRouteWeight) {
++                while (route_idx < num_topk and not (valid_mask & (1u << route_idx)))
++                    ++ route_idx;
++                if (route_idx < num_topk) {
++                    vector_float weight;
++                    auto weight_ptr = route_weights + route_idx;
++                    asc_loadalign_brc_postupdate(weight, weight_ptr, 1);
++                    asc_mul(value0, value0, weight, mask_b32);
++                    asc_mul(value1, value1, weight, mask_b32);
++                }
++                ++ route_idx;
++            }
+             asc_add(sum0, sum0, value0, mask_b32);
+             asc_add(sum1, sum1, value1, mask_b32);
+         }
+diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
+index e437f67..e99d084 100644
+--- a/deep_gemm/mega/inference.py
++++ b/deep_gemm/mega/inference.py
+@@ -13,6 +13,8 @@ class SymmBuffer:
+
+     Each topk_idx entry is an expert in [0, num_experts) or -1 for an ignored route.
+     Ignored routes do not contribute, regardless of their topk_weights value.
++    fp4xfp4 uses packed FP4 routed inputs for Linear1 and FP8 inputs after SwiGLU.
++    Shared Linear1 retains its own FP8 input view in this mode.
+     Shape and capacity attributes describe the C++ layout and must not be modified.
+     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
+     Allocation order and buffer/handle owner lifetimes must match across ranks.
+@@ -29,7 +31,7 @@ class SymmBuffer:
+                  mma_type: str = 'fp8xfp4',
+                  activation: str = 'swiglu',
+                  base: 'SymmBuffer | None' = None):
+-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
++        assert mma_type in ('fp8xfp4', 'fp8xfp8', 'fp4xfp4'), f'Unsupported MegaMoE MMA type: {mma_type}'
+         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
+         self.group = group
+         self.num_experts = num_experts
+@@ -135,7 +137,7 @@ def transform_weights_for_mega_moe(
+     l2_weights: tuple[torch.Tensor, torch.Tensor],
+     activation: str = 'swiglu'
+ ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+-    """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
++    """Transform routed FP4/FP8 or shared FP8 (weight, scale) pairs."""
+     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
+     assert len(l1_weights) == len(l2_weights) == 2
+@@ -172,13 +174,18 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+                      fast_math: bool = True,
+                      rms_weight: torch.Tensor | None = None,
+                      *, rms_eps: float | None = None,
+-                     low_latency: bool | None = None) -> None:
++                     low_latency: bool | None = None,
++                     cann_compatible: bool = False) -> None:
+     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
+
+     If `low_latency` is specified, all ranks in the group must pass the same value;
+     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
+     """
+     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
++    input_fp4 = sym_buffer.mma_type == "fp4xfp4"
++    assert not input_fp4 or cann_compatible, "FP4 inputs require CANN-compatible rounding"
++    expected_dtype = torch.float8_e4m3fn if sym_buffer.mma_type == "fp8xfp8" else torch.int8
++    assert l1_weights[0].dtype == l2_weights[0].dtype == expected_dtype
+     _C.fp8_fp4_mega_moe(
+         y,
+         l1_weights, l2_weights,
+@@ -192,5 +199,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
+         recipe,
+         activation, activation_clamp,
+         fast_math,
+-        rms_weight, rms_eps, low_latency
++        rms_weight, rms_eps, low_latency, cann_compatible, input_fp4
+     )

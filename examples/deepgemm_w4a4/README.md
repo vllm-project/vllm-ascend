@@ -1,50 +1,60 @@
-# Experimental staged W4A4 MegaMoE backend
+# Experimental fused W4A4 MegaMoE backend
 
-This opt-in backend restores the December 3, 2026 W4A4 experiment as an
-upstream draft. It executes CANN dispatch, DeepGEMM grouped GEMMs and CANN
-combine in separate stages, with a 256-token communication window. It does
-not call DeepGEMM's fused MegaMoE kernel. CANN remains the default.
+This opt-in Ascend 950 backend follows the fused execution framework in
+[PR #24450](https://github.com/vllm-project/vllm-ascend/pull/24450), extended
+to packed MXFP4 routed inputs. After input quantization, one
+`deep_gemm.fp8_fp4_mega_moe` invocation executes dispatch, both expert GEMMs,
+SwiGLU and intermediate quantization, shared experts, and combine.
+It replaces the earlier staged implementation in this PR. CANN is the default.
 
-Historical measurements were slower than CANN. Use this backend for
-experimentation; it is not a performance recommendation. NPU correctness,
-performance and memory validation of this upstream port remain pending.
+**Validation status:** CPU adapter tests and static checks do not validate
+the native kernel. Compilation on the target toolchain, NPU accuracy,
+distributed correctness, memory use, profiling, and performance remain
+pending hardware allocation. No fused-W4A4 speedup or accuracy result is claimed.
 
-## Precision and scope
+## Quantization and fusion
 
-Routed expert weights remain packed MXFP4. The first GEMM uses FP4
-activations and FP4 weights. SwiGLU produces BF16 values, followed by MXFP8
-activation quantization for the second GEMM with FP4 weights. This preserves
-the internal sequence observed in the measured CANN P257 W4A4 MegaMoE path;
-it does not mean both GEMMs use FP4 activations. Checkpoint files are unchanged.
+The routed sequence matches the intended CANN P257 W4A4 MegaMoE semantics:
 
-When shared experts are supplied by mode 3, they run separately with MXFP8
-weights and activations. The routed scale is applied to the routing
-probabilities before dispatch, and the shared output is added afterwards.
-Mode 2 retains the framework's separate shared-expert execution.
+```text
+BF16 input -> MXFP4 quantization -> packed FP4 symmetric input buffer
+    -> fused dispatch and exact FP4 expansion -> A4W4 Linear1
+    -> BF16 -> SwiGLU -> BF16 -> MXFP8 quantization
+    -> A8W4 Linear2 -> BF16 output weighting and combine
+```
 
-The startup checks limit this experiment to Ascend 950, an eager prefill-only
-`kv_producer`, TP1/DP1/PP1, PCP greater than one, EP enabled, and EPLB disabled.
-All EP ranks must receive the same padded PCP token count so that they run
-the same number of communication windows. Empty inputs, redundant experts,
-unsupported activation or weight types, and runtime weight reprocessing are
-rejected. Runtime reload, LoRA, graph execution, decode-only serving, other
-hardware and arbitrary EP layouts have not been qualified.
+The first routed GEMM consumes values quantized to four bits. Inside the
+dispatch pipeline, every E2M1 value is expanded exactly to E4M3, retaining
+its original E8M0 scale. This reuses DeepGEMM's existing FP8 Cube pipeline;
+it is **not native FP4 Cube MMA**, and it does not requantize the original
+BF16 activation to FP8. FP4 weights retain the dependency's existing
+expansion and scale compensation. The second routed GEMM uses FP8
+activations with FP4 weights, as in CANN's W4A4 path.
 
-The adapter sets DeepGEMM's process-wide contiguous-layout alignment to 256,
-as required by this experiment. It must not be combined with another
-DeepGEMM caller that changes this setting concurrently.
+The dependency mode `mma_type="fp4xfp4"` selects FP4 input to Linear1;
+Linear2 remains FP8 after SwiGLU. The Python wrapper passes this mode
+through the native workspace layout and JIT specialization. The patch
+also retains the W8A8 and CANN-compatible epilogue changes from #24450.
+
+Mode 3 shared experts use independent MXFP8 input and scale buffers and
+MXFP8 weights. They execute inside the same fused kernel. Routed
+probabilities include the framework's fold scale; shared output is added
+without that routed scale. Mode 2 retains the framework's separate shared
+expert execution. Checkpoint files are unchanged.
+
+There is no Python 256-token communication loop, grouped-GEMM call, or
+`npu_moe_distribute_dispatch_v2`/`combine_v2` call in the new adapter.
+The dispatcher reuses symmetric storage across sequential layers with
+matching expert count, capacity, hidden dimensions, top-k and shared experts.
+Zero-token ranks still enter the collective kernel because other ranks
+can route expert work to them.
 
 ## Installation
 
-Start with a working ARM64 vLLM Ascend environment built from this PR and
-matching vLLM, torch and torch_npu versions. The historical experiment used
-Python 3.12, CANN 9.3.0.P257, torch 2.10.0 and torch_npu 2.10.0.post7.
-Install elfutils development headers (`elfutils/libdwfl.h` and `libelf.h`).
-
-The build compatibility patch below defers an unused optional TileLang import,
-avoids an unsupported standard-library include in the P257 compiler, and
-adjusts the P257 ACLNN helper signature. It targets the pinned dependency;
-it does not implement the fused W8A8 extension from PR #24450.
+Use an ARM64 environment matching the PR's vLLM Ascend, vLLM, torch and
+torch_npu requirements. The target toolchain is Python 3.12, CANN
+9.3.0.P257, torch 2.10.0 and torch_npu 2.10.0.post7. Install elfutils
+development headers (`elfutils/libdwfl.h` and `libelf.h`).
 
 ```bash
 export VLLM_ASCEND_SOURCE=/path/to/this/vllm-ascend
@@ -64,15 +74,17 @@ export PYTHONPATH="/opt/DeepGEMM-Ascend:$VLLM_ASCEND_SOURCE:${PYTHONPATH:-}"
 python -c 'import deep_gemm; print(deep_gemm.__file__)'
 ```
 
-The dependency patch applies to the pinned source, but this installation
-recipe has not been rerun on a fresh NPU machine. The historical wheel also
-contained unrelated fused-MegaMoE topology changes; this staged backend does
-not call that kernel. Device kernels still use JIT and require the CANN
-toolchain at runtime. No new Docker image or device AOT build is provided.
+Despite its retained filename, `deepgemm-p257-build.patch` is now the complete
+fused-W4A4 dependency patch, including build compatibility and #24450's
+shared numerical semantics. Apply it to a clean pinned checkout, not on top
+of the old build-only patch or the W8A8 patch. Both the Python package and
+native extension must be rebuilt together. Device kernels remain JIT compiled.
+Contribute the extension to DeepGEMM-Ascend and remove this patch once an
+upstream dependency revision includes it.
 
-## Enable and disable
+## Enable and scope
 
-Merge the following keys into the existing prefill `--additional-config`:
+Merge into the existing prefill `--additional-config`:
 
 ```json
 {
@@ -83,86 +95,58 @@ Merge the following keys into the existing prefill `--additional-config`:
 }
 ```
 
-Use `--enforce-eager`, TP1/DP1/PP1, PCP8 and EP8 on the prefill instance.
-The measured configuration used `HCCL_BUFFSIZE=1200`. Keep the decode instance
-on its original CANN configuration. The old local experiment used the value
-`"deepinfer"`; this PR uses `"deepgemm_w4a4"` to distinguish the staged FP4
-path from the fused FP8 backend proposed in PR #24450.
+The startup guards require an Ascend 950 eager prefill-only `kv_producer`,
+TP1/DP1/PP1/DCP1, 1<PCP<=64, EP, no EPLB and no LoRA. Use the existing CANN
+configuration on decode nodes. Dynamic EPLB, redundant experts, unsupported
+activation/weight formats and runtime weight reload are rejected. To
+disable, set `megamoe_backend` to `cann` and restart the service.
 
-To disable, select `"megamoe_backend":"cann"` and restart the service.
-Do not switch backends in a process that has already loaded expert weights.
+Routed weight storage is replaced with its transformed layout. Shared
+weights are cached on first use and increase memory use; the W4A4 memory
+impact must be measured. Do not hot-switch backends after loading weights.
+Graph execution, decode-only serving and other hardware are not qualified.
 
-## Validation
+## Device validation plan
 
-CPU contract tests import the adapter with mocked native dependencies:
-
-```bash
-python tests/ut/ops/test_deepgemm_w4a4.py
-```
-
-The manual eight-device numerical harness compares against CANN MegaMoE and
-checks finite outputs, relative RMSE below 1%, and identical expert counts:
+On exclusively allocated devices, compare the actual PR adapter with CANN:
 
 ```bash
+cd "$VLLM_ASCEND_SOURCE"
 HCCL_BUFFSIZE=1200 torchrun --standalone --nproc-per-node=8 \
-  examples/deepgemm_w4a4/validate_operator.py --tokens 257 --shared
+  examples/deepgemm_w4a4/validate_operator.py --tokens 257 --shared \
+  --adapter "$PWD/vllm_ascend/ops/fused_moe/deepgemm_w4a4.py"
 HCCL_BUFFSIZE=1200 torchrun --standalone --nproc-per-node=8 \
-  examples/deepgemm_w4a4/validate_operator.py --tokens 2048 --profile-shape --shared
+  examples/deepgemm_w4a4/validate_operator.py --tokens 2048 --real-shape --shared \
+  --adapter "$PWD/vllm_ascend/ops/fused_moe/deepgemm_w4a4.py"
 ```
 
-Run both shared and routed-only cases at 16, 256, 257, 512 and 2048 tokens
-before merging. The two commands above have not been executed for this port.
-CPU mocks do not establish NPU numerical or distributed correctness.
+The harness uses three input seeds, reports per-rank relative RMSE,
+maximum absolute error, cosine similarity and expert-count agreement,
+and rejects nonfinite outputs, relative RMSE >=1%, or mismatched counts.
+After accuracy gates, it warms both paths, alternates their order across
+three timing rounds, reports the slowest rank per round, and compares
+median latency. Timing includes input quantization and copies; it is not
+isolated kernel time. No measured output from this harness exists yet.
 
-## Historical results
+Cover 0/1/16/256/257/512/2048 tokens, random/zero/hot/empty-rank patterns,
+routed-only and shared experts, real model dimensions, repeated calls,
+EP8 and EP16. `empty-rank` gives rank 0 no local inputs while peers still
+route work. Run the native entry point without `--adapter` to separately
+exercise explicit `--low-latency true/false`. Profile to verify the fused
+`deep_gemm::mega_moe_impl` path and absence of staged communication calls.
 
-These are archived results from December 3, 2026 on a private-derived GLM
-runtime, not a clean upstream checkout or this PR revision. The restored
-adapter SHA256 is
-`1c413eabbea5f6f9743a0081e2d223d087e664c50efcb522fa424e729a09c4a3`.
-The port retains the staged math and communication algorithm and adds
-startup/runtime guards, distinct naming, and current-main integration.
+Then compare the same W4A4 checkpoint on the upstream runtime with fixed
+CANN/candidate configurations: GSM8K first 50 examples with maximum output
+2048, followed by 16,384 input/10 output token requests at concurrency
+1/8/32. Repeat paired rounds, keep decode unchanged, report TTFT,
+end-to-end throughput, memory use and exact runtime/source revisions.
+Do not reuse the old private-runtime results as validation of this port.
 
-GLM-5.3 W4A4C8 MXFP4 ran on 16 Ascend 950DT devices: one eight-device prefill
-instance (TP1/PCP8/EP8, eager, MTP1) and one eight-device decode instance
-(TP1/DP8/EP8, graph, MTP5). Only the prefill backend changed. CANN was P257
-for both variants. The same checkpoint, requests and serving configuration
-were used within the pair.
+## Archived staged experiment
 
-AISBench GSM8K, first 50 test samples, temperature 0, maximum output length
-2048 and concurrency 16: both variants scored 49/50 (98%), a difference of
-zero percentage points. Per-question correctness agreed for all 50 cases;
-this is not proof of full-model numerical equivalence.
-
-Performance used exactly 16,384 input and 10 output tokens, two warmup
-requests per variant, and 6/24/96 measured requests at concurrency 1/8/32.
-One round was measured; profiling ran separately. Throughput is aggregate
-PD-service output tokens per wall-clock second, not isolated prefill speed.
-
-| Concurrency | TTFT CANN / candidate (s) | E2E CANN / candidate (s) | Output throughput CANN / candidate (tokens/s) | Change |
-| --- | --- | --- | --- | --- |
-| 1 | 0.866 / 2.407 | 0.958 / 2.496 | 10.428 / 4.004 | -61.6% |
-| 8 | 4.615 / 15.190 | 4.707 / 15.279 | 14.547 / 4.476 | -69.2% |
-| 32 | 18.073 / 59.605 | 18.165 / 59.696 | 14.751 / 4.493 | -69.5% |
-
-Single-prefill-rank profiling showed 76 CANN MegaMoe calls for the baseline
-and 608 dispatch/combine calls for the candidate. Candidate row rearrangement
-also recorded 608 ScatterUpdateAiCPU calls. These observations suggest
-staging and rearrangement overhead; overlapping kernel totals do not prove
-an exact end-to-end causal breakdown.
-
-[Historical metrics](historical-results.json) include the original summary
-metrics and source-artifact SHA256. Private source, host addresses, checkpoint
-paths, model weights and raw model outputs are not included. Fresh-machine
-installation, upstream NPU operator/model accuracy, distributed boundary
-cases, memory use and performance reruns remain required before merge.
-
-## Related work
-
-[PR #24450](https://github.com/vllm-project/vllm-ascend/pull/24450) proposes a
-fused W8A8 implementation. [PR #20742](https://github.com/vllm-project/vllm-ascend/pull/20742)
-and [PR #20299](https://github.com/vllm-project/vllm-ascend/pull/20299) propose
-fused DeepGEMM MegaMoE paths. This draft preserves the earlier staged
-experiment with FP4 input activations in the first routed GEMM and includes
-its measured regression. It is not presented as a replacement for those
-fused implementations.
+[historical-results.json](historical-results.json) describes only the
+December 3, 2026 **old staged adapter** on a private-derived GLM runtime:
+both variants scored 49/50 on GSM8K; staged throughput was lower by
+61.6%/69.2%/69.5% at concurrency 1/8/32. These data are preserved for
+provenance and do not measure the fused code introduced by this revision.
+They establish neither a regression nor a speedup for the fused backend.
