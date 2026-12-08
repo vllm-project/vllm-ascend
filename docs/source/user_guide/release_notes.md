@@ -1,6 +1,6 @@
 # Release Notes
 
-## v0.30.0.post1 - 2026.12.04
+## v0.30.0.post2 - 2026.12.08
 
 This is the first post release of vLLM Ascend v0.30.0. It includes the bug fixes, hardware enablement, dependency updates, and documentation updates merged into the v0.30.0 release branch after the v0.30.0 tag. vLLM stays at v0.30.0; CANN 9.2.1, torch_npu 2.10.0.post7, and Triton Ascend 3.6.0.post2 are unchanged, while the KV Pool dependencies move to 1.3.1 and `ml_dtypes` is now declared. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to get started.
 
@@ -47,6 +47,10 @@ This is the first post release of vLLM Ascend v0.30.0. It includes the bug fixes
 - Restored the whole-batch KV save fence for KV Pool by reverting the released-request save fence. This is conservative for correctness but can reduce KV pooling throughput. [#20665](https://github.com/vllm-project/vllm-ascend/pull/20665)
 - Restored `has_sync_kv_loads` bookkeeping in the balance and dyntra load-balancing schedulers, which previously deferred synchronous external KV loads until after the forward pass and could corrupt output with layerwise external loading. [#21454](https://github.com/vllm-project/vllm-ascend/pull/21454)
 - Routed DeepSeek-V4 Attention Sink updates through the parameter weight loader, so live and layerwise weight reloads apply new Sink values instead of writing to meta parameters. [#18642](https://github.com/vllm-project/vllm-ascend/pull/18642)
+
+## v0.30.0.post1 - 2026.12.04
+
+> **Notice:** This release has a known issue and must not be used. Please use [v0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) instead.
 
 ## v0.30.0 - 2026.10.26
 
