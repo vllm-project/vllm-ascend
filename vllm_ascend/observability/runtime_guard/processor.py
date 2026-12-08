@@ -39,6 +39,7 @@ from vllm_ascend.observability.runtime_guard.detector.manager import DetectorMan
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.processor_bus import RuntimeGuardBusMixin
 from vllm_ascend.observability.runtime_guard.processor_dump import RuntimeGuardDumpMixin
+from vllm_ascend.observability.runtime_guard.processor_rare import RuntimeGuardRareMixin
 from vllm_ascend.observability.runtime_guard.processor_report import RuntimeGuardReportMixin
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     runner_tp_rank,
@@ -74,9 +75,14 @@ class SamplePhaseResult:
     valid_sampled_token_ids: Any
     req_ids_output_copy: Any
     finished_req_ids: Any
+    # Per-request accepted count from postprocess_sampled; 0 marks chunked-prefill
+    # phantom rows that must not enter rare_chars (vLLM zeroes num_sampled there).
+    num_sampled: Any = None
 
 
-class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, RuntimeGuardReportMixin):
+class RuntimeGuardProcessor(
+    RuntimeGuardBusMixin, RuntimeGuardDumpMixin, RuntimeGuardRareMixin, RuntimeGuardReportMixin
+):
     """Process-wide singleton: config sync → detect → report / dump_kv.
 
     Create / attach a runner with :meth:`bind` (or ``RuntimeGuardProcessor(runner)``).
@@ -85,6 +91,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
     _instance: ClassVar[RuntimeGuardProcessor | None] = None
     _lock: ClassVar[threading.Lock] = threading.Lock()
+    # Terminal-reap job in flight (see _reap_finished_requests). Class-level
+    # default keeps bare test stand-ins (no _init_from_runner) working.
+    _reap_job_inflight: ClassVar[bool] = False
 
     def __new__(cls, runner: Any | None = None):
         # ``RuntimeGuardProcessor(runner)`` is an alias of :meth:`bind`.
@@ -143,6 +152,8 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         runtime_config.persist_bootstrap_config()
         # Runtime config is solely ``runtime_config`` (JSON).
         self.wave_tracker = WaveTracker()
+        self._reap_lock = threading.RLock()
+        self._reap_job_inflight = False
         # B1: reap must wait for the last async output of a finished request;
         # WaveTracker.pending is the drain signal (replaces the dead store FIFO).
         RequestGuardStore.get().set_drain_probe(self.wave_tracker.pending)
@@ -171,6 +182,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         self._bus_worker = DueBitsBusWorker()
         self._bus_worker.start()
         self._merged_bus_inflight = False
+        # P10: wave-head result when the src rank runs the merged bus inline
+        # (nothing due); drained like a worker slot at end-of-wave.
+        self._bus_inline_result = None
         self._pending_merged_bus_dump_jobs: list[dict[str, Any]] = []
         self._pending_merged_bus_can_dump = False
         self._pending_merged_bus_is_first = False
@@ -229,6 +243,22 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             self.action_executor.stop()
         except Exception:
             logger.debug("[runtime_guard] action worker stop failed", exc_info=True)
+        try:
+            # P11: drop any coalescing feed buffer (sync its events, refund
+            # pins) — the feed queue below is about to stop accepting jobs.
+            buf = getattr(self, "_rare_feed_buffer", None)
+            if buf is not None and buf.entries:
+                self._drop_rare_feed_entries(self._rare_feed_buf_take(), reason="shutdown")
+        except Exception:
+            logger.debug("[runtime_guard] rare feed buffer drop failed", exc_info=True)
+        try:
+            from vllm_ascend.observability.runtime_guard.rare_logprob_feed import (
+                shutdown_rare_logprob_feed_queue,
+            )
+
+            shutdown_rare_logprob_feed_queue()
+        except Exception:
+            logger.debug("[runtime_guard] rare feed queue stop failed", exc_info=True)
 
     # ---- step entry (all ranks) --------------------------------------------
 
@@ -335,7 +365,10 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             finished = getattr(scheduler_output, "finished_req_ids", None)
             if finished and int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0) == 0:
                 self.mark_finished(finished)
-            self._reap_finished_requests()
+            # Reap is observational and non-collective: any guard exception
+            # must stay inside the guard (soft-fail) and never reach the
+            # engine loop via begin_wave — same contract as check_after_sample.
+            self._soft_fail("reap_finished_requests", self._reap_finished_requests)
             self._end_of_wave_if_no_sample(has_scheduled_tokens=has_scheduled_tokens)
         finally:
             self._scheduler_output_for_step = None
@@ -396,21 +429,80 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         :meth:`~RequestGuardStore.mark_finished` runs here so the last stamp /
         detect / append still see the same state. Sidecars + clear happen in
         :meth:`_reap_finished_requests`.
+
+        When ``rare_chars`` is enabled, look-ahead flush runs at reap (after
+        ``rare_feed_jobs`` drain) so async D2H+feed cannot race ``finish_row``.
+
+        P11: a finished request may still have tokens coalescing in the feed
+        buffer — its feed pins would block the reap until the flush. Flush
+        now (intersection-checked, so unrelated finishes don't defeat the
+        batching) to keep finish latency at one flush drain and well inside
+        the ``max_deferred_waves`` pin cap.
         """
         if not finished_req_ids:
             return
         RequestGuardStore.get().mark_finished(finished_req_ids, wave=self._current_wave())
+        buf = getattr(self, "_rare_feed_buffer", None)
+        if buf is not None and buf.entries:
+            try:
+                ids = {str(rid) for rid in finished_req_ids}
+            except Exception:
+                ids = set()
+            if ids and not buf.req_ids.isdisjoint(ids):
+                with contextlib.suppress(Exception):
+                    self._flush_rare_feed_buf()
 
     def _current_wave(self) -> int:
         return int(self.wave_tracker.current_wave())
 
     def _reap_finished_requests(self) -> None:
+        """Clear reqs that are finished and drained, off the engine thread.
+
+        The terminal rare_chars flush (look-ahead finish rows + alert
+        delivery) plus Store cleanup run on the CPU action queue — at most
+        one job in flight — so the engine thread pays only the queue
+        submit. Inline fallbacks run exactly as before: queue stopped/full,
+        or a stand-in whose ``submit`` does not return the ActionQueue
+        contract. Reap is idempotent under ``_reap_lock``; the queued job
+        lists reapable state at run time, so feed pins released after the
+        submit are honored (finish ordering preserved).
+        """
+        with self._reap_lock:
+            if self._reap_job_inflight:
+                return
+            self._reap_job_inflight = True
+        try:
+            queue = self.action_executor.action_queue
+            ok = queue.submit(self._reap_job, heavy=False)
+        except Exception:
+            ok = None
+        if ok is True:
+            return
+        with self._reap_lock:
+            self._reap_job_inflight = False
+        self._run_reap_locked()
+
+    def _reap_job(self) -> None:
+        try:
+            self._run_reap_locked()
+        finally:
+            with self._reap_lock:
+                self._reap_job_inflight = False
+
+    def _run_reap_locked(self) -> None:
+        with self._reap_lock:
+            self._reap_finished_requests_locked()
+
+    def _reap_finished_requests_locked(self) -> None:
         """Clear reqs that are finished and drained."""
         store = RequestGuardStore.get()
         wave = self._current_wave()
         reapable = store.list_reapable(current_wave=wave)
         if not reapable:
             return
+        # Drain pins normally → finish look-ahead. Force-cleared pins → skip
+        # finish (incomplete feed); still clear to avoid Store/detector leaks.
+        self._finish_rare_chars_on_reap(reapable)
         store.clear_many(reapable, detectors=self.detectors)
         self.wave_tracker.discard_many(reapable)
 
@@ -530,9 +622,8 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         # finish before end-of-wave so a same-wave manual report can read the
         # prompt cache; reap waits until the next ``begin_wave``.
         result = sample_fn()
-        # Hook 3: mark_finished
-        self._soft_fail("mark_finished", lambda: self.mark_finished(result.finished_req_ids))
         if not self.needs_sample_phase_hooks():
+            self._soft_fail("mark_finished", lambda: self.mark_finished(result.finished_req_ids))
             # End-of-wave gate uses collectives — do not soft-fail (desync/hang).
             self.end_of_wave(has_scheduled_tokens=True)
             return result
@@ -540,6 +631,30 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         # Retain wave batch for block_ids after MRV2 clears execute_model_state.
         if result.input_batch is not None:
             self._last_input_batch = result.input_batch
+        # Hook 2b: rare_chars from Guard-stashed logits (no API
+        # SamplingParams.logprobs). Must run before logits reuse /
+        # async after-sample deferral.
+        self._soft_fail(
+            "check_rare_chars",
+            lambda: self.check_rare_chars_from_stash(
+                sampled_token_ids=getattr(result.sampler_output, "sampled_token_ids", None),
+                num_sampled=getattr(result, "num_sampled", None),
+            ),
+        )
+        # Hook 2c (G8): sync scheduling submits the rare feed NOW — before
+        # mark_finished and the inline hook-6 reap — so a request finishing
+        # this step already carries its rare pin when reap decides (the old
+        # submit point after run_sample_phase lost the last step's tokens
+        # whenever reap ran first). Async paths submit from
+        # AscendAsyncOutput.get_output instead; the trailing
+        # maybe_feed_rare_sync_output call is idempotent.
+        defer_after_sample = use_async or isinstance(
+            getattr(result, "model_runner_output", None), AsyncModelRunnerOutput
+        )
+        if not defer_after_sample:
+            self._soft_fail("rare_feed_sync_submit", lambda: self.submit_rare_feed_sync(result))
+        # Hook 3: mark_finished (once; after rare collect stash)
+        self._soft_fail("mark_finished", lambda: self.mark_finished(result.finished_req_ids))
         # Hook 4: check_after_spec (spec only). Gate here to skip the
         # accepted_token_nums_fn callback when detection is off; soft-fail
         # lives inside check_after_spec itself.
@@ -563,9 +678,6 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         # Hook 6: check_after_sample only when host ids are already trimmed.
         # v2 returns AsyncOutput under sync scheduling too — pad rows must wait
         # for AscendAsyncOutput.get_output (executor always calls get_output).
-        defer_after_sample = use_async or isinstance(
-            getattr(result, "model_runner_output", None), AsyncModelRunnerOutput
-        )
         if not defer_after_sample:
             self._soft_fail(
                 "check_after_sample",
@@ -683,7 +795,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 logger.exception("[runtime_guard] after-sample CPU detect failed")
             finally:
                 RequestGuardStore.get().finish_cpu_jobs(req_ids_job)
-                self._reap_finished_requests()
+                # Reap on the CPU worker must not escape into ActionQueue's
+                # caller: soft-fail matches _finish_feed's suppress contract.
+                self._soft_fail("reap_finished_requests_cpu", self._reap_finished_requests)
 
         queue = self.action_executor.action_queue
         ok = bool(queue.submit(_cpu_job, heavy=True))
