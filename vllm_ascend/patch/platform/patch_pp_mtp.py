@@ -49,7 +49,7 @@ def _patch_model_config_validation() -> None:
         if (
             parallel_config.decode_context_parallel_size > 1
             and (validator := get_model_dcp_validator(self)) is not None
-            and validator.uses_replicated_kv_heads(parallel_config)
+            and validator.supports_topology(parallel_config)
         ):
             # PCP ranks share the TP KV heads. Only upstream's TP-head check
             # needs a different view; the worker still receives the real DCP.
