@@ -23,10 +23,10 @@ PD = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py"
 
 
 def test_receive_can_exit_after_device_stop():
-    prepare = load_method(SENTINEL, None, "_release_hybrid_transfers")
+    prepare = load_method(SENTINEL, None, "_release_receiver_transfers")
     release = load_method(SENTINEL, None, "release_mooncake_transfer_resources")
     release.__globals__.update(threading=threading, time=time)
-    prepare.__globals__.update(release_mooncake_transfer_resources=release, MooncakeConnectorWorker=NS)
+    prepare.__globals__.update(release_mooncake_transfer_resources=release)
     pending = queue.Queue()
     pending.put("inflight")
     stopped = threading.Event()
@@ -53,33 +53,33 @@ V1 = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"
 V2 = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py"
 
 
-@pytest.mark.parametrize(
-    "path,cls", [(PD, "MooncakeConnectorWorker"), (V1, "MooncakeConnectorWorker"), (V2, "MooncakePullConnectorWorker")]
-)
+@pytest.mark.parametrize("path", [PD, V1, V2])
 @pytest.mark.parametrize("producer", [False, True])
-def test_pd_recovery_rebinds_engine_and_endpoint(path, cls, producer, monkeypatch):
+def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
     kind = {PD: "hybrid", V1: "v1", V2: "pull"}[path]
-    release = load_method(SENTINEL, None, f"_release_{kind}_transfers")
+    release = load_method(SENTINEL, None, f"_release_{'pull' if path == V2 else 'receiver'}_transfers")
     restore = load_method(SENTINEL, None, f"_restore_{kind}_transfers")
-    monkeypatch.setitem(sys.modules, path.removesuffix(".py").replace("/", "."), NS(KVCacheTaskTracker=Mock()))
+    tracker_factory = Mock()
+    monkeypatch.setitem(sys.modules, path.removesuffix(".py").replace("/", "."), NS(KVCacheTaskTracker=tracker_factory))
     old, new = object(), NS(get_rpc_port=lambda: 456)
     manager = NS(transfer_engine=old)
     helpers = {
         name: load_method(SENTINEL, None, name)
-        for name in ("release_mooncake_transfer_resources", "restore_mooncake_transfer_resources")
+        for name in (
+            "release_mooncake_transfer_resources",
+            "restore_mooncake_transfer_resources",
+            "_restore_receiver_transfers",
+        )
     }
     for helper in helpers.values():
         helper.__globals__.update(threading=threading, time=time, global_te=manager)
-    for method in (release, restore):
+    for method in (release, restore, helpers["_restore_receiver_transfers"]):
         method.__globals__.update(
             helpers,
             ThreadPoolExecutor=ThreadPoolExecutor,
             MOONCAKE_RECEIVE_MAX_WORKERS=2,
             torch=NS(npu=NS(set_device=lambda _: None)),
-            KVCacheTaskTracker=Mock(),
             replace=replace,
-            MooncakePullConnectorWorker=NS,
-            MooncakeConnectorWorker=NS,
         )
     recv = (
         None
@@ -90,10 +90,10 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, cls, producer, monkeypatc
             executor=ThreadPoolExecutor(1),
             device=0,
             kv_caches={"k": [NS(device=0)]},
-            request_task_counts={},
-            finished_request_markers=set(),
-            failed_recv_requests=set(),
-            invalid_block_ids=set(),
+            request_task_counts={"old": 1},
+            finished_request_markers={"old"},
+            failed_recv_requests={"old"},
+            invalid_block_ids={7},
             remote_metadata={"old": 1},
             remote_tp_rank_groups={},
             remote_layer_index_pairs={},
@@ -122,6 +122,11 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, cls, producer, monkeypatc
         assert metadata.te_rpc_port == 123
     if recv is not None:
         assert recv.engine is new
+        if path != V2:
+            assert not recv.request_task_counts and not recv.finished_request_markers
+            assert recv.task_tracker is tracker_factory.return_value
+            assert recv.failed_recv_requests == (set() if path == V1 else {"old"})
+            assert recv.invalid_block_ids == (set() if path == V1 else {7})
         assert recv.executor.submit(lambda: "new request").result(timeout=1) == "new request"
         recv.executor.shutdown()
 
@@ -236,7 +241,10 @@ def test_recovery_dispatch_preserves_supported_types(kind, module, name, monkeyp
     cls = type(name, (), {"__module__": module})
     monkeypatch.setitem(sys.modules, module, NS(**{name: cls}))
     handlers = (object(), object())
-    dispatch.__globals__.update({f"_release_{kind}_transfers": handlers[0], f"_restore_{kind}_transfers": handlers[1]})
+    release_kind = "receiver" if kind in ("hybrid", "v1") else kind
+    dispatch.__globals__.update(
+        {f"_release_{release_kind}_transfers": handlers[0], f"_restore_{kind}_transfers": handlers[1]}
+    )
     assert dispatch(cls()) == handlers
     subclass = type("Variant", (cls,), {})
     if kind == "pool":

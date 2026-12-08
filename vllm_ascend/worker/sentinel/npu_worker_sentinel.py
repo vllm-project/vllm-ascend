@@ -100,13 +100,11 @@ def _num_local_experts(model_state: EplbModelState) -> int:
     return model_state.physical_to_logical_map.shape[1] // get_ep_group().world_size
 
 
-def _restore_hybrid_transfers(self) -> None:
-    """Restore the engine and receive executor before accepting new requests."""
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import KVCacheTaskTracker
-
-    recv = self.kv_recv_thread
+def _restore_receiver_transfers(worker, tracker_factory: Callable) -> None:
+    """Restore shared Hybrid/V1 receive state using the connector's tracker type."""
+    recv = worker.kv_recv_thread
     restore_mooncake_transfer_resources(
-        self,
+        worker,
         recv,
         lambda: ThreadPoolExecutor(
             max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
@@ -114,43 +112,31 @@ def _restore_hybrid_transfers(self) -> None:
             initargs=(next(iter(recv.kv_caches.values()))[0].device,),
         ),
     )
-    self.xfer_handshake_metadata.te_rpc_port = self.te_rpc_port
+    worker.xfer_handshake_metadata.te_rpc_port = worker.te_rpc_port
     if recv is not None:
-        recv.task_tracker = KVCacheTaskTracker()
+        recv.task_tracker = tracker_factory()
         recv.request_task_counts.clear()
         recv.finished_request_markers.clear()
 
 
-def _release_hybrid_transfers(self, timeout: float) -> None:
-    """Release P/D transport references after interrupted receives finish."""
-    release_mooncake_transfer_resources(self, self.kv_recv_thread, timeout)
+def _restore_hybrid_transfers(self) -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import KVCacheTaskTracker
+
+    _restore_receiver_transfers(self, KVCacheTaskTracker)
 
 
 def _restore_v1_transfers(self) -> None:
-    """Restore the engine and receive executor before accepting new requests."""
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import KVCacheTaskTracker
 
+    _restore_receiver_transfers(self, KVCacheTaskTracker)
     recv = self.kv_recv_thread
-    restore_mooncake_transfer_resources(
-        self,
-        recv,
-        lambda: ThreadPoolExecutor(
-            max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
-            initializer=torch.npu.set_device,
-            initargs=(next(iter(recv.kv_caches.values()))[0].device,),
-        ),
-    )
-    self.xfer_handshake_metadata.te_rpc_port = self.te_rpc_port
     if recv is not None:
-        recv.task_tracker = KVCacheTaskTracker()
-        recv.request_task_counts.clear()
-        recv.finished_request_markers.clear()
         recv.failed_recv_requests.clear()
         recv.invalid_block_ids.clear()
 
 
-def _release_v1_transfers(self, timeout: float) -> None:
-    """Release P/D transport references after interrupted receives finish."""
+def _release_receiver_transfers(self, timeout: float) -> None:
+    """Release Hybrid/V1 transport references after interrupted receives finish."""
     release_mooncake_transfer_resources(self, self.kv_recv_thread, timeout)
 
 
@@ -221,12 +207,12 @@ def _transfer_recovery_handlers(worker):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import MooncakeConnectorWorker
 
         if type(worker) is MooncakeConnectorWorker:
-            return _release_hybrid_transfers, _restore_hybrid_transfers
+            return _release_receiver_transfers, _restore_hybrid_transfers
     elif module.endswith(".mooncake_connector"):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import MooncakeConnectorWorker
 
         if type(worker) is MooncakeConnectorWorker:
-            return _release_v1_transfers, _restore_v1_transfers
+            return _release_receiver_transfers, _restore_v1_transfers
     elif module.endswith(".mooncake.pull_worker"):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 
