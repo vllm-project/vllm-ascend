@@ -428,7 +428,7 @@ class LayerBatchBuilder:
                 if partial_block_index < 0 or partial_block_index >= len(request_block_ids):
                     raise RuntimeError(f"ReqMeta block metadata does not cover partial block {partial_block_index}")
                 if last_block_key is not None and (not is_save or last_block_key not in seen_save_keys):
-                    block_ids.append(int(request_block_ids[partial_block_index]))
+                    block_ids.append(request_block_ids[partial_block_index])
                     block_keys.append(last_block_key)
                     if is_save:
                         seen_save_keys.add(last_block_key)
