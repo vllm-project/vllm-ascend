@@ -63,8 +63,12 @@ def _ensure_global_patch():
     if _GLOBAL_PATCH_APPLIED:
         return
 
+    from vllm_ascend.platform import _force_fx_aot_cache
     from vllm_ascend.utils import adapt_patch
 
+    # Every worker loads these plugins, including Ray workers that keep their
+    # own environment, so the guard is needed here and not only on the driver.
+    _force_fx_aot_cache()
     adapt_patch(is_global_patch=True)
     _GLOBAL_PATCH_APPLIED = True
 

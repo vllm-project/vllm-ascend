@@ -1113,6 +1113,26 @@ def _normalize_sleep_backend(model_config) -> None:
         )
 
 
+def _force_fx_aot_cache() -> None:
+    """Keep vLLM on the FX-based AOT cache instead of mega artifacts."""
+    # Mega AOT artifacts require Inductor's serialize()/deserialize() contract.
+    # AscendCompiler returns other callables, which vLLM silently omits when
+    # saving such an artifact; reload then binds the missing subgraphs to None.
+    os.environ["VLLM_USE_MEGA_AOT_ARTIFACT"] = "0"
+    # The cache is normally still off here, since enable_envs_cache() runs later
+    # in the engine core; only a getter that already cached a value needs it.
+    cache_clear = getattr(getattr(envs_vllm, "__getattr__", None), "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+    # Compare against what vLLM reads rather than how the cache is implemented,
+    # so a cached value that outlives the override stays visible.
+    if envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT:
+        logger.warning_once(
+            "VLLM_USE_MEGA_AOT_ARTIFACT is still enabled after being set to 0, so "
+            "mega artifacts may drop the subgraphs AscendCompiler returns."
+        )
+
+
 def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
     """
     Check and correct parameters in VllmConfig that are incompatible with Ascend NPU.
@@ -1335,6 +1355,8 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
                 "parameter=use_inductor_graph_partition, action: resetting to False."
             )
             vllm_config.compilation_config.use_inductor_graph_partition = False
+
+    _force_fx_aot_cache()
 
     # ==================== 11. VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS ====================
     if envs_vllm.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS < 1836:
