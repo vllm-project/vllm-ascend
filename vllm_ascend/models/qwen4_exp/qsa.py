@@ -706,6 +706,19 @@ def _use_native_fp8_fia(vllm_config: VllmConfig, spec: AttentionSpec, device: to
     )
 
 
+def _single_request_prefill_capacity(common: CommonAttentionMetadata, rows: int) -> int | None:
+    """Use the scheduler's host KV bound without synchronizing device lengths."""
+    if common.num_reqs != 1:
+        return None
+    capacity = common.max_seq_len
+    bounds = common.seq_lens_cpu_upper_bound
+    if bounds is not None and bounds.device.type == "cpu" and bounds.numel() == 1:
+        capacity = int(bounds[0])
+    # A bounded gather reads each KV page once. For a prefix hit or a later
+    # prefill chunk, the KV extent can be much longer than the scheduled query.
+    return capacity if rows <= capacity <= 4096 else None
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -802,16 +815,13 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
         metadata.qsa_request_plan = None
         if self._use_selected_fia:
-            if (
-                not for_capture
-                and not full_graph_mode
-                and metadata.block_table.shape[0] == 1
-                and metadata.num_actual_tokens > 4
-                and 0 < common_attn_metadata.max_seq_len <= 4096
-            ):
-                metadata.qsa_fia_capacity = common_attn_metadata.max_seq_len
-            else:
+            capacity = None
+            if not for_capture and not full_graph_mode and metadata.num_actual_tokens > 4:
+                capacity = _single_request_prefill_capacity(common_attn_metadata, metadata.num_actual_tokens)
+            if capacity is None:
                 metadata.qsa_use_selected_fia = True
+            else:
+                metadata.qsa_fia_capacity = capacity
             return metadata
         if self._use_fp8_fia and metadata.block_table.shape[0] == 1:
             # Draft steps can enter capture without the target runner's graph flag.

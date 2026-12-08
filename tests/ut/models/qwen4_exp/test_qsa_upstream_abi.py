@@ -934,3 +934,24 @@ def test_950dt_gbsa_probe_only_selects_known_head_width_error(monkeypatch, error
         assert calls == [256]
     finally:
         module.gbsa_rejects_256.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("requests", "rows", "max_len", "bounds", "expected"),
+    [
+        (1, 3072, 1048576, [3072], 3072),
+        (1, 128, 1048576, [4096], 4096),
+        (1, 128, 1048576, [4097], None),
+        (1, 3072, 1048576, [128], None),
+        (2, 3072, 1048576, [1536, 1536], None),
+        (1, 128, 4096, None, 4096),
+        (1, 128, 1048576, None, None),
+    ],
+)
+def test_single_request_prefill_uses_a_safe_host_kv_bound(requests, rows, max_len, bounds, expected):
+    metadata = SimpleNamespace(
+        num_reqs=requests,
+        max_seq_len=max_len,
+        seq_lens_cpu_upper_bound=torch.tensor(bounds) if bounds is not None else None,
+    )
+    assert qsa._single_request_prefill_capacity(metadata, rows) == expected
