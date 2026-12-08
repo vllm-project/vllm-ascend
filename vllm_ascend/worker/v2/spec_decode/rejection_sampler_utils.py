@@ -41,6 +41,7 @@ from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
     _entropy_verify,
 )
 from vllm_ascend.ops.triton.spec_decode.resample import resample
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -408,6 +409,7 @@ def rejection_sample(
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
     has_draft_logits = draft_logits is not None
+    draft_vocab_size = vocab_size
 
     # Both upstream kernels detect bonus rows using the total logit count.
     stats_num_logits = num_logits
@@ -418,9 +420,13 @@ def rejection_sample(
         # will never read from it when HAS_DRAFT_LOGITS=False.
         draft_logits = target_logits.new_empty(1, 1, 1)
     else:
-        # In some cases (e.g. MiMo v2.5 Pro + DFlash) the target model's
-        # vocab size is larger than the draft's due to padding.
-        vocab_size = min(vocab_size, draft_logits.size(-1))
+        draft_vocab_size = draft_logits.size(-1)
+        if vllm_version_is("0.34.0"):
+            vocab_size = min(vocab_size, draft_vocab_size)
+        else:
+            assert draft_vocab_size <= vocab_size
+    # vLLM #61152 adds the draft width to each upstream kernel launch.
+    draft_vocab_args = () if vllm_version_is("0.34.0") else (draft_vocab_size,)
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential
@@ -449,6 +455,7 @@ def rejection_sample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        *draft_vocab_args,
         draft_logits_row_mapping,
         expanded_idx_mapping,
         expanded_local_pos,
@@ -498,6 +505,7 @@ def rejection_sample(
             draft_logits,
             draft_logits.stride(0),
             draft_logits.stride(1),
+            *draft_vocab_args,
             draft_logits_row_mapping,
             draft_local_max,
             draft_local_max.stride(0),
@@ -527,6 +535,7 @@ def rejection_sample(
                     draft_logits,
                     draft_logits.stride(0),
                     draft_logits.stride(1),
+                    *draft_vocab_args,
                     draft_logits_row_mapping,
                     draft_local_max,
                     draft_local_max.stride(0),

@@ -425,3 +425,7 @@ For this workload, try adding [`--prefix-cache-retention-interval None`](https:/
 to the serving command (Prefill in a PD deployment). Denser retention can
 increase cache use. Compare against the default using fresh prefixes in each
 run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
+
+### 28. Why does the container fail to start with a GLIBC version error? {: #faq-glibc-version-error }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

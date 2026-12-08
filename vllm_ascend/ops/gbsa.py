@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from enum import IntEnum
+from functools import lru_cache
 
 import torch
 
@@ -16,6 +17,7 @@ def _gbsa_metadata_op():
         return generic_block_sparse_attention_metadata
 
 
+@lru_cache(maxsize=1)
 def _gbsa_attention_op():
     from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
         generic_block_sparse_attention,
@@ -31,11 +33,11 @@ def check_gbsa_bindings() -> None:
         _gbsa_metadata_op()
         binding = "generic_block_sparse_attention"
         _gbsa_attention_op()
-    except (ImportError, OSError) as exc:
+    except (ImportError, OSError, RuntimeError) as exc:
         raise RuntimeError(
             f"Cannot load GBSA binding {binding} required by Qwen sparse attention. "
-            "Install the matching CANN ops package for this device and initialize "
-            "the CANN and ATB environments before starting vLLM."
+            "Check that the CANN ops package matches this device and that "
+            "the CANN and ATB environments are initialized."
         ) from exc
 
 

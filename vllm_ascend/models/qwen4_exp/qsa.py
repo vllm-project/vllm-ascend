@@ -36,7 +36,7 @@ from vllm.utils.torch_utils import (
     get_dtype_size,
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
@@ -55,6 +55,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 )
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
+from .cache_config import is_qsa_hisparse_enabled
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .topk_buffer import share_topk_buffer
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
         QSAIndexerMetadataBuilder,
         QSARawKeyCache,
     )
+    from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -724,7 +726,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     and all(end >= start for start, end in zip(starts, starts[1:]))
                 ):
                     metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
-        if for_capture or full_pcp_graph:
+        # The HiSparse target uses its own builder. Its dense MTP layers use standard GBSA.
+        if for_capture or full_pcp_graph or self.vllm_config.attention_config.hisparse_config is not None:
             return metadata
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
@@ -816,8 +819,9 @@ class AscendQSACompressedKeyBackend(QSAIndexerBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        # A 512-token kernel block contains 128 keys at 4:1 compression.
-        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+        # HiSparse first negotiates a shared 128-token source page and then
+        # selects the largest compatible page for the compressed indexer.
+        return [QSA_INDEXER_KERNEL_BLOCK_SIZE, GBSA_PAGE_SIZE]
 
 
 def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
@@ -962,12 +966,21 @@ class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
 class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the Ascend implementation."""
 
+    hisparse_cache: "HiSparseCacheHandle | None" = None
+
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
+        hisparse = is_qsa_hisparse_enabled(vllm_config)
+        if hisparse and vllm_config.parallel_config.prefill_context_parallel_size != 1:
+            raise NotImplementedError("QSA HiSparse requires PCP=1")
         check_gbsa_bindings()
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             super().__init__(vllm_config=vllm_config, **kwargs)
             # Rebind as each layer is constructed to limit live allocations.
             share_topk_buffer(self)
+            if hisparse:
+                from .hisparse import init_qsa_hisparse
+
+                init_qsa_hisparse(self, vllm_config)
             return
         # Upstream constructs token-local projections and cache owners. The
         # Ascend forward and metadata builders handle the PCP layout.
@@ -1039,8 +1052,31 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             has_gate=True,
         )
 
-    def bind_kv_cache(self, kv_cache: QSAKVCache) -> None:
+    def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
+        if isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
+            # Core reserves both slots in every dense MTP cache block. GBSA
+            # needs contiguous rows in each K and V page, even under BLNHC.
+            num_blocks, _, block_size, head_width = kv_cache.shape
+            pages = kv_cache.as_strided(
+                (2, num_blocks, block_size, self.num_kv_heads, self.head_dim),
+                (block_size * head_width, kv_cache.stride(0), head_width, self.head_dim, 1),
+            )
+            key, value = pages.unbind()
+            kv_cache = key, value
         self.kv_cache = kv_cache
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        config = super().get_kv_cache_config(vllm_config)
+        if self.hisparse_cache is None:
+            return config
+
+        spec = replace(
+            config.spec,
+            cache_role=SparseCacheRole.SPARSE,
+            topk_buffer_width=self.index_group.logical_topk_indices.shape[1],
+            is_index_group_leader=True,
+        )
+        return replace(config, spec=spec)
 
     def _run_qsa(
         self,
@@ -1062,11 +1098,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 gate.zero_()
             return
         main_metadata = metadata[self.layer_name]
-        if not _qsa_cache_is_bound(self.kv_cache):
-            raise RuntimeError("QSA main K/V cache is not bound")
+        hisparse = self.hisparse_cache is not None
+        if not hisparse:
+            if not _qsa_cache_is_bound(self.kv_cache):
+                raise RuntimeError("QSA main K/V cache is not bound")
+            # Restore main KV and indexer groups before either cache is updated.
+            wait_for_kv_layer_from_connector(self.layer_name)
         num_tokens = main_metadata.num_actual_tokens
-        # Restore main KV and indexer groups before either cache is updated.
-        wait_for_kv_layer_from_connector(self.layer_name)
         side_metadata = metadata[self.indexer.raw_key_cache.prefix]
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
@@ -1097,6 +1135,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if query is None or key is None or value is None:
             raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
+        if hisparse:
+            from .hisparse import run_qsa_hisparse
+
+            run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
+            return
         pcp_context = getattr(side_metadata, "pcp_context", None)
         write_key, write_value = key, value
         if pcp_context is not None:
