@@ -1,5 +1,57 @@
 # Release Notes
 
+## v0.30.0.post2 - 2026.12.08
+
+This is the first post release of vLLM Ascend v0.30.0. It includes the bug fixes, hardware enablement, dependency updates, and documentation updates merged into the v0.30.0 release branch after the v0.30.0 tag. vLLM stays at v0.30.0; CANN 9.2.1, torch_npu 2.10.0.post7, and Triton Ascend 3.6.0.post2 are unchanged, while the KV Pool dependencies move to 1.3.1 and `ml_dtypes` is now declared. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to get started.
+
+### Highlights
+
+- **KV Pool correctness for sliding-window models**: KV Pool no longer publishes released sliding-window slots under historical keys during chunked prefill, and it keeps the source blocks of a bulk save alive until every worker has finished reading them. [#21556](https://github.com/vllm-project/vllm-ascend/pull/21556) [#23180](https://github.com/vllm-project/vllm-ascend/pull/23180)
+- **External KV loading with load-balancing schedulers**: The balance and dyntra load-balancing schedulers now propagate `has_sync_kv_loads`, so synchronous external KV loads are no longer deferred past the forward pass when layerwise loading is used. [#21454](https://github.com/vllm-project/vllm-ascend/pull/21454)
+- **A5 image coverage**: Added A5 UBX and A5 PCIe card Dockerfiles, with the CANN 950 ops package in the UBX images, and refreshed their CANN base images. [#21653](https://github.com/vllm-project/vllm-ascend/pull/21653) [#21928](https://github.com/vllm-project/vllm-ascend/pull/21928) [#23688](https://github.com/vllm-project/vllm-ascend/pull/23688)
+
+### Features
+
+- Supported native packed MXFP4 checkpoints on Ascend without a quantization override: weight-only `mxfp4-pack-quantized` checkpoints (group size 32, no activation recipe) now use the existing W4A8 MXFP backend with dynamic MXFP8 activations, including native Kimi-K3 checkpoints. [#22429](https://github.com/vllm-project/vllm-ascend/pull/22429) [#22780](https://github.com/vllm-project/vllm-ascend/pull/22780)
+- Added A5 UBX Dockerfiles and A5 PCIe card Dockerfiles, including the new `a5-pcie` image build target. [#21653](https://github.com/vllm-project/vllm-ascend/pull/21653) [#23688](https://github.com/vllm-project/vllm-ascend/pull/23688)
+
+### Hardware and Operator Support
+
+- Ascend A5 now accepts hierarchical MC2 communication through both `enable_mc2_hierarchy_comm=true` and `mc2_comm_alg="hierarchy"`; use `enable_fused_mc2=0` with either form. [#21842](https://github.com/vllm-project/vllm-ascend/pull/21842)
+- A5 UBX images now ship the CANN 950 ops package selected for the target platform. [#21928](https://github.com/vllm-project/vllm-ascend/pull/21928)
+- Operator libraries installed in the release images are now readable by non-root inference processes, avoiding missing-operator errors when the service runs as a non-root user. [#21888](https://github.com/vllm-project/vllm-ascend/pull/21888)
+
+### Dependencies
+
+- **CANN base images**: the A2, A3, 310P, and A5 images use CANN `9.2.1`; the A5 UBX image is built on CANN `9.2.0_20261128092700`, and the A5 PCIe image on CANN `9.2.3_20261201091500`. [#21653](https://github.com/vllm-project/vllm-ascend/pull/21653) [#23688](https://github.com/vllm-project/vllm-ascend/pull/23688)
+- Bumped `memfabric-hybrid` and `memcache-hybrid` to 1.3.1. [#22132](https://github.com/vllm-project/vllm-ascend/pull/22132)
+- Declared `ml_dtypes>=0.5.4,<0.7` so dependency installation selects a supported version. [#22620](https://github.com/vllm-project/vllm-ascend/pull/22620)
+
+### Deprecation and Configuration Changes
+
+- KV transfer QoS is now opt-in: omitting `qos_priority` leaves the transport QoS configuration untouched instead of forcing priority 1. Explicit integer priorities 0–7 are accepted, with 5–7 passed through and a warning; values outside 0–7 and non-integer connector settings still fail validation. [#22229](https://github.com/vllm-project/vllm-ascend/pull/22229)
+- The bundled SFA CANN implementation is namespaced as `SparseFlashAttentionVllm` (`aclnnSparseFlashAttentionVllm` and `aclnn_sparse_flash_attention_vllm.h`) to avoid ACLNN entry-point collisions with other CANN implementations. `torch.ops._C_ascend.npu_sparse_flash_attention` is unchanged, but direct ACLNN consumers must update their calls and rebuild custom operators. [#22113](https://github.com/vllm-project/vllm-ascend/pull/22113)
+
+### Documentation
+
+- Updated model deployment guides: GLM-5.3 950DT pooling and GLM-5.3-Flash A2 disaggregated prefill, SSD offloading, and topology fields; DeepSeek-V4.1-Flash A2 deployment; DeepSeek-V4-Flash A2 DSpark 256K/1M context and shell examples; DeepSeek-V4-Pro PD rendezvous addresses; Kimi-K3 Model Runner V2 requirement, mixed/PD configuration, and 1M pooled PD; Kimi-K2.6 deployment; Qwen3-Dense deployment anchors; Qwen3.5-397B-A17B; Qwen3.6-35B-A3B w8a8 dtype; removal of obsolete DeepSeek-V4-Flash MTP examples and jemalloc guidance; and the A5 container device list correction. [#23596](https://github.com/vllm-project/vllm-ascend/pull/23596) [#21279](https://github.com/vllm-project/vllm-ascend/pull/21279) [#20753](https://github.com/vllm-project/vllm-ascend/pull/20753) [#20284](https://github.com/vllm-project/vllm-ascend/pull/20284) [#20295](https://github.com/vllm-project/vllm-ascend/pull/20295) [#20293](https://github.com/vllm-project/vllm-ascend/pull/20293) [#20901](https://github.com/vllm-project/vllm-ascend/pull/20901) [#21222](https://github.com/vllm-project/vllm-ascend/pull/21222) [#20588](https://github.com/vllm-project/vllm-ascend/pull/20588) [#23301](https://github.com/vllm-project/vllm-ascend/pull/23301) [#20380](https://github.com/vllm-project/vllm-ascend/pull/20380) [#21422](https://github.com/vllm-project/vllm-ascend/pull/21422) [#20649](https://github.com/vllm-project/vllm-ascend/pull/20649) [#20306](https://github.com/vllm-project/vllm-ascend/pull/20306) [#21560](https://github.com/vllm-project/vllm-ascend/pull/21560) [#20267](https://github.com/vllm-project/vllm-ascend/pull/20267) [#20708](https://github.com/vllm-project/vllm-ascend/pull/20708) [#22080](https://github.com/vllm-project/vllm-ascend/pull/22080) [#20460](https://github.com/vllm-project/vllm-ascend/pull/20460)
+- Revised installation and release metadata: build vLLM from the source distribution with `VLLM_TARGET_DEVICE=empty`, FLA NPU dependency installation for A2, A3, and 950DT, HDK versions split by hardware group, and refreshed README and documentation banner for v0.30.0. [#20471](https://github.com/vllm-project/vllm-ascend/pull/20471) [#22123](https://github.com/vllm-project/vllm-ascend/pull/22123) [#21007](https://github.com/vllm-project/vllm-ascend/pull/21007) [#20337](https://github.com/vllm-project/vllm-ascend/pull/20337)
+- Added troubleshooting and reference content: host pinned memory `207001` / `EL0018` FAQ and DeepSeek-V4.1-Flash warning, FAQ 26 rendering fix, ModelScope download links for DeepSeek-V4 models, evaluation guide index, deployment configuration details, and hardware information. [#23028](https://github.com/vllm-project/vllm-ascend/pull/23028) [#23141](https://github.com/vllm-project/vllm-ascend/pull/23141) [#21950](https://github.com/vllm-project/vllm-ascend/pull/21950) [#21074](https://github.com/vllm-project/vllm-ascend/pull/21074) [#20316](https://github.com/vllm-project/vllm-ascend/pull/20316) [#21086](https://github.com/vllm-project/vllm-ascend/pull/21086)
+- Updated Chinese translations and used the "Huawei Ascend" naming on community pages. [#23567](https://github.com/vllm-project/vllm-ascend/pull/23567) [#22139](https://github.com/vllm-project/vllm-ascend/pull/22139) [#21959](https://github.com/vllm-project/vllm-ascend/pull/21959) [#21125](https://github.com/vllm-project/vllm-ascend/pull/21125) [#20745](https://github.com/vllm-project/vllm-ascend/pull/20745) [#20418](https://github.com/vllm-project/vllm-ascend/pull/20418) [#20318](https://github.com/vllm-project/vllm-ascend/pull/20318) [#21150](https://github.com/vllm-project/vllm-ascend/pull/21150)
+
+### Stability and Bug Fixes
+
+- Fixed the DeepSeek-V4.1-Flash accuracy regression on Atlas 800I A3 when KV Pool was enabled: during chunked prefill, KV Pool could publish released sliding-window slots under historical keys. SWA group IDs are now refreshed from the current request table before building running-request metadata, and nonpositive block IDs are skipped. [#21556](https://github.com/vllm-project/vllm-ascend/pull/21556)
+- Retained cacheable sliding-window blocks in the KV Pool bulk-save path until all workers acknowledge the save, so a later chunk cannot reuse slots still referenced by an outstanding PUT. [#23180](https://github.com/vllm-project/vllm-ascend/pull/23180)
+- Fixed long-run stability issues when serving GLM-5.3-W8A8C8 with pooled MemCache combined with layerwise, DRAM, and SSD offload, by updating `memfabric-hybrid` and `memcache` with the upstream fixes. [memfabric_hybrid#1578](https://gitcode.com/Ascend/memfabric_hybrid/pull/1578) [memcache#713](https://gitcode.com/Ascend/memcache/pull/713)
+- Restored the whole-batch KV save fence for KV Pool by reverting the released-request save fence. This is conservative for correctness but can reduce KV pooling throughput. [#20665](https://github.com/vllm-project/vllm-ascend/pull/20665)
+- Restored `has_sync_kv_loads` bookkeeping in the balance and dyntra load-balancing schedulers, which previously deferred synchronous external KV loads until after the forward pass and could corrupt output with layerwise external loading. [#21454](https://github.com/vllm-project/vllm-ascend/pull/21454)
+- Routed DeepSeek-V4 Attention Sink updates through the parameter weight loader, so live and layerwise weight reloads apply new Sink values instead of writing to meta parameters. [#18642](https://github.com/vllm-project/vllm-ascend/pull/18642)
+
+## v0.30.0.post1 - 2026.12.04
+
+> **Notice:** This release has a known issue and must not be used. Please use [v0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) instead.
+
 ## v0.34.0rc1 - 2026.12.03
 
 This is the first release candidate of vLLM Ascend v0.34.0, aligned with upstream vLLM v0.34.0. This model-focused release brings performance and serving improvements for **DeepSeek-V4.1-Flash** on A2, A3, and 950DT products, and adds support for **Kimi-K3.1-Pro** on A3 and 950DT products. It also improves context parallelism, speculative decoding, quantized communication, and KV Cache Pool reliability. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/) to get started.
