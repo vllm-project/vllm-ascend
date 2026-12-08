@@ -188,8 +188,8 @@ def _make_compiler():
     return compiler
 
 
-def test_load_drops_stale_entry_on_signature_mismatch(tmp_path, monkeypatch):
-    """Mismatched cached kernel arity must be dropped and recompiled."""
+def test_load_ignores_stale_entry_on_signature_mismatch(tmp_path, monkeypatch):
+    """Mismatched cached kernel arity must be ignored and recompiled."""
     path = tmp_path / "artifact_compile_range_1_4096_subgraph_1"
     _write_kernel_code(path, 8)
 
@@ -218,7 +218,7 @@ def test_load_drops_stale_entry_on_signature_mismatch(tmp_path, monkeypatch):
 
     assert fn == "fresh_fn"
     assert len(recompiles) == 1
-    assert not path.exists()
+    assert path.exists()
     assert any("mismatched kernel signature" in str(c.args[0]) for c in logger_mock.warning.call_args_list)
 
 
@@ -236,6 +236,9 @@ def test_load_replays_cached_entry_when_signature_matches(tmp_path, monkeypatch)
     monkeypatch.setattr(ci, "graph_returns_tuple", lambda gm: True)
     monkeypatch.setattr(ci, "logger", MagicMock())
 
+    cache_open = MagicMock(wraps=open)
+    monkeypatch.setattr(ci, "open", cache_open, raising=False)
+
     with _stub_npu_fx(sentinel):
         fn = _make_compiler().load(
             ("artifact_ok", str(path)),
@@ -245,6 +248,7 @@ def test_load_replays_cached_entry_when_signature_matches(tmp_path, monkeypatch)
             compile_range=None,
         )
 
+    cache_open.assert_called_once_with(str(path), encoding="utf-8")
     assert fn is sentinel
     assert path.exists()
 
