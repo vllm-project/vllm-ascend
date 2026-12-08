@@ -944,12 +944,14 @@ def test_categorical_sample_fused_disable_falls_back(monkeypatch):
     reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize("per_token_col", [False, True])
-def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch, per_token_col):
-    """Draft sampling with a draft step must apply spec_step_seed on both paths.
+@pytest.mark.parametrize("cache_present", [False, True])
+def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch, per_token_col, cache_present):
+    """Draft seed stepping must match the two-kernel path in every cache/col
+    combination.
 
-    The fused kernel must advance the request seed with the draft step from
-    logits_cache_col exactly like the two-kernel path, so the same seed and
-    steps replay token-for-token across paths.
+    The two-kernel dispatch binds the draft step only when the logits cache
+    is supplied, so a col without a cache must be a no-op: sampling is
+    invariant to fusion toggles and to cache presence for the same seed.
     """
     torch.manual_seed(10)
     num_tokens = 8
@@ -985,15 +987,16 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
             device=DEVICE,
         )
         num_cols = 4
-    # Drafting always carries the raw-logit cache in production; the two-kernel
-    # path steps the seed only when the cache is present, so the cache is
-    # required here for the stepping branch to execute on both paths.
-    logits_cache = torch.zeros(
-        num_tokens,
-        num_cols,
-        VOCAB_SIZE,
-        dtype=torch.float32,
-        device=DEVICE,
+    logits_cache = (
+        torch.zeros(
+            num_tokens,
+            num_cols,
+            VOCAB_SIZE,
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        if cache_present
+        else None
     )
 
     kwargs = dict(logits_cache=logits_cache, logits_cache_col=logits_cache_col)
@@ -1008,6 +1011,17 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
         is_drafting=True,
         **kwargs,
     )
+    if not cache_present:
+        # Cache-absent calls must ignore the draft step entirely.
+        sampled_no_step = _sample(
+            logits,
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+        )
 
     monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
     sampled_two_kernel = _sample(
@@ -1023,6 +1037,8 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
     torch.npu.synchronize()
 
     torch.testing.assert_close(sampled_fused, sampled_two_kernel, rtol=0, atol=0)
+    if not cache_present:
+        torch.testing.assert_close(sampled_fused, sampled_no_step, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
@@ -1036,12 +1052,13 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
         (524289, False),  # 65 coarse blocks -> padded 128 > bound -> two-kernel
     ],
 )
-def test_categorical_sample_padded_block_bound_dispatch(vocab_size, expect_fused):
+def test_categorical_sample_padded_block_bound_dispatch(monkeypatch, vocab_size, expect_fused):
     """Greedy stays exact across the NUM_BLOCKS compile-time bound (64).
 
     Vocabularies within the padded-block bound compile the fused kernel with
     NUM_BLOCKS specialized; one block past the bound must fall back to the
-    two-kernel path. Both paths must agree with the exact argmax.
+    two-kernel path. Launch counting pins which kernel actually runs on each
+    side of the boundary, and both paths must agree with the exact argmax.
     """
     num_blocks = (vocab_size + 8191) // 8192
     assert expect_fused == ((1 << (num_blocks - 1).bit_length()) <= 64)
@@ -1071,6 +1088,38 @@ def test_categorical_sample_padded_block_bound_dispatch(vocab_size, expect_fused
     )
     seed, pos = _seed_and_pos(1, 1)
 
+    fused_launches = [0]
+    pair_launches = [0]
+
+    def _spy(kernel, counter):
+        class _LaunchSpy:
+            def __getitem__(self, grid):
+                runner = kernel[grid]
+
+                def launch(*args, **kwargs):
+                    counter[0] += 1
+                    return runner(*args, **kwargs)
+
+                return launch
+
+        return _LaunchSpy()
+
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_fused_sample_kernel",
+        _spy(categorical_sample_module._fused_sample_kernel, fused_launches),
+    )
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_categorical_prepare_mass_kernel",
+        _spy(categorical_sample_module._categorical_prepare_mass_kernel, pair_launches),
+    )
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_categorical_sample_kernel",
+        _spy(categorical_sample_module._categorical_sample_kernel, pair_launches),
+    )
+
     sampled = _sample(
         logits,
         expanded_idx_mapping,
@@ -1081,4 +1130,6 @@ def test_categorical_sample_padded_block_bound_dispatch(vocab_size, expect_fused
     )
     torch.npu.synchronize()
 
+    assert fused_launches[0] == (1 if expect_fused else 0)
+    assert pair_launches[0] == (0 if expect_fused else 2)
     torch.testing.assert_close(sampled, expected, rtol=0, atol=0)

@@ -452,9 +452,9 @@ def _fused_sample_kernel(
         if IS_DRAFTING:
             DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
             position += DRAFT_NOISE_SALT
-            # Mirror the two-kernel path: it binds draft_step_ptr only when
-            # the logits cache is present, so step only with cache + col.
-            if logits_cache_ptr is not None and logits_cache_col_ptr is not None:
+            # The dispatch binds the draft step only when the logits cache is
+            # present, mirroring the two-kernel path's draft_step_ptr.
+            if logits_cache_col_ptr is not None:
                 step = tl.load(logits_cache_col_ptr + token_idx) if PER_TOKEN_COL else tl.load(logits_cache_col_ptr)
                 seed = spec_step_seed(seed, step)
         uniform = tl.max(
@@ -585,6 +585,10 @@ def _categorical_sample(
         if padded_f <= _FUSED_MAX_NUM_BLOCKS and num_tokens <= _get_vectorcore_num():
             sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
             grid = (min(_get_vectorcore_num(), num_tokens),)
+            # Mirror the two-kernel dispatch: the draft step is bound only
+            # when the logits cache is present, so sampling is invariant to
+            # fusion toggles for cache-absent calls.
+            draft_step = logits_cache_col if logits_cache is not None else None
             _fused_sample_kernel[grid](
                 sampled,
                 logits,
@@ -596,7 +600,7 @@ def _categorical_sample(
                 logits_cache,
                 logits_cache.stride(0) if logits_cache is not None else 0,
                 logits_cache.stride(1) if logits_cache is not None else 0,
-                logits_cache_col,
+                draft_step,
                 num_tokens,
                 vocab_size,
                 num_blocks_f,
@@ -606,7 +610,7 @@ def _categorical_sample(
                 NUM_BLOCKS=padded_f,
                 APPLY_TEMPERATURE=apply_temperature,
                 IS_DRAFTING=is_drafting,
-                PER_TOKEN_COL=logits_cache_col is not None and logits_cache_col.dim() > 0,
+                PER_TOKEN_COL=draft_step is not None and draft_step.dim() > 0,
             )
             return sampled
 
