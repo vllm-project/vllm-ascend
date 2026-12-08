@@ -1,37 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""V2 hardware-aware adapters layered over upstream speculative decoding.
-
-Sections own runtime widths/buffers, width-matched draft graphs, and the
-PIECEWISE verification fallback respectively. Target FULL graphs and their
-profiling remain owned by upstream vLLM/vLLM-Ascend; uncaptured draft widths
-retain eager fallback. Confidence and prefix allocation stay in vLLM. Runner
-call sites keep their explicit input/attention ordering.
-"""
+"""Physical draft widths, fixed backing buffers and width-specific draft graphs."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from types import MethodType
 from typing import Any
 
-import numpy as np
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.logger import logger
-from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.input_batch import InputBuffers
-from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.dynamic_spec import physical_k_runtime_enabled, resolve_physical_k
-from vllm_ascend.worker.v2.spec_decode.physical_k_profile import (
-    configure_physical_k_profiling,
-    profiling_physical_k,
-)
+from vllm_ascend.worker.v2.spec_decode.physical_k_profile import profiling_physical_k
 
 # Runtime physical widths and persistent buffers.
 
@@ -42,12 +25,6 @@ def _dynamic_config(vllm_config: Any) -> dict[str, Any]:
     if not isinstance(dynamic_config, dict):
         return {}
     return dynamic_config
-
-
-def v2_varlen_physical_k_enabled(vllm_config: Any) -> bool:
-    """Whether the explicit V2 variable-width graph path is enabled."""
-
-    return physical_k_runtime_enabled(vllm_config)
 
 
 def configured_capture_k(vllm_config: Any, max_k: int) -> tuple[int, ...]:
@@ -151,7 +128,7 @@ def physical_k_scope(
             speculator.num_speculative_steps,
         )
     )
-    if not v2_varlen_physical_k_enabled(getattr(speculator, "vllm_config", None)):
+    if not physical_k_runtime_enabled(getattr(speculator, "vllm_config", None)):
         speculator._vllm_ascend_last_runtime_k = max_k
         yield max_k
         return
@@ -273,25 +250,31 @@ class IndexedConfidenceBuffer:
         self._flat.index_copy_(0, self._indices[:count], value.reshape(count).to(self._buffer.dtype))
 
 
-def initialize_dspark_physical_k(self) -> None:
-    """Initialize DSpark only after upstream has finalized sample_from_anchor."""
-    self._vllm_ascend_max_speculative_steps = self.num_speculative_steps
-    # DSpark changes ``sample_from_anchor`` after DFlash initialization,
-    # so initialize the width-dependent anchor indices only now.
-    initialize_physical_k_buffers(self)
-    self._physical_token_buffer = IndexedDraftTokenBuffer(self.draft_tokens)
-    # Retain the full backing allocation, not physical_k_scope's narrow
-    # (noncontiguous) view. Allocate indices before graph capture.
-    confidence_probs = getattr(self, "draft_token_confidence_probs", None)
-    self._physical_confidence_buffers = (
-        {k: IndexedConfidenceBuffer(confidence_probs, k) for k in range(1, self.num_speculative_steps)}
-        if confidence_probs is not None
-        else {}
-    )
+class PhysicalKProposerMixin:
+    """Apply the selected width around the complete native proposal, including attention setup."""
+
+    def __init__(self, vllm_config, device):
+        super().__init__(vllm_config, device)
+        self._vllm_ascend_max_speculative_steps = self.num_speculative_steps
+        initialize_physical_k_buffers(self)
+
+    def propose(self, input_batch, *args, **kwargs):
+        with physical_k_scope(self, input_batch):
+            return super().propose(input_batch, *args, **kwargs)
 
 
-class PhysicalKDSparkMixin:
+class PhysicalKDSparkMixin(PhysicalKProposerMixin):
     """Adapt storage only; both confidence and sampling execute upstream."""
+
+    def __init__(self, vllm_config, device):
+        super().__init__(vllm_config, device)
+        self._physical_token_buffer = IndexedDraftTokenBuffer(self.draft_tokens)
+        confidence = getattr(self, "draft_token_confidence_probs", None)
+        self._physical_confidence_buffers = (
+            {k: IndexedConfidenceBuffer(confidence, k) for k in range(1, self.num_speculative_steps)}
+            if confidence is not None
+            else {}
+        )
 
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
         """Keep DSpark confidence writes compatible with active physical K.
@@ -314,7 +297,9 @@ class PhysicalKDSparkMixin:
 
         confidence_probs = getattr(self, "draft_token_confidence_probs", None)
         old_draft_tokens = self.draft_tokens
-        self.draft_tokens = self._physical_token_buffer
+        # The dense Markov sampler takes a tensor of [requests, active_k].
+        # Top-k sampling still assigns individual columns through the adapter.
+        self.draft_tokens = old_draft_tokens[:, :active_k] if self._draft_topk is None else self._physical_token_buffer
         if confidence_probs is not None and confidence_probs.ndim >= 2:
             self.draft_token_confidence_probs = self._physical_confidence_buffers[active_k]
         try:
@@ -325,54 +310,29 @@ class PhysicalKDSparkMixin:
                 self.draft_token_confidence_probs = confidence_probs
 
 
-class PhysicalKDFlashMixin:
-    """Keep parallel DFlash writes inside the active fixed-storage prefix."""
+class _DFlashDraftRows:
+    """Handle the native whole-row assignment against a wider backing buffer."""
 
-    def _generate_draft(
-        self,
-        num_reqs: int,
-        num_tokens_padded: int,
-        attn_metadata: dict[str, Any] | None,
-        slot_mappings: dict[str, torch.Tensor] | None,
-        num_tokens_across_dp: torch.Tensor | None,
-        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
-    ) -> None:
-        """Run DFlash with a variable physical K without resizing buffers.
+    def __init__(self, buffer: torch.Tensor):
+        self.buffer = buffer
 
-        The upstream implementation assigns the sampled ``[num_reqs, K]``
-        result to ``draft_tokens[:num_reqs]``.  That is valid for the fixed
-        configured K, but V2 physical-K replay temporarily exposes a smaller
-        ``num_speculative_steps`` while ``draft_tokens`` remains allocated at
-        the maximum width.  Assign only the active prefix so the fixed buffer
-        contract used by the scheduler and rejection sampler is preserved.
-        """
-        last_hidden_states = self._run_model(
-            num_tokens_padded,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp,
-            cudagraph_runtime_mode,
-        )
+    def __setitem__(self, requests: slice, tokens: torch.Tensor) -> None:
+        # ACL graph capture needs contiguous row copies for a narrow prefix.
+        rows = self.buffer[requests]
+        for idx in range(tokens.shape[0]):
+            rows[idx, : tokens.shape[1]].copy_(tokens[idx])
 
-        num_steps = self.num_speculative_steps
-        num_sample = num_reqs * num_steps
-        sample_hidden_states = last_hidden_states[self.sample_indices[:num_sample]]
-        draft_tokens = self.sample_draft(
-            sample_hidden_states,
-            self.sample_pos[:num_sample] - 1,
-            self.sample_idx_mapping[:num_sample],
-            self.temperature,
-            self.seeds,
-            self.sample_col[:num_sample],
-            self.draft_logits,
-            num_steps=num_steps,
-        )
-        draft_tokens = draft_tokens.view(num_reqs, num_steps)
-        # ``draft_tokens[:, :num_steps]`` is a strided view when physical K
-        # is smaller than the configured maximum.  Use contiguous per-request
-        # rows so ACL graph capture never records an invalid strided copy.
-        for req_idx in range(num_reqs):
-            self.draft_tokens[req_idx, :num_steps].copy_(draft_tokens[req_idx])
+
+class PhysicalKDFlashMixin(PhysicalKProposerMixin):
+    def _generate_draft(self, *args, **kwargs):
+        buffer = self.draft_tokens
+        if self.num_speculative_steps == buffer.shape[1]:
+            return super()._generate_draft(*args, **kwargs)
+        self.draft_tokens = _DFlashDraftRows(buffer)
+        try:
+            return super()._generate_draft(*args, **kwargs)
+        finally:
+            self.draft_tokens = buffer
 
 
 # Width-specific draft graph descriptors and capture scopes.
@@ -400,9 +360,10 @@ def extend_capture_descriptors(self) -> None:
     decode_mode = self.cudagraph_mode.decode_mode()
     if decode_mode == CUDAGraphMode.NONE:
         return
-    capture_sizes = sorted(self.compilation_config.cudagraph_capture_sizes or {
-        desc.num_tokens for desc in self._capture_descs.get(decode_mode, ())
-    })
+    capture_sizes = sorted(
+        self.compilation_config.cudagraph_capture_sizes
+        or {desc.num_tokens for desc in self._capture_descs.get(decode_mode, ())}
+    )
     if not capture_sizes:
         return
 
@@ -499,250 +460,39 @@ def extend_capture_descriptors(self) -> None:
 @contextmanager
 def physical_k_capture_scope(self, forward_fn: Callable):
     """Keep metadata preparation and forward on the same K, restoring on error."""
-    # The upstream DFlash graph manager builds ``attn_state`` before it
-    # invokes the supplied forward function.  For a variable-width graph,
-    # that preparation must observe the same physical K as the forward
-    # itself: the Ascend metadata builder derives TND
-    # ``actual_seq_lengths_q`` and query padding from the prepared input
-    # batch.  Temporarily wrap the upstream helper so capture-time
-    # metadata and the model forward use one width.  This also avoids
-    # changing the upstream vLLM checkout or the shared attention backend.
-    dflash_cudagraph_module = None
-    original_prepare_inputs = None
-    if self._v2_varlen_physical_k:
-        import vllm.v1.worker.gpu.spec_decode.dflash.cudagraph as dflash_cudagraph_module
-
-        original_prepare_inputs = dflash_cudagraph_module._prepare_dflash_inputs_to_capture
-
-        def prepare_inputs_with_runtime_width(
-            num_reqs: int,
-            num_tokens: int,
-            input_buffers: InputBuffers,
-            block_tables: BlockTables,
-            attn_groups: list[list[AttentionGroup]],
-            kv_cache_config: KVCacheConfig,
-            max_model_len: int,
-            skip_attn: bool,
-            causal: bool | Mapping[int, bool],
-        ):
-            width = num_tokens // num_reqs
-            draft_k = width if _sample_from_anchor(self) else width - 1
-            with physical_k_scope(self.speculator, draft_k=draft_k):
-                attn_state = original_prepare_inputs(
-                    num_reqs,
-                    num_tokens,
-                    input_buffers,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    max_model_len,
-                    skip_attn,
-                    causal,
-                )
-
-            # ``make_dummy`` normally produces this sequence, but an
-            # Ascend graph capture may add padding requests.  Make the
-            # exact descriptor contract explicit for FIA's TND layout:
-            # the final cumulative query length must equal num_tokens.
-            if attn_state.attn_metadata is not None:
-                query_lens = [(idx + 1) * width for idx in range(num_reqs)]
-                for metadata in attn_state.attn_metadata.values():
-                    metadata.actual_seq_lengths_q = query_lens
-            return attn_state
-
-        dflash_cudagraph_module._prepare_dflash_inputs_to_capture = prepare_inputs_with_runtime_width
-
-    def forward_with_runtime_width(
-        num_reqs: int,
-        num_tokens: int,
-        attn_metadata: Any,
-        slot_mappings: Any,
-        num_tokens_across_dp: Any,
-        cg_mode: CUDAGraphMode,
-    ):
-        if not self._v2_varlen_physical_k or num_reqs <= 0:
-            return forward_fn(
-                num_reqs,
-                num_tokens,
-                attn_metadata,
-                slot_mappings,
-                num_tokens_across_dp,
-                cg_mode,
-            )
-        width = num_tokens // num_reqs
-        draft_k = width if _sample_from_anchor(self) else width - 1
-        with physical_k_scope(self.speculator, draft_k=draft_k):
-            return forward_fn(
-                num_reqs,
-                num_tokens,
-                attn_metadata,
-                slot_mappings,
-                num_tokens_across_dp,
-                cg_mode,
-            )
-
-    try:
-        yield forward_with_runtime_width
-    finally:
-        if dflash_cudagraph_module is not None:
-            dflash_cudagraph_module._prepare_dflash_inputs_to_capture = original_prepare_inputs
-
-
-# PIECEWISE profiling and upstream verification-manager adaptation.
-
-
-def configure_piecewise_manager(
-    manager,
-):
-    """Make one upstream manager consume Ascend PIECEWISE timings.
-
-    Upstream seeds its step-cost tables from FULL-decode-graph dummy runs
-    (``full_cudagraph=True`` samples) and profile sizes derived from the
-    captured full-graph token counts. Under Plan A the target decode runs
-    through PIECEWISE graphs, so there are no full graphs to price: profile
-    a representative grid of piecewise batch sizes instead and price the
-    drafter curve from every sample (not only ``full_cudagraph`` ones).
-
-    Keep the object returned by the upstream factory. It owns the
-    confidence buffers, copy stream, events, and validation state used by
-    the rest of #47808; constructing and discarding it would allocate all
-    of those resources twice during startup.
-    """
-
-    def batches_to_profile(self, capture_sizes):
-        del capture_sizes
-        # No FULL graphs: leave ``_cudagraph_limit`` at 0 so the cost
-        # tables stay smooth (nothing pads to a captured size).
-        self._cudagraph_limit = 0
-        max_num_tokens = self.req_states.max_num_batched_tokens
-        base_size = max(1, self.num_speculative_steps + 1)
-        grid = [base_size]
-        while grid[-1] < max_num_tokens:
-            grid.append(min(grid[-1] * 2, max_num_tokens))
-        from vllm import envs
-
-        context_len = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
-        for num_tokens in grid:
-            for _ in range(3):
-                yield {
-                    "num_tokens": num_tokens,
-                    "context_len": context_len,
-                }
-
-    def set_initial_cost_curves(self, samples):
-        from collections import defaultdict
-
-        def median_curve(points):
-            grouped: dict[int, list[float]] = defaultdict(list)
-            for key, value in points:
-                grouped[key].append(value)
-            return [(k, float(np.median(v))) for k, v in sorted(grouped.items())]
-
-        draft_curve = median_curve((s.num_reqs, s.drafter_ms) for s in samples)
-        verify_curve = median_curve((s.num_target_tokens, s.forward_ms) for s in samples)
-        self.set_cost_curves(draft_curve, verify_curve)
-        logger.debug("ASCEND_AV_COST_CURVES draft=%s verify=%s", draft_curve, verify_curve)
-
-    manager.batches_to_profile = MethodType(  # type: ignore[method-assign]
-        batches_to_profile, manager
-    )
-    manager.set_initial_cost_curves = MethodType(  # type: ignore[method-assign]
-        set_initial_cost_curves, manager
-    )
-    return manager
-
-
-@contextmanager
-def adaptive_verification_gate_wrapper(
-    runner_module,
-    cudagraph_mode: CUDAGraphMode,
-    vllm_config: Any,
-):
-    """Add physical-K profiling and adapt the PIECEWISE AV gate.
-
-    PR #15098 owns the native FULL path, including graph validation, varlen
-    capture and startup cost profiling.  Do not replace any of that behavior.
-    PIECEWISE has no target FULL graphs to profile, so only that mode relaxes
-    the upstream ``AttentionCGSupport.ALWAYS`` gate and installs the Ascend
-    PIECEWISE cost-curve sampler.
-    """
-    original_factory = getattr(runner_module, "maybe_create_adaptive_verification_manager", None)
-    if original_factory is None:
-        yield
+    if not self._v2_varlen_physical_k:
+        yield forward_fn
         return
 
-    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
-        AdaptiveVerificationManager,
-    )
+    import vllm.v1.worker.gpu.spec_decode.dflash.cudagraph as dflash_graph
 
-    def relaxed_factory(
-        *,
-        enable_adaptive_verification: bool,
-        attn_groups,
-        req_states,
-        query_start_loc,
-        num_bonus_tokens,
-        max_total_logits,
-        **factory_kwargs,
-    ):
-        def create_manager():
-            return original_factory(
-                enable_adaptive_verification=enable_adaptive_verification,
-                attn_groups=attn_groups,
-                req_states=req_states,
-                query_start_loc=query_start_loc,
-                num_bonus_tokens=num_bonus_tokens,
-                max_total_logits=max_total_logits,
-                **factory_kwargs,
-            )
+    original_prepare = dflash_graph._prepare_dflash_inputs_to_capture
+    sample_from_anchor = _sample_from_anchor(self)
 
-        if not enable_adaptive_verification:
-            return create_manager()
-        if cudagraph_mode != CUDAGraphMode.PIECEWISE:
-            manager = create_manager()
-            return configure_physical_k_profiling(manager, vllm_config) if manager is not None else None
-        try:
-            manager = create_manager()
-        except ValueError as exc:
-            # Only the ALWAYS requirement is relaxed on Ascend; any other
-            # validation failure must keep failing loudly.
-            message = str(exc)
-            if "AttentionCGSupport.ALWAYS" not in message and not message.startswith(
-                "Adaptive verification replays decode cudagraphs whose per-request query lengths vary"
-            ):
-                raise
-            logger.warning(
-                "Relaxing the adaptive-verification AttentionCGSupport.ALWAYS "
-                "gate for Ascend; decode runs through PIECEWISE graphs: %s",
-                exc,
-            )
-            manager = None
+    def width_scope(width):
+        return physical_k_scope(self.speculator, draft_k=width if sample_from_anchor else width - 1)
 
-        # Preserve the upstream manager whenever validation succeeds. If only
-        # the ALWAYS gate rejected Ascend, instantiate the same upstream class
-        # once, then configure either instance for PIECEWISE profiling.
-        if manager is None:
-            host_copy_options = {}
-            if "copy_admitted_drafts_to_host" in factory_kwargs:
-                host_copy_options = {
-                    "copy_admitted_drafts_to_host": factory_kwargs["copy_admitted_drafts_to_host"],
-                    "max_concurrent_batches": vllm_config.max_concurrent_batches,
-                }
-            manager = AdaptiveVerificationManager(
-                req_states,
-                query_start_loc,
-                num_bonus_tokens,
-                max_total_logits=max_total_logits,
-                **host_copy_options,
-            )
-        logger.info("Using the upstream adaptive-verification manager with Ascend PIECEWISE cost profiling.")
-        return configure_physical_k_profiling(
-            configure_piecewise_manager(manager),
-            vllm_config,
-        )
+    def prepare_inputs_with_runtime_width(num_reqs, num_tokens, *args, **kwargs):
+        width = num_tokens // num_reqs
+        with width_scope(width):
+            attn_state = original_prepare(num_reqs, num_tokens, *args, **kwargs)
+        # Include graph padding requests in the cumulative lengths used by FIA.
+        if attn_state.attn_metadata is not None:
+            query_lens = [(idx + 1) * width for idx in range(num_reqs)]
+            for metadata in attn_state.attn_metadata.values():
+                metadata.actual_seq_lengths_q = query_lens
+        return attn_state
 
+    def forward_with_runtime_width(num_reqs, num_tokens, *args, **kwargs):
+        if num_reqs <= 0:
+            return forward_fn(num_reqs, num_tokens, *args, **kwargs)
+        with width_scope(num_tokens // num_reqs):
+            return forward_fn(num_reqs, num_tokens, *args, **kwargs)
+
+    # Upstream prepares attention metadata before invoking the draft forward.
+    # Both calls must see the width of the same capture descriptor.
     try:
-        runner_module.maybe_create_adaptive_verification_manager = relaxed_factory
-        yield
+        dflash_graph._prepare_dflash_inputs_to_capture = prepare_inputs_with_runtime_width
+        yield forward_with_runtime_width
     finally:
-        runner_module.maybe_create_adaptive_verification_manager = original_factory
+        dflash_graph._prepare_dflash_inputs_to_capture = original_prepare

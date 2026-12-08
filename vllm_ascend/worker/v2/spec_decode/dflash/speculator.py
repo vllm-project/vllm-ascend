@@ -28,11 +28,7 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
-from vllm_ascend.worker.v2.spec_decode.hardware_aware import (
-    PhysicalKDFlashMixin,
-    initialize_physical_k_buffers,
-    physical_k_scope,
-)
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import PhysicalKDFlashMixin
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
@@ -147,7 +143,7 @@ def _prepare_dflash_inputs_with_block_stride(
     )
 
 
-class AscendDFlashSpeculator(PhysicalKDFlashMixin, LmheadTPDraftSamplingMixin, DFlashSpeculator):
+class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
@@ -330,8 +326,6 @@ class AscendDFlashSpeculator(PhysicalKDFlashMixin, LmheadTPDraftSamplingMixin, D
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
-        self._vllm_ascend_max_speculative_steps = self.num_speculative_steps
-        initialize_physical_k_buffers(self)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -462,7 +456,6 @@ class AscendDFlashSpeculator(PhysicalKDFlashMixin, LmheadTPDraftSamplingMixin, D
         if dummy_run and sync_state is not None:
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
         with (
-            physical_k_scope(self, input_batch),
             draft_metadata_request_count(self, num_draft_reqs),
             build_attn_metadata_wrapper(),
         ):
@@ -486,3 +479,7 @@ class AscendDFlashSpeculator(PhysicalKDFlashMixin, LmheadTPDraftSamplingMixin, D
                 num_speculative_tokens=num_speculative_tokens,
             )
         return draft_tokens
+
+
+class PhysicalKDFlashSpeculator(PhysicalKDFlashMixin, AscendDFlashSpeculator):
+    """DFlash with runtime-selectable physical draft widths."""

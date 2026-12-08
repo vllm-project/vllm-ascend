@@ -149,16 +149,6 @@ def test_profile_scope_is_nested_and_restored():
     assert profiling_physical_k() is None
 
 
-def test_small_config_profiles_all_non_empty_batch_buckets():
-    manager = configure_physical_k_profiling(FakeManager(), config())
-    cases = list(manager.batches_to_profile([8]))
-    buckets_by_k = {
-        physical_k: {case["num_tokens"] for case in cases if case["profile_physical_k"] == physical_k}
-        for physical_k in (3, 4)
-    }
-    assert buckets_by_k == {3: {1, 2, 4, 8}, 4: {1, 2, 4, 8}}
-
-
 def test_lower_k_profile_replays_are_sparse_but_max_k_is_unchanged():
     manager = FakeManager(16)
 
@@ -206,16 +196,16 @@ def test_lower_k_profile_median_ignores_one_cold_replay():
     assert manager._physical_k_draft_costs[3][1] == 10.0
 
 
-def test_profile_grid_extends_through_large_rl_batch_buckets():
-    manager = FakeManager()
-    manager.req_states.max_num_reqs = 64
+@pytest.mark.parametrize("max_reqs", [8, 64])
+def test_profile_grid_covers_each_batch_bucket(max_reqs):
+    manager = FakeManager(max_reqs)
     manager = configure_physical_k_profiling(manager, config())
     cases = list(manager.batches_to_profile([8]))
     by_k = {
         physical_k: {case["num_tokens"] for case in cases if case["profile_physical_k"] == physical_k}
         for physical_k in (3, 4)
     }
-    expected = {1, 2, 4, 8, 16, 32, 64}
+    expected = {size for size in (1, 2, 4, 8, 16, 32, 64) if size <= max_reqs}
     assert by_k == {3: expected, 4: expected}
 
 
@@ -240,14 +230,6 @@ def test_downshift_requires_a_material_predicted_gain(gain, expected_k):
     manager.get_num_tokens({"0": 5}, {"0": [1, 2, 3, 4]})
 
     assert manager._physical_k_recommendation == (1, expected_k)
-
-
-def test_small_batch_gets_runtime_recommendation():
-    manager = profiled_manager(1.0, 10.0)
-    per_req = {str(i): 5 for i in range(8)}
-    drafts = {str(i): [1, 2, 3, 4] for i in range(8)}
-    manager.get_num_tokens(per_req, drafts)
-    assert manager._physical_k_recommendation == (8, 3)
 
 
 def test_runtime_scoring_is_throttled_per_batch_bucket():

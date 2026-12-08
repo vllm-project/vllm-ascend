@@ -24,6 +24,7 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.dynamic_spec import physical_k_runtime_enabled
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
@@ -33,7 +34,6 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
 from vllm_ascend.worker.v2.spec_decode.hardware_aware import (
     extend_capture_descriptors,
     physical_k_capture_scope,
-    v2_varlen_physical_k_enabled,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -57,7 +57,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # It is set by AscendDFlashSpeculator.init_cudagraph_manager after creation,
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
-        self._v2_varlen_physical_k = v2_varlen_physical_k_enabled(vllm_config)
+        self._v2_varlen_physical_k = physical_k_runtime_enabled(vllm_config)
         if self._v2_varlen_physical_k:
             extend_capture_descriptors(self)
         # The attention backend keys its per-size graph params by the actual

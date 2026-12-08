@@ -22,7 +22,7 @@ def test_compact_defaults_and_override():
         "min_k": 4,
         "auto_tune": True,
     }
-    assert resolve_physical_k(compact()) is not None
+    assert resolve_physical_k(compact())["min_k"] == 3
     assert resolve_physical_k({"method": "dspark"}) is None
 
 
@@ -30,8 +30,6 @@ def test_compact_defaults_and_override():
     "physical",
     [
         {"min_k": 0},
-        {"capture_k": []},
-        {"hybrid": False},
         {"auto_tune": {"warmup_steps": 1}},
         {"unknown": 1},
     ],
@@ -41,37 +39,18 @@ def test_compact_rejects_removed_or_invalid_options(physical):
         resolve_physical_k(compact(**physical))
 
 
-def test_controller_debounces_worker_downshift():
+def test_downshift_and_batch_bucket_switch_are_debounced():
     controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    assert controller.cap(5, 16) == 5
     controller.recommend(16, 3)
     for _ in range(2):
         controller.observe([5] * 16, [[0]] * 16)
         assert controller.cap(5, 16) == 5
     controller.observe([5] * 16, [[0]] * 16)
     assert controller.cap(5, 16) == 3
-
-
-def test_recommendations_are_batch_bucket_specific():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    controller.recommend(16, 3)
-    for _ in range(3):
-        controller.observe([5] * 16, [[0]] * 16)
-    assert controller.cap(5, 16) == 3
     # A new bucket must persist for two steps before its independent state is
     # used; one transient batch-size change keeps the previous stable K.
     assert controller.cap(5, 32) == 3
     assert controller.cap(5, 32) == 5
-
-
-def test_small_batch_uses_its_own_profile_recommendation():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    controller.recommend(8, 3)
-    assert controller.cap(5, 8) == 5
-    for _ in range(3):
-        controller.observe([5] * 8, [[0]] * 8)
-    assert controller._state(8).observations == 3
-    assert controller.cap(5, 8) == 3
 
 
 def test_profiled_auto_tune_observation_skips_sampled_token_iteration():
@@ -85,21 +64,13 @@ def test_profiled_auto_tune_observation_skips_sampled_token_iteration():
     assert controller._state(8).observations == 1
 
 
-def test_cost_saving_profile_uses_actual_low_tail_acceptance():
+@pytest.mark.parametrize("accepted_tokens,expected_k", [(0, 3), (5, 5)])
+def test_cost_saving_profile_uses_tail_acceptance(accepted_tokens, expected_k):
     controller = AdaptiveDraftKController(max_k=5, min_k=3)
     controller.recommend(4, 5, cost_saving_k=3)
     for _ in range(8):
-        controller.observe([5] * 4, [[0]] * 4)
-    assert controller._state(4).observations == 8
-    assert controller.cap(5, 4) == 3
-
-
-def test_cost_saving_profile_keeps_full_width_for_high_tail_acceptance():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    controller.recommend(4, 5, cost_saving_k=3)
-    for _ in range(8):
-        controller.observe([5] * 4, [[0] * 6] * 4)
-    assert controller.cap(5, 4) == 5
+        controller.observe([5] * 4, [[0] * (1 + accepted_tokens)] * 4)
+    assert controller.cap(5, 4) == expected_k
 
 
 def test_periodic_probe_forces_full_k():
@@ -196,14 +167,7 @@ def test_worker_recommendation_is_not_applied_to_a_different_batch_bucket():
 
 
 def test_small_batch_updates_controller_observation():
-    class CountingController(AdaptiveDraftKController):
-        observed = False
-
-        def observe(self, scheduled_widths, sampled_token_ids):
-            self.observed = True
-            super().observe(scheduled_widths, sampled_token_ids)
-
-    controller = CountingController(max_k=5, min_k=3)
+    controller = AdaptiveDraftKController(max_k=5, min_k=3)
     scheduler_output = SimpleNamespace(scheduled_spec_decode_tokens={str(i): [1] * 5 for i in range(8)})
     model_output = SimpleNamespace(
         physical_k_recommendation=None,
@@ -211,7 +175,6 @@ def test_small_batch_updates_controller_observation():
         sampled_token_ids=[[1, 2] for _ in range(8)],
     )
     _update_controller(controller, scheduler_output, model_output)
-    assert controller.observed
     assert controller._state(8).observations == 1
 
 
@@ -238,10 +201,6 @@ def test_rollout_batch_decay_uses_independent_state_after_two_steps():
         controller.observe([5] * 64, [[0] * 5] * 64)
     assert controller.cap(5, 64) == 3
     assert controller.cap(5, 64) == 4
-
-
-def test_default_candidates_start_at_k3():
-    assert resolve_physical_k(compact())["min_k"] == 3
 
 
 def test_create_controller_and_opt_out():

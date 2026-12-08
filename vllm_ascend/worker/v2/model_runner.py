@@ -153,7 +153,10 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
-from vllm_ascend.worker.v2.spec_decode.hardware_aware import adaptive_verification_gate_wrapper
+from vllm_ascend.worker.v2.spec_decode.adaptive_verification import (
+    adaptive_verification_gate_wrapper,
+    attach_physical_k_recommendation,
+)
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -464,10 +467,8 @@ class NPUModelRunner(GPUModelRunner):
             manager._physical_k_recommendation = None
             cost_saving_k = getattr(manager, "_physical_k_cost_saving", None)
             manager._physical_k_cost_saving = None
-            output_container = getattr(output, "model_runner_output", output)
-            if output_container is not None and recommendation is not None:
-                output_container.physical_k_recommendation = recommendation
-                output_container.physical_k_cost_saving = cost_saving_k
+            if output is not None and recommendation is not None:
+                output = attach_physical_k_recommendation(output, recommendation, cost_saving_k)
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
         self._finalize_dump_data()

@@ -25,6 +25,8 @@ import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
+from vllm_ascend.dynamic_spec import physical_k_runtime_enabled
+
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
@@ -68,6 +70,22 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
 }
 
 
+_PHYSICAL_K_SPECULATORS = {
+    "vllm_ascend.worker.v2.spec_decode.dspark.speculator.AscendDSparkSpeculator": (
+        "vllm_ascend.worker.v2.spec_decode.dspark.speculator.PhysicalKDSparkSpeculator"
+    ),
+    "vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator": (
+        "vllm_ascend.worker.v2.spec_decode.dflash.speculator.PhysicalKDFlashSpeculator"
+    ),
+    "vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator": (
+        "vllm_ascend.worker.v2.spec_decode.dflash2.speculator.PhysicalKDFlash2Speculator"
+    ),
+    "vllm_ascend.worker.v2.spec_decode.lilicorr.speculator.AscendLiLiCorrSpeculator": (
+        "vllm_ascend.worker.v2.spec_decode.lilicorr.speculator.PhysicalKLiLiCorrSpeculator"
+    ),
+}
+
+
 def init_speculator(
     vllm_config: VllmConfig,
     device: torch.device,
@@ -88,6 +106,8 @@ def init_speculator(
 
     target_qualname = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
     if target_qualname is not None:
+        if target_qualname in _PHYSICAL_K_SPECULATORS and physical_k_runtime_enabled(vllm_config):
+            target_qualname = _PHYSICAL_K_SPECULATORS[target_qualname]
         factory = cast(Callable[..., Any], resolve_obj_by_qualname(target_qualname))
         if target_qualname == _NGRAM_SPECULATOR_QUALNAME:
             if req_states is None:

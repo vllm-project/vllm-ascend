@@ -55,11 +55,7 @@ from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
     active_draft_request_count,
     draft_metadata_request_count,
 )
-from vllm_ascend.worker.v2.spec_decode.hardware_aware import (
-    PhysicalKDSparkMixin,
-    initialize_dspark_physical_k,
-    physical_k_scope,
-)
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import PhysicalKDSparkMixin
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
     build_dspark_draft_config,
@@ -67,7 +63,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 )
 
 
-class AscendDSparkSpeculator(PhysicalKDSparkMixin, LmheadTPDraftSamplingMixin, DSparkSpeculator):
+class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
     context_kv_only = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
@@ -91,7 +87,6 @@ class AscendDSparkSpeculator(PhysicalKDSparkMixin, LmheadTPDraftSamplingMixin, D
         self.use_flashmla: bool = False
         self.use_a3_mla_sink: bool = False
         self._init_dcp()
-        initialize_dspark_physical_k(self)
 
     def _init_dcp(self) -> None:
         self.use_dcp = self.attn_vllm_config.parallel_config.decode_context_parallel_size > 1
@@ -501,7 +496,6 @@ class AscendDSparkSpeculator(PhysicalKDSparkMixin, LmheadTPDraftSamplingMixin, D
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
         is_prefilling = torch.from_numpy(self.input_batch.is_prefilling_np)
         with (
-            physical_k_scope(self, input_batch),
             draft_metadata_request_count(self, num_draft_reqs),
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
@@ -531,3 +525,7 @@ class AscendDSparkSpeculator(PhysicalKDSparkMixin, LmheadTPDraftSamplingMixin, D
                 num_speculative_tokens=num_speculative_tokens,
             )
         return draft_tokens
+
+
+class PhysicalKDSparkSpeculator(PhysicalKDSparkMixin, AscendDSparkSpeculator):
+    """DSpark with runtime-selectable physical draft widths."""

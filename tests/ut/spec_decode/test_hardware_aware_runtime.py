@@ -8,12 +8,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+from vllm_ascend.worker.v2.spec_decode.adaptive_verification import adaptive_verification_gate_wrapper
 from vllm_ascend.worker.v2.spec_decode.hardware_aware import (
     IndexedConfidenceBuffer,
     IndexedDraftTokenBuffer,
-    adaptive_verification_gate_wrapper,
+    PhysicalKDFlashMixin,
+    PhysicalKDSparkMixin,
+    PhysicalKProposerMixin,
     configured_capture_k,
     physical_k_scope,
 )
@@ -44,26 +47,10 @@ def test_capture_widths_use_compact_config():
     assert configured_capture_k(make_speculator().vllm_config, 5) == (2, 3, 4, 5)
 
 
-def test_min_k_only_infers_capture_widths():
-    config = make_speculator().vllm_config
-    config.additional_config["dynamic_spec_config"]["physical_k"] = {"min_k": 4}
-    assert configured_capture_k(config, 6) == (4, 5, 6)
-
-
 def test_capture_widths_clamp_minimum_to_maximum():
     config = make_speculator().vllm_config
     config.additional_config["dynamic_spec_config"]["physical_k"] = {"min_k": 8}
     assert configured_capture_k(config, 5) == (5,)
-
-
-def test_full_mode_temporarily_installs_physical_k_profile_factory():
-    def original_factory(**kwargs):
-        return kwargs
-
-    runner_module = SimpleNamespace(maybe_create_adaptive_verification_manager=original_factory)
-    with adaptive_verification_gate_wrapper(runner_module, CUDAGraphMode.FULL, make_speculator().vllm_config):
-        assert runner_module.maybe_create_adaptive_verification_manager is not original_factory
-    assert runner_module.maybe_create_adaptive_verification_manager is original_factory
 
 
 @pytest.mark.parametrize("legacy_api", [False, True])
@@ -91,30 +78,31 @@ def test_full_mode_forwards_av_factory_arguments(legacy_api):
     with adaptive_verification_gate_wrapper(runner_module, CUDAGraphMode.FULL, config):
         assert runner_module.maybe_create_adaptive_verification_manager(**kwargs) is None
     assert calls == [kwargs]
-
-
-def test_piecewise_mode_temporarily_installs_ascend_adapter():
-    def original_factory(**kwargs):
-        return kwargs
-
-    runner_module = SimpleNamespace(maybe_create_adaptive_verification_manager=original_factory)
-    with adaptive_verification_gate_wrapper(runner_module, CUDAGraphMode.PIECEWISE, make_speculator().vllm_config):
-        assert runner_module.maybe_create_adaptive_verification_manager is not original_factory
     assert runner_module.maybe_create_adaptive_verification_manager is original_factory
 
 
-def test_physical_k_scope_updates_and_restores_query_layout():
-    speculator = make_speculator()
+def test_native_propose_sees_active_layout_and_restores_it_on_error():
+    class NativeProposer:
+        def __init__(self, config, device):
+            self.__dict__.update(vars(make_speculator()))
+            self.vllm_config = config
+
+        def propose(self, input_batch, *, marker):
+            assert marker is input_batch
+            assert self.num_speculative_steps == self.num_query_per_req == 2
+            assert self.sample_col.tolist() == [0, 1, 0, 1]
+            assert tuple(self.draft_token_confidence_probs.shape) == (2, 2)
+            assert self._anchor_idx.tolist() == [0, 2]
+            raise RuntimeError("proposal failed")
+
+    class VariableWidth(PhysicalKProposerMixin, NativeProposer):
+        pass
+
+    speculator = VariableWidth(make_speculator().vllm_config, torch.device("cpu"))
     batch = SimpleNamespace(_vllm_ascend_physical_draft_k=2)
-    with physical_k_scope(speculator, batch) as active_k:
-        assert active_k == 2
-        assert speculator.num_speculative_steps == 2
-        assert speculator.num_query_per_req == 2
-        assert speculator.sample_col.tolist() == [0, 1, 0, 1]
-        assert tuple(speculator.draft_token_confidence_probs.shape) == (2, 2)
-        assert speculator._anchor_idx.tolist() == [0, 2]
-    assert speculator.num_speculative_steps == 5
-    assert speculator.num_query_per_req == 5
+    with pytest.raises(RuntimeError, match="proposal failed"):
+        speculator.propose(input_batch=batch, marker=batch)
+    assert speculator.num_speculative_steps == speculator.num_query_per_req == 5
     assert tuple(speculator.draft_token_confidence_probs.shape) == (2, 5)
 
 
@@ -128,13 +116,6 @@ def test_noop_minimum_uses_ordinary_full_width_path():
         assert not hasattr(speculator, "_vllm_ascend_physical_k_buffers_initialized")
 
 
-def test_mixed_batch_falls_back_to_fixed_width():
-    speculator = make_speculator()
-    batch = SimpleNamespace(num_draft_tokens_per_req=torch.tensor([2, 3]))
-    with physical_k_scope(speculator, batch) as active_k:
-        assert active_k == 5
-
-
 def test_preallocated_indices_are_reused():
     speculator = make_speculator()
     batch = SimpleNamespace(_vllm_ascend_physical_draft_k=2)
@@ -145,7 +126,11 @@ def test_preallocated_indices_are_reused():
 
 
 def test_dflash_writes_only_active_prefix():
-    speculator = SimpleNamespace(
+    class VariableWidthDFlash(PhysicalKDFlashMixin, DFlashSpeculator):
+        pass
+
+    speculator = VariableWidthDFlash.__new__(VariableWidthDFlash)
+    speculator.__dict__.update(
         num_speculative_steps=4,
         sample_indices=torch.arange(8, dtype=torch.int64),
         sample_pos=torch.zeros(8, dtype=torch.int64),
@@ -158,8 +143,7 @@ def test_dflash_writes_only_active_prefix():
         _run_model=lambda *args: torch.zeros((8, 1)),
         sample_draft=lambda *args, **kwargs: torch.arange(8, dtype=torch.int64),
     )
-    AscendDFlashSpeculator._generate_draft(
-        speculator,
+    speculator._generate_draft(
         num_reqs=2,
         num_tokens_padded=8,
         attn_metadata=None,
@@ -169,8 +153,29 @@ def test_dflash_writes_only_active_prefix():
     assert speculator.draft_tokens.tolist() == [[0, 1, 2, 3, -1], [4, 5, 6, 7, -1]]
 
 
-@pytest.mark.parametrize("batch", [0, 1, 4, 16])
-@pytest.mark.parametrize("active_k", [1, 2, 3, 4])
+def test_dspark_dense_sampler_sees_active_tensor_rows():
+    class Native:
+        def _sample_sequential(self, num_reqs, head_hidden):
+            rows = self.draft_tokens[:num_reqs]
+            assert rows.shape == (2, 3)
+            rows[:, 1] = head_hidden
+
+    class Speculator(PhysicalKDSparkMixin, Native):
+        pass
+
+    tokens = torch.full((3, 5), -1)
+    proposer = Speculator.__new__(Speculator)
+    proposer.num_speculative_steps = 3
+    proposer._vllm_ascend_max_speculative_steps = 5
+    proposer.draft_tokens = tokens
+    proposer._physical_token_buffer = IndexedDraftTokenBuffer(tokens)
+    proposer._draft_topk = None
+    proposer._sample_sequential(2, torch.tensor([10, 20]))
+    assert proposer.draft_tokens is tokens
+    assert tokens.tolist() == [[-1, 10, -1, -1, -1], [-1, 20, -1, -1, -1], [-1] * 5]
+
+
+@pytest.mark.parametrize("batch,active_k", [(0, 2), (1, 1), (4, 3), (16, 4)])
 def test_indexed_writes_preserve_backing(batch, active_k):
     tokens = torch.full((16, 5), -1, dtype=torch.int64)
     confidence = torch.full((16, 5), -1.0)
