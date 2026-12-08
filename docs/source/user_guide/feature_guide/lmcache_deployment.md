@@ -72,8 +72,6 @@ To make the check unambiguous, add `--no-enable-prefix-caching` to the vLLM comm
     ... Prefix cache hit rate: 0.0%, External prefix cache hit rate: 42.7%
     ```
 
-    LMCache caches complete chunks only, so with `--chunk-size 128` the last partial chunk of the prompt is not reused.
-
 ## Configuration Parameters
 
 | Parameter | Type | Default Value | Required | Value Range | Description |
