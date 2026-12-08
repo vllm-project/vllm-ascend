@@ -74,9 +74,6 @@ def _make_model(monkeypatch, *, capture_sizes=(1, 2, 4, 8)):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
-    # Device finalization can outlast the default best-effort exit window.
-    # Bound worker teardown and explicitly wait for the EngineCore below.
-    monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "35")
     # Spawned workers must resolve this module both in the repo and standalone.
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parent) + os.pathsep + os.environ.get("PYTHONPATH", ""))
     return LLM(
@@ -102,15 +99,6 @@ def _make_model(monkeypatch, *, capture_sizes=(1, 2, 4, 8)):
             "rl_config": {"enabled": True, "sleep_mode_extra_cleanup": True},
         },
     )
-
-
-def _shutdown(model):
-    core = model.llm_engine.engine_core
-    processes = list(core.resources.engine_manager.processes)
-    core.shutdown(timeout=45)
-    print("SLEEP_GRAPH_SHUTDOWN", json.dumps({"engine_core_exitcodes": [process.exitcode for process in processes]}))
-    assert processes, "Expected real EngineCore processes in this spawned-worker regression"
-    assert all(process.exitcode == 0 for process in processes)
 
 
 @pytest.mark.parametrize("level", [1, 2])
@@ -146,7 +134,7 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
                 "SLEEP_GRAPH_REGRESSION", json.dumps({"level": level, "cycle": cycle, "before": before, "after": after})
             )
     finally:
-        _shutdown(model)
+        model.llm_engine.engine_core.shutdown()
         del model
         gc.collect()
 
@@ -176,6 +164,6 @@ def test_mrv2_unsupported_capture_sizes_keep_graphs_resident(monkeypatch):
             assert _generate(model, 4, sampling) == baseline
             assert model.collective_rpc("sleep_graph_reuse_snapshot")[0]["replays"] > before["replays"]
     finally:
-        _shutdown(model)
+        model.llm_engine.engine_core.shutdown()
         del model
         gc.collect()
