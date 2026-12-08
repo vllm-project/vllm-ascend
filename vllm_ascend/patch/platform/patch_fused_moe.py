@@ -40,7 +40,6 @@ from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
 
-from vllm_ascend import ascend_config
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.distributed.eplb.lplb import lplb_redirect
@@ -148,7 +147,12 @@ def _adapt_eplb_router(router, enable_eplb: bool) -> None:
     # planner 的层表按此索引存取）。
     router.lplb_layer_index = _LPLB_LAYER_SEQ
     _LPLB_LAYER_SEQ += 1
-    lplb_on = bool(ascend_config.get_ascend_config().eplb_config.enable_lplb)
+    try:
+        lplb_on = bool(get_ascend_config().eplb_config.enable_lplb)
+    except RuntimeError:
+        # Ascend config not initialized (e.g. unit tests constructing FusedMoE
+        # directly): LPLB stays off, matching the pre-LPLB behaviour.
+        lplb_on = False
     if lplb_on and get_ascend_config().enable_force_eplb:
         logger.warning_once("enable_lplb conflicts with enable_force_eplb; LPLB disabled")
         lplb_on = False

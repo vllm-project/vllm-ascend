@@ -49,7 +49,6 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
-from vllm_ascend.ops.fused_moe.route_probe import route_probe_record, route_probe_slot_check
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
@@ -527,16 +526,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             router_logits=router_logits,
             input_ids=input_ids,
         )
-        if not _EXTRA_CTX.in_profile_run:
-            route_probe_record(
-                self.layer_name,
-                hidden_states,
-                router_logits,
-                topk_weights,
-                topk_ids,
-                input_ids,
-            )
-            route_probe_slot_check(self, self.layer_name)
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:
             num_shared_experts = 0
