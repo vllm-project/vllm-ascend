@@ -43,7 +43,7 @@ def classify_uce_after_stop(kv_caches, device) -> bool:
             return False
         if status == _UCE_NON_PTA_MEMORY:
             region = "non_kv"
-            raise HbmUceUnrecoverableFault("UCE in non-PTA memory")
+            raise HbmUceNonKvFault("UCE in non-PTA memory")
         entries = torch_npu.npu._get_uce_addr()
         if not entries:
             raise HbmUceUnrecoverableFault("Missing UCE address ranges")

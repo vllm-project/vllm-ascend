@@ -23,7 +23,6 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
-from vllm.utils.network_utils import get_ip
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.worker.sentinel.eplb_redistribute import (
     mark_dead_expert_slots_inplace,
@@ -119,6 +118,8 @@ def _restore_receiver_transfers(worker, tracker_factory: Callable) -> None:
         recv.task_tracker = tracker_factory()
         recv.request_task_counts.clear()
         recv.finished_request_markers.clear()
+        with recv.proc_not_transfer_request_lock:
+            recv.proc_not_transfer_request.clear()
 
 
 def _restore_hybrid_transfers(self) -> None:
@@ -133,6 +134,8 @@ def _restore_v1_transfers(self) -> None:
     _restore_receiver_transfers(self, KVCacheTaskTracker)
     recv = self.kv_recv_thread
     if recv is not None:
+        with recv.pending_reformat_lock:
+            recv.pending_reformat.clear()
         recv.failed_recv_requests.clear()
         recv.invalid_block_ids.clear()
 
@@ -202,7 +205,7 @@ def release_mooncake_transfer_resources(worker: Any, receiver: Any, timeout: flo
     worker.engine = None
 
 
-def _transfer_recovery_handlers(worker):
+def _transfer_recovery_handlers(worker, require_supported: bool = True):
     """Select recovery for supported workers without importing unused connectors."""
     module = type(worker).__module__
     if module.endswith(".mooncake_hybrid_connector"):
@@ -220,7 +223,9 @@ def _transfer_recovery_handlers(worker):
 
         if type(worker) is MooncakePullConnectorWorker:
             return _release_pull_transfers, _restore_pull_transfers
-    raise RuntimeError(f"Transfer recovery is unsupported for {type(worker).__name__}")
+    if require_supported:
+        raise RuntimeError(f"Transfer recovery is unsupported for {type(worker).__name__}")
+    return None
 
 
 def fault_barrier_wrapper(method: Callable):
@@ -291,7 +296,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         torch_npu.distributed.reinit_process_group(None, False)
         torch.npu.synchronize()
 
-    def _recovery_connector_workers(self):
+    def _recovery_connector_workers(self, require_supported: bool = True):
         # The runner retains its connector even if a failed dummy batch disabled it.
         runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
         # MRv2 may wrap the runner connector for Mamba copies or C8 scales.
@@ -307,13 +312,16 @@ class WorkerSentinel(GPUWorkerSentinel):
             worker = getattr(child, "connector_worker", None)
             if child is None:
                 continue
-            _transfer_recovery_handlers(worker)
+            if _transfer_recovery_handlers(worker, require_supported=require_supported) is None:
+                # Preserve ordinary retry for unsupported combinations; do not
+                # rebuild an engine that an unhandled client may still own.
+                return []
             workers.append(worker)
         return workers
 
     def clear_cancelled_transfer_requests(self):
         """Drop producer completions after an abort retry has drained old I/O."""
-        for worker in self._recovery_connector_workers():
+        for worker in self._recovery_connector_workers(require_supported=False):
             sender = getattr(worker, "kv_send_thread", None)
             if sender is None or not hasattr(sender, "task_tracker"):
                 continue
@@ -326,9 +334,9 @@ class WorkerSentinel(GPUWorkerSentinel):
 
     def retry(self, ft_request: FaultToleranceRequest):
         """Coordinate device, worker and transfer recovery before leaving quarantine."""
-        if self._recovery_in_progress or self.prefix_reset_required:
+        if self._recovery_in_progress:
             raise RuntimeError("Previous recovery incomplete; engine restart required")
-        self._recovery_in_progress = self.worker_faulted = True
+        self.worker_faulted = True
         logger.info(
             "[FT] Worker recovery received: request_id=%s instruction=%s rank=%s",
             ft_request.request_id,
@@ -340,6 +348,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         hbm_detected = False
         if is_retry:
             hbm_detected = self._prepare_retry(ft_request)
+        self._recovery_in_progress = True
         self.reset_device()
         super().retry(ft_request)
         if use_cann_megamoe(self.worker.vllm_config):
@@ -375,8 +384,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         members = [f"{dp}/{rank}" for dp in range(dp_size) for rank in range(local_size)]
         try:
             NPUPlatform.set_device(self.device)
-            torch_npu.npu.stop_device(self.device.index)
-            self.prefix_reset_required = classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
+            if torch_npu.npu.stop_device(self.device.index) != 0:
+                raise RuntimeError("Failed to stop device tasks before UCE classification")
+            local_kv_uce = classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
+            # A rejected round must not lose an outstanding cache invalidation.
+            self.prefix_reset_required = local_kv_uce or self.prefix_reset_required
             report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
         except HbmUceNonKvFault:
             report = "non_kv"
@@ -393,20 +405,25 @@ class WorkerSentinel(GPUWorkerSentinel):
                 decision in (b"normal", b"kv"),
             )
         if decision == b"non_kv":
+            self._recovery_in_progress = True
             self.reset_device()
+            # Keep the faulty rank quarantined; healthy survivors may scale down.
+            self._recovery_in_progress = report == "non_kv"
             raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
-        self._prepare_retry_transfers(store, dp_rank, local_size, rank_key, members, timeout)
+        self._prepare_retry_transfers(store, dp_rank, local_size, rank_key, members, timeout, decision == b"kv")
         return decision == b"kv"
 
-    def _prepare_retry_transfers(self, store, dp_rank, local_size, rank_key, members, timeout) -> None:
+    def _prepare_retry_transfers(
+        self, store, dp_rank, local_size, rank_key, members, timeout, require_supported=True
+    ) -> None:
         """Release transfers on every retry participant before any rank restarts."""
         reports = store.multi_get([f"{dp_rank}/{rank}" for rank in range(local_size)])
         self.prefix_reset_required = any(json.loads(report)[0] for report in reports)
         ready_store = torch.distributed.PrefixStore("transfers/", store)
         try:
-            self._release_kv_transfer_resources(timeout.total_seconds())
+            self._release_kv_transfer_resources(timeout.total_seconds(), require_supported=require_supported)
         except Exception as exc:
             ready_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
@@ -415,9 +432,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         if decision != b"normal":
             raise RuntimeError(f"KV transfer teardown failed: {decision.decode()}")
 
-    def _release_kv_transfer_resources(self, timeout: float) -> None:
+    def _release_kv_transfer_resources(self, timeout: float, require_supported: bool = True) -> None:
         """Release clients before their shared engine, retaining regions for registration."""
-        self._recovery_connectors = self._recovery_connector_workers()
+        self._recovery_connectors = self._recovery_connector_workers(require_supported=require_supported)
+        self._recovery_in_progress = True
         for connector in self._recovery_connectors:
             release, _ = _transfer_recovery_handlers(connector)
             release(connector, timeout)
@@ -427,15 +445,7 @@ class WorkerSentinel(GPUWorkerSentinel):
 
     def _restore_kv_connector_after_retry(self) -> None:
         if self._recovery_regions:
-            host = next(
-                (
-                    connector.side_channel_host
-                    for connector in self._recovery_connectors
-                    if hasattr(connector, "side_channel_host")
-                ),
-                get_ip(),
-            )
-            global_te.get_transfer_engine(host, device_name=str(self.device.index))
+            global_te.get_transfer_engine(*global_te.initialization_args)
             ptrs, lengths = zip(*self._recovery_regions)
             global_te.register_buffer(list(ptrs), list(lengths))
         for connector in reversed(self._recovery_connectors):

@@ -92,6 +92,10 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
             kv_caches={"k": [NS(device=0)]},
             request_task_counts={"old": 1},
             finished_request_markers={"old"},
+            pending_reformat={"old": [7]},
+            pending_reformat_lock=threading.Lock(),
+            proc_not_transfer_request={"old": False},
+            proc_not_transfer_request_lock=threading.Lock(),
             failed_recv_requests={"old"},
             invalid_block_ids={7},
             remote_metadata={"old": 1},
@@ -124,6 +128,9 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
         assert recv.engine is new
         if path != V2:
             assert not recv.request_task_counts and not recv.finished_request_markers
+            assert not recv.proc_not_transfer_request
+            if path == V1:
+                assert not recv.pending_reformat
             assert recv.task_tracker is tracker_factory.return_value
             assert recv.failed_recv_requests == (set() if path == V1 else {"old"})
             assert recv.invalid_block_ids == (set() if path == V1 else {7})
@@ -249,6 +256,7 @@ def test_recovery_dispatch_preserves_supported_types(kind, module, name, monkeyp
     dispatch.__globals__.update(
         {f"_release_{release_kind}_transfers": handlers[0], f"_restore_{kind}_transfers": handlers[1]}
     )
+    assert dispatch(object(), require_supported=False) is None
     assert dispatch(cls()) == handlers
     subclass = type("Variant", (cls,), {})
     if kind == "pool":
@@ -310,7 +318,7 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
         delayed_free_requests={"old": 0},
     )
     sender = NS(task_tracker=tracker, recovery_lock=threading.Lock(), port_send_num={"old": 1})
-    sentinel = NS(_recovery_connector_workers=lambda: [NS(kv_send_thread=sender)])
+    sentinel = NS(_recovery_connector_workers=lambda **kwargs: [NS(kv_send_thread=sender)])
     clear(sentinel)
     tracker.update_done_task_count = lambda req_id: complete(tracker, req_id)
     serve = load_method(path, "KVCacheSendingThread", "run_busy_loop")

@@ -165,7 +165,7 @@ def test_recovery_stage_order(retry_worker, mode):
     assert sentinel.prefix_reset_required == (mode == "hbm")
 
 
-@pytest.mark.parametrize("stage", ["prepare", "reset", "groups", "transfers", "graphs"])
+@pytest.mark.parametrize("stage", ["reset", "groups", "transfers", "graphs"])
 def test_failed_recovery_blocks_retry_and_scale_down(retry_worker, stage):
     sentinel, ns, events = retry_worker
     method = {
@@ -186,7 +186,7 @@ def test_failed_recovery_blocks_retry_and_scale_down(retry_worker, stage):
     assert events == before
 
 
-@pytest.mark.parametrize("decision", [b"normal", b"kv", b"non_kv", b"error", None])
+@pytest.mark.parametrize("decision", [b"normal", b"kv", b"non_kv", b"peer_non_kv", b"stop_failed", b"error", None])
 def test_retry_selects_graph_recovery(decision):
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py",
@@ -213,13 +213,14 @@ def test_retry_selects_graph_recovery(decision):
         ),
     )
     sentinel.prefix_reset_required = False
+    ns["torch_npu"].npu.stop_device.return_value = int(decision == b"stop_failed")
     if decision == b"non_kv":
         ns["classify_uce_after_stop"].side_effect = ns["HbmUceNonKvFault"]()
     elif decision is None:
         ns["classify_uce_after_stop"].side_effect = RuntimeError("classification failed")
     sentinel._release_kv_transfer_resources = Mock()
     ns["torch"].distributed.PrefixStore.return_value.multi_get.return_value = [json.dumps((decision == b"kv", True))]
-    ns["_agree_retry"].side_effect = [decision, b"normal"]
+    ns["_agree_retry"].side_effect = [b"non_kv" if decision == b"peer_non_kv" else decision, b"normal"]
     sentinel.worker.model_runner = NS(kv_caches=[])
     sentinel.device = NS(index=0)
     request = NS(
@@ -236,10 +237,15 @@ def test_retry_selects_graph_recovery(decision):
     if decision not in (b"normal", b"kv"):
         with pytest.raises(RuntimeError):
             sentinel._prepare_retry(request)
+        if decision == b"stop_failed":
+            ns["classify_uce_after_stop"].assert_not_called()
+            ns["_agree_retry"].assert_not_called()
+            ns["torch"].distributed.PrefixStore.return_value.compare_set.assert_called_once()
+            return
         ns["classify_uce_after_stop"].assert_called_once()
         sentinel._release_kv_transfer_resources.assert_not_called()
-        if decision == b"non_kv":
-            assert ns["_agree_retry"].call_args.args[3] == "non_kv"
+        if decision in (b"non_kv", b"peer_non_kv"):
+            assert sentinel._recovery_in_progress is (decision == b"non_kv")
             ns["torch_npu"].npu.restart_device.assert_called_once_with(0)
         else:
             ns["torch_npu"].npu.restart_device.assert_not_called()
@@ -251,7 +257,7 @@ def test_retry_selects_graph_recovery(decision):
     ns["classify_uce_after_stop"].assert_called_once()
     assert hbm_detected is (decision == b"kv")
     assert sentinel.prefix_reset_required is (decision == b"kv")
-    sentinel._release_kv_transfer_resources.assert_called_once_with(60)
+    sentinel._release_kv_transfer_resources.assert_called_once_with(60, require_supported=decision == b"kv")
     ns["torch_npu"].npu.stop_device.assert_called_once_with(0)
     ns["torch_npu"].npu.restart_device.assert_not_called()
     sentinel.reset_device()
@@ -305,3 +311,20 @@ def test_main_megamoe_sync_is_preserved(retry_worker):
     ns["torch"] = NS(npu=NS(synchronize=lambda: events.append("sync")))
     sentinel.retry(NS(instruction="scale_down", request_id="round"))
     assert events == ["reset", "groups", "sync"]
+
+
+@pytest.mark.parametrize("instruction", ["retry", "scale_down"])
+def test_rejected_prepare_does_not_lock_out_next_command(retry_worker, instruction):
+    sentinel, ns, events = retry_worker
+
+    def reject(_):
+        sentinel.prefix_reset_required = True
+        raise RuntimeError("abort required")
+
+    sentinel._prepare_retry.side_effect = reject
+    with pytest.raises(RuntimeError, match="abort required"):
+        sentinel.retry(NS(instruction="retry", request_id="first"))
+    assert sentinel.prefix_reset_required and not sentinel._recovery_in_progress
+    sentinel._prepare_retry.side_effect = lambda _: True
+    sentinel.retry(NS(instruction=instruction, request_id="second"))
+    assert not sentinel._recovery_in_progress
