@@ -467,3 +467,53 @@ def test_batch_threshold_selects_commit_mode():
             request_indices=request_indices,
         )
     assert context.replay_pending[:2].max().item() == 0
+
+
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_batch_threshold_boundary_is_inclusive():
+    """The gate is inclusive at the shipped constant: a decode batch of
+    exactly _DEFERRED_REPLAY_BATCH_THRESHOLD rows defers its fold, one row
+    short of it commits immediately. Unlike the pinned-threshold test above,
+    this exercises the production boundary value itself."""
+    _npuskip()
+    threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
+    assert threshold >= 2, "the boundary cases below must stay meaningful"
+    layer = _make_layer(seed=500)
+    for batch_size, expect_pending in ((threshold, True), (threshold - 1, False)):
+        # The shared MAX_REQS-sized contexts cannot hold the threshold; the
+        # boundary needs a context allocated for it. Both iterations reuse
+        # the layer, so the second create supersedes the first registration.
+        context = KDARecoverSSMCommitContext.create(
+            [layer], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=threshold + 1
+        )
+        state_indices = torch.arange(
+            1, batch_size + 1, dtype=torch.int32, device="npu"
+        )
+        request_indices = torch.arange(
+            batch_size, dtype=torch.int32, device="npu"
+        )
+        query_start_loc = torch.arange(
+            0,
+            (batch_size + 1) * SPEC_QUERY_LEN,
+            SPEC_QUERY_LEN,
+            dtype=torch.int32,
+            device="npu",
+        )
+        accepted = torch.ones(batch_size, dtype=torch.int32, device="npu")
+
+        context.stage_replay(2, request_indices, state_indices, None)
+        context.commit(
+            num_accepted_tokens=accepted,
+            state_indices=state_indices,
+            query_start_loc=query_start_loc,
+            request_indices=request_indices,
+        )
+        pending = context.replay_pending[:batch_size]
+        if expect_pending:
+            # Every request row deferred exactly its one accepted token.
+            assert bool((pending == 1).all().item())
+        else:
+            # One row short of the threshold: the stock commit folded in
+            # place and left the pending replay empty.
+            assert pending.max().item() == 0
