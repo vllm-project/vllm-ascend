@@ -1,4 +1,0 @@
-﻿pr: 24074
-entries:
-  - category: bugfix
-    text: Fixed DeepSeek-V4 KV cache admission ignoring the MTP (DSpark draft) tuple slots. Configurations whose max-model-len does not fit now fail at startup instead of starting with long requests stuck in Waiting.
