@@ -82,7 +82,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
-from vllm_ascend.utils import pad_sequence_parallel_tokens, vllm_version_is
+from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
 from .kda import Glm5NextLinearAttention, get_kda_parallel_size
@@ -465,7 +465,7 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
     @torch.inference_mode()
-    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
+    def process_weights_after_loading(self) -> None:
         """Cache FP32 norm weights and refill them in place after weight reloads."""
         if not getattr(self, "_use_mega_mhc", False):
             return
@@ -662,11 +662,10 @@ class Glm5NextDecoderLayer(nn.Module):
         if (
             getattr(self, "_use_mega_mhc", False)
             and norm_weight is not None
+            and norm_weight_fp32 is not None
             and x.dtype == torch.bfloat16
             and residual.dtype == x.dtype
         ):
-            if norm_weight_fp32 is None:
-                norm_weight_fp32 = norm_weight if norm_weight.dtype == torch.float32 else norm_weight.float()
             return torch.ops._C_ascend.npu_mega_mhc(
                 x,
                 residual,
@@ -808,12 +807,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             comb.unsqueeze(0),
         ).squeeze(0)
         return hc_contract(completed, self.config.hc_mult)
-
-    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
-        if not vllm_version_is("0.33.0"):
-            return
-        for layer in self._active_layers:
-            layer.process_weights_after_loading(act_dtype)
 
     def make_empty_intermediate_tensors(
         self,
@@ -1162,10 +1155,6 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
-        if vllm_version_is("0.33.0"):
-            self.model.process_weights_after_loading(act_dtype)
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
@@ -1276,13 +1265,6 @@ class Glm5NextForConditionalGeneration(Glm4vForConditionalGeneration, HasInnerSt
 
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         self.language_model.set_embedding_num_tokens_padded(num_tokens_padded)
-
-    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
-        parent_hook = getattr(super(), "process_weights_after_loading", None)
-        if parent_hook is not None:
-            parent_hook()
-        if vllm_version_is("0.33.0"):
-            self.language_model.process_weights_after_loading(act_dtype)
 
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
         # The visual merger's down_proj already contains the exported rotation.
