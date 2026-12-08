@@ -182,7 +182,7 @@ def load_builder(*, full_graph=False):
     from vllm_ascend.models.qwen4_exp.qsa import int8_c8_prefill_kv_length
 
     source = MODEL_DIR / "qsa.py"
-    definitions = [
+    definitions: list[ast.stmt] = [
         n
         for n in ast.parse(source.read_text(encoding="utf-8")).body
         if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in ("AscendQSAMetadataBuilder", "_qsa_cp_layout")

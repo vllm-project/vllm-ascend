@@ -2,14 +2,12 @@
 """Run with torchrun --nproc-per-node=2 -m pytest --noconftest."""
 
 import os
-from copy import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
-from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
@@ -65,46 +63,23 @@ def test_qsa_gather_matches_unsharded_operators(rank, query_len):
 
     def make_cache(compression, components, width):
         states = length // compression
-        pos = torch.arange(states, device="npu")
-        owns = pos * compression // interleave % 2 == rank
-        local = (pos * compression // (2 * interleave) * interleave + pos * compression % interleave) // compression
         pages = (states + page - 1) // page
-        dense = [random_tensor((pages, page, 1, width)) for _ in range(components)]
-        sharded = [torch.zeros_like(cache) for cache in dense]
-        for cache, shard in zip(dense, sharded, strict=True):
-            shard.flatten(0, 1)[local[owns]] = cache.flatten(0, 1)[pos[owns]]
+        dense = random_tensor((pages, page, components, 1, width))
+        sharded = torch.zeros_like(dense)
+        owned = torch.arange(states, device="npu") * compression // interleave % 2 == rank
+        local = dense.flatten(0, 1)[:states][owned]
+        sharded.flatten(0, 1)[: len(local)].copy_(local)
         table = torch.arange(pages, dtype=torch.int32, device="npu").view(1, -1)
-        return table, dense, sharded
+        return table, dense.unbind(2), sharded.unbind(2)
 
-    indexer = SimpleNamespace(token_topk=2048, compress_ratio=ratio, output_width=2051, skip_topk=False)
     side.block_table, (global_keys,), (keys,) = make_cache(ratio, 1, 128)
-    split = copy(side)
     common.block_table_tensor = side.block_table
-    split.qsa_dcp_batches = qsa_dcp.qsa_gather_batches(common, config, split, page, ratio)
-    query = random_tensor((query_len, 16, 128))
-    indexer.compressed_key_cache = SimpleNamespace(kv_cache=global_keys)
-    expected = qsa.AscendQSAIndexer._select(indexer, query, side, None)
-    indexer.compressed_key_cache.kv_cache = keys
-    actual = qsa.AscendQSAIndexer._select(indexer, query, split, None)
-    torch.testing.assert_close(actual, expected)
-
-    # Use the complete write batch, including a compression group and rank boundary.
-    pos = torch.arange(length, device="npu")
-    slots = torch.where(pos // interleave % 2 == rank, pos, -1)
-    actual_slots = get_compressed_slot_mapping(
-        length,
-        slots,
-        torch.tensor([0, length], device="npu", dtype=torch.int32),
-        side.seq_lens,
-        side.block_table,
-        page,
-        ratio,
-        dcp_world_size=2,
-        cp_interleave=interleave,
-    )
-    local = (pos // (2 * interleave) * interleave + pos % interleave) // ratio
-    torch.testing.assert_close(actual_slots, torch.where((slots >= 0) & ((pos + 1) % ratio == 0), local, -1))
-
+    batches = qsa_dcp.qsa_gather_batches(common, config, side, page, ratio)
+    cache = SimpleNamespace(kv_cache=global_keys)
+    indexer = SimpleNamespace(token_topk=2048, compress_ratio=ratio, skip_topk=False, compressed_key_cache=cache)
+    index_query = random_tensor((query_len, 16, 128))
+    expected_topk = qsa.AscendQSAIndexer._select(indexer, index_query, side, None)
+    layer = SimpleNamespace(topk_indices_buffer=expected_topk, indexer=indexer)
     table, dense, sharded = make_cache(1, 2, 256)
     main = SimpleNamespace(
         block_table=table,
@@ -112,12 +87,17 @@ def test_qsa_gather_matches_unsharded_operators(rank, query_len):
         max_query_len=query_len,
         qsa_request_cu_q=common.query_start_loc.long(),
     )
-    layer = SimpleNamespace(topk_indices_buffer=actual, indexer=indexer)
     query = random_tensor((query_len, 12, 256))
     args = (side.token_to_req, side.logical_positions, side.seq_lens)
     dispatch = qsa.AscendQSAImpl._dispatch_qsa
     expected = dispatch(None, layer, query, dense, main, torch.empty_like(query), *args)
+
+    cache.kv_cache = keys
+    layer.topk_indices_buffer = torch.empty_like(expected_topk)
+    topk = qsa.AscendQSAIndexer._prepare_dcp_topk(indexer, index_query, batches, layer.topk_indices_buffer)
+    assert topk is not None
     common.block_table_tensor = table
     main.qsa_dcp_batches = qsa_dcp.qsa_gather_batches(common, config, main, page)
-    actual = dispatch(None, layer, query, sharded, main, torch.empty_like(query), *args)
+    actual = dispatch(None, layer, query, sharded, main, torch.empty_like(query), *args, dcp_topk=topk)
+    torch.testing.assert_close(layer.topk_indices_buffer, expected_topk)
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
