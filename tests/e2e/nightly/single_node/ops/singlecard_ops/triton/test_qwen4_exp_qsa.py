@@ -298,6 +298,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
     from types import SimpleNamespace
 
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl, AscendQSAMetadataBuilder, qsa_metadata_build_scope
 
@@ -319,6 +320,10 @@ def test_qsa_request_page_table_graph_replay(query_width):
         topk_indices_buffer=torch.arange(515, dtype=torch.int32, device="npu").repeat(rows, 1),
     )
     builder = AscendQSAMetadataBuilder.__new__(AscendQSAMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    builder.kv_cache_spec = FullAttentionSpec(
+        block_size=key.shape[1], num_kv_heads=key.shape[2], head_size=key.shape[3], dtype=key.dtype
+    )
     impl = AscendQSAImpl(12, 256, 256**-0.5, 1, "auto")
     adapter = Qwen4ExpPreparedInputAdapter([])
 
