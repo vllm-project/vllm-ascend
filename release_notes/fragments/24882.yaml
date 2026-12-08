@@ -1,6 +1,0 @@
-pr: 24882
-entries:
-  - category: performance
-    text: >-
-      Small A3 decode batches with DCP8 or DCP16 can use one fused candidate sorting and packing operation in the sparse attention indexer.
-    hardware: [A3]
