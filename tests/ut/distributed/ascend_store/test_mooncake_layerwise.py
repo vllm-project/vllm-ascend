@@ -21,6 +21,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 # isort: off
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend
@@ -125,6 +127,44 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
         self.assertEqual(result.all_buffers, [[3600]])
         self.assertEqual(result.all_sizes, [[30]])
         self.assertEqual(result.all_offsets, [[30]])
+
+    def test_key_major_converts_only_transfer_ranges(self):
+        conversion_sizes: list[int] = []
+
+        class TrackedBlockIds(np.ndarray):
+            def tolist(self):
+                conversion_sizes.append(self.size)
+                return super().tolist()
+
+        block_table = np.arange(1000, 2024, dtype=np.int64).view(TrackedBlockIds)
+        builder = LayerBatchBuilder(make_token_database(), page_size_bytes=60, num_layers=2)
+
+        for is_save in (True, False):
+            with self.subTest(is_save=is_save):
+                conversion_sizes.clear()
+                request = ReqMeta(
+                    "r1",
+                    block_ids=[7],
+                    block_hashes=[],
+                    block_ids_by_group_np=[block_table] if is_save else None,
+                    block_ids_np=None if is_save else block_table,
+                )
+                request.save_block_keys = request.load_block_keys = ["first", "second", None, None, "third"]
+                request.save_key_block_offset = request.load_key_block_offset = 1018
+                request.save_last_block_key = request.load_last_block_key = "tail"
+                task = LayerTransferTask(
+                    layer_id=1,
+                    layer_idx_in_group=1,
+                    block_ranges=[LayerBlockRange(request, 1018, 1020), LayerBlockRange(request, 1022, 1023, 1023)],
+                    use_key_major_ranges=True,
+                )
+
+                shared = builder.build_shared(task, is_save=is_save)
+
+                assert shared is not None
+                self.assertEqual(shared.block_keys, ["first", "second", "third", "tail"])
+                self.assertEqual(shared.block_ids_arr.tolist(), [2018, 2019, 2022, 2023])
+                self.assertEqual(conversion_sizes, [2, 1])
 
     def test_range_metadata_preserves_complete_segments(self):
         buffers, sizes, offsets = [[100], [200]], [[25], [5]], [[1000], [2000]]

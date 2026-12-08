@@ -364,11 +364,11 @@ class LayerBatchBuilder:
             request.load_last_block_key,
         )
 
-    def _request_block_ids(self, request: ReqMeta) -> list[int]:
+    def _request_block_ids(self, request: ReqMeta) -> list[int] | np.ndarray:
         if request.block_ids_by_group_np is not None and self.group_id < len(request.block_ids_by_group_np):
-            return request.block_ids_by_group_np[self.group_id].tolist()
+            return request.block_ids_by_group_np[self.group_id]
         if request.block_ids_np is not None:
-            return request.block_ids_np.tolist()
+            return request.block_ids_np
         if self.group_id < len(request.block_ids_by_group):
             return request.block_ids_by_group[self.group_id]
         return request.block_ids
@@ -412,11 +412,10 @@ class LayerBatchBuilder:
                     f"{block_range.end_block}) with offset {key_block_offset}"
                 )
 
-            for block_id, key in zip(
-                request_block_ids[block_range.start_block : block_range.end_block],
-                request_keys[key_start:key_end],
-                strict=True,
-            ):
+            range_block_ids = request_block_ids[block_range.start_block : block_range.end_block]
+            if isinstance(range_block_ids, np.ndarray):
+                range_block_ids = range_block_ids.tolist()
+            for block_id, key in zip(range_block_ids, request_keys[key_start:key_end], strict=True):
                 if key is None or (is_save and key in seen_save_keys):
                     continue
                 block_ids.append(block_id)
@@ -429,7 +428,7 @@ class LayerBatchBuilder:
                 if partial_block_index < 0 or partial_block_index >= len(request_block_ids):
                     raise RuntimeError(f"ReqMeta block metadata does not cover partial block {partial_block_index}")
                 if last_block_key is not None and (not is_save or last_block_key not in seen_save_keys):
-                    block_ids.append(request_block_ids[partial_block_index])
+                    block_ids.append(int(request_block_ids[partial_block_index]))
                     block_keys.append(last_block_key)
                     if is_save:
                         seen_save_keys.add(last_block_key)
