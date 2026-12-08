@@ -1,8 +1,14 @@
 pr: 24408
 entries:
-- category: performance
-  text: Fused tensor-parallel VocabParallelEmbedding masking, lookup, and zero-fill into a single Triton
-    kernel on Ascend A2/A3/A5 (2.5x-4.3x faster local embedding lookup on Ascend A2 for H=2560/4096, M=1..1024
-    with bit-exact outputs).
-  hardware:
-  - A2
+  - category: performance
+    text: >-
+      Reduced per-rank token embedding lookup latency by 57.0%-89.0%
+      (2.32x-9.08x speedup, 6.20-14.24 us vs 16.13-98.10 us in BF16 NPUGraph
+      replay) on Atlas A2 across hidden sizes 128-7168 and 1-1024 tokens by
+      fusing tensor-parallel vocabulary masking, table lookup, and zero-fill.
+      Applies automatically to unquantized standard tensor-parallel (TP > 1)
+      models on Atlas A2, A3, and A5 (validated on A2 in this PR) with no
+      configuration changes; standalone 28-layer Qwen3-Embedding-0.6B eager
+      forward remained within host-dispatch noise (0.00% to +0.49%).
+    hardware:
+      - A2
