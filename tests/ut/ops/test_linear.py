@@ -745,6 +745,26 @@ class TestAscendDCPGroupColumnParallelLinear(unittest.TestCase):
                 matmul.assert_called_once()
 
 
+class TestPrequantizedInput(unittest.TestCase):
+    def test_unrelated_tuples_follow_upstream_dispatch(self):
+        x = torch.ones(2, 4)
+        for cls in (
+            linear.AscendMergedColumnParallelLinear,
+            linear.AscendColumnParallelLinear,
+            linear.AscendRowParallelLinear,
+        ):
+            layer = cls.__new__(cls)
+            torch.nn.Module.__init__(layer)
+            layer.custom_op = None
+            for activation in ((), (x,), (x, x, x), (None, x), (x, None)):
+                with (
+                    self.subTest(layer=cls.__name__, activation=activation),
+                    patch.object(cls.__base__, "forward") as forward,
+                ):
+                    self.assertIs(layer.forward(activation), forward.return_value)
+                    forward.assert_called_once_with(activation)
+
+
 class TestPrequantizedColumn(unittest.TestCase):
     def test_packed_activation_preserves_column_contract(self):
         activation = (torch.ones(2, 4, dtype=torch.int8), torch.ones(2, 1))
@@ -808,9 +828,15 @@ class TestPrequantizedRow(unittest.TestCase):
                 (1, 0, True, False, False),
             ):
                 layer = SimpleNamespace(
-                    custom_op=None, quant_method=mock.Mock(), bias=torch.ones(4),
-                    input_is_parallel=True, tp_size=size, tp_rank=rank, reduce_results=reduce,
-                    skip_bias_add=skip, return_bias=returns,
+                    custom_op=None,
+                    quant_method=mock.Mock(),
+                    bias=torch.ones(4),
+                    input_is_parallel=True,
+                    tp_size=size,
+                    tp_rank=rank,
+                    reduce_results=reduce,
+                    skip_bias_add=skip,
+                    return_bias=returns,
                 )
                 with patch("vllm_ascend.ops.linear_op.tensor_model_parallel_all_reduce") as collect:
                     result = linear.AscendRowParallelLinear.forward(layer, activation)

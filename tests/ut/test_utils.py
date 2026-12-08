@@ -888,18 +888,22 @@ def _mxfp_config(size, *, explicit=False, hybrid=False):
     )
 
 
-def _resolve_mxfp_size(config, backend):
+def _resolve_mxfp_size(config, *backends):
     from contextlib import nullcontext
 
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.utils.import_utils import resolve_obj_by_qualname
 
     from vllm_ascend.platform import NPUPlatform
 
+    layers = {}
+    for name in backends:
+        layer = mock.Mock(spec=AttentionLayerBase)
+        layer.get_attn_backend.return_value = resolve_obj_by_qualname(name)
+        layers[name] = layer
+    config.compilation_config = SimpleNamespace(static_forward_context=layers)
     utils.refresh_block_size(config)
-    with (
-        mock.patch.object(NPUPlatform, "_find_non_ssm_backends", return_value=[resolve_obj_by_qualname(backend)]),
-        mock.patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
-    ):
+    with mock.patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()):
         NPUPlatform.update_block_size_for_backend(config)
 
 
@@ -910,6 +914,17 @@ def test_mxfp_default_block_size(backend, expected):
     config = _mxfp_config(CacheConfig.DEFAULT_BLOCK_SIZE)
     _resolve_mxfp_size(config, backend)
     assert config.cache_config.block_size == expected
+
+
+def test_mxfp_mixed_backends_require_common_block_size():
+    from vllm.config.cache import CacheConfig
+
+    config = _mxfp_config(CacheConfig.DEFAULT_BLOCK_SIZE)
+    _resolve_mxfp_size(config, _QSA, _QFA)
+    assert config.cache_config.block_size == 512
+
+    with pytest.raises(ValueError, match="does not support --block-size 1792"):
+        _resolve_mxfp_size(_mxfp_config(1792, explicit=True), _QSA, _QFA)
 
 
 @pytest.mark.parametrize(("backend", "size"), [(_QFA, 3072), (_QSA, 1792)])

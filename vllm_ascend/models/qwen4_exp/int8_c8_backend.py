@@ -1,16 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A2/A3 INT8 C8 backend entry points and TODO placeholders for Qwen3.8 QSA.
+"""Reserved QSA INT8 interfaces for Ascend A2/A3.
 
-In the unified 3-layer C8 architecture:
-- Format contracts (`QSAInt8C8Spec`, `QSAStaticInt8VParameters`,
-  `qsa_int8_c8_indexer_cache_views`) and hybrid slab layout (`cache_config.py`)
-  are already wired into the common QSA framework and Mooncake P/D transfer.
-- Hardware capability flags (`LIGHTNING_INDEXER_V2_PAGED_KEY_OFFSETS` for A2,
-  `INT8_QLI_V2_REQUEST_BATCHED_DECODE` for A3) and `GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC`
-  are registered in `hardware_profile.py` / `ops/gbsa.py`.
-- The A2/A3-specific Triton kernels and CANN INT8 operator invocations below
-  are stubbed with explicit TODOs to be filled in follow-up PRs (referencing
-  #22278 and #23497).
+The model defines the cache layout and calibration parameters. Kernel dispatch,
+hardware capabilities and P/D transfer support are deferred to the INT8 implementation.
 """
 
 from __future__ import annotations
@@ -81,14 +73,8 @@ def qsa_int8_c8_attention(
     *,
     key_scales: torch.Tensor,
     prefill_kv_length: int | None = None,
-    prepared_metadata: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-    max_query_len: int | None = None,
-    saved_row_lengths: bool = False,
-    used_q: torch.Tensor | None = None,
-    has_visible: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Execute A2/A3 native INT8 GBSA (`GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC`, mode 7)."""
+    """Execute A2/A3 native INT8 GBSA."""
     del (
         query,
         key_cache,
@@ -103,16 +89,8 @@ def qsa_int8_c8_attention(
         p_scale,
         key_scales,
         prefill_kv_length,
-        prepared_metadata,
-        query_start_loc,
-        max_query_len,
-        saved_row_lengths,
-        used_q,
-        has_visible,
     )
-    # TODO(A2/A3): Fill fused INT8 query quantization (`quantize_qsa_query`) and
-    # `generic_block_sparse_attention` dispatch with `quant_mode=7`, `p_quant_scale`,
-    # and A2 vs A3 hardware-capability handling (see #22278 & #23497).
+    # TODO(A2/A3): Add query quantization and GBSA dispatch with the native kernels.
     raise NotImplementedError("TODO(A2/A3): Native INT8 C8 GBSA attention backend is pending implementation.")
 
 
@@ -127,9 +105,7 @@ def prepare_int8_qli_schedule(
     """Pre-build A2/A3 INT8 QuantLightningIndexerV2 metadata outside captured forward."""
     del layer, metadata, full_graph, prepared_this_step, persist_metadata
     # TODO(A3): Pre-generate `torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata`
-    # (`quant_mode=2`, 32/64 padded query heads) and persist `qsa_c8_qli_inputs`
-    # (`(cu_q, seq_k, res_k)`) via `persist_metadata` when
-    # `HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE` is supported;
+    # and persist request-batched decode metadata when supported.
     # A2 falls back to flattened per-row TND metadata (`mask_mode=0`).
     return
 
