@@ -121,9 +121,8 @@ accuracy_tests:
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
   # Step5's IndexerRegionScore implementation requires Ascend 950.
-  # TP2 uses two devices on the smallest available A5 runner.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_step5_ipc\.py$:
-    default: a5-4
+    default: a5-2
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
     default: a5-4
@@ -170,6 +169,9 @@ runner_mapping:
 # Maps logical test buckets to exact labels from runner_label.json and controls
 # how many load-balanced groups are created for each bucket.
 partition:
+  a5-2:
+    runner_label: linux-aarch64-a5-2
+    count: 1
   a5-4:
     runner_label: linux-aarch64-a5-4
     count: 1
