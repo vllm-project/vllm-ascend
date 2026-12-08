@@ -18,6 +18,7 @@ The supported vLLM Ascend version, hardware, and software stack are listed in th
 | Category | Description |
 |---|---|
 | Hardware | Listed in the prerequisites of the LMCache documentation. |
+| Deployment Scenario | Single node: the LMCache server and vLLM Ascend run on the same host. |
 | Model | Listed under the supported KV cache formats of the LMCache documentation. |
 | Software Dependencies | LMCache installed in the same Python environment as vLLM Ascend, because the connector imports the `lmcache` package. |
 
@@ -69,7 +70,7 @@ To make the check unambiguous, add `--no-enable-prefix-caching` to the vLLM comm
 2. Check the engine statistics in the vLLM log. Expected output: after the second request, the periodic statistics report a non-zero `External prefix cache hit rate`, for example:
 
     ```text
-    ... Prefix cache hit rate: 0.0%, External prefix cache hit rate: 42.7%
+    ... External prefix cache hit rate: 42.7%
     ```
 
 ## Configuration Parameters
