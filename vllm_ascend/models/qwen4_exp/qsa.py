@@ -55,7 +55,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .cache_config import is_qsa_hisparse_enabled
-from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention, resolve_qsa_kv_layout
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .topk_buffer import share_topk_buffer
 
@@ -104,14 +104,12 @@ def _store_qsa_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     rows: torch.Tensor,
+    *,
+    is_hnd: bool = False,
 ) -> None:
     """Store rows with the fused kernel without compacting a strided cache."""
-    if cache.shape[2] > 1:
-        # A QSA page keeps each token's KV heads adjacent in memory.
-        cache = cache.view(cache.shape[0], cache.shape[1], 1, -1)
-        rows = rows.flatten(1)
     flat_slots = slot_mapping.reshape(-1)
-    qsa_store_cache_rows(cache, flat_slots, rows)
+    qsa_store_cache_rows(cache, flat_slots, rows, is_hnd=is_hnd)
 
 
 def _qsa_cache_is_bound(kv_cache: QSAKVCache) -> bool:
@@ -511,8 +509,9 @@ class AscendQSAImpl(AttentionImplBase[Any]):
     ) -> None:
         del layer
         key_cache, value_cache = kv_cache
-        _store_qsa_cache_rows(key_cache, slot_mapping, key)
-        _store_qsa_cache_rows(value_cache, slot_mapping, value)
+        is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
+        _store_qsa_cache_rows(key_cache, slot_mapping, key, is_hnd=is_hnd)
+        _store_qsa_cache_rows(value_cache, slot_mapping, value, is_hnd=is_hnd)
 
     def forward(  # type: ignore[misc]
         self,

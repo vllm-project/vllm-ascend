@@ -14,6 +14,15 @@ GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
 GBSA_PAGE_SIZE = 128
 
 
+def resolve_qsa_kv_layout(key_cache: torch.Tensor) -> tuple[int, str]:
+    """Return ``(num_kv_heads, layout_kv)`` for paged QSA NHD or HND caches."""
+    if key_cache.shape[1] == GBSA_PAGE_SIZE:
+        return key_cache.shape[2], "PA_BBND"
+    if key_cache.shape[2] == GBSA_PAGE_SIZE:
+        return key_cache.shape[1], "PA_BNBD"
+    raise ValueError("QSA GBSA requires 128-token paged KV cache in NHD or HND layout")
+
+
 def qsa_gbsa_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -36,7 +45,7 @@ def qsa_gbsa_attention(
     # The table width counts logical kernel pages; pool rows also include
     # packed gaps and therefore do not describe the sequence-length bound.
     logical_max_seqlen_kv = block_table.shape[1] * GBSA_PAGE_SIZE
-    num_kv_heads = key_cache.shape[2]
+    num_kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
     if query.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("QSA GBSA requires FP16/BF16 query")
     if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
@@ -47,8 +56,6 @@ def qsa_gbsa_attention(
         raise ValueError("QSA GBSA requires nonempty KV cache and block table")
     if key_cache.shape != value_cache.shape or key_cache.shape[-1] != query.shape[-1]:
         raise ValueError("QSA GBSA requires matching KV shapes and Q/K head dimensions")
-    if key_cache.shape[1] != GBSA_PAGE_SIZE:
-        raise ValueError("QSA GBSA requires 128-token paged KV cache")
     if query.shape[1] % num_kv_heads:
         raise ValueError("QSA GBSA requires query heads divisible by KV heads")
     if seq_lens.shape != (block_table.shape[0],):
@@ -90,7 +97,7 @@ def qsa_gbsa_attention(
         cu_seqlens_q=cu_q,
         seqused_kv=kv_lengths,
         layout_q="TND",
-        layout_kv="PA_BBND",
+        layout_kv=layout_kv,
         layout_sparse_pattern=4,
         mask_mode=1,
         quant_mode=0,
@@ -127,4 +134,4 @@ def qsa_gbsa_attention(
     return output
 
 
-__all__ = ["qsa_gbsa_attention"]
+__all__ = ["qsa_gbsa_attention", "resolve_qsa_kv_layout"]

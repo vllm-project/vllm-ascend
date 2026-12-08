@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Any, Final
 
 import regex as re
 import torch
-from vllm.config import VllmConfig
+from vllm import envs as envs_vllm
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
@@ -377,6 +378,20 @@ def make_slab_view(
     return result
 
 
+def use_hnd_kv_cache_layout(
+    kv_cache_layout: Any = None,
+    config: VllmConfig | None = None,
+) -> bool:
+    hnd_layouts = ("LBHNC", "HND", "BLHNC")
+    if kv_cache_layout is not None:
+        return getattr(kv_cache_layout, "name", kv_cache_layout) in hnd_layouts
+    if config is None:
+        config = get_current_vllm_config_or_none()
+    if config is not None and getattr(config.cache_config, "kv_cache_layout", None) is not None:
+        return config.cache_config.get_resolved_kv_cache_layout().name in hnd_layouts
+    return envs_vllm.VLLM_KV_CACHE_LAYOUT in hnd_layouts
+
+
 def make_qsa_kernel_page_cache(
     backing: torch.Tensor,
     *,
@@ -389,6 +404,7 @@ def make_qsa_kernel_page_cache(
     head_size_v: int,
     storage_offset: int,
     block_stride: int,
+    kv_cache_layout: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Interleave K/V per kernel page and expose two strided tensor views."""
     dtype_size = get_dtype_size(dtype)
@@ -402,12 +418,13 @@ def make_qsa_kernel_page_cache(
     if block_stride != kernel_pages * pair_bytes:
         raise ValueError("QSA manager page must match its aligned kernel K/V pairs")
     physical_page_count = num_blocks * kernel_pages
+    use_hnd = use_hnd_kv_cache_layout(kv_cache_layout)
     key, value = (
         make_slab_view(
             backing,
             dtype=dtype,
             num_blocks=physical_page_count,
-            item_shape=(kernel_block_size, num_kv_heads, width),
+            item_shape=(num_kv_heads, kernel_block_size, width) if use_hnd else (kernel_block_size, num_kv_heads, width),
             storage_offset=storage_offset + offset,
             block_stride=pair_bytes,
         )

@@ -1837,6 +1837,7 @@ def _reshape_kv_cache_v2(
                         head_size_v=kv_cache_spec.head_size_v,
                         storage_offset=slot_offset + region.offset,
                         block_stride=region.block_stride,
+                        kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
                     )
                     continue
                 if owner.role in (QSA_RAW, QSA_COMPRESSED):

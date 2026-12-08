@@ -76,9 +76,11 @@ def _store_qsa_rows_kernel(
     slots_ptr,
     rows_ptr,
     stride_cache_block,
+    stride_cache_head,
     stride_cache_token,
     stride_cache_dim,
     stride_rows_row,
+    stride_rows_head,
     stride_rows_dim,
     num_rows,
     num_blocks,
@@ -87,6 +89,7 @@ def _store_qsa_rows_kernel(
     BLOCK_D: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
+    head = tl.program_id(1).to(tl.int64)
     dims = tl.arange(0, BLOCK_D)
     slot = tl.load(slots_ptr + row)
     cache_capacity = num_blocks * PAGE_SIZE
@@ -99,12 +102,16 @@ def _store_qsa_rows_kernel(
     block = safe_slot // PAGE_SIZE
     token = safe_slot % PAGE_SIZE
     values = tl.load(
-        rows_ptr + row * stride_rows_row + dims * stride_rows_dim,
+        rows_ptr + row * stride_rows_row + head * stride_rows_head + dims * stride_rows_dim,
         mask=valid & (dims < WIDTH),
         other=0,
     )
     tl.store(
-        cache_ptr + block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim,
+        cache_ptr
+        + block * stride_cache_block
+        + head * stride_cache_head
+        + token * stride_cache_token
+        + dims * stride_cache_dim,
         values,
         mask=valid & (dims < WIDTH),
     )
@@ -366,20 +373,28 @@ def qsa_store_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     rows: torch.Tensor,
+    *,
+    is_hnd: bool = False,
 ) -> None:
-    """Store fixed-width rows in a strided QSA cache."""
+    """Store fixed-width rows in a strided QSA cache (NHD or HND)."""
     if cache.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA NPU cache stores require Triton")
-    if cache.ndim != 4 or cache.shape[2] != 1:
-        raise ValueError("QSA cache must be [pages, page_size, 1, width]")
+    if cache.ndim != 4:
+        raise ValueError("QSA cache must be 4-D [pages, page_size, heads, width] or [pages, heads, page_size, width]")
     if not all(cache.shape):
         raise ValueError("QSA cache dimensions must be nonzero")
-    if rows.ndim == 3:
-        if rows.shape[1] != 1:
-            raise ValueError("QSA cache rows must have one head")
-        rows = rows[:, 0]
-    if rows.ndim != 2 or rows.shape[1] != cache.shape[3]:
-        raise ValueError("QSA cache rows have an incompatible width")
+    if is_hnd:
+        num_blocks, num_heads, page_size, width = cache.shape
+        stride_cache_head = cache.stride(1)
+        stride_cache_token = cache.stride(2)
+    else:
+        num_blocks, page_size, num_heads, width = cache.shape
+        stride_cache_token = cache.stride(1)
+        stride_cache_head = cache.stride(2)
+    if rows.ndim == 2:
+        rows = rows.unsqueeze(1)
+    if rows.ndim != 3 or rows.shape[1:] != (num_heads, width):
+        raise ValueError("QSA cache rows have an incompatible shape")
 
     slot_mapping = slot_mapping.reshape(-1)
     num_updates = min(slot_mapping.shape[0], rows.shape[0])
@@ -387,20 +402,22 @@ def qsa_store_cache_rows(
     rows = rows[:num_updates]
     if not num_updates:
         return
-    _store_qsa_rows_kernel[(num_updates,)](
+    _store_qsa_rows_kernel[(num_updates, num_heads)](
         cache,
         slot_mapping,
         rows,
         cache.stride(0),
-        cache.stride(1),
+        stride_cache_head,
+        stride_cache_token,
         cache.stride(3),
         rows.stride(0),
         rows.stride(1),
+        rows.stride(2),
         num_updates,
-        cache.shape[0],
-        PAGE_SIZE=cache.shape[1],
-        WIDTH=cache.shape[3],
-        BLOCK_D=triton.next_power_of_2(cache.shape[3]),
+        num_blocks,
+        PAGE_SIZE=page_size,
+        WIDTH=width,
+        BLOCK_D=triton.next_power_of_2(width),
         num_warps=4,
     )
 
