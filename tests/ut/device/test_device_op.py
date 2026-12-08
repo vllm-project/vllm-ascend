@@ -4,11 +4,13 @@ from unittest import mock
 
 import pytest
 import torch
+import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -59,9 +61,61 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
         op.assert_not_called()
 
 
-def test_host_registration_flags_follow_runtime_abi():
-    assert BaseDeviceAdaptor.host_register_flags() == 0x10000002
-    assert A5DeviceAdaptor.host_register_flags() == 0x2
+@pytest.mark.parametrize(
+    ("dtype_kind", "policy", "expected_scale_alg"),
+    [
+        ("torch_npu_fp4", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.FP4_CEIL)),
+        ("torch_fp4", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.FP4_CEIL)),
+        ("fp8", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.CEIL)),
+        ("torch_npu_fp4", DynamicMXQuantScaleAlg.MAX_EXPONENT, int(DynamicMXQuantScaleAlg.MAX_EXPONENT)),
+        ("fp8", DynamicMXQuantScaleAlg.MAX_EXPONENT, int(DynamicMXQuantScaleAlg.MAX_EXPONENT)),
+    ],
+)
+def test_a5_mx_input_quantization_selects_scale_algorithm(dtype_kind, policy, expected_scale_alg):
+    dtype = {
+        "torch_npu_fp4": torch_npu.float4_e2m1fn_x2,
+        "torch_fp4": torch.float4_e2m1fn_x2,
+        "fp8": torch.float8_e4m3fn,
+    }[dtype_kind]
+    x = torch.ones(4, 128, dtype=torch.bfloat16)
+    quantized = torch.empty(4, 128 if dtype_kind == "fp8" else 64, dtype=torch.uint8)
+    raw_scale = torch.empty(4, 4, dtype=torch.uint8)
+    with (
+        mock.patch(
+            "vllm_ascend.quantization.utils.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        mock.patch("vllm.forward_context.is_forward_context_available", return_value=True),
+        mock.patch(
+            "vllm.forward_context.get_forward_context",
+            return_value=SimpleNamespace(additional_kwargs={"dynamic_mx_quant_scale_alg": policy}),
+        ),
+        mock.patch(
+            "vllm_ascend.device.device_op.torch_npu.npu_dynamic_mx_quant", return_value=(quantized, raw_scale)
+        ) as quant,
+    ):
+        actual, actual_scale = A5DeviceAdaptor.npu_dynamic_quant(x, act_quant_type=dtype, use_mxfp_quant=True)
+    quant.assert_called_once_with(x, dst_type=dtype, scale_alg=expected_scale_alg)
+    assert actual is quantized
+    assert actual_scale.shape == (4, 2, 2)
+
+
+def test_a5_mx_input_quantization_reuses_existing_scale():
+    x = torch.empty(4, 64, dtype=torch.uint8)
+    scale_2d = torch.empty(4, 4, dtype=torch.uint8)
+    scale_3d = torch.empty(4, 2, 2, dtype=torch.uint8)
+    with mock.patch("vllm_ascend.device.device_op.torch_npu.npu_dynamic_mx_quant") as quant:
+        out_x_2d, out_scale_2d = A5DeviceAdaptor.npu_dynamic_quant(
+            x, scale_2d, act_quant_type=torch_npu.float4_e2m1fn_x2, use_mxfp_quant=True
+        )
+        out_x_3d, out_scale_3d = A5DeviceAdaptor.npu_dynamic_quant(
+            x, scale_3d, act_quant_type=torch_npu.float4_e2m1fn_x2, use_mxfp_quant=True
+        )
+    quant.assert_not_called()
+    assert out_x_2d is x
+    assert out_scale_2d.shape == (4, 2, 2)
+    assert out_x_3d is x
+    assert out_scale_3d is scale_3d
 
 
 def test_deepseek_v41_backend_is_device_routed():
@@ -560,3 +614,84 @@ def test_c8_selector_reuses_builder_metadata_across_layers(topk):
         assert call.kwargs["metadata"] is prepared.metadata
         assert call.kwargs["cu_seqlens_q"] is prepared.query_start_loc
         assert call.kwargs["seqused_k"] is prepared.seq_lens
+
+
+@pytest.mark.parametrize("topk", [1024, 2048])
+@pytest.mark.parametrize("prepared_in_builder", [True, False])
+@pytest.mark.parametrize(
+    "query_lengths,cache_indices,weights_dtype",
+    [
+        pytest.param([1], (0, 1), torch.float16, id="single-decode"),
+        pytest.param([1, 1], (1, 0), torch.float32, id="batched-decode-swapped-cache"),
+        pytest.param([3, 2], (0, 1), torch.float16, id="variable-query-lengths"),
+    ],
+)
+def test_c4_selector_preserves_packed_layout_and_reuses_metadata(
+    prepared_in_builder, query_lengths, cache_indices, weights_dtype, topk
+):
+    tokens, heads, logical_dim = sum(query_lengths), 32, 128
+    query = torch.zeros(tokens * heads, logical_dim // 2, dtype=torch.uint8)
+    query_scale = torch.ones(tokens, heads, logical_dim // 64, 2, dtype=torch.uint8)
+    key = torch.zeros(4, 128, 1, logical_dim // 2, dtype=torch.uint8)
+    key_scale = torch.ones(4, 128, 1, logical_dim // 64, 2, dtype=torch.uint8)
+    cache = (key, key_scale) if cache_indices == (0, 1) else (key_scale, key)
+    query_ends = torch.tensor(query_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    cumulative = torch.cat((torch.zeros(1, dtype=torch.int32), query_ends))
+    lengths = torch.full((len(query_lengths),), 256, dtype=torch.int32)
+    config = QLIMetadataConfig(heads, logical_dim, 5, topk=topk)
+    metadata_op = mock.Mock(return_value=torch.arange(1024, dtype=torch.int32))
+    prepared = (
+        QLIMetadataBuffers(config, 4).build("target", cumulative, lengths, metadata_op) if prepared_in_builder else None
+    )
+    indices = torch.full((tokens, 1, topk), -1, dtype=torch.int32)
+    select_op = mock.Mock(return_value=(indices, None))
+    metadata = SimpleNamespace(block_table=torch.zeros(len(query_lengths), 2, dtype=torch.int32), qli_inputs=prepared)
+    weights = torch.ones(tokens, heads, dtype=weights_dtype)
+    with mock.patch.object(
+        A5DeviceAdaptor, "_load_cann_quant_lightning_indexer_ops", return_value=(metadata_op, select_op)
+    ):
+        for _ in range(4):
+            result = A5DeviceAdaptor.indexer_select_post_process(
+                query,
+                query_scale,
+                (tokens, heads, logical_dim),
+                weights,
+                cache,
+                *cache_indices,
+                metadata,
+                query_ends,
+                lengths,
+                False,
+                True,
+                True,
+                topk=topk,
+            )
+            assert result is indices
+    assert metadata_op.call_count == (1 if prepared_in_builder else 4)
+    assert select_op.call_count == 4
+    assert metadata_op.call_args.kwargs["head_dim"] == logical_dim
+    assert metadata_op.call_args.kwargs["quant_mode"] == 5
+    for call in metadata_op.call_args_list:
+        assert call.kwargs["topk"] == topk
+    for call in select_op.call_args_list:
+        q, k, w, q_scale, k_scale = call.args
+        assert q.shape == (tokens, heads, logical_dim // 2)
+        assert q.data_ptr() == query.data_ptr()
+        assert k is key and q_scale is query_scale and k_scale is key_scale
+        assert w.dtype == torch.float32
+        assert call.kwargs["quant_mode"] == 5
+        assert call.kwargs["topk"] == topk
+        torch.testing.assert_close(call.kwargs["cu_seqlens_q"], cumulative)
+        torch.testing.assert_close(call.kwargs["seqused_k"], lengths)
+        if prepared is not None:
+            assert call.kwargs["metadata"] is prepared.metadata
+            assert call.kwargs["cu_seqlens_q"] is prepared.query_start_loc
+
+
+@pytest.mark.parametrize("topk", [1024, 2048])
+def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
+    spec = SimpleNamespace(cache_sparse_li_c4=True, cache_sparse_li_c8=False, dtype=torch.uint8, head_size=64)
+    config = A5DeviceAdaptor.get_indexer_metadata_config(
+        spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
+    )
+    assert config == QLIMetadataConfig(32, 128, 5, topk=topk)

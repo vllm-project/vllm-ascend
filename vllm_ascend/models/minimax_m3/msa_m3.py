@@ -68,6 +68,10 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
@@ -239,6 +243,7 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
+        "int8",
         "fp8",
         "fp8_e4m3",
         "fp8_e5m2",
@@ -319,6 +324,12 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            spec = self.get_kv_cache_spec(vllm_config)
+            return FullAttentionManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         return AscendSFAIndexerCacheSpec(
             block_size=vllm_config.cache_config.block_size,
@@ -326,6 +337,8 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             head_size=self.head_dim,
             dtype=self.dtype,
             cache_dtype_str=self.kv_cache_dtype,
+            scale_dim=int(self.dtype == torch.int8),
+            scale_dtype=torch.float32 if self.dtype == torch.int8 else torch.int8,
         )
 
     def forward(self) -> None: ...
@@ -742,6 +755,7 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
+        "int8",
         "fp8",
         "fp8_e4m3",
         "fp8_e5m2",
@@ -905,6 +919,10 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 or (
                     kv_cache_spec.dtype == torch.float8_e4m3fn
                     and hardware_profile.supports(HardwareCapability.FP8_ATTENTION)
+                )
+                or (
+                    kv_cache_spec.dtype == torch.int8
+                    and hardware_profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
                 )
             )
             and vllm_config.model_config.dtype == torch.bfloat16
@@ -1120,6 +1138,10 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             HardwareCapability.FP8_ATTENTION
         ):
             raise TypeError("MiniMax-M3 FP8 sparse attention is not supported on this device")
+        if kv_cache_dtype == "int8" and not get_current_hardware_profile().supports(
+            HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION
+        ):
+            raise TypeError("MiniMax-M3 INT8 sparse attention requires CANN GBSA quantType=7 on Ascend A2/A3.")
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = scale
@@ -1159,6 +1181,14 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         q = query[:num_tokens].view(-1, self.num_heads, hd)
         out = output[:num_tokens].view(-1, self.num_heads, hd)
 
+        int8_scales = {}
+        if self.kv_cache_dtype == "int8":
+            int8_scales = {
+                "int8_k_scale": kv_cache[2].squeeze(-1),
+                "int8_v_scale": layer.int8_v_scale,
+                "int8_p_scale": layer.int8_p_scale,
+            }
+
         if main_md.num_decodes > 0:
             d = main_md.decode
             assert d is not None and decode_topk is not None
@@ -1192,6 +1222,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 cu_seqlens_q=d.cu_seqlens_q,
                 gbsa_metadata_cache=d.gbsa_metadata_cache,
                 indices_are_sorted=_USE_ASCENDC_INDEX_SCORE_DECODE or _TRITON_DECODE_SUPPORTS_SORTED_INDICES,
+                **int8_scales,
             )
 
         if main_md.num_prefills > 0:
@@ -1231,6 +1262,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     block_size=self.block_size,
                     total_kv_blocks=p.total_kv_blocks,
                     max_kv_blocks=p.max_kv_blocks,
+                    **int8_scales,
                 )
         return output
 

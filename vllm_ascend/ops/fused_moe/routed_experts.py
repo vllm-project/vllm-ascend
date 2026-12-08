@@ -28,7 +28,12 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import Un
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    bind_draft_moe_layer,
+    get_mrv2_draft_routing_config,
+    use_cann_megamoe,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
@@ -44,9 +49,16 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, _should_trans_nz, maybe_trans_nz
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
+    _should_trans_nz,
+    maybe_trans_nz,
+    transpose_expert_weight_last_two_dims,
+)
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -106,7 +118,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # reuse storage in the same place that chooses the expert weight format.
         for name in ("w13_weight", "w2_weight"):
             weight = getattr(layer, name)
-            transposed = self._maybe_pad_weight(weight.data).transpose(1, 2).contiguous()
+            transposed = transpose_expert_weight_last_two_dims(self._maybe_pad_weight(weight.data))
             if weight.shape != transposed.shape and (enable_fused_mc2 or _should_trans_nz(transposed)):
                 # NZ packing reads the NPU storage's base shape. Reusing the
                 # pre-transpose storage here would pack a rectangular matrix
@@ -424,10 +436,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
         if runner_type is None:
             logger.warning_once("The runner_type is not set when initializing the model config in the prefill stage")
-        else:
-            if vllm_config.model_config.runner_type == "draft":
-                draft_model_config = vllm_config.speculative_config.draft_model_config
-                draft_model_config.draft_moe_quant_type = self.quant_type
+        elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
+            draft_model_config = vllm_config.speculative_config.draft_model_config
+            draft_model_config.draft_moe_quant_type = self.quant_type
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:
@@ -483,6 +494,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     @property
     def ep_rank(self) -> int:
         return self.moe_config.ep_rank
+
+    def _map_global_expert_id_to_local_expert_id(self, expert_id: int) -> int:
+        static_slots = getattr(self, "_static_logical_to_local_slot", None)
+        if static_slots is not None:
+            if expert_id < self.moe_config.num_logical_experts:
+                return static_slots.get(expert_id, -1)
+            redundant = self.moe_config.num_experts - self.moe_config.num_logical_experts
+            return super()._map_global_expert_id_to_local_expert_id(expert_id + redundant)
+        return super()._map_global_expert_id_to_local_expert_id(expert_id)
 
     @property
     def quant_type(self) -> QuantType:
@@ -551,6 +571,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
     ):
+        routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
+        if routes and self.layer_name in routes:
+            with bind_draft_moe_layer(self.layer_name):
+                return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+        return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+
+    def _forward_with_preselected_comm(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, input_ids: torch.Tensor | None
+    ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
         # (compilation + capture), causing moe_layer_index to overflow.
@@ -569,12 +598,25 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
+        prepare_quant_type = self.quant_type
+        if (
+            prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and self.moe_config.pcp_size > 1
+            and not self.moe_config.is_sequence_parallel
+            and (
+                self.apply_router_weight_on_input
+                # Subclasses can override expert selection and read activation values.
+                or type(self.router) not in (AscendFusedTopKRouter, AscendGroupedTopKRouter)
+            )
+        ):
+            prepare_quant_type = QuantType.NONE
         prepare_output = moe_comm_method.prepare(
             hidden_states=hidden_states,
             router_logits=router_logits,
             # The SP model wrapper already shards and gathers the MoE sequence.
             replace_allreduce=self.moe_config.is_sequence_parallel,
-            quant_type=self.quant_type,
+            quant_type=prepare_quant_type,
         )
         hidden_states = prepare_output.hidden_states
         router_logits = prepare_output.router_logits

@@ -158,10 +158,11 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        # AscendStore's external coordinator retains the trailing EAGLE-block
-        # drop and prompt-token replay boundaries. It does not propagate the
-        # core lookahead length through its store/lookup masks.
-        return False
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        return extra_config.get("backend", "mooncake").lower() in {
+            "memcache",
+            "mooncake",
+        } and not extra_config.get("use_layerwise", False)
 
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
@@ -406,6 +407,14 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
+    def unregister_kv_caches(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.m_store.unregister_kv_caches()
+
+    def restore_kv_caches(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.m_store.restore_kv_caches()
+
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
         """Fence the previous save before this step can reuse KV blocks.
 
@@ -463,11 +472,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return
         assert self.connector_worker is not None
         worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
-        if layer_name in getattr(worker, "dflash_draft_layer_names", ()):
+        layer = worker._extract_physical_layer_index(layer_name)
+        if layer in getattr(worker, "dflash_draft_layer_indices", ()):
             return
         # PLE and attention can share one physical layer. Load its groups once,
         # then let each cache owner copy its own recurrent state before use.
-        layer = worker._extract_physical_layer_index(layer_name)
         if self._loaded_layer != layer:
             worker.wait_for_layer_load()
             self._loaded_layer = layer
@@ -508,7 +517,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return
         assert self.connector_worker is not None
         worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
-        if layer_name not in getattr(worker, "dflash_draft_layer_names", ()):
+        layer = worker._extract_physical_layer_index(layer_name)
+        if layer not in getattr(worker, "dflash_draft_layer_indices", ()):
             worker.save_kv_layer(self._get_connector_metadata())
 
     def has_pending_bulk_save(self) -> bool:
@@ -533,6 +543,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
         assert self.connector_worker is not None
         cast(KVPoolWorker, self.connector_worker).wait_for_save(self._get_connector_metadata())
+
+    def drain_queued_saves(self) -> None:
+        worker = self.connector_worker
+        drain = getattr(worker, "drain_queued_saves", None)
+        if drain is not None:
+            drain()
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """Get the finished recving and sending requests."""

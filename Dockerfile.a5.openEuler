@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261113161300-950-openeuler24.03-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-openeuler24.03-py3.12
 
 WORKDIR /workspace
 
@@ -25,6 +25,11 @@ SHELL ["/bin/bash", "-c"]
 RUN yum update -y && \
     yum install -y git vim wget curl protobuf protobuf-devel protobuf-compiler net-tools gcc gcc-c++ make cmake numactl numactl-devel libibverbs-devel hiredis-devel clang patch && \
     rm -rf /var/cache/yum/*
+
+# Install the native build prerequisites for the bundled DeepGEMM extension.
+COPY tools/deepgemm/install_build_deps.sh /tmp/install-deepgemm-build-deps.sh
+RUN bash /tmp/install-deepgemm-build-deps.sh && \
+    rm -f /tmp/install-deepgemm-build-deps.sh && yum clean all
 
 # Install modelscope (for fast download) and ray (for multinode)
 RUN python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.20.0' && \
@@ -92,16 +97,16 @@ RUN case "$(uname -m)" in \
 esac
 
 # ===== Install FLA =====
-ARG FLA_VERSION="26.10.0+feature"
+ARG FLA_VERSION="26.11.0.dev20261126"
 ARG FLA_PACKAGE="flash-linear-attention-npu-a5"
-ARG FLASH_ATTN_NPU_VERSION="0.5.1.post1"
+ARG FLASH_ATTN_NPU_VERSION="0.6.0"
 RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     # Install memfabric_hybrid kernels
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version A5 --install-for-all && \
     # Install flash-linear-attention-npu from the Ascend mirror
     python3 -m pip install --force-reinstall --no-deps \
-        "${FLA_PACKAGE}===${FLA_VERSION}" && \
+        "${FLA_PACKAGE}==${FLA_VERSION}" && \
     # Install flash-attention-npu from the Ascend mirror
     FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
         "flash-attn-npu==${FLASH_ATTN_NPU_VERSION}" && \
@@ -109,7 +114,21 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
     python3 -m pip cache purge
 
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    tilelang_packages=('tilelang==0.1.15' 'apache-tvm-ffi==0.1.12') && \
+    mkdir -p /opt/tilelang && \
+    python3 -m pip install --force-reinstall --no-deps --only-binary=:all: \
+        --index-url https://pypi.org/simple --report /opt/tilelang/manifest.json \
+        "${tilelang_packages[@]}" && \
+    python3 -m pip install "${tilelang_packages[@]}" \
+        "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
+        "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')" && \
+    python3 -m pip cache purge
+
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
+
+RUN --mount=type=bind,source=tools/image_versions,target=/run/vllm-image-versions \
+    python3 -B /run/vllm-image-versions/collect.py Dockerfile.a5.openEuler
 
 CMD ["/bin/bash"]

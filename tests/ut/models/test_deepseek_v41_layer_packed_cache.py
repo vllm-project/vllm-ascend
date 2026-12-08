@@ -10,9 +10,9 @@ from vllm.config import CacheConfig
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import CircularBufferSpec
 
+from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -23,8 +23,10 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_cache_specs,
+    group_layer_configs,
     make_cache_groups,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import LayerPackedKVBlockOps
 
 
@@ -59,9 +61,16 @@ def _cache_specs(layer_packed=False):
     return specs
 
 
+def _dummy_context_block_counts(config):
+    if vllm_version_is("0.34.0"):
+        return config.num_blocks
+    return config.num_blocks_per_group(config.num_blocks)
+
+
 def _dummy_context_batch(num_reqs):
     return NS(
         num_reqs=num_reqs,
+        num_reqs_after_padding=num_reqs,
         max_query_len=1,
         num_tokens=num_reqs,
         num_scheduled_tokens=np.ones(num_reqs, dtype=np.int32),
@@ -88,7 +97,7 @@ def test_layer_packed_views_and_capacity(draft_layers):
     page = 2 * (128 << 10)
     assert get_deepseek_v41_pool_bytes_per_block(groups) == page
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, 3 * page + page - 1)
+    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
     assert isinstance(cfg, LayerPackedKVCacheConfig)
     assert cfg.num_blocks == 3 and cfg.needs_kv_cache_zeroing
     assert len(cfg.page_owners) == 2
@@ -157,7 +166,7 @@ def test_small_packed_dummy_pool_separates_ring_writes_and_attention_reads(num_b
 
     groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks * (256 << 10))
+    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=num_blocks)
     (raw,), caches = allocate_cache_views(cfg)
     raw.fill_(1)
     batch = _dummy_context_batch(4)
@@ -180,7 +189,7 @@ def test_small_packed_dummy_pool_separates_ring_writes_and_attention_reads(num_b
     prepared, slots = runner.prepare_dummy_attn(batch, valid_state_slots=True)
     assert all(torch.count_nonzero(t) == 0 for gid, t in enumerate(prepared) if gid not in (1, 2))
     assert torch.all(slots == -1)
-    set_dummy_context(batch, provider, 256, num_blocks, 1024, prepared)
+    set_dummy_context(batch, provider, 256, _dummy_context_block_counts(cfg), 1024, prepared)
     for gid, ids in zip(provider.v41_shared_ring_groups, ring_ids):
         assert tables[gid][:, 0].tolist() == ids + [0] * (batch.num_reqs - len(ids))
         assert torch.all(tables[gid][:, 1:] == 0)
@@ -208,7 +217,7 @@ def test_shared_unpacked_dummy_context_preserves_ring_pages(bf16):
                 specs[name] = replace(spec, dtype=torch.bfloat16, head_size=512, scale_dtype=torch.int8)
     groups = make_cache_groups(group_cache_specs(specs))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, 7 * get_deepseek_v41_pool_bytes_per_block(groups))
+    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=7)
     (raw,), caches = allocate_cache_views(cfg)
     raw.fill_(1)
     tables = [torch.zeros((4, 3), dtype=torch.int32) for _ in groups]
@@ -221,7 +230,7 @@ def test_shared_unpacked_dummy_context_preserves_ring_pages(bf16):
         compilation_config=NS(static_forward_context={n: NS(kv_cache=v) for n, v in caches.items()}),
     )
     prepare_v41_dummy_ring_state(runner, 4)
-    set_dummy_context(_dummy_context_batch(4), provider, 256, 7, 1024)
+    set_dummy_context(_dummy_context_batch(4), provider, 256, _dummy_context_block_counts(cfg), 1024)
     assert tables[1][:, 0].tolist() == [3, 4, 5, 6]
     assert all(int(t.max()) < 3 for gid, t in enumerate(tables) if gid != 1)
     for name in groups[1].layer_names:
@@ -239,7 +248,7 @@ def test_layer_packed_ring_dummy_and_block_copy():
 
     groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, 9 * (256 << 10))
+    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=9)
     (raw,), caches = allocate_cache_views(cfg)
     layers = {n: NS(kv_cache=v) for n, v in caches.items()}
     tables = [torch.zeros((2, 1), dtype=torch.int32) for _ in groups]
@@ -283,7 +292,7 @@ def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks):
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
     groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
-    cfg = get_deepseek_v41_kv_cache_config(NS(cache_config=CacheConfig()), groups, num_blocks * (256 << 10))
+    cfg = get_deepseek_v41_kv_cache_config(NS(cache_config=CacheConfig()), groups, num_blocks=num_blocks)
     (raw,), caches = allocate_cache_views(cfg)
     raw.fill_(17)
     runner = object.__new__(NPUModelRunner)
@@ -310,7 +319,7 @@ def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks):
     tables, slots = runner.prepare_dummy_attn(batch, valid_state_slots=True)
     assert slots.shape == (len(groups), 4 * 6) and torch.all(slots == -1)
     assert slots.data_ptr() == pcp._gathered_kv_slot_mappings.data_ptr()
-    set_dummy_context(batch, runner.block_tables, 128, num_blocks, 1024, tables)
+    set_dummy_context(batch, runner.block_tables, 128, _dummy_context_block_counts(cfg), 1024, tables)
     ctx = pcp.build_attention_context(batch, tables, slots)
     assert ctx.global_slot_mappings.shape == (len(groups), 6)
     assert torch.all(ctx.global_slot_mappings == -1)
@@ -328,7 +337,7 @@ def test_four_pcp_replicas_restore_and_store_g64_in_their_packed_slots(monkeypat
     from vllm_ascend.attention.context_parallel import dsa_v41_cp
 
     groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
-    cfg = get_deepseek_v41_kv_cache_config(NS(cache_config=CacheConfig()), groups, 6 * (256 << 10))
+    cfg = get_deepseek_v41_kv_cache_config(NS(cache_config=CacheConfig()), groups, num_blocks=6)
     # Each PCP peer owns the front and back chunk of a prefill. Two physical
     # blocks in reverse order catch any accidental use of a local position.
     ranks = [[0, 7], [1, 6], [2, 5], [3, 4]]
@@ -475,14 +484,15 @@ def test_layer_packed_rank_planner(pcp, tp):
     )
     builder = AscendKVCacheConfigBuilder()
     page = 256 << 10
-    groups = builder.get_kv_cache_groups(runtime, specs)
+    layer_configs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = builder.get_kv_cache_groups(runtime, layer_configs)
     assert builder._get_pool_bytes_per_block(runtime, groups) == page
     budgets = [(256 + i) * page + 17 for i in range(8)]
     with patch(
         "vllm.platforms.current_platform.get_kv_cache_config_builder_cls",
         return_value="vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder",
     ):
-        ranks = kv_cache_planning.get_kv_cache_configs(runtime, [specs] * 8, budgets, groups)
+        ranks = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs] * 8, budgets, groups)
     assert len(ranks) == 8
     for rank in ranks:
         assert isinstance(rank, LayerPackedKVCacheConfig)
@@ -495,9 +505,13 @@ def test_all_groups_share_one_block_pool_and_reuse_prefix():
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request
 
-    groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
+    specs = _cache_specs(layer_packed=True)
+    if vllm_version_is("0.34.0"):
+        groups = make_cache_groups(group_cache_specs(specs))
+    else:
+        groups = group_layer_configs(make_layer_cache_configs(specs))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, 256 * (256 << 10))
+    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=256)
     mgr = KVCacheManager(
         kv_cache_utils.generate_scheduler_kv_cache_config([cfg]),
         1024,
