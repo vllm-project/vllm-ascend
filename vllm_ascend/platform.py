@@ -2498,6 +2498,7 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     if model_config is not None and model_config.architecture in (
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     ):
         if engram_config is not None:
             if getattr(engram_config, "disk_offload", False):
