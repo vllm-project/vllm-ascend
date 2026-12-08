@@ -21,6 +21,7 @@
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import _TL_RAND_MIN, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
@@ -32,7 +33,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_global_logsumexp as _compute_global_lse,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
-    _compute_local_logits_stats_kernel as _compute_block_stats_kernel,
+    _compute_local_logits_stats_kernel as _upstream_block_stats_kernel,
 )
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -46,7 +47,205 @@ from vllm_ascend.utils import vllm_version_is
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
+logger = init_logger(__name__)
+
 _ENTROPY_EPSILON = 1e-10
+
+
+# n_reqs/n_logits vary per step; their ==1/%16 specialization keys would
+# recompile this graph-external launch on shape changes.
+@triton.jit(do_not_specialize=["n_reqs", "n_logits", "total_logits"])
+def _pack_rejection_sample_metadata_kernel(
+    # [n_reqs + 1] -> [MAX_REQS + 1]
+    cu_src_ptr,
+    cu_dst_ptr,
+    # [n_reqs] -> [MAX_REQS]
+    idx_src_ptr,
+    idx_dst_ptr,
+    # [n_logits] -> [MAX_LOGITS]
+    exp_idx_src_ptr,
+    exp_idx_dst_ptr,
+    # [n_logits] -> [MAX_LOGITS]
+    elp_src_ptr,
+    elp_dst_ptr,
+    # [n_logits] -> [MAX_LOGITS]
+    pos_src_ptr,
+    pos_dst_ptr,
+    # [n_logits] -> [MAX_LOGITS + 1]
+    draft_sampled_src_ptr,
+    draft_sampled_dst_ptr,
+    # [MAX_REQS] -> [MAX_REQS]
+    temp_src_ptr,
+    temp_dst_ptr,
+    # [MAX_REQS] -> [MAX_REQS]
+    seed_src_ptr,
+    seed_dst_ptr,
+    n_reqs,
+    n_logits,
+    total_logits,
+    MAX_REQS: tl.constexpr,
+    MAX_LOGITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Copy the small rejection-sampling inputs into the static buffers.
+
+    One launch replaces eight ``copy_``/``fill_`` dispatches. Each program
+    handles one segment; lanes past the live region receive the padding
+    value that turns padded requests into no-ops for the captured kernels.
+    """
+    seg = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK)
+    # Each segment keeps a dedicated result variable: variables assigned in
+    # every branch of an if/elif chain must share one type, and the segments
+    # mix int32/int64/fp32.
+    if seg == 0:
+        # Padded requests repeat the total, so cu_num_logits[r] ==
+        # cu_num_logits[r + 1] and their token loops never execute.
+        cu_vals = tl.load(cu_src_ptr + lanes, mask=lanes <= n_reqs, other=total_logits)
+        tl.store(cu_dst_ptr + lanes, cu_vals, mask=lanes < MAX_REQS + 1)
+    elif seg == 1:
+        idx_vals = tl.load(idx_src_ptr + lanes, mask=lanes < n_reqs, other=0)
+        tl.store(idx_dst_ptr + lanes, idx_vals, mask=lanes < MAX_REQS)
+    elif seg == 2:
+        exp_idx_vals = tl.load(exp_idx_src_ptr + lanes, mask=lanes < n_logits, other=0)
+        tl.store(exp_idx_dst_ptr + lanes, exp_idx_vals, mask=lanes < MAX_LOGITS)
+    elif seg == 3:
+        # A row is skipped by the stats kernel when the next row starts a new
+        # request. Zeroing the padded tail makes every padded row, and the
+        # live row that closes the range, take that early return.
+        elp_vals = tl.load(elp_src_ptr + lanes, mask=lanes < n_logits, other=0)
+        tl.store(elp_dst_ptr + lanes, elp_vals, mask=lanes < MAX_LOGITS)
+    elif seg == 4:
+        pos_vals = tl.load(pos_src_ptr + lanes, mask=lanes < n_logits, other=0)
+        tl.store(pos_dst_ptr + lanes, pos_vals, mask=lanes < MAX_LOGITS)
+    elif seg == 5:
+        # One extra slot: the resample path reads draft_sampled[row + 1] for
+        # the last live row, which falls outside the live width.
+        ds_vals = tl.load(draft_sampled_src_ptr + lanes, mask=lanes < n_logits, other=0)
+        tl.store(draft_sampled_dst_ptr + lanes, ds_vals, mask=lanes < MAX_LOGITS + 1)
+    elif seg == 6:
+        temp_vals = tl.load(temp_src_ptr + lanes, mask=lanes < MAX_REQS, other=0.0)
+        tl.store(temp_dst_ptr + lanes, temp_vals, mask=lanes < MAX_REQS)
+    else:
+        seed_vals = tl.load(seed_src_ptr + lanes, mask=lanes < MAX_REQS, other=0)
+        tl.store(seed_dst_ptr + lanes, seed_vals, mask=lanes < MAX_REQS)
+
+
+# num_logits is the live batch's total logits-row count, which varies per
+# step; keeping it a runtime scalar avoids recompiling the wrapper for every
+# batch shape. The vocabulary geometry stays constexpr: it is fixed for a
+# given model, so triton-ascend resolves the launch-time tiling at compile
+# time instead of per launch. The two variants mirror the upstream kernel
+# signature, which gains a draft-width argument off the 0.34.0 path.
+if vllm_version_is("0.34.0"):
+
+    @triton.jit(do_not_specialize=["num_logits"])
+    def _compute_block_stats_kernel(
+        target_local_argmax_ptr,
+        target_local_argmax_stride,
+        target_local_max_ptr,
+        target_local_max_stride,
+        target_local_sumexp_ptr,
+        target_local_sumexp_stride,
+        draft_local_max_ptr,
+        draft_local_max_stride,
+        draft_local_sumexp_ptr,
+        draft_local_sumexp_stride,
+        target_logits_ptr,
+        target_logits_stride,
+        draft_logits_ptr,
+        draft_logits_stride_0,
+        draft_logits_stride_1,
+        draft_logits_row_mapping_ptr,
+        expanded_idx_mapping_ptr,
+        expanded_local_pos_ptr,
+        temp_ptr,
+        vocab_size: tl.constexpr,
+        num_logits,
+        BLOCK_SIZE: tl.constexpr,
+        HAS_DRAFT_LOGITS: tl.constexpr,
+    ):
+        _upstream_block_stats_kernel(
+            target_local_argmax_ptr,
+            target_local_argmax_stride,
+            target_local_max_ptr,
+            target_local_max_stride,
+            target_local_sumexp_ptr,
+            target_local_sumexp_stride,
+            draft_local_max_ptr,
+            draft_local_max_stride,
+            draft_local_sumexp_ptr,
+            draft_local_sumexp_stride,
+            target_logits_ptr,
+            target_logits_stride,
+            draft_logits_ptr,
+            draft_logits_stride_0,
+            draft_logits_stride_1,
+            draft_logits_row_mapping_ptr,
+            expanded_idx_mapping_ptr,
+            expanded_local_pos_ptr,
+            temp_ptr,
+            vocab_size,
+            num_logits,
+            BLOCK_SIZE=BLOCK_SIZE,
+            HAS_DRAFT_LOGITS=HAS_DRAFT_LOGITS,
+        )
+
+else:
+
+    @triton.jit(do_not_specialize=["num_logits"])
+    def _compute_block_stats_kernel(
+        target_local_argmax_ptr,
+        target_local_argmax_stride,
+        target_local_max_ptr,
+        target_local_max_stride,
+        target_local_sumexp_ptr,
+        target_local_sumexp_stride,
+        draft_local_max_ptr,
+        draft_local_max_stride,
+        draft_local_sumexp_ptr,
+        draft_local_sumexp_stride,
+        target_logits_ptr,
+        target_logits_stride,
+        draft_logits_ptr,
+        draft_logits_stride_0,
+        draft_logits_stride_1,
+        draft_vocab_size,
+        draft_logits_row_mapping_ptr,
+        expanded_idx_mapping_ptr,
+        expanded_local_pos_ptr,
+        temp_ptr,
+        vocab_size: tl.constexpr,
+        num_logits,
+        BLOCK_SIZE: tl.constexpr,
+        HAS_DRAFT_LOGITS: tl.constexpr,
+    ):
+        _upstream_block_stats_kernel(
+            target_local_argmax_ptr,
+            target_local_argmax_stride,
+            target_local_max_ptr,
+            target_local_max_stride,
+            target_local_sumexp_ptr,
+            target_local_sumexp_stride,
+            draft_local_max_ptr,
+            draft_local_max_stride,
+            draft_local_sumexp_ptr,
+            draft_local_sumexp_stride,
+            target_logits_ptr,
+            target_logits_stride,
+            draft_logits_ptr,
+            draft_logits_stride_0,
+            draft_logits_stride_1,
+            draft_vocab_size,
+            draft_logits_row_mapping_ptr,
+            expanded_idx_mapping_ptr,
+            expanded_local_pos_ptr,
+            temp_ptr,
+            vocab_size,
+            num_logits,
+            BLOCK_SIZE=BLOCK_SIZE,
+            HAS_DRAFT_LOGITS=HAS_DRAFT_LOGITS,
+        )
 
 
 @triton.jit
@@ -103,7 +302,9 @@ def _probabilistic_rejection_kernel(
     local_residual_mass_stride,
     # [num_logits, num_blocks], same layout as target_local_sumexp
     entropy_partials_ptr,
-    vocab_num_blocks,
+    # Vocabulary geometry is fixed for a given model: constexpr so that the
+    # tiling is resolved at compile time instead of per launch.
+    vocab_num_blocks: tl.constexpr,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
@@ -310,7 +511,7 @@ def _probabilistic_rejection_kernel(
     tl.store(draft_rejected_logsumexp_ptr + req_idx, draft_lse)
 
 
-def rejection_sample(
+def _rejection_sample_impl(
     # [num_logits, V]
     target_logits: torch.Tensor,
     # [max_num_reqs, num_speculative_steps, V] raw tensor, or the
@@ -359,6 +560,9 @@ def rejection_sample(
     use_entropy_verify: bool | None = None,
     posterior_threshold: float = 0.95,
     posterior_alpha: float = 0.4,
+    # Optional output buffers for the ACL-graph path; allocated when None.
+    sampled: torch.Tensor | None = None,
+    num_sampled: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Upstream passes logits after applying sampling parameters. Resolve the
     # worker configuration here to keep its sampler and chunking flow unchanged.
@@ -558,9 +762,12 @@ def rejection_sample(
         local_residual_mass = None
 
     # Sample up until the first rejected/bonus token, and store
-    # the step.
-    sampled = draft_sampled.new_empty(num_reqs, num_speculative_steps + 1, dtype=torch.int64)
-    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+    # the step. The optional output buffers let the ACL-graph path capture
+    # against fixed addresses; they are honored only when supplied.
+    if sampled is None:
+        sampled = draft_sampled.new_empty(num_reqs, num_speculative_steps + 1, dtype=torch.int64)
+    if num_sampled is None:
+        num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
     target_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
     draft_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
     _probabilistic_rejection_kernel[(num_reqs,)](
@@ -625,3 +832,489 @@ def rejection_sample(
         use_block_verification=use_block_verification,
     )
     return sampled, num_sampled
+
+
+class _RejectionSamplerAclGraph:
+    """Captures the four plain-path rejection sampling kernels into one ACL
+    graph and replays it once per decode step.
+
+    Per step the host side is reduced to two large copies (target/draft
+    logits into static buffers), one metadata-pack launch and a single graph
+    replay, replacing four ~200us kernel dispatches. The static buffers are
+    allocated once at capture time; padded requests become no-ops inside the
+    graph (their ``cu_num_logits`` rows repeat the total, so every loop over
+    their tokens executes zero iterations and their outputs are dropped by
+    the caller).
+
+    Safety contract:
+    - The graph only captures the plain probabilistic path (no FP64, block
+      verification, synthetic rates, sharded draft, watermarking, FLy or
+      entropy verify); every other mode is routed to the eager
+      implementation by the dispatch below.
+    - Each call returns private copies of the static outputs, so a later
+      replay (including a second verification chunk within the same step)
+      cannot overwrite results the caller still holds.
+    - Capture failures (including stream/resource errors) permanently
+      disable the graph, release the static buffers, and fall back to eager
+      sampling.
+    """
+
+    def __init__(self) -> None:
+        self._graph = None
+        self._disabled = False
+        self._device = None
+        self._max_reqs = 0
+        self._max_logits = 0
+        self._num_speculative_steps = 0
+        self._has_draft = False
+        self._vocab = 0
+        self._target_dtype = None
+        self._draft_shape = None
+        self._pack_block = 0
+        self._cu_buf = None
+        self._idx_buf = None
+        self._exp_idx_buf = None
+        self._elp_buf = None
+        self._pos_buf = None
+        self._ds_buf = None
+        self._temp_buf = None
+        self._seed_buf = None
+        self._target_buf = None
+        self._draft_buf = None
+        self._sampled_buf = None
+        self._num_sampled_buf = None
+
+    @staticmethod
+    def _is_stream_capturing() -> bool:
+        try:
+            return bool(torch.npu.is_current_stream_capturing())
+        except AttributeError:
+            return False
+        except Exception:
+            return False
+
+    def can_use(
+        self,
+        target_logits: torch.Tensor,
+        draft_logits,
+        cu_num_logits: torch.Tensor,
+        temperature: torch.Tensor,
+        seed: torch.Tensor,
+        num_speculative_steps: int,
+    ) -> bool:
+        if self._disabled:
+            return False
+        if self._is_stream_capturing():
+            return False
+        num_reqs = cu_num_logits.shape[0] - 1
+        if num_reqs < 1:
+            return False
+        has_draft = draft_logits is not None
+        if self._graph is not None:
+            return (
+                num_speculative_steps == self._num_speculative_steps
+                and has_draft == self._has_draft
+                and target_logits.device == self._device
+                and target_logits.dtype == self._target_dtype
+                and target_logits.shape[-1] == self._vocab
+                and num_reqs <= self._max_reqs
+                and target_logits.shape[0] <= self._max_logits
+                and temperature.shape[0] == self._max_reqs
+                and seed.shape[0] == self._max_reqs
+                and (not has_draft or tuple(draft_logits.shape) == self._draft_shape)
+            )
+        # Not captured yet: check capture feasibility.
+        return target_logits.device.type == "npu" and temperature.shape[0] == seed.shape[0]
+
+    def _fill_static_inputs(
+        self,
+        target_logits: torch.Tensor,
+        draft_logits,
+        draft_sampled: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        pos: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+        temperature: torch.Tensor,
+        seed: torch.Tensor,
+    ) -> None:
+        n_reqs = cu_num_logits.shape[0] - 1
+        n_logits = target_logits.shape[0]
+        self._target_buf[:n_logits].copy_(target_logits, non_blocking=True)
+        if self._has_draft:
+            self._draft_buf.copy_(draft_logits, non_blocking=True)
+        _pack_rejection_sample_metadata_kernel[(8,)](
+            cu_num_logits,
+            self._cu_buf,
+            idx_mapping,
+            self._idx_buf,
+            expanded_idx_mapping,
+            self._exp_idx_buf,
+            expanded_local_pos,
+            self._elp_buf,
+            pos,
+            self._pos_buf,
+            draft_sampled,
+            self._ds_buf,
+            temperature,
+            self._temp_buf,
+            seed,
+            self._seed_buf,
+            n_reqs,
+            n_logits,
+            n_logits,
+            MAX_REQS=self._max_reqs,
+            MAX_LOGITS=self._max_logits,
+            BLOCK=self._pack_block,
+        )
+
+    def _capture(
+        self,
+        target_logits: torch.Tensor,
+        draft_logits,
+        draft_sampled: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        pos: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+        temperature: torch.Tensor,
+        seed: torch.Tensor,
+        num_speculative_steps: int,
+    ) -> bool:
+        try:
+            device = target_logits.device
+            max_reqs = temperature.shape[0]
+            max_logits = max_reqs * (num_speculative_steps + 1)
+            vocab = target_logits.shape[-1]
+            has_draft = draft_logits is not None
+            self._device = device
+            self._max_reqs = max_reqs
+            self._max_logits = max_logits
+            self._num_speculative_steps = num_speculative_steps
+            self._has_draft = has_draft
+            self._vocab = vocab
+            self._target_dtype = target_logits.dtype
+            self._draft_shape = tuple(draft_logits.shape) if has_draft else None
+            self._pack_block = triton.next_power_of_2(max(max_logits + 1, max_reqs + 1))
+
+            def zeros(shape, dtype):
+                return torch.zeros(shape, dtype=dtype, device=device)
+
+            # Padded requests only exist when num_reqs < max_reqs, which
+            # bounds n_logits <= (max_reqs - 1) * (num_speculative_steps + 1)
+            # < max_logits. Their reads at row n_logits (resample/insert) and
+            # index n_logits + 1 (draft_sampled) therefore stay inside these
+            # buffers; when n_logits == max_logits every request is live and
+            # no padded lane runs.
+            self._cu_buf = zeros((max_reqs + 1,), cu_num_logits.dtype)
+            self._idx_buf = zeros((max_reqs,), idx_mapping.dtype)
+            self._exp_idx_buf = zeros((max_logits,), expanded_idx_mapping.dtype)
+            self._elp_buf = zeros((max_logits,), expanded_local_pos.dtype)
+            self._pos_buf = zeros((max_logits,), pos.dtype)
+            self._ds_buf = zeros((max_logits + 1,), draft_sampled.dtype)
+            self._temp_buf = zeros((max_reqs,), temperature.dtype)
+            self._seed_buf = zeros((max_reqs,), seed.dtype)
+            self._target_buf = zeros((max_logits, vocab), target_logits.dtype)
+            if has_draft:
+                self._draft_buf = zeros(draft_logits.shape, draft_logits.dtype)
+            self._sampled_buf = zeros((max_reqs, num_speculative_steps + 1), torch.int64)
+            self._num_sampled_buf = zeros((max_reqs,), torch.int32)
+
+            static_args = (
+                self._target_buf,
+                self._draft_buf,
+                self._ds_buf,
+                self._cu_buf,
+                self._pos_buf,
+                self._idx_buf,
+                self._exp_idx_buf,
+                self._elp_buf,
+                self._temp_buf,
+                self._seed_buf,
+                num_speculative_steps,
+            )
+
+            def launch() -> None:
+                _rejection_sample_impl(
+                    *static_args,
+                    synthetic_conditional_rates=None,
+                    use_fp64=False,
+                    use_block_verification=False,
+                    use_entropy_verify=False,
+                    sampled=self._sampled_buf,
+                    num_sampled=self._num_sampled_buf,
+                )
+
+            # Warm up with the live batch: fills the static buffers and lets
+            # the four kernels compile with their final launch keys before
+            # recording.
+            self._fill_static_inputs(
+                target_logits,
+                draft_logits,
+                draft_sampled,
+                cu_num_logits,
+                pos,
+                idx_mapping,
+                expanded_idx_mapping,
+                expanded_local_pos,
+                temperature,
+                seed,
+            )
+            launch()
+            torch.npu.synchronize()
+            self._graph = torch.npu.NPUGraph()
+            with torch.npu.graph(self._graph):
+                # Recorded, not executed; the buffers keep the warm-up
+                # results, which the capturing step returns.
+                launch()
+            logger.info(
+                "Captured rejection sampler ACL graph (num_reqs=%d, num_logits=%d, vocab=%d, draft_logits=%s)",
+                max_reqs,
+                max_logits,
+                vocab,
+                has_draft,
+            )
+            return True
+        except Exception as e:
+            logger.warning(
+                "[vllm-ascend] [worker] - Rejection sampler ACL graph capture "
+                "failed; using eager rejection sampling: %s",
+                e,
+            )
+            self._disabled = True
+            self._graph = None
+            # Release the large static buffers: the capture failed
+            # permanently and nothing else references them.
+            self._cu_buf = None
+            self._idx_buf = None
+            self._exp_idx_buf = None
+            self._elp_buf = None
+            self._pos_buf = None
+            self._ds_buf = None
+            self._temp_buf = None
+            self._seed_buf = None
+            self._target_buf = None
+            self._draft_buf = None
+            self._sampled_buf = None
+            self._num_sampled_buf = None
+            return False
+
+    def run(
+        self,
+        target_logits: torch.Tensor,
+        draft_logits,
+        draft_sampled: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        pos: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+        temperature: torch.Tensor,
+        seed: torch.Tensor,
+        num_speculative_steps: int,
+    ):
+        if self._graph is None:
+            if not self._capture(
+                target_logits,
+                draft_logits,
+                draft_sampled,
+                cu_num_logits,
+                pos,
+                idx_mapping,
+                expanded_idx_mapping,
+                expanded_local_pos,
+                temperature,
+                seed,
+                num_speculative_steps,
+            ):
+                # Capture failed: serve this step eagerly with the live tensors.
+                # The graph only engages when entropy verify is off, so pin it
+                # here instead of re-reading the worker configuration.
+                return _rejection_sample_impl(
+                    target_logits,
+                    draft_logits,
+                    draft_sampled,
+                    cu_num_logits,
+                    pos,
+                    idx_mapping,
+                    expanded_idx_mapping,
+                    expanded_local_pos,
+                    temperature,
+                    seed,
+                    num_speculative_steps,
+                    use_entropy_verify=False,
+                )
+            # Capture succeeded: the warm-up run inside _capture already
+            # produced this step's outputs into the static buffers. Return
+            # private copies so chunked verification (multiple replays per
+            # step) and the caller's deferred consumers never observe a
+            # later replay overwriting them.
+            num_reqs = cu_num_logits.shape[0] - 1
+            return self._sampled_buf[:num_reqs].clone(), self._num_sampled_buf[:num_reqs].clone()
+        # Existing graph: unconditionally refresh the static inputs and replay.
+        self._fill_static_inputs(
+            target_logits,
+            draft_logits,
+            draft_sampled,
+            cu_num_logits,
+            pos,
+            idx_mapping,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            temperature,
+            seed,
+        )
+        self._graph.replay()
+        num_reqs = cu_num_logits.shape[0] - 1
+        return self._sampled_buf[:num_reqs].clone(), self._num_sampled_buf[:num_reqs].clone()
+
+
+_SAMPLER_ACLGRAPH = _RejectionSamplerAclGraph()
+
+
+def rejection_sample(
+    # [num_logits, V]
+    target_logits: torch.Tensor,
+    # [max_num_reqs, num_speculative_steps, V] raw tensor, or the
+    # upstream DraftLogitsCache object.
+    draft_logits_cache: "torch.Tensor | DraftLogitsCache | None",
+    # [num_logits]
+    draft_sampled: torch.Tensor,
+    # [num_reqs + 1]
+    cu_num_logits: torch.Tensor,
+    # [num_logits]
+    pos: torch.Tensor,
+    # [num_reqs]
+    idx_mapping: torch.Tensor,
+    # [num_logits]
+    expanded_idx_mapping: torch.Tensor,
+    # [num_logits]
+    expanded_local_pos: torch.Tensor,
+    # [max_num_reqs]
+    temperature: torch.Tensor,
+    # [max_num_reqs]
+    seed: torch.Tensor,
+    num_speculative_steps: int,
+    # [num_speculative_steps]
+    synthetic_conditional_rates: torch.Tensor | None = None,
+    use_fp64: bool = False,
+    use_block_verification: bool = False,
+    # vLLM main (#59554) forwards these watermarking kwargs when a watermark
+    # key is configured; the NPU kernels do not implement watermarking.
+    contexts: torch.Tensor | None = None,
+    watermarking: torch.Tensor | None = None,
+    watermarking_skip_mask: torch.Tensor | None = None,
+    watermark_key: int | None = None,
+    # vLLM main (#53987) added FLy, an ROCm-only entropy-gated verification
+    # mode. Accept the kwargs so the shared call site keeps working, but reject
+    # the mode itself.
+    fly_window_size: int = 0,
+    fly_entropy_threshold: float = 0.3,
+    fly_entropy_top_k: int = 3,
+    # vLLM #65100 hints that masked vocab blocks may be skipped. The NPU
+    # resampler keeps its full residual scan, which preserves the same result.
+    skip_masked_vocab_blocks: bool = False,
+    # NPU-only entropy-verify knobs (#19460), kept in the tail so a
+    # keyword-only ``[grid]`` relaunch would still bind every upstream
+    # argument to its positional slot; plain calls bind by name and do
+    # not care about position.
+    use_entropy_verify: bool | None = None,
+    posterior_threshold: float = 0.95,
+    posterior_alpha: float = 0.4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if use_entropy_verify is None:
+        # Resolve the same way the eager implementation does, so the graph is
+        # only engaged when entropy verify is provably off.
+        config = get_ascend_config().rejection_sampler_config
+        use_entropy_verify = config.enable_entropy_verify
+        posterior_threshold = config.posterior_threshold
+        posterior_alpha = config.posterior_alpha
+    # Unwrap an unsharded DraftLogitsCache so the standard MRV2 flow (which
+    # passes the cache object) can engage the graph; a sharded cache keeps
+    # the eager implementation, which rejects it.
+    sharded_draft = (
+        draft_logits_cache is not None
+        and not isinstance(draft_logits_cache, torch.Tensor)
+        and draft_logits_cache.row_mapping is not None
+    )
+    if (
+        use_entropy_verify
+        or use_fp64
+        or use_block_verification
+        or synthetic_conditional_rates is not None
+        or fly_window_size > 0
+        or contexts is not None
+        or watermarking is not None
+        or watermarking_skip_mask is not None
+        or watermark_key is not None
+        or sharded_draft
+    ):
+        # Non-plain modes keep the eager implementation (which rejects the
+        # unsupported ones); they never reach the captured graph.
+        return _rejection_sample_impl(
+            target_logits,
+            draft_logits_cache,
+            draft_sampled,
+            cu_num_logits,
+            pos,
+            idx_mapping,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            temperature,
+            seed,
+            num_speculative_steps,
+            synthetic_conditional_rates,
+            use_fp64,
+            use_block_verification,
+            contexts=contexts,
+            watermarking=watermarking,
+            watermarking_skip_mask=watermarking_skip_mask,
+            watermark_key=watermark_key,
+            fly_window_size=fly_window_size,
+            fly_entropy_threshold=fly_entropy_threshold,
+            fly_entropy_top_k=fly_entropy_top_k,
+            skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+            use_entropy_verify=use_entropy_verify,
+            posterior_threshold=posterior_threshold,
+            posterior_alpha=posterior_alpha,
+        )
+    draft_logits = (
+        draft_logits_cache.values
+        if draft_logits_cache is not None and not isinstance(draft_logits_cache, torch.Tensor)
+        else draft_logits_cache
+    )
+    if _SAMPLER_ACLGRAPH.can_use(
+        target_logits, draft_logits, cu_num_logits, temperature, seed, num_speculative_steps
+    ):
+        return _SAMPLER_ACLGRAPH.run(
+            target_logits,
+            draft_logits,
+            draft_sampled,
+            cu_num_logits,
+            pos,
+            idx_mapping,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            temperature,
+            seed,
+            num_speculative_steps,
+        )
+    return _rejection_sample_impl(
+        target_logits,
+        draft_logits,
+        draft_sampled,
+        cu_num_logits,
+        pos,
+        idx_mapping,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        temperature,
+        seed,
+        num_speculative_steps,
+        synthetic_conditional_rates,
+        use_fp64,
+        use_block_verification,
+        use_entropy_verify=False,
+    )
