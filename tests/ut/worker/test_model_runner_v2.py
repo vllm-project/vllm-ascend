@@ -525,6 +525,41 @@ def test_execute_model_skips_dp_coordination_when_safe():
     mock_execute_model.assert_called_once()
 
 
+def test_execute_model_relays_received_aux_without_aliasing_persistent_inputs(monkeypatch, stub_dp_skip_gate):
+    """A later batch must not overwrite upstream aux awaiting PP transmission."""
+    runner = _make_runner()
+    keys = ("upstream_aux_0", "upstream_aux_1")
+    runner.pp_handler = SimpleNamespace(upstream_aux_keys=keys)
+    runner.intermediate_tensors = IntermediateTensors({key: torch.zeros(4, 3) for key in keys})
+    monkeypatch.setattr(runner, "_maybe_send_draft_kv", Mock())
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=2, num_scheduled_tokens={})
+    forwarded = []
+
+    def forward(self, scheduled, intermediate_tensors, **kwargs):
+        for key in keys:
+            self.intermediate_tensors[key][:2].copy_(intermediate_tensors[key])
+        return IntermediateTensors(
+            {**{key: self.intermediate_tensors[key][:2] for key in keys}, "local_aux": local_aux}
+        )
+
+    monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
+    for batch in (1, 2):
+        received = IntermediateTensors(
+            {key: torch.full((2, 3), float(batch + index)) for index, key in enumerate(keys)}
+        )
+        local_aux = torch.full((2, 3), 10.0 + batch)
+        output = runner.execute_model(scheduler_output, intermediate_tensors=received)
+        assert output["local_aux"] is local_aux
+        for key in keys:
+            assert output[key].shape == (2, 3)
+            assert output[key].data_ptr() == received[key].data_ptr()
+            assert output[key].data_ptr() != runner.intermediate_tensors[key].data_ptr()
+        forwarded.append(output)
+
+    for index, key in enumerate(keys):
+        torch.testing.assert_close(forwarded[0][key], torch.full((2, 3), float(1 + index)))
+
+
 def test_full_decode_only_keeps_graph_descriptor_request_count():
     runner = _make_runner()
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
