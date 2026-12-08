@@ -820,15 +820,20 @@ at::Tensor dcp_pack_output_lse(
     const uint64_t sum_st = static_cast<uint64_t>(sum_t.stride(0));
     const uint64_t sum_sh = static_cast<uint64_t>(sum_t.stride(1));
 
+    // Keep tensor destruction on the submitting thread. The queue callback only launches the kernel.
+    void *output_ptr = partial_output.data_ptr();
+    void *lse_ptr = softmax_lse.data_ptr();
+    void *sum_ptr = sum_t.data_ptr();
+    void *send_ptr = send.data_ptr();
+    void *mask_ptr = has_mask ? mask_t.data_ptr() : send_ptr;
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("dcp_pack_output_lse");
-    cmd.SetCustomHandler([partial_output, softmax_lse, sum_t, mask_t, send, stream, num_tokens, num_heads, head_dim,
-                          out_st, out_sh, lse_st, lse_sh, sum_st, sum_sh, from_stats, has_mask]() -> int {
+    cmd.SetCustomHandler([output_ptr, lse_ptr, sum_ptr, mask_ptr, send_ptr, stream, num_tokens, num_heads,
+                          head_dim, out_st, out_sh, lse_st, lse_sh, sum_st, sum_sh, from_stats, has_mask]() -> int {
         uint32_t aiv = get_dcp_pack_output_lse_core_num(ACL_DEVICE_INFO_VECTOR_CORE_NUM, 48u);
-        void *mask_ptr = has_mask ? mask_t.data_ptr() : send.data_ptr();
         dcp_pack_output_lse_bf16_impl(
-            stream, partial_output.data_ptr(), softmax_lse.data_ptr(), sum_t.data_ptr(), mask_ptr, send.data_ptr(),
+            stream, output_ptr, lse_ptr, sum_ptr, mask_ptr, send_ptr,
             static_cast<uint32_t>(num_tokens), static_cast<uint32_t>(num_heads), static_cast<uint32_t>(head_dim),
             out_st, out_sh, lse_st, lse_sh, sum_st, sum_sh, from_stats, has_mask, aiv);
         return 0;
