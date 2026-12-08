@@ -369,6 +369,14 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 We can run the following scripts to launch a server on the prefiller/decoder node, respectively. Please note that each P/D node will occupy ports ranging from kv_port to kv_port + num_chips to initialize socket listeners. To avoid any issues, port conflicts should be prevented.
 
+### Hybrid connector receive failures
+
+If a `MooncakeHybridConnector` KV read or cache reformat fails, the decode
+worker reports the affected request ID after its outstanding local receive
+tasks finish. The scheduler then applies `kv_load_failure_policy` from
+`--kv-transfer-config`. With `fail`, it terminates the affected request.
+With `recompute`, it schedules local recomputation of the missing KV.
+
 ### QoS Configuration
 
 Set `qos_priority` in the transfer initiator's `kv_connector_extra_config`.

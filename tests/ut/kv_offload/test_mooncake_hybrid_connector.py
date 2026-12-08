@@ -66,17 +66,11 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         return thread
 
     def test_group_transfer_and_completion(self):
-        thread = self._make_thread()
-        self.addCleanup(thread.executor.shutdown, wait=True)
-        thread.use_hybrid = True
+        thread, connector = self._make_receive_worker()
         thread.tp_rank = 0
         thread._prefill_pp_size = 1
         thread.hma_group_size = 2
         thread.kv_cache_specs = [MagicMock(), MagicMock(spec=MambaSpec)]
-        thread.task_tracker = KVCacheTaskTracker()
-        thread.request_queue = queue.Queue()
-        thread.proc_not_transfer_request = {}
-        thread.proc_not_transfer_request_lock = threading.Lock()
         thread.side_channel_port = thread.local_handshake_port = 32000
         thread.local_engine_id = "decode"
         thread.remote_metadata_lock = threading.Lock()
@@ -90,7 +84,6 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.block_len_per_addr = [16, 8, 32]
         thread.block_stride_per_addr = [32, 16, 64]
         thread.engine = MagicMock()
-        thread._send_done_recv_signal = MagicMock()
 
         for outcome in ("success", "empty", "failure"):
             with self.subTest(outcome=outcome):
@@ -129,8 +122,12 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                         [32, 16, 32],
                     )
                 thread._send_done_recv_signal.assert_called_once_with(remote_request_id, "192.0.2.1", 31002, {})
-                self.assertEqual(thread.get_and_clear_finished_requests(), {request_id})
-                self.assertEqual(thread.get_and_clear_finished_requests(), set())
+                result = connector.get_transfer_results(set())
+                self.assertEqual(result.finished_recving, {request_id})
+                self.assertEqual(result.failed_recving, {request_id} if outcome == "failure" else set())
+                drained = connector.get_transfer_results(set())
+                self.assertFalse(drained.finished_recving)
+                self.assertFalse(drained.failed_recving)
                 self.assertFalse(thread.task_tracker.reqs_to_process)
                 self.assertFalse(thread.request_task_counts)
                 self.assertFalse(thread.finished_request_markers)
