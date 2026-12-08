@@ -1058,6 +1058,19 @@ at::Tensor npu_hc_post_meta(
     return outputs;
 }
 
+void npu_hc_post_out_meta(
+    const at::Tensor& x,
+    const at::Tensor& residual,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor& out)
+{
+    TORCH_CHECK(out.device() == x.device(), "out must be on the input device");
+    TORCH_CHECK(out.sym_sizes().equals(residual.sym_sizes()) && out.scalar_type() == residual.scalar_type(),
+                "out must have the same shape and dtype as residual");
+    TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> construct_hc_pre_output_tensor(const at::Tensor& x, int64_t hc_mult)
 {
     auto xDims = x.dim();
@@ -1865,8 +1878,15 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_sparse_attn_sharedkv", &vllm_ascend::meta::npu_sparse_attn_sharedkv_meta);
     ops.impl("npu_sparse_attn_sharedkv_metadata", &vllm_ascend::meta::npu_sparse_attn_sharedkv_metadata_meta);
     ops.impl("npu_hc_post", &vllm_ascend::meta::npu_hc_post_meta);
+    ops.impl("npu_hc_post.out", &vllm_ascend::meta::npu_hc_post_out_meta);
     ops.impl("npu_hc_pre_v2", &vllm_ascend::meta::npu_hc_pre_meta);
     ops.impl("npu_hc_pre_v3", &vllm_ascend::meta::npu_hc_pre_v3_meta);
+    ops.impl(
+        "npu_hc_pre_v3.out",
+        [](const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+           const c10::optional<at::Tensor>&, int64_t, int64_t, double, double,
+           const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&) {}
+    );
     ops.impl("inplace_partial_rotary_mul", &vllm_ascend::meta::inplace_partial_rotary_mul_meta);
     ops.impl("npu_rms_norm_dynamic_quant", &vllm_ascend::meta::npu_rms_norm_dynamic_quant_meta);
     ops.impl("kv_compress_epilog_v2", &vllm_ascend::meta::kv_compress_epilog_v2_meta);

@@ -248,6 +248,26 @@ def test_npu_hc_pre_v3_matches_reference(shape: tuple[int, ...], use_pre_mix: bo
     torch.npu.reset_peak_memory_stats()
 
 
+@torch.inference_mode()
+def test_npu_hc_pre_v3_out_writes_both_row_slices():
+    shape = (5, HC_MULT, SECOND_HIDDEN_SIZE)
+    x, hc_fn, hc_scale, hc_base = (tensor.npu() for tensor in _make_hc_pre_inputs(shape))
+    pre_mix = torch.rand(shape[:-1], dtype=torch.float32).npu()
+    op = torch.ops._C_ascend.npu_hc_pre_v3
+    expected = op(x, hc_fn, hc_scale, hc_base, pre_mix)
+    packed = tuple(torch.full_like(out, float("nan")) for out in expected)
+    for part in (slice(0, 2), slice(2, None)):
+        y, post, comb, pre = (out[part] for out in packed)
+        op.out(x[part], hc_fn, hc_scale, hc_base, pre_mix[part], y=y, post=post, comb=comb, pre=pre)
+        if part.start == 0:
+            assert all(torch.isnan(out[2:]).all().item() for out in packed)
+        else:
+            assert all(out.storage_offset() > 0 for out in (y, post, comb, pre))
+    for actual, reference in zip(packed, expected, strict=True):
+        tol = 8e-3 if actual.dtype == torch.bfloat16 else 2e-4
+        torch.testing.assert_close(actual, reference, rtol=tol, atol=tol)
+
+
 # ---------------------------------------------------------------------------
 # Row-position invariance (issue #19357 regression)
 # ---------------------------------------------------------------------------

@@ -19,6 +19,7 @@
 #include <torch/library.h>
 #include <torch/version.h>
 #include <torch/torch.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/Formatting.h>
 #include "acl/acl.h"
 #include "acl/acl_rt.h"
@@ -71,6 +72,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1660,6 +1662,28 @@ at::Tensor npu_hc_post_npu(
     return out;
 }
 
+void npu_hc_post_out_npu(
+    const at::Tensor& x,
+    const at::Tensor& residual,
+    const at::Tensor& post,
+    const at::Tensor& comb,
+    const at::Tensor& out)
+{
+    check_hc_post_shape_and_dtype(x, residual, post, comb);
+    TORCH_CHECK(x.device().is_privateuseone() && out.device() == x.device(), "out must be on the input NPU");
+    TORCH_CHECK(out.sizes() == residual.sizes() && out.scalar_type() == residual.scalar_type(),
+                "out must have the same shape and dtype as residual");
+    TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+    const at::Tensor* inputs[] = {&x, &residual, &post, &comb};
+    for (const auto* input : inputs) {
+        TORCH_CHECK(input->device() == x.device(), "all inputs must be on the same NPU");
+        at::assert_no_overlap(out, *input);
+    }
+    // The ACLNN adapter passes the storage offset of a caller-owned row slice.
+    const c10_npu::OptionalNPUGuard device_guard(x.device());
+    EXEC_NPU_CMD(aclnnHcPost, x, residual, post, comb, out);
+}
+
 constexpr int64_t HC_PRE_HC_LIMIT = 4;
 constexpr int64_t HC_PRE_MIX_HC_LIMIT = 24;
 
@@ -1749,6 +1773,15 @@ void check_hc_pre_shape_and_dtype(
     }
 }
 
+void launch_hc_pre(
+    const at::Tensor& x, const at::Tensor& hc_fn, const at::Tensor& hc_scale, const at::Tensor& hc_base,
+    const c10::optional<at::Tensor>& pre_mix, int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps,
+    double hc_eps, const at::Tensor& y, const at::Tensor& post, const at::Tensor& comb, const at::Tensor& pre)
+{
+    EXEC_NPU_CMD(aclnnHcPre, x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, hc_eps, norm_eps,
+                 y, post, comb, pre);
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> run_hc_pre_fusion(
     const at::Tensor& x, const at::Tensor& hc_fn, const at::Tensor& hc_scale, const at::Tensor& hc_base,
     const c10::optional<at::Tensor>& pre_mix, int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps,
@@ -1759,8 +1792,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> run_hc_pre_fusion(
     at::Tensor post = std::get<1>(output_tensors);
     at::Tensor comb_frag = std::get<2>(output_tensors);
     at::Tensor pre = construct_hc_pre_pre_output_tensor(x, hc_mult);
-    EXEC_NPU_CMD(aclnnHcPre, x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, hc_eps, norm_eps,
-                 y, post, comb_frag, pre);
+    launch_hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps,
+                  y, post, comb_frag, pre);
 
     return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag, pre);
 }
@@ -1783,6 +1816,44 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_npu(
 {
     check_hc_pre_shape_and_dtype(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult);
     return run_hc_pre_fusion(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps);
+}
+
+void npu_hc_pre_v3_out_npu(
+    const at::Tensor& x, const at::Tensor& hc_fn, const at::Tensor& hc_scale, const at::Tensor& hc_base,
+    const c10::optional<at::Tensor>& pre_mix, int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps,
+    double hc_eps, const at::Tensor& y, const at::Tensor& post, const at::Tensor& comb, const at::Tensor& pre)
+{
+    check_hc_pre_shape_and_dtype(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult);
+    TORCH_CHECK(x.dim() == 3 && x.device().is_privateuseone(), "x must be [rows, hc_mult, hidden] on NPU");
+    const auto rows = x.size(0);
+    TORCH_CHECK(y.sizes() == at::IntArrayRef({rows, x.size(2)}) && y.scalar_type() == x.scalar_type(),
+                "y must have shape [rows, hidden] and match the input dtype");
+    const at::IntArrayRef mix_shape = x.sizes().slice(0, 2);
+    TORCH_CHECK(post.sizes() == mix_shape && pre.sizes() == mix_shape &&
+                    comb.sizes() == at::IntArrayRef({rows, hc_mult, hc_mult}),
+                "post and pre must have shape [rows, hc_mult], comb must have shape [rows, hc_mult, hc_mult]");
+    TORCH_CHECK(post.scalar_type() == at::kFloat && pre.scalar_type() == at::kFloat &&
+                    comb.scalar_type() == at::kFloat, "post, pre and comb must be FP32");
+    const at::Tensor* inputs[] = {&x, &hc_fn, &hc_scale, &hc_base, pre_mix ? &*pre_mix : nullptr};
+    const at::Tensor* outputs[] = {&y, &post, &comb, &pre};
+    for (const auto* output : outputs) {
+        TORCH_CHECK(output->device() == x.device() && output->is_contiguous(),
+                    "HcPre outputs must be contiguous and on the input NPU");
+        for (const auto* input : inputs) {
+            if (input != nullptr && input->defined()) {
+                TORCH_CHECK(input->device() == x.device(), "all HcPre inputs must be on the same NPU");
+                at::assert_no_overlap(*output, *input);
+            }
+        }
+    }
+    for (size_t i = 0; i < std::size(outputs); ++i) {
+        for (size_t j = i + 1; j < std::size(outputs); ++j) {
+            at::assert_no_overlap(*outputs[i], *outputs[j]);
+        }
+    }
+    const c10_npu::OptionalNPUGuard device_guard(x.device());
+    launch_hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps,
+                  y, post, comb, pre);
 }
 
 void inplace_partial_rotary_mul_npu(at::Tensor & x, const at::Tensor &r1, const at::Tensor &r2, c10::string_view rotary_mode, at::IntArrayRef partial_slice, bool negate_sin)
@@ -3514,6 +3585,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         );
     ops.impl("npu_hc_post", torch::kPrivateUse1, &vllm_ascend::npu_hc_post_npu);
 
+    ops.def("npu_hc_post.out(Tensor x, Tensor residual, Tensor post, Tensor comb, *, Tensor(a!) out) -> ()");
+    ops.impl("npu_hc_post.out", torch::kPrivateUse1, &vllm_ascend::npu_hc_post_out_npu);
+
     ops.def(
         "npu_hc_pre_v2("
             "Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, "
@@ -3531,6 +3605,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         ") -> (Tensor y, Tensor post, Tensor comb_frag, Tensor pre)"
         );
     ops.impl("npu_hc_pre_v3", torch::kPrivateUse1, &vllm_ascend::npu_hc_pre_v3_npu);
+    ops.def(
+        "npu_hc_pre_v3.out(Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, Tensor? pre_mix, *, "
+        "int hc_mult=4, int hc_sinkhorn_iters=20, float norm_eps=1e-6, float hc_eps=1e-6, "
+        "Tensor(a!) y, Tensor(b!) post, Tensor(c!) comb, Tensor(d!) pre) -> ()"
+    );
+    ops.impl("npu_hc_pre_v3.out", torch::kPrivateUse1, &vllm_ascend::npu_hc_pre_v3_out_npu);
 
     ops.def(
         "inplace_partial_rotary_mul("

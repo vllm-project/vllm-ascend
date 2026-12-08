@@ -17,6 +17,7 @@ from itertools import islice
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
@@ -28,6 +29,8 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -86,6 +89,7 @@ from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.utils import (
     get_rotation_path,
     normalize_deepseek_v41_config,
+    oproj_tp_enable,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPDependencyTransport,
@@ -980,6 +984,10 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         torch.ops.vllm.dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
 
 
+_MIN_TP_MHC_OVERLAP_ROWS = 8192
+_TP_MHC_OVERLAP_HIDDEN_SIZE = 5120
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
@@ -1050,6 +1058,28 @@ class DeepseekV41DecoderLayer(nn.Module):
         # and MoE paths then stay sharded between attention calls.
         if self.use_sequence_parallel:
             self.self_attn.wo_b.reduce_results = False
+
+        self.tp_mhc_group = None
+        ascend_config = get_ascend_config()
+        if (
+            ascend_config.enable_tp_mhc_overlap
+            and not is_draft_layer
+            and attn_cls is DeepseekV41Attention
+            and self.hidden_size == _TP_MHC_OVERLAP_HIDDEN_SIZE
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and not envs.VLLM_BATCH_INVARIANT
+            and get_current_hardware_profile().supports(HardwareCapability.TP_MHC_OVERLAP)
+            and parallel_config.tensor_parallel_size == 8
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+            and not self.use_sequence_parallel
+            and not ascend_config.quantized_all_reduce_config.enable
+            and not oproj_tp_enable()
+            and getattr(self.self_attn.wo_b, "custom_op", None) is None
+        ):
+            self.tp_mhc_group = get_tp_group().device_group
+            self.self_attn.wo_b.reduce_results = False
         has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.engram: AscendEngram | None
         if has_engram and not is_draft_layer and self.layer_idx in config.engram_layer_ids:
@@ -1081,6 +1111,48 @@ class DeepseekV41DecoderLayer(nn.Module):
             post.unsqueeze(0),
             comb.unsqueeze(0),
         ).squeeze(0)
+
+    def _overlap_tp_reduce_with_mhc(self, x, residual, attn_post, attn_comb, attn_pre):
+        rows = x.shape[0]
+        half = rows // 2
+        ranges = (slice(0, half), slice(half, rows))
+        merged_residual = torch.empty_like(residual, memory_format=torch.contiguous_format)
+        ffn_input = torch.empty_like(x)
+        ffn_post = attn_post.new_empty((rows, self.hc_mult))
+        ffn_comb = attn_comb.new_empty((rows, self.hc_mult, self.hc_mult))
+        ffn_pre = attn_pre.new_empty((rows, self.hc_mult))
+
+        # HCCL runs on the process group's stream. Submit both reductions
+        # before making the compute stream wait on the first result.
+        pending = [dist.all_reduce(x[part], group=self.tp_mhc_group, async_op=True) for part in ranges]
+        hc_post = torch.ops._C_ascend.npu_hc_post.out
+        hc_pre = torch.ops._C_ascend.npu_hc_pre_v3.out
+        for part, work in zip(ranges, pending, strict=True):
+            work.wait()
+            residual_part = merged_residual[part]
+            hc_post(
+                x[part].unsqueeze(0),
+                residual[part].unsqueeze(0),
+                attn_post[part].unsqueeze(0),
+                attn_comb[part].unsqueeze(0),
+                out=residual_part.unsqueeze(0),
+            )
+            hc_pre(
+                residual_part,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                attn_pre[part],
+                hc_mult=self.hc_mult,
+                hc_sinkhorn_iters=self.hc_sinkhorn_iters,
+                norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+                y=ffn_input[part],
+                post=ffn_post[part],
+                comb=ffn_comb[part],
+                pre=ffn_pre[part],
+            )
+        return merged_residual, ffn_input, ffn_post, ffn_comb, ffn_pre
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""
@@ -1119,16 +1191,27 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.self_attn(positions, x, llama_4_scaling)
         if use_sequence_parallel:
             x = sp_reduce_scatter(x)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
-
-        residual = hidden_states
-        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
-            hidden_states,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            attn_pre,
-        )
+        tp_mhc_group = getattr(self, "tp_mhc_group", None)
+        if (
+            tp_mhc_group is not None
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.shape[0] >= _MIN_TP_MHC_OVERLAP_ROWS
+        ):
+            residual, x, ffn_post, ffn_comb, ffn_pre = self._overlap_tp_reduce_with_mhc(
+                x, residual, attn_post, attn_comb, attn_pre
+            )
+        else:
+            if tp_mhc_group is not None:
+                x = tensor_model_parallel_all_reduce(x)
+            residual = self.hc_post(x, residual, attn_post, attn_comb)
+            x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+                residual,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                attn_pre,
+            )
         x = self.post_attention_layernorm(x)
         x = self.mlp(
             x,

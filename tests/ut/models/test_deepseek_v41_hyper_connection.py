@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E402
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -63,8 +64,16 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
     )
 
 
-def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
+@pytest.mark.parametrize("tp_mode", ["baseline", "fallback", "overlap"])
+def test_v41_forward_threads_pre_mix_through_fused_hc_pre(monkeypatch, tp_mode):
     layer = _layer()
+    if tp_mode != "baseline":
+        layer.tp_mhc_group = object()
+    reduce = MagicMock(side_effect=lambda value: value)
+    monkeypatch.setattr(deepseek_v41_module, "tensor_model_parallel_all_reduce", reduce)
+    monkeypatch.setattr(
+        deepseek_v41_module.dist, "all_reduce", MagicMock(side_effect=AssertionError("unexpected chunked reduce"))
+    )
     hidden_states = torch.randn(2, 4, 8, dtype=torch.bfloat16)
     incoming_pre = torch.randn(2, 4, dtype=torch.float32)
     attn_pre = torch.randn(2, 4, dtype=torch.float32)
@@ -90,20 +99,93 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
     layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: value)
     layer.mlp = MagicMock(side_effect=lambda value, **_kwargs: value)
     layer.hc_post = MagicMock(side_effect=lambda _x, residual, _post, _comb: residual)
+    overlap = MagicMock(return_value=(hidden_states, collapsed, post, comb, ffn_pre))
+    layer._overlap_tp_reduce_with_mhc = overlap
+    if tp_mode == "overlap":
+        monkeypatch.setattr(deepseek_v41_module, "_MIN_TP_MHC_OVERLAP_ROWS", 2)
 
     input_ids = torch.tensor([11, 22])
     output, next_pre = layer.forward(torch.arange(2), hidden_states, incoming_pre, input_ids=input_ids)
 
     assert output is hidden_states
     assert next_pre is ffn_pre
+    if tp_mode == "fallback":
+        reduce.assert_called_once_with(collapsed)
+    else:
+        reduce.assert_not_called()
     assert layer.hc_pre.call_args_list[0].args[-1] is incoming_pre
-    assert layer.hc_pre.call_args_list[1].args[-1] is attn_pre
+    if tp_mode == "overlap":
+        overlap.assert_called_once_with(collapsed, hidden_states, post, comb, attn_pre)
+        assert layer.hc_pre.call_count == 1
+    else:
+        overlap.assert_not_called()
+        assert layer.hc_pre.call_args_list[1].args[-1] is attn_pre
     layer.post_attention_layernorm.assert_called_once_with(collapsed)
     layer.mlp.assert_called_once_with(
         normalized,
         input_ids=input_ids,
         already_sequence_parallel=False,
     )
+
+
+def test_v41_tp_mhc_submits_both_reductions_and_writes_full_outputs(monkeypatch):
+    layer = _layer()
+    layer.tp_mhc_group = object()
+    layer.hc_ffn_fn = torch.empty(24, 32)
+    layer.hc_ffn_scale = torch.empty(3)
+    layer.hc_ffn_base = torch.empty(24)
+    events = []
+    x = torch.arange(40, dtype=torch.bfloat16).view(5, 8)
+    residual = torch.ones(5, 4, 8, dtype=torch.bfloat16)
+    post = torch.ones(5, 4)
+    comb = torch.ones(5, 4, 4)
+    pre = torch.arange(20, dtype=torch.float32).view(5, 4)
+
+    def all_reduce(part, *, group, async_op):
+        assert async_op and group is layer.tp_mhc_group
+        rows = part.shape[0]
+        events.append(("submit", rows))
+
+        def wait():
+            events.append(("wait", rows))
+            part.add_(2)
+
+        return SimpleNamespace(wait=wait)
+
+    def hc_post(part, inputs, post, comb, *, out):
+        assert out.storage_offset() == inputs.storage_offset()
+        events.append(("post", part.shape[1]))
+        out.copy_(inputs + part.unsqueeze(-2))
+
+    def hc_pre(part, fn, scale, base, previous_pre, *, y, post, comb, pre, **numeric):
+        events.append(("pre", part.shape[0]))
+        assert numeric["hc_mult"] == 4
+        assert y.storage_offset() * 4 == part.storage_offset()
+        y.copy_(part[:, 0])
+        post.copy_(previous_pre + 1)
+        comb.copy_(previous_pre.unsqueeze(-1).expand_as(comb))
+        pre.copy_(previous_pre + 2)
+
+    monkeypatch.setattr(deepseek_v41_module.dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post", SimpleNamespace(out=hc_post), raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_pre_v3", SimpleNamespace(out=hc_pre), raising=False)
+    output, ffn, ffn_post, ffn_comb, ffn_pre = layer._overlap_tp_reduce_with_mhc(x, residual, post, comb, pre)
+
+    assert events == [
+        ("submit", 2),
+        ("submit", 3),
+        ("wait", 2),
+        ("post", 2),
+        ("pre", 2),
+        ("wait", 3),
+        ("post", 3),
+        ("pre", 3),
+    ]
+    assert torch.equal(output, residual + x.unsqueeze(1))
+    assert torch.equal(ffn, output[:, 0])
+    assert torch.equal(ffn_post, pre + 1)
+    assert torch.equal(ffn_comb, pre.unsqueeze(-1).expand_as(ffn_comb))
+    assert torch.equal(ffn_pre, pre + 2)
 
 
 def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch):
