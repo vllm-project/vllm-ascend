@@ -521,19 +521,21 @@ if _MOCK_VLLM_DEPS and "vllm_ascend._build_info" not in sys.modules:
     _build_info.__device_type__ = "A2"  # type: ignore[attr-defined]
     sys.modules["vllm_ascend._build_info"] = _build_info
 
-# Keep real distributed helpers when vLLM is installed. Other tests collected
-# in this process use all_gather_async for real Gloo collectives.
-if _MOCK_VLLM_DEPS:
-    _distributed_utils = types.ModuleType("vllm_ascend.distributed.utils")
-    _distributed_utils.all_gather_async = MagicMock()  # type: ignore[attr-defined]
-    _distributed_utils.get_decode_context_model_parallel_rank = MagicMock(  # type: ignore[attr-defined]
-        return_value=0
-    )
-    _distributed_utils.get_decode_context_model_parallel_world_size = MagicMock(  # type: ignore[attr-defined]
-        return_value=1
-    )
-    sys.modules["vllm_ascend.distributed.utils"] = _distributed_utils
+_distributed_utils = types.ModuleType("vllm_ascend.distributed.utils")
+_distributed_utils.all_gather_async = MagicMock()  # type: ignore[attr-defined]
+_distributed_utils.get_decode_context_model_parallel_rank = MagicMock(  # type: ignore[attr-defined]
+    return_value=0
+)
+_distributed_utils.get_decode_context_model_parallel_world_size = MagicMock(  # type: ignore[attr-defined]
+    return_value=1
+)
+sys.modules["vllm_ascend.distributed.utils"] = _distributed_utils
 
+# mooncake_backend imports get_global_rank from the real
+# vllm_ascend.distributed.parallel_state, whose import chain pulls in vllm.
+# Only mock it when vllm is absent; otherwise keep the real module so the
+# mock does not leak into other UTs collected in the same process.
+if _MOCK_VLLM_DEPS:
     _ascend_parallel_state = _make_pkg("vllm_ascend.distributed.parallel_state")
     _ascend_parallel_state.get_global_rank = MagicMock(return_value=0)  # type: ignore[attr-defined]
     _ascend_parallel_state.get_p_tp_group = MagicMock()  # type: ignore[attr-defined]

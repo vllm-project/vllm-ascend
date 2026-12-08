@@ -8,6 +8,11 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+# Spawned ranks need the CPU test setup before vLLM discovers the NPU platform.
+import tests.ut.conftest  # noqa: F401
+
+# isort: split
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
@@ -133,4 +138,4 @@ def _distributed_worker(rank, init_method):
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
 def test_sharded_pages_match_global_history(tmp_path):
-    mp.start_processes(_distributed_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, start_method="fork")
+    mp.spawn(_distributed_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
