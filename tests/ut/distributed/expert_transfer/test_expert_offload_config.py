@@ -192,29 +192,18 @@ def test_pool_validation_runs_during_config_derivation():
         AscendConfig.derive_and_validate(ac, vc)
 
 
-def test_lrc_tuning_typed_defaults():
-    config = TypeAdapter(ExpertOffloadConfig).validate_python(
-        {"enabled": True, "num_device_experts": 4, "cache_recent_window": "8"}
-    )
-    assert config.cache_recent_window == 8
-    assert config.cache_ema_beta == 0.9
-    assert ExpertOffloadConfig().cache_recent_window == 32
-
-
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("cache_recent_window", 0),
-        ("cache_ema_beta", -0.1),
-        ("cache_ema_beta", 1),
-        ("cache_ema_beta", float("nan")),
-        ("cache_recent_weight", -1),
-        ("cache_ema_weight", float("inf")),
-        ("cache_router_weight", float("nan")),
-        ("cache_age_weight", -1),
-        ("cache_stats_log_interval", -1),
+        ("cache_recent_window", 32),
+        ("cache_ema_beta", 0.9),
+        ("cache_recent_weight", 1.0),
+        ("cache_ema_weight", 0.5),
+        ("cache_router_weight", 0.3),
+        ("cache_age_weight", 0.01),
+        ("cache_stats_log_interval", 0),
     ],
 )
-def test_invalid_cache_options_are_rejected(field, value):
-    with pytest.raises(ValueError):
+def test_cache_tuning_is_not_public_config(field, value):
+    with pytest.raises(ValueError, match=field):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})

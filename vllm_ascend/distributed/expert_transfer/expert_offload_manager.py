@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import replace
 from functools import partial
@@ -147,7 +148,35 @@ class HostExpertStore:
 class LayerOffloadBinding:
     """Constructed with its target layer; the runner adopts it after loading."""
 
-    def __init__(self, layer, quant_scheme, expert_offload_config):
+    def __init__(
+        self,
+        layer,
+        quant_scheme,
+        expert_offload_config,
+        *,
+        cache_recent_window: int = 32,
+        cache_ema_beta: float = 0.9,
+        cache_recent_weight: float = 1.0,
+        cache_ema_weight: float = 0.5,
+        cache_router_weight: float = 0.3,
+        cache_age_weight: float = 0.01,
+        cache_stats_log_interval: int = 0,
+    ) -> None:
+        if not isinstance(cache_recent_window, int) or cache_recent_window < 1:
+            raise ValueError("cache_recent_window must be a positive integer")
+        if not math.isfinite(cache_ema_beta) or not 0.0 <= cache_ema_beta < 1.0:
+            raise ValueError("cache_ema_beta must be finite and in [0, 1)")
+        for name, value in (
+            ("cache_recent_weight", cache_recent_weight),
+            ("cache_ema_weight", cache_ema_weight),
+            ("cache_router_weight", cache_router_weight),
+            ("cache_age_weight", cache_age_weight),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0")
+        if not isinstance(cache_stats_log_interval, int) or cache_stats_log_interval < 0:
+            raise ValueError("cache_stats_log_interval must be a non-negative integer")
+
         validate_expert_offload_layer(expert_offload_config, layer.local_num_experts, layer.top_k)
         if layer.moe_config.is_sequence_parallel or layer.moe_config.has_bias:
             raise ValueError(
@@ -171,16 +200,16 @@ class LayerOffloadBinding:
             num_experts=self.num_experts,
             cache_size=self.num_slots,
             topk=self.top_k,
-            recent_window=expert_offload_config.cache_recent_window,
-            ema_beta=expert_offload_config.cache_ema_beta,
-            recent_weight=expert_offload_config.cache_recent_weight,
-            ema_weight=expert_offload_config.cache_ema_weight,
-            router_weight=expert_offload_config.cache_router_weight,
-            age_weight=expert_offload_config.cache_age_weight,
+            recent_window=cache_recent_window,
+            ema_beta=cache_ema_beta,
+            recent_weight=cache_recent_weight,
+            ema_weight=cache_ema_weight,
+            router_weight=cache_router_weight,
+            age_weight=cache_age_weight,
         )
         self.topk_weights_cpu: torch.Tensor | None = None
         self.observation_tokens_cpu: torch.Tensor | None = None
-        self.cache_stats_log_interval = expert_offload_config.cache_stats_log_interval
+        self.cache_stats_log_interval = cache_stats_log_interval
         self.cache_calls = self.cache_hits = self.cache_misses = self.cache_fallbacks = 0
         self.cache_loads = self.cache_h2d_bytes = 0
 
