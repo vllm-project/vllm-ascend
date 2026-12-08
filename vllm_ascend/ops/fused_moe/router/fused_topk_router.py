@@ -240,99 +240,89 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 input_ids=input_ids,
             )
 
-        topk_group = self.topk_group if self.topk_group is not None else 1
-        num_expert_group = self.num_expert_group if self.num_expert_group is not None else 1
-        renorm = int(self.renormalize)
         if self.scoring_func == "sqrtsoftplus":
-            if self.tid2eid is not None or self.bias_vl is not None:
-                if input_ids is None:
-                    raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
-                input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
-                tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
-            else:
-                input_ids = None
-                tid2eid_ones = None
-            fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
-                HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
-            )
-            if self.bias_vl is not None and input_ids is not None and not fused_vision_hash:
-                # The PyTorch vision route indexes the table itself. The fused
-                # kernel accepts INT32/INT64 IDs and maps -1 to zero on load.
-                input_ids = input_ids.to(torch.int64)
-                input_ids = torch.where(input_ids == -1, 0, input_ids)
-                topk_weights, topk_ids = select_deepseek_v4_vision_experts(
-                    router_logits=router_logits,
-                    input_ids=input_ids,
-                    tid2eid=tid2eid_ones,
-                    bias_vl=self.bias_vl,
-                    text_bias=self.e_score_correction_bias,
-                    top_k=self.top_k,
-                    renormalize=self.renormalize,
-                    routed_scaling_factor=self.routed_scaling_factor,
-                    image_sentinel_lo=self.image_sentinel_lo,
-                )
-                return topk_weights.to(torch.float32), topk_ids.to(
-                    torch.int32 if indices_type is None else indices_type
-                )
-            bias_vl = self.bias_vl
-            if bias_vl is not None and bias_vl.dtype != router_logits.dtype:
-                bias_vl = bias_vl.to(router_logits.dtype)
-            text_bias = self.e_score_correction_bias
-            if text_bias is not None and text_bias.dtype != router_logits.dtype:
-                text_bias = text_bias.to(router_logits.dtype)
-            expert_replica_routing_table = self._get_gating_map_table()
-            topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
-                x=router_logits,
-                k=self.top_k,
-                bias=text_bias,
-                input_ids=input_ids,
-                tid2eid=tid2eid_ones,
-                k_group=topk_group,
-                group_count=num_expert_group,
-                routed_scaling_factor=self.routed_scaling_factor,
-                eps=1e-20,
-                group_select_mode=1,
-                # Keep the legacy sqrtsoftplus normalization contract.
-                renorm=0,
-                norm_type=2,
-                out_flag=False,
-                bias_vl=bias_vl,
-                image_sentinel_lo=self.image_sentinel_lo,
-                image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
-                expert_replica_routing_table=expert_replica_routing_table,
-            )
-            return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
-        norm_type = 0 if self.scoring_func == "softmax" else 1
+            return self._compute_sqrtsoftplus_routing(router_logits, indices_type, input_ids)
+
         if self.e_score_correction_bias is not None and self.e_score_correction_bias.dtype != router_logits.dtype:
             self.e_score_correction_bias = self.e_score_correction_bias.to(router_logits.dtype)
+        gating_args = {
+            "k": self.top_k,
+            "k_group": self.topk_group if self.topk_group is not None else 1,
+            "group_count": self.num_expert_group if self.num_expert_group is not None else 1,
+            "group_select_mode": 1,
+            "renorm": int(self.renormalize),
+            "norm_type": 0 if self.scoring_func == "softmax" else 1,
+            "out_flag": False,
+            "routed_scaling_factor": self.routed_scaling_factor,
+            "eps": 1e-20,
+            "bias": self.e_score_correction_bias,
+        }
         if self._use_gating_top_k_with_map:
             topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
-                x=router_logits,
-                k=self.top_k,
-                k_group=topk_group,
-                group_count=num_expert_group,
-                group_select_mode=1,
-                renorm=renorm,
-                norm_type=norm_type,
-                out_flag=False,
-                routed_scaling_factor=self.routed_scaling_factor,
-                eps=1e-20,
-                bias=self.e_score_correction_bias,
-                expert_replica_routing_table=self._get_gating_map_table(),
+                x=router_logits, expert_replica_routing_table=self._get_gating_map_table(), **gating_args
             )
-            return topk_weights, topk_ids
-        topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(
-            router_logits,
+        else:
+            topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(router_logits, **gating_args)
+        return topk_weights, topk_ids
+
+    def _compute_sqrtsoftplus_routing(
+        self,
+        router_logits: torch.Tensor,
+        indices_type: torch.dtype | None,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.tid2eid is not None or self.bias_vl is not None:
+            if input_ids is None:
+                raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
+            input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
+            tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
+        else:
+            input_ids = None
+            tid2eid_ones = None
+        fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
+            HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+        )
+        if self.bias_vl is not None and input_ids is not None and not fused_vision_hash:
+            # The PyTorch vision route indexes the table itself. The fused
+            # kernel accepts INT32/INT64 IDs and maps -1 to zero on load.
+            input_ids = input_ids.to(torch.int64)
+            input_ids = torch.where(input_ids == -1, 0, input_ids)
+            topk_weights, topk_ids = select_deepseek_v4_vision_experts(
+                router_logits=router_logits,
+                input_ids=input_ids,
+                tid2eid=tid2eid_ones,
+                bias_vl=self.bias_vl,
+                text_bias=self.e_score_correction_bias,
+                top_k=self.top_k,
+                renormalize=self.renormalize,
+                routed_scaling_factor=self.routed_scaling_factor,
+                image_sentinel_lo=self.image_sentinel_lo,
+            )
+            return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
+        bias_vl = self.bias_vl
+        if bias_vl is not None and bias_vl.dtype != router_logits.dtype:
+            bias_vl = bias_vl.to(router_logits.dtype)
+        text_bias = self.e_score_correction_bias
+        if text_bias is not None and text_bias.dtype != router_logits.dtype:
+            text_bias = text_bias.to(router_logits.dtype)
+        topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+            x=router_logits,
             k=self.top_k,
-            k_group=topk_group,
-            group_count=num_expert_group,
-            group_select_mode=1,
-            renorm=renorm,
-            norm_type=norm_type,  # 0: softmax; 1: sigmoid
-            out_flag=False,
+            bias=text_bias,
+            input_ids=input_ids,
+            tid2eid=tid2eid_ones,
+            k_group=self.topk_group if self.topk_group is not None else 1,
+            group_count=self.num_expert_group if self.num_expert_group is not None else 1,
             routed_scaling_factor=self.routed_scaling_factor,
             eps=1e-20,
-            bias=self.e_score_correction_bias,
+            group_select_mode=1,
+            # Keep the legacy sqrtsoftplus normalization contract.
+            renorm=0,
+            norm_type=2,
+            out_flag=False,
+            bias_vl=bias_vl,
+            image_sentinel_lo=self.image_sentinel_lo,
+            image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
+            expert_replica_routing_table=self._get_gating_map_table(),
         )
-
-        return topk_weights, topk_ids
+        return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
