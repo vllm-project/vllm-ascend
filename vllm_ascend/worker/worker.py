@@ -20,6 +20,7 @@
 import copy
 import gc
 import inspect
+import json
 import logging
 from types import NoneType
 from typing import Any
@@ -357,6 +358,30 @@ class NPUWorker(WorkerBase):
         self._weight_update_active = False
 
     def shutdown(self) -> None:
+        runner = getattr(self, "model_runner", None)
+        graph = getattr(runner, "moe_token_cut_model_graph", None)
+        if graph is not None and getattr(graph, "pd_consumer", False):
+            # Only emit a summary on shutdown. Per-replay counters use the
+            # committed host-side rows and never read back additional tensors.
+            print("[PD_TOKEN_CUT_SUMMARY] " + json.dumps({
+                "rank": self.rank,
+                "replays": graph.replays,
+                "identity_graph_replays": graph.identity_replays,
+                "work_graph_replays": graph.replays - graph.identity_replays,
+                "cut_rows": graph.cut_rows,
+                "restored_rows": graph.restored_rows,
+                "pending_rows": len(graph.state._resume_checkpoints),
+            }), flush=True)
+            timing = getattr(graph, "replay_timing", None)
+            if timing is not None:
+                print("[PD_REPLAY_TIMING] " + json.dumps({
+                    "dp_rank": self.parallel_config.data_parallel_rank,
+                    "per_replay_means": timing.summary(),
+                }), flush=True)
+                try:
+                    timing.write_trace(self.parallel_config.data_parallel_rank, self.parallel_config.data_parallel_size)
+                except OSError as exc:
+                    logger.warning("Could not export PD communication replay timing: %s", exc)
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
 

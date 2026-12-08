@@ -2,6 +2,8 @@
 """Contracts for the user's in-place native operators; no kernel substitutes."""
 
 from collections.abc import Mapping
+from functools import lru_cache
+from time import perf_counter_ns
 
 import torch
 
@@ -48,9 +50,23 @@ REBATCH_AND_UPDATE_SCHEMA = (
 )
 
 
+class _NativeContract:
+    def __init__(self, schema):
+        self.reference = torch._C.parse_schema(schema)
+        self.arguments = tuple((arg.name, str(arg.type)) for arg in self.reference.arguments)
+        self.names = frozenset(name for name, _ in self.arguments)
+        self.validated_schema = None
+
+
+@lru_cache(maxsize=4)
+def _native_contract(schema):
+    # Cache binding metadata only. Each replay supplies its own buffers and scalar attributes.
+    return _NativeContract(schema)
+
+
 def validate_native_schema(actual, expected=MOE_TOKEN_CUT_SCHEMA):
     """Reject mismatched ABI before launching a kernel, not just by a substring."""
-    reference = torch._C.parse_schema(expected)
+    reference = _native_contract(expected).reference
 
     def arguments(schema):
         return tuple(
@@ -62,18 +78,19 @@ def validate_native_schema(actual, expected=MOE_TOKEN_CUT_SCHEMA):
         raise RuntimeError(f"native token-cut binding mismatch; expected {reference}; loaded {actual}")
 
 
-def invoke_native_op(schema: str, values: Mapping, *, op=None) -> None:
+def invoke_native_op(schema: str, values: Mapping, *, op=None, timing_sample=None) -> None:
     """Pass caller-owned buffers in binding order. Does not allocate state."""
-    contract = torch._C.parse_schema(schema)
-    expected_names = {arg.name for arg in contract.arguments}
-    if set(values) != expected_names:
+    contract = _native_contract(schema)
+    name = contract.reference.name
+    provided = set(values)
+    if provided != contract.names:
         raise ValueError(
-            f"{contract.name} arguments: missing={sorted(expected_names - set(values))}, "
-            f"unexpected={sorted(set(values) - expected_names)}"
+            f"{name} arguments: missing={sorted(contract.names - provided)}, "
+            f"unexpected={sorted(provided - contract.names)}"
         )
-    for arg in contract.arguments:
-        value = values[arg.name]
-        kind = str(arg.type)
+    args = []
+    for arg_name, kind in contract.arguments:
+        value = values[arg_name]
         valid = (
             isinstance(value, torch.Tensor)
             if kind == "Tensor"
@@ -82,11 +99,23 @@ def invoke_native_op(schema: str, values: Mapping, *, op=None) -> None:
             else isinstance(value, str)
         )
         if not valid:
-            raise TypeError(f"{contract.name}.{arg.name} must be {kind}")
+            raise TypeError(f"{name}.{arg_name} must be {kind}")
+        args.append(value)
     if op is None:
-        op = getattr(torch.ops._C_ascend, contract.name).default
+        op = getattr(torch.ops._C_ascend, name).default
     if hasattr(op, "_schema"):
-        validate_native_schema(op._schema, schema)
-    result = op(*(values[arg.name] for arg in contract.arguments))
+        actual = op._schema
+        # Only a previously checked, immutable PyTorch schema may skip the ABI walk.
+        if actual is None or actual is not contract.validated_schema:
+            validate_native_schema(actual, schema)
+            if type(actual) is torch._C.FunctionSchema:
+                contract.validated_schema = actual
+    if timing_sample is not None:
+        call_start = perf_counter_ns()
+    result = op(*args)
+    if timing_sample is not None:
+        # Host call duration, excluding argument checks. The dispatcher may
+        # submit asynchronous device work; do not add a stream wait here.
+        timing_sample["cut_op_call_ns"] += perf_counter_ns() - call_start
     if result is not None:
-        raise RuntimeError(f"{contract.name} must return None; outputs are in-place tensors")
+        raise RuntimeError(f"{name} must return None; outputs are in-place tensors")

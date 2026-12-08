@@ -112,7 +112,7 @@ from vllm.v1.worker.ubatch_utils import (
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 # yapf: enable
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_token_cut_mooncake_consumer
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
@@ -365,6 +365,10 @@ class NPUModelRunner(GPUModelRunner):
 
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
+        self._pd_token_cut = (
+            self.ascend_config.moe_token_cut_config.enabled
+            and is_token_cut_mooncake_consumer(vllm_config.kv_transfer_config)
+        )
         self.moe_token_cut_state = MoETokenCutState(
             self.ascend_config.moe_token_cut_config,
             num_layers=getattr(self.model_config.hf_text_config, "num_hidden_layers", 0),
@@ -378,7 +382,7 @@ class NPUModelRunner(GPUModelRunner):
 
             MoETokenCutModelGraph.validate_runtime()
             self.moe_token_cut_model_graph = MoETokenCutModelGraph(
-                self.moe_token_cut_state, self.scheduler_config.max_num_seqs
+                self.moe_token_cut_state, self.scheduler_config.max_num_seqs, pd_consumer=self._pd_token_cut
             )
         self.use_score_encoder_cache = is_score_encoder_cache_manager(self.vllm_config)
 
@@ -861,9 +865,11 @@ class NPUModelRunner(GPUModelRunner):
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
         token_cut_state = getattr(self, "moe_token_cut_state", None)
         if token_cut_state is not None:
-            token_cut_state.discard_requests(
-                set(getattr(scheduler_output, "finished_req_ids", ()))
-            )
+            discarded = set(getattr(scheduler_output, "finished_req_ids", ()))
+            if getattr(self, "_pd_token_cut", False):
+                discarded.update(scheduler_output.preempted_req_ids or ())
+            if discarded:
+                token_cut_state.discard_requests(discarded)
         # Temporary rewind guard for KV-load-failure recompute.
         # This can be removed after the upstream fix is merged.
         req_data = scheduler_output.scheduled_cached_reqs
@@ -1593,6 +1599,63 @@ class NPUModelRunner(GPUModelRunner):
             super().set_active_loras(input_batch, num_scheduled_tokens, num_sampled_tokens)
         else:
             super().set_active_loras(input_batch, num_scheduled_tokens, num_sampled_tokens, mapping_type)
+
+    def _pd_prompt_tail_identity_eligible(self, scheduler_output, counts, attn_metadata):
+        """Check the actual scheduled rows and the decode inputs used by ModelGraphFrame."""
+        ready_ids = getattr(scheduler_output, "_pd_identity_kv_ready_ids", ())
+        n = len(counts)
+        if (
+            not ready_ids or not 0 < n <= self.moe_token_cut_model_graph.capacity
+            or self.moe_token_cut_state._resume_checkpoints
+            or self.speculative_config is not None or scheduler_output.scheduled_encoder_inputs
+            or np.any(counts != 1) or self.attn_state != AscendAttentionState.DecodeOnly
+            or not isinstance(attn_metadata, dict) or not attn_metadata
+        ):
+            return False
+
+        batch = self.input_batch
+        computed = batch.num_computed_tokens_cpu[:n]
+        prompts = batch.num_prompt_tokens[:n]
+        shortfall = prompts - computed
+        if np.any(computed <= 0) or np.any(shortfall > 1):
+            return False
+        tail_ids = {batch.req_ids[idx] for idx in np.flatnonzero(shortfall == 1)}
+        new_ids = {req.req_id for req in scheduler_output.scheduled_new_reqs}
+        if not tail_ids or tail_ids != new_ids or not tail_ids.issubset(ready_ids):
+            return False
+        kv_reads = getattr(scheduler_output.kv_connector_metadata, "requests", None)
+        if kv_reads is None or not set(batch.req_ids).isdisjoint(kv_reads):
+            return False
+
+        # The graph copies one token, position, slot, block-table row and
+        # sequence length per request from this runner's real inputs. Inspect
+        # host metadata only; no stream synchronization on admission.
+        meta = next(iter(attn_metadata.values()))
+        if (
+            any(other is not meta for other in attn_metadata.values())
+            or meta.attn_state != AscendAttentionState.DecodeOnly or not meta.causal
+            or meta.max_query_len != 1 or meta.num_actual_tokens != n
+            or meta.actual_seq_lengths_q is None or meta.actual_seq_lengths_q[:n] != list(range(1, n + 1))
+            or meta.seq_lens_list is None or meta.seq_lens_list[:n] != (computed + 1).tolist()
+            or meta.block_tables is None or meta.block_tables.shape[0] < n
+            or meta.slot_mapping is None or meta.slot_mapping.shape[0] < n
+        ):
+            return False
+
+        # The scheduler supplies the physical KV blocks of each new request.
+        # Require its entire prefix, including the final write position, to
+        # be backed by real blocks in the single attention group.
+        block_size = self.cache_config.block_size
+        for req in scheduler_output.scheduled_new_reqs:
+            if len(req.block_ids) != 1 or req.prompt_token_ids is None:
+                return False
+            blocks = req.block_ids[0]
+            prompt_len = len(req.prompt_token_ids)
+            needed = (prompt_len + block_size - 1) // block_size
+            if (req.num_computed_tokens != prompt_len - 1 or len(blocks) < needed
+                    or any(b <= 0 or b >= self.kv_cache_config.num_blocks for b in blocks[:needed])):
+                return False
+        return True
 
     def _build_attn_state(self, num_reqs, num_scheduled_tokens, num_valid_tokens):
         if np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] == 0):
@@ -2420,6 +2483,26 @@ class NPUModelRunner(GPUModelRunner):
                 >= self.input_batch.num_prompt_tokens[:num_reqs]
             )
         )
+        manager = self.moe_token_cut_model_graph
+        if getattr(manager, "_pd_trace_enabled", False):
+            # All ranks contribute, even when their local batch has no tagged
+            # requests. The ordinary decode check short-circuits on new requests;
+            # record every failing predicate to distinguish otherwise-ready rows.
+            max_prompt_shortfall = 0
+            if not is_single_token_decode:
+                max_prompt_shortfall = int(np.max(
+                    self.input_batch.num_prompt_tokens[:num_reqs]
+                    - self.input_batch.num_computed_tokens_cpu[:num_reqs],
+                    initial=0,
+                ))
+            manager._pd_trace_decode_inputs = (
+                bool(use_spec_decode),
+                bool(scheduler_output.scheduled_new_reqs),
+                not is_single_token_decode and bool(np.any(num_scheduled_tokens_np != 1)),
+                max_prompt_shortfall > 0,
+                scheduler_output.total_num_scheduled_tokens,
+                max_prompt_shortfall > 1,
+            )
         self.moe_token_cut_state.begin_forward(
             is_decode=is_single_token_decode,
             is_profile_run=False,
@@ -2474,9 +2557,33 @@ class NPUModelRunner(GPUModelRunner):
                         mamba_copy_connector = connector
                 if mamba_copy_connector is None:
                     mamba_utils.do_mamba_copy_block(preprocess_bufs)
+            if getattr(manager, "pd_prompt_tail_enabled", False) and not is_single_token_decode:
+                get_forward_context().pd_prompt_tail_eligible = self._pd_prompt_tail_identity_eligible(
+                    scheduler_output, num_scheduled_tokens_np, attn_metadata
+                )
+            trace_route = getattr(scheduler_output, "_pd_trace_route", False)
+            if trace_route:
+                prior_replays = manager.replays if manager is not None else 0
             hidden_states = self._model_forward(
                 num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
             )
+            if trace_route:
+                # The manager performs EP agreement inside _model_forward and may
+                # replay FULL even though the outer dispatcher selected NONE.
+                scheduler_output._pd_trace_ownership = None
+                if manager is not None and manager.replays > prior_replays:
+                    route = "token_cut_graph_replay"
+                    # Snapshot committed host IDs before the frame is reused. A
+                    # fallback has no graph ownership observation for this step.
+                    scheduler_output._pd_trace_ownership = (manager.frame.last_cuts, manager.frame.last_restored)
+                elif manager is not None and not manager.startup_capture and cudagraph_mode == CUDAGraphMode.NONE:
+                    # Managed graphs require compilation mode NONE. If the
+                    # manager declined this batch the ordinary wrapper ran eager.
+                    route = "eager"
+                else:
+                    route = f"other:{cudagraph_mode.name}"
+                scheduler_output._pd_trace_executed_route = route
+                scheduler_output._pd_trace_agreement = getattr(manager, "_pd_trace_agreement", None)
             # Verify every scheduled layer executed its deferred copy.
             if self.cache_config.mamba_cache_mode == "align" and mamba_copy_connector is not None:
                 mamba_copy_connector.finish_mamba_state_copy()
@@ -2818,6 +2925,11 @@ class NPUModelRunner(GPUModelRunner):
             cudagraph_stats=cudagraph_stats,
             routed_experts=None,
         )
+        trace_route = getattr(scheduler_output, "_pd_trace_executed_route", None)
+        if trace_route is not None:
+            model_runner_output._pd_trace_route = trace_route
+            model_runner_output._pd_trace_agreement = scheduler_output._pd_trace_agreement
+            model_runner_output._pd_trace_ownership = getattr(scheduler_output, "_pd_trace_ownership", None)
         if (
             profiling_chunk_config.enabled
             and profiling_chunk_config.need_timing
@@ -4053,6 +4165,11 @@ class NPUModelRunner(GPUModelRunner):
 
             active_device_metadata_executor = self._prepare_device_metadata_for_forward(cudagraph_runtime_mode)
             dummy_token_cut_state = None
+            manager = self.moe_token_cut_model_graph
+            if getattr(manager, "_pd_trace_enabled", False):
+                # Dummy inputs are synthetic. Drop the previous real batch's
+                # predicates before an idle rank joins the next graph agreement.
+                manager._pd_trace_decode_inputs = None
             if self.dp_size > 1 and self.moe_token_cut_state.config.enabled:
                 # Idle DP workers still execute every MC2 layer. They must
                 # join token-cut collectives with no locally eligible requests.

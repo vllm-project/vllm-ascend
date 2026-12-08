@@ -111,7 +111,7 @@ class ACLGraphWrapper:
         self.aclgraph_options = cudagraph_options
         # the entries for different batch descriptors that we need to capture
         # aclgraphs for.
-        self.concrete_aclgraph_entries: dict[BatchDescriptor, ACLGraphEntry] = {}
+        self.concrete_aclgraph_entries: dict[BatchDescriptor | tuple[BatchDescriptor, bool], ACLGraphEntry] = {}
         self.enable_enpu = enable_enpu
         self.use_eagle = use_eagle
         _acl_graph_wrappers.add(self)
@@ -144,11 +144,12 @@ class ACLGraphWrapper:
             # runtime modes.
             return self.runnable(*args, **kwargs)
 
-        if batch_descriptor not in self.concrete_aclgraph_entries:
-            # create a new entry for this batch descriptor
-            self.concrete_aclgraph_entries[batch_descriptor] = ACLGraphEntry(batch_descriptor=batch_descriptor)
+        token_cut = vars(forward_context).get("moe_token_cut_graph_manager")
+        key = token_cut.graph_entry_key(batch_descriptor) if token_cut is not None else batch_descriptor
+        if key not in self.concrete_aclgraph_entries:
+            self.concrete_aclgraph_entries[key] = ACLGraphEntry(batch_descriptor=batch_descriptor)
 
-        entry = self.concrete_aclgraph_entries[batch_descriptor]
+        entry = self.concrete_aclgraph_entries[key]
 
         if entry.aclgraph is None:
             if self.aclgraph_options.debug_log_enable:
@@ -184,7 +185,10 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    with torch.npu.graph(aclgraph, pool=self.graph_pool):
+                    # D may replay the identity and work bodies in any order.
+                    # Give each its own allocator pool to preserve graph-owned storage.
+                    pool = None if token_cut is not None and token_cut.pd_consumer else self.graph_pool
+                    with torch.npu.graph(aclgraph, pool=pool):
                         # `output` is managed by pytorch's aclgraph pool
                         output = self.runnable(*args, **kwargs)
                         # Join offloader's copy stream after forward to avoid
@@ -260,7 +264,6 @@ class ACLGraphWrapper:
         # When enable_enpu is on, model_runner orders update vs replay; skip here.
         # When FULL + EAGLE draft (merge path), replay does not need this barrier.
         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
-        token_cut = vars(forward_context).get("moe_token_cut_graph_manager")
         # Token-cut waits for the previous replay in finish(), enqueues inputs
         # on the replay stream, and gates each task updated on the other stream.
         managed_replay = token_cut is not None and token_cut.replay_inflight

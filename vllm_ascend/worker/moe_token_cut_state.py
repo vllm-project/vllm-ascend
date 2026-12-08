@@ -223,7 +223,7 @@ class MoETokenCutState:
             self.stats.forwards += 1
         # Count once per eligible model forward, never once per MoE layer or
         # native call. A retry with every row parked still counts as a step.
-        self.allow_cut_this_forward = self._resolve_step_control("cut", allow_cut)
+        self.allow_cut_this_forward = self.config.cut_layer_limit != 0 and self._resolve_step_control("cut", allow_cut)
         self.allow_restore_this_forward = self._resolve_step_control("restore", allow_restore)
         self._cut_control_source = "forward_override" if allow_cut is not None else "config_step_window"
         self._restore_control_source = "forward_override" if allow_restore is not None else "config_step_window"

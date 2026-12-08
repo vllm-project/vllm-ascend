@@ -7,17 +7,22 @@ Unlike the operator smoke, this captures embedding, every Attention, routing,
 cut/rebatch, MC2 dispatch/GMM/combine and the final normalization together.
 """
 
+import json
+import os
+from collections import Counter
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
 from itertools import islice
+from pathlib import Path
+from time import perf_counter_ns
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch_npu
 
-from vllm_ascend.ops.fused_moe.moe_token_cut import MoETokenCutOutput
+from vllm_ascend.ops.fused_moe.moe_token_cut import MAX_MOE_TOKEN_CUT_BATCH_SIZE, MoETokenCutOutput
 from vllm_ascend.ops.fused_moe.moe_token_cut_native import (
     MOE_TOKEN_CUT_SCHEMA,
     REBATCH_AND_UPDATE_SCHEMA,
@@ -38,6 +43,18 @@ from vllm_ascend.worker.moe_token_cut_native_rebatch import (
 # in the supplied kernel's cache-line layout; do not pack adjacent int32s.
 _CACHE_COUNT_SLOT_BYTES = 64
 _INT32_BYTES = 4
+
+
+def pd_graph_cut_controls(state):
+    """Return the local cut vote and the scheduled-restore flag for EP agreement."""
+    ids = state._request_ids
+    restoring = any(rid in state._resume_checkpoints for rid in ids)
+    # Fresh single-token decode starts with one live row per request. With
+    # no scheduled restore the live count can only shrink through the MoEs.
+    # The native kernel requires batchSize > cutCountThreshold to delete.
+    # Keep the original vote when a restore can change the layer's live rows.
+    allow_cut = state.allow_cut_this_forward and (restoring or len(ids) > state.policy.cut_count_threshold)
+    return allow_cut, restoring
 
 
 def bounded_runner_slots(runner, metadata, num_rows):
@@ -165,8 +182,9 @@ def drain_startup_gates(events, stream):
 class ModelGraphFrame:
     """Fixed buffers and captured layer operations, independent of graph launch."""
 
-    def __init__(self, state, capacity, device, block_columns):
+    def __init__(self, state, capacity, device, block_columns, *, identity_only=False):
         self.state, self.capacity, self.device = state, capacity, device
+        self.identity_only = identity_only
         self.input_ids = torch.zeros(capacity, dtype=torch.long, device=device)
         self.residual_zero = torch.zeros((), dtype=torch.bfloat16, device=device)
         self.ids = torch.full((capacity,), -1, dtype=torch.int32, device=device)
@@ -201,7 +219,7 @@ class ModelGraphFrame:
         self.restore_metadata_ids = torch.full((REBATCH_CAPACITY,), -1, dtype=torch.int32, device=device)
         self.row_numbers = torch.arange(capacity, device=device)
         self.cache_counts = torch.zeros(
-            (getattr(state, "num_layers", 0), _CACHE_COUNT_SLOT_BYTES // _INT32_BYTES),
+            (0 if identity_only else getattr(state, "num_layers", 0), _CACHE_COUNT_SLOT_BYTES // _INT32_BYTES),
             dtype=torch.int32,
             device=device,
         )
@@ -286,6 +304,7 @@ class ModelGraphFrame:
         self.input_attention_lengths = None
         self.layers = {}
         self.layer_ordinals = {}
+        self.skip_native_layer = identity_only
         self.fresh_request_ids = ()
         self.selected = {}
         self.request_numbers = {}
@@ -304,11 +323,12 @@ class ModelGraphFrame:
         self.communicate = False
         self.metadata_templates = {}
         self.attention_tasks = {}
+        self._last_length_source = None
         self.attention_workspaces = {}
         self.last_cuts = ()
         self.last_restored = ()
 
-    def prepare_inputs(self, input_ids, positions, metadata, *, bounded_slots=False):
+    def prepare_inputs(self, input_ids, positions, metadata, *, bounded_slots=False, reuse_padding=False):
         """Host boundary. Exclude parked requests from Attention on entry."""
         state = self.state
         ids = state._request_ids
@@ -321,15 +341,21 @@ class ModelGraphFrame:
                 self.request_numbers[rid] = self.next_request_number
                 self.next_request_number += 1
         fresh = [i for i, rid in enumerate(ids) if rid not in state._resume_checkpoints]
+        previous_n = len(self.fresh_request_ids)
         self.fresh_request_ids = tuple(ids[i] for i in fresh)
         n = len(fresh)
         self.input_attention_lengths = None if n else []
-        # Valid prefixes are overwritten below; initialize only unused tails.
-        self.input_ids[n:].zero_()
-        for name, value in self.original_metadata.items():
-            value[n:].fill_(-1 if name == "slots" else 0)
-        self.ids[n:].fill_(-1)
-        self.count.fill_(n)
+        # Replay reads these entry tensors; native row updates use separate
+        # output buffers. After a completed replay only newly inactive rows
+        # need their padding restored. Capture/debug still initialize all tails.
+        if not reuse_padding or n < previous_n:
+            tail = slice(n, previous_n if reuse_padding else None)
+            self.input_ids[tail].zero_()
+            for name, value in self.original_metadata.items():
+                value[tail].fill_(-1 if name == "slots" else 0)
+            self.ids[tail].fill_(-1)
+        if not reuse_padding or n != previous_n:
+            self.count.fill_(n)
         if n:
             if metadata is None:
                 raise RuntimeError("scheduled decode graph has no Attention metadata")
@@ -376,13 +402,18 @@ class ModelGraphFrame:
         # selected bucket can be restored in place. Any retained rows must be
         # moved to owned storage before this replay can write new dropped rows.
         sparse_layers = []
+        self.selected.clear()
         for layer in self.layers:
             store = self.state._native_rebatch_stores.get(layer)
-            selected = tuple(rid for rid in (store.pending if store else ()) if rid in scheduled and allow_restore)
-            self.selected[layer] = selected
-            if store is not None and selected != store.pending:
+            if store is None or not store.pending:
+                continue
+            selected = tuple(rid for rid in store.pending if rid in scheduled) if allow_restore else ()
+            if selected != store.pending:
                 store.materialize_payload()
-            if selected and selected != store.pending[: len(selected)]:
+            if not selected:
+                continue
+            self.selected[layer] = selected
+            if selected != store.pending[: len(selected)]:
                 positions = {rid: index for index, rid in enumerate(store.pending)}
                 self.restore_indices_array[layer, : len(selected)] = [positions[rid] for rid in selected]
                 sparse_layers.append(layer)
@@ -404,11 +435,10 @@ class ModelGraphFrame:
                 self.restore_indices_cpu[begin:end], non_blocking=torch.device(self.device).type == "npu"
             )
         sparse_layers = set(sparse_layers)
-        for layer, buffers in self.layers.items():
-            store = self.state._native_rebatch_stores.get(layer)
-            count = len(self.selected[layer])
-            if not count:
-                continue
+        for layer, selected in self.selected.items():
+            buffers = self.layers[layer]
+            store = self.state._native_rebatch_stores[layer]
+            count = len(selected)
             indices = self.metadata_indices[layer, :count] if layer in sparse_layers else None
             end = restore_count + count
             borrow_payload = store.borrows_payload(buffers.cache.rows)
@@ -477,6 +507,8 @@ class ModelGraphFrame:
 
     def reset_layer_controls(self, *, communicate, allow_restore, restore_count=0):
         """Reset by field; restored metadata overwrites two banks separately."""
+        if self.identity_only:
+            return
         for name, bank in self.layer_control_banks.items():
             if restore_count and name in ("attn_ids", "attn_count"):
                 # stage_restore_metadata overwrites both complete banks before
@@ -572,7 +604,7 @@ class ModelGraphFrame:
         # This pinned source is not edited again until finish has waited for
         # the next replay; prepare/cancellation only consume or edit Device views.
 
-    def bind_layer_outputs(self, layer, buffers):
+    def bind_layer_outputs(self, ordinal, buffers):
         """Bind fixed, contiguous output views before capture; never rebind replay."""
         cut_names = dict(
             hidden="new_hidden", residual="new_residuals", topk_ids="new_topk", topk_weights="new_topkweight"
@@ -580,15 +612,21 @@ class ModelGraphFrame:
         metadata_names = dict(
             positions="out_positions", slots="out_slots", seq_lens="out_seq_lens", block_tables="out_block_table"
         )
+        # These large scratch banks are cleared on every work replay. Dense
+        # layers and the suffix beyond the cut window need no native output.
+        limit = self.state.config.cut_layer_limit
+        bank_rows = self.cache_counts.shape[0]
+        if limit is not None:
+            bank_rows = min(bank_rows, limit)
         for name, value in vars(buffers.outputs).items():
             if name not in self.output_banks:
                 self.output_banks[name] = torch.zeros(
-                    (self.cache_counts.shape[0], *value.shape), dtype=value.dtype, device=self.device
+                    (bank_rows, *value.shape), dtype=value.dtype, device=self.device
                 )
             bank = self.output_banks[name]
             if bank.shape[1:] != value.shape or bank.dtype != value.dtype:
                 raise RuntimeError("model graph layer output layout changed")
-            view = bank[layer]
+            view = bank[ordinal]
             setattr(buffers.outputs, name, view)
             if name in cut_names:
                 buffers.cut_arguments[cut_names[name]] = view
@@ -596,7 +634,9 @@ class ModelGraphFrame:
                 buffers.rebatch_arguments[metadata_names[name]] = view
 
     def dispatch(self, dispatch, *, group_ep, rank_id, rank_num, expert_num):
-        """Captured body: one restore+cut, one metadata rebatch per sparse layer."""
+        """Capture the native pair only at MoEs that can create or restore a checkpoint."""
+        if self.skip_native_layer:
+            return None
         layer = self.current_layer
         rows = self.current_rows
         if rows is None or layer is None:
@@ -621,7 +661,7 @@ class ModelGraphFrame:
             )
             self.layer_ordinals[layer] = len(self.layers) - 1
             self.bind_layer_storage(layer, self.layers[layer])
-            self.bind_layer_outputs(layer, self.layers[layer])
+            self.bind_layer_outputs(self.layer_ordinals[layer], self.layers[layer])
             # Allocate fallback stores during model warmup, not on the first
             # real cut at each layer. Graph buckets remain bound independently.
             if layer not in self.state._native_rebatch_stores:
@@ -670,6 +710,14 @@ class ModelGraphFrame:
         else:
             invoke_native_op(MOE_TOKEN_CUT_SCHEMA, self.cut_arguments(layer))
         invoke_native_op(REBATCH_AND_UPDATE_SCHEMA, b.rebatch_arguments)
+        if self.capturing:
+            # Wake the next FIA's updater while this layer runs dispatch/FFN/combine.
+            # Only signal for a consumer of this rebatch's fixed output buffer.
+            next_task = self.attention_tasks.get(layer + 1)
+            if next_task is not None and next_task["device_lengths"].data_ptr() == b.outputs.seq_lens.data_ptr():
+                ready = torch.npu.ExternalEvent()
+                ready.record(stream)
+                next_task["ready"] = ready
         # No ID compaction or count-to-mask kernels between rebatch/dispatch.
         # Each layer retains its own native mask; later layers cannot overwrite
         # an earlier mask still referenced by a captured operation.
@@ -697,6 +745,7 @@ class ModelGraphFrame:
 
     def forward(self, model, context, input_ids, positions):
         """Actual Qwen body captured as one graph. No per-layer host readback."""
+        self._last_length_source = None
         c = self.shared_controls
         c["req_id_list"].fill_(-1)
         c["req_id_list"][: self.capacity].copy_(self.ids)
@@ -710,6 +759,8 @@ class ModelGraphFrame:
         residual = None
         slots, lengths, blocks = self.slots, self.lengths, self.blocks
         original_metadata = context.attn_metadata
+        moe_ordinal = 0
+        limit = self.state.config.cut_layer_limit
         try:
             for layer_idx, layer in enumerate(
                 islice(model.layers, model.start_layer, model.end_layer), start=model.start_layer
@@ -733,6 +784,11 @@ class ModelGraphFrame:
                 hidden = layer.self_attn(positions=positions, hidden_states=hidden)
                 hidden, residual = layer.post_attention_layernorm(hidden, residual)
                 experts = getattr(layer.mlp, "experts", None)
+                is_moe = hasattr(layer.mlp, "experts")
+                self.skip_native_layer = self.identity_only or (limit is not None and moe_ordinal >= limit)
+                use_native = is_moe and not self.skip_native_layer
+                if is_moe:
+                    moe_ordinal += 1
                 buffers = self.layers.get(layer_idx)
                 if buffers is not None and getattr(experts, "ascend_shared_experts", None) is None:
                     # Route from the native input prefix. The full allocation
@@ -743,12 +799,16 @@ class ModelGraphFrame:
                     )
                 else:
                     hidden = torch.where(mask[:, None], hidden, 0)
-                self.current_rows = NativeRebatchRows(
-                    hidden, residual, None, None, positions, meta.slot_mapping, meta.seq_lens, blocks
-                )
+                self.current_rows = None
+                if use_native:
+                    self.current_rows = NativeRebatchRows(
+                        hidden, residual, None, None, positions, meta.slot_mapping, meta.seq_lens, blocks
+                    )
                 context.mc2_mask = mask
                 hidden = layer.mlp(hidden)
-                if hasattr(layer.mlp, "experts"):
+                # Only native rebatch changes the residual and KV row order.
+                # Later MoEs route their own activations with the last live-row mask.
+                if use_native:
                     if layer_idx not in self.layers:
                         raise RuntimeError("model graph MoE bypassed the MC2 token-cut hook")
                     rows = self.layers[layer_idx].outputs
@@ -802,10 +862,8 @@ class ModelGraphFrame:
     def attention(self, impl, query, metadata, output):
         """Capture FIA with a host-refreshed length task, as in v0.13.
 
-        The public FIA lengths are host arrays. A device Tensor supplied to
-        that argument is not a device-side dynamic-length contract. During
-        replay a ready/gate pair pauses THIS layer until its rebatch lengths
-        have been copied and its task has been refreshed on the update stream.
+        FIA takes host KV lengths. A work graph signals when a new length
+        buffer is available. Every FIA waits for its own parameter-update gate.
         """
         layer = self.current_layer
         blocks, block_size, _, _ = impl.key_cache.shape
@@ -827,14 +885,28 @@ class ModelGraphFrame:
         if not self.capturing:
             lengths = metadata.seq_lens.to(device="cpu").tolist()
             arguments["actual_seq_lengths_kv"] = [max(length, 1) for length in lengths]
-            self.attention_tasks[layer] = dict(arguments=arguments)
+            self.attention_tasks[layer] = dict(arguments=arguments, device_lengths=metadata.seq_lens)
             torch_npu.npu_fused_infer_attention_score.out(**arguments)
             return output
         # Dummy capture uses warmup lengths. Real replay updates after ready.
-        arguments["actual_seq_lengths_kv"] = self.attention_tasks[layer]["arguments"]["actual_seq_lengths_kv"]
-        ready, gate = torch.npu.ExternalEvent(), torch.npu.ExternalEvent()
+        warm_task = self.attention_tasks[layer]
+        arguments["actual_seq_lengths_kv"] = warm_task["arguments"]["actual_seq_lengths_kv"]
         stream = torch.npu.current_stream()
-        ready.record(stream)
+        ready = warm_task.get("ready")
+        source = self._last_length_source
+        # Each rebatch writes a distinct layer-owned length buffer. Consecutive
+        # FIAs using the exact same view can share its first consumer's lengths.
+        if not self.identity_only and (
+            ready is not None
+            or source is None
+            or self.attention_tasks[source]["device_lengths"] is not metadata.seq_lens
+        ):
+            self._last_length_source = layer
+            source = None
+            if ready is None:
+                ready = torch.npu.ExternalEvent()
+                ready.record(stream)
+        gate = torch.npu.ExternalEvent()
         gate.wait(stream)
         gate.reset(stream)
         torch.npu.graph_task_group_begin(stream)
@@ -843,6 +915,7 @@ class ModelGraphFrame:
         self.attention_tasks[layer] = dict(
             arguments=arguments,
             ready=ready,
+            length_source=source,
             gate=gate,
             handle=handle,
             device_lengths=metadata.seq_lens,
@@ -882,12 +955,34 @@ class ModelGraphFrame:
         """
         if completed == self.state._request_ids and len(completed) == output_rows:
             return output[:output_rows]
+        result = output.new_zeros((output_rows, output.shape[1]))
+        if not completed:
+            return result
         indices = torch.tensor(
             [self.state._request_ids.index(rid) for rid in completed], dtype=torch.long, device=self.device
         )
-        result = output.new_zeros((output_rows, output.shape[1]))
         result.index_copy_(0, indices, output[: len(completed)])
         return result
+
+    def _restore_only_completed_numbers(self, count, numbers, labels):
+        if self.communicate or self.allow_cut:
+            return None
+        restored = [self.request_numbers[rid] for layer in sorted(self.selected) for rid in self.selected[layer]]
+        fresh = [self.request_numbers[rid] for rid in self.fresh_request_ids]
+        if not restored or count != len(fresh) + len(restored):
+            return None
+        # Restore appends after original_bs=max(fresh, 1), in model layer order.
+        # Rebatch's metadata scan stops at the last non-padding ID. A set
+        # label beyond that span cannot own an output row or shift metadata.
+        expected_numbers = (fresh or [-1]) + restored
+        end = len(expected_numbers)
+        if (
+            numbers[:end] != expected_numbers
+            or labels[:end] != ([1] * len(fresh) or [0]) + [1] * len(restored)
+            or any(number != -1 for number in numbers[end:])
+        ):
+            return None
+        return fresh + restored
 
     def finish(self, output, output_rows, *, verify=True):
         """Complete replay and read ownership before handing off to Scheduler."""
@@ -930,13 +1025,19 @@ class ModelGraphFrame:
         if any(label not in (0, 1) for label in labels):
             raise RuntimeError("model graph returned invalid request labels")
         completed_numbers = [number for number, label in zip(numbers, labels) if label == 1]
+        if len(completed_numbers) > count:
+            confirmed = self._restore_only_completed_numbers(count, numbers, labels)
+            if confirmed is not None:
+                completed_numbers = confirmed
         if len(completed_numbers) != count:
+            active_slots = [(i, number) for i, (number, label) in enumerate(zip(numbers, labels)) if label == 1]
             raise RuntimeError(
                 f"model graph request labels disagree with live count: "
                 f"running_bs={count}, active_labels={len(completed_numbers)}, "
                 f"scheduled={len(self.state._request_ids)}, fresh={len(self.fresh_request_ids)}, "
                 f"restore_selected={sum(map(len, self.selected.values()))}, "
-                f"allow_cut={self.allow_cut}, communicate={self.communicate}, generation={self.generation}"
+                f"allow_cut={self.allow_cut}, communicate={self.communicate}, generation={self.generation}, "
+                f"active_slots={active_slots}"
             )
         completed = tuple(reverse[number] for number in completed_numbers)
         scheduled = set(self.state._request_ids)
@@ -1082,12 +1183,138 @@ class ModelGraphFrame:
         return result
 
 
+class _PDReplayTiming:
+    """Host elapsed times for completed replays. Emit only at Worker shutdown."""
+
+    def __init__(self, trace_dir=None, *, window_limit=0):
+        if window_limit < 0:
+            raise ValueError("PD_TOKEN_CUT_TIMING_WINDOW_LIMIT must be nonnegative")
+        self.groups = {}
+        self.trace_dir = trace_dir
+        self.window_limit = window_limit
+        self.sample_limit = window_limit or 64
+        self.communication_replays = 0
+        self.samples = []
+        self.local_windows = []
+
+    def sampling_communication(self):
+        return bool(self.trace_dir) and len(self.samples) < self.sample_limit
+
+    def record(self, sample, frame, *, boundaries=None, anchors=()):
+        if not frame.state._request_ids:
+            group = "empty_rank"
+        elif frame.last_cuts and frame.last_restored:
+            group = "cut_and_restore"
+        elif frame.last_cuts:
+            group = "cut"
+        elif frame.last_restored:
+            group = "restore"
+        elif frame.allow_cut and frame.communicate:
+            group = "allow_cut_zero_rows"
+        elif frame.communicate:
+            group = "peer_communication"
+        else:
+            group = "identity"
+        if boundaries is not None:
+            start, prepared, before, launched, attention, finished = boundaries
+            if self.trace_dir and len(self.local_windows) < self.window_limit:
+                # Identity and restore-only replays retain the previous generation on the frame.
+                generation = frame.generation if frame.communicate else None
+                self.local_windows.append((start, finished, generation))
+            sample.update({
+                "prepare_ns": prepared - start,
+                "before_replay_ns": before - prepared,
+                "graph_submit_ns": launched - before,
+                "attention_update_ns": attention - launched,
+                "finish_ns": finished - attention,
+                "replay_window_ns": finished - start,
+            })
+        if frame.communicate:
+            self.communication_replays += 1
+            if boundaries is not None and self.sampling_communication():
+                self.samples.append({
+                    "generation": frame.generation, "group": group,
+                    "cut_rows": len(frame.last_cuts), "restored_rows": len(frame.last_restored),
+                    "window_start_ns": start, "prepare_end_ns": prepared, "before_end_ns": before,
+                    "launch_end_ns": launched, "attention_end_ns": attention, "finish_end_ns": finished,
+                    "fia_updates": sample["fia_updates"], "fia_reuses": sample["fia_reuses"],
+                    "length_sync_ns": sample["length_sync_ns"], "length_syncs": sample["length_syncs"],
+                    "anchors": list(anchors),
+                })
+        total = self.groups.setdefault(group, Counter())
+        total.update(sample)
+        total["replays"] += 1
+
+    def write_trace(self, dp_rank, dp_size):
+        if not self.trace_dir:
+            return
+        directory = Path(self.trace_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        trace = {"dp_rank": dp_rank, "dp_size": dp_size, "communication_replays": self.communication_replays,
+                 "samples": self.samples}
+        if self.window_limit:
+            trace.update(sample_limit=self.sample_limit, local_windows=self.local_windows,
+                         total_replays=sum(group["replays"] for group in self.groups.values()))
+        with (directory / f"dp-rank-{dp_rank}.json").open("x", encoding="utf-8") as out:
+            json.dump(trace, out)
+
+    def summary(self):
+        result = {}
+        for group, totals in self.groups.items():
+            replays = totals["replays"]
+            # cut_op_call is nested in cut_invoke. Subtract only disjoint
+            # phases from the parent, before rounding any group means.
+            other_ns = totals["before_replay_ns"] - (
+                totals["cut_update_begin_ns"] + totals["cut_invoke_ns"]
+                + totals["cut_update_end_ns"] + totals["cut_gate_record_ns"]
+            )
+            result[group] = {
+                "replays": replays,
+                "before_replay_other_ms": round(other_ns / replays / 1_000_000, 3),
+                **{
+                    key: round(totals[field] / replays / scale, 3)
+                    for key, field, scale in (
+                        ("cut_task_updates", "cut_task_updates", 1), ("length_syncs", "length_syncs", 1),
+                        ("before_replay_ms", "before_replay_ns", 1_000_000),
+                        ("prepare_ms", "prepare_ns", 1_000_000),
+                        ("graph_submit_ms", "graph_submit_ns", 1_000_000),
+                        ("attention_update_ms", "attention_update_ns", 1_000_000),
+                        ("finish_ms", "finish_ns", 1_000_000),
+                        ("fia_updates", "fia_updates", 1), ("fia_reuses", "fia_reuses", 1),
+                        ("cut_update_begin_ms", "cut_update_begin_ns", 1_000_000),
+                        ("cut_invoke_ms", "cut_invoke_ns", 1_000_000),
+                        ("cut_op_call_ms", "cut_op_call_ns", 1_000_000),
+                        ("cut_update_end_ms", "cut_update_end_ns", 1_000_000),
+                        ("cut_gate_records", "cut_gate_records", 1),
+                        ("cut_gate_record_ms", "cut_gate_record_ns", 1_000_000),
+                        ("length_sync_ms", "length_sync_ns", 1_000_000),
+                        ("replay_window_ms", "replay_window_ns", 1_000_000),
+                    )
+                },
+            }
+        return result
+
+
 class MoETokenCutModelGraph:
     """Runner-owned graph lifecycle, with one EP agreement per model forward."""
 
-    def __init__(self, state, capacity):
+    def __init__(self, state, capacity, *, pd_consumer=False):
         self.state, self.capacity = state, capacity
+        self.pd_consumer = pd_consumer
+        self.replay_timing = None
+        if pd_consumer and os.getenv("PD_TOKEN_CUT_TIMING") == "1":
+            trace_dir = os.getenv("PD_TOKEN_CUT_TIMING_DIR")
+            window_limit = int(os.getenv("PD_TOKEN_CUT_TIMING_WINDOW_LIMIT", "0")) if trace_dir else 0
+            self.replay_timing = _PDReplayTiming(trace_dir, window_limit=window_limit)
+        self._timing_sample = None
+        self._attention_anchors = None
         self.frame = None
+        self._frames = {}
+        self._identity_only = False
+        # FIA scratch is initialized during warmup outside the graph pools.
+        # The preceding replay completes before either frame can use it again.
+        self._attention_workspaces = {}
+        self.identity_replays = 0
         self.startup_capture = False
         self.update_stream = None
         self.failed = False
@@ -1096,8 +1323,19 @@ class MoETokenCutModelGraph:
         self.observe_step = None
         self._updated_cut_tasks = {}
         self._replay_inflight = False
+        self.pd_prompt_tail_enabled = pd_consumer and os.getenv("ASCEND_PD_REPLAY_PROMPT_TAIL") == "1"
+        self._pd_trace_enabled = pd_consumer and os.getenv("ASCEND_PD_TRACE_DECODE_34") == "1"
+        self._pd_trace_decode_inputs = None
+        self._pd_trace_agreement = None
         self._agreement_flags = None
         self._agreement_cpu = None
+        self.cut_rows = 0
+        self.restored_rows = 0
+
+    def graph_entry_key(self, batch_descriptor):
+        # The two D graphs have identical public batch shapes, but different
+        # tasks, input storage and graph-owned outputs.
+        return (batch_descriptor, self._identity_only) if self.pd_consumer else batch_descriptor
 
     @property
     def replay_inflight(self):
@@ -1168,6 +1406,7 @@ class MoETokenCutModelGraph:
 
     def update_tasks(self):
         frame = self.frame
+        sample = getattr(self, "_timing_sample", None)
         generation, threshold = frame.generation, frame.cut_threshold
         if generation + len(frame.layers) >= INT32_MAX:
             raise RuntimeError("model graph communication generation exhausted")
@@ -1175,48 +1414,98 @@ class MoETokenCutModelGraph:
             for layer, handle in frame.handles.items():
                 # Addresses and topology are fixed after capture; generation
                 # and threshold are the only scalar arguments that can change.
-                signature = (id(handle), generation, threshold)
-                if self._updated_cut_tasks.get(layer) != signature:
+                previous = self._updated_cut_tasks.get(layer)
+                # enable_cut=0 (including refill) returns from the native
+                # identity branch before either scalar is consumed. Keep the
+                # actual installed attributes until a communicating replay.
+                same_handle = previous is not None and previous[0] is handle
+                if not same_handle or (
+                    (frame.communicate or not self.pd_consumer)
+                    and previous[1:] != (generation, threshold)
+                ):
+                    if sample is not None:
+                        begin_start = perf_counter_ns()
                     torch.npu.graph_task_update_begin(self.update_stream, handle)
                     try:
-                        invoke_native_op(MOE_TOKEN_CUT_SCHEMA, frame.cut_arguments(layer))
+                        if sample is None:
+                            invoke_native_op(MOE_TOKEN_CUT_SCHEMA, frame.cut_arguments(layer))
+                        else:
+                            invoke_start = perf_counter_ns()
+                            invoke_native_op(MOE_TOKEN_CUT_SCHEMA, frame.cut_arguments(layer), timing_sample=sample)
                     finally:
+                        if sample is not None:
+                            end_start = perf_counter_ns()
                         torch.npu.graph_task_update_end(self.update_stream)
-                    self._updated_cut_tasks[layer] = signature
+                    if sample is not None:
+                        end_done = perf_counter_ns()
+                        sample["cut_update_begin_ns"] += invoke_start - begin_start
+                        sample["cut_invoke_ns"] += end_start - invoke_start
+                        sample["cut_update_end_ns"] += end_done - end_start
+                        sample["cut_task_updates"] += 1
+                    self._updated_cut_tasks[layer] = (handle, generation, threshold)
                 # The graph consumes a gate on EVERY replay, even when native
                 # task attributes are reused. Do not skip this signal.
+                if sample is not None:
+                    gate_start = perf_counter_ns()
                 frame.events[layer].record(self.update_stream)
+                if sample is not None:
+                    sample["cut_gate_record_ns"] += perf_counter_ns() - gate_start
+                    sample["cut_gate_records"] += 1
 
     def update_attention(self, *, capture=False):
         """Service graph gates in layer order; never synchronize the blocked main stream."""
-        for layer, task in self.frame.attention_tasks.items():
-            with torch.npu.stream(self.update_stream):
-                arguments = dict(task["arguments"])
-                if not capture:
-                    task["ready_wait"].wait()
-                    planned = getattr(self.frame, "known_attention_lengths", {}).get(layer)
-                    if planned is None:
-                        planned = getattr(self.frame, "uniform_attention_lengths", None)
+        sample = getattr(self, "_timing_sample", None)
+        uniform = getattr(self.frame, "uniform_attention_lengths", None)
+        identity_only = getattr(self.frame, "identity_only", False)
+        if identity_only and not capture and uniform is None:
+            raise RuntimeError("identity graph requires prepared host KV lengths")
+        planned_by_layer = getattr(self.frame, "known_attention_lengths", {})
+        anchors = getattr(self, "_attention_anchors", None)
+        with torch.npu.stream(self.update_stream):
+            for layer, task in self.frame.attention_tasks.items():
+                trace_layer = anchors is not None and layer in anchors and not capture
+                if trace_layer:
+                    enter_ns = perf_counter_ns()
+                if capture:
+                    lengths = task["arguments"]["actual_seq_lengths_kv"]
+                else:
+                    planned = planned_by_layer.get(layer, uniform)
+                    source = task.get("length_source")
+                    if source is not None:
+                        if planned is None:
+                            # The source task was serviced earlier on this update
+                            # stream in this replay, including on parameter reuse.
+                            source_args = self.frame.attention_tasks[source]["last_update_arguments"]
+                            planned = source_args["actual_seq_lengths_kv"]
+                    elif not identity_only:
+                        task["ready_wait"].wait()
                     if planned is None:
                         task["host_lengths"].copy_(task["device_lengths"], non_blocking=True)
+                        if sample is not None:
+                            wait_start = perf_counter_ns()
                         self.update_stream.synchronize()
-                        lengths = task["host_lengths"].tolist()
+                        if sample is not None:
+                            sample["length_sync_ns"] += perf_counter_ns() - wait_start
+                            sample["length_syncs"] += 1
+                        lengths = [max(length, 1) for length in task["host_lengths"].tolist()]
                     else:
                         # Keep ready/gate ordering on the update stream, but
                         # no Host wait is needed to read per-layer lengths.
+                        # prepare_caches creates padded lists with lengths >=1
+                        # and replaces them, never mutating submitted storage.
                         lengths = planned
-                    # Inactive rows read a harmless one-token dummy block; KV
-                    # writes use slot=-1 and their results are masked in Qwen.
-                    arguments["actual_seq_lengths_kv"] = [max(length, 1) for length in lengths]
+                if trace_layer:
+                    lengths_host_ns = perf_counter_ns()
                 previous = task.get("last_update_arguments")
                 reuse = (
                     not capture
                     and task.get("runtime_update_count", 0) > 0
                     and task.get("updated_handle") is task["handle"]
                     and previous is not None
-                    and previous["actual_seq_lengths_kv"] == arguments["actual_seq_lengths_kv"]
+                    and previous["actual_seq_lengths_kv"] == lengths
                 )
                 if not reuse:
+                    arguments = dict(task["arguments"], actual_seq_lengths_kv=lengths)
                     torch.npu.graph_task_update_begin(self.update_stream, task["handle"])
                     try:
                         torch_npu.npu_fused_infer_attention_score.out(**arguments)
@@ -1232,6 +1521,13 @@ class MoETokenCutModelGraph:
                     task["runtime_reuse_count"] = task.get("runtime_reuse_count", 0) + 1
                 task["last_update_was_capture"] = capture
                 task["gate"].record(self.update_stream)
+                if trace_layer:
+                    anchors[layer] = {
+                        "layer": layer, "enter_ns": enter_ns, "lengths_host_ns": lengths_host_ns,
+                        "gate_submit_end_ns": perf_counter_ns(), "dynamic_lengths": planned is None,
+                    }
+                if sample is not None:
+                    sample["fia_reuses" if reuse else "fia_updates"] += 1
 
     def run(self, runner, context, model_inputs, output_rows):
         if self.failed:
@@ -1243,11 +1539,12 @@ class MoETokenCutModelGraph:
             raise
 
     def _run(self, runner, context, model_inputs, output_rows):
-        from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendMetadata
         from vllm_ascend.distributed.parallel_state import get_mc2_group
 
         # Profile/dummy warmup must not enter runtime collectives or allocate
         # graphs before KV cache initialization. Real idle DP runs do enter.
+        if self._pd_trace_enabled:
+            self._pd_trace_agreement = None
         if context.in_profile_run:
             return None
         state = self.state
@@ -1256,29 +1553,67 @@ class MoETokenCutModelGraph:
             # No scheduler requests, runtime agreement or cache commit here.
             if state._request_ids or state._resume_checkpoints:
                 raise RuntimeError("token-cut startup capture requires an empty request state")
-            communicate = False
+            communicate = local_allow_cut = tail = False
+            identity_only = False
         else:
             if self._replay_inflight:
                 raise RuntimeError("cannot enter graph agreement before the previous replay completed")
-            local_eligible = (state.active or not state._request_ids) and (
-                getattr(context.moe_comm_type, "name", None) == "MC2"
+            group = get_mc2_group()
+            comm_name = getattr(context.moe_comm_type, "name", None)
+            # A verified tail supplies real rows to the decode graph. Its local
+            # rows must stay intact even if another rank invokes the cut protocol.
+            tail = (
+                self.pd_prompt_tail_enabled and getattr(context, "pd_prompt_tail_eligible", False)
+                and not state.active and not state._resume_checkpoints
             )
+            local_eligible = (state.active or tail or not state._request_ids) and comm_name == "MC2"
             if self._agreement_flags is None:
-                self._agreement_flags = torch.empty(3, dtype=torch.int32, device=runner.device)
+                flags_count = 4 if self.pd_consumer else 3
+                if self._pd_trace_enabled:
+                    flags_count += group.world_size
+                self._agreement_flags = torch.empty(flags_count, dtype=torch.int32, device=runner.device)
                 self._agreement_cpu = torch.empty(
-                    3, dtype=torch.int32, device="cpu", pin_memory=torch.device(runner.device).type == "npu"
+                    flags_count, dtype=torch.int32, device="cpu", pin_memory=torch.device(runner.device).type == "npu"
                 )
-            self._agreement_cpu.numpy()[:] = (not local_eligible, state.allow_cut_this_forward, state.active)
+            controls = self._agreement_cpu.numpy()
+            local_allow_cut = state.allow_cut_this_forward
+            if self.pd_consumer:
+                local_allow_cut, controls[3] = pd_graph_cut_controls(state)
+            local_allow_cut = local_allow_cut and not tail
+            # Graph eligibility and the group's need for communication are
+            # separate votes. A tail can join without voting for a local cut.
+            controls[:3] = (not local_eligible, local_allow_cut, state.active or tail)
+            if self._pd_trace_enabled:
+                # All members (including idle ones) contribute one private lane
+                # to the existing MAX reduction. Clear the previous all-rank result.
+                from vllm_ascend.pd_decode_trace import encode_rank_vote
+
+                rank = group.rank_in_group
+                controls[4:] = 0
+                controls[4 + rank] = encode_rank_vote(
+                    state, local_eligible, comm_name, self._pd_trace_decode_inputs, MAX_MOE_TOKEN_CUT_BATCH_SIZE,
+                    identity_tail=tail,
+                )
             flags = self._agreement_flags
             flags.copy_(self._agreement_cpu, non_blocking=torch.device(runner.device).type == "npu")
-            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=get_mc2_group().device_group)
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group.device_group)
             self._agreement_cpu.copy_(flags, non_blocking=False)
-            incompatible, communicate, any_active = self._agreement_cpu.tolist()
+            agreed = self._agreement_cpu.tolist()
+            incompatible, communicate, any_active = agreed[:3]
+            # Cut on any rank needs group participation. Restore on any rank
+            # needs that rank's saved native slots, even with no cut vote.
+            identity_only = self.pd_consumer and not (communicate or agreed[3])
+            if self._pd_trace_enabled:
+                self._pd_trace_agreement = (incompatible, any_active, rank, tuple(agreed[4:]))
             # Every rank enters this collective only after its preceding model
             # graph completed (the completion wait inside finish). Reading its result
             # therefore also acknowledges completion across the whole group.
             # This agreement replaces the later redundant mailbox barrier.
             if incompatible or not any_active:
+                if self.pd_consumer:
+                    if agreed[3]:
+                        raise RuntimeError("D-side token-cut restore round did not select the MC2 decode graph")
+                    state.active = False
                 # Retain eager handling of pending rows, but create no new cuts in
                 # this globally non-decode round. Never mix eager and graph stores.
                 state.allow_cut_this_forward = False
@@ -1293,13 +1628,41 @@ class MoETokenCutModelGraph:
             for candidate in metadata.values():
                 if candidate.block_tables.data_ptr() != source.block_tables.data_ptr():
                     raise RuntimeError("model graph currently requires one shared KV block-table layout")
+        if self.pd_consumer and self.startup_capture:
+            # Capture both bodies in the same order on every rank after KV
+            # cache initialization. Runtime requests only select cached entries.
+            self._run_variant(
+                runner, context, model_inputs, output_rows, source,
+                identity_only=False, communicate=False, allow_cut=False, allow_restore=False,
+            )
+            identity_only = True
+        return self._run_variant(
+            runner, context, model_inputs, output_rows, source,
+            identity_only=identity_only, communicate=bool(communicate), allow_cut=local_allow_cut,
+            allow_restore=not self.startup_capture and state.allow_restore_this_forward and not tail,
+        )
+
+    def _run_variant(
+        self, runner, context, model_inputs, output_rows, source, *, identity_only, communicate, allow_cut, allow_restore
+    ):
+        from vllm_ascend.attention.attention_v1 import AscendAttentionState, AscendMetadata
+
+        state = self.state
+        self._identity_only = identity_only
+        if self.pd_consumer:
+            self.frame = self._frames.get(identity_only)
         if self.frame is None:
+            if self.pd_consumer and not self.startup_capture:
+                raise RuntimeError("token-cut model graph missing; capture_model must run before inference")
             block_columns = (
                 runner.max_model_len + runner.cache_config.block_size - 1
             ) // runner.cache_config.block_size
             if source is not None:
                 block_columns = source.block_tables.shape[1]
-            self.frame = ModelGraphFrame(state, self.capacity, runner.device, block_columns)
+            self.frame = ModelGraphFrame(state, self.capacity, runner.device, block_columns, identity_only=identity_only)
+            if self.pd_consumer:
+                self.frame.attention_workspaces = self._attention_workspaces
+                self._frames[identity_only] = self.frame
             self.update_stream = runner.update_stream
             model = runner.model.model
             for layer in islice(model.layers, model.start_layer, model.end_layer):
@@ -1326,6 +1689,7 @@ class MoETokenCutModelGraph:
             model_inputs["positions"],
             source,
             bounded_slots=self.observe_step is None and bounded_runner_slots(runner, source, len(state._request_ids)),
+            reuse_padding=self.pd_consumer and not self.startup_capture and self.observe_step is None,
         )
         from vllm.config import CUDAGraphMode
 
@@ -1344,7 +1708,7 @@ class MoETokenCutModelGraph:
             return runner.model(frame.input_ids, frame.positions)
 
         with self.activate(context):
-            entry = runner.model.concrete_aclgraph_entries.get(context.batch_descriptor)
+            entry = runner.model.concrete_aclgraph_entries.get(self.graph_entry_key(context.batch_descriptor))
             captured = entry is not None and entry.aclgraph is not None
             if self.startup_capture:
                 if captured:
@@ -1371,7 +1735,8 @@ class MoETokenCutModelGraph:
                 torch.npu.current_stream().synchronize()
                 self.update_stream.synchronize()
                 for task in frame.attention_tasks.values():
-                    task["ready_wait"] = CapturedReadyWait(task["ready"], self.update_stream)
+                    if task["ready"] is not None:
+                        task["ready_wait"] = CapturedReadyWait(task["ready"], self.update_stream)
                 # Both native and FIA gates received startup records. A bare
                 # reset cannot drain value-events and lets the first replay
                 # execute a stale task before its runtime update arrives.
@@ -1384,26 +1749,52 @@ class MoETokenCutModelGraph:
                 return output[:output_rows]
             if not captured:
                 raise RuntimeError("token-cut model graph missing; capture_model must run before inference")
+            timing = getattr(self, "replay_timing", None)
+            if timing is not None:
+                if communicate and timing.sampling_communication() and frame.attention_tasks:
+                    layers = tuple(frame.attention_tasks)
+                    self._attention_anchors = dict.fromkeys((layers[0], layers[len(layers) // 2], layers[-1]))
+                window_start = perf_counter_ns()
+                self._timing_sample = Counter()
             frame.prepare_caches(
-                communicate=bool(communicate),
-                allow_cut=state.allow_cut_this_forward,
-                allow_restore=state.allow_restore_this_forward,
+                communicate=communicate, allow_cut=allow_cut, allow_restore=allow_restore,
             )
             # Identity/refill-only kernels do not exchange window messages.
             # Keep their integer attributes stable so repeated rounds can reuse
             # task parameters. All ranks advance together on communicating rounds.
             if communicate:
                 frame.generation += len(frame.layers)
+            if timing is not None:
+                update_start = perf_counter_ns()
             runner._update_full_graph_params_if_needed(context, self.capacity, token_cut_phase="before_replay")
+            if timing is not None:
+                before_end = perf_counter_ns()
             self._replay_inflight = True
             output = run_model()  # ACLGraphWrapper selects and replays the cached entry.
+            if timing is not None:
+                launch_end = perf_counter_ns()
             runner._update_full_graph_params_if_needed(context, self.capacity)
+            if timing is not None:
+                attention_end = perf_counter_ns()
             result = frame.finish(output, output_rows, verify=self.observe_step is not None)
+            if timing is not None:
+                finish_end = perf_counter_ns()
+                timing.record(
+                    self._timing_sample, frame,
+                    boundaries=(window_start, update_start, before_end, launch_end, attention_end, finish_end),
+                    anchors=(row for row in (self._attention_anchors or {}).values() if row is not None),
+                )
+                self._attention_anchors = None
+                self._timing_sample = None
             # finish's first readback (or identity wait) proves completion.
             # Leave inflight set on any failure: never admit another agreement
             # or reuse graph buffers after an incomplete/failed completion.
             self._replay_inflight = False
             self.replays += 1
+            if self.pd_consumer:
+                self.identity_replays += int(identity_only)
+                self.cut_rows += len(frame.last_cuts)
+                self.restored_rows += len(frame.last_restored)
             if self.observe_step is not None:
                 self.observe_step(frame)
             return result

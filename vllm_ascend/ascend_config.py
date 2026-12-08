@@ -33,6 +33,13 @@ if TYPE_CHECKING:
 _MEGA_MOE_SUPPORTED = None
 
 
+def is_token_cut_mooncake_consumer(kv_config: Any) -> bool:
+    return (
+        getattr(kv_config, "kv_connector", None) == "MooncakeConnectorV1"
+        and getattr(kv_config, "kv_role", None) == "kv_consumer"
+    )
+
+
 def is_mega_moe_supported() -> bool:
     """Whether the megamoe op is available at runtime.
 
@@ -209,6 +216,8 @@ class MoETokenCutRuntimeConfig:
     # take precedence; None at the end means no upper bound.
     cut_step_start: int = 1
     cut_step_end: int | None = None
+    # Full-decode graph: number of eligible MoE layers in forward order.
+    cut_layer_limit: int | None = None
     restore_step_start: int = 1
     restore_step_end: int | None = None
     # Native uses the supplied BF16 rebatch_and_update; no silent fallback.
@@ -227,12 +236,14 @@ class MoETokenCutRuntimeConfig:
 
     @model_validator(mode="after")
     def _validate_values(self):
+        if self.cut_layer_limit is not None:
+            if self.cut_layer_limit < 0:
+                raise ValueError("moe_token_cut_config.cut_layer_limit must be non-negative")
+            if self.graph_mode != "full_decode":
+                raise ValueError("moe_token_cut_config.cut_layer_limit requires graph_mode='full_decode'")
         if self.graph_mode == "full_decode" and (
-            not self.enabled
-            or self.mode != "apply"
-            or self.rebatch_backend != "native"
-            or not self.native_combined
-            or self.rebatch_overlap
+            not self.enabled or self.mode != "apply" or self.rebatch_backend != "native"
+            or not self.native_combined or self.rebatch_overlap
         ):
             raise ValueError("full_decode graph requires enabled native combined apply mode with rebatch_overlap=False")
         if self.rebatch_backend == "native" and self.mode != "apply":
@@ -603,8 +614,36 @@ class AscendConfig:
                 raise ValueError("moe_token_cut_config is not compatible with LoRA yet.")
             if vc.use_v2_model_runner:
                 raise ValueError("moe_token_cut_config requires model runner v1; set VLLM_USE_V2_MODEL_RUNNER=0.")
-            if vc.kv_transfer_config is not None or vc.ec_transfer_config is not None:
-                raise ValueError("moe_token_cut_config does not support KV or EC connectors yet.")
+            if vc.ec_transfer_config is not None:
+                raise ValueError("moe_token_cut_config does not support EC connectors.")
+            if vc.kv_transfer_config is not None:
+                cut = self.moe_token_cut_config
+                if not is_token_cut_mooncake_consumer(vc.kv_transfer_config):
+                    raise ValueError("PD token-cut requires MooncakeConnectorV1 on the KV consumer.")
+                if cut.graph_mode != "full_decode" or pc.data_parallel_size <= 1:
+                    raise ValueError("PD token-cut requires full_decode graph mode and DP > 1.")
+                if not cut.allow_restore or cut.restore_step_start != 1 or cut.restore_step_end is not None:
+                    raise ValueError("PD token-cut requires restoration throughout the run.")
+                if (
+                    self.scheduler_config.recompute_scheduler_enable
+                    or self.scheduler_config.enable_balance_scheduling
+                    or self.scheduler_config.dyntra_lb_config.enabled
+                    or self.scheduler_config.batch_job_sched_config.enabled
+                    or self.scheduler_config.profiling_chunk_config.enabled
+                    or vc.scheduler_config.enable_chunked_prefill
+                    or vc.max_concurrent_batches != 1
+                ):
+                    raise ValueError(
+                        "PD token-cut requires one in-flight batch and the standard unchunked scheduler."
+                    )
+                if pc.enable_elastic_ep or pc.distributed_executor_backend == "external_launcher":
+                    raise ValueError("PD token-cut requires a fixed EP group managed by EngineCore.")
+                if pc.data_parallel_backend != "mp":
+                    raise ValueError("PD token-cut uses multiprocessing DP EngineCore workers.")
+                if vc.kv_transfer_config.kv_load_failure_policy != "fail":
+                    raise ValueError("PD token-cut requires kv_load_failure_policy='fail'.")
+                if vc.model_config.enable_return_routed_experts:
+                    raise ValueError("PD token-cut does not support returning routed experts.")
             if pc.data_parallel_size > 1 and pc.tensor_parallel_size != 1:
                 raise ValueError(
                     "moe_token_cut_config with data parallelism currently requires tensor_parallel_size=1."
