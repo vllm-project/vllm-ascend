@@ -111,7 +111,9 @@ def _build_pool_config(backend: str) -> MemcacheKVPoolConfig | MooncakeKVPoolCon
 def _build_manager(backend: str, case_name: str) -> Any:
     pool_config = _build_pool_config(backend)
     if backend == "mooncake":
+        assert isinstance(pool_config, MooncakeKVPoolConfig)
         return SingleNodeMooncakeManager(pool_config, case_name)
+    assert isinstance(pool_config, MemcacheKVPoolConfig)
     return SingleNodeMemcacheManager(pool_config, case_name)
 
 
@@ -174,7 +176,7 @@ def _pool_runner(backend: str, use_layerwise: bool):
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_glm5_3_flash_tp8_inference() -> None:
     with patch.dict(os.environ, POOL_ENV):
-        runner_kwargs = dict(
+        runner_kwargs: dict[str, Any] = dict(
             tensor_parallel_size=TENSOR_PARALLEL_SIZE,
             quantization="ascend",
             max_model_len=POOL_MAX_MODEL_LEN,
