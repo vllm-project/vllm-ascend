@@ -25,8 +25,10 @@ packed = torch.ops._C_ascend.fast_concat_qkv_beta(qkv, beta)
 | `packed` | `[N, Q + B]` | Contiguous BF16 result |
 
 The inputs must be on the same NPU, and the total width must be at most 7680
-elements. The host adapter makes contiguous inputs when needed. A zero row
-count returns an empty result.
+elements. The kernel reads a 12-column beta view with stride `(16, 1)`
+directly, skipping four BF16 elements between rows. The host adapter makes
+contiguous inputs for other strided layouts. A zero row count returns an empty
+result.
 
 Other two-dimensional row packing paths on Ascend 950 can reuse this operator
 when both inputs have the same number of rows and meet the dtype, device and
@@ -38,8 +40,9 @@ The Ascend 950 branch of `csrc/build_aclnn.sh` includes this operator. The packa
 compiles the kernel in `op_kernel/` and its shape and tiling rules in `op_host/`.
 The Torch adapter passes the current AIV budget to ACLNN. The host tiling uses
 the minimum of the row count, the platform AIV count and this budget. The
-`[384, 4608]` and `[384, 12]` input pair selects the BS12 tiling key. All other
-supported shapes use the generic tiling key.
+`[384, 4608]` and `[384, 12]` input pair selects a BS12 tiling key for either
+compact or padded beta rows. Other supported shapes use the generic tiling
+keys.
 
 ## Validation
 

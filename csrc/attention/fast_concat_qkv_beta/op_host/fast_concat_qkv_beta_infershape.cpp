@@ -7,10 +7,14 @@ static ge::graphStatus InferShapeFastConcatQkvBeta(gert::InferShapeContext* cont
     const auto* qkv = context->GetInputShape(0);
     const auto* beta = context->GetInputShape(1);
     auto* out = context->GetOutputShape(0);
-    if (qkv == nullptr || beta == nullptr || out == nullptr || !ValidFastConcatShapes(*qkv, *beta)) {
+    if (qkv == nullptr || beta == nullptr || out == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    *out = gert::Shape({qkv->GetDim(0), qkv->GetDim(1) + beta->GetDim(1)});
+    const auto betaWidth = GetFastConcatBetaWidth(*qkv, *beta);
+    if (betaWidth == 0) {
+        return ge::GRAPH_FAILED;
+    }
+    *out = gert::Shape({qkv->GetDim(0), qkv->GetDim(1) + betaWidth});
     return ge::GRAPH_SUCCESS;
 }
 

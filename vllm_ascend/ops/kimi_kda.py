@@ -75,17 +75,8 @@ def _kda_bfg_stream() -> torch.npu.Stream:
 
 def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
     fast_concat = getattr(torch.ops._C_ascend, "fast_concat_qkv_beta", None)
-    if (
-        fast_concat is not None
-        and qkv.dtype == beta.dtype == torch.bfloat16
-        and qkv.ndim == beta.ndim == 2
-        and qkv.shape[0] == beta.shape[0]
-    ):
-        qkv_width = qkv.shape[1]
-        beta_width = beta.shape[1]
-        width = qkv_width + beta_width
-        if qkv_width > 0 and qkv_width % 16 == 0 and beta_width >= 12 and beta_width % 2 == 0 and width <= 7680:
-            return fast_concat(qkv, beta)
+    if fast_concat is not None and qkv.shape[-1] + beta.shape[-1] <= 7680:
+        return fast_concat(qkv, beta)
     return torch.cat((qkv, beta), dim=-1)
 
 

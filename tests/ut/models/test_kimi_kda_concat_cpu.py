@@ -19,7 +19,6 @@ def pack_qkv_beta():
     ascend_ops = SimpleNamespace()
     runtime = SimpleNamespace(
         Tensor=torch.Tensor,
-        bfloat16=torch.bfloat16,
         cat=torch.cat,
         ops=SimpleNamespace(_C_ascend=ascend_ops),
     )
@@ -48,19 +47,31 @@ def test_missing_fused_op_uses_torch_cat(pack_qkv_beta):
 
 
 @pytest.mark.parametrize(
-    ("qkv_width", "beta_width", "dtype"),
+    ("qkv_shape", "beta_shape", "dtype"),
     [
-        (32, 12, torch.float32),
-        (17, 12, torch.bfloat16),
-        (32, 10, torch.bfloat16),
-        (32, 13, torch.bfloat16),
-        (7680, 12, torch.bfloat16),
+        ((2, 32), (2, 12), torch.float32),
+        ((2, 17), (2, 12), torch.bfloat16),
+        ((2, 32), (2, 10), torch.bfloat16),
+        ((2, 32), (2, 13), torch.bfloat16),
+        ((32,), (12,), torch.bfloat16),
+        ((3, 32), (2, 12), torch.bfloat16),
     ],
 )
-def test_unsupported_inputs_use_torch_cat(pack_qkv_beta, qkv_width, beta_width, dtype):
+def test_native_op_validates_inputs(pack_qkv_beta, qkv_shape, beta_shape, dtype):
     pack, ops = pack_qkv_beta
-    qkv = torch.zeros((2, qkv_width), dtype=dtype)
-    beta = torch.ones((2, beta_width), dtype=dtype)
+    qkv = torch.zeros(qkv_shape, dtype=dtype)
+    beta = torch.ones(beta_shape, dtype=dtype)
+    ops.fast_concat_qkv_beta = Mock(side_effect=RuntimeError("native validation"))
+
+    with pytest.raises(RuntimeError, match="native validation"):
+        pack(qkv, beta)
+    ops.fast_concat_qkv_beta.assert_called_once_with(qkv, beta)
+
+
+def test_oversized_output_uses_torch_cat(pack_qkv_beta):
+    pack, ops = pack_qkv_beta
+    qkv = torch.zeros((2, 7680), dtype=torch.bfloat16)
+    beta = torch.ones((2, 12), dtype=torch.bfloat16)
     ops.fast_concat_qkv_beta = Mock()
 
     assert torch.equal(pack(qkv, beta), torch.cat((qkv, beta), dim=-1))

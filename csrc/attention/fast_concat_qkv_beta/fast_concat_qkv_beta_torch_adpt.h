@@ -24,7 +24,6 @@ inline at::Tensor fastConcatQkvBeta(const at::Tensor& qkv, const at::Tensor& bet
 
   c10_npu::NPUGuard guard(qkv.device());
   at::Tensor qkvC = qkv.contiguous();
-  at::Tensor betaC = beta.contiguous();
   at::Tensor packed = at::empty({numRows, qkvWidth + betaWidth}, qkvC.options());
   if (numRows == 0) {
     return packed;
@@ -36,7 +35,12 @@ inline at::Tensor fastConcatQkvBeta(const at::Tensor& qkv, const at::Tensor& bet
   const int64_t availableAiv = vectorCores;
   TORCH_CHECK(numRows <= std::numeric_limits<int32_t>::max() - std::min(numRows, availableAiv),
               "fast_concat_qkv_beta too many rows");
-  EXEC_NPU_CMD(aclnnFastConcatQkvBeta, qkvC, betaC, availableAiv, packed);
+
+  const bool paddedBeta = betaWidth == 12 && beta.stride(0) == 16 && beta.stride(1) == 1;
+  // Pass the contiguous storage span for the strided view. Stop at the last
+  // logical element so sliced storage does not need padding after its last row.
+  at::Tensor betaInput = paddedBeta ? beta.as_strided({(numRows - 1) * 16 + betaWidth}, {1}) : beta.contiguous();
+  EXEC_NPU_CMD(aclnnFastConcatQkvBeta, qkvC, betaInput, availableAiv, packed);
   return packed;
 }
 

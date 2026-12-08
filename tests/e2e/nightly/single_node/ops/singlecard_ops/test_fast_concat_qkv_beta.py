@@ -23,10 +23,23 @@ def test_fast_concat_qkv_beta(rows, q_width, b_width):
     assert meta.shape == actual.shape and meta.is_contiguous()
 
 
-def test_fast_concat_qkv_beta_graph():
+@pytest.mark.parametrize("rows,q_width,offset", [(1, 4608, 0), (384, 4608, 0), (513, 32, 3)])
+def test_fast_concat_qkv_beta_padded_rows(rows, q_width, offset):
+    generator = torch.Generator().manual_seed(117)
+    qkv = torch.randint(-32768, 32768, (rows, q_width), dtype=torch.int16, generator=generator)
+    # There are no padding elements after the last logical row.
+    storage = torch.randint(-32768, 32768, (offset + (rows - 1) * 16 + 12,), dtype=torch.int16, generator=generator)
+    beta = storage.view(torch.bfloat16).npu().as_strided((rows, 12), (16, 1), offset)
+    actual = torch.ops._C_ascend.fast_concat_qkv_beta(qkv.view(torch.bfloat16).npu(), beta)
+    expected = torch.cat((qkv, storage.as_strided((rows, 12), (16, 1), offset)), dim=1)
+    assert torch.equal(actual.cpu().view(torch.int16), expected)
+
+
+@pytest.mark.parametrize("beta_stride", [12, 16])
+def test_fast_concat_qkv_beta_graph(beta_stride):
     op = torch.ops._C_ascend.fast_concat_qkv_beta
     qkv = torch.ones((384, 4608), device="npu", dtype=torch.bfloat16)
-    beta = torch.zeros((384, 12), device="npu", dtype=torch.bfloat16)
+    beta = torch.zeros((384, beta_stride), device="npu", dtype=torch.bfloat16)[:, :12]
     op(qkv, beta)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()

@@ -19,7 +19,8 @@ class FastConcatQkvBeta {
     outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(packed));
   }
 
-  __aicore__ inline void Process(TPipe& pipe, int32_t numRows, int32_t qkvWidth, int32_t betaWidth);
+  __aicore__ inline void Process(
+      TPipe& pipe, int32_t numRows, int32_t qkvWidth, int32_t betaWidth, int32_t betaRowStride);
 
  private:
   GlobalTensor<bfloat16_t> qkvGm_;
@@ -28,7 +29,7 @@ class FastConcatQkvBeta {
 };
 
 __aicore__ inline void FastConcatQkvBeta::Process(
-    TPipe& pipe, int32_t numRows, int32_t qkvWidth, int32_t betaWidth) {
+    TPipe& pipe, int32_t numRows, int32_t qkvWidth, int32_t betaWidth, int32_t betaRowStride) {
   const uint32_t blockIdx = GetBlockIdx();
   const uint32_t blockNum = GetBlockNum();
   const int32_t outStride = qkvWidth + betaWidth;
@@ -56,10 +57,11 @@ __aicore__ inline void FastConcatQkvBeta::Process(
     DataCopy(ubAll[0], qkvGm_[static_cast<int64_t>(rStart + off) * qkvWidth], qkvRdParams);
     // Each BF16 beta row is padded to a DataBlock. The next beta row skips
     // the next row's QKV region, so its gap is qkvWidth / 16 DataBlocks.
-    const DataCopyExtParams betaRdParams{static_cast<uint16_t>(curR), static_cast<uint32_t>(betaWidth * 2), 0,
+    const DataCopyExtParams betaRdParams{static_cast<uint16_t>(curR), static_cast<uint32_t>(betaWidth * 2),
+                                         static_cast<uint32_t>((betaRowStride - betaWidth) * 2),
                                          qkvWidth / kUbAlignElements, 0};
     DataCopyPad<bfloat16_t, PaddingMode::Normal>(
-        ubAll[qkvWidth], betaGm_[static_cast<int64_t>(rStart + off) * betaWidth], betaRdParams, padCfg);
+        ubAll[qkvWidth], betaGm_[static_cast<int64_t>(rStart + off) * betaRowStride], betaRdParams, padCfg);
     SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
 
@@ -85,9 +87,14 @@ extern "C" __global__ __aicore__ void fast_concat_qkv_beta(
   FastConcatQkvBeta op;
   op.Init(qkv, beta, packed);
   if (TILING_KEY_IS(1)) {
-    op.Process(pipe, 384, 4608, 12);
+    op.Process(pipe, 384, 4608, 12, 12);
+  } else if (TILING_KEY_IS(2)) {
+    op.Process(pipe, 384, 4608, 12, 16);
   } else if (TILING_KEY_IS(0)) {
     GET_TILING_DATA(data, tiling);
-    op.Process(pipe, data.rows, data.qkvWidth, data.betaWidth);
+    op.Process(pipe, data.rows, data.qkvWidth, data.betaWidth, data.betaWidth);
+  } else if (TILING_KEY_IS(3)) {
+    GET_TILING_DATA(data, tiling);
+    op.Process(pipe, data.rows, data.qkvWidth, 12, 16);
   }
 }
