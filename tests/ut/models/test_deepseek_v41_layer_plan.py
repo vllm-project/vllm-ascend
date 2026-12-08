@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 # ruff: noqa: E402
 
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip(
@@ -15,6 +17,7 @@ from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41SharedAttentionState,
     build_layer_plan,
+    build_prefill_moe_graph_plan,
 )
 
 
@@ -31,6 +34,7 @@ def text_config() -> DeepseekV41Config:
             "candidate_block_size": 8,
             "index_topk": 512,
             "engram_layer_ids": [1, 14],
+            "sliding_window": 128,
         }
     )
 
@@ -67,6 +71,18 @@ def test_source_roles_and_engram_slots(text_config: DeepseekV41Config):
     assert topology.layer(1).engram_slot == 0
     assert topology.layer(14).engram_slot == 1
     assert topology.layer(0).kv_source_layer is None
+
+
+def test_prefill_graph_plan_comes_from_v41_adapter(text_config: DeepseekV41Config):
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4),
+    )
+    assert build_prefill_moe_graph_plan(text_config, vllm_config) == ((1024, 128), 20)
+    vllm_config.scheduler_config.max_num_batched_tokens = 8192
+    assert build_prefill_moe_graph_plan(text_config, vllm_config) == ((), 20)
+    text_config.kv_source_layer_ids = []
+    assert build_prefill_moe_graph_plan(text_config, vllm_config) == ((), -1)
 
 
 def test_shared_state_resets_sparse_attention_metadata():

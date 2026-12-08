@@ -1,0 +1,6 @@
+pr: 25090
+entries:
+  - category: performance
+    text: >-
+      Added bounded, model-owned eager-prefill MoE NPU graphs with private
+      graph-pool slack budgeting for DeepSeek V4.1 Flash prefill on Ascend A2.

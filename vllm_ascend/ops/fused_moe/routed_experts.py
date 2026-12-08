@@ -18,7 +18,7 @@ from collections.abc import Iterable
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config
+from vllm.config import ModelConfig, get_current_vllm_config
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -48,6 +48,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     get_moe_comm_method,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
+from vllm_ascend.ops.fused_moe.prefill_graph import prefill_moe_graph_sizes, run_prefill_moe_graph
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
@@ -405,6 +406,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     matching upstream vLLM's RoutedExperts responsibility split.
     """
 
+    _prefill_moe_graph_config: ModelConfig | None = None
+
     def __init__(
         self,
         *args,
@@ -427,6 +430,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
         self.return_with_event = False
+        self._prefill_moe_graph_config = vllm_config.model_config if prefill_moe_graph_sizes(vllm_config) else None
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
         if runner_type is None:
@@ -570,6 +574,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         if routes and self.layer_name in routes:
             with bind_draft_moe_layer(self.layer_name):
                 return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+        if self._prefill_moe_graph_config is not None:
+            method = get_moe_comm_method(_EXTRA_CTX.moe_comm_type, self.moe_config)
+            result = run_prefill_moe_graph(
+                method, self._prefill_moe_graph_config, self, hidden_states, router_logits, input_ids
+            )
+            if result is not None:
+                return result
         return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
 
     def _forward_with_preselected_comm(
