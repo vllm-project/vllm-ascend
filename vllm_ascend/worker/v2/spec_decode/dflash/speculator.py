@@ -122,6 +122,8 @@ def _prepare_dflash_inputs_with_block_stride(
 
 
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+    # Older vLLM DFlash constructors do not set the prefill mode on the instance.
+    context_kv_only = False
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()

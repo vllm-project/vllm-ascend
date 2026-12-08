@@ -28,7 +28,9 @@ from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as dflash2_spec
 from vllm_ascend.worker.v2.spec_decode.dmtp2.speculator import AscendDMTP2Speculator
 
 
-def _build_speculator(*, num_speculative_steps: int, max_num_reqs: int = 4, top_k: int = 3):
+def _build_speculator(
+    *, num_speculative_steps: int, max_num_reqs: int = 4, top_k: int = 3, context_kv_only: bool | None = None
+):
     """Construct without the real draft model / NPU wiring."""
 
     def fake_base_init(self, vllm_config, device):
@@ -42,7 +44,8 @@ def _build_speculator(*, num_speculative_steps: int, max_num_reqs: int = 4, top_
         self.device = device
         self.top_k = top_k
         self.use_draft_logits = False
-        self.context_kv_only = False
+        if context_kv_only is not None:
+            self.context_kv_only = context_kv_only
         self.enable_adaptive_verification = False
         self.draft_logits = None
         self.parallel_drafting_token_id = 0
@@ -60,6 +63,17 @@ def _build_speculator(*, num_speculative_steps: int, max_num_reqs: int = 4, top_
     )
     with patch.object(dflash2_spec.DFlash2Speculator, "__init__", fake_base_init):
         return AscendDMTP2Speculator(vllm_config, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("context_kv_only", [None, False])
+def test_full_prefill_mode_supports_legacy_and_current_vllm(context_kv_only):
+    speculator = _build_speculator(num_speculative_steps=7, context_kv_only=context_kv_only)
+    assert speculator.context_kv_only is False
+
+
+def test_context_kv_only_prefill_is_rejected():
+    with pytest.raises(NotImplementedError, match="native MTP cache"):
+        _build_speculator(num_speculative_steps=7, context_kv_only=True)
 
 
 @pytest.mark.parametrize("num_speculative_steps", [2, 3, 7])
