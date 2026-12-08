@@ -2060,8 +2060,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         num_decode_tokens = 0
         flashinfer_eager_decode = (
             not self.use_pcp
-            and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
             and flashinfer_kimi_enabled(self.vllm_config, require_eager=True)
+            and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
         )
         if is_pcp_sharded or self.use_dcp or flashinfer_eager_decode:
             # PCP gather, native DCP store and the eager FlashInfer prologue need the decode boundary.
