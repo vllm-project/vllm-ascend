@@ -10,7 +10,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import HiSparsePageSpec, KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
@@ -160,7 +160,7 @@ def resolve_ascend_hisparse_specs(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
     attn_layers: Mapping[str, Any],
-    configs: dict[str, Any] | None = None,
+    configs: dict[str, Any],
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES

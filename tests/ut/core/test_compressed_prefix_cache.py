@@ -62,7 +62,7 @@ def _make_full_manager(
         enable_caching=True,
         hash_block_size=physical_block_size,
     )
-    layout = spec if vllm_version_is("0.34.0") else KVCacheGroupSpec(["layer"], spec)
+    layout = KVCacheGroupSpec(["layer"], spec)
     manager = FullAttentionManager(
         layout,
         block_pool=block_pool,

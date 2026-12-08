@@ -31,7 +31,6 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
@@ -114,12 +113,9 @@ def _cache_configs(
         cache_role=SparseCacheRole.INDEXER,
     )
     builder = AscendKVCacheConfigBuilder()
-    if vllm_version_is("0.34.0"):
-        groups = builder.get_kv_cache_groups(config, specs)
-    else:
-        groups = builder.get_kv_cache_groups(
-            config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-        )
+    groups = builder.get_kv_cache_groups(
+        config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    )
     cache = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=device_blocks)
     if host_blocks is not None:
         # Model the number of usable Host pages left after other requests.

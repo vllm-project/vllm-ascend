@@ -26,7 +26,7 @@ from vllm_ascend.models.glm5next.cache_config import (
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
 @pytest.mark.parametrize("pool", [4, 16])
@@ -410,12 +410,8 @@ def test_worker_defers_glm5_next_page_alignment_to_planner(monkeypatch, method, 
         for name, spec in (specs | draft_specs).items()
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    if vllm_version_is("0.34.0"):
-        monkeypatch.setattr(attn_utils, "customize_attention_spec", lambda _backend, spec: spec)
-        get_layer_caches = attn_utils.get_kv_cache_spec
-    else:
-        monkeypatch.setattr(attn_utils, "customize_layer_config", lambda _backend, config, _name: config)
-        get_layer_caches = attn_utils.get_kv_cache_layer_configs
+    monkeypatch.setattr(attn_utils, "customize_layer_config", lambda _backend, config, _name: config)
+    get_layer_caches = attn_utils.get_kv_cache_layer_configs
 
     worker_caches = get_layer_caches(config)
     kda_cache = worker_caches[kda_name]
@@ -478,10 +474,7 @@ def test_worker_preserves_glm5_next_physical_pool_budget(monkeypatch, use_sparse
             indexes_kv_by_block_stride=True,
         )
     builder = AscendKVCacheConfigBuilder()
-    if vllm_version_is("0.34.0"):
-        groups = get_glm5_next_kv_cache_groups(config, specs)
-    else:
-        groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(specs))
+    groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(specs))
     # Supply exactly enough physical memory for the configured context. The
     # generic discount incorrectly makes this valid shared pool fail admission.
     required = planning._max_memory_usage_bytes_from_groups(builder, config, groups)
@@ -500,10 +493,7 @@ def test_worker_preserves_glm5_next_physical_pool_budget(monkeypatch, use_sparse
 
     assert budget == required
     pool_bytes = builder._get_pool_bytes_per_block(config, groups)
-    if vllm_version_is("0.34.0"):
-        plan = get_glm5_next_kv_cache_config(config, groups, budget // pool_bytes)
-    else:
-        plan = builder.get_kv_cache_config_from_groups(config, groups, budget // pool_bytes)
+    plan = builder.get_kv_cache_config_from_groups(config, groups, budget // pool_bytes)
     assert plan.num_blocks * pool_bytes == required
     assert sum(tensor.size for tensor in plan.kv_cache_tensors) == required
 

@@ -27,7 +27,6 @@ from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
@@ -46,13 +45,12 @@ def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
             head_parallel=True,
         )
     assert tuple(linear.weight.shape) == (10, 6)
-    if not vllm_version_is("0.34.0"):
-        # The head-parallel path bypasses the merged-layer constructor.
-        assert linear._checkpoint_output_sizes == [4, 8, 8]
-        assert not getattr(linear.weight, "fill_on_reload", False)
-        linear.weight.data.fill_(3)
-        linear._zero_output_padding(linear.weight)
-        torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
+    # The head-parallel path bypasses the merged-layer constructor.
+    assert linear._checkpoint_output_sizes == [4, 8, 8]
+    assert not getattr(linear.weight, "fill_on_reload", False)
+    linear.weight.data.fill_(3)
+    linear._zero_output_padding(linear.weight)
+    torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
 
 
 class _RecordingLinear(nn.Module):

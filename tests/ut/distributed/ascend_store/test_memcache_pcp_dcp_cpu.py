@@ -116,11 +116,6 @@ def _load_production():
         {"_make_layerwise_hit_check_keys", "_query_layerwise_block_hits"},
         "LayerwiseKVPoolScheduler",
     )
-    load(
-        str(_ROOT / "vllm_ascend/patch/platform/patch_kv_cache_coordinator.py"),
-        {"_get_effective_block_size"},
-        "AscendHybridKVCacheCoordinator",
-    )
     load("hisparse/layout.py", {"build_pool_key_namespace"})
     tree = ast.parse((_STORE / "hisparse/layout.py").read_text(encoding="utf-8"))
     constants = [
@@ -297,7 +292,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
             self.assertEqual(builder.make_hit_check_keys(0, "hash", 1), [f"model@pp{s}@hash@0" for s in range(4)])
             self.assertEqual(builder.make_partial_key("model", "r", 0, 1, 20, 0), "model@partial@r@0@1@20@pp0@0")
 
-    def test_state_spans_match_core_for_plain_and_uniform_groups(self):
+    def test_dcp_scales_only_sharded_groups_for_plain_and_uniform_layouts(self):
         groups = self.groups()
         groups.append(SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False)))
         groups.append(SimpleNamespace(kv_cache_spec=_UniformSpecs(_MambaSpec())))
@@ -305,17 +300,6 @@ class TestMemcachePCPDCP(unittest.TestCase):
         for dcp in (1, 2, 4, 8):
             with self.subTest(dcp=dcp):
                 self.assertEqual(infer(16, groups, dcp_size=dcp), [16 * dcp, 32, 16, 32])
-                core = SimpleNamespace(dcp_world_size=dcp)
-                expected = [
-                    self.production["_get_effective_block_size"](
-                        core,
-                        next(iter(group.kv_cache_spec.kv_cache_specs.values()))
-                        if isinstance(group.kv_cache_spec, _UniformSpecs)
-                        else group.kv_cache_spec,
-                    )
-                    for group in groups
-                ]
-                self.assertEqual(infer(16, groups, dcp_size=dcp), expected)
         self.assertEqual(infer(16, None, dcp_size=8), [128])
         self.assertEqual(infer(16, groups), [16, 32, 16, 32])
 

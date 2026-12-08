@@ -7,21 +7,14 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
-from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode
 
 GDN_CHECKPOINT_ALIGNMENT = 64
 
 
 def _supports_checkpoint_boundary_policy(config) -> bool:
-    # Ascend's connector-specific split rules and legacy EAGLE block-drop
-    # overrides can disagree with the upstream worker checkpoint planner.
-    # Never advertise a cache page whose token boundary we cannot reproduce.
-    if config.kv_transfer_config is not None:
-        return False
-    if not vllm_version_is("0.34.0"):
-        return True
-    spec = config.speculative_config
-    return spec is None or bool(getattr(config, "num_hash_lookahead_tokens", 0)) or not spec.use_eagle_block_drop()
+    # Connector split rules can diverge from the upstream checkpoint planner.
+    return config.kv_transfer_config is None
 
 
 def initialize_gdn_checkpoints(layer) -> None:
@@ -40,10 +33,7 @@ def initialize_gdn_checkpoints(layer) -> None:
     ):
         return
     if not _supports_checkpoint_boundary_policy(config):
-        logger.warning_once(
-            "GDN internal prefill checkpoints use existing prefill scheduling with "
-            "KV transfer or legacy EAGLE block dropping without lookahead hashes."
-        )
+        logger.warning_once("GDN internal prefill checkpoints use existing prefill scheduling with KV transfer.")
         return
     from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
     from vllm.v1.kv_cache_interface import MambaSpec
