@@ -5,4 +5,4 @@ entries:
   - category: bugfix
     text: Fixed startup failures for quantized GLM models using shared-expert multistream overlap with vLLM main.
   - category: bugfix
-    text: Fixed GLM layerwise MemCache startup and recurrent-state reuse with vLLM main when local HBM prefix caching is disabled.
+    text: Fixed GLM layerwise MemCache startup and recurrent-state reuse with vLLM main when local HBM prefix caching is disabled, including materializing public prefix checkpoints at the common DCP cache-page boundary.

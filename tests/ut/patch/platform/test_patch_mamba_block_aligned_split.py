@@ -31,8 +31,11 @@ def _scheduler(
     is_kv_consumer: bool | None,
     is_kv_producer: bool | None = None,
     uses_sparse_index_kpool: bool = False,
+    uses_store: bool = True,
 ):
     kv_transfer_config = None if is_kv_consumer is None else SimpleNamespace(is_kv_consumer=is_kv_consumer)
+    if kv_transfer_config is not None:
+        kv_transfer_config.kv_connector = "AscendStoreConnector" if uses_store else "MooncakeConnectorV2"
     if kv_transfer_config is not None and is_kv_producer is not None:
         kv_transfer_config.is_kv_producer = is_kv_producer
     # vLLM main added `mamba_has_prefill_checkpoint_blocks` (gated by
@@ -42,16 +45,19 @@ def _scheduler(
     scheduler_kwargs["mamba_fine_grained_prefix_cache"] = False
     scheduler_kwargs["mamba_shared_prefix_checkpoint"] = False
     indexer_config = {"index_topk": 2048, "index_kpool": 4} if uses_sparse_index_kpool else {}
+    cache_config = SimpleNamespace(block_size=384, enable_prefix_caching=False)
     return SimpleNamespace(
         vllm_config=SimpleNamespace(
             kv_transfer_config=kv_transfer_config,
+            cache_config=cache_config,
             speculative_config=None,
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(),
                 hf_text_config=SimpleNamespace(**indexer_config),
             ),
         ),
-        cache_config=SimpleNamespace(block_size=384),
+        cache_config=cache_config,
         block_size=128,
         use_eagle=True,
         use_eagle_block_drop=True,
@@ -209,7 +215,7 @@ def test_sparse_index_kpool_stops_at_last_cacheable_boundary():
 )
 def test_sparse_index_kpool_materializes_reusable_dcp_checkpoint(prompt_tokens, fine_grained, checkpoint):
     scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True, uses_sparse_index_kpool=True)
-    scheduler.cache_config.enable_prefix_caching = True
+    scheduler.cache_config.enable_prefix_caching = vllm_version_is("0.34.0") or fine_grained
     scheduler.vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=4)
     scheduler.block_size = 8_704
     scheduler.hash_block_size = scheduler.cache_config.block_size = 2_176
@@ -226,7 +232,8 @@ def test_sparse_index_kpool_materializes_reusable_dcp_checkpoint(prompt_tokens, 
         ends.append(request.num_computed_tokens)
 
     assert checkpoint in ends
-    assert all(end % scheduler.block_size == 0 for end in ends if end < checkpoint)
+    if vllm_version_is("0.34.0") or not fine_grained:
+        assert all(end % scheduler.block_size == 0 for end in ends if end < checkpoint)
 
 
 def test_sparse_index_kpool_does_not_round_small_chunk_to_zero():
@@ -278,6 +285,39 @@ def test_patch_is_registered_with_upstream_signature():
     # inside _mamba_block_aligned_split; no separate wrapper remains.
     assert registered is _mamba_block_aligned_split
     assert inspect.signature(_mamba_block_aligned_split) == inspect.signature(_original_mamba_block_aligned_split)
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Main limits the adaptation to Store")
+@pytest.mark.parametrize("consumer", [False, True])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_main_plain_pd_delegates_to_native(monkeypatch, consumer, sparse):
+    scheduler = _scheduler(is_kv_consumer=consumer, uses_sparse_index_kpool=sparse, uses_store=False)
+    observed = []
+
+    def original(*args):
+        observed.append(args)
+        return 7
+
+    monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", original)
+    request = _request()
+    assert _mamba_block_aligned_split(scheduler, request, 8, 2, 3) == 7
+    assert observed == [(scheduler, request, 8, 2, 3)]
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Main retains native APC splitting")
+def test_main_store_with_apc_delegates_to_native(monkeypatch):
+    scheduler = _scheduler(is_kv_consumer=False, uses_sparse_index_kpool=True)
+    scheduler.cache_config.enable_prefix_caching = True
+    observed = []
+
+    def original(*args):
+        observed.append(args)
+        return 7
+
+    monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", original)
+    request = _request()
+    assert _mamba_block_aligned_split(scheduler, request, 8) == 7
+    assert observed == [(scheduler, request, 8, 0, 0)]
 
 
 # ---------------------------------------------------------------------------
