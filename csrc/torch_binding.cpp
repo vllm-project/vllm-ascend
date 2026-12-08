@@ -34,12 +34,10 @@
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
-#include "mla_preprocess/mla_preprocess_torch_adpt.h"
-#endif
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
+#include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
@@ -486,7 +484,8 @@ void unregister_pinned_host_mmap(const torch::Tensor& host_tensor)
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 // Direct kernel wrappers depend on vllm_ascend_kernels, which is skipped on
-// 310P and A5 builds.
+// 310P and A5 builds. The LoRA wrappers below are guarded separately because
+// their kernels are built on 310P as well.
 void swap_blocks_impl(torch::Tensor& src, torch::Tensor& dst,
                  const torch::Tensor& block_mapping, aclrtStream stream)
 {
@@ -544,6 +543,11 @@ void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
     return;
 }
 
+#endif
+
+// LoRA kernels are also built on 310P, where the remaining direct kernels are
+// not available.
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
 AscendType get_dtype_from_torch(at::ScalarType scalarType)
 {
     if (scalarType == at::ScalarType::Float) {
@@ -2899,6 +2903,25 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("chunk_fwd_o_vllm", torch::kPrivateUse1, &vllm_ascend::chunk_fwd_o_vllm);
 
 
+#ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
+    // LoRA custom ops: the AscendC LoRA kernels are built on 310P as well.
+    // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
+    ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");
+    ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);
+
+    ops.def(
+        "bgmv_expand(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
+    ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
+
+    ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
+    ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
+
+    ops.def(
+        "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
+    ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+#endif
 }
 #else
 // Pybind on other platform
@@ -2960,6 +2983,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "              bool activate_left=False, "
         "              int dst_type=36) -> (Tensor y, Tensor mxscale)");
     ops.impl("situ_mx_quant", torch::kPrivateUse1, &vllm_ascend::situ_mx_quant);
+
+    ops.def(
+        "gmm_swiglu_oai_mx_quant(Tensor x, Tensor[] weight, Tensor[] weight_scale, Tensor x_scale, "
+        "Tensor group_list, int? group_list_type=None, float? clamp_limit=None, float? glu_alpha=None, "
+        "float? glu_bias=None, float? dst_type_max=None) -> (Tensor output, Tensor output_scale)");
+    ops.impl("gmm_swiglu_oai_mx_quant", torch::kPrivateUse1, &vllm_ascend::gmm_swiglu_oai_mx_quant);
 
     ops.def(
         "grouped_matmul_situ_quant(Tensor x, Tensor weight, Tensor weight_scale, Tensor? weight_assist_matrix, "
@@ -3036,19 +3065,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
-
-    // Callers consume the output buffers directly. Register only the writes for AOTAutograd.
-    ops.def(
-        "mla_preprocess(Tensor hiddenState, Tensor wdqkv,"
-        "               Tensor? descale0, Tensor gamma1, Tensor? beta1, Tensor wuq, Tensor? descale1,"
-        "               Tensor gamma2, Tensor? cos, Tensor? sin, Tensor wuk, Tensor kv_cache,"
-        "               Tensor kv_cache_rope, Tensor slotmapping, Tensor? quant_scale0,"
-        "               Tensor? quant_offset0, Tensor? bias0, Tensor? quant_scale1, Tensor? quant_offset1,"
-        "               Tensor? bias1, Tensor? ctkv_scale, Tensor? q_nope_scale, str? cache_mode,"
-        "               str? quant_mode, bool? enable_inner_out, Tensor(a!) q_out0, Tensor(b!) kv_cache_out0,"
-        "               Tensor(c!) q_out1, Tensor(d!) kv_cache_out1, Tensor(e!) inner_out) -> ()"
-    );
-    ops.impl("mla_preprocess", torch::kPrivateUse1, &vllm_ascend::mla_preprocess);
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);

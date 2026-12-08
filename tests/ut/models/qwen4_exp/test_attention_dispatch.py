@@ -223,8 +223,10 @@ def load_builder(*, full_graph=False):
         GBSA_PAGE_SIZE=128,
     )
     exec(compile(ast.Module(body=[builder], type_ignores=[]), str(source), "exec"), namespace)
-    cls = namespace["AscendQSAMetadataBuilder"]
-    return cls.__new__(cls), plans
+    builder_cls = namespace["AscendQSAMetadataBuilder"]
+    instance = builder_cls.__new__(builder_cls)
+    instance.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    return instance, plans
 
 
 @pytest.mark.parametrize(

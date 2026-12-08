@@ -42,6 +42,8 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 === "950DT Products"
@@ -824,6 +826,10 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
 ### 5.4 Pooled Prefill-Decode Disaggregation
 
+!!! warning "Validation only"
+
+    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists non-layerwise MemCache KV pooling as unsupported for Qwen3.6-35B-A3B on A3 and 950DT. Use the examples in this section to validate the configurations.
+
 Add a shared MemCache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
 
 #### 5.4.1 Prepare MemCache
@@ -1252,6 +1258,10 @@ Recommended tuning order:
 for cold requests that share a long prefix and have different suffixes.
 Check HBM usage, since retaining more checkpoints can increase cache use.
 
+**Hybrid block size and prefix-cache hit rate.** Qwen3.6-35B-A3B uses a hybrid attention architecture, so the effective block size is derived at startup so that one attention page can index the recurrent-state cache page: it is computed from the per-NPU recurrent state size and the per-token attention KV size, and the `--block-size` CLI value acts only as a lower bound. For Qwen3.6-35B-A3B the resolved value is `1152` when the KV cache uses the default bf16 dtype; with `--kv-cache-dtype mxfp8` the C8 kernel block is `512` tokens, so the value is a multiple of `512` and is not `1152`. The startup log line containing `Setting attention block size to <N> tokens` reports the value for the current configuration (for the default bf16 case, `<N>` is `1152`). Check this log line instead of assuming the CLI value took effect, and compare that value across releases when upgrading (the derivation depends on the recurrent state size and the alignment rules of each version), re-baselining prefix-cache-sensitive benchmarks before drawing performance conclusions.
+
+By default, prefix caching matches whole blocks only, so a shared prefix aligned to the block boundary (a multiple of the resolved block size) achieves the maximum hit rate, while a prefix just inside a block boundary leaves a residual that must be recomputed on every request. When `--prefix-match-unit` is set, hits can also land inside a physical block, so aligning the shared prefix to that unit is enough and the residual can be reused (see the [Qwen3.8-27B tutorial](./Qwen3.8-27B.md) for the trade-offs). When the shared prefix is a system prompt under your control, size it to a multiple of the resolved block size (or of the configured prefix match unit).
+
 ### 9.3 Model-Specific Optimizations
 
 | Optimization | Enablement | Benefit | Notes |
@@ -1264,7 +1274,7 @@ Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section only covers model-specific issues for Qwen3.6-35B-A3B.
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 ### 10.1 Why does the service report OOM during startup or soon after accepting requests?
 
@@ -1281,3 +1291,7 @@ For common environment, installation, and general parameter issues, refer to [Pu
 **Cause:** Prefix caching only helps when requests share reusable prefixes. For random prompts or low cache hit rates, it may add memory pressure without visible gains.
 
 **Solution:** Enable prefix caching for repeated-prefix workloads. For random benchmark datasets or memory-constrained long-context workloads, compare with `--no-enable-prefix-caching`.
+
+### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
