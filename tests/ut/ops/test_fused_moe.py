@@ -3124,6 +3124,16 @@ def test_maybe_fused_muls_add_dispatch(monkeypatch):
     assert result is expected
     fused_op.assert_called_once_with(routed, shared, 2.5)
 
+    fused_op.reset_mock()
+    routed = torch.ones((2, 5), dtype=torch.bfloat16)[:, :4]
+    assert not routed.is_contiguous()
+    runner._maybe_apply_routed_scale_to_output = lambda shared, routed: (shared, routed * 2.5)
+    runner.apply_routed_output_transform = lambda routed: routed
+    runner._combine_shared_and_routed_output = torch.add
+    result = AscendMoERunner._maybe_fused_muls_add(runner, shared, routed)
+    fused_op.assert_not_called()
+    torch.testing.assert_close(result, shared + routed * 2.5)
+
 
 def _stub_moe_runner_init(
     monkeypatch,

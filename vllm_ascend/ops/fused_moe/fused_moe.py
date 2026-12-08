@@ -349,6 +349,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 self._explicit_muls_add
                 and shared_output is not None
                 and fused_output.dtype in (torch.bfloat16, torch.float32)
+                and fused_output.is_contiguous()
             ):
                 return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
 
