@@ -1,6 +1,8 @@
 # Source: https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/zai-org/GLM-5.3.yaml
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 meta:
+  default_variant:
+    ascend_910b: ascend_w8a8c8
   hardware:
     ascend_950pr_8x: verified
     ascend_910b: verified
@@ -121,7 +123,7 @@ presets:
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w8a8c8]
-    default: false
+    default: true
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend

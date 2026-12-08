@@ -1,6 +1,8 @@
 # Source: https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/zai-org/GLM-5.3-Flash.yaml
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 meta:
+  default_variant:
+    ascend_910b: ascend_w8a8
   hardware:
     ascend_950pr_8x: verified
     ascend_950dt: verified
@@ -19,6 +21,8 @@ hardware_notes:
       label: vLLM Ascend GLM-5.3-Flash tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html
 strategy_hardware:
+  single_node_tp:
+    ascend_910b: unsupported
   single_node_tep:
     npu: unsupported
   single_node_dep:
@@ -180,7 +184,7 @@ presets:
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w8a8]
-    default: false
+    default: true
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
