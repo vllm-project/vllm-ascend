@@ -925,6 +925,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.use_aux_hidden_state_outputs = False
     runner.encoder_cache = None
     runner.num_speculative_steps = int(with_draft)
+    runner.vllm_config.num_spec_tokens_for_verification = int(with_draft)
     runner.speculative_config = (
         SimpleNamespace(prefill_context_kv_only=False, draft_model_config=SimpleNamespace(model="draft"))
         if with_draft
@@ -1384,6 +1385,7 @@ def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=Fal
     self.max_model_len = 32
     self.max_num_tokens = 8
     self.num_speculative_steps = 1 if speculative else 0
+    vllm_config.num_spec_tokens_for_verification = self.num_speculative_steps
     self.vocab_size = 16
     self.dtype = torch.float16
     self.req_states = object()
