@@ -179,4 +179,5 @@ def test_dsv41_flash_fp8_memcache_dp8() -> None:
         perf_shared_tokens=PERF_SHARED_TOKENS,
         perf_seed_block_tokens=BLOCK_SIZE,
         perf_assert_equal_hits=True,
+        throughput_ratio=0.90,
     )

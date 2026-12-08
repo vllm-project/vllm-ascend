@@ -173,5 +173,6 @@ def test_glm53_flash_w8a8_mxfp8_memcache_tp8() -> None:
         perf_reset_local=True,
         perf_seed_concurrency=True,
         perf_assert_equal_hits=True,
+        throughput_ratio=0.90,
         gate=True,
     )

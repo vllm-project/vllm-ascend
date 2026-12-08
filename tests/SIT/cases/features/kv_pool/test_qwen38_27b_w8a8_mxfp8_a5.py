@@ -227,4 +227,5 @@ def test_qwen38_w8a8_mxfp8_pool_ab(backend: str) -> None:
         perf_reset_local=True,
         perf_seed_concurrency=True,
         perf_assert_equal_hits=True,
+        throughput_ratio=0.95,
     )
