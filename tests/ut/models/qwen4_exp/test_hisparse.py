@@ -3,12 +3,42 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import hisparse
+from vllm_ascend.models.qwen4_exp import hisparse, qsa
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"max_query_len": 2},
+        {"num_actual_tokens": 3},
+        {"is_prefilling": torch.tensor([True, False])},
+        {"query_start_loc": torch.tensor([0, 1, 2])},
+    ],
+)
+def test_triton_indexer_metadata_only_used_for_scoped_single_token_decode(monkeypatch, overrides):
+    triton_builder = Mock(return_value="triton")
+    torch_builder = Mock(return_value="torch")
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", triton_builder)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", torch_builder)
+    common = SimpleNamespace(
+        max_query_len=1,
+        num_actual_tokens=2,
+        num_reqs=2,
+        query_start_loc=SimpleNamespace(device=SimpleNamespace(type="npu")),
+        is_prefilling=torch.tensor([False, False]),
+    )
+    vars(common).update(overrides)
+
+    with qsa.use_triton_qsa_indexer_metadata(True):
+        assert qsa.qsa_indexer.build_qsa_metadata(common) == ("torch" if overrides else "triton")
+    assert qsa.qsa_indexer.build_qsa_metadata(common) == "torch"
 
 
 def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeypatch):
@@ -206,7 +236,7 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
 def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     query = torch.zeros(1, 1, 8)
     slots = torch.arange(1)
-    cache = Mock()
+    cache = Mock(all_context_pages_resident=False)
     cache.write_target.return_value = torch.empty(1, 128, 16), slots[:0], 0
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
     layer = SimpleNamespace(
@@ -215,6 +245,7 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     metadata = SimpleNamespace(
         num_actual_tokens=1,
         num_decode_tokens=1,
+        hisparse_for_capture=False,
         slot_mapping=slots,
         block_size=128,
         req_id_per_token=torch.zeros(1, dtype=torch.int32),
@@ -228,3 +259,51 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
 
     store.assert_not_called()
     cache.swap_in.assert_called_once()
+
+
+@pytest.mark.parametrize("for_capture", [False, True], ids=["eager", "capture"])
+def test_resident_decode_dispatch(monkeypatch, for_capture):
+    query = torch.zeros(2, 1, 8)
+    # The backing has one padding row between pages.
+    resident = torch.arange(4 * 129 * 16, dtype=torch.float32).reshape(4, 129, 16)[:, :128]
+    slots = torch.empty(0, dtype=torch.int64)
+    cache = Mock(
+        all_context_pages_resident=True,
+        block_table=torch.tensor([[2, 1], [0, 0], [3, 2]], dtype=torch.int32),
+        runtime=SimpleNamespace(request_state_indices=torch.tensor([2, 0], dtype=torch.int32)),
+    )
+    cache.write_target.return_value = resident, slots, 0
+    cache.swap_in.return_value = torch.tensor(
+        [[511, 512, 513, 514, -1, -1, -1, -1, 258, 259, -1], [258, 259, 260, 261, -1, -1, -1, -1, 262, -1, -1]],
+        dtype=torch.int32,
+    )
+    group = Mock(logical_topk_indices=torch.empty(2, 11, dtype=torch.int32))
+    group.physical_kv_cache.return_value = resident
+    layer = SimpleNamespace(
+        index_group=group, hisparse_cache=cache, num_kv_heads=1, indexer=SimpleNamespace(token_topk=8)
+    )
+    metadata = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=2,
+        num_decode_tokens=2,
+        slot_mapping=slots,
+        block_size=128,
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        hisparse_for_capture=for_capture,
+    )
+    attend = Mock()
+    monkeypatch.setattr(hisparse, "qsa_gbsa_attention", attend)
+    selected = torch.tensor([[31, -1, 128, 129, -1], [0, -1, 4, -1, -1]], dtype=torch.int32)
+    hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, torch.empty_like(query))
+
+    if for_capture:
+        cache.swap_in.assert_called_once()
+    else:
+        cache.swap_in.assert_not_called()
+    attend.assert_called_once()
+    _, keys, values, _, _, _, _, lengths, _ = attend.call_args.args
+    assert lengths.tolist() == [6, 5]
+    packed = torch.cat((keys, values), dim=-1)[:, :, 0]
+    torch.testing.assert_close(packed[0, :6], torch.cat((resident[3, 124:128], resident[2, :2])))
+    torch.testing.assert_close(packed[1, :5], resident[2, :5])

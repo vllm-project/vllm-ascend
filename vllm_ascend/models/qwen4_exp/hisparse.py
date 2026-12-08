@@ -224,17 +224,39 @@ def run_qsa_hisparse(
     num_decode_tokens = metadata.num_decode_tokens
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
-        logical = group.logical_topk_indices[decode]
-        logical.copy_(_expand_decode_indices(compact[decode]))
-        group.set_logical_topk_ready(0)
-        physical = cache.swap_in(
-            metadata.req_id_per_token[decode],
-            block_table=cache.source_block_table,
-            logical_topk_indices=logical,
-            block_size=metadata.block_size,
-            num_valid_rows=metadata.query_start_loc[-1:],
-        )
-        _attend_resolved_rows(query[decode], group.physical_kv_cache(0), physical, layer.num_kv_heads, output[decode])
+        logical = _expand_decode_indices(compact[decode])
+        if (
+            num_decode_tokens == num_tokens
+            and not metadata.hisparse_for_capture
+            and cache.all_context_pages_resident
+            and resident.shape[1] == GBSA_PAGE_SIZE
+        ):
+            # The resident table is indexed by persistent request state, not batch order.
+            block_table = cast(torch.Tensor, cache.block_table)
+            request_states = cast(torch.Tensor, cache.runtime.request_state_indices)
+            states = request_states.index_select(0, metadata.req_id_per_token[decode].long())
+            block_size = resident.shape[1]
+            logical_pages = logical // block_size
+            page_indices = logical_pages.clamp(0, block_table.shape[1] - 1).long()
+            pages = block_table.index_select(0, states.clamp_min(0).long()).gather(1, page_indices)
+            physical = pages * (resident.stride(0) // resident.stride(1)) + logical.remainder(block_size)
+            # Core reserves resident block zero for unmapped pages.
+            valid = (states[:, None] >= 0) & (pages > 0) & (logical_pages < block_table.shape[1]) & (logical >= 0)
+            physical.masked_fill_(~valid, -1)
+            packed = resident
+        else:
+            logical_topk = group.logical_topk_indices[decode]
+            logical_topk.copy_(logical)
+            group.set_logical_topk_ready(0)
+            physical = cache.swap_in(
+                metadata.req_id_per_token[decode],
+                block_table=cache.source_block_table,
+                logical_topk_indices=logical_topk,
+                block_size=metadata.block_size,
+                num_valid_rows=metadata.query_start_loc[-1:],
+            )
+            packed = group.physical_kv_cache(0)
+        _attend_resolved_rows(query[decode], packed, physical, layer.num_kv_heads, output[decode])
     if num_decode_tokens == num_tokens:
         return
 

@@ -35,6 +35,8 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
 
+from .qsa import use_triton_qsa_indexer_metadata
+
 
 class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     """Qwen4Exp state with Ascend attention metadata construction.
@@ -64,6 +66,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
         layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
+        self._use_triton_indexer_metadata = (
+            is_qsa_hisparse_enabled(vllm_config)
+            and vllm_config.speculative_config is None
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -125,15 +132,22 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
 
-    def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    def prepare_attn(self, input_batch: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope
 
         cudagraph_mode = kwargs.get("cudagraph_mode")
-        if cudagraph_mode is None and len(args) > 1:
-            cudagraph_mode = args[1]
+        if cudagraph_mode is None and args:
+            cudagraph_mode = args[0]
         full_graph = cudagraph_mode == CUDAGraphMode.FULL
-        with qsa_metadata_build_scope(full_graph=full_graph):
-            metadata = super().prepare_attn(*args, **kwargs)
+        # Piecewise capture also builds metadata in NONE mode, but uses a dummy batch.
+        use_triton = (
+            self._use_triton_indexer_metadata and cudagraph_mode == CUDAGraphMode.NONE and not input_batch.is_dummy
+        )
+        with (
+            qsa_metadata_build_scope(full_graph=full_graph),
+            use_triton_qsa_indexer_metadata(use_triton and not kwargs.get("for_capture", False)),
+        ):
+            metadata = super().prepare_attn(input_batch, *args, **kwargs)
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 
