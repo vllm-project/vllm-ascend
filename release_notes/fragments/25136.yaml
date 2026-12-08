@@ -1,0 +1,8 @@
+pr: 25136
+entries:
+  - category: performance
+    text: >-
+      For Mooncake prefill/decode disaggregation with many peer engines, reduced
+      repeated metadata handshakes and transfer-partition calculations by retaining
+      up to 16000 peer entries and reusing Push partitions across requests.
+      No configuration changes are required.
