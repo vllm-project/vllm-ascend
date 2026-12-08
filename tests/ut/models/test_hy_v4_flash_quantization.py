@@ -54,6 +54,39 @@ def test_modelslim_mxfp4_weights_with_fp8_kv(runtime):
     model.validate_runtime(runtime)
 
 
+def _mooncake_transfer(role):
+    return SimpleNamespace(
+        kv_role=role,
+        kv_connector="MooncakeConnectorV2",
+        get_from_extra_config=lambda key, default: default,
+    )
+
+
+@pytest.mark.parametrize("tp", [1, 4])
+def test_modelslim_w4a4_supports_dedicated_prefill(runtime, tp):
+    runtime.kv_transfer_config = _mooncake_transfer("kv_producer")
+    runtime.parallel_config.tensor_parallel_size = tp
+    runtime.quant_config.quant_description["model_quant_type"] = "W4A4_MXFP4"
+    model.validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
+def test_modelslim_w4a4_rejects_non_prefill_roles(runtime, role):
+    runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
+    runtime.quant_config.quant_description["model_quant_type"] = "W4A4_MXFP4"
+    with pytest.raises(ValueError, match="Dedicated prefill"):
+        model.validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("is_950,group_size", [(False, 32), (True, 64)])
+def test_modelslim_w4a4_requires_950_and_group_size_32(runtime, monkeypatch, is_950, group_size):
+    monkeypatch.setattr(model, "is_950", lambda: is_950)
+    runtime.kv_transfer_config = _mooncake_transfer("kv_producer")
+    runtime.quant_config.quant_description = {"model_quant_type": "W4A4_MXFP4", "group_size": group_size}
+    with pytest.raises(ValueError, match="group size 32 on Ascend 950"):
+        model.validate_runtime(runtime)
+
+
 @pytest.mark.parametrize("recipe,group_size", [("W4A8_DYNAMIC", 32), ("W4A8_MXFP", 64)])
 def test_modelslim_rejects_other_weight_encodings(runtime, recipe, group_size):
     runtime.quant_config.quant_description = {"model_quant_type": recipe, "group_size": group_size}

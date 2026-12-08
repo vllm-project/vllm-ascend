@@ -5,7 +5,9 @@ entries:
       HY4 Flash supports text and vision-language serving on Ascend 950DT with
       Model Runner V2, FP8 KV caching, Mooncake PD separation and DFly
       speculative decoding. ModelSlim W4A8_MXFP checkpoints with group size
-      32 use --quantization ascend on both services. Dedicated Prefill supports
+      32 use --quantization ascend on both services. Dedicated Prefill can
+      also use W4A4_MXFP4 with group size 32 while Decode uses W4A8_MXFP.
+      Dedicated Prefill supports
       TP4 and eager TP2/PP2. Use hy4flash_dfly_dp_graph for local TP1/DP
       draft graph capture with FULL_DECODE_ONLY. Local DP ranks can share a
       CPU-offloaded Engram table during mapped Prefill lookups.

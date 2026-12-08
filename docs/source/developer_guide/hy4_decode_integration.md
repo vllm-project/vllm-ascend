@@ -1,7 +1,7 @@
 # HY4 Flash on Ascend
 
 HY4 Flash supports text and vision-language serving with Model Runner V2,
-BF16 execution, FP8 or ModelSlim W4A8 weights and FP8 KV on Ascend 950DT. DFly, prefix caching
+BF16 execution, FP8 or ModelSlim weights and FP8 KV on Ascend 950DT. DFly, prefix caching
 and Mooncake PD separation are supported. Dedicated Prefill also supports
 TP2/PP2 in eager mode; match its topology at both connector endpoints.
 
@@ -35,7 +35,7 @@ For native CPU Engram lookup, compile `engram_row_lookup_cpu.cpp` with
 An absent library retains host gather. CPU offload and DP shared tables
 remain controlled by `--engram-config`.
 
-### ModelSlim W4A8 checkpoints
+### ModelSlim checkpoints
 
 For `W4A8_MXFP` checkpoints with group size 32, pass `--quantization ascend`
 to both Prefill and Decode. Keep `--dtype bfloat16` and `--kv-cache-dtype fp8`.
@@ -44,7 +44,13 @@ shards. Each layer follows that description: routed experts can use packed
 MXFP4 weights while shared experts and selected projections use MXFP8 weights.
 Layers marked `FLOAT`, including the unquantized DFly layers, remain unquantized.
 
-This weight format reuses the existing Ascend ModelSlim linear and MoE methods.
+A dedicated Prefill server with `kv_role="kv_producer"` can also load a
+`W4A4_MXFP4` checkpoint with group size 32. Set the Prefill model path to
+that checkpoint and keep Decode on `W4A8_MXFP`. Use `--quantization ascend`
+and the same FP8 KV settings on both servers. Standalone and Decode servers
+do not support `W4A4_MXFP4`.
+
+These weight formats reuse the existing Ascend ModelSlim linear and MoE methods.
 The KV cache retains HY4's native packed FP8 C8 layout and Mooncake transfer
 contract. DFly loads the checkpoint's quantization description before mapping
 its layer names, so a model-wide W4 recipe does not quantize `FLOAT` draft layers.

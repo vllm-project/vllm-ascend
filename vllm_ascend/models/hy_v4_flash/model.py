@@ -94,14 +94,15 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
             raise ValueError("HYV4 Flash Ascend requires FP8 weights with 128x128 block scales")
     elif model.quantization == "ascend":
         description = getattr(vllm_config.quant_config, "quant_description", {})
-        if (
-            not is_950()
-            or description.get("model_quant_type") != "W4A8_MXFP"
-            or description.get("group_size", 32) != 32
-        ):
-            raise ValueError("HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950")
+        recipe = description.get("model_quant_type")
+        supported = recipe == "W4A8_MXFP" or (recipe == "W4A4_MXFP4" and uses_prefill_ops(vllm_config))
+        if not is_950() or not supported or description.get("group_size", 32) != 32:
+            raise ValueError(
+                "HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950. "
+                "Dedicated prefill also supports W4A4_MXFP4 with the same constraints."
+            )
     elif model.quantization is not None:
-        raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or ModelSlim W4A8_MXFP checkpoints")
+        raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or supported ModelSlim checkpoints")
     if get_ascend_config().enable_fused_mc2:
         raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
     spec = vllm_config.speculative_config
