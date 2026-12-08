@@ -20,21 +20,25 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch._dynamo.backends.common import aot_autograd
 from vllm.config.vllm import set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend.distributed import parallel_state
+from vllm_ascend.ops.triton.vocab_parallel_embedding import (
+    _ascend_fused_vocab_parallel_embedding,
+    _ascend_fused_vocab_parallel_embedding_fake,
+    _get_triton_device_properties,
+    _query_triton_device_properties,
+    _select_block_h,
+)
 from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendLogitsProcessor,
     AscendParallelLMHead,
     AscendVocabParallelEmbedding,
     VocabParallelMode,
-    _ascend_fused_vocab_parallel_embedding,
-    _ascend_fused_vocab_parallel_embedding_fake,
-    _query_vectorcore_num,
     _resolve_vocab_parallel_plan,
-    _vpe_max_progs,
 )
 
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 128
@@ -912,9 +916,22 @@ def test_fused_vpe_fake_and_empty_inputs():
     assert fake_out.dtype == torch.bfloat16
 
 
-def test_fused_vpe_falls_back_to_pytorch_for_internal_npu_format(monkeypatch):
-    module = "vllm_ascend.ops.vocab_parallel_embedding"
+def test_fused_vpe_falls_back_to_pytorch_before_allocating_output(monkeypatch):
+    module = "vllm_ascend.ops.triton.vocab_parallel_embedding"
+    monkeypatch.setattr(f"{module}.HAS_TRITON", True)
+    monkeypatch.setattr(f"{module}._get_triton_device_properties", lambda: (40, 192 * 1024))
     monkeypatch.setattr(f"{module}.is_internal_npu_format", lambda _w: True)
+
+    orig_new_empty = torch.Tensor.new_empty
+    new_empty_calls = 0
+
+    def spy_new_empty(self, *args, **kwargs):
+        nonlocal new_empty_calls
+        new_empty_calls += 1
+        return orig_new_empty(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", spy_new_empty)
+
     weight = torch.arange(12, dtype=torch.float32).view(4, 3)
     input_ids = torch.tensor([-1, 10, 11, 20, 21, 99], dtype=torch.int64)
     out = _ascend_fused_vocab_parallel_embedding(
@@ -926,6 +943,7 @@ def test_fused_vpe_falls_back_to_pytorch_for_internal_npu_format(monkeypatch):
         added_vocab_start_index=20,
         added_vocab_end_index=22,
     )
+    assert new_empty_calls == 0
     expected = torch.stack(
         [
             torch.zeros(3),
@@ -939,25 +957,133 @@ def test_fused_vpe_falls_back_to_pytorch_for_internal_npu_format(monkeypatch):
     assert torch.equal(out, expected)
 
 
-def test_vpe_max_progs_initializes_triton_properties_on_assertion(monkeypatch):
-    module = "vllm_ascend.ops.vocab_parallel_embedding"
-    _query_vectorcore_num.cache_clear()
-    calls = {"init": 0, "get": 0}
+def test_vpe_device_properties_init_and_failure_fallback(monkeypatch):
+    module = "vllm_ascend.ops.triton.vocab_parallel_embedding"
+    _query_triton_device_properties.cache_clear()
+    calls = {"init": 0, "vec": 0, "ub": 0}
 
-    def fake_get():
-        calls["get"] += 1
-        if calls["get"] == 1:
+    def fake_get_vec():
+        calls["vec"] += 1
+        if calls["vec"] == 1:
             raise AssertionError("not initialized")
         return 40
+
+    def fake_get_ub():
+        calls["ub"] += 1
+        return 192 * 1024
 
     def fake_init():
         calls["init"] += 1
 
-    monkeypatch.setattr(f"{module}.get_vectorcore_num", fake_get)
+    monkeypatch.setattr(f"{module}.get_vectorcore_num", fake_get_vec)
+    monkeypatch.setattr(f"{module}.get_ub_size_bytes", fake_get_ub)
     monkeypatch.setattr(f"{module}.init_device_properties_triton", fake_init)
     try:
-        assert _vpe_max_progs() == 40
-        assert _vpe_max_progs() == 40
-        assert calls == {"init": 1, "get": 2}
+        assert _get_triton_device_properties() == (40, 192 * 1024)
+        assert _get_triton_device_properties() == (40, 192 * 1024)
+        assert calls == {"init": 1, "vec": 2, "ub": 1}
     finally:
-        _query_vectorcore_num.cache_clear()
+        _query_triton_device_properties.cache_clear()
+
+    # Failed device query must return None (not a hardcoded core count) and fall back cleanly.
+    def fail_get_vec():
+        raise RuntimeError("device query failed")
+
+    monkeypatch.setattr(f"{module}.get_vectorcore_num", fail_get_vec)
+    monkeypatch.setattr(f"{module}.HAS_TRITON", True)
+    try:
+        assert _get_triton_device_properties() is None
+        weight = torch.arange(6, dtype=torch.float32).view(2, 3)
+        out = _ascend_fused_vocab_parallel_embedding(
+            torch.tensor([0, 1, 5], dtype=torch.int64),
+            weight,
+            org_vocab_start_index=0,
+            org_vocab_end_index=2,
+            num_org_vocab_padding=0,
+            added_vocab_start_index=2,
+            added_vocab_end_index=2,
+        )
+        assert torch.equal(out, torch.stack([weight[0], weight[1], torch.zeros(3)]))
+    finally:
+        _query_triton_device_properties.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("hidden_size", "ub_size_bytes", "expected_block_h"),
+    [
+        (64, 192 * 1024, 128),
+        (128, 192 * 1024, 128),
+        (256, 192 * 1024, 256),
+        (300, 192 * 1024, 512),
+        (512, 192 * 1024, 512),
+        (768, 192 * 1024, 1024),
+        (1024, 192 * 1024, 1024),
+        (1536, 192 * 1024, 2048),
+        (2560, 192 * 1024, 4096),
+        (4096, 192 * 1024, 4096),
+        (7168, 192 * 1024, 8192),
+        (12288, 192 * 1024, 8192),
+        (7168, 128 * 1024, 4096),
+    ],
+)
+def test_select_block_h_policy(hidden_size, ub_size_bytes, expected_block_h):
+    assert _select_block_h(hidden_size, ub_size_bytes) == expected_block_h
+
+
+def test_standard_forward_compile_fullgraph_with_tp_reduction(monkeypatch):
+    """Verify AscendVocabParallelEmbedding.forward compiles fullgraph with TP all_reduce."""
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    vpe_mod = "vllm_ascend.ops.vocab_parallel_embedding"
+    group_name = "ut_standard_vpe_tp2"
+
+    tp0 = SimpleNamespace(rank_in_group=0, world_size=2, unique_name=group_name)
+    tp1 = SimpleNamespace(rank_in_group=1, world_size=2, unique_name=group_name)
+    monkeypatch.setattr(f"{vpe_mod}.enable_pcp_embedding_lmhead_weight_sharding", lambda: False)
+    monkeypatch.setattr(f"{vpe_mod}.embedding_tp_enable", lambda: False)
+    monkeypatch.setattr(f"{vpe_mod}.lmhead_tp_enable", lambda: False)
+
+    full_weight = torch.arange(32, dtype=torch.float32).reshape(16, 2) + 1.0
+    monkeypatch.setattr(f"{vpe_mod}.get_tp_group", lambda: tp0)
+    layer0 = AscendVocabParallelEmbedding(16, 2, params_dtype=torch.float32, padding_size=4, prefix="model.embed")
+    layer0.weight_loader(layer0.weight, full_weight)
+
+    monkeypatch.setattr(f"{vpe_mod}.get_tp_group", lambda: tp1)
+    layer1 = AscendVocabParallelEmbedding(16, 2, params_dtype=torch.float32, padding_size=4, prefix="model.embed")
+    layer1.weight_loader(layer1.weight, full_weight)
+    layer1.output_reduce_group = SimpleNamespace(rank_in_group=1, world_size=1, unique_name="noop")
+
+    peer_output: torch.Tensor | None = None
+    all_reduce_calls = 0
+
+    def fake_all_reduce(tensor: torch.Tensor, name: str) -> torch.Tensor:
+        nonlocal all_reduce_calls
+        assert name == group_name
+        all_reduce_calls += 1
+        assert peer_output is not None
+        return tensor + peer_output
+
+    monkeypatch.setattr(torch.ops.vllm, "all_reduce", fake_all_reduce)
+
+    graphs = []
+
+    def _compiler(gm, _inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    compiled = torch.compile(layer0.forward, backend=aot_autograd(fw_compiler=_compiler), fullgraph=True, dynamic=True)
+    try:
+        for raw_ids in ([0, 15], [3, 7, 8, 12], [1, 9, 14]):
+            ids = torch.tensor(raw_ids, dtype=torch.int64)
+            peer_output = layer1.forward(ids)
+            out = compiled(ids)
+            assert torch.equal(out, F.embedding(ids, full_weight))
+        assert all_reduce_calls == 3
+        assert graphs
+        for gm in graphs:
+            targets = [str(node.target) for node in gm.graph.nodes]
+            assert any("aten.embedding" in t for t in targets), targets
+            assert any("aten.add" in t for t in targets), targets
+            assert not any("ascend_fused_vocab_parallel_embedding" in t for t in targets), targets
+    finally:
+        torch._dynamo.reset()

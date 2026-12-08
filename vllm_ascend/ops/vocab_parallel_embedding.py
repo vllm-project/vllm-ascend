@@ -18,12 +18,10 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import lru_cache
 from math import lcm
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 from torch import nn
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config
@@ -44,8 +42,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     pad_vocab_size,
 )
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.triton_utils import HAS_TRITON, tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import (
@@ -53,217 +50,13 @@ from vllm_ascend.distributed.parallel_state import (
     get_embed_tp_group,
     get_lmhead_tp_group,
 )
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.ops.triton.vocab_parallel_embedding import fused_vocab_parallel_embedding
 from vllm_ascend.utils import (
     embedding_tp_enable,
     enable_pcp_embedding_lmhead_weight_sharding,
     get_potential_max_tokens,
-    is_internal_npu_format,
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
-)
-
-_DEFAULT_VECTORCORE_NUM = 48
-
-
-@lru_cache(maxsize=1)
-def _query_vectorcore_num() -> int:
-    try:
-        n = int(get_vectorcore_num())
-    except AssertionError:
-        init_device_properties_triton()
-        n = int(get_vectorcore_num())
-    if n <= 0:
-        raise ValueError(f"Invalid vector core count: {n}")
-    return n
-
-
-def _vpe_max_progs() -> int:
-    try:
-        return _query_vectorcore_num()
-    except Exception:
-        return _DEFAULT_VECTORCORE_NUM
-
-
-def _pytorch_vocab_parallel_embedding(
-    input_: torch.Tensor,
-    weight: torch.Tensor,
-    org_vocab_start_index: int,
-    org_vocab_end_index: int,
-    num_org_vocab_padding: int,
-    added_vocab_start_index: int,
-    added_vocab_end_index: int,
-) -> torch.Tensor:
-    org_mask = (input_ >= org_vocab_start_index) & (input_ < org_vocab_end_index)
-    if added_vocab_start_index == added_vocab_end_index:
-        valid_offset = org_vocab_start_index * org_mask
-        vocab_mask = org_mask
-    else:
-        added_mask = (input_ >= added_vocab_start_index) & (input_ < added_vocab_end_index)
-        added_offset = added_vocab_start_index - (org_vocab_end_index - org_vocab_start_index) - num_org_vocab_padding
-        valid_offset = (org_vocab_start_index * org_mask) + (added_offset * added_mask)
-        vocab_mask = org_mask | added_mask
-    masked_input = vocab_mask * (input_ - valid_offset)
-    out = F.embedding(masked_input.long(), weight)
-    out.masked_fill_((~vocab_mask).unsqueeze(-1), 0)
-    return out
-
-
-if HAS_TRITON:
-
-    @triton.jit(
-        do_not_specialize=[
-            "H",
-            "stride_w_v",
-            "stride_o_m",
-            "org_start",
-            "org_end",
-            "added_start",
-            "added_end",
-            "added_offset",
-            "n_h_tiles",
-            "total_tiles",
-        ],
-        do_not_specialize_on_alignment=["input_ptr"],
-    )
-    def _fused_vocab_parallel_embed_kernel(
-        input_ptr,
-        weight_ptr,
-        out_ptr,
-        H,
-        stride_w_v,
-        stride_o_m,
-        org_start,
-        org_end,
-        added_start,
-        added_end,
-        added_offset,
-        n_h_tiles,
-        total_tiles,
-        HAS_ADDED: tl.constexpr,
-        BLOCK_H: tl.constexpr,
-    ):
-        """Fused vocab-range mask, embedding gather, and out-of-range zero-fill."""
-        pid = tl.program_id(0)
-        num_progs = tl.num_programs(0)
-        offs_base = tl.arange(0, BLOCK_H)
-        org_start_64 = org_start.to(tl.int64)
-        org_end_64 = org_end.to(tl.int64)
-        if HAS_ADDED:
-            added_start_64 = added_start.to(tl.int64)
-            added_end_64 = added_end.to(tl.int64)
-            added_offset_64 = added_offset.to(tl.int64)
-        for tile_id in range(pid, total_tiles, num_progs):
-            m = tile_id // n_h_tiles
-            h_tile = tile_id - m * n_h_tiles
-            m64 = m.to(tl.int64)
-            tok = tl.load(input_ptr + m64).to(tl.int64)
-            in_org = (tok >= org_start_64) & (tok < org_end_64)
-            if HAS_ADDED:
-                in_added = (tok >= added_start_64) & (tok < added_end_64)
-                valid = in_org | in_added
-                local_idx = tl.where(in_org, tok - org_start_64, tok - added_offset_64)
-            else:
-                valid = in_org
-                local_idx = tok - org_start_64
-            safe_idx = tl.where(valid, local_idx, 0)
-            offs_h = h_tile * BLOCK_H + offs_base
-            h_mask = offs_h < H
-            vals = tl.load(
-                weight_ptr + safe_idx * stride_w_v + offs_h,
-                mask=h_mask & valid,
-                other=0.0,
-            )
-            tl.store(out_ptr + m64 * stride_o_m + offs_h, vals, mask=h_mask)
-
-
-def _ascend_fused_vocab_parallel_embedding(
-    input_: torch.Tensor,
-    weight: torch.Tensor,
-    org_vocab_start_index: int,
-    org_vocab_end_index: int,
-    num_org_vocab_padding: int,
-    added_vocab_start_index: int,
-    added_vocab_end_index: int,
-) -> torch.Tensor:
-    H = weight.shape[1]
-    out = weight.new_empty((*input_.shape, H))
-    in_1d = input_.reshape(-1)
-    M = in_1d.shape[0]
-    if M == 0 or H == 0:
-        return out
-    if weight.shape[0] == 0:
-        out.zero_()
-        return out
-    if not HAS_TRITON or weight.stride(1) != 1 or is_internal_npu_format(weight):
-        return _pytorch_vocab_parallel_embedding(
-            input_,
-            weight,
-            org_vocab_start_index,
-            org_vocab_end_index,
-            num_org_vocab_padding,
-            added_vocab_start_index,
-            added_vocab_end_index,
-        )
-    if not in_1d.is_contiguous():
-        in_1d = in_1d.contiguous()
-    out_2d = out.view(M, H)
-    has_added = added_vocab_start_index != added_vocab_end_index
-    added_offset = (
-        added_vocab_start_index - (org_vocab_end_index - org_vocab_start_index) - num_org_vocab_padding
-        if has_added
-        else 0
-    )
-    BLOCK_H = 1024 if H >= 1024 else (512 if H >= 512 else 256)
-    n_h_tiles = (H + BLOCK_H - 1) // BLOCK_H
-    total_tiles = M * n_h_tiles
-    num_progs = min(total_tiles, _vpe_max_progs())
-    with torch.npu.device(weight.device):
-        _fused_vocab_parallel_embed_kernel[(num_progs,)](
-            in_1d,
-            weight,
-            out_2d,
-            H,
-            weight.stride(0),
-            out_2d.stride(0),
-            org_vocab_start_index,
-            org_vocab_end_index,
-            added_vocab_start_index,
-            added_vocab_end_index,
-            added_offset,
-            n_h_tiles,
-            total_tiles,
-            HAS_ADDED=has_added,
-            BLOCK_H=BLOCK_H,
-        )
-    return out
-
-
-def _ascend_fused_vocab_parallel_embedding_fake(
-    input_: torch.Tensor,
-    weight: torch.Tensor,
-    org_vocab_start_index: int,
-    org_vocab_end_index: int,
-    num_org_vocab_padding: int,
-    added_vocab_start_index: int,
-    added_vocab_end_index: int,
-) -> torch.Tensor:
-    del (
-        org_vocab_start_index,
-        org_vocab_end_index,
-        num_org_vocab_padding,
-        added_vocab_start_index,
-        added_vocab_end_index,
-    )
-    return weight.new_empty((*input_.shape, weight.shape[1]))
-
-
-direct_register_custom_op(
-    op_name="ascend_fused_vocab_parallel_embedding",
-    op_func=_ascend_fused_vocab_parallel_embedding,
-    fake_impl=_ascend_fused_vocab_parallel_embedding_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
 )
 
 
@@ -643,7 +436,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             and self.weight.is_contiguous()
             and self.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
         ):
-            output_parallel = torch.ops.vllm.ascend_fused_vocab_parallel_embedding(
+            output_parallel = fused_vocab_parallel_embedding(
                 input_,
                 self.weight,
                 self.shard_indices.org_vocab_start_index,
