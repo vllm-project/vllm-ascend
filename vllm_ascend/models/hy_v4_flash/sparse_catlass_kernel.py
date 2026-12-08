@@ -19,6 +19,8 @@ import torch
 import torch_npu
 from catlass.tla.runtime import from_dlpack
 
+from .sparse_catlass_compile import compile_kernel
+
 
 def _vector_layout(count, stride):
     return tla.make_layout(tla.make_shape(count), tla.make_stride(stride))
@@ -3306,7 +3308,7 @@ def _run_quant_mode2(
     key = (id(sparse_flash_mla_quant_mode2_kernel), str(device), constants)
     executor = _EXECUTOR_CACHE.get(key)
     if executor is None:
-        executor = tla.compile(sparse_flash_mla_quant_mode2_kernel, *args, *constants, options=NPU_ARCH)
+        executor = compile_kernel(tla.compile, sparse_flash_mla_quant_mode2_kernel, *args, *constants, options=NPU_ARCH)
         if len(_EXECUTOR_CACHE) >= _EXECUTOR_CACHE_LIMIT:
             _EXECUTOR_CACHE.clear()
         _EXECUTOR_CACHE[key] = executor
