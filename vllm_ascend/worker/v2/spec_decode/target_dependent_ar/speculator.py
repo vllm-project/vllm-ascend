@@ -778,6 +778,14 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.build_fia_params(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill, num_tokens=num_tokens)
         )
 
+    @staticmethod
+    def _get_fia_block_table(metadata: Any) -> Any:
+        assert metadata is not None
+        if isinstance(metadata, AscendMLAMetadata):
+            assert metadata.decode is not None
+            return metadata.decode.block_table
+        return metadata.block_tables
+
     # TODO: Move build_fia_params and build_fia_params_dcp out of the
     # speculator into the attention backend's graph-parameter helpers.
     def build_fia_params(
@@ -791,7 +799,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """Build all draft steps' FIA parameters for a single graph update."""
         if self.use_dcp and self.attn_architecture == "MLA":
             return self.build_fia_params_dcp(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill)
-        block_table = next(iter(draft_attn_metadata.values())).block_tables
         if is_draft_model_prefill:
             prefill_fia_params: list[dict[str, Any]] = []
             for layer_name, metadata in draft_attn_metadata.items():
@@ -810,16 +817,22 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                     }
                 )
             return prefill_fia_params
+        fia_params: list[dict[str, Any]] = []
+        if self.num_speculative_steps <= 1:
+            return fia_params
+        layer_block_tables = {
+            layer_name: self._get_fia_block_table(draft_attn_metadata[layer_name])
+            for layer_name in sorted(self.draft_attn_layer_names)
+        }
         assert self.input_batch is not None
         num_reqs = active_draft_request_count(self)
         query_start_loc = list(range(1, num_reqs_padded + 1))
-        fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
             seq_lens = [
                 min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
             ]
             seq_lens.extend([0] * (num_reqs_padded - num_reqs))
-            for layer_name in self.draft_attn_layer_names:
+            for layer_name, block_table in layer_block_tables.items():
                 fia_params.append(
                     {
                         "layer_name": layer_name,
