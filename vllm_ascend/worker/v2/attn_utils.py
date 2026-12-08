@@ -943,6 +943,19 @@ def _uses_single_raw_mla_cache(
     return supports_strided_mla_cache(vllm_config, attn_module, kv_cache_spec)
 
 
+def _uses_private_sliding_window_kv_cache(spec: KVCacheSpec) -> bool:
+    """Whether a sliding-window layer gets its own contiguous K and V tensors.
+
+    Only with ``fixed_swa_decode_config.enabled``, and only for plain unpadded
+    sliding-window pages (the split must consume the whole page).
+    """
+    return (
+        type(spec) is SlidingWindowSpec
+        and spec.page_size_bytes == spec.real_page_size_bytes
+        and get_ascend_config().fixed_swa_decode_config.enabled
+    )
+
+
 def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable[KVCacheSpec]) -> bool:
     """Keep Gemma 4's budget and the V2 runner on the same dense layout.
 
@@ -1315,6 +1328,16 @@ def _allocate_kv_cache(
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
                 if type(layer_spec) is not FullAttentionSpec:
+                    if _uses_private_sliding_window_kv_cache(layer_spec):
+                        # The fixed-length sliding-window decode call reads dense pages; on the packed
+                        # (block-interleaved) K/V views it is much slower. Same bytes in total.
+                        k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
+                        k_factor, v_factor = calc_split_factor([k_dim, v_dim])
+                        kv_cache_raw_tensors[layer_name] = (
+                            _allocate_int8_cache_tensor(int(layer_size // k_factor), alignment, device),
+                            _allocate_int8_cache_tensor(int(layer_size // v_factor), alignment, device),
+                        )
+                        continue
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
                 if is_c8_mxfp_kv_quant(vllm_config):

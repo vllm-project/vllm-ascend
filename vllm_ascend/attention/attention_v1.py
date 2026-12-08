@@ -24,6 +24,7 @@ import torch_npu
 import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
@@ -41,6 +42,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -73,6 +75,57 @@ SWA_INT_MAX = 2147483647
 _FIA_WORKSPACE_KEY = "npu_fused_infer_attention_score.workspace"
 _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
+
+
+def fixed_swa_num_window_blocks(window: int, query_len: int, block_size: int) -> int:
+    """Blocks that cover every KV position a sliding-window decode step can read.
+
+    Query row ``j`` of a request sits at absolute position ``p = seq_len - query_len + j`` and
+    reads positions ``p - window .. p``. All rows together span ``window + query_len`` positions,
+    starting anywhere inside the first block.
+    """
+    return (window + query_len - 2) // block_size + 2
+
+
+def build_fixed_swa_inputs(
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    query_len: int,
+    window: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Window block-table view and attention mask for the fixed-length sliding-window call.
+
+    Built only from device tensors, so a captured graph recomputes both at replay.
+
+    Args:
+        seq_lens: (num_reqs,) KV length per request, including this step's query tokens.
+        block_tables: (num_reqs, max_blocks) physical block ids.
+        query_len: query tokens per request (the same for every request).
+        window: sliding window size; row ``p`` reads positions ``p - window .. p``, as FIA
+            ``sparse_mode=4`` with ``pre_tokens=window`` and ``next_tokens=0`` does.
+        block_size: tokens per KV block.
+
+    Returns:
+        ``(block_table_window, mask, kv_len)``: an int32 (num_reqs, nwb) block table that starts at
+        the first block any row can read, a bool (num_reqs, 1, query_len, kv_len) mask with True for
+        masked positions, and the constant KV length ``nwb * block_size``. Padding requests
+        (``seq_len < query_len``) are clamped so that no row is fully masked.
+    """
+    nwb = fixed_swa_num_window_blocks(window, query_len, block_size)
+    kv_len = nwb * block_size
+    device = seq_lens.device
+    seq_lens = seq_lens.to(torch.int64).clamp(min=query_len)
+    # Oldest position any row reads: row 0 (position seq_len - query_len) reads back to `window` positions before it.
+    first_pos = (seq_lens - query_len - window).clamp(min=0)
+    start_blk = torch.div(first_pos, block_size, rounding_mode="floor")
+    cols = start_blk.view(-1, 1) + torch.arange(nwb, device=device).view(1, -1)
+    cols = cols.clamp(max=block_tables.shape[1] - 1)
+    block_table_window = torch.gather(block_tables, 1, cols).to(torch.int32)
+    kv_pos = (start_blk * block_size).view(-1, 1, 1, 1) + torch.arange(kv_len, device=device).view(1, 1, 1, kv_len)
+    q_pos = (seq_lens - query_len).view(-1, 1, 1, 1) + torch.arange(query_len, device=device).view(1, 1, query_len, 1)
+    mask = (kv_pos > q_pos) | (kv_pos < q_pos - window)
+    return block_table_window, mask, kv_len
 
 
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
@@ -268,6 +321,11 @@ class AscendMetadata:
     # Per-step scratch for the QFA INT8 backend, the same
     # step-cache pattern as qfa_metadata_cache.
     qfa_int8_step_cache: dict = field(default_factory=dict)
+    # Per-step scratch for the fixed-length sliding-window decode path
+    # (fixed_swa_decode_config): the window block table and mask are built
+    # once per step and shared by all sliding-window layers.
+    # Key: (num_reqs, query_len, window, block_size).
+    fixed_swa_cache: dict = field(default_factory=dict)
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
@@ -661,6 +719,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
         self._layer_name: str | None = None
+        # Read lazily from the Ascend config on the first captured sliding-window step.
+        self._fixed_swa_decode_enabled: bool | None = None
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
         layer_name = layer.layer_name if layer is not None else self._layer_name
@@ -987,6 +1047,104 @@ class AscendAttentionBackendImpl(AttentionImpl):
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
         return key, value, block_size, block_table, actual_seq_lengths_kv
 
+    def _fixed_swa_shape(self, query: torch.Tensor, attn_metadata: AscendMetadata) -> tuple[int, int] | None:
+        """(num_reqs, query_len) if this captured step can use the fixed-length sliding-window call.
+
+        Returns None, so that the layer keeps the host-updated FIA call, unless every condition holds:
+        the option is on, the layer is a sliding-window layer of the target model without sinks or
+        C8 KV quantization, it uses the head-major KV cache, every request has the same query length,
+        the persistent device ``seq_lens`` / ``block_tables`` are available, and K/V are contiguous.
+        """
+        if not self.sliding_window or getattr(_EXTRA_CTX, "is_draft_model", False):
+            return None
+        if self._fixed_swa_decode_enabled is None:
+            self._fixed_swa_decode_enabled = get_ascend_config().fixed_swa_decode_config.enabled
+        if not self._fixed_swa_decode_enabled:
+            return None
+        if self.sinks is not None or self.enable_c8_quant or not self.use_bnsd_kv_cache:
+            return None
+        if self.key_cache is None or self.value_cache is None:
+            return None
+        seq_q = attn_metadata.actual_seq_lengths_q
+        if not seq_q:
+            return None
+        num_reqs, num_tokens = len(seq_q), query.shape[0]
+        if num_tokens % num_reqs:
+            return None
+        query_len = num_tokens // num_reqs
+        if list(seq_q) != [query_len * (i + 1) for i in range(num_reqs)]:
+            return None
+        seq_lens_gpu = attn_metadata.seq_lens_gpu
+        block_tables = attn_metadata.block_tables
+        if seq_lens_gpu is None or block_tables is None or seq_lens_gpu.device.type == "cpu":
+            return None
+        if seq_lens_gpu.shape[0] < num_reqs or block_tables.shape[0] < num_reqs:
+            return None
+        if not (self.key_cache.is_contiguous() and self.value_cache.is_contiguous()):
+            logger.warning_once(
+                "fixed_swa_decode_config: the sliding-window KV cache is not contiguous; keeping the "
+                "host-updated FIA call (the fixed-length call on block-interleaved K/V views is much slower)."
+            )
+            return None
+        return num_reqs, query_len
+
+    def full_graph_fixed_swa(
+        self,
+        query: torch.Tensor,
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+        num_reqs: int,
+        query_len: int,
+    ) -> torch.Tensor:
+        """Capture a sliding-window layer as one FIA-v2 call with a constant KV length.
+
+        The real lengths reach the kernel only through the window block table and the mask,
+        which are computed on the device from the persistent ``seq_lens`` / ``block_tables``
+        buffers. The call registers no graph task, so it needs no host update at replay.
+        """
+        _, _, block_size, _ = self.key_cache.shape  # type: ignore[union-attr]
+        key = (num_reqs, query_len, self.sliding_window, block_size)
+        inputs = attn_metadata.fixed_swa_cache.get(key)
+        if inputs is None:
+            inputs = build_fixed_swa_inputs(
+                attn_metadata.seq_lens_gpu[:num_reqs],
+                attn_metadata.block_tables[:num_reqs],
+                query_len,
+                self.sliding_window,
+                block_size,
+            )
+            attn_metadata.fixed_swa_cache[key] = inputs
+        block_table_window, mask, kv_len = inputs
+        # BSND: query and output are views of the TND buffers, so there is no permute or copy back.
+        num_tokens = num_reqs * query_len
+        query_bsnd = query[:num_tokens].view(num_reqs, query_len, self.num_heads, self.head_size)
+        output_bsnd = output[:num_tokens].view(num_reqs, query_len, self.num_heads, self.head_size)
+        softmax_lse = torch.empty(1, dtype=query.dtype, device=query.device)
+        torch_npu.npu_fused_infer_attention_score_v2.out(
+            query_bsnd,
+            self.key_cache,
+            self.value_cache,
+            atten_mask=mask,
+            block_table=block_table_window,
+            input_layout="BSND",
+            block_size=block_size,
+            actual_seq_qlen=[query_len] * num_reqs,
+            actual_seq_kvlen=[kv_len] * num_reqs,
+            num_key_value_heads=self.num_kv_heads,
+            num_query_heads=self.num_heads,
+            softmax_scale=self.scale,
+            sparse_mode=0,
+            out=[output_bsnd, softmax_lse],
+        )
+        logger.info_once(
+            "fixed_swa_decode_config: sliding-window layers are captured with a fixed KV length of %d "
+            "(window %d, query length %d); they need no host update at replay.",
+            kv_len,
+            self.sliding_window,
+            query_len,
+        )
+        return output
+
     def forward_fused_infer_attention(
         self,
         query: torch.Tensor,
@@ -1005,6 +1163,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 output[:num_tokens] = attn_output[:num_tokens]
                 return output
             else:
+                fixed_swa_shape = self._fixed_swa_shape(query, attn_metadata)
+                if fixed_swa_shape is not None:
+                    return self.full_graph_fixed_swa(query, attn_metadata, output, *fixed_swa_shape)
                 attn_output, num_tokens = self.full_graph_fia(query, key, value, attn_metadata, output)
                 output[:num_tokens] = attn_output[:num_tokens]
                 return output
