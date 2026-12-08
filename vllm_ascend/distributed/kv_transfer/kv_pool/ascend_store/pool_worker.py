@@ -53,6 +53,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
+    QuiescedStoreError,
     record_failed_blocks,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -84,6 +85,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.store_failure_policy import (
+    resolve_store_failure_policy,
 )
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
@@ -126,6 +130,14 @@ class BaseKVPoolWorker(ABC):
         self._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self._group_pp_ranks = self._collect_group_pp_ranks()
         self._init_key_head_config(model_config)
+        # Resolved after the key-head config so tp_mismatch is known. Both the
+        # worker and the scheduler use the same helper, so both ends of the
+        # worker metadata agree on the failure policy.
+        self._hbm_on_failure = resolve_store_failure_policy(
+            extra_config,
+            use_layerwise=use_layerwise,
+            tp_mismatch=self.tp_mismatch,
+        )
         self._init_metadata(model_config, vllm_config, extra_config)
         self._init_backend(parallel_config, extra_config)
         self._init_kv_events(vllm_config)
@@ -1494,8 +1506,13 @@ class BaseKVPoolWorker(ABC):
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
-            if ce := self.kv_send_thread.get_completed_events():
-                return AscendStoreKVConnectorWorkerMetadata(ce)
+            # ``get_completed_events`` returns ``None`` when a rank has nothing
+            # to report; the metadata field is a dict, and passing ``None``
+            # through would crash the scheduler's ``completed_events.items()``.
+            completed = self.kv_send_thread.get_completed_events() or {}
+            unavailable = self._hbm_on_failure and self.kv_send_thread.save_disabled.is_set()
+            if completed or unavailable:
+                return AscendStoreKVConnectorWorkerMetadata(completed, unavailable)
         return None
 
 
@@ -1565,6 +1582,8 @@ class KVPoolWorker(BaseKVPoolWorker):
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
             )
+            # Set before start(): the thread reads it on every save and fence.
+            self.kv_send_thread.hbm_on_failure = self._hbm_on_failure
         if self.load_async:
             self.kv_recv_thread = KVCacheStoreRecvingThread(
                 self.m_store,
@@ -1806,11 +1825,17 @@ class KVPoolWorker(BaseKVPoolWorker):
                 )
             raise RuntimeError(f"{send_thread.name} exited with {queue.unfinished_tasks} unfinished saves")
         if send_thread._fatal_error is not None:
-            logger.error(
-                "KV send thread %s failed before disconnect: %s",
-                send_thread.name,
-                send_thread._fatal_error,
-            )
+            if send_thread.hbm_on_failure and isinstance(send_thread._fatal_error, QuiescedStoreError):
+                logger.warning(
+                    "KV send thread %s drained after a failed PUT; saves stay disabled on this rank",
+                    send_thread.name,
+                )
+            else:
+                logger.error(
+                    "KV send thread %s failed before disconnect: %s",
+                    send_thread.name,
+                    send_thread._fatal_error,
+                )
 
     def _make_sub_key_str(self, base_key: str, effective_rank: int) -> str:
         """Rewrite ``@head_or_tp_rank:<local>`` in serialized ``base_key`` to ``<effective_rank>``.
