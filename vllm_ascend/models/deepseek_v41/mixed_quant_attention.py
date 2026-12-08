@@ -21,7 +21,7 @@ from vllm_ascend.ops.triton.quantize_mxfp4_indexer import (
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
-def _common(query, weights, source_cache, source_metadata, compress_ratio, quantized_query, query_scale):
+def _common(query, weights, source_metadata, compress_ratio, quantized_query, query_scale):
     op_metadata = source_metadata.qli_metadata
     if op_metadata is None:
         raise RuntimeError("A5 QLI metadata was not built")
@@ -33,8 +33,6 @@ def _common(query, weights, source_cache, source_metadata, compress_ratio, quant
         quantized_query,
         query_scale.unflatten(-1, (2, 2)).contiguous(),
         weights.float().contiguous(),
-        source_cache[0],
-        source_cache[1].unflatten(-1, (2, 2)),
         dict(
             cu_seqlens_q=query_start_loc,
             seqused_k=source_metadata.cache_seq_lens,
@@ -69,10 +67,9 @@ def _qli(
     quantized_query,
     query_scale,
 ):
-    q, qs, w, k, ks, common = _common(
+    q, qs, w, common = _common(
         query,
         weights,
-        source_cache,
         source_metadata,
         compress_ratio,
         quantized_query,
@@ -81,10 +78,10 @@ def _qli(
     common["layout_k"] = "PA_BBND"
     indices, _, candidate_out, candidate_length = ops.quant_lightning_indexer(
         q,
-        k,
+        source_cache[0],
         w,
         qs,
-        ks,
+        source_cache[1].unflatten(-1, (2, 2)),
         topk,
         1,
         candidate_topk_blocks=(candidate_topk_blocks if is_candidate_source else -1),
@@ -120,12 +117,11 @@ def _qsli(
     quantized_query,
     query_scale,
 ):
-    if len(source_cache) != 3:
+    if len(source_cache) not in (1, 3):
         raise RuntimeError("A5 QSLI requires its source's folded K/scale twin")
-    q, qs, w, _, _, common = _common(
+    q, qs, w, common = _common(
         query,
         weights,
-        source_cache,
         source_metadata,
         compress_ratio,
         quantized_query,
@@ -155,7 +151,7 @@ def _qsli(
     common["layout_k"] = "PA_BBND"
     indices, _ = ops.quant_sparse_lightning_indexer(
         q,
-        source_cache[2].squeeze(2),
+        source_cache[-1].squeeze(2),
         w,
         qs,
         candidates,

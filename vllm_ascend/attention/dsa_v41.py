@@ -668,7 +668,12 @@ class AscendDSAV41Impl:
         if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
             folded_name = self.index_k_source_prefix + "_folded"
             folded_cache = context[folded_name].kv_cache
-            source_cache = (*source_cache, folded_cache)
+            # QSLI consumes the folded representation exclusively. Avoid
+            # sending the unpacked K and scale over the DCP group.
+            if getattr(read_metadata, "dcp_read_layout", None) is not None:
+                source_cache = (folded_cache,)
+            else:
+                source_cache = (*source_cache, folded_cache)
         if (layout := getattr(read_metadata, "dcp_read_layout", None)) is not None:
             group = get_dcp_group()
             source_cache = tuple(layout.gather(plane, group) for plane in source_cache)

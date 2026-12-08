@@ -54,7 +54,7 @@ def test_partial_last_stripe_on_multiple_ranks(world_size):
     assert plan.block_table[2].count_nonzero() == 0
 
 
-def test_empty_query_rank_supplies_all_dcp_planes(monkeypatch):
+def test_empty_query_rank_supplies_folded_index_and_long_kv(monkeypatch):
     from vllm_ascend.attention import dsa_v41
 
     # An empty PCP query view still holds a page needed by another worker.
@@ -104,7 +104,7 @@ def test_empty_query_rank_supplies_all_dcp_planes(monkeypatch):
         dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=cache)),
     )
     impl.forward(attn, torch.empty(0), torch.empty(0, 1))
-    assert calls == [10, 11, 12, 13]
+    assert calls == [12, 13]
 
 
 @pytest.mark.parametrize("window,expected", [(None, [9, 3, 8, 2, 7, 5, 1]), (3, [3, 8, 2, 5, 1])])
