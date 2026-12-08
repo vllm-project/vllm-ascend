@@ -1,0 +1,4 @@
+pr: 25064
+entries:
+  - category: performance
+    text: Reduced padding-related NPU launches during sequence-parallel decode on Ascend A3 for Kimi K3.1 attention and shared expert outputs.
