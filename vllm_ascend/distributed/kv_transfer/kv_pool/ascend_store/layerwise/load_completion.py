@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import NoReturn
 
 import torch
@@ -27,9 +28,10 @@ class LayerLoadCompletion:
     Layers have distinct signals so multiple consumer waits may be submitted
     before any producer record. Each signal is kept for the worker lifetime
     and reused only for that layer in subsequent steps. The receiver records
-    it after synchronous GET completes, then waits for the load gate recorded
-    after the consumer wait and explicit stream-ordered reset. Draining receiver tasks
-    therefore makes the layer's signal safe to reuse in the next step.
+    it after synchronous GET and consumer wait submission, then waits for the
+    load gate. Ordering the host calls as wait then record also clears legacy
+    ExternalEvent single-wait bookkeeping for the next step; reset() is a
+    no-op on the value-write path. The gate protects device-side consumption.
     Only the receiver blocks on this acknowledgement; model dispatch does not.
     """
 
@@ -43,6 +45,7 @@ class LayerLoadCompletion:
         self.producer_stream = producer_stream
         self.load_gate = load_gate
         self._wait_submitted = False
+        self._consumer_ready = threading.Event()
 
     def wait(self) -> None:
         if self._wait_submitted:
@@ -50,15 +53,19 @@ class LayerLoadCompletion:
         try:
             stream = torch.npu.current_stream()
             self.done.wait(stream)
-            self.done.reset(stream)
             self.load_gate.record(stream)
         except Exception:
             abort_npu_load_protocol("consumer wait/acknowledgement submission")
         self._wait_submitted = True
+        self._consumer_ready.set()
 
     def record(self) -> None:
         # The backend must finish its writes before returning from GET. An
         # unrelated stream event cannot order backend-internal async copies.
+        # Only the receiver waits on the CPU. Even a fast GET must not record
+        # before wait(): a late wait would leave the legacy host-side guard
+        # set, and reset() cannot clear it on the value-write implementation.
+        self._consumer_ready.wait()
         self.done.record(self.producer_stream)
 
 

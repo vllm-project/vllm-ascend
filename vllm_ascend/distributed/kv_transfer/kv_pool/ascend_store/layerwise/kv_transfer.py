@@ -1053,8 +1053,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 logger.exception("Layerwise GET failed; releasing dense consumers before reporting the step error")
             data.completion.record()
             # The layer's signal is reused across steps. Do not finish the
-            # receiver task until its consuming stream has explicitly reset
-            # the signal, so draining this step also protects the next use.
+            # receiver task until the consuming stream has consumed the value,
+            # so draining this step also protects the next use.
             self._wait_for_event(data.load_gate)
         except Exception:
             # In particular, record/acknowledgement failures cannot use the

@@ -3,7 +3,7 @@
 """Exercise the production per-layer ExternalEvent pool on NPU.
 
 Queue multiple waits before any producer record, and reuse the same layer
-signals across steps. Also cover record submission before the consumer wait.
+signals across steps. Also cover GET completion before the consumer wait.
 """
 
 import multiprocessing
@@ -22,7 +22,7 @@ THREAD_TIMEOUT_SECONDS = 30
 PROCESS_TIMEOUT_SECONDS = 120
 
 
-def _run_layer_event_pipeline(result_queue: multiprocessing.Queue, num_layers: int, producer_first: bool) -> None:
+def _run_layer_event_pipeline(result_queue: multiprocessing.Queue, num_layers: int, get_first: bool) -> None:
     torch.npu.set_device(0)
     compute_stream = torch.npu.current_stream()
     signals = LayerLoadSignalPool(num_layers)
@@ -38,14 +38,14 @@ def _run_layer_event_pipeline(result_queue: multiprocessing.Queue, num_layers: i
             task = pending.get()
             if task is None:
                 return
-            completions, step, first_recorded, consumed = task
+            completions, step, first_get_done, consumed = task
             try:
                 for layer, completion in enumerate(completions):
                     with torch.npu.stream(completion.producer_stream):
                         kv[layer].fill_(step * num_layers + layer + 1)
-                    completion.record()
                     if layer == 0:
-                        first_recorded.set()
+                        first_get_done.set()
+                    completion.record()
                     assert completion.load_gate.wait(timeout=THREAD_TIMEOUT_SECONDS)
             except BaseException as error:
                 errors.append(repr(error))
@@ -57,18 +57,18 @@ def _run_layer_event_pipeline(result_queue: multiprocessing.Queue, num_layers: i
     producer.start()
     for step in range(NUM_STEPS):
         completions = [signals.create_completion(layer, AttentionLoadGate()) for layer in range(num_layers)]
-        first_recorded = threading.Event()
+        first_get_done = threading.Event()
         consumed = threading.Event()
-        task = (completions, step, first_recorded, consumed)
-        if producer_first:
+        task = (completions, step, first_get_done, consumed)
+        if get_first:
             pending.put(task)
-            assert first_recorded.wait(timeout=THREAD_TIMEOUT_SECONDS)
+            assert first_get_done.wait(timeout=THREAD_TIMEOUT_SECONDS)
         # Neither layer hook may block the host waiting for a GET or record.
         # This must also work when every consumer runs before the producer.
         for layer, completion in enumerate(completions):
             completion.wait()
             observed[step, layer].copy_(kv[layer])
-        if not producer_first:
+        if not get_first:
             pending.put(task)
         # Match receiver task draining, without an extra per-step device/stream
         # synchronize or host readback that can hide event reuse races.
@@ -82,14 +82,14 @@ def _run_layer_event_pipeline(result_queue: multiprocessing.Queue, num_layers: i
 
 
 @pytest.mark.parametrize("num_layers", [2, 4])
-@pytest.mark.parametrize("producer_first", [False, True])
-def test_independent_external_events_for_pending_layer_loads(num_layers: int, producer_first: bool) -> None:
+@pytest.mark.parametrize("get_first", [False, True])
+def test_independent_external_events_for_pending_layer_loads(num_layers: int, get_first: bool) -> None:
     if not torch.npu.is_available():
         pytest.skip("requires an NPU")
 
     context = multiprocessing.get_context("spawn")
     result_queue = context.Queue()
-    process = context.Process(target=_run_layer_event_pipeline, args=(result_queue, num_layers, producer_first))
+    process = context.Process(target=_run_layer_event_pipeline, args=(result_queue, num_layers, get_first))
     process.start()
     process.join(timeout=PROCESS_TIMEOUT_SECONDS)
     if process.is_alive():
