@@ -64,6 +64,7 @@ from vllm_ascend.xlite.utils import (
     XModelConfig,
     _TensorRepr,
     get_dotted_attr,
+    get_kv_caches,
     get_layer_weights,
     has_real_tensor,
     is_dummy_tensor,
@@ -686,10 +687,8 @@ class StandardXliteModel(XliteModelBase):
     def extract_kv_cache(self, kv_caches: KVCacheInput, /) -> list[tuple[torch.Tensor, ...]]:
         if not isinstance(kv_caches, list):
             raise TypeError("xlite: standard adapters require a flat KV cache list")
-        kv_caches = kv_caches[: 2 * self.xlite_config.n_layers]
-        if wrong_dims := set(cache.shape[-1] for cache in kv_caches) - set([self.xlite_config.head_dim]):
-            raise ValueError(f"xlite: kv_cache dimension mismatch (wrong dims: {', '.join(map(str, wrong_dims))})")
-        return [(k_cache, v_cache) for k_cache, v_cache in zip(kv_caches[0::2], kv_caches[1::2])]
+        caches = get_kv_caches(kv_caches, dims={self.xlite_config.head_dim}, n=2 * self.xlite_config.n_layers)
+        return list(zip(caches[0::2], caches[1::2]))
 
     def _resolve_aux_layer_ids(self) -> list[int]:
         """EAGLE3 aux capture layers from the spec config (or the loaded model's default)."""
@@ -1176,15 +1175,12 @@ class DeepseekV3XliteModel(Glm4MoeXliteModel):
     def extract_kv_cache(self, kv_caches: KVCacheInput, /) -> list[tuple[torch.Tensor, ...]]:
         if not isinstance(kv_caches, list):
             raise TypeError("xlite: MLA adapters require a flat KV cache list")
-        if self.xlite_config.kv_lora_rank == self.xlite_config.rope_head_dim:
+        xcfg = self.xlite_config
+        if xcfg.kv_lora_rank == xcfg.rope_head_dim:
             raise RuntimeError("xlite does not support `kv_lora_rank == rope_head_dim` for MLA attention.")
-        n_layers = self.xlite_config.n_layers
-        kv_nope_caches = list(filter(lambda x: x.shape[-1] == self.xlite_config.kv_lora_rank, kv_caches))[:n_layers]
-        k_rope_caches = list(filter(lambda x: x.shape[-1] == self.xlite_config.rope_head_dim, kv_caches))[:n_layers]
-        if (n_nope := len(kv_nope_caches)) != n_layers:
-            raise ValueError(f"xlite: failed to extract MLA KV nope caches ({n_nope} vs. {n_layers})")
-        if (n_rope := len(k_rope_caches)) != n_layers:
-            raise ValueError(f"xlite: failed to extract MLA K rope caches ({n_rope} vs. {n_layers})")
+        n_layers = xcfg.n_layers
+        kv_nope_caches = get_kv_caches(kv_caches, dims={xcfg.kv_lora_rank}, n=n_layers)
+        k_rope_caches = get_kv_caches(kv_caches, dims={xcfg.rope_head_dim}, n=n_layers)
         return [(k_nope, k_rope) for k_nope, k_rope in zip(kv_nope_caches, k_rope_caches)]
 
 
@@ -1230,18 +1226,14 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         if xcfg.index_head_dim == xcfg.kv_lora_rank or xcfg.index_head_dim == xcfg.rope_head_dim:
             raise RuntimeError("xlite does not support `index_head_dim == kv_lora_rank or rope_head_dim` for DSA.")
         index_mask: list[bool] = (getattr(xcfg, "index_full_mask", None) or [True] * xcfg.n_layers)[: xcfg.n_layers]
+        n_index_layers = sum(index_mask)
 
-        mla_kv_caches: list[torch.Tensor] = list(filter(lambda x: x.shape[-1] != xcfg.index_head_dim, kv_caches))
-        mla_caches: list[tuple[torch.Tensor, ...]] = super().extract_kv_cache(mla_kv_caches)
-        index_caches: list[torch.Tensor] = list(filter(lambda x: x.shape[-1] == xcfg.index_head_dim, kv_caches))
-        if (n_index_layers := sum(index_mask)) != len(index_caches := index_caches[:n_index_layers]):
-            raise ValueError(f"xlite: index_k_cache count mismatch ({len(index_caches)} vs. {n_index_layers})")
-        if wrong_dims := set(cache.shape[-1] for cache in index_caches) - set([xcfg.index_head_dim]):
-            raise ValueError(f"xlite: index_k_cache dimension mismatch (wrong dims: {', '.join(map(str, wrong_dims))})")
+        mla_caches = super().extract_kv_cache(kv_caches)
+        index_caches = get_kv_caches(kv_caches, dims={xcfg.index_head_dim}, n=n_index_layers)
         for i, mask in enumerate(index_mask):
             if not mask:
                 index_caches.insert(i, _DUMMY_TENSOR)
-        return [(mla_cache[0], mla_cache[1], i_cache) for mla_cache, i_cache in zip(mla_caches, index_caches)]
+        return [(mla[0], mla[1], index) for mla, index in zip(mla_caches, index_caches)]
 
 
 class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):

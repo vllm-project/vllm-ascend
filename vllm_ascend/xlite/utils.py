@@ -336,6 +336,31 @@ def get_dotted_attr(obj: Any, dotted_attr: str, /, *, default: Any = None, raise
     return get_nested_attr(obj, *dotted_attr.split("."), default=default, raises=raises)
 
 
+def get_kv_caches(
+    kv_caches: list[torch.Tensor],
+    /,
+    *,
+    dims: set[int],
+    n: int | None = None,
+    dedup: bool = True,
+) -> list[torch.Tensor]:
+    """Select caches by trailing dim from the flat handoff, keeping the first view per storage.
+
+    Shared layers alias a full layer's cache in the flat handoff, so aliased views are
+    deduplicated by ``data_ptr`` unless ``dedup`` is disabled. With ``n`` set, return exactly
+    ``n`` caches and raise when fewer remain.
+    """
+    caches = [cache for cache in kv_caches if cache.shape[-1] in dims]
+    if dedup:
+        first_by_ptr: dict[int, torch.Tensor] = {}
+        for cache in caches:
+            first_by_ptr.setdefault(cache.data_ptr(), cache)
+        caches = list(first_by_ptr.values())
+    if n is not None and len(caches) < n:
+        raise ValueError(f"xlite: expected {n} KV caches for dims {sorted(dims)}, got {len(caches)}")
+    return caches if n is None else caches[:n]
+
+
 class WeightGetterConfig(TypedDict, total=False):
     """Configuration dictionary for layer weight extraction in :meth:`get_layer_weights`.
 
