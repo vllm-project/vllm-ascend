@@ -938,6 +938,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
       "kv_port": "55440",
       "engine_id": "4",
       "kv_connector_extra_config": {
+        "ascend_local_comm_res_path": "/etc/hixlep",
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
@@ -946,7 +947,6 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_port": "55440",
             "engine_id": "4",
             "kv_connector_extra_config": {
-              "ascend_local_comm_res_path": "/etc/hixlep",
               "prefill": {
                 "dp_size": 1,
                 "tp_size": 1
@@ -982,6 +982,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
       "kv_port": "56460",
       "engine_id": "6",
       "kv_connector_extra_config": {
+        "ascend_local_comm_res_path": "/etc/hixlep",
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
@@ -990,7 +991,6 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_port": "56460",
             "engine_id": "6",
             "kv_connector_extra_config": {
-              "ascend_local_comm_res_path": "/etc/hixlep",
               "prefill": {
                 "dp_size": 1,
                 "tp_size": 1
