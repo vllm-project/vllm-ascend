@@ -41,6 +41,7 @@ from vllm_ascend.observability.runtime_guard.dump import (
     write_kv_dump_skipped,
 )
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_type_dir
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     anomaly_check_rank_skip_reason,
     dump_rank_tag,
@@ -185,7 +186,12 @@ class DumpKvAction(Action):
         # per-incident reaped gate; ``all_requests`` filters real reqs below.
         if not is_manual and not RequestGuardStore.get().kv_dump_allowed(str(incident.req_id or "")):
             return _pre_arm_skip(ctx, reason="reaped")
-        base = Path(ctx.runtime_config.dump_root()) / ctx.incident.incident_type
+        try:
+            dump_root = ctx.runtime_config.dump_root()
+            base = kv_dump_type_dir(dump_root, incident_type=incident.incident_type)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("[runtime_guard dump_kv] invalid dump path req_id=%s: %s", incident.req_id, exc)
+            return _pre_arm_skip(ctx, reason="invalid_dump_path")
 
         targets = _resolve_dump_targets(ctx, scope)
         if not targets:
@@ -296,6 +302,7 @@ class DumpKvAction(Action):
             infos = _build_request_infos_for_targets(
                 ctx,
                 [target for target in targets if target.req_id in queued_ids],
+                dump_root=dump_root,
             )
             if not infos:
                 return None
@@ -328,8 +335,12 @@ def _dump_skip_kwargs(
     stage: str = "arm",
 ) -> dict[str, Any]:
     """``write_kv_dump_skipped`` kwargs built at arm time (commit writes them)."""
+    try:
+        dump_root = ctx.runtime_config.dump_root()
+    except (OSError, ValueError, RuntimeError):
+        dump_root = ""
     return {
-        "dump_root": ctx.runtime_config.dump_root(),
+        "dump_root": dump_root,
         "req_id": str(ctx.incident.req_id or "unknown"),
         "incident_type": str(ctx.incident.incident_type or "unknown"),
         "reason": reason,
@@ -417,6 +428,8 @@ def _detail_for_dump_req(ctx: ActionContext, req_id: str) -> dict[str, Any]:
 def _build_request_infos_for_targets(
     ctx: ActionContext,
     targets: list[_DumpTarget],
+    *,
+    dump_root: str | Path,
 ) -> list[dict[str, Any]]:
     """Arm-time TP0: per-target ``write_kv_dump_request_info`` kwargs (commit writes)."""
     if runner_tp_rank(ctx.runner) != 0:
@@ -426,7 +439,6 @@ def _build_request_infos_for_targets(
     decode_ids = bool(rc.report_decode_token_ids())
     max_prompt = int(rc.report_max_prompt_token_ids())
     max_output = int(rc.report_max_output_token_ids())
-    dump_root = ctx.runtime_config.dump_root()
     incident_type = str(ctx.incident.incident_type or "unknown")
     wave = ctx.incident.wave
     rank_tag = dump_rank_tag(ctx.runner) if ctx.runner is not None else ctx.rank_tag

@@ -18,10 +18,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from vllm_ascend.observability.runtime_guard import report
 from vllm_ascend.observability.runtime_guard.report import (
     ReportWriter,
     sanitize_report_detail,
@@ -106,14 +106,14 @@ def test_sanitize_nested_requests_redact_and_truncate():
 
 
 def _patch_json_write_fail(monkeypatch, *, fail: bool) -> None:
-    real_open = Path.open
+    real_open = report.open_contained_write
 
-    def _open(self: Path, mode: str = "r", *args, **kwargs):
-        if fail and mode == "w" and self.suffix == ".json":
+    def _open(root, *segments, **kwargs):
+        if fail:
             raise OSError("simulated write failure")
-        return real_open(self, mode, *args, **kwargs)
+        return real_open(root, *segments, **kwargs)
 
-    monkeypatch.setattr(Path, "open", _open)
+    monkeypatch.setattr(report, "open_contained_write", _open)
 
 
 def test_report_writer_write_rolls_back_first_pair_increment(tmp_path, monkeypatch):

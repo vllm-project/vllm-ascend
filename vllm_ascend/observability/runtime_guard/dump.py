@@ -29,6 +29,16 @@ from typing import Any
 import torch
 
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.observability.runtime_guard.paths import (
+    ensure_contained_dir_with_root_id,
+    escape_json_surrogates,
+    kv_dump_snapshot_filename,
+    kv_dump_wave_parts,
+    open_contained_write,
+    require_directory_identity,
+    resolve_contained_path,
+)
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_wave_dirname as kv_dump_wave_dirname
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     dump_rank_tag,
     runner_dcp_rank,
@@ -49,13 +59,6 @@ REQUEST_FINISHED_AT_DUMP_KEY = "request_finished_at_dump"
 # Cap how far we walk toward an existing ancestor when probing free space for
 # a path that does not exist yet (mkdir happens later).
 _FREE_BYTES_MAX_PARENT_WALK = 16
-
-
-def kv_dump_wave_dirname(wave: int | None) -> str:
-    """Subdir under ``{type}/{req_id}/`` separating dumps across steps."""
-    if wave is None:
-        return "wave_unknown"
-    return f"wave_{int(wave)}"
 
 
 def parse_dump_arm_wave(wave: Any) -> int | None:
@@ -100,6 +103,7 @@ def write_kv_dump_skipped(
     rank_tag: str = "",
     wave: int | None = None,
     detail: dict[str, Any] | None = None,
+    expected_root_id: tuple[int, int] | None = None,
 ) -> Path | None:
     """Record why KV dump did not fully succeed on this rank.
 
@@ -113,24 +117,28 @@ def write_kv_dump_skipped(
     """
     if not req_id:
         return None
-    out_dir = Path(dump_root) / str(incident_type or "unknown") / str(req_id) / kv_dump_wave_dirname(wave)
-    if rank_tag:
-        out_dir = out_dir / str(rank_tag)
-    path = out_dir / "dump_skipped.json"
-    payload: dict[str, Any] = {
-        "reason": str(reason or "unknown"),
-        "req_id": str(req_id),
-        "incident_type": str(incident_type or "unknown"),
-        "stage": str(stage or "arm"),
-        "rank_tag": str(rank_tag or ""),
-        "dump_arm_wave": int(wave) if wave is not None else None,
-        "ts": time.time(),
-    }
-    if detail:
-        payload["detail"] = dict(detail)
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        parts = (
+            *kv_dump_wave_parts(incident_type=incident_type, req_id=req_id, wave=wave, rank_tag=rank_tag),
+            "dump_skipped.json",
+        )
+        path = resolve_contained_path(dump_root, *parts)
+        payload: dict[str, Any] = {
+            "reason": str(reason or "unknown"),
+            "req_id": str(req_id),
+            "incident_type": str(incident_type or "unknown"),
+            "stage": str(stage or "arm"),
+            "rank_tag": str(rank_tag or ""),
+            "dump_arm_wave": int(wave) if wave is not None else None,
+            "ts": time.time(),
+        }
+        if detail:
+            payload["detail"] = dict(detail)
+        text = escape_json_surrogates(json.dumps(payload, ensure_ascii=False, indent=2)) + "\n"
+        with open_contained_write(
+            dump_root, *parts, mode="w", encoding="utf-8", expected_root_id=expected_root_id
+        ) as f:
+            f.write(text)
         logger.warning(
             "[runtime_guard dump_kv] skipped reason=%s stage=%s req_id=%s type=%s rank=%s marker=%s",
             reason,
@@ -141,11 +149,11 @@ def write_kv_dump_skipped(
             path,
         )
         return path
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         logger.warning(
-            "[runtime_guard dump_kv] failed to write skip marker req_id=%s path=%s: %s",
+            "[runtime_guard dump_kv] failed to write skip marker req_id=%s dump_root=%s: %s",
             req_id,
-            path,
+            dump_root,
             exc,
         )
         return None
@@ -181,37 +189,38 @@ def write_kv_dump_request_info(
         return None
     from vllm_ascend.observability.runtime_guard.report import dumps_report_json, sanitize_report_detail
 
-    out_dir = Path(dump_root) / str(incident_type or "unknown") / str(req_id) / kv_dump_wave_dirname(wave)
-    path = out_dir / "request_info.json"
-    safe_detail = sanitize_report_detail(
-        detail,
-        save_sensitive_info=save_sensitive_info,
-        max_prompt_token_ids=max_prompt_token_ids,
-        max_output_token_ids=max_output_token_ids,
-        decode_token_ids=decode_token_ids and save_sensitive_info,
-        tokenizer=tokenizer if (decode_token_ids and save_sensitive_info) else None,
-    )
-    payload = {
-        "ts": time.time(),
-        "incident_type": str(incident_type or "unknown"),
-        "req_id": str(req_id),
-        "rank": str(rank_tag or ""),
-        "dump_arm_wave": int(wave) if wave is not None else None,
-        "block_ids": list(block_ids) if block_ids is not None else safe_detail.get("block_ids"),
-        REQUEST_FINISHED_AT_DUMP_KEY: bool(request_finished_at_dump),
-        "decode_token_ids": bool(decode_token_ids and save_sensitive_info),
-        "max_prompt_token_ids": int(max_prompt_token_ids),
-        "max_output_token_ids": int(max_output_token_ids),
-        "detail": safe_detail,
-    }
-    if manager_block_ids_by_group is not None:
-        payload["manager_block_ids_by_group"] = manager_block_ids_by_group
-        payload["dump_block_table_wave"] = dump_block_table_wave
-        if dump_block_table_end_wave is not None:
-            payload["dump_block_table_end_wave"] = dump_block_table_end_wave
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(dumps_report_json(payload, indent=2) + "\n", encoding="utf-8")
+        parts = (*kv_dump_wave_parts(incident_type=incident_type, req_id=req_id, wave=wave), "request_info.json")
+        path = resolve_contained_path(dump_root, *parts)
+        safe_detail = sanitize_report_detail(
+            detail,
+            save_sensitive_info=save_sensitive_info,
+            max_prompt_token_ids=max_prompt_token_ids,
+            max_output_token_ids=max_output_token_ids,
+            decode_token_ids=decode_token_ids and save_sensitive_info,
+            tokenizer=tokenizer if (decode_token_ids and save_sensitive_info) else None,
+        )
+        payload = {
+            "ts": time.time(),
+            "incident_type": str(incident_type or "unknown"),
+            "req_id": str(req_id),
+            "rank": str(rank_tag or ""),
+            "dump_arm_wave": int(wave) if wave is not None else None,
+            "block_ids": list(block_ids) if block_ids is not None else safe_detail.get("block_ids"),
+            REQUEST_FINISHED_AT_DUMP_KEY: bool(request_finished_at_dump),
+            "decode_token_ids": bool(decode_token_ids and save_sensitive_info),
+            "max_prompt_token_ids": int(max_prompt_token_ids),
+            "max_output_token_ids": int(max_output_token_ids),
+            "detail": safe_detail,
+        }
+        if manager_block_ids_by_group is not None:
+            payload["manager_block_ids_by_group"] = manager_block_ids_by_group
+            payload["dump_block_table_wave"] = dump_block_table_wave
+            if dump_block_table_end_wave is not None:
+                payload["dump_block_table_end_wave"] = dump_block_table_end_wave
+        text = dumps_report_json(payload, indent=2) + "\n"
+        with open_contained_write(dump_root, *parts, mode="w", encoding="utf-8") as f:
+            f.write(text)
         logger.info(
             "[runtime_guard dump_kv] request_info req_id=%s type=%s path=%s",
             req_id,
@@ -219,11 +228,11 @@ def write_kv_dump_request_info(
             path,
         )
         return path
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         logger.warning(
-            "[runtime_guard dump_kv] failed to write request_info req_id=%s path=%s: %s",
+            "[runtime_guard dump_kv] failed to write request_info req_id=%s dump_root=%s: %s",
             req_id,
-            path,
+            dump_root,
             exc,
         )
         return None
@@ -856,6 +865,9 @@ class KvDumpSnapshot:
 
     path: Path
     payload: dict[str, Any]
+    root: Path | None = None
+    relative_parts: tuple[str, ...] | None = None
+    root_id: tuple[int, int] | None = None
 
 
 class KvCacheReader:
@@ -965,9 +977,19 @@ class KvCacheReader:
         req_id: str,
         manager_block_ids_by_group: list[list[int]],
         out_dir: Path,
+        containment_root: Path | None = None,
+        relative_dir_parts: tuple[str, ...] | None = None,
     ) -> Iterator[KvDumpSnapshot]:
         """Copy this request's frozen manager blocks using each layer's physical layout."""
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if containment_root is not None and relative_dir_parts is not None:
+            snap_root = containment_root
+            dir_parts = relative_dir_parts
+            _, root_id = ensure_contained_dir_with_root_id(snap_root, *dir_parts)
+        else:
+            snap_root = out_dir
+            dir_parts = ()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            root_id = require_directory_identity(out_dir)
         produced = False
         # Record which shard produced the dump so cross-rank comparisons can
         # stitch TP heads / PP layers / CP token interleaves.
@@ -982,6 +1004,14 @@ class KvCacheReader:
         for src_name, layer_name, tensor, gid, ids, expansion_unknown in self._request_tensors(
             manager_block_ids_by_group
         ):
+            rel_parts = (*dir_parts, kv_dump_snapshot_filename(req_id=req_id, layer_name=layer_name))
+            try:
+                path = resolve_contained_path(snap_root, *rel_parts)
+            except (OSError, ValueError) as exc:
+                logger.warning(
+                    "[runtime_guard dump_kv] invalid snapshot path layer=%s req_id=%s: %s", layer_name, req_id, exc
+                )
+                continue
             num_kv_heads = int(tensor.shape[-2]) if tensor.dim() >= 3 else None
             sliced = _slice_blocks(tensor, ids)
             if sliced is None:
@@ -993,8 +1023,6 @@ class KvCacheReader:
                 )
                 continue
             payload_tensor, used_ids = sliced
-            safe_layer = layer_name.replace("/", "_")
-            path = out_dir / f"{req_id}_{safe_layer}_req.pt"
             produced = True
             payload: dict[str, Any] = {
                 "req_id": req_id,
@@ -1015,6 +1043,9 @@ class KvCacheReader:
             yield KvDumpSnapshot(
                 path=path,
                 payload=payload,
+                root=snap_root,
+                relative_parts=rel_parts,
+                root_id=root_id,
             )
         if not produced:
             logger.warning("[runtime_guard dump_kv] no matching KV pages for req_id=%s", req_id)
@@ -1040,9 +1071,13 @@ class KvCacheReader:
         """Async-safe: write previously snapshotted CPU tensors to disk."""
         written: list[str] = []
         for snap in snapshots:
+            root = snap.root if snap.root is not None else snap.path.parent
             try:
-                snap.path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(snap.payload, snap.path)
+                rel_parts = snap.relative_parts if snap.relative_parts is not None else (snap.path.name,)
+                with open_contained_write(
+                    root, *rel_parts, mode="wb", encoding=None, expected_root_id=snap.root_id
+                ) as fh:
+                    torch.save(snap.payload, fh)
                 written.append(str(snap.path))
             except Exception as exc:
                 logger.exception(
@@ -1061,6 +1096,7 @@ class KvCacheReader:
                         stage="drain",
                         rank_tag=str(payload.get("rank_tag") or ""),
                         wave=parse_dump_arm_wave(payload.get("dump_arm_wave")),
+                        expected_root_id=snap.root_id if Path(dump_root) == root else None,
                         detail={
                             "error": f"{type(exc).__name__}: {exc}",
                             "path": str(snap.path),

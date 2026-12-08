@@ -1928,7 +1928,13 @@ def test_v19f_multi_job_arm_refunds_when_no_kv_snapshots(tmp_path: Path, monkeyp
             },
         ]
         if not marker_writable:
-            monkeypatch.setattr(Path, "write_text", MagicMock(side_effect=OSError("disk full")))
+            from vllm_ascend.observability.runtime_guard.paths import ensure_contained_dir
+
+            def fail_marker_write(root, *segments, **_kwargs):
+                ensure_contained_dir(root, *segments[:-1])
+                raise OSError("disk full")
+
+            monkeypatch.setattr("vllm_ascend.observability.runtime_guard.dump.open_contained_write", fail_marker_write)
         RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
         quota.refund.assert_called_once_with(consume_quota=True)
         assert (tmp_path / "token_repeat" / "r1").is_dir()

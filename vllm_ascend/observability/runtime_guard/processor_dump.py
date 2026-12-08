@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
@@ -26,11 +28,15 @@ from vllm_ascend.observability.runtime_guard.dump import (
     REQUEST_FINISHED_AT_DUMP_KEY,
     KvCacheReader,
     group0_pages,
-    kv_dump_wave_dirname,
     parse_dump_arm_wave,
     request_manager_blocks,
     write_kv_dump_request_info,
     write_kv_dump_skipped,
+)
+from vllm_ascend.observability.runtime_guard.paths import (
+    ensure_contained_dir,
+    kv_dump_wave_parts,
+    resolve_contained_path,
 )
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     dump_rank_tag,
@@ -217,7 +223,6 @@ class RuntimeGuardDumpMixin:
     def _run_kv_dumps(self, jobs: list[dict[str, Any]]) -> None:
         reader = self.action_executor._kv_reader
         submit = self.action_executor.submit_heavy
-        dump_root = Path(self.runtime_config.dump_root())
         rank_tag = dump_rank_tag(self.runner)
         store = RequestGuardStore.get()
         quota = self.quota
@@ -235,6 +240,11 @@ class RuntimeGuardDumpMixin:
         seen: set[tuple[str, int | None]] = set()
         drained_ids: list[str] = []
         try:
+            try:
+                dump_root = Path(self.runtime_config.dump_root())
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("[runtime_guard dump_kv] invalid dump root: %s", exc)
+                dump_root = None
             for job in jobs:
                 arm_id = str(job.get("arm_id") or f"job-{id(job)}")
                 if job.get("consume_quota"):
@@ -244,14 +254,24 @@ class RuntimeGuardDumpMixin:
                     continue
                 # One finish per queued pin (dedupe only skips duplicate D2H).
                 drained_ids.append(req_id)
+                if dump_root is None:
+                    continue
                 wave_i = parse_dump_arm_wave(job.get("wave"))
                 dump_key = (req_id, wave_i)
                 if dump_key in seen:
                     continue
                 seen.add(dump_key)
                 incident_type = str(job.get("incident_type") or "unknown")
-                wave_dir = kv_dump_wave_dirname(wave_i)
-                out_dir = dump_root / incident_type / req_id / wave_dir / rank_tag
+                wave_parts = kv_dump_wave_parts(incident_type=incident_type, req_id=req_id, wave=wave_i)
+                rank_parts = kv_dump_wave_parts(
+                    incident_type=incident_type, req_id=req_id, wave=wave_i, rank_tag=rank_tag
+                )
+                try:
+                    wave_out_dir = resolve_contained_path(dump_root, *wave_parts, expect_dir=True)
+                    out_dir = resolve_contained_path(dump_root, *rank_parts, expect_dir=True)
+                except (OSError, ValueError) as exc:
+                    logger.warning("[runtime_guard dump_kv] invalid dump path req_id=%s: %s", req_id, exc)
+                    continue
 
                 def _skip(
                     reason: str,
@@ -304,8 +324,8 @@ class RuntimeGuardDumpMixin:
                     _skip("request_blocks_unverified")
                     continue
                 try:
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                except OSError as exc:
+                    ensure_contained_dir(dump_root, *rank_parts)
+                except (OSError, ValueError) as exc:
                     logger.warning(
                         "[runtime_guard dump_kv] mkdir failed req_id=%s dir=%s: %s",
                         req_id,
@@ -369,6 +389,8 @@ class RuntimeGuardDumpMixin:
                         req_id=req_id,
                         manager_block_ids_by_group=rows,
                         out_dir=out_dir,
+                        containment_root=dump_root,
+                        relative_dir_parts=rank_parts,
                     ):
                         produced += 1
                         # Stamp incident meta for async save failure markers.
@@ -432,8 +454,12 @@ class RuntimeGuardDumpMixin:
                     # dumped from (TP0 only, synchronous like the skip markers).
                     # Skip when the arm-time commit already produced its richer
                     # copy (queue/bcast paths) so it is not clobbered.
-                    if not (out_dir.parent / "request_info.json").exists():
+                    try:
                         try:
+                            request_info_exists = stat.S_ISREG(os.lstat(wave_out_dir / "request_info.json").st_mode)
+                        except FileNotFoundError:
+                            request_info_exists = False
+                        if not request_info_exists:
                             rc = self.runtime_config
                             save_sensitive = bool(rc.report_save_sensitive_info())
                             decode_ids = bool(rc.report_decode_token_ids())
@@ -465,17 +491,17 @@ class RuntimeGuardDumpMixin:
                                 max_output_token_ids=max_output_ids,
                                 request_finished_at_dump=finished_at,
                             )
-                        except Exception:
-                            logger.exception(
-                                "[runtime_guard dump_kv] request_info write failed req_id=%s wave=%s",
-                                req_id,
-                                wave_i,
-                            )
+                    except Exception:
+                        logger.exception(
+                            "[runtime_guard dump_kv] request_info write failed req_id=%s wave=%s",
+                            req_id,
+                            wave_i,
+                        )
                 logger.info(
                     "[runtime_guard dump_kv] dumped req_id=%s wave=%s rank=%s tensors=%d "
                     "dir=%s request_finished_at_dump=%s",
                     req_id,
-                    wave_dir,
+                    wave_out_dir.name,
                     rank_tag,
                     produced,
                     out_dir,
