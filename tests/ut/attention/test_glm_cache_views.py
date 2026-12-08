@@ -499,8 +499,13 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
     draft_k, draft_v = caches["draft.layers.0.self_attn.attn"]
     assert draft_k.shape == (3, 128, 2, expected_head_size)
     assert draft_v.shape == (3, 128, 2, expected_head_size)
-    assert draft_k.is_contiguous() and draft_v.is_contiguous()
-    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k.nbytes
+    if backend_kind == "fa_v1":
+        assert draft_k.is_contiguous() and draft_v.is_contiguous()
+        assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k.nbytes
+    else:
+        assert draft_k[0].is_contiguous() and draft_v[0].is_contiguous()
+        assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k[0].nbytes
+        assert draft_k.stride(0) * draft_k.element_size() == draft_k[0].nbytes + draft_v[0].nbytes
 
     snapshot = raw.clone()
     for name, parts in caches.items():

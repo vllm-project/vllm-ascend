@@ -2,15 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """End-to-end CPU tests for the Step5 KV cache materialization path:
 
-plan (step5 cache_config) -> allocate (attn_utils._allocate_kv_cache) ->
-reshape (attn_utils._reshape_kv_cache_v2) -> bind (patch_bind_kv_cache).
+plan (step5 cache_config) -> allocate_kv_cache_main -> unified_allocate_kv_cache -> bind_kv_cache.
 """
 
+import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -22,6 +24,13 @@ from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
     get_step5_pool_bytes_per_block,
+)
+from vllm.models.step5.common.csa_tail_ring import Step5CSATailRingBackend  # type: ignore[import-not-found]
+from vllm_ascend.models.step5.sparse_attention import (
+    AscendStep5CSATailRing,
+    AscendStep5DSABackend,
+    AscendStep5SparseSummaryBackend,
+    AscendStep5SparseSummaryCacheLayer,
 )
 
 BLOCK = 128
@@ -48,7 +57,14 @@ def _specs():
         dtype=torch.bfloat16,
         sliding_window=4096,
     )
-    summary = FullAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
+    summary = FullAttentionSpec(
+        block_size=BLOCK,
+        num_kv_heads=1,
+        head_size=256,
+        head_size_v=0,
+        dtype=torch.uint8,
+        tokens_per_state=8,
+    )
     ring = CircularBufferSpec(
         block_size=BLOCK,
         num_kv_heads=1,
@@ -106,85 +122,104 @@ def _plan(num_blocks: int = 3):
     return vllm_config, groups, config
 
 
-def _allocate(config, vllm_config, monkeypatch):
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
-    backend = SimpleNamespace(full_cls_name=lambda: "step5-cache-test")
-    layers = {
-        name: SimpleNamespace(get_attn_backend=lambda: backend, num_heads=1)
-        for group in config.kv_cache_groups
-        for name in group.layer_names
+@pytest.mark.parametrize("sliding_backend_kind", ["attention_v1", "fa3"])
+def test_step5_unified_allocation_and_binding(monkeypatch, sliding_backend_kind) -> None:
+    if sliding_backend_kind == "attention_v1":
+        sliding_backend = AscendAttentionBackend
+    else:
+        monkeypatch.setitem(
+            sys.modules,
+            "flash_attn_npu_3",
+            SimpleNamespace(flash_attn_with_kvcache=None, get_scheduler_metadata=None),
+        )
+        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
+
+        sliding_backend = AscendFlashAttentionBackend
+
+    vllm_config, groups, config = _plan(num_blocks=3)
+    backend_by_layer = {
+        L0: AscendStep5DSABackend,
+        L2: AscendStep5DSABackend,
+        L1: sliding_backend,
+        SUMMARY0: AscendStep5SparseSummaryBackend,
+        SUMMARY2: AscendStep5SparseSummaryBackend,
+        RING: Step5CSATailRingBackend,
     }
+    layers = {
+        name: SimpleNamespace(get_attn_backend=lambda b=b: b, num_heads=1)
+        for name, b in backend_by_layer.items()
+    }
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    return attn_utils_v2._allocate_kv_cache(config, {}, torch.device("cpu"))
+    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda *_: {})
 
-
-def _reshape(config, raw, monkeypatch):
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: SimpleNamespace())
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: {})
-    backend = SimpleNamespace(
-        get_kv_cache_shape=lambda num_blocks, block_size, heads, head_size, *a, **k: (
-            2,
-            num_blocks,
-            block_size,
-            heads,
-            head_size,
-        )
-    )
-    groups = [
-        SimpleNamespace(
-            kernel_block_size=None,
-            kv_cache_group_id=index,
-            kv_cache_spec=group.kv_cache_spec,
-            layer_names=group.layer_names,
-            backend=backend,
-        )
-        for index, group in enumerate(config.kv_cache_groups)
-    ]
-    return attn_utils_v2._reshape_kv_cache_v2(
-        groups,
-        raw,
-        "auto",
-        [BLOCK] * len(groups),
-        {},
+    caches = attn_utils_v2.allocate_kv_cache_main(
         config,
+        torch.device("cpu"),
+        None,
+        [BLOCK] * len(config.kv_cache_groups),
     )
 
+    expected_backing_bytes = config.num_blocks * get_step5_pool_bytes_per_block(groups)
+    storages = {
+        tensor.untyped_storage().data_ptr(): tensor.untyped_storage().nbytes()
+        for entry in caches.values()
+        for tensor in (entry if isinstance(entry, tuple) else (entry,))
+    }
+    assert set(storages.values()) == {expected_backing_bytes}
 
-def test_step5_allocation_uses_one_envelope_sized_backing(monkeypatch) -> None:
-    vllm_config, groups, config = _plan(num_blocks=3)
-    raw = _allocate(config, vllm_config, monkeypatch)
+    ring_view = caches[RING]
+    assert isinstance(ring_view, torch.Tensor)
+    assert tuple(ring_view.shape) == (config.num_blocks, 1, 128, 384)
+    assert ring_view.dtype is torch.bfloat16
+    assert ring_view.stride(0) * ring_view.element_size() == RING_PAGE
 
-    # Every planned layer draws its view from the single envelope backing:
-    # one distinct storage of num_blocks x envelope bytes.
-    storages = {tensor.untyped_storage().data_ptr(): tensor.untyped_storage().nbytes() for tensor in raw.values()}
-    assert set(storages.values()) == {config.num_blocks * get_step5_pool_bytes_per_block(groups)}
+    ring_layer = AscendStep5CSATailRing(
+        prefix=RING,
+        main_layer_name=L0,
+        num_speculative_tokens=0,
+        static_forward_context={L0: SimpleNamespace()},
+    )
+    ring_layer.bind_kv_cache(ring_view)
+    assert ring_layer.rows_per_block == 96
+    assert ring_layer.capacity == 96
 
-
-def test_step5_reshape_builds_typed_aux_views(monkeypatch) -> None:
-    vllm_config, groups, config = _plan(num_blocks=3)
-    raw = _allocate(config, vllm_config, monkeypatch)
-    caches = _reshape(config, raw, monkeypatch)
-
-    # Auxiliary layers get the typed page view: one page per block id.
-    for aux, page_bytes, dtype in (
-        (RING, RING_PAGE, torch.bfloat16),
-        (SUMMARY0, SUMMARY_PAGE, torch.float8_e4m3fn),
-        (SUMMARY2, SUMMARY_PAGE, torch.float8_e4m3fn),
-    ):
-        view = caches[aux]
-        assert isinstance(view, torch.Tensor), aux
-        assert view.dtype is dtype, aux
-        assert view.element_size() * view.numel() == config.num_blocks * page_bytes, aux
-        assert view.stride(0) * view.element_size() == page_bytes, aux
-        assert view.shape[0] == config.num_blocks, aux
-
-    # Main attention layers keep the Ascend per-layer (k, v) tuple layout
-    # over one 96 KiB page per block id.
-    for main in (L0, L2, L1):
-        entry = caches[main]
-        tensors = entry if isinstance(entry, tuple) else (entry,)
-        assert all(isinstance(tensor, torch.Tensor) for tensor in tensors), main
-        assert all(tensor.dtype is torch.bfloat16 for tensor in tensors), main
-        assert sum(tensor.element_size() * tensor.numel() for tensor in tensors) == (config.num_blocks * MAIN_PAGE), (
-            main
+    for summary in (SUMMARY0, SUMMARY2):
+        view = caches[summary]
+        assert isinstance(view, torch.Tensor)
+        assert tuple(view.shape) == (config.num_blocks, 1, 16, 256)
+        assert view.dtype is torch.uint8
+        assert view.stride(0) == SUMMARY_PAGE
+        target_impl = SimpleNamespace()
+        summary_layer = AscendStep5SparseSummaryCacheLayer(
+            prefix=summary,
+            target_impl=target_impl,
+            static_forward_context={},
         )
+        summary_layer.bind_kv_cache(view)
+        assert tuple(target_impl.summary_cache.mean.shape) == (config.num_blocks, 16, 256)
+
+    for main in (L0, L2, L1):
+        k_cache, v_cache = caches[main]
+        assert tuple(k_cache.shape) == (config.num_blocks, 128, 4, 48)
+        assert tuple(v_cache.shape) == (config.num_blocks, 128, 4, 48)
+        assert k_cache.dtype is torch.bfloat16 and v_cache.dtype is torch.bfloat16
+        assert k_cache[0].is_contiguous() and v_cache[0].is_contiguous()
+        assert v_cache.data_ptr() == k_cache.data_ptr() + k_cache[0].nbytes
+        assert k_cache.stride(0) * k_cache.element_size() == MAIN_PAGE
+
+    # Distinct live block IDs across overlaid groups at offset 0 must not collide.
+    backing_view = torch.empty(0, dtype=torch.uint8)
+    backing_view.set_(caches[RING].untyped_storage(), 0, (expected_backing_bytes,), (1,))
+    backing_view.fill_(17)
+    caches[L0][0][0].view(torch.uint8).fill_(1)
+    caches[L0][1][0].view(torch.uint8).fill_(2)
+    caches[L1][0][1].view(torch.uint8).fill_(3)
+    caches[L1][1][1].view(torch.uint8).fill_(4)
+    caches[RING][2].view(torch.uint8).fill_(5)
+
+    assert bool((caches[L0][0][0].view(torch.uint8) == 1).all())
+    assert bool((caches[L0][1][0].view(torch.uint8) == 2).all())
+    assert bool((caches[L1][0][1].view(torch.uint8) == 3).all())
+    assert bool((caches[L1][1][1].view(torch.uint8) == 4).all())
+    assert bool((caches[RING][2].view(torch.uint8) == 5).all())
