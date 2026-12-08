@@ -269,6 +269,17 @@ class TestLookupKeyServer(unittest.TestCase):
 
 
 class TestAscendStoreConnector(unittest.TestCase):
+    def test_sleep_wake_reaches_worker_store(self):
+        connector = AscendStoreConnector.__new__(AscendStoreConnector)
+        connector.connector_worker = MagicMock()
+        store = connector.connector_worker.m_store
+
+        connector.unregister_kv_caches()
+        store.unregister_kv_caches.assert_called_once_with()
+        store.restore_kv_caches.assert_not_called()
+        connector.restore_kv_caches()
+        store.restore_kv_caches.assert_called_once_with()
+
     def test_hybrid_failures_use_request_results(self):
         for layerwise in (False, True):
             with self.subTest(layerwise=layerwise):

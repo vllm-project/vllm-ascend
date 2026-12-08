@@ -24,6 +24,25 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
 
 
+@pytest.mark.parametrize("stage_layers", [("layer0",), ("layer1",)])
+def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker.tp_size, worker.pcp_size, worker.pp_size, worker.dcp_size = 1, 8, 2, 1
+    worker._layer_indices = dict.fromkeys(stage_layers, 0)
+    pp = NS(hisparse_host_layers=("layer0", "layer1"), layer_names=("layer0", "layer1"))
+    remote = NS(tp_size=8, pcp_size=1, pp_size=1, dcp_size=1, metadata_by_pp_rank={0: pp})
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
+    assert worker._get_remote_metadata({}) is remote
+    worker._layer_indices = {"unknown": 0}
+    with pytest.raises(ValueError, match="transfer layers differ"):
+        worker._get_remote_metadata({})
+    remote.dcp_size = 2
+    with pytest.raises(ValueError, match="DCP=1"):
+        worker._get_remote_metadata({})
+
+
 def _flatten_chunks(
     local: list[npt.NDArray[np.uint64]],
     peer: list[npt.NDArray[np.uint64]],
@@ -392,7 +411,12 @@ def test_push_writes_only_valid_host_rows(packed):
     )
     pp = NS(layer_names=["main"], hisparse_host_layers=("main",), block_lens=[[12]], block_strides=[[16]])
     dest = NS(kv_caches_base_addr=[[ctypes.addressof(target)]])
-    req = NS(local_block_ids=(1, 0), remote_block_ids=(2, 1), start_token=2, end_token=5)
+    req = NS(
+        local_block_ids=np.asarray([1, 0], dtype=np.uint64),
+        remote_block_ids=np.asarray([2, 1], dtype=np.uint64),
+        start_token=2,
+        end_token=5,
+    )
     addresses = worker._build_attention_transfer_arrays(
         NS(layer_name="main", requests=[req]), 0, 0, pp, dest, worker.kv_cache_specs[0]
     )
@@ -405,6 +429,9 @@ def test_push_writes_only_valid_host_rows(packed):
 
 
 def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d):
+    for req in requests:
+        req.local_block_ids = np.asarray(req.local_block_ids, dtype=np.uint64)
+        req.remote_block_ids = np.asarray(req.remote_block_ids, dtype=np.uint64)
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
     worker.tp_rank = worker.pcp_rank = 0
@@ -542,3 +569,12 @@ def test_push_keeps_adjacent_requests_separate(push_layer):
     requests = [NS(local_block_ids=(i,), remote_block_ids=(i,), start_token=0, end_token=4) for i in (1, 2)]
     addresses = _push_addresses(layer, spec, requests, [buf], [buf], [8], [8], [8], [8])
     assert addresses[2] == [8, 8]
+    # NumPy uint64 IDs must not promote scalar address arithmetic to float64.
+    base = (1 << 53) + 1
+    large_addresses = _MemFabricPushWorker._host_write_addresses(requests, 4, [(base, 8, 2, 0)], 2, base + 32, 8)
+    assert all(isinstance(value, int) for values in large_addresses for value in values)
+    assert large_addresses == (
+        [base + 8, base + 16],
+        [base + 40, base + 48],
+        [8, 8],
+    )
