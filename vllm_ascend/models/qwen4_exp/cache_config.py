@@ -756,7 +756,7 @@ def allocate_qwen4_kv_cache(
 
 
 def reshape_qwen4_kv_cache_layer(
-    qwen4_cache_layout: Qwen4KVCacheLayout,
+    qwen4_cache_layout: Qwen4KVCacheLayout | None,
     layer_name: str,
     raw_slab: torch.Tensor | tuple[torch.Tensor, ...],
     selected_kernel_block_size: int,
@@ -766,9 +766,11 @@ def reshape_qwen4_kv_cache_layer(
 ) -> torch.Tensor | tuple[torch.Tensor, ...] | list[torch.Tensor] | None:
     """Reconstruct one Qwen4 hybrid owner's view from the shared slab layout.
 
-    ``HIDDEN`` owners return ``None`` so they fall through to the generic
-    ``HiddenStateCacheSpec`` view builder.
+    Returns ``None`` when Qwen4 layout is inactive or for ``HIDDEN`` owners so
+    they fall through to generic view builders.
     """
+    if qwen4_cache_layout is None:
+        return None
     owner = qwen4_cache_layout.owner(layer_name)
     kv_cache_spec = owner.spec
     num_blocks = qwen4_cache_layout.num_blocks
@@ -843,25 +845,20 @@ def reshape_qwen4_kv_cache_layer(
         ]
     if owner.role == GDN:
         assert isinstance(kv_cache_spec, MambaSpec)
-        region_names = ("r1", "r2")
-        if len(region_names) != len(kv_cache_spec.shapes):
-            raise RuntimeError(
-                f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
-                f"role={owner.role}, shapes={kv_cache_spec.shapes}."
-            )
+        gdn_regions = (qwen4_cache_layout.region("r1"), qwen4_cache_layout.region("r2"))
         return [
             make_slab_view(
                 raw_slab,
                 dtype=dtype,
                 num_blocks=num_blocks,
                 item_shape=tuple(shape),
-                storage_offset=slot_offset + qwen4_cache_layout.region(region_name).offset,
-                block_stride=qwen4_cache_layout.region(region_name).block_stride,
+                storage_offset=slot_offset + region.offset,
+                block_stride=region.block_stride,
             )
-            for shape, dtype, region_name in zip(
+            for shape, dtype, region in zip(
                 kv_cache_spec.shapes,
                 kv_cache_spec.dtypes,
-                region_names,
+                gdn_regions,
                 strict=True,
             )
         ]

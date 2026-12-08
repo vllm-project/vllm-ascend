@@ -43,19 +43,22 @@ from vllm_ascend.models.glm5next.cache_views import (
 from vllm_ascend.models.qwen4_exp.cache_config import (
     Qwen4KVCacheLayout,
     build_qwen4_kv_cache_layout,
-    reshape_qwen4_kv_cache_layer,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
     allocate_qwen4_kv_cache as try_allocate_model_slab_kv_cache,  # noqa: F401
 )
+from vllm_ascend.models.qwen4_exp.cache_config import (
+    reshape_qwen4_kv_cache_layer as try_reshape_model_kv_cache_before_generic,  # noqa: F401
+)
 from vllm_ascend.models.step5.cache_config import (
     allocate_step_kv_cache_tensor,  # noqa: F401
-    is_step5_aux_layer,
     is_step_model_config,
-    reshape_step5_aux_kv_cache,
 )
 from vllm_ascend.models.step5.cache_config import (
     is_step5_summary_layer as is_excluded_from_hybrid_attention_alignment,  # noqa: F401
+)
+from vllm_ascend.models.step5.cache_config import (
+    reshape_step5_aux_kv_cache as try_reshape_model_kv_cache_before_attention_spec,  # noqa: F401
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 
@@ -244,28 +247,6 @@ def build_model_reshape_layout(kv_cache_config: KVCacheConfig) -> Qwen4KVCacheLa
     )
 
 
-def try_reshape_model_kv_cache_before_generic(
-    model_reshape_layout: Qwen4KVCacheLayout | None,
-    layer_name: str,
-    raw_cache: Any,
-    selected_kernel_block_size: int,
-    kernel_block_size: int,
-    *,
-    has_layerwise_reuse: bool,
-) -> Any | None:
-    """Model view reconstruction that runs before generic spec dispatch (Qwen4)."""
-    if model_reshape_layout is not None:
-        return reshape_qwen4_kv_cache_layer(
-            model_reshape_layout,
-            layer_name,
-            raw_cache,
-            selected_kernel_block_size,
-            kernel_block_size,
-            has_layerwise_reuse=has_layerwise_reuse,
-        )
-    return None
-
-
 def try_reshape_model_kv_cache_after_hidden_state(
     layer_name: str,
     kv_cache_spec: KVCacheSpec,
@@ -283,23 +264,6 @@ def try_reshape_model_kv_cache_after_hidden_state(
         num_blocks=kv_cache_config.num_blocks,
         kernel_block_size=kernel_block_size,
     )
-
-
-def try_reshape_model_kv_cache_before_attention_spec(
-    layer_name: str,
-    kv_cache_spec: KVCacheSpec,
-    raw_cache: Any,
-    kv_cache_config: KVCacheConfig,
-) -> torch.Tensor | None:
-    """Model auxiliary view reconstruction before generic AttentionSpec (Step5)."""
-    if is_step5_aux_layer(layer_name):
-        return reshape_step5_aux_kv_cache(
-            layer_name,
-            kv_cache_spec,
-            raw_cache,
-            kv_cache_config.num_blocks,
-        )
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -410,9 +374,9 @@ class ModelAttnMetadataStepContext:
 
         metadata_variants: list[tuple[list[str], Any]] = [(attn_group.layer_names, layer_common)]
         if is_sfa_builder and self.draft_layer_names:
-            target_names = [name for name in attn_group.layer_names if name not in self.draft_layer_names]
             draft_names = [name for name in attn_group.layer_names if name in self.draft_layer_names]
             if draft_names:
+                target_names = [name for name in attn_group.layer_names if name not in self.draft_layer_names]
                 # Shallow copy avoids re-running the 47-field dataclass __init__
                 # via dataclasses.replace() on every decode step.
                 draft_common = copy(common_attn_metadata)

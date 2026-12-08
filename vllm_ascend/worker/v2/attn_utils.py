@@ -1552,9 +1552,9 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+            raw_cache = kv_cache_raw_tensors[layer_name]
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
-                raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
@@ -1563,7 +1563,7 @@ def _reshape_kv_cache_v2(
             model_view = try_reshape_model_kv_cache_before_generic(
                 model_reshape_layout,
                 layer_name,
-                kv_cache_raw_tensors[layer_name],
+                raw_cache,
                 selected_kernel_block_size,
                 kernel_block_size,
                 has_layerwise_reuse=has_layerwise_reuse,
@@ -1572,7 +1572,6 @@ def _reshape_kv_cache_v2(
                 kv_caches[layer_name] = model_view
                 continue
 
-            raw_cache = kv_cache_raw_tensors[layer_name]
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
                 raw_parts = raw_cache if isinstance(raw_cache, tuple) else (raw_cache,)
                 total_bytes = sum(part.numel() for part in raw_parts)
@@ -1723,7 +1722,7 @@ def _reshape_kv_cache_v2(
                 layer_name,
                 kv_cache_spec,
                 raw_cache,
-                kv_cache_config,
+                kv_cache_config.num_blocks,
             )
             if model_view is not None:
                 kv_caches[layer_name] = model_view

@@ -351,8 +351,10 @@ def reshape_step5_aux_kv_cache(
     kv_cache_spec: KVCacheSpec,
     raw_cache: object,
     num_blocks: int,
-) -> torch.Tensor:
+) -> torch.Tensor | None:
     """Build typed page views for Step5 CSA tail-ring and sparse-summary layers."""
+    if not is_step5_aux_layer(layer_name):
+        return None
     if not isinstance(raw_cache, torch.Tensor):
         raise ValueError(f"Step5 auxiliary cache for {layer_name} must use one raw tensor.")
     page_bytes = kv_cache_spec.page_size_bytes
@@ -361,5 +363,5 @@ def reshape_step5_aux_kv_cache(
         raise ValueError(
             f"Step5 auxiliary cache view for {layer_name} must fit inside one {page_bytes}-byte physical page."
         )
-    strides = [page_bytes, *torch.empty(shape[1:]).stride()]
-    return torch.as_strided(raw_cache, shape, tuple(strides)).view(kv_cache_spec.dtype)
+    strides = (page_bytes, *torch.empty(shape[1:], device="meta").stride())
+    return torch.as_strided(raw_cache, shape, strides).view(kv_cache_spec.dtype)
