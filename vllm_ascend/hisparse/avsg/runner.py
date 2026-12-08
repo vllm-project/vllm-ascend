@@ -91,6 +91,8 @@ def configure_direct(handles, impls, config):
                 or rt.region_stride & (rt.region_stride - 1)
                 or h.source_block_table.size(1) * page > MAX_PACKED_TOKENS):
             raise ValueError("Unsupported AVSG Host/TopK layout")
+        if not hot.is_contiguous():
+            raise ValueError("AVSG paged attention requires contiguous Hot pages")
         table = h.hot_block_table
         if (table is None or table.ndim != 2 or table.size(0) < h.max_num_reqs
                 or table.size(1) != h.region_stride // page or not table.is_contiguous()
@@ -126,18 +128,6 @@ def validate_batch(handle, meta):
         )
 
 
-def query_layout(meta, qends, lengths, state, rows):
-    # Native ends are per request. Eager draft may supply fewer TopK rows
-    # than the captured target shape; graph padding also has no live state.
-    ends = qends.int().clamp_max(min(rows, meta.num_actual_tokens))
-    end = torch.where((state >= 0) & (lengths > 0), ends, 0).amax()
-    ends = torch.minimum(ends, end)
-    owner = meta.req_id_per_token[:rows].long().clamp(0, ends.numel() - 1)
-    live = (torch.arange(rows, device=ends.device) < end) & (state[owner] >= 0) & (lengths[owner] > 0)
-    first = lengths - torch.diff(ends, prepend=ends.new_zeros(1))
-    return ends, owner, live, first
-
-
 def prepare_query_inputs(cache, meta, qends, lengths, state_map, rows):
     # One model forward can share the native query coordinates across its
     # indexer groups. A draft forward has its own context and updated lengths.
@@ -147,10 +137,19 @@ def prepare_query_inputs(cache, meta, qends, lengths, state_map, rows):
     n = qends.numel()
     length = lengths[:n].reshape(n).int()
     state = state_map[:n]
-    ends, owner, live, first = query_layout(meta, qends, length, state, rows)
+    # Native ends are per request. Eager draft may supply fewer TopK rows
+    # than the captured target shape; graph padding also has no live state.
+    ends = qends.int().clamp_max(min(rows, meta.num_actual_tokens))
+    end = torch.where((state >= 0) & (length > 0), ends, 0).amax()
+    ends = torch.minimum(ends, end)
+    owner = meta.req_id_per_token[:rows].long().clamp(0, ends.numel() - 1)
+    positions = torch.arange(rows, device=ends.device)
+    live = (positions < end) & (state[owner] >= 0) & (length[owner] > 0)
+    first = length - torch.diff(ends, prepend=ends.new_zeros(1))
     active = (state >= 0) & (length > first)
-    causal = length[owner] - ends[owner] + torch.arange(rows, device=ends.device) + 1
-    result = length, state, ends, live, first, active, causal
+    causal = length[owner] - ends[owner] + positions + 1
+    padded = positions >= torch.where(active, ends, 0).amax()
+    result = torch.where(active, length, 0), state, ends, live, first, padded, causal
     if cache is not None:
         cache[key] = result
     return result
@@ -179,7 +178,7 @@ def bind(rt):
         torch.ops.load_library(str(Path(__file__).with_name("avsg_pair.so")))
         slots = rt.max_num_reqs
         table = rt.hot_block_table
-        group = runtime.groups[id(rt.index_group)] = AVSGPlanGroup(table, page, rt.hot.stride(0) // rt.row_width)
+        group = runtime.groups[id(rt.index_group)] = AVSGPlanGroup(table, page)
         group.last_epoch = rt.avsg_epoch.new_full((), -1)
         group.previous = table.new_full((slots,), -1)
         group.previous_source = table.new_full((slots, rt.source_block_table.size(1)), -1)
@@ -236,13 +235,13 @@ def run(impl, q, rope, topk, meta, qends, lengths, *, layout_cache=None):
         n = qends.numel()
         tokens = min(q.shape[0], topk.shape[0])
         source = rt.source_block_table[:n]
-        length, state, ends, live, first, requests, causal_end = prepare_query_inputs(
+        length, state, ends, live, first, padded, causal_end = prepare_query_inputs(
             layout_cache, meta, qends, lengths, rt.request_state_indices, tokens)
         update_plan_rows(group, source, state, rt.runtime.row_epochs[:n], rt.avsg_epoch, first)
         logical = topk[:tokens].reshape(tokens, -1).int()
         valid = live[:, None] & (logical >= 0) & (logical < causal_end[:, None])
         selected, pairs, count = group.plan(
-            torch.where(valid, logical, -1).unsqueeze(1), source, length, ends, requests)
+            torch.where(valid, logical, -1).unsqueeze(1), source, length, ends, padded)
         if tokens < q.shape[0]:
             selected = torch.nn.functional.pad(selected, (0, 0, 0, 0, 0, q.shape[0] - tokens), value=-1)
         group.copy_args = pairs, count
@@ -250,6 +249,6 @@ def run(impl, q, rope, topk, meta, qends, lengths, *, layout_cache=None):
     pairs, count = group.copy_args
     selected, ends = group.attention_args
     torch.ops.custom.npu_avsg_copy(
-        b.empty_dst, b.copy_hot, b.empty_src, b.copy_source, ends, pairs, count
+        b.empty_dst, b.hot, b.empty_src, b.source, ends, pairs, count
     )
-    return impl._attention_hot_pages(q, rope, b.hot, selected)
+    return impl._attention_hot_pages(q, rope, b.hot, selected, meta, ends, group)

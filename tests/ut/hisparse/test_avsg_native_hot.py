@@ -1,4 +1,4 @@
-"""AVSG native page binding, shared Plan geometry, and contiguous Copy aliases."""
+"""AVSG native page binding and shared Plan geometry."""
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -17,28 +17,22 @@ def layer(group, leader, table, backing, stride, offset):
     return handle
 
 
-@pytest.mark.parametrize("stride,tile", [(256, 128), (536, 8)])
-def test_copy_aliases_preserve_layer_offset_and_use_common_tile(stride, tile):
+def test_copy_uses_native_hot_pages_at_layer_offset():
     width, page, offset = 656, 128, 128
-    backing = torch.zeros((4 * stride * width,), dtype=torch.uint8)
+    backing = torch.zeros((5 * page * width,), dtype=torch.uint8)
     table = torch.ones((2, 4), dtype=torch.int32)
-    handle = layer(object(), True, table, backing, stride, offset)
-    plan = kv.AVSGPlanGroup(table, page, stride)
+    handle = layer(object(), True, table, backing, page, offset)
+    plan = kv.AVSGPlanGroup(table, page)
     host = torch.zeros((8 * page, width), dtype=torch.int8)
-    registration = object()
     with patch.object(kv, "mapped_source", return_value=host.view(-1, page, width)):
-        b = kv.ReceivedKV(host, registration, handle.hot, plan)
+        binding = kv.ReceivedKV(host, object(), handle.hot, plan)
 
     assert handle.hot_block_table is plan.table is table
-    assert b.copy_hot.data_ptr() == handle.hot.data_ptr()
-    assert b.copy_source.data_ptr() == host.data_ptr()
-    assert b.copy_hot.is_contiguous() and b.copy_source.is_contiguous()
-    assert b.copy_hot.shape == ((3 * stride + page) // tile, tile, width)
-    assert b.copy_source.shape == (8 * page // tile, tile, width)
-    assert b.empty_dst.shape == (*b.copy_hot.shape[:2], 0)
-    assert b.empty_src.shape == (*b.copy_source.shape[:2], 0)
-    b.copy_hot.view(-1, width)[2 * stride + 17].fill_(89)
-    assert (handle.hot[2, 17] == 89).all()
+    assert binding.source.data_ptr() == host.data_ptr()
+    assert binding.empty_dst.shape == (*handle.hot.shape[:2], 0)
+    assert binding.empty_src.shape == (*binding.source.shape[:2], 0)
+    binding.hot[2, 17].fill_(89)
+    assert (backing.view(-1, width)[offset + 2 * page + 17] == 89).all()
     assert backing.count_nonzero() == width
 
 
@@ -49,9 +43,9 @@ def test_group_checks_native_page_geometry_at_configuration(mismatch):
     other = native.clone() if mismatch == "table" else native
     if mismatch == "columns":
         other = torch.zeros((2, 8), dtype=torch.int32)
-    backing = torch.empty((4 * 536 * 656,), dtype=torch.uint8)
-    h1 = layer(gid, True, native, backing, 536, 0)
-    h2 = layer(gid, False, other, backing, 528 if mismatch == "stride" else 536, 128)
+    backing = torch.empty((8 * 128 * 656,), dtype=torch.uint8)
+    h1 = layer(gid, True, native, backing, 128, 0)
+    h2 = layer(gid, False, other, backing, 256 if mismatch == "stride" else 128, 128)
     config = NS(speculative_config=None, model_config=NS(enforce_eager=True),
                 parallel_config=NS(tensor_parallel_size=1), compilation_config=NS())
     impl = NS(enable_sparse_sfa_c8=True, preprocess_type=runner.PreprocessType.PROLOG_V3,
@@ -61,5 +55,5 @@ def test_group_checks_native_page_geometry_at_configuration(mismatch):
             runtime = runner.configure_direct([h1, h2], [impl, impl], config)
             assert h1.runtime is h2.runtime is runtime
         else:
-            with pytest.raises(ValueError, match="Hot table"):
+            with pytest.raises(ValueError, match="contiguous Hot pages" if mismatch == "stride" else "Hot table"):
                 runner.configure_direct([h1, h2], [impl, impl], config)

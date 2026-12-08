@@ -3,6 +3,7 @@ from vllm.v1.hisparse.runtime import ResolvedHiSparseConfig
 import torch
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, needs_pcp_kv_gather
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.host_pool import install as install_host_pool
 
 from .runner import DirectLayer, run, write_target
@@ -37,9 +38,11 @@ class AVSGImpl(AscendHiSparseImpl):
             attn_metadata=attn_metadata,
         )
 
-    def _attention_hot_pages(self, q, rope, hot, indices):
-        return self._c8_physical_attention(
-            q, rope, hot, indices.view(q.shape[0], -1), indices_are_mapped=True,
+    def _attention_hot_pages(self, q, rope, hot, indices, meta, ends, group):
+        n = ends.numel()
+        return DeviceOperator.execute_sparse_flash_attention_process(
+            self, q, rope, (hot.unsqueeze(2),), indices, meta, ends, group.hot_lengths[:n],
+            block_table=group.table[:n], sparse_mode=0,
         )
 
     def _attention_host_pages(self, q, rope, source, topk, meta, ends, lengths):

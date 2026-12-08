@@ -15,7 +15,7 @@ def test_decode_sync_before_copy_only_for_tp_peers(tp_size, rank):
     h = Mock(binding=None, hot=hot, is_group_leader=False, host_pool=NS(registered=NS(_hisparse_registration=None)))
     h.runtime = NS(groups={id(h.index_group): group})
     impl = Mock(avsg_layer=h)
-    binding = NS(group=group, empty_dst=None, hot=hot, empty_src=None, copy_hot=hot, copy_source=None)
+    binding = NS(group=group, empty_dst=None, hot=hot, empty_src=None, source=None)
     events = []
     impl._attention_hot_pages.side_effect = lambda *args: events.append("sfa")
     tp = NS(world_size=tp_size, rank_in_group=rank, device_group=object())
@@ -51,3 +51,51 @@ def test_layers_share_plan_and_reuse_their_own_binding():
         assert runner.bind(first) is original and group.previous.item() == 5
         assert original.hot is first.hot and other.hot is second.hot
         assert runner.bind(second) is other and create.call_count == 2
+
+
+def test_host_copy_reports_target_and_draft_writes_after_completion():
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import connector, worker as core
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm_ascend.hisparse.avsg.worker import AVSGConnectorWorker
+
+    worker = object.__new__(AVSGConnectorWorker)
+    worker.host_num_blocks = 4
+    target, draft = torch.zeros(4, 4, dtype=torch.uint8), torch.zeros(4, 4, dtype=torch.uint8)
+    worker.host_caches = (target, draft)
+    worker._completed_host_copy_dst_ids = []
+    worker.is_host_writer = True
+    worker.shared_host_region = object()
+    worker.runtime = NS(owners=("r",))
+    api = NS(connector_worker=worker)
+    collect = connector.HiSparseConnector.build_connector_worker_meta
+    trace = []
+
+    def complete_writes():
+        target[1].fill_(31)
+        trace.append("target written")
+        draft[1].fill_(47)
+        trace.append("draft written")
+
+    def copy_pages(*args):
+        assert trace == ["target written", "draft written"]
+        real_copy(*args)
+        assert target[2].tolist() == [31] * 4 and draft[2].tolist() == [47] * 4
+        trace.append("Host copied")
+
+    def peer_barrier():
+        assert trace[-1] == "Host copied"
+        trace.append("peers synchronized")
+
+    real_copy = core.copy_kv_cache_blocks_inplace
+    stream = NS(synchronize=complete_writes)
+    step = NS(command=None, host_block_copies=[KVCacheBlockCopy(1, 2)])
+    assert collect(api) is None
+    with (
+        patch.object(torch.accelerator, "current_stream", return_value=stream),
+        patch.object(core, "copy_kv_cache_blocks_inplace", side_effect=copy_pages),
+        patch.object(core, "get_tp_group", return_value=NS(barrier=peer_barrier)),
+    ):
+        worker.start_step(step, None, ["r"], num_tokens=1)
+        assert trace == ["target written", "draft written", "Host copied", "peers synchronized"]
+        assert collect(api).completed_host_copy_dst_ids == (2,)
+        assert collect(api) is None

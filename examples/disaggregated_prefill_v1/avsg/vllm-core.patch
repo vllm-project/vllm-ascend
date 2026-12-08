@@ -128,6 +128,32 @@ index 3278368..2a4c866 100644
          release_pinned_state(
              self.pinned_host_pools,
              self.shared_host_region,
+diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
+index 93de5b9..3de9109 100644
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_utils import (
+     update_kv_cache_capacity,
+ )
+ from vllm.v1.hisparse.layout import (
++    compact_avsg_layout,
+     get_hisparse_host_pool_bytes,
+     get_hisparse_kv_cache_config,
+     get_hisparse_kv_cache_groups,
+@@ -302,8 +303,12 @@ def _pool_bytes_per_block(
+     `available_memory` into `num_blocks`. Used to compute the effective KV cache
+     capacity once `num_gpu_blocks_override` is applied.
+     """
++    device_groups = [group for group in kv_cache_groups if not group.host_resident]
++    compact = compact_avsg_layout(vllm_config, device_groups)
++    if compact:
++        return compact.bytes_per_block
+     return _get_kv_cache_bytes_per_block(
+-        [group for group in kv_cache_groups if not group.host_resident],
++        device_groups,
+         vllm_config.cache_config.get_resolved_kv_cache_layout(),
+     )
+ 
 diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
 index 84b2cc3..432df87 100644
 --- a/vllm/v1/core/single_type_kv_cache_manager.py
@@ -415,19 +441,143 @@ index a00ee67..c8048ef 100644
          block_size = self.resident_managers[0].block_size
          num_pages = num_computed_tokens // block_size
 diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
-index b1153bb..ff45e58 100644
+index b1153bb..cdfade1 100644
 --- a/vllm/v1/hisparse/layout.py
 +++ b/vllm/v1/hisparse/layout.py
-@@ -292,6 +292,8 @@ def _fill_hisparse_groups(
-         host_resident=True,
-         enable_kv_transfer=True,
+@@ -242,19 +242,20 @@ def _fill_hisparse_groups(
+                 f"got {alignments}."
+             )
+         names = [name for name, _ in layers]
+-        resident_groups.append(
+-            KVCacheGroupSpec(
+-                [
+-                    name[: -len(HISPARSE_HOT_SUFFIX)] + HISPARSE_RESIDENT_SUFFIX
+-                    for name in names
+-                ],
+-                HiSparseResidentSpec(
+-                    block_size=gpu_block_size,
+-                    page_size=page_size,
+-                ),
+-                enable_kv_transfer=False,
++        if not vllm_config.attention_config.hisparse_config.enable_avsg:
++            resident_groups.append(
++                KVCacheGroupSpec(
++                    [
++                        name[: -len(HISPARSE_HOT_SUFFIX)] + HISPARSE_RESIDENT_SUFFIX
++                        for name in names
++                    ],
++                    HiSparseResidentSpec(
++                        block_size=gpu_block_size,
++                        page_size=page_size,
++                    ),
++                    enable_kv_transfer=False,
++                )
+             )
+-        )
+         hot_groups.append(
+             KVCacheGroupSpec(
+                 names,
+@@ -342,6 +343,76 @@ def create_hisparse_layout(
      )
-+    if vllm_config.attention_config.hisparse_config.enable_avsg:
-+        resident_groups.clear()
-     return [
-         source_group,
-         indexer_group,
-@@ -436,7 +438,7 @@ def get_hisparse_kv_cache_config(
+ 
+ 
++@dataclass(frozen=True)
++class _CompactAVSGLayout:
++    hot_groups: list[KVCacheGroupSpec]
++    index_layers: list[str]
++    hot_page_bytes: int
++    index_page_bytes: int
++    per_lane: int
++    used: int
++    tail_bytes: int
++    bytes_per_block: int
++
++    def tensors(self, num_blocks: int) -> list[KVCacheTensor]:
++        size = num_blocks * self.bytes_per_block
++        # Keep the indexer-only segment first so each Hot suffix spans whole pages.
++        start = num_blocks * self.tail_bytes
++        lane_stride = num_blocks * self.hot_page_bytes
++        tensors = [
++            KVCacheTensor(size=size, layers=group.layer_names, offset=start,
++                          layer_stride=lane_stride, block_stride=self.hot_page_bytes)
++            for group in self.hot_groups
++        ]
++        for first in range(0, self.used, self.per_lane):
++            tensors.append(KVCacheTensor(
++                size=size, layers=self.index_layers[first:min(first + self.per_lane, self.used)],
++                offset=start + first // self.per_lane * lane_stride,
++                layer_stride=self.index_page_bytes, block_stride=self.hot_page_bytes,
++            ))
++        if self.tail_bytes:
++            tensors.append(KVCacheTensor(size=size, layers=self.index_layers[self.used:], offset=0,
++                                         layer_stride=self.index_page_bytes, block_stride=self.tail_bytes))
++        return tensors
++
++
++def compact_avsg_layout(
++    config: VllmConfig, groups: list[KVCacheGroupSpec]
++) -> _CompactAVSGLayout | None:
++    """Place C8 Hot layers in dense strips aliased by the indexer block owner."""
++    hisparse = config.attention_config.hisparse_config
++    if not getattr(hisparse, "enable_avsg", False):
++        return None
++    if not config.cache_config.get_resolved_kv_cache_layout().is_block_outermost:
++        return None
++    hot = [g for g in groups if isinstance(g.kv_cache_spec, HiSparseHotSpec)]
++    index = [g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER]
++    if not hot or len(index) != 1 or len(hot) + 1 != len(groups):
++        return None
++    index_group = index[0]
++    if not isinstance(index_group.kv_cache_spec, UniformTypeKVCacheSpecs):
++        return None
++    index_specs = set(index_group.kv_cache_spec.kv_cache_specs.values())
++    hot_specs = {g.kv_cache_spec for g in hot}
++    if len(index_specs) != 1 or len(hot_specs) != 1:
++        return None
++    idx = index_specs.pop()
++    spec = hot_specs.pop()
++    if not getattr(idx, "cache_sparse_li_c8", False) or idx.block_size != spec.block_size:
++        return None
++    h, i = spec.page_size_bytes, idx.page_size_bytes
++    align = idx.get_block_stride_alignment()
++    if h < i or h % spec.get_block_stride_alignment() or h % align or i % align:
++        return None
++
++    lanes = max(len(g.layer_names) for g in hot)
++    per_lane = h // i
++    names = index_group.layer_names
++    used = min(len(names), lanes * per_lane)
++    tail = (len(names) - used) * i
++    return _CompactAVSGLayout(hot, names, h, i, per_lane, used, tail, lanes * h + tail)
++
++
+ def _build_hisparse_kv_cache_tensors(
+     kv_cache_groups: list[KVCacheGroupSpec],
+     num_blocks: int,
+@@ -412,13 +483,19 @@ def get_hisparse_kv_cache_config(
+     device_groups = hisparse_layout.device_groups
+     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+     validate_kv_cache_layout(layout, device_groups)
+-    bytes_per_block = _get_kv_cache_bytes_per_block(device_groups, layout)
++    compact = compact_avsg_layout(vllm_config, device_groups)
++    bytes_per_block = (
++        compact.bytes_per_block if compact else _get_kv_cache_bytes_per_block(device_groups, layout)
++    )
+     num_blocks = may_override_num_blocks(
+         vllm_config, available_memory // bytes_per_block
+     )
+     size = bytes_per_block * num_blocks
+-    kv_cache_tensors = _build_hisparse_kv_cache_tensors(
+-        device_groups, num_blocks, size, layout, bytes_per_block
++    kv_cache_tensors = (
++        compact.tensors(num_blocks)
++        if compact else _build_hisparse_kv_cache_tensors(
++            device_groups, num_blocks, size, layout, bytes_per_block
++        )
+     )
+ 
+     host_groups = [hisparse_layout.source_group]
+@@ -436,7 +513,7 @@ def get_hisparse_kv_cache_config(
      )
      logger.info_once(
          "HiSparse HMA: %.1f GiB host source (%d blocks), %.1f GiB shared "
