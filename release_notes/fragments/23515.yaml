@@ -1,0 +1,10 @@
+pr: 23515
+entries:
+  - category: feature
+    text: >-
+      Added G64 INT8 long-context KV caching for DeepSeek V4.1 Flash on Ascend A2 and A3
+      with Model Runner V2 to reduce KV cache memory use.
+      Enable it with `--additional-config '{"dsv41_int8_long_kv": true}'` (default `false`).
+      It requires worker-local KV with PP=1 and DCP=1, with KV transfer, KVPP, and sparse KV offload disabled.
+    model: deepseek-v4.1-flash
+    hardware: [A2, A3]
