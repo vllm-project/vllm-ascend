@@ -780,6 +780,15 @@ class RecomputeScheduler(Scheduler):
                     # Multi-module MTP: avoid ending a prefill chunk within
                     # num_prefill_lookahead of the prefill end.
                     num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    if (
+                        request.has_encoder_inputs
+                        and not self.scheduler_config.enable_chunked_prefill
+                        and not self.is_mm_encoder_only
+                        and 0 < num_new_tokens < request.num_tokens - num_computed_tokens
+                        and not vllm_version_is("0.34.0")
+                    ):
+                        # Encoder cache pressure cannot split a prompt that requires full prefill.
+                        num_new_tokens = 0
 
                     if num_new_tokens == 0:
                         if vllm_version_is("0.34.0"):

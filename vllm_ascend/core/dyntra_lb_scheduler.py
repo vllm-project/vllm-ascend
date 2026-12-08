@@ -537,6 +537,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step,
             )
 
+            if self.need_mamba_block_aligned_split and not vllm_version_is("0.34.0"):
+                num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
+
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
             publication_inputs: list[int] | None = [] if self.is_mm_encoder_only else None
@@ -562,7 +565,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     publication_inputs=publication_inputs,
                 )
 
-            if self.need_mamba_block_aligned_split:
+            if self.need_mamba_block_aligned_split and vllm_version_is("0.34.0"):
                 num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
 
             # A partial prefill must leave enough known tokens for all draft modules.
@@ -965,6 +968,20 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
 
+                    if self.need_mamba_block_aligned_split and not vllm_version_is("0.34.0"):
+                        num_new_tokens = self._mamba_block_aligned_split(
+                            request,
+                            num_new_tokens,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
+                        if num_new_tokens == 0:
+                            break
+                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
+                            # A clipped speculative tail can only run as a single decode token.
+                            num_new_tokens = 1
+                            pad_spec_decode = False
+
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
                         (
@@ -984,7 +1001,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                             publication_inputs=publication_inputs,
                         )
 
-                    if num_new_tokens > 0 and self.need_mamba_block_aligned_split:
+                    if num_new_tokens > 0 and self.need_mamba_block_aligned_split and vllm_version_is("0.34.0"):
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -993,6 +1010,15 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         )
 
                     num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    if (
+                        request.has_encoder_inputs
+                        and not self.scheduler_config.enable_chunked_prefill
+                        and not self.is_mm_encoder_only
+                        and 0 < num_new_tokens < request.num_tokens - num_computed_tokens
+                        and not vllm_version_is("0.34.0")
+                    ):
+                        # Encoder cache pressure cannot split a prompt that requires full prefill.
+                        num_new_tokens = 0
                     if num_new_tokens == 0:
                         if vllm_version_is("0.34.0"):
                             break

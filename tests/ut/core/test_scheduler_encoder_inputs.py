@@ -299,6 +299,59 @@ def test_encoder_only_cache_publication_uses_scheduled_window(scheduler_cls, run
     connector.commit_local_encode.assert_not_called()
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Check the main scheduler admission order")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
+def test_mamba_alignment_limits_the_encoder_window(scheduler_cls, running):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.num_prefill_lookahead = 0
+    request = _image_request([("first", 4), ("second", 4), ("third", 4)])
+    scheduler.add_request(request)
+    if running:
+        scheduler.max_num_scheduled_tokens = 4
+        first = scheduler.schedule()
+        _finish_prefill_chunk(scheduler, request, first)
+        assert request in scheduler.running
+
+    scheduler.max_num_scheduled_tokens = 16
+    scheduler.need_mamba_block_aligned_split = True
+    with patch.object(scheduler, "_mamba_block_aligned_split", return_value=4):
+        output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 4}
+    assert output.scheduled_encoder_inputs == {request.request_id: [1 if running else 0]}
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Check the main scheduler full-prefill admission path")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_encoder_budget_cannot_split_a_full_prefill(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.scheduler_config.enable_chunked_prefill = False
+    scheduler.max_num_encoder_input_tokens = 4
+    blocked = _image_request([("first", 4), ("second", 8)], "blocked")
+    successor = _image_request([], "successor")
+    scheduler.add_request(blocked)
+    scheduler.add_request(successor)
+    output = scheduler.schedule()
+    assert blocked.request_id not in output.num_scheduled_tokens
+    assert blocked.request_id not in output.scheduled_encoder_inputs
+    assert output.num_scheduled_tokens[successor.request_id] == successor.num_prompt_tokens
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Check main speculative padding after Mamba alignment")
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
+def test_clipped_speculative_padding_schedules_one_token(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.num_spec_tokens = 3
+    scheduler.need_mamba_block_aligned_split = True
+    request = _image_request([], prompt_tokens=1)
+    scheduler.add_request(request)
+    with patch.object(scheduler, "_mamba_block_aligned_split", return_value=2) as align:
+        output = scheduler.schedule()
+    assert align.call_args.args[:2] == (request, 4)
+    assert output.num_scheduled_tokens == {request.request_id: 1}
+    assert request.request_id not in output.scheduled_spec_decode_tokens
+
+
 def _capture_encoder_refs_before_update(scheduler, request, captured):
     update = scheduler._update_after_schedule
 
