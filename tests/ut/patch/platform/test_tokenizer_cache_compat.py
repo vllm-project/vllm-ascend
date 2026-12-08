@@ -29,10 +29,13 @@ def cache_patch():
     name = "vllm_ascend.patch.platform.patch_tokenizer_cache"
     if name in sys.modules:
         return sys.modules[name]
+    before_base_hf = getattr(getattr(hf_mod, "BaseHfRenderer", None), "_tokenize_prompt", None)
     before = (base_mod.BaseRenderer.__init__, hf_mod.HfRenderer.__init__, hf_mod.safe_apply_chat_template)
     mod = importlib.import_module(name)
     assert base_mod.BaseRenderer.__init__ is not before[0]
     assert (hf_mod.HfRenderer.__init__ is not before[1]) is (not NATIVE_CACHE and mod._needs_hf_init_patch())
+    if before_base_hf is not None:
+        assert (hf_mod.BaseHfRenderer._tokenize_prompt is not before_base_hf) is (not NATIVE_CACHE)
     assert not NATIVE_CACHE or hf_mod.safe_apply_chat_template is before[2]
     return mod
 
@@ -132,3 +135,31 @@ def test_guards_and_fallback_boundaries(cache_patch, env):
         assert got == tok.encode("zzzzzzpost", add_special_tokens=False)
         native = getattr(cs_r, "_tokenizer_cache", None)
         assert cache_patch._cache_for(cs_r.tokenizer) is None and (native is None or not native.enabled)
+
+
+def test_tokenize_prompt_hits_cache_without_chat_prewarm(cache_patch, env):
+    model_dir, tok = env
+    p1 = "<｜User｜>hello world<｜end▁of▁sentence｜>"
+    p2 = f"{p1}next turn<｜end▁of▁sentence｜>"
+    tpar = TokenizeParams(max_total_tokens=1024, add_special_tokens=False)
+    trunc_par = TokenizeParams(
+        max_total_tokens=None, truncate_prompt_tokens=3, needs_detokenization=True, add_special_tokens=True
+    )
+    with ExitStack() as stack:
+        hf_r = hf_mod.HfRenderer(_cfg(model_dir, 1), tok)
+        hf_off = hf_mod.HfRenderer(_cfg(model_dir, 0), tok)
+        stack.callback(hf_r.shutdown)
+        stack.callback(hf_off.shutdown)
+        base_hf = getattr(hf_mod, "BaseHfRenderer", None)
+        call = (lambda p, tp: base_hf._tokenize_prompt(hf_r, p, tp)) if base_hf is not None else hf_r._tokenize_prompt
+        if not NATIVE_CACHE:
+            c = cache_patch._cache_for(hf_r.tokenizer)
+            assert c is not None and c.stat().total == 0
+        assert call({"prompt": p1}, tpar)["prompt_token_ids"] == list(tok(p1, add_special_tokens=False)["input_ids"])
+        assert call({"prompt": p2}, tpar)["prompt_token_ids"] == list(tok(p2, add_special_tokens=False)["input_ids"])
+        if NATIVE_CACHE:
+            nc = getattr(hf_r, "_tokenizer_cache", None)
+            assert nc is not None and nc.hits > 0
+        else:
+            assert c.stat().hits > 0
+        assert hf_r.tokenize_prompt({"prompt": p2}, trunc_par) == hf_off.tokenize_prompt({"prompt": p2}, trunc_par)

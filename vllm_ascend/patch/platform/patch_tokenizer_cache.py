@@ -49,8 +49,10 @@ Patched symbols:
   renderer's tokenizer is known, and attaches it to that tokenizer.
 * ``vllm.renderers.hf.HfRenderer.__init__`` - v0.34.0 legacy lane only
   (``vllm_version_is("0.34.0")``), attaches after HF thread-pool construction.
-* ``vllm.renderers.base.BaseRenderer._tokenize_prompt`` - the plain
-  ``/v1/completions`` path.
+* ``vllm.renderers.base.BaseRenderer._tokenize_prompt`` and (on vLLM main,
+  ``not vllm_version_is("0.34.0")``)
+  ``vllm.renderers.hf.BaseHfRenderer._tokenize_prompt`` - the plain
+  ``/v1/completions`` and ``/tokenize`` paths.
 * ``vllm.renderers.hf.safe_apply_chat_template`` - the HF renderer chat path.
   It is a module-level function, and ``HfRenderer`` builds its async variant
   with ``make_async`` at construction, so wrapping this one covers both.
@@ -681,23 +683,22 @@ def _renderer_capacity_gb(config) -> float:
     if not isinstance(additional, Mapping):
         # VllmConfig also accepts plugin-specific SupportsCompileFactors objects. They
         # carry no legacy budget, so preserve ordinary renderer construction.
-        return 0
-    capacity = additional.get("tokenizer_cache_gb", 0)
-    if (
-        isinstance(capacity, bool)
-        or not isinstance(capacity, (int, float))
-        or not math.isfinite(capacity)
-        or capacity < 0
-    ):
+        return 0.0
+    capacity = additional.get("tokenizer_cache_gb", 0.0)
+    if isinstance(capacity, bool):
         raise ValueError("tokenizer_cache_gb must be a finite number >= 0")
-    return capacity
+    if isinstance(capacity, str):
+        try:
+            capacity = float(capacity)
+        except ValueError as err:
+            raise ValueError("tokenizer_cache_gb must be a finite number >= 0") from err
+    if not isinstance(capacity, (int, float)) or not math.isfinite(capacity) or capacity < 0:
+        raise ValueError("tokenizer_cache_gb must be a finite number >= 0")
+    return float(capacity)
 
 
-def _patch_tokenize_prompt() -> None:
-    """The plain ``/v1/completions`` path."""
-    from vllm.renderers.base import BaseRenderer
-
-    original = BaseRenderer._tokenize_prompt
+def _wrap_tokenize_prompt(renderer_cls: type[Any]) -> None:
+    original = renderer_cls._tokenize_prompt
 
     def patched(self, prompt, params):
         cache = _cache_for(self.tokenizer)
@@ -713,7 +714,14 @@ def _patch_tokenize_prompt() -> None:
         else:
             return original(self, prompt, params)
 
-        if not isinstance(prompt_text, str) or self._wants_offsets(prompt_dict, params):
+        if (
+            not isinstance(prompt_text, str)
+            or self._wants_offsets(prompt_dict, params)
+            or (
+                getattr(params, "needs_detokenization", False)
+                and getattr(params, "truncate_prompt_tokens", None) is not None
+            )
+        ):
             return original(self, prompt, params)
 
         kwargs = params.get_encode_kwargs()
@@ -731,7 +739,18 @@ def _patch_tokenize_prompt() -> None:
             return original(self, prompt, params)
         return self._build_tokens_prompt(token_ids, prompt_dict)
 
-    BaseRenderer._tokenize_prompt = patched
+    renderer_cls._tokenize_prompt = patched
+
+
+def _patch_tokenize_prompt() -> None:
+    """The plain ``/v1/completions`` and ``/tokenize`` paths."""
+    from vllm.renderers.base import BaseRenderer
+
+    _wrap_tokenize_prompt(BaseRenderer)
+    if not vllm_version_is("0.34.0"):
+        from vllm.renderers.hf import BaseHfRenderer
+
+        _wrap_tokenize_prompt(BaseHfRenderer)
 
 
 def _patch_hf_chat() -> None:
