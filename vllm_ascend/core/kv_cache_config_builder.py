@@ -90,6 +90,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
+    is_qwen4_exp_kv_cache_groups,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -202,13 +203,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         elif any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
             groups = get_glm5_next_kv_cache_groups(vllm_config, specs)
         else:
-            mixed_specs = group_and_unify_kv_cache_specs(specs)
-            if mixed_specs is not None and len(mixed_specs) >= 2:
-                groups = _get_kv_cache_groups_uniform_groups(mixed_specs)
-            else:
-                groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
-                if groups is None:
-                    groups = get_qwen4_exp_kv_cache_groups(vllm_config, specs, default_groups)
+            groups = get_qwen4_exp_kv_cache_groups(vllm_config, specs, default_groups)
+            if groups is None:
+                mixed_specs = group_and_unify_kv_cache_specs(specs)
+                if mixed_specs is not None and len(mixed_specs) >= 2:
+                    groups = _get_kv_cache_groups_uniform_groups(mixed_specs)
+                else:
+                    groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
         if groups is None:
             return super().get_kv_cache_groups(vllm_config, configs)
         return [
@@ -246,12 +247,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = get_glm5_next_kv_cache_config(vllm_config, legacy_groups, num_blocks)
             elif is_step5_groups(legacy_groups):
                 config = get_step5_kv_cache_config_from_groups(vllm_config, legacy_groups, num_blocks)
+            elif is_qwen4_exp_kv_cache_groups(legacy_groups):
+                config = get_qwen4_exp_kv_cache_config(vllm_config, legacy_groups, 0, num_blocks=num_blocks)
             elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             elif _has_deepseek_v4_layout(legacy_groups):
                 config = _place_deepseek_v4_cache(vllm_config, kv_cache_groups, legacy_groups, num_blocks)
-            else:
-                config = get_qwen4_exp_kv_cache_config(vllm_config, legacy_groups, 0, num_blocks=num_blocks)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             config.kv_cache_groups = kv_cache_groups
@@ -301,6 +302,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
+        qwen_bytes = get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)
+        if qwen_bytes is not None:
+            return qwen_bytes
         pools = _get_replicated_draft_pools(kv_cache_groups) if vllm_version_is("0.34.0") else None
         if pools is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
@@ -312,9 +316,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
-        qwen_bytes = get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)
-        if qwen_bytes is not None:
-            return qwen_bytes
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
             return tq_cache.pool_bytes_per_block(kv_cache_groups)
         if _is_deepseek_v4_groups(kv_cache_groups) or (
@@ -522,6 +523,9 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif is_step5_groups(kv_cache_groups):
         kv_cache_config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+    elif (qwen_pool_bytes := get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)) is not None:
+        kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks * qwen_pool_bytes)
+        assert kv_cache_config is not None
     elif pools is not None:
         # Preserve #21345's independent-pool override and placement behavior;
         # this path is separate from the model-planner API migration.
@@ -549,9 +553,6 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
         kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
-    elif (qwen_pool_bytes := get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)) is not None:
-        kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks * qwen_pool_bytes)
-        assert kv_cache_config is not None
     elif not _is_deepseek_v4_groups(kv_cache_groups):
         kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks

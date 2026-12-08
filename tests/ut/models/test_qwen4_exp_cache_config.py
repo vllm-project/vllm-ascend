@@ -30,6 +30,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
+    is_qwen4_exp_kv_cache_groups,
     make_slab_view,
 )
 from vllm_ascend.platform import NPUPlatform
@@ -302,6 +303,11 @@ def test_sliding_window_attn_owners_are_private_even_without_draft_tag() -> None
     assert get_qwen4_exp_pool_bytes_per_block(groups) == (
         get_qwen4_exp_pool_bytes_per_block(base_groups) + sliding_group.kv_cache_spec.page_size_bytes
     )
+
+
+def test_is_qwen4_exp_kv_cache_groups_detects_qsa_layout() -> None:
+    assert is_qwen4_exp_kv_cache_groups(_groups())
+    assert not is_qwen4_exp_kv_cache_groups(_groups()[:1])
 
 
 def test_draft_layers_do_not_inflate_qsa_slot_count() -> None:
