@@ -36,6 +36,8 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `enable_hisparse_urma_prefetch` | bool | `false` | Prefetch the three followers of a four-layer HiSparse FULL decode group using eight AICPU/URMA streams on Ascend 950. Requires a rank-local Host pool and a MemFabric SDK with eight-lane support. See [HiSparse](../feature_guide/hisparse.md). |
+| `hisparse_urma_descriptor_backend` | string | `"host"` | Select `"host"` or `"device"` descriptor generation for HiSparse URMA prefetch. Device generation requires the Ascend 950 SIMT kernel and supports up to 1024 decode rows. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |

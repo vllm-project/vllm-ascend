@@ -131,6 +131,7 @@ class HiSparseNPUOps:
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.urma_group = None
 
     def hisparse_resolve_residency(
         self,
@@ -292,6 +293,10 @@ class HiSparseNPUOps:
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
+        if self.urma_group is not None and self.urma_group.gather_follower(
+            self, miss_global_indices, miss_hot_indices, miss_counts
+        ):
+            return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
 
     def hisparse_gather_plan(

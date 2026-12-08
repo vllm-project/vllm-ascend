@@ -18,6 +18,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import hisparse_urma_prefetch_requested
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -25,11 +26,14 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
+from vllm_ascend.hisparse.urma_group import register_urma_index_layer
+from vllm_ascend.hisparse.urma_sync import wait_for_follower
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 
 # Bound the temporary D2D packing workspace independently of prefill length.
@@ -235,12 +239,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
             row_width = C8_ROW_BYTES
         else:
             row_width = self.kv_lora_rank + self.qk_rope_head_dim
-        self.index_group, self.index_group_index = builder.register_layer(
-            self.has_indexer and not self.skip_topk,
-            self.vllm_config,
-            row_width=row_width,
-            kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
-        )
+        has_indexer = self.has_indexer and not self.skip_topk
+        cache_dtype = self.vllm_config.cache_config.cache_dtype
+        if (
+            self.enable_sparse_sfa_c8
+            and self.c8_cache_dtype == torch.float8_e4m3fn
+            and hisparse_urma_prefetch_requested(self.vllm_config)
+            and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_URMA_PREFETCH)
+        ):
+            self.index_group, self.index_group_index = register_urma_index_layer(
+                builder, has_indexer, self.vllm_config, row_width=row_width, kv_cache_dtype=cache_dtype
+            )
+        else:
+            self.index_group, self.index_group_index = builder.register_layer(
+                has_indexer, self.vllm_config, row_width=row_width, kv_cache_dtype=cache_dtype
+            )
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
@@ -746,7 +759,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
+            swap_in = cache.swap_in
+            urma_group = getattr(cache.runtime.cache_ops, "urma_group", None)
+            if urma_group is not None and cache.runtime.is_group_leader:
+                swap_in = urma_group.select_swap_in(cache, metadata)
+            physical = swap_in(
                 metadata.req_id_per_token[:num_decode],
                 block_table=cache.source_block_table,
                 logical_topk_indices=logical[:num_decode],
@@ -757,6 +774,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
+            if urma_group is not None and not cache.runtime.is_group_leader:
+                wait_for_follower(cache.runtime.cache_ops)
             outputs.append(
                 self._attention_physical(
                     ql_nope[:num_decode],

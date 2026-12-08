@@ -16,9 +16,10 @@ import mmap
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.triton_utils import triton
@@ -157,6 +158,15 @@ class MemFabricSharedHostRegion:
         pass
 
 
+@dataclass
+class UrmaPool:
+    arena: Any
+    zero_address: int
+    device: torch.device
+    descriptor_backend: str
+    transport: Any = None
+
+
 class MappedHostTensor:
     """Retain mapped CPU storage until explicit close.
 
@@ -175,6 +185,7 @@ class MappedHostTensor:
         device_index = torch.npu.current_device()
         self.device = torch.device("npu", device_index)
         self.closed = False
+        self._urma_pool: UrmaPool | None = None
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
         if memfabric_device_ptr is not None:
@@ -230,6 +241,8 @@ class MappedHostTensor:
     def close(self) -> None:
         if self.closed:
             return
+        if self._urma_pool is not None and self._urma_pool.transport is not None:
+            self._urma_pool.transport.close()
         if self._memfabric_cleanup is not None:
             self._memfabric_cleanup.close()
         elif self._lib is not None:
@@ -237,6 +250,60 @@ class MappedHostTensor:
             if status:
                 raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
         self.closed = True
+        self._urma_pool = None
+
+
+def allocate_urma_host(size: int, *, descriptor_backend: str = "host") -> MappedHostTensor:
+    """Own one LOCAL AICPU allocation and retain its AIV alias for ordinary gathers."""
+    from vllm.v1.hisparse.runtime import check_hisparse_host_memory
+
+    from vllm_ascend.hisparse.urma_prefetch import library
+
+    if size <= 0:
+        raise ValueError("HiSparse Host KV size must be positive")
+    try:
+        from memfabric_hybrid import offload
+
+        flags = offload.OFFLOAD_FLAG_A5_URMA_8
+        arena = offload.Offload()
+        config = offload.OffloadConfig()
+        config.scene = offload.Scene.LOCAL
+        config.executor = offload.Executor.AICPU
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError("HiSparse URMA prefetch requires a MemFabric SDK with OFFLOAD_FLAG_A5_URMA_8") from exc
+    library()
+    page = mmap.PAGESIZE
+    # Reserve a separate zero row for misses with an out-of-range Host index.
+    # The SDK's suballocation may start at an offset within a page.
+    aligned_size = triton.cdiv(size, page) * page
+    allocated = aligned_size + page + page - 1
+    capacity = triton.cdiv(allocated, 1 << 30) * (1 << 30)
+    check_hisparse_host_memory(capacity)
+    config.device_id = torch.npu.current_device()
+    config.reserve_size = config.alloc_size = capacity
+    config.flags = flags
+    with ExitStack() as cleanup:
+        status = arena.initialize(config)
+        if status:
+            raise RuntimeError(f"Could not initialize the rank-local AICPU KV pool: {status}")
+        cleanup.callback(arena.uninitialize)
+        block = arena.malloc(allocated)
+        if not block:
+            raise MemoryError(f"Could not allocate {allocated} bytes for the rank-local AICPU KV pool")
+        cleanup.callback(arena.free, block)
+        host = triton.cdiv(block, page) * page
+        zero = host + aligned_size
+        if arena.host_register(host) or arena.host_register(zero + page - 1):
+            raise RuntimeError("Could not register the rank-local Host KV range with MemFabric")
+        alias = arena.host_get_device_pointer(host)
+        if not alias or arena.host_get_device_pointer(host + size - 1) != alias + size - 1:
+            raise RuntimeError("MemFabric did not expose a contiguous AIV mapping for the Host KV pool")
+        ctypes.memset(zero, 0, page)
+        payload = torch.frombuffer((ctypes.c_int8 * size).from_address(host), dtype=torch.int8)
+        mapping = MappedHostTensor(payload, memfabric_device_ptr=alias)
+        mapping._urma_pool = UrmaPool(arena, zero, mapping.device, descriptor_backend)
+        mapping._memfabric_cleanup = cleanup.pop_all()
+        return mapping
 
 
 def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabric: bool = False) -> torch.Tensor:
@@ -387,11 +454,23 @@ def install() -> None:
     @wraps(original)
     def allocate(pool, size):
         shared = pool.kv_cache_config.hisparse_shared_host_pool
-        if (
-            pool.backing is not None
-            or not isinstance(get_hisparse_backend(), AscendHiSparseBackend)
-            or not (shared or uses_memfabric_pd(pool.vllm_config.kv_transfer_config))
-        ):
+        if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
+            return original(pool, size)
+        pd = uses_memfabric_pd(pool.vllm_config.kv_transfer_config)
+        # The pool can be created before the global Ascend config has been published.
+        if ascend_config.hisparse_urma_prefetch_requested(pool.vllm_config):
+            if shared or pd:
+                raise ValueError("HiSparse URMA prefetch requires a rank-local Host KV pool")
+            registration = allocate_urma_host(
+                size, descriptor_backend=ascend_config.hisparse_urma_descriptor_backend(pool.vllm_config)
+            )
+            registered = registration.tensor
+            registered._hisparse_registration = registration
+            pool.registered = registered
+            pool.pinned = [registered]
+            pool.backing = registered[:size]
+            return pool.backing
+        if not (shared or pd):
             return original(pool, size)
         manager = AscendHiSparseOffloadManager(size, shared=shared)
         registration = manager.source._hisparse_registration

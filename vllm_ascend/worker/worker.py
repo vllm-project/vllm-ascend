@@ -226,6 +226,7 @@ class NPUWorker(GPUWorker):
         register_ascend_customop(vllm_config)
         # init ascend config and soc version
         ascend_config = init_ascend_config(vllm_config)
+        self._enable_hisparse_urma_prefetch = getattr(ascend_config, "enable_hisparse_urma_prefetch", False)
         from vllm_ascend.logger import configure_ascend_file_logging
 
         configure_ascend_file_logging(ascend_config.ascend_log_path)
@@ -487,6 +488,11 @@ class NPUWorker(GPUWorker):
         self._refresh_c8_mxfp_v_scale_cpu_copies()
 
     def shutdown(self) -> None:
+        if getattr(self, "_enable_hisparse_urma_prefetch", False):
+            from vllm_ascend.hisparse.urma_prefetch import shutdown
+
+            # Finish graph reads and descriptor work before KV transfer frees the pool.
+            shutdown()
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None

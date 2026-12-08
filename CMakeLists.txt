@@ -263,6 +263,47 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+if(SOC_VERSION MATCHES "^ascend950")
+  # The optional URMA exporter uses the separate BiSheng ASC language toolchain.
+  set(hisparse_asc_dir "${ASC_DIR}")
+  if(NOT hisparse_asc_dir)
+    set(hisparse_asc_dir "$ENV{ASC_DIR}")
+  endif()
+  if(NOT hisparse_asc_dir)
+    file(GLOB_RECURSE hisparse_asc_configs LIST_DIRECTORIES false
+      "${ASCEND_HOME_PATH}/ASCConfig.cmake" "${ASCEND_HOME_PATH}/asc-config.cmake")
+    if(hisparse_asc_configs)
+      list(GET hisparse_asc_configs 0 hisparse_asc_config)
+      get_filename_component(hisparse_asc_dir "${hisparse_asc_config}" DIRECTORY)
+    endif()
+  endif()
+  if(hisparse_asc_dir)
+    include(ExternalProject)
+    set(hisparse_plan_build "${CMAKE_CURRENT_BINARY_DIR}/hisparse_urma_plan")
+    set(hisparse_plan_library "${hisparse_plan_build}/libhisparse_urma_plan.so")
+    ExternalProject_Add(hisparse_urma_plan_build
+      SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/csrc/hisparse_urma_plan"
+      BINARY_DIR "${hisparse_plan_build}"
+      CMAKE_ARGS
+        "-DASC_DIR=${hisparse_asc_dir}"
+        "-DASCEND_TOOLKIT=${ASCEND_HOME_PATH}"
+        "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+      BUILD_ALWAYS TRUE
+      BUILD_BYPRODUCTS "${hisparse_plan_library}"
+      INSTALL_COMMAND "")
+    add_dependencies(vllm_ascend_C hisparse_urma_plan_build)
+    get_filename_component(hisparse_plan_install_name "${VLLM_ASCEND_INSTALL_PATH}" NAME)
+    if(hisparse_plan_install_name STREQUAL "vllm_ascend")
+      set(hisparse_plan_install_dir "${VLLM_ASCEND_INSTALL_PATH}")
+    else()
+      set(hisparse_plan_install_dir "${VLLM_ASCEND_INSTALL_PATH}/vllm_ascend")
+    endif()
+    install(FILES "${hisparse_plan_library}" DESTINATION "${hisparse_plan_install_dir}")
+  else()
+    message(STATUS "ASCConfig.cmake unavailable; skipping the optional HiSparse URMA plan exporter")
+  endif()
+endif()
+
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()

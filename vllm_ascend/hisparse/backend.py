@@ -185,6 +185,10 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
         )
+        if getattr(mapping, "_urma_pool", None) is not None and len(group.followers) == 3:
+            from .urma_group import bind_urma_group
+
+            bind_urma_group(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
         return ops

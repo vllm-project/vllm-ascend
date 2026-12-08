@@ -89,6 +89,21 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
+def hisparse_urma_prefetch_requested(vllm_config: VllmConfig) -> bool:
+    """Read the opt-in before AscendConfig is published, during Host pool setup."""
+    options = getattr(vllm_config, "additional_config", None) or {}
+    return validate_additional_config_bool(
+        options.get("enable_hisparse_urma_prefetch", False), "additional_config.enable_hisparse_urma_prefetch"
+    )
+
+
+def hisparse_urma_descriptor_backend(vllm_config: VllmConfig) -> Literal["host", "device"]:
+    """Read the descriptor backend during Host pool setup."""
+    options = getattr(vllm_config, "additional_config", None) or {}
+    backend = options.get("hisparse_urma_descriptor_backend", "host")
+    return TypeAdapter(Literal["host", "device"]).validate_python(backend)
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -758,6 +773,8 @@ class AscendConfig:
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
+    enable_hisparse_urma_prefetch: bool = False
+    hisparse_urma_descriptor_backend: Literal["host", "device"] = "host"
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
@@ -886,6 +903,10 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_hisparse_urma_prefetch and not get_current_hardware_profile().supports(
+            HardwareCapability.HISPARSE_URMA_PREFETCH
+        ):
+            raise ValueError("enable_hisparse_urma_prefetch requires Ascend 950.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

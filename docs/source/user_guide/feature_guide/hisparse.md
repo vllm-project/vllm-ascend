@@ -98,6 +98,57 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+### Prefetch three follower layers with URMA on Ascend 950
+
+For native packed C8 KV and FULL decode graphs on Ascend 950, a four-layer
+index-sharing group can use eight AICPU-driven UDMA streams for its three
+followers. Each rank allocates a private MemFabric LOCAL Host pool. The graph
+publishes its compact refill plan to Host memory. A Host worker builds copy
+descriptors for the current replay, and the AICPU submits the transfers on the
+eight streams. The leader gathers its own rows and runs ordinary sparse
+attention. Each follower waits for its own refill before reading its Hot cache.
+
+This option requires a MemFabric SDK extension exposing
+`memfabric_hybrid.offload.OFFLOAD_FLAG_A5_URMA_8`, instance-based LOCAL
+allocation and `Executor.AICPU`. The Python bindings, native libraries and
+installed AICPU kernel must be compatible. Availability in a stock MemFabric
+wheel is not guaranteed. Set up the Host-to-device URMA transport on each rank
+before starting the server. Build the vLLM Ascend package for Ascend 950 with
+the CANN BiSheng toolchain (`ASCConfig.cmake`) to include the plan exporter.
+
+Use the native FP8 C8 HiSparse settings above with Model Runner V2, a private Host
+pool and a full decode graph. Add the following options to the service command.
+
+```bash
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--additional-config '{"enable_hisparse_urma_prefetch":true}'
+```
+
+The option defaults to `false`. To verify the transfer on an Ascend 950 with the
+extension installed, run the focused test in the matching vLLM Ascend checkout.
+It replays changing refill plans and checks the bytes copied for the leader and
+all three followers, including untouched Hot rows and page padding.
+
+```bash
+pytest -q -rs tests/e2e/pull_request/one_card/test_hisparse_integration.py::test_urma_prefetch_graph_refills_three_followers
+```
+
+Set `"hisparse_urma_descriptor_backend":"device"` in the same additional
+configuration to generate all three followers' descriptors in one Ascend C
+SIMT launch. The default `"host"` uses the Host plan mailbox and descriptor
+workers. In the device mode, each valid refill row produces one descriptor.
+The eight lanes consume the packets after a device event. With either backend,
+each follower's attention stream waits for that layer's eight payload events.
+The HiSparse decode groups share one producer stream per NPU from the separate
+SyncLaunch stream pool. The device backend supports up to 1024 decode rows in
+the resolver workspace. It needs a SIMT-capable CANN build and the same
+eight-lane MemFabric SDK as the Host descriptor backend.
+
+Measure decode performance on the target deployment. Compare the Host and
+device descriptor backends with the same model, tensor parallel size, graph mode,
+input/output lengths and request concurrency. Report prefetch duration and
+decode time per output token separately.
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
