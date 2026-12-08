@@ -23,14 +23,9 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fusion.quant_activation import (
-    QuantizedActivation,
-    as_quantized_activation,
-)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    kMxfp8Dynamic,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe

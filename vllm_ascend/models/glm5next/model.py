@@ -385,10 +385,7 @@ class Glm5NextDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         # Cached for the hot forward path (isinstance per layer per step).
         self._mlp_is_moe = isinstance(self.mlp, Glm5NextMoE)
-        self._fuse_mhc_dense_norm_quant = (
-            not self._mlp_is_moe
-            and vllm_config.lora_config is None
-        )
+        self._fuse_mhc_dense_norm_quant = not self._mlp_is_moe and vllm_config.lora_config is None
         # In SP, the attention output projection leaves a partial sum; the
         # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
         if self.is_sequence_parallel:

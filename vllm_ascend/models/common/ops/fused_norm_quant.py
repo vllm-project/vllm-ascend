@@ -4,9 +4,7 @@ from types import MappingProxyType
 
 import torch
 from vllm import envs
-from vllm.model_executor.layers.fusion.quant_activation import (
-    QuantizedActivation,
-)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -28,6 +26,8 @@ def _add_rms_norm_quant(
     linear: LinearBase,
     weight: torch.Tensor,
 ):
+    beta = getattr(norm, "bias", None) if getattr(norm, "bias_loaded", True) else None
+
     output = torch.ops.npu.npu_add_rms_norm_quant(
         hidden_states,
         residual,
@@ -35,7 +35,7 @@ def _add_rms_norm_quant(
         linear.aclnn_input_scale,
         linear.aclnn_input_offset,
         epsilon=norm.variance_epsilon,
-        beta=getattr(norm, "bias", None) if getattr(norm, "bias_loaded", False) else None,
+        beta=beta,
     )
     quantized_output = output[0]
     out1 = output[2]
@@ -55,13 +55,15 @@ def _add_rms_norm_dynamic_quant(
     linear: LinearBase,
     weight: torch.Tensor,
 ):
+    beta = getattr(norm, "bias", None) if getattr(norm, "bias_loaded", True) else None
+
     output = torch.ops.npu.npu_add_rms_norm_dynamic_quant(
         hidden_states,
         residual,
         weight,
         epsilon=norm.variance_epsilon,
         output_mask=[True, False],
-        beta=getattr(norm, "bias", None) if getattr(norm, "bias_loaded", False) else None,
+        beta=beta,
     )
     return QuantizedActivation(
         data=output[0],
@@ -136,16 +138,17 @@ def maybe_fused_add_norm_quant(
     linear: LinearBase,
 ) -> tuple[QuantizedActivation | torch.Tensor, torch.Tensor]:
     key = get_ascend_input_quant_key(linear)
-    producer = _fused_add_norm_quant_producers().get(key)
     if (
         hidden_states.dtype in (torch.bfloat16, torch.float16)
         and hidden_states.ndim == 2
         and getattr(linear, "custom_op", None) is None
         and key is not None
-        and producer is not None
     ):
-        weight = 1.0 + norm.weight if isinstance(norm, AscendGemmaRMSNorm) else norm.weight
-        return producer(norm, hidden_states, residual, linear, weight)
+        producer = _fused_add_norm_quant_producers().get(key)
+        if producer is not None:
+            if isinstance(norm, AscendGemmaRMSNorm):
+                return producer(norm, hidden_states, residual, linear, 1.0 + norm.weight)
+            return producer(norm, hidden_states, residual, linear, norm.weight)
     return norm(hidden_states, residual)
 
 

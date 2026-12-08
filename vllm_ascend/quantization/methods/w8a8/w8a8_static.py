@@ -20,13 +20,8 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.model_executor.layers.fusion.quant_activation import (
-    QuantizedActivation,
-    as_quantized_activation,
-)
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    kInt8StaticTensorSym,
-)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticTensorSym
 from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from vllm_ascend.utils import (

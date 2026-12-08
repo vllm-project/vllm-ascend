@@ -230,6 +230,7 @@
 # /vllm_ascend/models/common/
 # /vllm_ascend/models/layer/
 # /vllm_ascend/models/qwen4_exp/
+/vllm_ascend/models/common/ops/fused_norm_quant.py @zzzzwwjj
 /vllm_ascend/models/qwen4_exp/model.py @QwertyJack
 /vllm_ascend/models/qwen4_exp/model_state.py @QwertyJack
 /vllm_ascend/models/qwen4_exp/ple.py @QwertyJack
@@ -305,8 +306,11 @@
 /tests/ut/models/test_qwen_gdn_recoverssm_metadata.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 
+# third-party integrations
+/vllm_ascend/third_party/ @linfeng-yuan
+
 # observability
-/vllm_ascend/observability @wenjinhust
+/vllm_ascend/observability @wenjinhust @djh95
 
 # profiler
 # /vllm_ascend/profiler

@@ -13,11 +13,6 @@ from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
-
-try:
-    from vllm.v1.core.kv_cache_planning import may_override_num_blocks
-except ImportError:
-    from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -37,6 +32,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
+    may_override_num_blocks,
 )
 
 QSA_MAIN: Final = "qsa_main"
@@ -604,6 +600,14 @@ def _merge_mamba_state_groups(
 def _private_page_bytes(owner: CacheOwner) -> int:
     # PLE has one dense state bank, independent of QSA slot count and page padding.
     return owner.spec.real_page_size_bytes if owner.role == PLE else owner.spec.page_size_bytes
+
+
+def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
+    """Return whether HiSparse is enabled for Qwen4Exp (Qwen3.8-Flash-Next)."""
+    if vllm_config.attention_config.hisparse_config is None:
+        return False
+    model_config = vllm_config.model_config
+    return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
 
 
 def get_qwen4_exp_pool_bytes_per_block(
