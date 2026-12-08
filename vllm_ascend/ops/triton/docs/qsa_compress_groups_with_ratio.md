@@ -57,6 +57,27 @@ Extends the existing QSA pooling kernel with fused Norm/MRoPE/cache stores,
 avoiding pooled intermediates and separate normalization/store launches.
 Raw-ring updates and downstream Indexer scoring/TopK remain outside the kernel.
 
+### Row-tiled Qwen compression
+
+`qsa_compress_norm_mrope_store` exposes an additional fused wrapper for BF16
+width 128, ratio 4, rotary width 64 and interleaved sections `[11, 11, 10]`.
+It reads the same inputs and writes the supplied compressed cache in place,
+without allocating pooled keys or normalized intermediates. Token-row tiles
+are 1 below 1024 rows, 16 below 4096 rows, and 32 otherwise. The caller retains
+the upstream ratio-parameterized fused wrapper when this narrower specialization
+does not apply; unsupported normalization/rotary contracts keep the decomposition.
+
+Both wrappers must finish reading the previous ring contents before raw-key
+or position stores run. Their output cache must not alias those inputs.
+The tiled wrapper specializes geometry and the selected row tile; request IDs,
+logical positions and slot contents remain device inputs. Changing the row-tile
+range, pointer dtypes, cache layout or rotary geometry may require compilation.
+
+Device tests exercise both wrappers against the same decomposed reference,
+including row-tile transitions, strided rings, masked slots and graph replay.
+The current integration's A5 model/profile results must be reported separately
+from the historical A3 evidence below.
+
 ## Test Cases
 
 `test_qsa_compress_groups_with_ratio.py` compares against pooling followed by the existing

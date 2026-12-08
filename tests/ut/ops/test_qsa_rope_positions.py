@@ -10,7 +10,12 @@ import torch
 @pytest.fixture(params=["qsa_rmsnorm_mrope.py", "split_qkv_rmsnorm_mrope.py"])
 def validate(request):
     # Load only the metadata validator so these tests need no Triton/NPU runtime.
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/linearnorm" / request.param
+    root = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton"
+    path = (
+        root / "qwen4_exp/qsa_rmsnorm_mrope.py"
+        if request.param == "qsa_rmsnorm_mrope.py"
+        else root / "linearnorm" / request.param
+    )
     tree = ast.parse(path.read_text(encoding="utf-8"))
     function = next(
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_validate_rope_positions"
