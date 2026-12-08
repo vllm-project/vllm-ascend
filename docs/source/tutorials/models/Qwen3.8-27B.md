@@ -48,6 +48,8 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image based on your machine type and start the docker container on your node. Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 > **Model weight path**: If you plan to use local weight later, mount the weight path into the container using the -v option.
@@ -923,3 +925,7 @@ The following optimizations are enabled by default and require no additional con
 ## 10 FAQ
 
 For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
