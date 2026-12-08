@@ -29,7 +29,7 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import _artifact_signature, _configure_backend  # noqa: E402
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -126,3 +126,31 @@ def test_super_kernel_options_enabled():
 
     assert options["super_kernel_optimize"] is True
     assert options["super_kernel_optimize_options"] == {"dcci_after_kernel_end": [".*"]}
+
+
+def test_artifact_signature_is_stable_for_same_input_contract():
+    first = [SimpleNamespace(dtype="torch.float16"), SimpleNamespace(dtype="torch.int32")]
+    second = [SimpleNamespace(dtype="torch.float16"), SimpleNamespace(dtype="torch.int32")]
+
+    assert _artifact_signature(first) == _artifact_signature(second)
+
+
+def test_artifact_signature_changes_when_arity_changes():
+    one_input = [SimpleNamespace(dtype="torch.float16")]
+    two_inputs = [SimpleNamespace(dtype="torch.float16"), SimpleNamespace(dtype="torch.float16")]
+
+    assert _artifact_signature(one_input) != _artifact_signature(two_inputs)
+
+
+def test_artifact_signature_changes_when_dtype_changes():
+    fp16_input = [SimpleNamespace(dtype="torch.float16")]
+    bf16_input = [SimpleNamespace(dtype="torch.bfloat16")]
+
+    assert _artifact_signature(fp16_input) != _artifact_signature(bf16_input)
+
+
+def test_artifact_signature_ignores_dynamic_shape_values():
+    first = [SimpleNamespace(dtype="torch.float16", shape=(1, 8))]
+    second = [SimpleNamespace(dtype="torch.float16", shape=(4, 32))]
+
+    assert _artifact_signature(first) == _artifact_signature(second)

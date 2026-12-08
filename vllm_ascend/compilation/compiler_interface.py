@@ -17,9 +17,11 @@
 #
 import copy
 import functools
+import hashlib
 import os
+import re
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, cast
 
 import torch
@@ -38,6 +40,16 @@ from vllm.utils.math_utils import round_up
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
 from vllm_ascend.utils import COMPILATION_PASS_KEY
+
+
+def _artifact_signature(example_inputs: list[Any]) -> str:
+    """Fingerprint the stable input contract used to identify a cached artifact."""
+    input_types = []
+    for value in example_inputs:
+        dtype = getattr(value, "dtype", None)
+        input_types.append(str(dtype) if dtype is not None else type(value).__qualname__)
+    contract = f"{len(example_inputs)}:{','.join(input_types)}"
+    return hashlib.sha256(contract.encode("utf-8")).hexdigest()[:16]
 
 
 @contextmanager
@@ -176,7 +188,9 @@ def npugraph_ex_compile(
     try:
         import npugraph_ex as nge
 
-        cache_path = os.path.join(cache_dir, key) if (cache_dir and key) else None
+        cache_path = (
+            os.path.join(cache_dir, f"{key}_{_artifact_signature(example_inputs)}") if (cache_dir and key) else None
+        )
         torch.npu.set_compile_mode(jit_compile=False)
         config = nge.CompilerConfig()
         # _process_kwargs_options exists in both old and new npugraph_ex,
@@ -191,19 +205,20 @@ def npugraph_ex_compile(
         import npugraph_ex.npu_fx_compiler as nfx
 
         _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
-        outer_arity = len(example_inputs)
+        outer_signature = _artifact_signature(example_inputs)
 
         def patched_get_compiled_gm(self, graph, example_inputs):
             compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
-            if cache_path and len(example_inputs) != outer_arity:
+            inner_signature = _artifact_signature(example_inputs)
+            if cache_path and inner_signature != outer_signature:
                 # npugraph_ex may compile auxiliary graphs while building this
                 # subgraph. Their code does not belong to this cache entry and
                 # must not overwrite it; the Triton check below cannot catch
-                # them because their code carries no Triton marker.
+                # them because auxiliary code carries no Triton marker.
                 logger.info(
-                    "Skipping npugraph_ex cache for a different compiled graph (inputs %d != subgraph %d): %s",
-                    len(example_inputs),
-                    outer_arity,
+                    "Skipping npugraph_ex cache for a different input contract (%s != %s): %s",
+                    inner_signature,
+                    outer_signature,
                     cache_path,
                 )
             elif cache_path:
@@ -331,6 +346,40 @@ class AscendCompiler(CompilerInterface):
 
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
+        if path:
+            legacy_path = path if os.path.basename(path) == key else None
+            signed_path = os.path.join(os.path.dirname(path), f"{key}_{_artifact_signature(example_inputs)}")
+            path = legacy_path or signed_path
+
+        # Older cache entries use the bare vLLM key. Keep them usable only when
+        # their generated kernel signature still matches this graph's inputs.
+        if path and os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as cache_file:
+                    cached_code = cache_file.read()
+                signature_match = re.search(r"(arg\d+_1(?:\s*,\s*arg\d+_1)*\s*,?)\s*=\s*args", cached_code)
+                if signature_match is not None:
+                    cached_arity = len(re.findall(r"arg\d+_1", signature_match.group(1)))
+                    if cached_arity != len(example_inputs):
+                        logger.warning(
+                            "npugraph_ex cache entry for key %s has a mismatched kernel signature "
+                            "(cached %d args vs %d graph inputs); dropping it and recompiling",
+                            key,
+                            cached_arity,
+                            len(example_inputs),
+                        )
+                        with suppress(OSError):
+                            os.remove(path)
+                        path = None
+                else:
+                    logger.debug(
+                        "npugraph_ex cache signature pattern not found for key %s; skipping legacy validation",
+                        key,
+                    )
+            except Exception as error:
+                logger.warning("npugraph_ex cache validation failed for key %s: %s; recompiling", key, error)
+                path = None
+
         # Cache file may be absent when the graph was skipped at save time (e.g. it
         # contained Triton kernels whose kernel_side_table indices are process-local
         # and cannot be serialized).  Fall back to a fresh compilation so the Triton
