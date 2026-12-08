@@ -316,7 +316,7 @@ def test_impl_signature_mirrors_the_original(key):
 # The RC kernel accepts a caller-supplied mask value.
 _TOPK_TOPP_KEY = (
     "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
-    if vllm_version_is("0.35.0rc0")
+    if vllm_version_is("0.35.0")
     else "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
 )
 
