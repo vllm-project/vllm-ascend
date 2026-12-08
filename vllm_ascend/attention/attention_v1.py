@@ -66,6 +66,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 # default max value of sliding window size
@@ -73,6 +74,26 @@ SWA_INT_MAX = 2147483647
 _FIA_WORKSPACE_KEY = "npu_fused_infer_attention_score.workspace"
 _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
+
+
+def _layer_uses_bnsd_kv_cache(head_size: int) -> bool:
+    """Whether a layer's KV cache is head-major (BNSD) under VLLM_KV_CACHE_LAYOUT.
+
+    LBHNC/HND make every layer head-major except the 512-dim heads that A2/A3
+    route to PagedAttention (see ``using_paged_attention``): PagedAttention
+    only supports the token-major cache, so those layers keep the default
+    layout. A hybrid model such as Gemma 4 (sliding-window layers on FIA,
+    512-dim global layers on PagedAttention) then works with a KV connector
+    that needs HND, e.g. MooncakeConnectorV2 for P/D. With one KV head per TP
+    rank on the 512-dim layers, which the connector requires for token-major
+    caches, both layouts hold the same bytes.
+    """
+    if envs_vllm.VLLM_KV_CACHE_LAYOUT not in ("LBHNC", "HND"):
+        return False
+    return not (
+        head_size == FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
+        and get_current_hardware_profile().supports(HardwareCapability.PAGED_ATTENTION)
+    )
 
 
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
@@ -141,7 +162,7 @@ class AscendAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "",
     ) -> tuple[int, ...]:
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
+        if _layer_uses_bnsd_kv_cache(head_size):
             return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
@@ -608,7 +629,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.kv_cache_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
-        self.use_bnsd_kv_cache = self.kv_cache_layout in ("LBHNC", "HND")
+        self.use_bnsd_kv_cache = _layer_uses_bnsd_kv_cache(head_size)
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
