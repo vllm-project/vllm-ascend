@@ -82,6 +82,7 @@ if TYPE_CHECKING:
 class AscendModelState(DefaultModelState):
     """Model state for Ascend NPUs."""
 
+    supports_target_sampling_aclgraph: bool = True
     pcp_manager: "AscendPCPManager | None" = None
     pcp_context: "AscendPCPAttentionContext | None" = None
     kvpp_runtime: "KVPPRuntime | None" = None
