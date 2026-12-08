@@ -1427,6 +1427,24 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+# ** File: worker/patch_linear.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: `vllm.model_executor.layers.linear.apply_flattened` when present.
+#   Why:
+#       The core helper accepts Tensor and its own QuantizedActivation, but
+#       Ascend kernels also consume PreparedLinearInput and (data, scale)
+#       tuples. Treating these payloads as Tensor fails before quantization.
+#   How:
+#       Pass only Ascend pre-quantized payloads unchanged to the consumer;
+#       delegate ordinary inputs to the original helper. Keep upstream
+#       linear forward, bias, collectives and return-value semantics intact.
+#       This adds host type checks, not tensor copies or device synchronization.
+#   Related PR (if no, explain why):
+#       No upstream PR yet; these payloads are currently Ascend-specific.
+#   Future Plan:
+#       Remove when Ascend producers and consumers adopt the native quantized
+#       activation contract, or supported cores expose a payload-aware hook.
+#
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Targets (vLLM v0.34.0 and the verified main pin):
