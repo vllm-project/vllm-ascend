@@ -230,6 +230,15 @@ class NPUModelRunner310V2(NPUModelRunner):
                 raise NotImplementedError(
                     f"Speculative decoding is only supported via MTP on 310P model runner v2, got {method!r}."
                 )
+            if (
+                not vllm_version_is("0.34.0")
+                and spec.draft_temperature_scale is not None
+                and spec.draft_temperature_scale > 0
+            ):
+                raise NotImplementedError(
+                    "A positive draft_temperature_scale requires probabilistic drafting, "
+                    "which is unsupported for MTP on 310P model runner v2. Use 0 for greedy drafting."
+                )
         if vllm_config.kv_transfer_config is not None:
             raise NotImplementedError("KV cache transfer is not supported by model runner v2 on 310P.")
         # Prefix caching is supported: 310P MRv2 reuses CPU Ascend310PBlockTables /
