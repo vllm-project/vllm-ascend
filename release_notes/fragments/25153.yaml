@@ -1,0 +1,7 @@
+pr: 25153
+entries:
+  - category: bugfix
+    text: >-
+      Fixed repeated-exclamation output and reduced MTP acceptance in Model Runner V2
+      disaggregated serving with MooncakeConnectorV1 and MXFP8 C8 KV caches after
+      partial cache transfers. Existing launch configurations remain supported.
