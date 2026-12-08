@@ -7,7 +7,7 @@ from pathlib import Path
 
 import regex as re
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 CORE_DEPENDENCIES = ("torch", "torch-npu", "triton-ascend")
 PINNED_FRAMEWORK_DEPENDENCIES = (
     "torch",
