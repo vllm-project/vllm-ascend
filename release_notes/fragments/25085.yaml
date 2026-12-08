@@ -1,0 +1,4 @@
+pr: 25085
+entries:
+  - category: bugfix
+    text: MooncakeHybridConnector now reports failed KV receives to the scheduler so the configured failure policy can terminate the affected request or recompute its KV cache.
