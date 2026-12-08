@@ -551,9 +551,7 @@ def test_flash_attn_rejects_mixed_windows_in_one_attention_group(monkeypatch):
         (AscendAttentionBackend, True, 1024, 2, "surplus"),
     ],
 )
-def test_only_undersized_draft_swa_pages_drop_inherited_padding(
-    monkeypatch, backend, is_draft, window, num_kv_heads, padding_kind
-):
+def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft, window, num_kv_heads, padding_kind):
     layer = Attention.__new__(Attention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "attention"
@@ -574,19 +572,23 @@ def test_only_undersized_draft_swa_pages_drop_inherited_padding(
         cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=padding),
         speculative_config=None,
     )
-    getter_name = "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config"
+    release_lane = vllm_version_is("0.34.0")
+    getter_name = "get_kv_cache_spec" if release_lane else "get_kv_cache_config"
     getter = getattr(layer, getter_name)
     allocation = getter(config)
-    original = allocation if vllm_version_is("0.34.0") else allocation.spec
+    original = allocation if release_lane else allocation.spec
+    upstream_drops_padding = not release_lane and is_draft and window is not None
+    if upstream_drops_padding:
+        assert original.page_size_padded is None
     incompatible = window is not None and padding_kind == "undersized"
-    if incompatible:
+    if incompatible and not upstream_drops_padding:
         with pytest.raises(AssertionError):
             _ = original.page_size_bytes
     get_spec = Mock(wraps=getter)
     monkeypatch.setattr(layer, getter_name, get_spec)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
 
-    if vllm_version_is("0.34.0"):
+    if release_lane:
         spec = attn_utils.get_kv_cache_spec(config)["draft.attn"]
         assert spec.is_draft is is_draft
     else:
@@ -594,7 +596,7 @@ def test_only_undersized_draft_swa_pages_drop_inherited_padding(
         spec = layer_cache.spec
         assert layer_cache.is_draft is is_draft
 
-    recover = incompatible and is_draft
+    recover = incompatible and is_draft and not upstream_drops_padding
     if incompatible and not is_draft:
         with pytest.raises(AssertionError):
             _ = spec.page_size_bytes
