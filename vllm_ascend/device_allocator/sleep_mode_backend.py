@@ -18,14 +18,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from typing import Literal
 
-from vllm.device_allocator.sleep_mode_backend import SleepModeBackend, SleepModeBackendFactory
+from vllm.device_allocator.sleep_mode_backend import CuMemBackend, SleepModeBackendFactory
 
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 
+SleepModeState = Literal["RUNNING", "SUSPENDED", "RESUMING"]
 
-class CaMemBackend(SleepModeBackend):
+
+class CaMemBackend(CuMemBackend):
     """Default Ascend backend.
 
     Wraps the platform sleep-mode allocator, `CaMemAllocator` on Ascend.
@@ -34,12 +37,16 @@ class CaMemBackend(SleepModeBackend):
 
     def __init__(self, allocator: Callable[[], CaMemAllocator] | None = None) -> None:
         super().__init__()
+        self._state: SleepModeState = "RUNNING"
         self._allocator = allocator or CaMemAllocator.get_instance
 
-    def suspend(self, level: int = 1) -> None:
+    def state(self) -> SleepModeState:
+        """Return the lifecycle state tracked by the Ascend allocator backend."""
+        return self._state
+
+    def suspend(self, discardable: Collection[int] = ()) -> None:
         self._state = "SUSPENDED"
-        offload_tags = ("weights",) if level == 1 else ()
-        self._allocator().sleep(offload_tags)
+        self._allocator().sleep(("weights", "runtime", "cudagraph"), discardable)
 
     def resume(self, tags: list[str] | None = None) -> None:
         self._state = "RESUMING"
@@ -49,6 +56,17 @@ class CaMemBackend(SleepModeBackend):
     def discard(self, tags: tuple[str, ...]) -> None:
         self._allocator().discard(tags)
         self._state = "SUSPENDED"
+
+    @classmethod
+    def preserves_communicators(cls) -> bool:
+        # HCCL groups survive unless sleep_mode_extra_cleanup destroys them.
+        try:
+            from vllm_ascend.ascend_config import get_ascend_config
+
+            rl_config = get_ascend_config().rl_config
+        except RuntimeError:
+            return False
+        return not (getattr(rl_config, "enabled", False) and getattr(rl_config, "sleep_mode_extra_cleanup", False))
 
 
 # Register at import time, mirroring the upstream built-in backend.

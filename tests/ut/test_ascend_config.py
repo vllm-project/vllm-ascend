@@ -63,14 +63,20 @@ def test_shared_engram_config_schema():
     import pytest
     from pydantic import TypeAdapter
 
-    config = SharedEngramConfig(backend="a3", endpoint="owner:29500")
-    assert config.backend == "a3" and config.endpoint == "owner:29500"
+    config = SharedEngramConfig(backend="a3", endpoints=["owner:29500"])
+    assert config.backend == "a3" and config.endpoints == ["owner:29500"]
+    # `endpoint` remains accepted as the legacy single-owner spelling.
+    assert SharedEngramConfig(backend="a3", endpoint="owner:29500").endpoints == ["owner:29500"]
     for values in (
         {"endpoint": "owner:29500"},
         {"backend": "a3"},
-        {"backend": "unknown", "endpoint": "owner:29500"},
-        {"backend": "a3", "endpoint": "owner:0"},
-        {"backend": "a3", "endpoint": "owner:29500", "unexpected": True},
+        {"backend": "unknown", "endpoints": ["owner:29500"]},
+        {"backend": "a3", "endpoints": ["owner:0"]},
+        {"backend": "a3", "endpoints": []},
+        {"backend": "a3", "endpoints": ["owner:29500", "owner:29500"]},
+        {"backend": "a3", "endpoints": ["owner:29500"], "endpoint": "other:29500"},
+        {"backend": "a3", "endpoint": ["owner:29500", "other:29500"]},
+        {"backend": "a3", "endpoints": ["owner:29500"], "unexpected": True},
     ):
         with pytest.raises(ValueError):
             TypeAdapter(SharedEngramConfig).validate_python(values)
@@ -331,6 +337,33 @@ class TestAscendConfig(TestBase):
     def test_eplb_load_collection_phase_defaults_to_all(self):
         self.assertEqual(EplbConfig().load_collection_phase, "all")
 
+    def test_eplb_static_configuration(self):
+        self.assertEqual(EplbConfig().mode, "dynamic")
+        self.assertEqual(
+            EplbConfig(expert_placement_path="  /tmp/deployment.json  ").expert_placement_path,
+            "/tmp/deployment.json",
+        )
+        self.assertEqual(
+            EplbConfig(
+                mode="static",
+                expert_placement_path="deployment.json",
+                load_collection_phase="decode",
+            ).load_collection_phase,
+            "decode",
+        )
+        invalid_cases: tuple[dict[str, Any], ...] = (
+            {"mode": "static"},
+            {"mode": "auto"},
+            {"expert_placement_path": ""},
+            {"expert_placement_path": "   "},
+            {"expert_placement_path": ".json"},
+            {"expert_placement_path": "/tmp/.json"},
+            {"expert_placement_path": "/tmp/placement.txt"},
+        )
+        for kwargs in invalid_cases:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                EplbConfig(**kwargs)
+
     def test_eplb_load_collection_phase_validation(self):
         self.assertEqual(
             EplbConfig(load_collection_phase="prefill").load_collection_phase,
@@ -342,6 +375,16 @@ class TestAscendConfig(TestBase):
         )
         with self.assertRaisesRegex(ValueError, "load_collection_phase must be one of"):
             EplbConfig(load_collection_phase="prompt")
+
+    def test_eplb_expert_placement_path_validation(self):
+        self.assertIsNone(EplbConfig().expert_placement_path)
+        self.assertEqual(
+            EplbConfig(expert_placement_path="  /tmp/placement.json  ").expert_placement_path,
+            "/tmp/placement.json",
+        )
+        for invalid_path in ("", "   ", ".json", "/tmp/.json", "/tmp/placement.txt"):
+            with self.subTest(path=invalid_path), self.assertRaisesRegex(ValueError, "expert_placement_path"):
+                EplbConfig(expert_placement_path=invalid_path)
 
     def test_stair_config_defaults_and_overrides(self):
         defaults = EplbConfig().stair_config
@@ -483,6 +526,14 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_rejects_mooncake_staging_override(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {"mooncake_staging_config": {"window_chunks": 8, "bank_count": 2}}
+        with self.assertRaisesRegex(ValueError, "mooncake_staging_config"):
+            init_ascend_config(test_vllm_config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_rejects_bad_quantized_all_reduce(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {"quantized_all_reduce_config": {"min_numel": 0}}
@@ -573,6 +624,15 @@ class TestAscendConfig(TestBase):
         ascend_fusion_config = ascend_config.ascend_fusion_config
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertFalse(ascend_config.rl_config.enabled)
+        self.assertEqual(ascend_config.fp8_mode, "mxfp8")
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_accepts_native_fp8_mode(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {"fp8_mode": "native"}
+        ascend_config = init_ascend_config(test_vllm_config)
+        self.assertEqual(ascend_config.fp8_mode, "native")
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.ascend_config.logger")
@@ -669,7 +729,7 @@ class TestAscendConfig(TestBase):
             },
             "multistream_overlap_shared_expert": True,
             "enable_force_eplb": True,
-            "eplb_config": {"num_redundant_experts": 2},
+            "eplb_config": {"load_collection_phase": "decode"},
             "refresh": True,
             "enable_kv_nz": False,
             "xlite_graph_config": {"enabled": False, "full_mode": True},
@@ -677,7 +737,7 @@ class TestAscendConfig(TestBase):
             "mega_moe_max_tokens": 32768,
         }
         ascend_config = init_ascend_config(test_vllm_config)
-        self.assertEqual(ascend_config.eplb_config.num_redundant_experts, 2)
+        self.assertEqual(ascend_config.eplb_config.load_collection_phase, "decode")
         self.assertTrue(ascend_config.multistream_overlap_shared_expert)
         self.assertTrue(ascend_config.enable_force_eplb)
         self.assertEqual(ascend_config.mega_moe_max_tokens, 32768)
@@ -1316,6 +1376,51 @@ class TestSchedulerConfig(TestBase):
         self.assertFalse(hasattr(config, "_additional_config"))
         self.assertFalse(hasattr(config, "_balance_env_value"))
 
+    def test_enabled_balance_scheduling_warns_without_disabling(self):
+        for additional_config in (
+            {"scheduler_config": {"enable_balance_scheduling": True}},
+            {"enable_balance_scheduling": True},
+            {"scheduler_config": {"enable_balance_scheduling": "true"}},
+            {
+                "scheduler_config": {"enable_balance_scheduling": True},
+                "enable_balance_scheduling": False,
+            },
+        ):
+            with self.subTest(additional_config=additional_config):
+                with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
+                    config = SchedulerConfig.from_additional_config(additional_config)
+
+                self.assertTrue(config.enable_balance_scheduling)
+                messages = [call.args[0] for call in warning.call_args_list if "Balance scheduling" in call.args[0]]
+                self.assertEqual(len(messages), 1)
+                self.assertIn("deprecated as of vLLM Ascend v0.33.0", messages[0])
+                self.assertIn("removed in a future release", messages[0])
+                self.assertIn("remains active while enabled", messages[0])
+                self.assertIn("additional_config.scheduler_config.enable_balance_scheduling=false", messages[0])
+                self.assertIn("https://github.com/vllm-project/vllm-ascend/issues/23229", messages[0])
+
+    def test_disabled_balance_scheduling_does_not_warn_about_feature_deprecation(self):
+        for additional_config in (
+            {},
+            {"scheduler_config": {"enable_balance_scheduling": False}},
+            {"enable_balance_scheduling": False},
+            {"scheduler_config": {"enable_balance_scheduling": "false"}},
+            {
+                "scheduler_config": {"enable_balance_scheduling": False},
+                "enable_balance_scheduling": True,
+            },
+            {
+                "scheduler_config": {"enable_balance_scheduling": "false"},
+                "enable_balance_scheduling": True,
+            },
+        ):
+            with self.subTest(additional_config=additional_config):
+                with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
+                    config = SchedulerConfig.from_additional_config(additional_config)
+
+                self.assertFalse(config.enable_balance_scheduling)
+                self.assertFalse(any("Balance scheduling" in call.args[0] for call in warning.call_args_list))
+
     @patch("vllm_ascend.ascend_config.logger.warning_once")
     def test_none_config_uses_defaults_and_legacy_fallback(self, mock_warning_once):
         config = SchedulerConfig.from_additional_config(
@@ -1387,7 +1492,7 @@ class TestSchedulerConfig(TestBase):
         self.assertTrue(config.enable_balance_scheduling)
         self.assertTrue(config.recompute_scheduler_enable)
         self.assertTrue(config.short_request_first_config.enabled)
-        self.assertEqual(mock_warning_once.call_count, 3)
+        self.assertEqual(mock_warning_once.call_count, 4)
 
     @patch("vllm_ascend.ascend_config.logger.warning_once")
     def test_nested_config_wins_and_legacy_fields_fill_missing_values(self, mock_warning_once):
@@ -1406,7 +1511,7 @@ class TestSchedulerConfig(TestBase):
         self.assertTrue(config.recompute_scheduler_enable)
         self.assertTrue(config.short_request_first_config.enabled)
         self.assertTrue(config.enable_balance_scheduling)
-        self.assertEqual(mock_warning_once.call_count, 3)
+        self.assertEqual(mock_warning_once.call_count, 4)
 
 
 class TestSubconfigPydanticTypeValidation(TestBase):
@@ -1608,10 +1713,6 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         config._validate_preconditions(self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1))
         self.assertEqual(config.oproj_tensor_parallel_size, 1)
         self.assertEqual(config.mlp_tensor_parallel_size, 1)
-
-    def test_eplb_config_int_field_lax(self):
-        cfg = EplbConfig(eplb_policy_type="2")
-        self.assertEqual(cfg.eplb_policy_type, 2)
 
 
 class TestUpstreamConfigCompatibility(TestBase):
@@ -1823,6 +1924,22 @@ class TestUpstreamConfigCompatibility(TestBase):
     @patch(
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_mc2_hierarchy_comm_accepts_a5(self, _mock_profile):
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(get_num_experts=lambda: 512))
+
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            mc2_comm_alg="hierarchy",
+        )
+
+        config._validate_mc2_comm_alg(vllm_config)
+        self.assertEqual(config.enable_fused_mc2, 0)
+        self.assertEqual(config.get_mc2_comm_alg(), "hierarchy")
+
+    @patch(
+        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType._310P),
     )
     def test_mc2_hierarchy_comm_rejects_unsupported_device(self, _mock_profile):
         config = AscendConfig(
@@ -2322,16 +2439,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         config = init_ascend_config(vc)
 
         self.assertTrue(config.enable_kv_nz)
-
-    @_clean_up
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_eplb_string_false_survives_factory(self, mock_fix):
-        vc = VllmConfig()
-        vc.additional_config = {"eplb_config": {"dynamic_eplb": "false"}}
-
-        config = init_ascend_config(vc)
-
-        self.assertFalse(config.eplb_config.dynamic_eplb)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

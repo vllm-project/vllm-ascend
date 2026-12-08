@@ -10,7 +10,7 @@ from vllm.config import CUDAGraphMode
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
-from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model, _PendingHcPost
+from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model, MHCMixes
 
 
 @pytest.mark.parametrize(("pcp_size", "prefix_caching"), [(1, True), (2, True), (2, False)])
@@ -254,14 +254,19 @@ def test_model_replays_only_layers_after_kv_sources(
         def __init__(self, index):
             self.layer_idx = index
 
-        def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None, *, defer_ffn_post=False):
+        use_hc_post_pre_norm = cross_layer_fusion
+
+        def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None, *, next_layer, mhc_state):
             seen.append((self.layer_idx, positions.tolist()))
-            if isinstance(hidden, _PendingHcPost):
+            if mhc_state.attention_inputs is not None:
                 fused_layers.append(self.layer_idx)
-                hidden = hidden.residual + hidden.output
-            if defer_ffn_post:
-                return _PendingHcPost(torch.ones_like(hidden), hidden, mix, mix), mix
-            return hidden + 1, mix
+            hidden = hidden + 1
+            mhc_state.attention_inputs = (
+                (hidden, MHCMixes(mix, mix, mix))
+                if next_layer is not None and next_layer.use_hc_post_pre_norm
+                else None
+            )
+            return hidden, mix
 
         def write_kv(self, hidden, mix, positions, input_ids):
             seen.append((f"write_kv_{self.layer_idx}", positions.tolist()))
@@ -275,7 +280,6 @@ def test_model_replays_only_layers_after_kv_sources(
     model.config = SimpleNamespace()
     model.hc_mult = 1
     model.use_sequence_parallel = False
-    model.use_cross_layer_hc_post_pre_norm = cross_layer_fusion
     model._mtp_hidden_buffer = None
     model.shared_attention_state = SimpleNamespace(reset=lambda: None)
     model.layers = [Layer(i) for i in range(num_layers)]
@@ -331,7 +335,8 @@ def test_model_replays_only_layers_after_kv_sources(
     # In particular, an ID equal to replay_start belongs to the replay suffix.
     # Compare its active rows directly with the unfused forward on the same input.
     model.decoder_replay_layers = None
-    model.use_cross_layer_hc_post_pre_norm = False
+    for layer in model.layers:
+        layer.use_hc_post_pre_norm = False
     regular = model.forward(
         torch.arange(4),
         torch.arange(4),

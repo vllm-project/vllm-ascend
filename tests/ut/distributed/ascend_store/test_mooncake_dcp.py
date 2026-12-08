@@ -53,7 +53,6 @@ class TestMooncakeDCP(unittest.TestCase):
         )
         for index, (worker, _, _) in enumerate(workers):
             pipeline_tests.TestMooncakePipeline.run_step(worker, save_request)
-            worker._drain_deferred_last_save()
             # Every PP stage and DCP shard is required for a complete block.
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [index == len(workers) - 1])
 
@@ -117,7 +116,6 @@ class TestMooncakeDCP(unittest.TestCase):
         )
         for index, (worker, _, _) in enumerate(workers):
             pipeline_tests.TestMooncakePipeline.run_step(worker, save_request)
-            worker._drain_deferred_last_save()
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [index == len(workers) - 1])
 
         for worker, arrays, saved in workers:

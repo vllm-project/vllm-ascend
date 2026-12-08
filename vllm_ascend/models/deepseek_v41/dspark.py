@@ -34,13 +34,11 @@ from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSpark
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -49,13 +47,14 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.models.deepseek_v4.dspark import _duplicate_context_wkv_weights
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
+    DecoderMHCState,
     DeepseekV41Attention,
     DeepseekV41DecoderLayer,
     DeepseekV41LayerRole,
     DeepseekV41SWAAttention,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
-from vllm_ascend.utils import enable_custom_op, normalize_deepseek_v41_config
+from vllm_ascend.utils import normalize_deepseek_v41_config
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
@@ -167,12 +166,6 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         self.config = config
         self.hc_mult = config.hc_mult
         self.hidden_size = config.hidden_size
-        self.use_cross_layer_hc_post_pre_norm = (
-            get_ascend_config().ascend_compilation_config.fuse_mhc
-            and get_current_hardware_profile().supports(HardwareCapability.HC_POST_PRE_NORM)
-            and enable_custom_op()
-            and hasattr(torch.ops._C_ascend, "npu_hc_post_pre_norm")
-        )
         self.block_size = int(config.dspark_block_size)
         self.target_layer_ids = list(config.dspark_target_layer_ids)
         self.num_dspark_layers = _get_dspark_num_mtp_layers(config)
@@ -222,16 +215,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         )
 
         # V4.1 keeps the checkpoint quantization contract on the composite
-        # config.  Its DSpark main projection is FP8 in the release checkpoint,
-        # so constructing a BF16 linear drops the scale parameter and makes the
-        # draft loader fail on ``main_proj.scale``.
+        # config.  Release checkpoints mark main_proj FP8, and ModelSlim
+        # ascend_v1 checkpoints might mark it W8A8_MXFP8.  A BF16 linear drops the
+        # scale parameter and makes the draft loader fail on main_proj.scale.
         checkpoint_config = getattr(draft_model_config, "hf_config", None)
         model_quant_config = getattr(checkpoint_config, "quantization_config", None)
+        quant_method = None if model_quant_config is None else model_quant_config.get("quant_method")
+        if quant_method is None and vllm_config.quant_config is not None:
+            quant_method = vllm_config.quant_config.get_name()
         main_proj_quant_config = (
             vllm_config.quant_config
-            if DeviceOperator.get_dsv41_packed_cache_ops() is not None
-            and model_quant_config is not None
-            and model_quant_config.get("quant_method") == "fp8"
+            if DeviceOperator.get_dsv41_packed_cache_ops() is not None and quant_method in ("fp8", "ascend")
             else None
         )
         self.main_proj = ColumnParallelLinear(
@@ -240,7 +234,8 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             bias=False,
             return_bias=False,
             quant_config=main_proj_quant_config,
-            prefix=maybe_prefix(prefix, f"layers.{self.mtp_start_layer_idx}.main_proj"),
+            # Match the checkpoint name so per-layer quant descriptions resolve.
+            prefix="mtp.0.main_proj",
             gather_output=True,
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -291,7 +286,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         scatter_cache_sk(cache.kv_cache, slot_mapping, values)
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.embed_tokens(input_ids).unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = self.embed_tokens(input_ids)
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel_moe:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -302,19 +297,18 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 )
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
+        hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        cross_layer_fusion = getattr(self, "use_cross_layer_hc_post_pre_norm", False)
-        last_layer_index = len(self.layers) - 1
-        for layer_index, layer in enumerate(self.layers.values()):
+        mhc_state = DecoderMHCState()
+        layers = tuple(self.layers.values())
+        for idx, layer in enumerate(layers):
             last_layer = layer
-            if cross_layer_fusion and layer_index < last_layer_index:
-                hidden_states, pre_mix = layer(
-                    positions, hidden_states, pre_mix, input_ids=input_ids, defer_ffn_post=True
-                )
-            else:
-                hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, input_ids=input_ids)
+            next_layer = layers[idx + 1] if idx + 1 < len(layers) else None
+            hidden_states, pre_mix = layer(
+                positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
+            )
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
         if self.use_sequence_parallel_moe:
