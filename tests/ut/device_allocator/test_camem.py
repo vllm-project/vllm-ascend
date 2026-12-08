@@ -481,9 +481,10 @@ class TestCaMem(PytestBase):
         assert released == [backup]
         assert data.cpu_backup_tensor is None
 
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map):
+    def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
         handle = (1, 10, 1000, 0)

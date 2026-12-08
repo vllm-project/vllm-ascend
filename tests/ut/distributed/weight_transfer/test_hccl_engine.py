@@ -35,6 +35,8 @@ def _npu_context():
             create=True,
         ),
         patch("torch.accelerator.current_device_index", return_value=0),
+        # empty_cache() asserts when no allocator is initialized (CPU-only run).
+        patch("torch.accelerator.empty_cache"),
     ):
         yield
 
