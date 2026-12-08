@@ -206,7 +206,7 @@ def _direct_host_submission_for_aclgraph_capture(mode: CUDAGraphMode) -> Iterato
         return
 
     previous_mode = torch_npu.npu.get_task_queue_enable()
-    if previous_mode != 1:
+    if not previous_mode:
         yield
         return
 

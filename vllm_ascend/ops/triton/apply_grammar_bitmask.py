@@ -106,7 +106,7 @@ def apply_grammar_bitmask_npu(
     """
     if vllm_version_is("0.34.0"):
         assert BLOCK_SIZE is not None
-    else:
+    elif BLOCK_SIZE is None:
         # vLLM main computes the grid with the launcher's block size through
         # @triton.heuristics, which the dispatcher does not apply once it
         # drops the launch grid.
