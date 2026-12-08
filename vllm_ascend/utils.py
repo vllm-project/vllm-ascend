@@ -156,6 +156,7 @@ def get_model_dcp_validator(model_config: Any):
 
 
 def model_supports_dcp(model_config: Any) -> bool:
+    """Whether the model's attention backend supports DCP."""
     return (
         getattr(model_config, "use_mla", False)
         or model_uses_sfa_sparse(model_config)

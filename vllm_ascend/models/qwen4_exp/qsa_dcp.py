@@ -34,30 +34,26 @@ def supports_dcp(model_config: "ModelConfig") -> bool:
     )
 
 
-def validate_topology(parallel_config: "ParallelConfig") -> None:
-    if parallel_config.decode_context_parallel_size > parallel_config.prefill_context_parallel_size:
-        raise ValueError("QSA DCP must not exceed PCP size (only the PCP axis may be sharded).")
-
-
-def uses_replicated_kv_heads(parallel_config: "ParallelConfig") -> bool:
+def supports_topology(parallel_config: "ParallelConfig") -> bool:
     """Only a DCP group spanning the PCP axis keeps the same TP head shard."""
     return parallel_config.decode_context_parallel_size == parallel_config.prefill_context_parallel_size
 
 
-def validate_kv_interleave(model_config: "ModelConfig", interleave: int) -> None:
-    # A compression group and its original tokens must have the same DCP owner.
-    ratio = model_config.hf_text_config.indexer_compress_ratio
-    if interleave % ratio:
-        raise ValueError(f"QSA DCP interleave ({interleave}) must be divisible by compression ratio {ratio}")
-
-
-def resolve_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> None:
+def resolve_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> int:
     parallel = vllm_config.parallel_config
+    if not supports_topology(parallel):
+        raise ValueError(
+            "QSA DCP can only shard the PCP axis "
+            f"(PCP={parallel.prefill_context_parallel_size}, DCP={parallel.decode_context_parallel_size})."
+        )
     interleave = parallel.cp_kv_cache_interleave_size
     if interleave == 1 and parallel._allow_auto_resolve_cp_interleave_size:
         interleave = block_size
-    validate_kv_interleave(vllm_config.model_config, interleave)
-    parallel.cp_kv_cache_interleave_size = interleave
+    # A compression group and its original tokens must have the same DCP owner.
+    ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
+    if interleave % ratio:
+        raise ValueError(f"QSA DCP interleave ({interleave}) must be divisible by compression ratio {ratio}")
+    return interleave
 
 
 def _page_budget(config, page: int, ratio: int) -> int:

@@ -447,14 +447,15 @@ def test_qwen_qsa_dcp_preserves_pcp_ownership(architecture, layer_type):
     validate_dcp_kv_interleave(config, 512)
     assert parallel.cp_kv_cache_interleave_size == 512
     parallel.decode_context_parallel_size = 4
-    with pytest.raises(ValueError, match="only the PCP axis"):
-        _validate_target_dcp_config(config)
+    with pytest.raises(ValueError, match="PCP=2, DCP=4"):
+        validate_dcp_kv_interleave(config, 512)
 
 
 def test_qsa_validates_auto_interleave_after_kv_grouping():
     from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 
     config = _dcp_kv_transfer_config("AscendStoreConnector", block_size=128, dcp_size=4)
+    config.parallel_config.prefill_context_parallel_size = 4
     config.model_config.architecture = "Qwen4ExpForCausalLM"
     config.model_config.hf_text_config = SimpleNamespace(
         layer_types=["indexed_attention"], indexer_n_heads=8, indexer_compress_ratio=4
@@ -469,6 +470,12 @@ def test_qsa_validates_auto_interleave_after_kv_grouping():
     assert config.parallel_config.cp_kv_cache_interleave_size == 1
 
     spec.block_size = 128
+    config.parallel_config.prefill_context_parallel_size = 1
+    with pytest.raises(ValueError, match="PCP=1, DCP=4"):
+        adjust_dcp_kv_cache_interleave_size(config, [group])
+    assert config.parallel_config.cp_kv_cache_interleave_size == 1
+
+    config.parallel_config.prefill_context_parallel_size = 4
     adjust_dcp_kv_cache_interleave_size(config, [group])
     assert config.parallel_config.cp_kv_cache_interleave_size == 128
 
