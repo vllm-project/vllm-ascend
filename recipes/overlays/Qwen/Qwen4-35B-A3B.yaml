@@ -63,6 +63,11 @@ hardware_opt_in_features:
   ascend_910b:
     - reasoning
     - tool_calling
+kv_cache_strategy_hardware:
+  simple:
+    ascend_910b: unsupported
+  lmcache:
+    ascend_910b: unsupported
 presets:
   ascend_910b_measured:
     label: "Measured config - single-node TP2 + EP (MTP, W4A8)"
@@ -296,6 +301,7 @@ variants:
     label: W4A8 (Ascend)
     supported_hardware: [ascend_910b, ascend_910c]
     supported_frontends: [python]
+    supported_features: [reasoning, tool_calling, spec_decoding]
     tp:
       ascend_910b: 2
       ascend_910c: 2
@@ -404,6 +410,7 @@ variants:
     # selectable on every hardware; the measured overrides are scoped to ascend_910b
     # via the exact hardware key. W4A8-specific args (--quantization ascend and
     # --engram-config) do not apply to BF16.
+    supported_features: [reasoning, tool_calling, spec_decoding]
     tp:
       ascend_910b: 2
     hardware_overrides:
