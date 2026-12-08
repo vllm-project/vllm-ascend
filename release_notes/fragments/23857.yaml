@@ -1,0 +1,10 @@
+pr: 23857
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next can now use Mooncake layerwise KV cache pooling with
+      pipeline parallelism greater than 1. Cache groups whose layers exist on
+      only one PP stage, such as the PLE state, are looked up on their actual
+      owning stage; the PP namespace also normalizes the platform-derived Mamba
+      block size so scheduler lookups and worker writes agree. Start with an
+      empty pool when first enabling PP layerwise pooling.

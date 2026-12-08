@@ -445,8 +445,10 @@ class TestMooncakePipeline(unittest.TestCase):
             worker._groups_for_layerwise_transfer(0)
         group = copy(worker.kv_cache_config.kv_cache_groups[0])
         group.layer_names = []
-        with self.assertRaisesRegex(ValueError, "empty groups"):
-            protocol.validate_pp_groups(SimpleNamespace(kv_cache_groups=[group]), worker.vllm_config.parallel_config)
+        with self.assertRaisesRegex(ValueError, "known PP owner"):
+            protocol.validate_pp_groups(
+                SimpleNamespace(kv_cache_groups=[group]), worker.vllm_config.parallel_config, {}
+            )
 
     def test_empty_last_layer_waits_for_earlier_put(self):
         store = MemoryRangeStore()

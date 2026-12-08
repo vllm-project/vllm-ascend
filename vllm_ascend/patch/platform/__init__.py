@@ -40,6 +40,7 @@ import vllm_ascend.patch.platform.patch_torch_utils  # noqa
 
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
+import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
 
 import vllm_ascend.patch.platform.patch_speculative_config  # noqa
@@ -53,6 +54,25 @@ import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
+# ** File: platform/patch_kv_cache_owner_map.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs`
+#    Why:
+#       The scheduler keeps only one worker's projected cache config, so it
+#       cannot tell which PP stage owns a group that is empty on that worker.
+#       This includes global-only layers such as PLE state and draft-only
+#       groups, not just one model.
+#    How:
+#       After all worker configs are resolved, record the PP stages that have
+#       local layers for each projected group and attach the map to every
+#       config. Mooncake layerwise uses it for lookup and empty-group checks.
+#    Related PR (if no, explain why):
+#       No upstream API currently exposes per-group PP ownership on the
+#       scheduler config.
+#    Future Plan:
+#       Remove this patch when upstream carries group ownership metadata on
+#       the scheduler KV cache config.
+#
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.distributed.ec_transfer.ec_connector.example_connector.ECExampleConnector.start_load_caches`

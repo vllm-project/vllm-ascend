@@ -534,7 +534,8 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     def test_mooncake_rejects_empty_pp_groups_at_binding(self):
         cache = self.make_cache_config(2)
         cache.kv_cache_groups[1].layer_names.clear()
-        with self.assertRaisesRegex(ValueError, "empty groups"):
+        cache.pp_group_owner_stages = {}
+        with self.assertRaisesRegex(ValueError, "known PP owner"):
             MooncakeBackend.bind_layerwise_keys(
                 vllm_config=self.make_config(2),
                 kv_cache_config=cache,
