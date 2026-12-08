@@ -1060,6 +1060,9 @@ class BaseKVPoolWorker(ABC):
                 if remaining <= 0:
                     break
                 queue.all_tasks_done.wait(timeout=min(DRAIN_QUEUED_SAVES_POLL_INTERVAL_S, remaining))
+        if queue.unfinished_tasks:
+            # Prefer the recorded failure over the generic blocked / exited message.
+            send_thread.raise_if_failed()
         return queue.unfinished_tasks == 0
 
     def reset_store(self) -> None:
