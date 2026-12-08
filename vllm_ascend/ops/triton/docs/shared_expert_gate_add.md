@@ -102,3 +102,8 @@ Token counts and shard offsets are runtime values excluded from JIT
 specialization. Width, strides, dtype and tile geometry remain specialized.
 Changing only the token count within the row-tiled path reuses its compiled
 variant; crossing a host dispatch boundary can select a different kernel.
+
+Prepared shared-expert activation packets are sent to the quantization method
+without upstream Tensor-only flattening. Ordinary Tensor inputs and custom
+communication operators keep their forward path. The adapter preserves TP
+gather/reduce and bias semantics; row-parallel packets must already be sharded.

@@ -80,6 +80,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "shared_experts_calculation_stream": lambda: None,
             "PreparedLinearInput": self.prepared_cls,
             "has_lora": bool,
+            "apply_prepared_linear": lambda layer, value: layer(value),
             "AscendSiluAndMul": self.activation_cls,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),

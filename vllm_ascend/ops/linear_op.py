@@ -93,6 +93,31 @@ def apply_prequantized_column(layer, activation: PrequantizedInput):
     return output
 
 
+def apply_prepared_linear(layer, input_):
+    """Run a scheme-owned quantized packet without Tensor-only flattening.
+
+    Custom communication ops retain ownership of their forward. For ordinary
+    TP linears, mirror the upstream bias/gather/reduce contract; packed row
+    inputs must already be partitioned because activation and scale cannot be
+    split independently. Tensor inputs retain upstream N-D handling unchanged.
+    """
+    if not isinstance(input_, (tuple, PreparedLinearInput)) or layer.custom_op is not None:
+        return layer(input_)
+
+    is_row = hasattr(layer, "input_is_parallel")
+    if is_row and not layer.input_is_parallel and layer.tp_size > 1:
+        raise ValueError("Prepared row-parallel input must already be partitioned")
+    bias = None if layer.skip_bias_add or (is_row and layer.tp_rank != 0) else layer.bias
+    output = layer.quant_method.apply(layer, input_, bias)
+    if is_row:
+        if layer.reduce_results and layer.tp_size > 1:
+            output = tensor_model_parallel_all_reduce(output)
+    elif layer.gather_output and layer.tp_size > 1:
+        output = tensor_model_parallel_all_gather(output)
+    output_bias = layer.bias if layer.skip_bias_add else None
+    return (output, output_bias) if layer.return_bias else output
+
+
 class CustomLinearOp:
     def __init__(self, layer):
         self.layer = layer
