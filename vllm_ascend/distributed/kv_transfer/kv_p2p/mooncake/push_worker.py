@@ -44,6 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     PushSendReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    REMOTE_ENGINE_CACHE_MAX_SIZE,
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
@@ -300,7 +301,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             self._shared_layer_indices = {
                 name: stage_indices[layout.cache_layer_indices[name]] for name in layout.reused_cache_names
             }
-        self._remote_metadata: LRUCache[tuple[str, str], Future] = LRUCache(maxsize=128)
+        self._remote_metadata: LRUCache[tuple[str, str], Future] = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
         self._transfer_partition_cache: LRUCache[
             str, tuple[MooncakeTransferMetadataGroups, dict[WorkerRank, dict[str, TransferPartition]]]
         ] = LRUCache(maxsize=self._remote_metadata.maxsize)

@@ -407,6 +407,20 @@ def test_tp_head_slices_and_replicas(worker, monkeypatch):
     assert compute.call_count == 4
 
 
+def test_engine_caches_retain_more_than_128_decode_replicas(worker):
+    assert worker._remote_metadata.maxsize == worker._transfer_partition_cache.maxsize == 16000
+    template = remote_metadata()
+    remotes = [replace(template, engine_id=f"decode_dp{rank}") for rank in range(1024)]
+    first = worker._get_transfer_partitions(remotes[0], (0, 0, 0))
+    for remote in remotes:
+        future = Future()
+        future.set_result(remote)
+        worker._remote_metadata[remote.engine_id, "tcp://peer"] = future
+        worker._get_transfer_partitions(remote, (0, 0, 0))
+    assert worker._remote_metadata[remotes[0].engine_id, "tcp://peer"].result() is remotes[0]
+    assert worker._get_transfer_partitions(remotes[0], (0, 0, 0)) is first
+
+
 def test_partition_lru_evicts_whole_engines_and_replaces_snapshots(worker):
     worker._transfer_partition_cache = push_worker.LRUCache(maxsize=2)
     first = remote_metadata(tp_size=2, heads=1)
