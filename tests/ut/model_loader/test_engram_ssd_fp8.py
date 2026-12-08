@@ -117,3 +117,40 @@ def test_legacy_expanded_fp8_manifest_rejected(tmp_path):
     layout = {"version": result["artifact_version"], "layers": {1: {"rows": 3, "codes_dtype": "F8_E4M3"}}}
     with pytest.raises(SSDManifestError, match="format"):
         SSDManifest.load(path, layout, result["table_paths"])
+
+@pytest.mark.parametrize("bad", ["missing", "negative_base", "duplicate"])
+def test_manifest_layer_coverage_and_offsets(tmp_path, bad):
+    make_checkpoint(tmp_path / "model", "I8")
+    result = prepare_artifact(tmp_path / "model", tmp_path / "ssd", {1: 3})
+    path = Path(result["manifest"])
+    raw = json.loads(path.read_text())
+    layers = {1: {"rows": 3}}
+    if bad == "missing":
+        layers[14] = {"rows": 3}
+    elif bad == "negative_base":
+        raw["layer_row_bases"] = [-1]
+    else:
+        raw["sources"] *= 2
+        raw["layer_row_bases"].append(3)
+    path.write_text(json.dumps(raw))
+    with pytest.raises(SSDManifestError):
+        SSDManifest.load(path, {"version": raw["version"], "layers": layers}, result["table_paths"])
+
+def test_explicit_unpadded_slice_rejected_before_reader_start(tmp_path):
+    make_checkpoint(tmp_path / "model", "I8")
+    result = prepare_artifact(tmp_path / "model", tmp_path / "ssd", {1: 3})
+    short = tmp_path / "unpadded.bin"
+    short.write_bytes(bytes(3 * 288))
+    layout = {"version": result["artifact_version"], "layers": {1: {"rows": 3}}}
+    with pytest.raises(SSDManifestError, match="too small"):
+        SSDManifest.load(result["manifest"], layout, [str(short)])
+
+
+def test_explicit_same_size_wrong_pack_is_rejected(tmp_path):
+    make_checkpoint(tmp_path / "model", "I8")
+    result = prepare_artifact(tmp_path / "model", tmp_path / "ssd", {1: 3})
+    other = tmp_path / "wrong.bin"
+    other.write_bytes(bytes(Path(result["table_paths"][0]).stat().st_size))
+    layout = {"version": result["artifact_version"], "layers": {1: {"rows": 3}}}
+    with pytest.raises(SSDManifestError, match="content sample"):
+        SSDManifest.load(result["manifest"], layout, [str(other)])

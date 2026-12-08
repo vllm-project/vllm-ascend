@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Engram SSD offload: reliable libaio row-read engine (native ABI v2).
+"""Engram SSD offload: persistent O_DIRECT row reader.
 
 Python wrapper of ``native/ssd_fill.c``. Contract (phase-3 docs/04 §8):
 ``fill`` returns only after every requested row's 256B codes + native scales
@@ -28,6 +28,7 @@ target; no runtime compilation is performed.
 from __future__ import annotations
 
 import ctypes
+import operator
 import threading
 from pathlib import Path
 from typing import Any
@@ -67,120 +68,26 @@ class _CError(ctypes.Structure):
     _fields_ = [("code", ctypes.c_int32), ("detail", ctypes.c_char * 256)]
 
 
-class CExtent(ctypes.Structure):
-    """Prefill merged-read extent (must mirror ssdf_extent in native)."""
-
-    _fields_ = [("offset", ctypes.c_int64), ("file_index", ctypes.c_int32),
-                ("length", ctypes.c_int32), ("scatter_begin", ctypes.c_int32),
-                ("scatter_count", ctypes.c_int32)]
-
-
-class CScatter(ctypes.Structure):
-    """Row placement inside one extent (must mirror ssdf_scatter)."""
-
-    _fields_ = [("rel_offset", ctypes.c_int32), ("target_slot", ctypes.c_int32)]
-
-
-def plan_row_extents(rows, slots, *, base1: int = 0, dual: bool = False,
-                     bmax: int = 16384, row_bytes: int = 288):
-    """Sort unique miss rows and greedily merge them into 4K-aligned extents.
-
-    Returns ``(extents, scatters, order)`` where ``order`` sorts ``rows`` and
-    ``slots[order]`` aligns with the scatter entries. Cross-block rows force
-    their extent to cover the full span; merged extents never exceed ``bmax``.
-    """
-    if row_bytes not in (264, 288):
-        raise ValueError(f"Unsupported row size: {row_bytes}")
-    order = np.argsort(rows, kind="stable")
-    rows_s = rows[order]
-    slots_s = slots[order]
-    if dual:
-        is_b = rows_s >= np.uint64(base1)
-        local = np.where(is_b, rows_s - np.uint64(base1), rows_s)
-    else:
-        local = rows_s
-    offs = local.astype(np.int64) * row_bytes
-    starts = (offs // 4096 * 4096).tolist()
-    ends = ((offs + row_bytes + 4095) // 4096 * 4096).tolist()
-    offs = offs.tolist()
-    file_ids = (rows_s >= np.uint64(base1)).astype(np.int32).tolist() if dual \
-        else [0] * len(rows_s)
-
-    ext_list, sc_list = [], []
-    cur_start = cur_end = cur_file = None
-    cur_begin = 0
-    for i in range(len(rows_s)):
-        st, en, f = starts[i], ends[i], file_ids[i]
-        openable = (cur_start is not None and cur_end >= st and cur_file == f
-                    and (max(cur_end, en) - cur_start) <= bmax)
-        if not openable:
-            if cur_start is not None:
-                ext_list.append((cur_start, cur_file, cur_end - cur_start,
-                                 cur_begin, len(sc_list) - cur_begin))
-            cur_start, cur_end, cur_file, cur_begin = st, en, f, len(sc_list)
-        else:
-            cur_end = max(cur_end, en)
-        sc_list.append((offs[i] - cur_start, int(slots_s[i])))
-    if cur_start is not None:
-        ext_list.append((cur_start, cur_file, cur_end - cur_start,
-                         cur_begin, len(sc_list) - cur_begin))
-
-    ext_arr = (CExtent * len(ext_list))()
-    for i, (o, f, ln, b, c) in enumerate(ext_list):
-        ext_arr[i] = CExtent(o, f, ln, b, c)
-    sct_arr = (CScatter * len(sc_list))()
-    for i, (r, sp) in enumerate(sc_list):
-        sct_arr[i] = CScatter(r, sp)
-    return ext_arr, sct_arr, order
-
-
 def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
-    lib.ssdf_open.restype = ctypes.c_void_p
-    lib.ssdf_open.argtypes = [
-        ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS"), ctypes.c_int,
-        ctypes.POINTER(_CError),
-    ]
-    lib.ssdf_open_dual.restype = ctypes.c_void_p
-    lib.ssdf_open_dual.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(_CError),
-    ]
-    if hasattr(lib, "ssdf_open_layout"):
-        lib.ssdf_open_layout.restype = ctypes.c_void_p
-        lib.ssdf_open_layout.argtypes = lib.ssdf_open.argtypes[:-1] + [ctypes.c_int, ctypes.POINTER(_CError)]
-        lib.ssdf_open_dual_layout.restype = ctypes.c_void_p
-        lib.ssdf_open_dual_layout.argtypes = lib.ssdf_open_dual.argtypes[:-1] + [ctypes.c_int, ctypes.POINTER(_CError)]
-    lib.ssdf_fill.restype = ctypes.c_int
-    lib.ssdf_fill.argtypes = [
-        ctypes.c_void_p,
-        np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS"),
-        np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS"),
-        ctypes.c_int64,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(_CError),
-    ]
-    lib.ssdf_read_extents.restype = ctypes.c_int
-    lib.ssdf_read_extents.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(CExtent), ctypes.c_int64,
-        ctypes.POINTER(CScatter), ctypes.c_int64,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(_CError),
-    ]
+    integer = ctypes.c_int
+    pointer = ctypes.c_void_p
+    count = ctypes.c_int64
+    error = ctypes.POINTER(_CError)
+    ids = np.ctypeslib.ndpointer(np.uint64, flags="C_CONTIGUOUS")
+    slots = np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
+    lib.ssdf_open_files.restype = pointer
+    lib.ssdf_open_files.argtypes = [ctypes.POINTER(ctypes.c_char_p), integer, ids, integer,
+                                    integer, integer, integer, slots, integer, error]
+    fill_args = [ids, slots, count, pointer, pointer, count, ctypes.POINTER(ctypes.c_double), error]
+    lib.ssdf_fill.argtypes = [pointer, *fill_args]
+    lib.ssdf_fill_layer.argtypes = [pointer, integer, *fill_args]
+    lib.ssdf_bind_workers.argtypes = [pointer, slots, integer]
+    lib.ssdf_close.argtypes = [pointer]
     lib.ssdf_close.restype = None
-    lib.ssdf_close.argtypes = [ctypes.c_void_p]
+    lib.ssdf_stats.argtypes = [pointer, np.ctypeslib.ndpointer(np.int64, flags="C_CONTIGUOUS"), count]
     lib.ssdf_stats.restype = None
-    lib.ssdf_stats.argtypes = [
-        ctypes.c_void_p,
-        np.ctypeslib.ndpointer(np.int64, flags="C_CONTIGUOUS"), ctypes.c_int64,
-    ]
+    lib.ssdf_stats_ms.argtypes = [pointer, np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS"), count]
     lib.ssdf_stats_ms.restype = None
-    lib.ssdf_stats_ms.argtypes = [
-        ctypes.c_void_p,
-        np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS"), ctypes.c_int64,
-    ]
     return lib
 
 
@@ -234,55 +141,50 @@ class SSDFillEngine:
                  qd: int = 1024, io_nr: int | None = None,
                  cpu_base: int = -1, cpu_base_second: int | None = None,
                  row_bytes: int = 288):
+        self._lock = threading.RLock()
         if len(layer_rows) != len(layer_bases) or not layer_rows:
             raise SSDInputError(1, f"layer_rows/bases mismatch: {layer_rows} vs {layer_bases}")
-        for p in table_paths:
-            if not Path(p).exists():
-                raise SSDEngineError(6, f"table path not found: {p}")
+        self.dual = len(table_paths) == 2
+        if len(table_paths) not in (1, 2) or (self.dual and len(layer_rows) != 2):
+            raise SSDInputError(1, "expected a packed file, or one file per layer for two layers")
         if row_bytes not in (264, 288):
             raise SSDInputError(1, f"Unsupported row size: {row_bytes}")
-        lib = load_native()
         self.row_bytes = row_bytes
         self.scale_bytes = row_bytes - 256
-        if row_bytes == 264 and not hasattr(lib, "ssdf_open_layout"):
-            raise SSDEngineError(6, "Native FP8 SSD requires rebuilding the engram_ssd_c library")
-        layout_args = [row_bytes] if row_bytes == 264 else []
-        open_one = lib.ssdf_open_layout if layout_args else lib.ssdf_open
-        open_dual = lib.ssdf_open_dual_layout if layout_args else lib.ssdf_open_dual
+        self.layer_rows = [operator.index(n) for n in layer_rows]
+        self.layer_bases = [operator.index(b) for b in layer_bases]
+        bounds = []
+        for base, size in zip(self.layer_bases, self.layer_rows):
+            if base < 0 or size < 0 or (bounds and base < bounds[-1]) or base + size > (2**63 - 1) // row_bytes:
+                raise SSDInputError(1, f"invalid or overlapping interval with base {base} and size {size}")
+            bounds.extend((base, base + size))
+        self.total_rows = bounds[-1]
+        paths = (ctypes.c_char_p * len(table_paths))(*(str(path).encode() for path in table_paths))
+        cpu = np.array([cpu_base, cpu_base if cpu_base_second is None else cpu_base_second], dtype=np.int32)
         io_nr = 2 * qd if io_nr is None else io_nr
-        self.layer_rows = list(layer_rows)
-        self.layer_bases = list(layer_bases)
-        self.total_rows = layer_bases[-1] + layer_rows[-1]
-        self._e = _CError()
-        self._lib = lib
-        self.dual = len(table_paths) == 2
-        if self.dual and len(layer_rows) != 2:
-            raise SSDInputError(1, "dual-disk mode requires exactly 2 layers")
-        cb2 = cpu_base if cpu_base_second is None else cpu_base_second
-        if self.dual:
-            iv = np.array([0, layer_rows[0],
-                           layer_bases[1], layer_bases[1] + layer_rows[1]], np.uint64)
-            self._h = open_dual(
-                str(table_paths[0]).encode(), str(table_paths[1]).encode(),
-                layer_bases[1], layer_rows[0], layer_rows[1],
-                threads_per_disk, qd, io_nr, cpu_base, cb2,
-                *layout_args, ctypes.byref(self._e))
-        else:
-            iv = np.array([v for b, r in zip(layer_bases, layer_rows) for v in (b, b + r)],
-                          np.uint64)
-            self._h = open_one(str(table_paths[0]).encode(), threads_per_disk, qd,
-                                    io_nr, cpu_base, iv, len(layer_rows),
-                                    *layout_args, ctypes.byref(self._e))
+        self._lib = load_native()
+        err = _CError()
+        self._h = self._lib.ssdf_open_files(paths, len(paths), np.asarray(bounds, np.uint64), len(layer_rows),
+                                            threads_per_disk, qd, io_nr, cpu, row_bytes, ctypes.byref(err))
         if not self._h:
-            raise SSDEngineError(6, self._e.detail.decode(errors="replace"))
+            raise SSDEngineError(err.code, err.detail.decode(errors="replace"))
+
+    def bind_workers(self, cpus: list[int]) -> None:
+        """Pin this rank's persistent I/O workers in table-file order."""
+        cores = np.ascontiguousarray(cpus, dtype=np.int32)
+        with self._lock:
+            rc = self._lib.ssdf_bind_workers(self._h, cores, len(cores))
+        if rc:
+            raise OSError(rc, f"Cannot bind Engram SSD workers to CPUs {cpus}")
 
     def fill(self, ids: np.ndarray, slots: np.ndarray,
-             codes: np.ndarray, scales: np.ndarray) -> dict[str, Any]:
+             codes: np.ndarray, scales: np.ndarray, *, layer: int | None = None) -> dict[str, Any]:
         """Read miss rows and scatter into payload planes.
 
         ``ids`` are packed global row ids (uint64); ``slots`` the target DDR
         slot per id (int32, same length); ``codes``/``scales`` writable
         C-contiguous uint8 planes of shape [capacity, 256] / [capacity, scale_bytes].
+        A known zero-based layer index dispatches directly to its file.
         """
         if not self._h:
             raise SSDEngineError(5, "engine is closed")
@@ -296,16 +198,26 @@ class SSDFillEngine:
             raise SSDInputError(1, "ids/slots must be C-contiguous")
         if len(ids) != len(slots):
             raise SSDInputError(1, f"ids/slots length mismatch: {len(ids)} vs {len(slots)}")
-        self._validate_planes(codes, scales)
-        if len(ids) == 0:
-            return {"rows": 0, "wall_ms": 0.0}
-        wall = ctypes.c_double()
-        rc = self._lib.ssdf_fill(self._h, ids, slots, len(ids),
-                                 codes.ctypes.data, scales.ctypes.data, codes.shape[0],
-                                 ctypes.byref(wall), ctypes.byref(self._e))
-        if rc != 0:
-            raise SSDReadError(rc, self._e.detail.decode(errors="replace"))
+        with self._lock:
+            handle, code_ptr, scale_ptr, capacity = self.reader_target(codes, scales)
+            err = _CError()
+            wall = ctypes.c_double()
+            args = (ids, slots, len(ids), code_ptr, scale_ptr, capacity, ctypes.byref(wall), ctypes.byref(err))
+            if layer is None:
+                rc = self._lib.ssdf_fill(handle, *args)
+            else:
+                rc = self._lib.ssdf_fill_layer(handle, operator.index(layer), *args)
+        if rc:
+            raise SSDReadError(rc, err.detail.decode(errors="replace"))
         return {"rows": len(ids), "wall_ms": wall.value}
+
+    def reader_target(self, codes, scales) -> tuple[int, int, int, int]:
+        """Borrow the reader and destination addresses until the owner's reader thread joins."""
+        with self._lock:
+            if not self._h:
+                raise SSDEngineError(5, "engine is closed")
+            self._validate_planes(codes, scales)
+            return self._h, codes.ctypes.data, scales.ctypes.data, codes.shape[0]
 
     def _validate_planes(self, codes, scales):
         if (codes.ndim != 2 or codes.dtype != np.uint8 or codes.shape[1] != 256
@@ -317,30 +229,14 @@ class SSDFillEngine:
         if codes.shape[0] != scales.shape[0]:
             raise SSDInputError(1, f"plane capacity mismatch: {codes.shape[0]} vs {scales.shape[0]}")
 
-    def read_extents(self, extents, scatters, codes, scales) -> dict[str, Any]:
-        """Prefill merged reads: one aligned read per extent, scatter rows."""
-        if not self._h:
-            raise SSDEngineError(5, "engine is closed")
-        self._validate_planes(codes, scales)
-        n_ext, n_sct = len(extents), len(scatters)
-        if n_ext == 0:
-            return {"extents": 0, "rows": 0, "wall_ms": 0.0}
-        wall = ctypes.c_double()
-        rc = self._lib.ssdf_read_extents(self._h, extents, n_ext, scatters, n_sct,
-                                         codes.ctypes.data, scales.ctypes.data,
-                                         codes.shape[0], ctypes.byref(wall),
-                                         ctypes.byref(self._e))
-        if rc != 0:
-            raise SSDReadError(rc, self._e.detail.decode(errors="replace"))
-        return {"extents": n_ext, "rows": n_sct, "wall_ms": wall.value}
-
     def stats(self) -> dict[str, Any]:
-        if not self._h:
-            return {}
-        out = np.zeros(10, np.int64)
-        ms = np.zeros(2, np.float64)
-        self._lib.ssdf_stats(self._h, out, 10)
-        self._lib.ssdf_stats_ms(self._h, ms, 2)
+        with self._lock:
+            if not self._h:
+                return {}
+            out = np.zeros(10, np.int64)
+            ms = np.zeros(2, np.float64)
+            self._lib.ssdf_stats(self._h, out, 10)
+            self._lib.ssdf_stats_ms(self._h, ms, 2)
         names = ("rows", "ge_calls", "ge_events", "fails", "stale_events",
                  "partial_submits", "eagain", "eintr", "poisoned", "rsv")
         d: dict[str, Any] = dict(zip(names, (int(v) for v in out)))
@@ -349,10 +245,11 @@ class SSDFillEngine:
         return d
 
     def close(self) -> None:
-        h = getattr(self, "_h", None)
-        if h:
-            self._lib.ssdf_close(h)
-            self._h = None
+        with self._lock:
+            h = getattr(self, "_h", None)
+            if h:
+                self._lib.ssdf_close(h)
+                self._h = None
 
     def __enter__(self) -> SSDFillEngine:
         return self

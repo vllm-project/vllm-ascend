@@ -112,9 +112,12 @@ def init_ascend_model_parallel(
     # so Ascend can create it with DP x PCP ranks. With PCP == 1, shared PLE
     # tables need a DP group connecting replicas of the same TP shard; create
     # it only if upstream left it unset, otherwise reuse the existing group.
+    ssd_config = getattr(get_ascend_config(), "engram_ssd", None)
+    shared_ssd = getattr(ssd_config, "enabled", False) is True
     if engram_config is not None and (
         global_pcp_size > 1
-        or (engram_config.dp_shared_memory and global_dp_size > 1 and vllm_parallel_state.get_engram_dp_group() is None)
+        or ((engram_config.dp_shared_memory or shared_ssd) and global_dp_size > 1
+            and vllm_parallel_state.get_engram_dp_group() is None)
     ):
         # PCP > 1 requires the deferred group to be unset; PCP == 1 checks
         # this in the condition above. Upstream owns its getter and teardown.
@@ -127,7 +130,7 @@ def init_ascend_model_parallel(
         )
         if engram_size > 1:
             group_ranks = all_ranks.permute(0, 2, 4, 1, 3).reshape(-1, engram_size).unbind(0)
-            shared = engram_config.dp_shared_memory
+            shared = engram_config.dp_shared_memory or shared_ssd
             vllm_parallel_state._ENGRAM_DP = init_model_parallel_group(
                 [ranks.tolist() for ranks in group_ranks],
                 get_world_group().local_rank,

@@ -11,7 +11,9 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+import vllm_ascend.ops  # noqa: F401  # Register ops before Engram imports device_op.
 from vllm_ascend.models.deepseek_v41.engram import npu
+from vllm_ascend.models.deepseek_v41.engram.ssd import planes
 
 
 @pytest.fixture
@@ -189,7 +191,7 @@ def test_failed_initialization_unlinks_shared_name(shared_buffer_factory, monkey
         lib.aclrtHostGetDevicePointer.side_effect = lambda *args: 1
     else:
         monkeypatch.setattr(
-            npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(1, "peer failed")
+            torch.distributed, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(1, "peer failed")
         )
     failed_rank = 3 if failure == "peer" else 1
     with pytest.raises(RuntimeError, match=f"initialization failed: rank {failed_rank}:"):
@@ -218,3 +220,34 @@ def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory):
     owner.close()
     assert owner.shm is None and not owner.pointer.value
     assert lib.aclrtHostUnregister.call_count == 2
+
+
+def test_ssd_plane_keeps_aligned_mapping_after_failed_cleanup(shared_buffer_factory):
+    _, lib, names, real_shm = shared_buffer_factory
+    lib.aclrtHostGetDevicePointer.side_effect = lambda *args: 1
+    lib.aclrtHostUnregister.return_value = 1
+    with pytest.raises(npu.HostUvaBufferCleanupError) as caught:
+        planes.SSDPlanes(9, "cpu")
+    owner = caught.value.host_buffer
+    assert owner.pointer.value % (64 * 1024) == 0
+    with pytest.raises(FileNotFoundError):
+        real_shm(name=names[0])
+    lib.aclrtHostUnregister.return_value = 0
+    owner.close()
+    owner.close()
+    assert owner.shm is None and lib.aclrtHostUnregister.call_count == 2
+
+
+@pytest.mark.parametrize("collective", ["broadcast_object_list", "all_gather_object"])
+def test_failed_collective_releases_backing_and_registration(shared_buffer_factory, monkeypatch, collective):
+    construct, lib, names, real_shm = shared_buffer_factory
+
+    def disconnected(*args, **kwargs):
+        raise RuntimeError("peer disconnected")
+
+    monkeypatch.setattr(torch.distributed, collective, disconnected)
+    with pytest.raises(RuntimeError, match="peer disconnected"):
+        construct()
+    with pytest.raises(FileNotFoundError):
+        real_shm(name=names[0])
+    assert lib.aclrtHostUnregister.call_count == int(collective == "all_gather_object")

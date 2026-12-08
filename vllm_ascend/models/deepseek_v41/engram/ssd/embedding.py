@@ -14,7 +14,7 @@
 """Consumer view over the SSD-backed engram tables.
 
 The embedding owns no weights: rows live in the SSD row cache's payload
-planes and are produced per step by :class:`EngramSSDRuntime`. This class
+planes and are produced per step by the shared SSD runtime. This class
 only carries the shard geometry the existing preparation code queries
 (``dim``/``n_hash_cols``/``head_start``/``part_n_hash_cols``/``tp_size``/
 ``dp_size``) so the model, loader and capture checks keep a single shape.
@@ -54,5 +54,5 @@ class AscendSSDEngramEmbedding(nn.Module):
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         raise RuntimeError(
-            "AscendSSDEngramEmbedding produces rows via EngramSSDRuntime.prepare; "
+            "AscendSSDEngramEmbedding produces rows via the shared SSD runtime; "
             "the eager forward path must route through the model's prepare_engram")

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded, ordered SSD activation in engine parents, before engine READY.
+"""Coordinate the start of shared SSD lookups after engine warmup.
 
 This uses the engine-parent CPU group, never the worker's per-step group.
 A failed activation is fatal to startup; the process group is not reused.
 """
 
+import threading
 from datetime import timedelta
 from time import monotonic
 
@@ -13,6 +14,37 @@ import torch.distributed as dist
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+class ProtocolEpoch:
+    """Process-local epoch, activated by the ordered engine startup RPC.
+
+    One worker owns one epoch shared by all Engram layers. Worker construction
+    resets it before warmup; engine parents activate it only after every DP
+    engine has finished warmup. Inference never performs filesystem I/O here.
+    """
+
+    _value = 0
+    _lock = threading.Lock()
+
+    @classmethod
+    def reset(cls) -> None:
+        """Start a fresh worker lifetime, before model loading/capture."""
+        with cls._lock:
+            cls._value = 0
+
+    @classmethod
+    def activate(cls, epoch: int = 1) -> int:
+        if type(epoch) is not int or epoch < 1:
+            raise ValueError("epoch must be an integer >= 1")
+        with cls._lock:
+            cls._value = max(cls._value, epoch)
+            return cls._value
+
+    @classmethod
+    def current(cls) -> int:
+        with cls._lock:
+            return cls._value
 
 
 def activate_workers(model_executor, *, dp_group, worker_count: int, timeout_s: float) -> None:
@@ -58,7 +90,7 @@ def activate_workers(model_executor, *, dp_group, worker_count: int, timeout_s: 
 
 
 def activate_engine_protocol(engine) -> None:
-    """Post-warmup hook; feature-off and unshared DP=1 take no collectives."""
+    """Activate after warmup when more than one DP or PCP peer participates."""
     from vllm_ascend.ascend_config import get_ascend_config
 
     config = get_ascend_config().engram_ssd
