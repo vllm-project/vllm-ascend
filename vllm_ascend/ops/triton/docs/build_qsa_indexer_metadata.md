@@ -3,8 +3,9 @@
 ## Description
 
 The Qwen4Exp Ascend indexer builder prepares token coordinates and cache write
-slots in persistent buffers. MRV2 pairs raw and compressed owners with the same
-query and sequence-length views and live extent. One program handles 128 token
+slots in persistent buffers. The QSA builders share a batch for one MRV2 metadata build and pair raw and
+compressed owners with the same query and sequence-length views and live extent.
+MRV2 finalizes registered work before preparing inputs that read these buffers. One program handles 128 token
 rows. Each lane searches device query boundaries for its request and computes
 the logical position as `seq_len + (row - query_end)`. The two owners receive
 the same coordinates in their respective buffers to retain stable addresses.

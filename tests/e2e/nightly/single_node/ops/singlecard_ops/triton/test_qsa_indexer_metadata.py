@@ -6,6 +6,7 @@ import pytest
 import torch
 from vllm.models.qwen4_exp.common.qsa_indexer import _build_qsa_metadata_torch
 
+from vllm_ascend.attention.utils import StepMetadataFinalizers
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAStateMetadataBuilder, QSAIndexerBackend
 from vllm_ascend.ops.triton.qwen4_exp import qsa_indexer_metadata as op
 
@@ -51,7 +52,7 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
     common_slots[::7] = -1
     tables = torch.arange(seq.numel() * 8, dtype=torch.int32).view(-1, 8)
     tables[1, 2] = -1
-    batch = op.QSAIndexerMetadataBatch()
+    finalizers = StepMetadataFinalizers()
     tensors = SimpleNamespace(
         num_actual_tokens=rows,
         num_reqs=seq.numel(),
@@ -61,7 +62,7 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
         query_start_loc_cpu=starts,
         seq_lens=seq.to("npu"),
         slot_mapping=common_slots.to("npu"),
-        qsa_indexer_metadata_batch=batch,
+        step_finalizers=finalizers,
         _token_to_req_indices_cache=None,
     )
     results = []
@@ -95,7 +96,7 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
         )
         results.append((builder, actual, expected))
     with patch.object(op, "build_qsa_indexer_metadata", wraps=op.build_qsa_indexer_metadata) as launch:
-        batch.flush()
+        finalizers.finalize()
         assert launch.call_count == int(rows > 0)
     for builder, actual, expected in results:
         for got, want in zip(
@@ -121,6 +122,6 @@ def test_separate_local_and_global_layouts():
     batch.add(local, 4, raw)
     batch.add(global_view, 4, compressed)
     with patch.object(op, "build_qsa_indexer_metadata") as launch:
-        batch.flush()
-        batch.flush()
+        batch.finalize()
+        batch.finalize()
     assert launch.call_args_list == [call(local, 4, raw, None), call(global_view, 4, None, compressed)]

@@ -56,6 +56,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import (
     QSAIndexerCacheOutput,
+    QSAIndexerMetadataBatch,
     build_qsa_indexer_metadata,
 )
 
@@ -918,7 +919,8 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
         )
         if rows:
             num_mapped_tokens = int(common.query_start_loc_cpu[-1])
-            batch = getattr(common, "qsa_indexer_metadata_batch", None)
+            finalizers = getattr(common, "step_finalizers", None)
+            batch = finalizers.get_or_create(QSAIndexerMetadataBatch) if finalizers is not None else None
             if batch is not None:
                 batch.add(common, num_mapped_tokens, output)
             else:

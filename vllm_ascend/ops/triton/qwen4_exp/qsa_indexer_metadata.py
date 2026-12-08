@@ -212,7 +212,7 @@ class QSAIndexerMetadataBatch:
         outputs = layout.raw if output.ring_size else layout.compressed
         outputs.append(output)
 
-    def flush(self) -> None:
+    def finalize(self) -> None:
         for layout in self._layouts.values():
             for raw, compressed in zip_longest(layout.raw, layout.compressed):
                 build_qsa_indexer_metadata(layout.common, layout.num_mapped_tokens, raw, compressed)

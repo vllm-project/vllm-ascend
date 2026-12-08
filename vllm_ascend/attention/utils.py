@@ -5,7 +5,7 @@ from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
 from math import prod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 import numpy as np
 import torch
@@ -46,7 +46,6 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
-    from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import QSAIndexerMetadataBatch
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
@@ -418,6 +417,34 @@ def uses_pcp_sharded_layout(common_attn_metadata: "AscendCommonAttentionMetadata
     return True
 
 
+class MetadataFinalizer(Protocol):
+    def finalize(self) -> None: ...
+
+
+_FinalizerT = TypeVar("_FinalizerT", bound=MetadataFinalizer)
+
+
+class StepMetadataFinalizers:
+    """Share deferred work across groups for one build_attn_metadata call."""
+
+    def __init__(self) -> None:
+        self._pending: dict[type[MetadataFinalizer], MetadataFinalizer] | None = {}
+
+    def get_or_create(self, cls: type[_FinalizerT]) -> _FinalizerT | None:
+        # A caller may reuse common metadata after its runner step has ended.
+        if self._pending is None:
+            return None
+        if cls not in self._pending:
+            self._pending[cls] = cls()
+        return cast(_FinalizerT, self._pending[cls])
+
+    def finalize(self) -> None:
+        pending, self._pending = self._pending, None
+        if pending:
+            for task in pending.values():
+                task.finalize()
+
+
 @dataclass
 class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     """
@@ -492,7 +519,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
-    qsa_indexer_metadata_batch: "QSAIndexerMetadataBatch | None" = None
+    step_finalizers: StepMetadataFinalizers | None = None
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
