@@ -129,7 +129,10 @@ def _leg(use_pool: bool, case_name: str):
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_qwen36_27b_w8a8c8_tp2_memcache_pool_ab_a5() -> None:
-    ensure_memcache_transfer("device_urma", MEMCACHE_PROBE_RANKS)
+    # This case only exists for the memcache backend, so a host that cannot pin
+    # memory (memlock cap) skips it instead of failing the curated A5 suite.
+    if not ensure_memcache_transfer("device_urma", MEMCACHE_PROBE_RANKS, optional=True):
+        pytest.skip("memcache data plane unavailable on this pod; qwen3.6 A/B needs it")
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
