@@ -201,6 +201,10 @@ a3:
       - name: test_qwen3_grid_exceed_65536
         os: linux-aarch64-a3-800t-2
         tests: tests/SIT/cases/features/test_qwen3_grid_exceed_65536.py
+      - name: DS-V4-Flash-W8A8-A3-Mooncake
+        os: linux-aarch64-a3-800t-16
+        config_file_path: DS-V4-Flash-W8A8-A3-Mooncake.yaml
+        config_base_path: tests/SIT/cases/features/kv_pool
 310p:
   single_node:
     test_config:
