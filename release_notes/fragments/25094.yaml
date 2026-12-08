@@ -1,0 +1,4 @@
+pr: 25094
+entries:
+  - category: feature
+    text: AscendStore now supports prefix hits within a KV cache page with Memcache and Mooncake layerwise pooling. Enable prefix caching and set --prefix-match-unit to use this mode with resident KV caches.
