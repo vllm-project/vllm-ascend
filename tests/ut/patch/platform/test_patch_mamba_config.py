@@ -31,7 +31,7 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _using_kv_store,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 
 def _model_config(**text_config):
@@ -346,6 +346,30 @@ def test_kv_store_aligns_mamba_cache_for_prefix_caching():
     else:
         assert config.cache_config.enable_prefix_caching
     assert config.cache_config.mamba_block_size == config.cache_config.block_size
+
+
+def test_store_aligns_blocks_without_enabling_hbm_prefix_cache():
+    config = _config(connector=SimpleNamespace(kv_connector="AscendStoreConnector"))
+    _run(config)
+    with patch.object(Platform, "update_block_size_for_backend"):
+        NPUPlatform.update_block_size_for_backend(config)
+    assert get_mamba_cache_mode(config) == "align"
+    assert config.cache_config.mamba_block_size == config.cache_config.block_size
+    assert config.cache_config.enable_prefix_caching is False
+
+
+@pytest.mark.parametrize("block_size,expected", [(None, 128), (4096, 128), (256, 256), (192, None)])
+def test_store_backend_alignment_preserves_valid_explicit_mamba_blocks(block_size, expected):
+    config = _config(connector=SimpleNamespace(kv_connector="AscendStoreConnector"), mamba_cache_mode="align")
+    config.cache_config.mamba_block_size = block_size
+    with patch.object(Platform, "update_block_size_for_backend"):
+        if expected is None:
+            with pytest.raises(AssertionError, match="multiple of block_size"):
+                NPUPlatform.update_block_size_for_backend(config)
+        else:
+            NPUPlatform.update_block_size_for_backend(config)
+            assert config.cache_config.mamba_block_size == expected
+    assert config.cache_config.enable_prefix_caching is False
 
 
 def test_disabled_hybrid_manager_does_not_force_align_mode():

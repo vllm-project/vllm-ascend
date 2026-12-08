@@ -76,7 +76,7 @@ class MambaAlignWorker:
 
     def install_align_probe(self):
         runner = self.model_runner
-        assert get_mamba_cache_mode(runner.cache_config) == "align"
+        assert get_mamba_cache_mode(runner.vllm_config) == "align"
         if runner.is_last_pp_rank:
             return None
         state = runner.model_state

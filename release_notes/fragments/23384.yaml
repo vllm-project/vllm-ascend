@@ -4,3 +4,5 @@ entries:
     text: GLM-5.3-Flash now supports decode context parallelism for sparse attention with a KPool indexer. Prefill can combine PCP and DCP with Mooncake KV transfer and layerwise MemCache prefix reuse on 950DT.
   - category: bugfix
     text: Fixed startup failures for quantized GLM models using shared-expert multistream overlap with vLLM main.
+  - category: bugfix
+    text: Fixed GLM layerwise MemCache startup and recurrent-state reuse with vLLM main when local HBM prefix caching is disabled.

@@ -192,6 +192,12 @@ def test_deferred_mamba_postprocess_restores_batch_rows(
     plain_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
     runner.model_state = mamba_state_cls() if hybrid else plain_state
     runner.cache_config = SimpleNamespace(mamba_cache_mode=cache_mode, enable_prefix_caching=cache_mode == "align")
+    runner.vllm_config = SimpleNamespace(
+        cache_config=runner.cache_config,
+        kv_transfer_config=None,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=None,
+    )
     runner.speculator = None
     runner.sync_spec_pp_cpu_counts = False
     runner.events = []

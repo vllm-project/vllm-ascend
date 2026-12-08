@@ -116,6 +116,7 @@ from vllm_ascend.utils import (
     calc_split_factor,
     enable_sfa,
     get_kv_cache_tensor_layers,
+    get_mamba_cache_mode,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
     kv_cache_spec_uses_packed_sfa_main_cache,
@@ -254,6 +255,15 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
         if isinstance(spec, MambaSpec):
+            if not vllm_version_is("0.34.0") and get_mamba_cache_mode(vllm_config) == "align":
+                # Manager policy governs aligned state slots; the global HBM
+                # prefix-cache switch still governs local hash-based reuse.
+                layer_config = configs[layer_name]
+                manager = layer_config.manager_config
+                configs[layer_name] = replace(
+                    layer_config,
+                    manager_config=replace(manager, params=replace(manager.params, enable_prefix_caching=True)),
+                )
             # Keep Mamba groups after attention groups. Ascend graph parameter
             # updates rely on this stable backend ordering.
             mamba_specs[layer_name] = spec

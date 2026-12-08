@@ -366,6 +366,8 @@
 #       block size is set to 16 in vLLM which is not supported by Ascend.
 #    How：
 #       Set block size to 128 on npu.
+#       Preserve aligned recurrent-state blocks for AscendStore even when
+#       local HBM prefix caching is off, including main's manager-policy API.
 #    Related PR (if no, explain why):
 #       we'll fix this in vLLM soon.
 #    Future Plan:

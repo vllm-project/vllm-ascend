@@ -57,6 +57,7 @@ from vllm_ascend.utils import (
     FP8_METHOD,
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
+    get_mamba_cache_mode,
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp,
@@ -763,10 +764,9 @@ class NPUPlatform(Platform):
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and vllm_config.kv_transfer_config
         )
         if (
-            vllm_version_is("0.34.0")
-            and not cache_config.enable_prefix_caching
+            not cache_config.enable_prefix_caching
             and using_kv_transfer_with_hybrid
-            and cache_config.mamba_cache_mode == "align"
+            and get_mamba_cache_mode(vllm_config) == "align"
         ):
             if cache_config.mamba_block_size is None or cache_config.mamba_block_size == model_config.max_model_len:
                 cache_config.mamba_block_size = cache_config.block_size

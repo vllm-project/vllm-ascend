@@ -688,10 +688,12 @@ def _make_vllm_config(
             static_forward_context={},
         ),
         speculative_config=speculative_config,
+        kv_transfer_config=None,
         num_speculative_tokens=num_speculative_tokens,
         use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         scheduler_config=SimpleNamespace(
+            disable_hybrid_kv_cache_manager=False,
             max_num_seqs=max_num_seqs,
             max_num_batched_tokens=max_num_batched_tokens,
         ),

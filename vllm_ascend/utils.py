@@ -49,7 +49,7 @@ from vllm_ascend.device.device_config import (  # noqa: F401
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 
 if TYPE_CHECKING:
-    from vllm.config import CacheConfig, SpeculativeConfig, VllmConfig
+    from vllm.config import SpeculativeConfig, VllmConfig
 else:
     VllmConfig = None
 
@@ -848,11 +848,34 @@ def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
     return config.uses_target_hidden_states
 
 
-def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
-    """Expose the legacy mode to Ascend layout consumers."""
+def using_kv_store(vllm_config: VllmConfig) -> bool:
+    """Whether the configured connector stores reusable KV state."""
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None:
+        return False
+    if transfer.kv_connector == "AscendStoreConnector":
+        return True
+    if transfer.kv_connector == "MultiConnector":
+        connectors = (transfer.kv_connector_extra_config or {}).get("connectors") or ()
+        return any(connector.get("kv_connector") == "AscendStoreConnector" for connector in connectors)
+    return False
+
+
+def get_mamba_cache_mode(vllm_config: VllmConfig) -> str:
+    """Derive recurrent-state reuse independently of local HBM prefix caching."""
+    cache_config = vllm_config.cache_config
     if vllm_version_is("0.34.0"):
         return cache_config.mamba_cache_mode
-    return "align" if cache_config.enable_prefix_caching else "none"
+    if cache_config.enable_prefix_caching:
+        return "align"
+    spec_config = vllm_config.speculative_config
+    if (
+        not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        and using_kv_store(vllm_config)
+        and not (spec_config is not None and spec_config.method == "extract_hidden_states")
+    ):
+        return "align"
+    return "none"
 
 
 def get_kv_cache_tensor_layers(kv_cache_tensor) -> list[str]:

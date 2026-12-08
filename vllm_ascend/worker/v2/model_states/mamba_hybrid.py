@@ -47,7 +47,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
-from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
+from vllm_ascend.utils import get_mamba_cache_mode, model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
@@ -133,6 +133,16 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         super().__init__(*args, **kwargs)
         self._xlite_graph_enabled = get_ascend_config().xlite_graph_config.enabled
         if not vllm_version_is("0.34.0"):
+            if not self.prefix_caching and get_mamba_cache_mode(self.vllm_config) == "align":
+                # Upstream initializes these only for local APC. AscendStore
+                # also needs aligned state pre-copies after an external load,
+                # while cache_config.enable_prefix_caching stays disabled.
+                self.prefix_caching = True
+                self._mamba_ctx = None
+                self._mamba_state_copy_funcs = None
+                self._mamba_state_idx_gpu = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=self.device)
+                self._mamba_src_col_gpu = torch.full((self.max_num_reqs,), -1, dtype=torch.int32, device=self.device)
+                self._mamba_src_off_gpu = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=self.device)
             self._mamba_spec: MambaSpec | None = None
             self._mamba_group_ids: list[int] = []
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None

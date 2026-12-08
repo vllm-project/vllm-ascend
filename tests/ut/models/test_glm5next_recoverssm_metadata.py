@@ -122,7 +122,10 @@ def test_context_patch_is_limited_to_enabled_glm(monkeypatch, model_type, enable
 def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none"),
+        kv_transfer_config=None,
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
     )
     builder.use_full_cuda_graph = True
     starts = torch.tensor([0, 6, 12, 18, 24], dtype=torch.int32)
@@ -227,7 +230,10 @@ def test_eager_fallback_keeps_metadata_when_graph_staging_does_not_fit(batch, co
 def test_padding_offsets_stay_on_device_without_host_copy(monkeypatch, actual_reqs):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none"),
+        kv_transfer_config=None,
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
     )
     builder.use_full_cuda_graph = True
     cpu_starts = torch.tensor([0, 1, 5, 11, 17], dtype=torch.int32)

@@ -1228,7 +1228,9 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False, mamba_cache_mode="none"),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=None,
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace()),
         kv_transfer_config=None,
         additional_config={},
