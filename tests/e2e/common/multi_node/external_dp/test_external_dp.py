@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import subprocess
@@ -5,11 +6,15 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
+
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
+    PROXY_BACKEND_MOTOR,
     ExternalDPConfig,
     ExternalDPConfigLoader,
     RankInfo,
@@ -39,6 +44,9 @@ from tests.e2e.common.spec_decode import (
     make_chat_warmup_fn,
     select_acceptance_case,
 )
+from tests.SIT.cases.features.anthropic_api_compatibility.messages_checks import run_messages_checks
+from tests.SIT.cases.features.api_test_client import API_CONNECT_TIMEOUT_SECONDS, API_REQUEST_TIMEOUT_SECONDS
+from tests.SIT.cases.features.openai_api_compatibility.responses_checks import run_responses_checks
 from tools.aisbench import run_aisbench_cases
 from tools.profiling.capture import ProfileSpec, ServeManifest, profile_root
 
@@ -329,7 +337,32 @@ def _run_benchmarks_with_acceptance_window_ext(
         raise errors[0]
 
 
-def test_external_dp() -> None:
+async def _run_api_checks(config: ExternalDPConfig, target: str, log_dir: Path) -> None:
+    checks = {
+        "responses": run_responses_checks,
+        "messages": run_messages_checks,
+    }
+    selected = [name for name in checks if name in config.test_content]
+    if not selected:
+        return
+    timeout = httpx.Timeout(API_REQUEST_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS)
+    failures = []
+    async with httpx.AsyncClient(base_url=target, timeout=timeout, trust_env=False) as client:
+        models = await asyncio.wait_for(client.get("/v1/models"), timeout=API_REQUEST_TIMEOUT_SECONDS)
+        models.raise_for_status()
+        model = models.json()["data"][0]["id"]
+        for name in selected:
+            logger.info("Running /v1/%s checks via %s", name, target)
+            try:
+                await checks[name](client, model, log_dir / name)
+            except (AssertionError, httpx.HTTPError, KeyError, TimeoutError, ValueError) as exc:
+                logger.exception("/v1/%s checks failed; see %s", name, log_dir / name)
+                failures.append(f"/v1/{name}: {type(exc).__name__}: {exc}")
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.asyncio
+async def test_external_dp() -> None:
     config = ExternalDPConfigLoader.from_yaml()
     _install_special_dependencies(config)
     ranks = RankResolver(config).resolve()
@@ -337,6 +370,7 @@ def test_external_dp() -> None:
     log_root = Path(os.environ.get("EXTERNAL_DP_LOG_DIR", str(DEFAULT_LOG_ROOT)))
     max_wait_seconds = int(os.environ.get("EXTERNAL_DP_MAX_WAIT_SECONDS", "9000"))
     is_master = current_node_index == 0
+    use_motor = config.routing.backend == PROXY_BACKEND_MOTOR
     profile_spec = ProfileSpec.from_env()
     if is_master and profile_spec.enabled:
         ServeManifest(tuple(profile_instance_for_rank(rank) for rank in ranks)).write(
@@ -365,11 +399,17 @@ def test_external_dp() -> None:
                 log_root=log_root,
                 extra_envs=kv_pool_manager.server_envs,
             ),
-            proxy_launcher,
+            ExitStack() as proxy_stack,
         ):
+            if not use_motor:
+                proxy_stack.enter_context(proxy_launcher)
             if is_master:
                 wait_ranks_ready(ranks, timeout=max_wait_seconds)
+                if use_motor:
+                    proxy_stack.enter_context(proxy_launcher)
                 proxy_launcher.wait_ready()
+                target = f"http://{config.routing.proxy_host}:{config.routing.proxy_port}"
+                await _run_api_checks(config, target, log_root / f"node-{current_node_index}" / "api")
 
                 all_commands = build_all_server_commands(config, ranks)
                 first_server_cmd = _get_first_server_cmd(config, ranks, all_commands)
@@ -379,13 +419,13 @@ def test_external_dp() -> None:
                     logger.info("Running chat_completion tests")
                     _run_chat_completion_ext(config, completion_server, tokenize_server, first_server_cmd)
 
-                target = f"http://{config.routing.proxy_host}:{config.routing.proxy_port}"
-                logger.info(
-                    "Running AISBench cases: model=%s target=%s cases=[%s]",
-                    config.model,
-                    target,
-                    _format_benchmark_cases(config),
-                )
+                if config.benchmark_cases:
+                    logger.info(
+                        "Running AISBench cases: model=%s target=%s cases=[%s]",
+                        config.model,
+                        target,
+                        _format_benchmark_cases(config),
+                    )
                 if "spec_decode_acceptance" in config.test_content:
                     _run_benchmarks_with_acceptance_window_ext(
                         config=config,
@@ -394,7 +434,7 @@ def test_external_dp() -> None:
                         completion_server=completion_server,
                         metrics_servers=metrics_servers,
                     )
-                else:
+                elif config.benchmark_cases:
                     results = _run_aisbench_group_ext(config, config.benchmark_cases, "Running AISBench")
                     logger.info("AISBench completed: results=%d", len(results or []))
                     write_benchmark_results_json(
