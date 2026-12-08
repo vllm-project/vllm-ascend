@@ -10,9 +10,8 @@ full-MLA group, the C128 group, and every SWA sub-group place their layers
 into physical tuple slots that are shared across page-size buckets, with
 MTP/draft layers occupying trailing slots of their own.
 
-Ascend selects ``AscendKVCacheConfigBuilder`` on both the vLLM main pin and
-v0.33.0. The builder uses this layout for grouping and pool accounting.
-The builder uses the same layout for pool sizing and tensor descriptors.
+``AscendKVCacheConfigBuilder`` uses this layout for pool sizing and tensor
+descriptors on both supported vLLM pins.
 
 This module intentionally does not touch Kimi-K3's cache planning: Kimi-K3
 uses its own mixed-group layout (``vllm_ascend.models.kimi_k3``) and never
