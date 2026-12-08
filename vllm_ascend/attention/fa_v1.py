@@ -18,7 +18,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes, uses_pcp_sharded_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
@@ -125,7 +125,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         num_reqs = common_attn_metadata.num_reqs
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         seq_lens = common_attn_metadata.seq_lens[:num_reqs]
-        return self.metadata_cls(
+        metadata = self.metadata_cls(
             num_actual_tokens=num_tokens,
             num_decode_tokens=num_tokens,
             num_decodes=num_reqs,
@@ -141,9 +141,19 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             model_runner_type=self.model_config.runner_type,
             flash_attn_mask=self.attn_mask_builder.get_splitfuse_attn_mask(),
         )
+        if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp):
+            metadata.num_decodes, metadata.num_prefills, metadata.num_decode_tokens, _ = (
+                self._split_decodes_and_prefills(common_attn_metadata)
+            )
+            self._finalize_pcp_metadata(metadata, common_attn_metadata.slot_mapping)
+        return metadata
 
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
     @classmethod
     def get_runtime_shapes(
         cls,

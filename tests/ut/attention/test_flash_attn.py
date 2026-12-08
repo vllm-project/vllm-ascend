@@ -39,7 +39,9 @@ def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE):
             compilation_config=SimpleNamespace(cudagraph_mode=graph_mode),
             scheduler_config=SimpleNamespace(max_num_seqs=4),
         )
-        return AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
+        builder = AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
+        builder.use_pcp = False
+        return builder
 
 
 @pytest.mark.parametrize("head_size,padding", [(128, None), (256, None), (192, None), (192, 64), (192, 1048576)])
@@ -370,7 +372,6 @@ def test_other_target_architectures_retain_legacy_backend(select_flash_attn, dfl
     [
         ("use_mla", True),
         ("use_sparse", True),
-        ("use_pcp", True),
         ("use_dcp", True),
         ("use_compress", True),
         ("use_mm_prefix", True),
@@ -479,6 +480,14 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
     assert ops.flash_attn_metadata.call_count == (0 if for_capture else 1)
     assert result.block_tables.shape == (2, 2)
     assert result.slot_mapping.shape == (12,)
+    builder.use_pcp, builder.pcp_size = True, 2
+    common.pcp_context = object()
+    builder._split_decodes_and_prefills = Mock(return_value=(1, 1, 6, 6))
+    pcp = builder.build_for_cudagraph_capture(common) if for_capture else builder.build(0, common)
+    assert pcp.slot_mapping is common.slot_mapping
+    assert pcp.pcp_local_num_input_tokens == 12
+    assert pcp.uses_pcp_sharded_layout and pcp.num_decode_tokens == 6
+    assert pcp.seq_lens_gpu.data_ptr() == common.seq_lens.data_ptr()
     torch.testing.assert_close(result.seq_lens_gpu, common.seq_lens[:2])
     torch.testing.assert_close(result.query_start_loc_gpu, common.query_start_loc[:3])
     assert result.seq_lens_gpu.data_ptr() == common.seq_lens.data_ptr()
@@ -611,3 +620,13 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
         assert layer_config is not config
         assert layer_config.cache_config is not config.cache_config
         assert layer_config.cache_config.skip_page_size_padded is None
+
+
+def test_flash_attn_pcp_selection(select_flash_attn, dflash2_config):
+    select, _ = select_flash_attn
+    dflash2_config.parallel_config.prefill_context_parallel_size = 2
+    selector = AttentionSelectorConfig(
+        head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", use_pcp=True
+    )
+    assert select(dflash2_config, selector)
+    assert AscendFlashAttentionBackend.supports_pcp()
