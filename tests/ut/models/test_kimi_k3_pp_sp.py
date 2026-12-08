@@ -195,6 +195,10 @@ class BaseDecoder(nn.Module):
         return self.mlp(hidden_states), residual
 
 
+class KDAAttention(nn.Module):
+    pass
+
+
 class Collectives:
     """Blocking TP collectives with distinct rank data, also for empty shards."""
 
@@ -240,7 +244,7 @@ def runtime(monkeypatch):
         "BaseModel": BaseModel,
         "BaseDecoder": BaseDecoder,
         "BaseMLP": BaseMLP,
-        "AscendKimiK3DeltaAttention": type("KDAAttention", (nn.Module,), {}),
+        "AscendKimiK3DeltaAttention": KDAAttention,
         "bisect_left": bisect_left,
         "model_parallel_is_initialized": lambda: True,
         "IntermediateTensors": IntermediateTensors,
@@ -376,7 +380,7 @@ def test_kda_pads_projection_before_reduce_scatter(runtime, num_tokens, num_pad_
     expected = torch.nn.functional.pad(projection, (0, 0, 0, num_pad_rows))
     calls = []
 
-    class Attention(namespace["AscendKimiK3DeltaAttention"]):
+    class Attention(KDAAttention):
         def forward(self, *, hidden_states, positions):
             assert hidden_states.shape[0] == positions.shape[0] == num_tokens
             return projection
