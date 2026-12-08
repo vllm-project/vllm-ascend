@@ -17,6 +17,7 @@ int64_t scheduleCols(int64_t requests)
     return std::max<int64_t>(16384, 16 + requests * 3 * 64 * 16);
 }
 
+template <bool GroupRequests>
 void buildFastMetaOut(
     const Tensor& lengths,
     const Tensor& cu,
@@ -50,24 +51,27 @@ void buildFastMetaOut(
     auto stream = c10_npu::getCurrentNPUStream();
 
     const uint32_t reqU = static_cast<uint32_t>(requests);
+    // A zero section count asks the device to group the live request prefix.
+    const uint32_t sections = GroupRequests ? 0U : reqU;
     const uint32_t headsU = static_cast<uint32_t>(heads);
     const uint32_t coresU = static_cast<uint32_t>(cores);
     const uint32_t colsU = static_cast<uint32_t>(scheduleCols(lengths.numel()));
 
     at_npu::native::OpCommand::RunOpApiV2(
         "QmlaFastMeta",
-        [stream, lenKeep, cuKeep, usedKeep, schedKeep, reqU, headsU, coresU, colsU]() -> int {
+        [stream, lenKeep, cuKeep, usedKeep, schedKeep, reqU, headsU, coresU, colsU, sections]() -> int {
             launch_qmla_fast_meta(
                 stream.stream(false),
                 static_cast<uint8_t*>(lenKeep.data_ptr()),
                 static_cast<uint8_t*>(cuKeep.data_ptr()),
                 usedKeep.defined() ? static_cast<uint8_t*>(usedKeep.data_ptr()) : nullptr,
                 static_cast<uint8_t*>(schedKeep.data_ptr()),
-                reqU, headsU, coresU, colsU);
+                reqU, headsU, coresU, colsU, sections);
             return 0;
         });
 }
 
+template <bool GroupRequests>
 Tensor buildFastMeta(
     const Tensor& lengths,
     const Tensor& cu,
@@ -75,7 +79,7 @@ Tensor buildFastMeta(
     int64_t heads)
 {
     Tensor out = at::empty({2, scheduleCols(lengths.numel())}, lengths.options().dtype(at::kInt));
-    buildFastMetaOut(lengths, cu, used, heads, out);
+    buildFastMetaOut<GroupRequests>(lengths, cu, used, heads, out);
     return out;
 }
 
@@ -96,19 +100,25 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, m) {
     m.def("qmla_fast_meta(Tensor lengths, Tensor cu, Tensor? used, int heads) -> Tensor");
     m.def("qmla_fast_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, *, Tensor(a!) out) -> ()");
     m.def("dcp_fast_flash_mla_meta(Tensor lengths, Tensor cu, Tensor? used, int heads) -> Tensor");
+    m.def("dcp_grouped_fast_flash_mla_meta(Tensor lengths, Tensor cu, Tensor? used, int heads) -> Tensor");
     m.def("dcp_fast_flash_mla_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, *, Tensor(a!) out) -> ()");
+    m.def("dcp_grouped_fast_flash_mla_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, *, Tensor(a!) out) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, PrivateUse1, m) {
-    m.impl("qmla_fast_meta", &buildFastMeta);
-    m.impl("qmla_fast_meta.out", &buildFastMetaOut);
-    m.impl("dcp_fast_flash_mla_meta", &buildFastMeta);
-    m.impl("dcp_fast_flash_mla_meta.out", &buildFastMetaOut);
+    m.impl("qmla_fast_meta", &buildFastMeta<false>);
+    m.impl("qmla_fast_meta.out", &buildFastMetaOut<false>);
+    m.impl("dcp_fast_flash_mla_meta", &buildFastMeta<false>);
+    m.impl("dcp_grouped_fast_flash_mla_meta", &buildFastMeta<true>);
+    m.impl("dcp_fast_flash_mla_meta.out", &buildFastMetaOut<false>);
+    m.impl("dcp_grouped_fast_flash_mla_meta.out", &buildFastMetaOut<true>);
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, Meta, m) {
     m.impl("qmla_fast_meta", &inferSchedule);
     m.impl("qmla_fast_meta.out", &inferScheduleOut);
     m.impl("dcp_fast_flash_mla_meta", &inferSchedule);
+    m.impl("dcp_grouped_fast_flash_mla_meta", &inferSchedule);
     m.impl("dcp_fast_flash_mla_meta.out", &inferScheduleOut);
+    m.impl("dcp_grouped_fast_flash_mla_meta.out", &inferScheduleOut);
 }

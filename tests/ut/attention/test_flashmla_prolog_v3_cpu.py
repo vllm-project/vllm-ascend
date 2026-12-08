@@ -571,7 +571,32 @@ def test_quant_flashmla_prefill_reads_strided_nz_pages(num_tokens):
         (12, True, True, None, True),
         (12, False, True, None, False),
         (96, False, False, None, False),
-        (12, True, True, object(), False),
+        (
+            12,
+            True,
+            True,
+            SimpleNamespace(kv_connector="Other", kv_connector_extra_config={"draft_kv_cache_layout": "PA_NZ"}),
+            False,
+        ),
+        (12, True, True, SimpleNamespace(kv_connector="MooncakeConnectorV2", kv_connector_extra_config={}), False),
+        (
+            12,
+            False,
+            True,
+            SimpleNamespace(
+                kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"draft_kv_cache_layout": "PA_NZ"}
+            ),
+            True,
+        ),
+        (
+            12,
+            True,
+            True,
+            SimpleNamespace(
+                kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"draft_kv_cache_layout": "PA_NZ"}
+            ),
+            True,
+        ),
     ],
 )
 def test_quant_flashmla_page_allocation_is_opt_in(heads, dcp, draft, transfer, expected_nz):
