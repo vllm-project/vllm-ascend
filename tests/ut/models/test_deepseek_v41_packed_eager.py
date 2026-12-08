@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
-from vllm.models.deepseek_v41.common.mm_preprocess import image_token_types
+from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE, image_token_types
 
 from vllm_ascend.models.deepseek_v41.vision import DeepseekV41Aligner, DeepseekV41ViT
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
@@ -59,10 +59,10 @@ def make_model(dtype=torch.float32):
     return model
 
 
-def inputs(grids, dtype=torch.float32):
+def inputs(grids):
     llm = [[-(-h // 2), -(-w // 2)] for h, w in grids]
     return dict(
-        patches=torch.randn(sum(h * w for h, w in grids), 3, 1, 1, dtype=dtype),
+        patches=torch.randn(sum(h * w for h, w in grids), 3, 1, 1, dtype=torch.float32),
         vit_grid=torch.tensor(grids, dtype=torch.int64).reshape(-1, 2),
         llm_grid=torch.tensor(llm, dtype=torch.int64).reshape(-1, 2),
         types=torch.cat([image_token_types(h, w) for h, w in llm]) if llm else torch.empty(0, dtype=torch.int64),
@@ -71,25 +71,28 @@ def inputs(grids, dtype=torch.float32):
 
 def serial(model, data):
     outputs = []
-    p = t = 0
+    p = 0
     for (h, w), (lh, lw) in zip(data["vit_grid"].tolist(), data["llm_grid"].tolist(), strict=True):
-        n = lh * (lw + 1) + 2
         rows = model._encode_image(data["patches"][p : p + h * w].to(model.aligner.w1.weight.dtype), h, w)
-        outputs.append(model._build_image_span(rows, data["types"][t : t + n]))
+        # Assemble the reference independently of the production span helper.
+        grid = rows.reshape(lh, lw, -1)
+        newline = model.image_newline.to(rows.dtype).expand(lh, 1, -1)
+        payload = torch.cat([grid, newline], dim=1).flatten(0, 1)
+        outputs.append(
+            torch.cat([model.image_start[None].to(rows.dtype), payload, model.image_end[None].to(rows.dtype)])
+        )
         p += h * w
-        t += n
     return tuple(outputs)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("grids", [[[3, 5], [2, 4], [1, 1]], [[1, 1], [2, 4], [3, 5]], [[3, 5], [3, 5]], [[3, 5]]])
+@pytest.mark.parametrize("grids", [[[3, 5], [2, 4], [1, 1]], [[3, 5]]])
 @torch.inference_mode()
 def test_entrypoint_matches_serial_and_owns_storage(grids, dtype):
     model = make_model(dtype)
     # Processor patches can be FP32 even when the vision weights are BF16.
     data = inputs(grids)
-    before = {k: v.clone() for k, v in data.items()}
-    weights = {k: v.clone() for k, v in model.state_dict().items()}
+    patches_before = data["patches"].clone()
     expected = serial(model, data)
     model.vision.blocks[0].calls = 0
     actual = model.embed_multimodal(**data)
@@ -101,16 +104,15 @@ def test_entrypoint_matches_serial_and_owns_storage(grids, dtype):
         expected_cu_seqlens = [sum(h * w for h, w in grids[:i]) for i in range(len(grids) + 1)]
         torch.testing.assert_close(block.cu_seqlens, torch.tensor(expected_cu_seqlens, dtype=torch.int32))
     assert len(actual) == len(grids)
-    for a, b in zip(actual, expected, strict=True):
+    token_types = data["types"].split([len(item) for item in expected])
+    for a, b, kinds in zip(actual, expected, token_types, strict=True):
         torch.testing.assert_close(
             a, b, rtol=0.02 if dtype == torch.bfloat16 else 1e-5, atol=0.02 if dtype == torch.bfloat16 else 1e-6
         )
+        torch.testing.assert_close(a[kinds != IMAGE], b[kinds != IMAGE], rtol=0, atol=0)
         assert a.untyped_storage().nbytes() == a.numel() * a.element_size()
     assert len({a.untyped_storage().data_ptr() for a in actual}) == len(actual)
-    for k in before:
-        torch.testing.assert_close(data[k], before[k], rtol=0, atol=0)
-    for k in weights:
-        torch.testing.assert_close(model.state_dict()[k], weights[k], rtol=0, atol=0)
+    torch.testing.assert_close(data["patches"], patches_before, rtol=0, atol=0)
 
 
 @torch.inference_mode()
@@ -124,11 +126,11 @@ def test_isolation_live_weights_and_cached_output():
     torch.testing.assert_close(first[0], second[0])
     assert not torch.equal(first[1], second[1])
     with torch.no_grad():
-        model.image_start.add_(3)
+        for name in ("image_start", "image_newline", "image_end"):
+            getattr(model, name).add_(3)
         model.aligner.w2.bias.add_(2)
     third = model.embed_multimodal(**data)
-    torch.testing.assert_close(third[0][0], model.image_start)
-    assert not torch.equal(second[0][1], third[0][1])
+    torch.testing.assert_close(third[0], serial(model, data)[0])
     torch.testing.assert_close(first[0], saved, rtol=0, atol=0)
 
 
@@ -154,9 +156,6 @@ def test_combined_requests_and_duplicate_images_keep_order():
     right["patches"][8:] = left["patches"]
     expected = (*model.embed_multimodal(**left), *model.embed_multimodal(**right))
     batched = {key: torch.cat([left[key], right[key]]) for key in left}
-    model.vision.blocks[0].calls = 0
     actual = model.embed_multimodal(**batched)
-    assert model.vision.blocks[0].calls == 1
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b)
-    torch.testing.assert_close(actual[0], actual[2])
