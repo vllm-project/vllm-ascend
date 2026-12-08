@@ -1176,12 +1176,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         **kwargs: Any,
     ) -> None:
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
-        kv_format = resolve_qsa_kv_cache_format(
-            vllm_config,
-            quant_config,
-            prefix,
-            effective_cache_dtype=effective_cache_dtype,
-        )
+        kv_format = resolve_qsa_kv_cache_format(quant_config, prefix, effective_cache_dtype=effective_cache_dtype)
         indexer_format = resolve_qsa_indexer_format(quant_config, prefix, main_format=kv_format)
         validate_qsa_format_hardware_support(kv_format, indexer_format)
 

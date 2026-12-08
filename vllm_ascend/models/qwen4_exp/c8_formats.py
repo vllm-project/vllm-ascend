@@ -12,7 +12,6 @@ from enum import Enum
 from typing import Any, Final
 
 import torch
-from vllm.config import VllmConfig
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
@@ -56,14 +55,12 @@ def layer_kv_format(layer: Any, fallback_dtype: str = "auto") -> QSAKVCacheForma
 
 
 def resolve_qsa_kv_cache_format(
-    vllm_config: VllmConfig,
     quant_config: Any,
     prefix: str,
     *,
     effective_cache_dtype: str,
 ) -> QSAKVCacheFormat:
     """Resolve the format backend for one QSA main attention layer."""
-    del vllm_config
     if effective_cache_dtype == "mxfp8":
         return QSAKVCacheFormat.MXFP8_C8
     if uses_qsa_int8_c8_quantization(quant_config, prefix, indexer=False):

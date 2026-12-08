@@ -41,7 +41,7 @@ def test_int8_recipe_is_recognized_but_rejected_before_allocation():
         }
     )
     config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]))
-    fmt = resolve_qsa_kv_cache_format(config, quant, prefix, effective_cache_dtype="auto")
+    fmt = resolve_qsa_kv_cache_format(quant, prefix, effective_cache_dtype="auto")
     indexer = resolve_qsa_indexer_format(quant, prefix, main_format=fmt)
     assert fmt is QSAKVCacheFormat.INT8_C8
     assert indexer is QSAIndexerFormat.INT8_DYNAMIC
