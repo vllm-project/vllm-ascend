@@ -34,15 +34,15 @@ def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[to
     indices = blocks.contiguous().unsqueeze(0)
     # CANN ignores negative IDs. Read the full prefix even when holes precede valid IDs.
     counts = torch.full(indices.shape[:2], indices.shape[2], dtype=torch.int32, device=indices.device)
-    # A single request can use the exact Q and KV lengths without length tensors.
-    fixed = prepared.fixed_kv_length is not None
+    q_len = prepared.fixed_q_length
+    kv_len = prepared.fixed_kv_length
     idx, count, mask = union_sparse_gen(
         indices,
         counts,
-        cu_sqlen_q=None if fixed else prepared.cu_q_cpu,
-        seq_used_kv=None if fixed else prepared.seq_lens_cpu,
-        max_q_seqlen=indices.shape[1] if fixed else -1,
-        max_kv_seqlen=prepared.fixed_kv_length if fixed else -1,
+        cu_sqlen_q=None if q_len is not None else prepared.cu_q_cpu,
+        seq_used_kv=None if kv_len is not None else prepared.seq_lens_cpu,
+        max_q_seqlen=q_len if q_len is not None else -1,
+        max_kv_seqlen=kv_len if kv_len is not None else -1,
         block_shape=(1, BLOCK_Y),
         union_size=UNION_SIZE,
         mask_type=0 if irregular else 1,

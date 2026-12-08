@@ -37,6 +37,7 @@ class QSAUnionPreparedBatch:
     seq_lens_cpu: torch.Tensor
     group_row_map: torch.Tensor | None
     max_query_length: int
+    fixed_q_length: int | None
     fixed_kv_length: int | None
 
 
@@ -157,17 +158,28 @@ def prepare_qsa_union_batches(
             group_row_map = _union_metadata_tensor(
                 build_qsa_union_group_row_map(batch.query_starts), dtype=torch.int32, device=visible.device
             )
+        if len(request_indices) == 1:
+            max_query_length = batch.query_end - batch.query_start
+            fixed_q_length = max_query_length
+            fixed_kv_length = int(seq_lens_cpu[0])
+        else:
+            q_lengths = widths.tolist()
+            kv_lengths = seq_lens_cpu.tolist()
+            max_query_length = max(q_lengths)
+            fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
+            fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
         prepared.append(
             QSAUnionPreparedBatch(
                 visible_lengths=visible,
-                fixed_kv_length=int(seq_lens_cpu[0]) if len(request_indices) == 1 else None,
+                fixed_q_length=fixed_q_length,
+                fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
                 seq_lens_cpu=seq_lens_cpu,
                 cu_q=cu_q,
                 seq_lens=selected_lengths,
                 block_table=selected_table,
                 group_row_map=group_row_map,
-                max_query_length=max(b - a for a, b in zip(batch.query_starts, batch.query_starts[1:])),
+                max_query_length=max_query_length,
             )
         )
     return replace(request_plan, prepared_union_batches=tuple(prepared))
