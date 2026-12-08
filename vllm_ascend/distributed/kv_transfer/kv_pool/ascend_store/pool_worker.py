@@ -51,6 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
     ExternalCachedBlockPool,
+    restore_lookup_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseTransferLayout,
@@ -160,7 +161,11 @@ class BaseKVPoolWorker(ABC):
 
     @abstractmethod
     def _build_lookup_keys(
-        self, token_len: int, block_hashes: list[BlockHash], group_id: int
+        self,
+        token_len: int,
+        block_hashes: list[BlockHash],
+        group_id: int,
+        mask_num: int = 0,
     ) -> tuple[list[str], list[int], list[int]]:
         """Build the storage keys for a group lookup."""
 
@@ -250,7 +255,8 @@ class BaseKVPoolWorker(ABC):
         self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
-            assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
+            if group_block_size % self.hash_block_size != 0:
+                raise ValueError("block_size must be divisible by hash_block_size")
         self.block_size = self.grouped_block_size[0]
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
         # Match the scheduler's whole-page protocol for layerwise and HiSparse.
@@ -1267,14 +1273,20 @@ class BaseKVPoolWorker(ABC):
         if sorted(kv_cache_group_ids) != list(range(self.num_kv_cache_groups)):
             return None
         coordinator = self.cache_coordinator
+        if not coordinator.cacheable_group_ids:
+            return StoreLookupResult(0)
         if coordinator.enable_partial_hash_hits:
             # Query hash keys, then let Core's cache managers arbitrate a joint
             # recoverable boundary. IO later restores the containing pages.
             keys, candidates, variant_counts = [], [], []
             hashes = block_hashes[: token_len // self.hash_block_size]
+            if not hashes:
+                return StoreLookupResult(0)
+            first_external_hash = hbm_hit_tokens // self.hash_block_size
             for group in coordinator.cacheable_group_ids:
                 prefix = self.token_database._get_key_prefix(group)
-                for value in hashes:
+                for index in range(first_external_hash, len(hashes)):
+                    value = hashes[index]
                     variants = self._expand_lookup_key_variants(
                         prefix + block_hash_to_str(value),
                         group,
@@ -1283,9 +1295,9 @@ class BaseKVPoolWorker(ABC):
                     keys.extend(variants)
                     candidates.append((group, block_hash_to_bytes(value)))
                     variant_counts.append(len(variants))
-            if not keys:
-                return StoreLookupResult(0)
-            present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
+            present: set[tuple[int, bytes]] = set()
+            if keys:
+                present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )
@@ -1320,12 +1332,11 @@ class BaseKVPoolWorker(ABC):
             present = [chunk_hashes[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)]
 
             logger.debug(
-                "KV pool coordinator lookup group=%d token_len=%d keys=%d exists_chunks=%d sample_keys=%s",
+                "KV pool coordinator lookup group=%d token_len=%d keys=%d exists_chunks=%d",
                 group_id,
                 token_len,
                 len(keys),
                 len(present),
-                keys[:3],
             )
             return present
 
@@ -1341,17 +1352,33 @@ class BaseKVPoolWorker(ABC):
     def lookup_scheduler(
         self,
         token_len: int,
-        block_hashes: list[BlockHash],
+        block_hashes: Sequence[BlockHash],
         kv_cache_group_ids: list[int] | None = None,
         use_layerwise: bool = False,
         hbm_hit_tokens: int = 0,
+        omitted_hashes: int = 0,
     ) -> StoreLookupResult:
-        """
-        Checks the existence of KV cache of the tokens from the cache engine.
-        :param tokens: the input tokens, with shape [seq_len]
-        :return: Recoverable prefix length and per-group tail-key boundaries.
+        """Look up a full or suffix-only request hash sequence.
+
+        ``omitted_hashes`` is used by direct V2 callers that transmit only the
+        suffix. The ZMQ server normally restores the logical view before this
+        method is entered, in which case it remains zero.
         """
         try:
+            if not 0 <= hbm_hit_tokens <= token_len:
+                raise ValueError("hbm_hit_tokens must be between zero and token_len")
+            if omitted_hashes < 0:
+                raise ValueError("omitted_hashes must be nonnegative")
+            num_hashes = token_len // self.hash_block_size
+            if omitted_hashes:
+                expected_hbm_hashes = hbm_hit_tokens // self.hash_block_size
+                if omitted_hashes != expected_hbm_hashes:
+                    raise ValueError("omitted_hashes does not match hbm_hit_tokens")
+                block_hashes = restore_lookup_hashes(
+                    block_hashes,
+                    omitted_hashes=omitted_hashes,
+                    num_hashes=num_hashes,
+                )
             hits: list[list[int]] = []
             max_hit_position = self.max_model_len
             kv_cache_group_ids = kv_cache_group_ids or [0]
@@ -1369,10 +1396,28 @@ class BaseKVPoolWorker(ABC):
             if coordinator_hit is not None:
                 return coordinator_hit
             for group_id in kv_cache_group_ids:
-                keys, starts, ends = self._build_lookup_keys(token_len, block_hashes, group_id)
+                group_block_size = self.grouped_block_size[group_id]
+                local_hit = hbm_hit_tokens // group_block_size * group_block_size
+                aligned_local_hit = local_hit // self.cache_transfer_granularity * self.cache_transfer_granularity
+                local_hit_positions = (
+                    list(range(self.cache_transfer_granularity, aligned_local_hit + 1, self.cache_transfer_granularity))
+                    if aligned_local_hit > 0
+                    else []
+                )
+                keys, starts, ends = self._build_lookup_keys(
+                    token_len,
+                    block_hashes,
+                    group_id,
+                    mask_num=local_hit,
+                )
 
                 if not keys:
-                    return StoreLookupResult(0)
+                    group_hits = list(local_hit_positions)
+                    if not group_hits:
+                        return StoreLookupResult(0)
+                    max_hit_position = min(max_hit_position, group_hits[-1])
+                    hits.append(group_hits)
+                    continue
 
                 multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
                 num_ranks = len(multi_tp_keys) // len(keys)
@@ -1389,16 +1434,13 @@ class BaseKVPoolWorker(ABC):
                     for i in range(num_ranks)
                 ]
                 logger.debug(
-                    "KV pool lookup request token_len=%d group=%d keys=%d multi_tp_keys=%d "
-                    "exists_count=%d/%d exists_sample=%s sample_keys=%s",
+                    "KV pool lookup request token_len=%d group=%d keys=%d multi_tp_keys=%d exists_count=%d/%d",
                     token_len,
                     group_id,
                     len(keys),
                     len(multi_tp_keys),
                     sum(1 for value in res if value == 1),  # type: ignore[union-attr]
                     len(res),
-                    list(res[: min(12, len(res))]),  # type: ignore[index]
-                    multi_tp_keys[:3],
                 )
                 if group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]:
                     group_hits = self.find_all_discontinuous_hit_positions(
@@ -1408,6 +1450,11 @@ class BaseKVPoolWorker(ABC):
                     group_hits = self.find_all_continuous_hit_positions(
                         multi_tp_values, ends, num_block, max_hit_position, self.cache_transfer_granularity
                     )
+                # Complete local group blocks do not need an External exists
+                # result. The first queried block may cross the HBM boundary
+                # and must still supply its real terminal hash. Preserve all
+                # transfer-aligned local prefixes for the final intersection.
+                group_hits = sorted({*group_hits, *local_hit_positions})
                 if not group_hits:
                     return StoreLookupResult(0)
                 max_hit_position = min(max_hit_position, group_hits[-1])
@@ -2087,12 +2134,16 @@ class KVPoolWorker(BaseKVPoolWorker):
         token_len: int,
         block_hashes: list[BlockHash],
         group_id: int,
+        mask_num: int = 0,
     ) -> tuple[list[str], list[int], list[int]]:
         keys: list[str] = []
         starts: list[int] = []
         ends: list[int] = []
         for start, end, key_string, _ in self.token_database.process_token_key_strings(
-            token_len, block_hashes, kv_cache_group_id=group_id
+            token_len,
+            block_hashes,
+            mask_num=mask_num,
+            kv_cache_group_id=group_id,
         ):
             keys.append(key_string)
             starts.append(start)

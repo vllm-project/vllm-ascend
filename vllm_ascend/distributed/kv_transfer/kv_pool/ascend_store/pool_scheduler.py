@@ -138,7 +138,8 @@ class BaseKVPoolScheduler(ABC):
         self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
-            assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
+            if group_block_size % self.hash_block_size != 0:
+                raise ValueError("block_size must be divisible by hash_block_size")
         self._block_size = self.grouped_block_size[0]
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
         # Layerwise and HiSparse external transfers use complete pages.
@@ -1100,9 +1101,14 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             return None
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)
+        lookup_kwargs = {}
+        hash_block_size = getattr(self, "hash_block_size", 0)
+        if hash_block_size > 0:
+            lookup_kwargs["hash_block_size"] = hash_block_size
         return self.client.lookup(
             token_len,
             request.block_hashes,
             self.kv_cache_group_ids,
             hbm_hit_tokens=num_computed_tokens,
+            **lookup_kwargs,
         )

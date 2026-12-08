@@ -11,6 +11,7 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import restore_lookup_hashes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 from vllm_ascend.utils import vllm_version_is
 
@@ -35,6 +36,12 @@ if TYPE_CHECKING:
 
 # Request token counts are unsigned 32-bit values.
 _LOOKUP_INT_BYTES_LEN = 4
+_UINT32_MAX = (1 << 32) - 1
+
+# V2 carries the request-hash granularity and only the suffix after the
+# complete HBM-cached request hashes. The legacy message remains in use when
+# there is no HBM prefix to omit.
+LOOKUP_MSG_V2 = LOOKUP_MSG + b"_v2"
 
 
 def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
@@ -73,28 +80,61 @@ class LookupKeyClient:
         self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
         self._closed = False
 
+    @staticmethod
+    def _validate_u32(name: str, value: int) -> None:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise TypeError(f"{name} must be an integer")
+        if not 0 <= value <= _UINT32_MAX:
+            raise ValueError(f"{name} must be an unsigned 32-bit integer")
+
     def lookup(
         self,
         token_len: int,
         block_hashes: list[BlockHash],
         kv_cache_group_ids: list[int] | None = None,
         hbm_hit_tokens: int = 0,
+        hash_block_size: int = 0,
     ) -> StoreLookupResult:
-        """Return the recoverable prefix length and per-group tail-key boundaries."""
+        """Return the recoverable prefix length and per-group tail-key boundaries.
+
+        ``hash_block_size`` enables the V2 suffix protocol when both it and
+        ``hbm_hit_tokens`` are nonzero. A zero hash granularity retains the
+        legacy protocol for backward compatibility.
+        """
         if self._closed:
             return StoreLookupResult(0)
 
+        self._validate_u32("token_len", token_len)
+        self._validate_u32("hbm_hit_tokens", hbm_hit_tokens)
+        if not 0 <= hbm_hit_tokens <= token_len:
+            raise ValueError("hbm_hit_tokens must be between zero and token_len")
+        self._validate_u32("hash_block_size", hash_block_size)
+
         kv_cache_group_ids = kv_cache_group_ids or [0]
-        hash_strs = [h.hex() for h in block_hashes]
+        if hbm_hit_tokens > 0 and hash_block_size > 0:
+            num_hashes = token_len // hash_block_size
+            omitted_hashes = hbm_hit_tokens // hash_block_size
+            if len(block_hashes) < num_hashes:
+                raise ValueError("block_hashes does not cover token_len at hash_block_size granularity")
+            lookup_hashes = block_hashes[omitted_hashes:num_hashes]
+            msg_type = LOOKUP_MSG_V2
+        else:
+            lookup_hashes = block_hashes
+            msg_type = LOOKUP_MSG
+
+        hash_strs = [h.hex() for h in lookup_hashes]
         hash_frames = self.encoder.encode(hash_strs)
         kv_group_frames = self.encoder.encode(kv_cache_group_ids)
         all_frames = [
-            LOOKUP_MSG,
+            msg_type,
             token_len.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
             *kv_group_frames,
             hbm_hit_tokens.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
-            *hash_frames,
         ]
+        if msg_type == LOOKUP_MSG_V2:
+            all_frames.append(hash_block_size.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"))
+        all_frames.extend(hash_frames)
+
         try:
             self.socket.send_multipart(all_frames, copy=False)
             resp = self.socket.recv_multipart()
@@ -103,7 +143,30 @@ class LookupKeyClient:
             self.close()
             return StoreLookupResult(0)
 
-        hit_length, boundaries = self.decoder.decode(resp)
+        if msg_type == LOOKUP_MSG_V2 and (not resp or bytes(resp[0]) == RESP_ERR):
+            # Do not log response payloads: an incompatible peer may echo
+            # request data. A REP/REQ failure invalidates this REQ socket.
+            logger.error("Invalid KV pool lookup response; reporting 0 hit tokens")
+            self.close()
+            return StoreLookupResult(0)
+
+        try:
+            # Legacy LOOKUP_MSG intentionally keeps its historical decoder
+            # contract: RESP_ERR/empty responses reach MsgpackDecoder and
+            # raise its ValidationError instead of being converted to ValueError.
+            hit_length, boundaries = self.decoder.decode(resp)
+        except Exception as exc:
+            if msg_type != LOOKUP_MSG_V2:
+                # Preserve the legacy client's validation-error contract.
+                raise
+            # Do not log response payloads: an incompatible peer may echo
+            # request data. A REP/REQ failure invalidates this REQ socket.
+            logger.error(
+                "Invalid KV pool lookup response (%s); reporting 0 hit tokens",
+                type(exc).__name__,
+            )
+            self.close()
+            return StoreLookupResult(0)
         return StoreLookupResult(hit_length, boundaries)
 
     def reset(self) -> bool:
@@ -167,15 +230,81 @@ class LookupKeyServer:
                         break
 
                     try:
+                        if not all_frames:
+                            raise ValueError("Lookup request is empty")
                         msg_type = bytes(all_frames[0])
-                        if msg_type == LOOKUP_MSG:
+                        if msg_type in (LOOKUP_MSG, LOOKUP_MSG_V2):
+                            min_frames = 6 if msg_type == LOOKUP_MSG_V2 else 5
+                            if len(all_frames) < min_frames:
+                                raise ValueError("Lookup request contains too few frames")
+                            if (
+                                len(all_frames[1]) != _LOOKUP_INT_BYTES_LEN
+                                or len(all_frames[3]) != _LOOKUP_INT_BYTES_LEN
+                            ):
+                                raise ValueError("Lookup request contains a malformed integer field")
                             token_len = int.from_bytes(all_frames[1], byteorder="big")
                             kv_group_ids = self.decoder.decode([all_frames[2]])
+                            if not isinstance(kv_group_ids, list) or any(
+                                not isinstance(group_id, int) or isinstance(group_id, bool) or group_id < 0
+                                for group_id in kv_group_ids
+                            ):
+                                raise ValueError("Lookup request kv_group_ids must be a list of nonnegative integers")
                             hbm_hit_tokens = int.from_bytes(all_frames[3], byteorder="big")
-                            hashes_str = self.decoder.decode(all_frames[4:])
+                            if msg_type == LOOKUP_MSG_V2:
+                                if len(all_frames[4]) != _LOOKUP_INT_BYTES_LEN:
+                                    raise ValueError("V2 lookup request contains a malformed integer field")
+                                hash_block_size = int.from_bytes(all_frames[4], byteorder="big")
+                                if hash_block_size <= 0:
+                                    raise ValueError("V2 lookup hash_block_size must be positive")
+                                worker_hash_block_size = getattr(self.pool_worker, "hash_block_size", None)
+                                if (
+                                    not isinstance(worker_hash_block_size, int)
+                                    or isinstance(worker_hash_block_size, bool)
+                                    or worker_hash_block_size <= 0
+                                    or hash_block_size != worker_hash_block_size
+                                ):
+                                    raise ValueError("V2 lookup hash_block_size does not match the pool worker")
+                                if hbm_hit_tokens > token_len:
+                                    raise ValueError("V2 lookup hbm_hit_tokens exceeds token_len")
+                                num_hashes = token_len // hash_block_size
+                                omitted_hashes = hbm_hit_tokens // hash_block_size
+                                hashes_str = self.decoder.decode(all_frames[5:])
+                                if not isinstance(hashes_str, list) or any(
+                                    not isinstance(hash_str, str) for hash_str in hashes_str
+                                ):
+                                    raise ValueError("Lookup request hashes must be a list of strings")
+                                if len(hashes_str) != num_hashes - omitted_hashes:
+                                    raise ValueError("V2 lookup suffix length does not match its logical coordinates")
+                                logical_hashes = restore_lookup_hashes(
+                                    hashes_str,
+                                    omitted_hashes=omitted_hashes,
+                                    num_hashes=num_hashes,
+                                )
+                                logger.debug(
+                                    "KV pool lookup V2 token_len=%d hbm_tokens=%d hash_block_size=%d "
+                                    "omitted_hashes=%d suffix_hashes=%d",
+                                    token_len,
+                                    hbm_hit_tokens,
+                                    hash_block_size,
+                                    omitted_hashes,
+                                    len(hashes_str),
+                                )
+                            else:
+                                hashes_str = self.decoder.decode(all_frames[4:])
+                                if not isinstance(hashes_str, list) or any(
+                                    not isinstance(hash_str, str) for hash_str in hashes_str
+                                ):
+                                    raise ValueError("Lookup request hashes must be a list of strings")
+                                logical_hashes = hashes_str
+                                logger.debug(
+                                    "KV pool lookup legacy token_len=%d hbm_tokens=%d hashes=%d",
+                                    token_len,
+                                    hbm_hit_tokens,
+                                    len(hashes_str),
+                                )
                             result = self.pool_worker.lookup_scheduler(
                                 token_len,
-                                hashes_str,
+                                logical_hashes,
                                 kv_group_ids,
                                 use_layerwise=False,
                                 hbm_hit_tokens=hbm_hit_tokens,
@@ -192,10 +321,10 @@ class LookupKeyServer:
                             logger.info("AscendStore reset via remove_all succeeded.")
                             response = [RESP_OK]
                         else:
-                            logger.warning("LookupKeyServer received unknown msg_type: %r", msg_type)
+                            logger.warning("LookupKeyServer received unknown msg_type (len=%d)", len(msg_type))
                             response = [RESP_ERR]
                     except Exception as e:
-                        logger.error("Error handling lookup request: %s", e)
+                        logger.error("Error handling lookup request: %s", type(e).__name__)
                         response = [RESP_ERR]
 
                     try:

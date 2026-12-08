@@ -59,19 +59,34 @@ class _HBMBlockHash(bytes):
 
 
 class _HBMPrefixBlockHashes(Sequence[BlockHash]):
-    """Mark local hashes on access, without expanding per-group hit sets.
+    """A logical hash sequence with an omitted/local HBM prefix.
 
-    Managers select each group's terminal hash without copying it. That hash
-    is local exactly when the complete group block ends within the HBM prefix;
-    an interior hash cannot make a larger, partially local block hit.
+    ``_block_hashes`` contains only the transmitted suffix. Omitted positions
+    and any explicitly local prefix positions return dedicated HBM markers.
+    The logical length and all indexes remain request-absolute.
     """
 
-    def __init__(self, block_hashes: Sequence[BlockHash], num_hbm_hashes: int) -> None:
+    def __init__(
+        self,
+        block_hashes: Sequence[BlockHash],
+        num_hbm_hashes: int,
+        omitted_hashes: int = 0,
+        num_hashes: int | None = None,
+    ) -> None:
+        if omitted_hashes < 0 or num_hbm_hashes < 0:
+            raise ValueError("HBM hash counts must be nonnegative")
+        logical_length = omitted_hashes + len(block_hashes)
+        if num_hashes is not None and num_hashes != logical_length:
+            raise ValueError("Logical hash length does not match the transmitted suffix")
+        if num_hbm_hashes > logical_length:
+            raise ValueError("HBM hash prefix exceeds the logical hash sequence")
         self._block_hashes = block_hashes
         self._num_hbm_hashes = num_hbm_hashes
+        self._omitted_hashes = omitted_hashes
+        self._num_hashes = logical_length
 
     def __len__(self) -> int:
-        return len(self._block_hashes)
+        return self._num_hashes
 
     def __getitem__(self, index):
         if isinstance(index, slice):
@@ -80,10 +95,31 @@ class _HBMPrefixBlockHashes(Sequence[BlockHash]):
             index += len(self)
         if not 0 <= index < len(self):
             raise IndexError(index)
-        block_hash = self._block_hashes[index]
         if index < self._num_hbm_hashes:
-            return cast(BlockHash, _HBMBlockHash(block_hash_to_bytes(block_hash)))
-        return block_hash
+            return cast(BlockHash, _HBMBlockHash())
+        suffix_index = index - self._omitted_hashes
+        if suffix_index < 0:
+            raise ValueError("A non-HBM position was omitted from the lookup suffix")
+        return self._block_hashes[suffix_index]
+
+
+def restore_lookup_hashes(
+    block_hashes: Sequence[BlockHash],
+    *,
+    omitted_hashes: int,
+    num_hashes: int,
+) -> Sequence[BlockHash]:
+    """Restore request-absolute coordinates without inventing hash contents."""
+    if omitted_hashes < 0 or num_hashes < 0:
+        raise ValueError("Lookup hash counts must be nonnegative")
+    if len(block_hashes) != num_hashes - omitted_hashes:
+        raise ValueError("Lookup suffix length does not match the logical hash count")
+    return _HBMPrefixBlockHashes(
+        block_hashes,
+        num_hbm_hashes=omitted_hashes,
+        omitted_hashes=omitted_hashes,
+        num_hashes=num_hashes,
+    )
 
 
 class ExternalCachedBlockPool:
@@ -143,9 +179,11 @@ class AscendStoreCoordinator:
     ) -> None:
         assert len(kv_cache_groups) == len(group_block_sizes)
         assert len(kv_cache_groups) == len(group_cache_families)
-        assert scheduler_block_size % hash_block_size == 0, (
-            f"scheduler_block_size ({scheduler_block_size}) must be a multiple of hash_block_size ({hash_block_size})"
-        )
+        if scheduler_block_size % hash_block_size != 0:
+            raise ValueError(
+                f"scheduler_block_size ({scheduler_block_size}) must be"
+                f" a multiple of hash_block_size ({hash_block_size})"
+            )
 
         self.kv_cache_groups = kv_cache_groups
         self.hash_block_size = hash_block_size
@@ -167,10 +205,10 @@ class AscendStoreCoordinator:
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         for group_id in self.cacheable_group_ids:
             effective_block_size = self.group_effective_block_sizes[group_id]
-            assert effective_block_size % hash_block_size == 0, "block_size must be divisible by hash_block_size"
-            assert scheduler_block_size % effective_block_size == 0, (
-                "scheduler_block_size must be a multiple of each group's effective block_size"
-            )
+            if effective_block_size % hash_block_size != 0:
+                raise ValueError("block_size must be divisible by hash_block_size")
+            if scheduler_block_size % effective_block_size != 0:
+                raise ValueError("scheduler_block_size must be a multiple of each group's effective block_size")
 
         self.eagle_group_ids: set[int] = set()
         if vllm_version_is("0.34.0") and not num_hash_lookahead_tokens:

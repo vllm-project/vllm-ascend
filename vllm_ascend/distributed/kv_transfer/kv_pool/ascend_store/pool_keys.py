@@ -86,7 +86,8 @@ def get_block_hashes(
 ) -> Sequence[BlockHash | str]:
     if group_block_size == hash_block_size:
         return block_hashes
-    assert group_block_size % hash_block_size == 0, "block_size must be divisible by hash_block_size"
+    if group_block_size % hash_block_size != 0:
+        raise ValueError("block_size must be divisible by hash_block_size")
     return _LazyGroupedBlockHashList(block_hashes, group_block_size // hash_block_size)
 
 

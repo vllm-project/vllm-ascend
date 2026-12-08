@@ -634,12 +634,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         token_len: int,
         block_hashes: list[BlockHash],
         group_id: int,
+        mask_num: int = 0,
     ) -> tuple[list[str], list[int], list[int]]:
         keys: list[str] = []
         starts: list[int] = []
         ends: list[int] = []
         for start, end, pool_key in self.token_database.process_tokens(
-            token_len, block_hashes, kv_cache_group_id=group_id
+            token_len,
+            block_hashes,
+            mask_num=mask_num,
+            kv_cache_group_id=group_id,
         ):
             keys.extend(
                 item.to_string()

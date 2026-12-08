@@ -1,0 +1,1305 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Deterministic CPU tests for Issue #14145 lookup payload trimming."""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import logging
+import math
+import tempfile
+import threading
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+import vllm.envs as envs
+import zmq
+from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+# isort: off
+import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+# isort: on
+
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import (
+    coordinator,
+    metadata,
+    pool_scheduler,
+    pool_worker,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker as layerwise_pool_worker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
+    LOOKUP_MSG,
+    LOOKUP_MSG_V2,
+    RESP_ERR,
+    LookupKeyClient,
+    LookupKeyServer,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import KeyMetadata, PoolKey, get_block_hashes
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import ChunkedTokenDatabase
+
+
+class ByteStore:
+    requires_exists_before_put = True
+
+    def __init__(self, keys=()):
+        self.values = dict.fromkeys(keys, b"value")
+
+    def exists(self, keys):
+        return [int(key in self.values) for key in keys]
+
+
+class RecordingSocket:
+    """Delegate to the real REQ socket while recording multipart wire bytes."""
+
+    def __init__(self, socket):
+        self.socket = socket
+        self.frames = []
+
+    def send_multipart(self, frames, copy=False):
+        self.frames = [bytes(frame) for frame in frames]
+        return self.socket.send_multipart(frames, copy=copy)
+
+    def recv_multipart(self):
+        return self.socket.recv_multipart()
+
+    def send(self, frame):
+        return self.socket.send(frame)
+
+    def recv(self):
+        return self.socket.recv()
+
+    def close(self, linger=None):
+        return self.socket.close(linger=linger)
+
+    @property
+    def wire_bytes(self):
+        return sum(map(len, self.frames))
+
+
+def make_hashes(count):
+    return [BlockHash(index.to_bytes(32, "big")) for index in range(1, count + 1)]
+
+
+@pytest.fixture(autouse=True)
+def short_rpc_base_path(monkeypatch):
+    # pytest's default tmp_path can exceed macOS's 103-byte sun_path limit.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="zl-") as directory:
+        monkeypatch.setattr(envs, "VLLM_RPC_BASE_PATH", directory)
+        yield
+
+
+def make_config(_tmp_path, _monkeypatch):
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
+        num_hash_lookahead_tokens=0,
+    )
+
+
+def attention_group(block_size=16):
+    return KVCacheGroupSpec(
+        [f"attention-{block_size}"],
+        FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32),
+    )
+
+
+def mamba_group(block_size=32):
+    return KVCacheGroupSpec(
+        [f"mamba-{block_size}"],
+        LegacyMambaSpec(
+            block_size=block_size,
+            shapes=((2,),),
+            dtypes=(torch.float32,),
+            mamba_cache_mode="align",
+        ),
+    )
+
+
+def make_coordinator(groups, partial=True, hash_block_size=4):
+    # Specs in these tests have one distinct layout per group.
+    block_sizes = [next(iter(group.kv_cache_specs.values())).block_size for group in groups]
+    return coordinator.AscendStoreCoordinator(
+        groups,
+        math.lcm(*block_sizes),
+        hash_block_size,
+        group_block_sizes=block_sizes,
+        group_cache_families=["default"] * len(groups),
+        enable_partial_hash_hits=partial,
+    )
+
+
+def make_worker(groups, hashes, token_len, *, partial=True, use_coordinator=True, hash_block_size=4):
+    block_sizes = [next(iter(group.kv_cache_specs.values())).block_size for group in groups]
+    coord = make_coordinator(groups, partial, hash_block_size) if use_coordinator else None
+    db = ChunkedTokenDatabase(
+        [KeyMetadata("model", 0, 0, 0, group_id) for group_id in range(len(groups))],
+        block_sizes,
+        None,
+        hash_block_size=hash_block_size,
+    )
+    db.cache_coordinator = coord
+    if coord is not None and partial:
+        keys = [db._get_key_prefix(group_id) + h.hex() for group_id in range(len(groups)) for h in hashes]
+    else:
+        keys = [
+            key
+            for group_id in range(len(groups))
+            for _, _, key, _ in db.process_token_key_strings(token_len, hashes, kv_cache_group_id=group_id)
+        ]
+    worker = object.__new__(KVPoolWorker)
+    worker.cache_coordinator = coord
+    worker.token_database = db
+    worker.m_store = ByteStore(keys)
+    worker.num_kv_cache_groups = len(groups)
+    worker.grouped_block_size = block_sizes
+    worker.group_uses_align_state = [False] * len(groups)
+    worker.cache_transfer_granularity = math.lcm(*block_sizes)
+    worker.hash_block_size = hash_block_size
+    worker.max_model_len = max(token_len, 1)
+    worker._expand_lookup_keys_by_rank = lambda keys, group_id: list(keys)
+    worker._expand_lookup_key_variants = lambda key, group_id, include_all_ranks: [key]
+    return worker
+
+
+def make_scheduler(worker, config, client, *, partial=True):
+    scheduler = object.__new__(KVPoolScheduler)
+    scheduler.vllm_config = config
+    scheduler.client = client
+    scheduler._failed_external_load_req_ids = set()
+    scheduler.enable_lookup = True
+    scheduler.enable_partial_hash_hits = partial
+    scheduler._discard_partial_chunks = False
+    scheduler.num_hash_lookahead_tokens = 0
+    scheduler.cacheable_group_ids = list(range(worker.num_kv_cache_groups))
+    scheduler.kv_cache_group_ids = list(range(worker.num_kv_cache_groups))
+    scheduler.original_block_size = list(worker.grouped_block_size)
+    scheduler.cache_transfer_granularity = worker.cache_transfer_granularity
+    scheduler.hash_block_size = worker.hash_block_size
+    scheduler.lcm_block_size = worker.cache_transfer_granularity
+    scheduler.load_async = False
+    scheduler.use_layerwise = False
+    scheduler.use_eagle = False
+    scheduler.load_specs = {}
+    scheduler._process_hit_without_alloc = lambda _: False
+    return scheduler
+
+
+@contextmanager
+def running_rpc(worker, config):
+    server = LookupKeyServer(worker, config)
+    client = LookupKeyClient(config)
+    client.socket.setsockopt(zmq.RCVTIMEO, 5000)
+    recorder = RecordingSocket(client.socket)
+    client.socket = recorder
+    try:
+        yield client, recorder
+    finally:
+        client.close()
+        server.close()
+
+
+@contextmanager
+def raw_req(config):
+    ctx = zmq.Context()
+    socket = ctx.socket(zmq.REQ)
+    socket.setsockopt(zmq.RCVTIMEO, 5000)
+    socket.connect(f"ipc://{envs.VLLM_RPC_BASE_PATH}/lookup_rpc_port_0_dp_rank0")
+    try:
+        yield socket
+    finally:
+        socket.close(linger=0)
+        ctx.term()
+
+
+def v2_frames(token_len, hashes, hbm_hit_tokens, hash_block_size=4, group_ids=(0,)):
+    encoder = MsgpackEncoder()
+    return [
+        LOOKUP_MSG_V2,
+        token_len.to_bytes(4, "big"),
+        *encoder.encode(list(group_ids)),
+        hbm_hit_tokens.to_bytes(4, "big"),
+        hash_block_size.to_bytes(4, "big"),
+        *encoder.encode([h.hex() for h in hashes]),
+    ]
+
+
+def decode_hash_frames(frames):
+    return MsgpackDecoder(list[str]).decode([frames[-1]])
+
+
+def _construct_with_values(factory, values):
+    """Bind known constructor arguments by name; Mock any other required ones."""
+    kwargs = {}
+    for name, parameter in inspect.signature(factory).parameters.items():
+        if name == "self":
+            continue
+        if parameter.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+            continue
+        if name in values:
+            kwargs[name] = values[name]
+        elif parameter.default is inspect.Parameter.empty:
+            kwargs[name] = Mock()
+    return factory(**kwargs)
+
+
+def test_zero_hbm_uses_legacy_protocol_with_complete_hashes(tmp_path, monkeypatch):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(16)
+    worker = make_worker([attention_group()], hashes, 64)
+    with running_rpc(worker, config) as (client, recorder):
+        result = client.lookup(64, hashes, [0], hbm_hit_tokens=0, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG
+        assert len(recorder.frames) == 5
+        assert decode_hash_frames(recorder.frames) == [h.hex() for h in hashes]
+        assert result.hit_length == 64 - worker.hash_block_size
+
+
+def test_full_hbm_scheduler_short_circuits_without_zmq(tmp_path, monkeypatch):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(24)
+    worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
+    client = Mock(closed=False)
+    scheduler = make_scheduler(worker, config, client, partial=False)
+    request = SimpleNamespace(request_id="full-hbm", prompt_token_ids=list(range(96)), block_hashes=hashes)
+    assert scheduler._lookup_external_hit_tokens(request, num_computed_tokens=96) is None
+    client.lookup.assert_not_called()
+
+
+def test_full_hbm_direct_v2_sends_empty_suffix_and_restores_logical_view(tmp_path, monkeypatch):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(24)
+    # The non-coordinator fallback retains the complete local block hit.
+    worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
+    with running_rpc(worker, config) as (client, recorder):
+        result = client.lookup(96, hashes, [0], hbm_hit_tokens=96, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert len(recorder.frames) == 6
+        assert decode_hash_frames(recorder.frames) == []
+        assert result.hit_length == 96
+        assert result.tail_key_boundaries == ()
+
+
+@pytest.mark.parametrize("hbm_hit_tokens", [64, 80])
+@pytest.mark.parametrize("partial", [True, False])
+def test_partial_prefix_payload_and_result_are_identical(tmp_path, monkeypatch, hbm_hit_tokens, partial):
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 240
+    hashes = make_hashes(token_len // 4)
+    worker = make_worker([attention_group()], hashes, token_len, partial=partial)
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=0, hash_block_size=0)
+        full_bytes = recorder.wire_bytes
+
+        trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert len(recorder.frames) == 6
+        expected_suffix = token_len // 4 - hbm_hit_tokens // 4
+        sent_hashes = decode_hash_frames(recorder.frames)
+        assert len(sent_hashes) == expected_suffix
+        assert sent_hashes == [h.hex() for h in hashes[hbm_hit_tokens // 4 :]]
+        assert recorder.wire_bytes < full_bytes
+        assert trimmed == full
+
+
+@pytest.mark.parametrize("use_coordinator", [True, False])
+@pytest.mark.parametrize("hbm_hit_tokens", [64, 80])
+def test_heterogeneous_groups_preserve_hit_boundaries_and_load_spec(
+    tmp_path, monkeypatch, use_coordinator, hbm_hit_tokens
+):
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 256
+    hashes = make_hashes(token_len // 4)
+    groups = [attention_group(16), mamba_group(32)]
+    worker = make_worker(groups, hashes, token_len, use_coordinator=use_coordinator)
+    with running_rpc(worker, config) as (client, _):
+        full = client.lookup(token_len, hashes, [0, 1], hbm_hit_tokens=0, hash_block_size=0)
+        trimmed = client.lookup(token_len, hashes, [0, 1], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=4)
+        assert trimmed == full
+
+        scheduler = make_scheduler(worker, config, client)
+        request = SimpleNamespace(
+            request_id="heterogeneous",
+            num_tokens=token_len,
+            prompt_token_ids=list(range(token_len)),
+            block_hashes=hashes,
+        )
+        full_plan = scheduler.get_num_new_matched_tokens(request, 0)
+        full_spec = scheduler.load_specs.pop(request.request_id)
+        scheduler.client = Mock(closed=False, lookup=Mock(return_value=full))
+        trimmed_plan = scheduler.get_num_new_matched_tokens(request, hbm_hit_tokens)
+        trimmed_spec = scheduler.load_specs[request.request_id]
+        assert trimmed_plan[1] == full_plan[1]
+        assert trimmed_plan[0] + hbm_hit_tokens == full_plan[0]
+        assert trimmed_spec.kvpool_cached_tokens == full_spec.kvpool_cached_tokens
+        assert trimmed_spec.vllm_cached_tokens == hbm_hit_tokens
+        assert trimmed_spec.tail_key_boundaries == full_spec.tail_key_boundaries
+        assert (
+            trimmed_spec.can_load,
+            trimmed_spec.kvpool_store_skip_tokens,
+            trimmed_spec.token_len,
+            trimmed_spec.layerwise_previous_step,
+        ) == (
+            full_spec.can_load,
+            full_spec.kvpool_store_skip_tokens,
+            full_spec.token_len,
+            full_spec.layerwise_previous_step,
+        )
+
+
+def test_empty_group_list_retains_single_group_default(tmp_path, monkeypatch):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(16)
+    worker = make_worker([attention_group()], hashes, 64)
+    with running_rpc(worker, config) as (client, _):
+        full = client.lookup(64, hashes, [], hbm_hit_tokens=0, hash_block_size=0)
+        trimmed = client.lookup(64, hashes, [], hbm_hit_tokens=32, hash_block_size=4)
+        assert trimmed == full
+
+
+@pytest.mark.parametrize(
+    ("token_len", "hbm", "hash_size", "hashes", "exception"),
+    [
+        (64, -1, 4, make_hashes(16), ValueError),
+        (64, 65, 4, make_hashes(16), ValueError),
+        (64, True, 4, make_hashes(16), TypeError),
+        (64, 1 << 32, 4, make_hashes(16), ValueError),
+        (64, 32, 4, make_hashes(7), ValueError),
+        (64, 32, True, make_hashes(16), TypeError),
+    ],
+)
+def test_client_rejects_invalid_lookup_before_sending(token_len, hbm, hash_size, hashes, exception):
+    client = object.__new__(LookupKeyClient)
+    client.encoder = MsgpackEncoder()
+    client.decoder = MsgpackDecoder(tuple[int, tuple[metadata.TailKeyBoundary, ...]])
+    client.socket = Mock()
+    client._closed = False
+    with pytest.raises(exception):
+        client.lookup(token_len, hashes, hbm_hit_tokens=hbm, hash_block_size=hash_size)
+    client.socket.send_multipart.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["missing", "integer", "zero", "hbm", "few", "many", "msgpack"])
+def test_server_rejects_malformed_v2_without_crashing(tmp_path, monkeypatch, kind):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(24)
+    worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
+    frames = v2_frames(96, hashes[4:6], 64)
+    if kind == "missing":
+        frames = frames[:4]
+    elif kind == "integer":
+        frames[1] = b"\x00\x00\x00"
+    elif kind == "zero":
+        frames[4] = b"\x00\x00\x00\x00"
+    elif kind == "hbm":
+        frames[3] = (97).to_bytes(4, "big")
+    elif kind == "few":
+        frames = frames[:5] + frames[5:6]
+    elif kind == "many":
+        frames = frames + frames[5:6]
+    else:
+        frames[2] = b"\xc1"
+
+    with running_rpc(worker, config), raw_req(config) as socket:
+        socket.send_multipart(frames)
+        assert socket.recv_multipart() == [RESP_ERR]
+        # The REP loop remains alive and can process the next request.
+        socket.send_multipart(v2_frames(96, hashes, 0))
+        response = socket.recv_multipart()
+        assert response != [RESP_ERR]
+
+
+def test_v2_client_handles_legacy_error_response_safely(tmp_path, monkeypatch, caplog):
+    config = make_config(tmp_path, monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    ctx = zmq.Context()
+    server = ctx.socket(zmq.REP)
+    server.bind(f"ipc://{envs.VLLM_RPC_BASE_PATH}/lookup_rpc_port_0_dp_rank0")
+    errors = []
+
+    def serve():
+        try:
+            server.recv_multipart()
+            server.send_multipart([RESP_ERR])
+        except Exception as exc:  # pragma: no cover - defensive thread report
+            errors.append(exc)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    client = LookupKeyClient(config)
+    unique_hash = bytes.fromhex("deadbeef" * 8)
+    try:
+        result = client.lookup(64, [unique_hash] * 16, hbm_hit_tokens=32, hash_block_size=4)
+        assert result == metadata.StoreLookupResult(0)
+        assert client.closed
+    finally:
+        client.close()
+        thread.join(timeout=5)
+        server.close(linger=0)
+        ctx.term()
+    assert not errors
+    assert unique_hash.hex() not in caplog.text
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_v2_logs_never_contain_hash_payloads(tmp_path, monkeypatch, caplog, partial):
+    config = make_config(tmp_path, monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    unique_hash = BlockHash(bytes.fromhex("deadbeef" * 8))
+    hashes = make_hashes(16)
+    # H=16, B=4 omits hashes[:4]; index 5 stays inside the transmitted suffix
+    # so the sentinel really crosses the ZMQ wire and the worker lookup.
+    hashes[5] = unique_hash
+    worker = make_worker([attention_group()], hashes, 64, partial=partial, use_coordinator=True)
+    with running_rpc(worker, config) as (client, recorder):
+        result = client.lookup(64, hashes, hbm_hit_tokens=16, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        sent_hashes = decode_hash_frames(recorder.frames)
+        assert unique_hash.hex() in sent_hashes
+        assert result.hit_length > 0
+        with raw_req(config) as socket:
+            # Malformed V2: suffix length 11 instead of the required 12.
+            socket.send_multipart(v2_frames(64, hashes[4:15], 16))
+            assert socket.recv_multipart() == [RESP_ERR]
+    assert unique_hash.hex() not in caplog.text
+
+
+@pytest.mark.parametrize(("token_len", "hbm_hit_tokens"), [(16_384, 12_288), (65_536, 49_152)])
+def test_long_prompt_real_zmq_payload_shrinks_with_identical_result(tmp_path, monkeypatch, token_len, hbm_hit_tokens):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(token_len // 4)
+    worker = make_worker([attention_group()], hashes, token_len)
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=0, hash_block_size=0)
+        full_bytes = recorder.wire_bytes
+        full_hashes = decode_hash_frames(recorder.frames)
+
+        trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=4)
+        assert trimmed == full
+        assert trimmed.hit_length == token_len - worker.hash_block_size
+        assert len(recorder.frames) == 6
+        expected_suffix = token_len // 4 - hbm_hit_tokens // 4
+        trimmed_hashes = decode_hash_frames(recorder.frames)
+        assert len(trimmed_hashes) == expected_suffix
+        assert trimmed_hashes == [h.hex() for h in hashes[hbm_hit_tokens // 4 :]]
+        assert len(trimmed_hashes) < len(full_hashes) // 2
+        assert recorder.wire_bytes < full_bytes * 0.30
+
+
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("use_coordinator", [True, False])
+@pytest.mark.parametrize(("hbm_hit_tokens", "terminal_index"), [(32, 3), (100, 7)])
+def test_unaligned_hbm_boundary_keeps_cross_group_terminal_hash(
+    tmp_path, monkeypatch, hbm_hit_tokens, terminal_index, use_coordinator, partial
+):
+    # G=64, B=16: H=32 omits 2 hashes (group [0,64) terminal index 3 survives);
+    # H=100 is unaligned (100 % 16 == 4) and omits 6 hashes, so the group
+    # [64,128) terminal hash at index 7 must remain in the transmitted suffix.
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 256
+    hash_block_size = 16
+    hashes = make_hashes(token_len // hash_block_size)
+    worker = make_worker(
+        [attention_group(64)],
+        hashes,
+        token_len,
+        partial=partial,
+        use_coordinator=use_coordinator,
+        hash_block_size=hash_block_size,
+    )
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=0, hash_block_size=0)
+        trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=hash_block_size)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        sent_hashes = decode_hash_frames(recorder.frames)
+        assert sent_hashes == [h.hex() for h in hashes[hbm_hit_tokens // hash_block_size :]]
+        assert hashes[terminal_index].hex() in sent_hashes
+        assert trimmed == full
+        assert trimmed.hit_length == full.hit_length
+        assert trimmed.tail_key_boundaries == full.tail_key_boundaries
+
+
+def test_non_integer_ratio_pool_keys_raises_value_error():
+    with pytest.raises(ValueError) as excinfo:
+        get_block_hashes(make_hashes(8), 24, 16)
+    assert type(excinfo.value) is ValueError
+
+
+def test_non_integer_ratio_coordinator_raises_value_error():
+    with pytest.raises(ValueError) as excinfo:
+        coordinator.AscendStoreCoordinator(
+            [attention_group()],
+            48,
+            16,
+            group_block_sizes=[24],
+            group_cache_families=["default"],
+        )
+    assert type(excinfo.value) is ValueError
+
+
+def test_non_integer_ratio_scheduler_init_raises_value_error(monkeypatch):
+    groups = [attention_group()]
+    monkeypatch.setattr(pool_scheduler, "infer_group_block_sizes", lambda *args, **kwargs: [24])
+    monkeypatch.setattr(pool_scheduler, "infer_cacheable_group_ids", lambda *args, **kwargs: [0])
+    monkeypatch.setattr(
+        pool_scheduler,
+        "get_group_layout",
+        lambda group: next(iter(group.kv_cache_specs.values())),
+        raising=False,
+    )
+    monkeypatch.setattr(pool_scheduler, "LookupKeyClient", Mock(), raising=False)
+    monkeypatch.setattr(
+        pool_scheduler,
+        "resolve_backend",
+        lambda extra_config: ("dummy", Mock()),
+        raising=False,
+    )
+    monkeypatch.setattr(pool_scheduler, "uses_hybrid_kv_cache", lambda *args, **kwargs: False, raising=False)
+    monkeypatch.setattr(
+        pool_scheduler,
+        "infer_group_cache_families",
+        lambda *args, **kwargs: ["default"],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        pool_scheduler.BaseKVPoolScheduler,
+        "_infer_mamba_groups",
+        lambda self: [],
+        raising=False,
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_index=0,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_both", kv_connector_extra_config={}),
+        kv_events_config=None,
+        scheduler_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(block_size=24, prefix_cache_retention_interval=None),
+        model_config=SimpleNamespace(hf_text_config=None, hf_config=None),
+        speculative_config=None,
+        num_hash_lookahead_tokens=0,
+    )
+    kv_cache_config = SimpleNamespace(hash_block_size=16, kv_cache_groups=groups, cache_hit_alignment_tokens=16)
+    values = {
+        "vllm_config": vllm_config,
+        "kv_cache_config": kv_cache_config,
+        "kv_cache_groups": groups,
+        "kv_cache_group_specs": groups,
+        "use_layerwise": False,
+    }
+    with pytest.raises(ValueError) as excinfo:
+        _construct_with_values(KVPoolScheduler, values)
+    assert type(excinfo.value) is ValueError
+
+
+def test_non_integer_ratio_worker_init_raises_value_error(monkeypatch):
+    groups = [attention_group()]
+    monkeypatch.setattr(pool_worker, "infer_group_block_sizes", lambda *args, **kwargs: [24])
+    monkeypatch.setattr(pool_worker, "infer_cacheable_group_ids", lambda *args, **kwargs: [0])
+    worker = object.__new__(KVPoolWorker)
+    worker.dcp_size = 1
+    worker._compute_use_hybrid = lambda *args, **kwargs: False
+    worker._uses_mamba_kv_cache = lambda *args, **kwargs: False
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role="kv_both"),
+        speculative_config=None,
+        num_hash_lookahead_tokens=0,
+        cache_config=SimpleNamespace(block_size=24),
+    )
+    kv_cache_config = SimpleNamespace(kv_cache_groups=groups, hash_block_size=16)
+    with pytest.raises(ValueError) as excinfo:
+        worker._init_kv_transfer_config(vllm_config, {}, False, kv_cache_config)
+    assert type(excinfo.value) is ValueError
+
+
+@pytest.mark.parametrize("use_coordinator", [True, False])
+@pytest.mark.parametrize("scenario", ["no_cacheable_groups", "empty_lookup_keys"])
+def test_empty_kv_groups_with_hbm_prefix_do_not_crash(tmp_path, monkeypatch, use_coordinator, scenario):
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 128
+    hbm_hit_tokens = 32
+    hashes = make_hashes(token_len // 4)
+    worker = make_worker([attention_group()], hashes, token_len, use_coordinator=use_coordinator)
+    if scenario == "no_cacheable_groups":
+        if worker.cache_coordinator is not None:
+            worker.cache_coordinator.cacheable_group_ids = []
+    else:
+        worker._build_lookup_keys = lambda *args, **kwargs: ([], [], [])
+        if worker.cache_coordinator is not None:
+            # Make the coordinator decline so the empty-key fallback is exercised.
+            worker._lookup_with_coordinator = lambda *args, **kwargs: None
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=0)
+        trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert decode_hash_frames(recorder.frames) == [h.hex() for h in hashes[hbm_hit_tokens // 4 :]]
+        assert trimmed == full
+        if scenario == "no_cacheable_groups" and use_coordinator:
+            # B3: no cacheable groups must short-circuit to zero, never fall back.
+            assert trimmed == metadata.StoreLookupResult(0)
+        elif scenario == "empty_lookup_keys":
+            # Only the aligned local HBM prefix remains recoverable.
+            assert trimmed.hit_length == hbm_hit_tokens
+        else:
+            assert 0 <= trimmed.hit_length <= token_len
+
+
+@pytest.mark.parametrize("frame_hash_block_size", [8, 32])
+def test_server_rejects_hash_block_size_mismatch(tmp_path, monkeypatch, caplog, frame_hash_block_size):
+    config = make_config(tmp_path, monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    token_len = 64
+    hashes = [BlockHash((0xC0FFEE00 + index).to_bytes(32, "big")) for index in range(16)]
+    worker = make_worker([attention_group(16)], hashes, token_len, hash_block_size=16)
+    omitted = 16 // frame_hash_block_size
+    num_hashes = token_len // frame_hash_block_size
+    frames = v2_frames(token_len, hashes[omitted:num_hashes], 16, hash_block_size=frame_hash_block_size)
+    with running_rpc(worker, config), raw_req(config) as socket:
+        socket.send_multipart(frames)
+        assert socket.recv_multipart() == [RESP_ERR]
+        # The REP loop survives and still serves a matching-granularity request.
+        socket.send_multipart(v2_frames(token_len, hashes[1:4], 16, hash_block_size=16))
+        response = socket.recv_multipart()
+        assert response != [RESP_ERR]
+        hit_length, _ = MsgpackDecoder(tuple[int, tuple[metadata.TailKeyBoundary, ...]]).decode(response)
+        assert hit_length > 0
+    for block_hash in hashes:
+        assert block_hash.hex() not in caplog.text
+
+
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("use_coordinator", [True, False])
+def test_full_hbm_direct_v2_coordinator_and_fallback_match_full_payload(
+    tmp_path, monkeypatch, use_coordinator, partial
+):
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 96
+    hashes = make_hashes(token_len // 4)
+    worker = make_worker([attention_group()], hashes, token_len, partial=partial, use_coordinator=use_coordinator)
+    exists_spy = Mock(wraps=worker.m_store.exists)
+    worker.m_store.exists = exists_spy
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=token_len, hash_block_size=0)
+        trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=token_len, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert len(recorder.frames) == 6
+        assert decode_hash_frames(recorder.frames) == []
+        assert trimmed == full
+        if use_coordinator and partial:
+            # B2: Core arbitrates the full HBM hit and keeps the last hash
+            # block for recomputation; no external exists query is needed.
+            assert trimmed.hit_length == token_len - worker.hash_block_size
+            exists_spy.assert_not_called()
+        else:
+            assert trimmed.hit_length == token_len
+        assert trimmed.tail_key_boundaries == ()
+
+
+@pytest.mark.parametrize("use_coordinator", [True, False])
+@pytest.mark.parametrize("hbm_hit_tokens", [32, 100])
+def test_heterogeneous_missing_external_keys_match_full_payload(tmp_path, monkeypatch, use_coordinator, hbm_hit_tokens):
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 256
+    hash_block_size = 16
+    hashes = make_hashes(token_len // hash_block_size)
+    groups = [attention_group(16), mamba_group(64)]
+    worker = make_worker(groups, hashes, token_len, use_coordinator=use_coordinator, hash_block_size=hash_block_size)
+    # External store only holds a prefix of the later chunks: attention up to
+    # token 160, mamba up to token 128, so missing keys truncate the hit early.
+    db = worker.token_database
+    partial_coordinator = worker.cache_coordinator is not None and worker.cache_coordinator.enable_partial_hash_hits
+    keys = []
+    for group_id, keep_tokens in enumerate((160, 128)):
+        if partial_coordinator:
+            keys.extend(db._get_key_prefix(group_id) + h.hex() for h in hashes[: keep_tokens // hash_block_size])
+        else:
+            keys.extend(
+                key for _, _, key, _ in db.process_token_key_strings(keep_tokens, hashes, kv_cache_group_id=group_id)
+            )
+    worker.m_store = ByteStore(keys)
+    with running_rpc(worker, config) as (client, _):
+        full = client.lookup(token_len, hashes, [0, 1], hbm_hit_tokens=0, hash_block_size=0)
+        assert 0 < full.hit_length < token_len
+        trimmed = client.lookup(
+            token_len, hashes, [0, 1], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=hash_block_size
+        )
+        assert trimmed == full
+        assert trimmed.hit_length == full.hit_length
+        assert trimmed.tail_key_boundaries == full.tail_key_boundaries
+
+        scheduler = make_scheduler(worker, config, client)
+        request = SimpleNamespace(
+            request_id="heterogeneous-missing",
+            num_tokens=token_len,
+            prompt_token_ids=list(range(token_len)),
+            block_hashes=hashes,
+        )
+        full_plan = scheduler.get_num_new_matched_tokens(request, 0)
+        full_spec = scheduler.load_specs.pop(request.request_id)
+        scheduler.client = Mock(closed=False, lookup=Mock(return_value=trimmed))
+        trimmed_plan = scheduler.get_num_new_matched_tokens(request, hbm_hit_tokens)
+        trimmed_spec = scheduler.load_specs[request.request_id]
+        assert trimmed_plan[1] == full_plan[1]
+        assert trimmed_plan[0] + hbm_hit_tokens == full_plan[0]
+        for field in dataclasses.fields(full_spec):
+            if field.name == "vllm_cached_tokens":
+                assert getattr(trimmed_spec, field.name) == hbm_hit_tokens
+            else:
+                assert getattr(trimmed_spec, field.name) == getattr(full_spec, field.name)
+
+
+def test_server_handler_always_disables_layerwise(tmp_path, monkeypatch):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(16)
+    worker = make_worker([attention_group()], hashes, 64)
+    recorded = []
+    original = worker.lookup_scheduler
+
+    def spy(token_len, block_hashes, kv_cache_group_ids=None, **kwargs):
+        recorded.append(kwargs.get("use_layerwise"))
+        return original(token_len, block_hashes, kv_cache_group_ids, **kwargs)
+
+    worker.lookup_scheduler = spy
+    with running_rpc(worker, config) as (client, _):
+        client.lookup(64, hashes, [0], hbm_hit_tokens=0, hash_block_size=0)
+        client.lookup(64, hashes, [0], hbm_hit_tokens=16, hash_block_size=4)
+        with raw_req(config) as socket:
+            socket.send_multipart(v2_frames(64, hashes[4:], 16))
+            assert socket.recv_multipart() != [RESP_ERR]
+    assert recorded == [False, False, False]
+
+
+def test_layerwise_build_lookup_keys_supports_optional_mask_num():
+    owner = next(
+        obj
+        for obj in vars(layerwise_pool_worker).values()
+        if isinstance(obj, type)
+        and obj.__module__ == layerwise_pool_worker.__name__
+        and "_build_lookup_keys" in obj.__dict__
+    )
+    assert inspect.signature(owner._build_lookup_keys).parameters["mask_num"].default == 0
+
+    worker = object.__new__(owner)
+    worker.num_layers = 2
+    pool_key = PoolKey(KeyMetadata("model", 0, 0, 0, 0), make_hashes(1)[0].hex())
+    db = Mock()
+    db.process_tokens.return_value = [(16, 32, pool_key)]
+    worker.token_database = db
+    hashes = make_hashes(16)
+
+    keys, starts, ends = worker._build_lookup_keys(64, hashes, 0)
+    db.process_tokens.assert_called_once_with(64, hashes, mask_num=0, kv_cache_group_id=0)
+    assert len(keys) == worker.num_layers
+    assert starts == [16]
+    assert ends == [32]
+
+    db.process_tokens.reset_mock()
+    db.process_tokens.return_value = [(48, 64, pool_key)]
+    keys, starts, ends = worker._build_lookup_keys(64, hashes, 0, mask_num=32)
+    db.process_tokens.assert_called_once_with(64, hashes, mask_num=32, kv_cache_group_id=0)
+    assert len(keys) == worker.num_layers
+    assert starts == [48]
+    assert ends == [64]
+
+
+@pytest.mark.parametrize("group_sizes", [(16, 32), (16, 64)])
+@pytest.mark.parametrize("hbm_hit_tokens", [48, 80, 100])
+@pytest.mark.parametrize("external", ["all_miss", "partial_hit"])
+def test_non_coordinator_heterogeneous_local_alignment_intersection(
+    tmp_path, monkeypatch, group_sizes, hbm_hit_tokens, external
+):
+    # B1: with the coordinator disabled, unaligned HBM prefixes must still
+    # yield the transfer-aligned local intersection instead of collapsing to 0.
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 256
+    hash_block_size = 4
+    hashes = make_hashes(token_len // hash_block_size)
+    groups = [attention_group(group_sizes[0]), mamba_group(group_sizes[1])]
+    worker = make_worker(groups, hashes, token_len, use_coordinator=False)
+    keys = []
+    if external == "partial_hit":
+        # Attention persists up to token 160, mamba up to token 128.
+        for group_id, keep_tokens in enumerate((160, 128)):
+            keys.extend(
+                key
+                for _, _, key, _ in worker.token_database.process_token_key_strings(
+                    keep_tokens, hashes, kv_cache_group_id=group_id
+                )
+            )
+    worker.m_store = ByteStore(keys)
+    granularity = math.lcm(*group_sizes)
+    if external == "all_miss":
+        expected = min(hbm_hit_tokens // size * size // granularity * granularity for size in group_sizes)
+    else:
+        expected = 128
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0, 1], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=0)
+        trimmed = client.lookup(
+            token_len, hashes, [0, 1], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=hash_block_size
+        )
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert decode_hash_frames(recorder.frames) == [h.hex() for h in hashes[hbm_hit_tokens // hash_block_size :]]
+        assert trimmed == full
+        assert trimmed.hit_length == expected
+
+
+@pytest.mark.parametrize(
+    ("group_sizes", "mamba_hit_ends", "expected"),
+    [((16, 32), (64, 160), 160), ((16, 64), (128, 256), 128)],
+)
+@pytest.mark.parametrize("hbm_hit_tokens", [48, 80, 100])
+def test_non_coordinator_mamba_align_state_discontinuous_intersection(
+    tmp_path, monkeypatch, group_sizes, mamba_hit_ends, expected, hbm_hit_tokens
+):
+    # B1: align-state mamba groups collect discontinuous external hits; the
+    # final intersection must keep the later common boundary, not truncate at
+    # the first missing mamba chunk.
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 256
+    hash_block_size = 4
+    hashes = make_hashes(token_len // hash_block_size)
+    groups = [attention_group(group_sizes[0]), mamba_group(group_sizes[1])]
+    worker = make_worker(groups, hashes, token_len, use_coordinator=False)
+    worker.group_uses_align_state = [False, True]
+    keys = []
+    for group_id in range(len(groups)):
+        for _, end, key, _ in worker.token_database.process_token_key_strings(
+            token_len, hashes, kv_cache_group_id=group_id
+        ):
+            if (group_id == 0 and end <= 160) or (group_id == 1 and end in mamba_hit_ends):
+                keys.append(key)
+    worker.m_store = ByteStore(keys)
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0, 1], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=0)
+        trimmed = client.lookup(
+            token_len, hashes, [0, 1], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=hash_block_size
+        )
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert decode_hash_frames(recorder.frames) == [h.hex() for h in hashes[hbm_hit_tokens // hash_block_size :]]
+        assert trimmed == full
+        assert trimmed.hit_length == expected
+
+
+@pytest.mark.parametrize("token_len", [48, 64])
+def test_non_coordinator_granularity_larger_than_group_block_aligns_local_hit(tmp_path, monkeypatch, token_len):
+    # B1: a single group whose transfer granularity exceeds its block size
+    # must report the aligned local prefix (32), never the raw HBM hit (48).
+    config = make_config(tmp_path, monkeypatch)
+    hbm_hit_tokens = 48
+    hashes = make_hashes(16)
+    worker = make_worker([attention_group(16)], hashes, token_len, use_coordinator=False)
+    worker.cache_transfer_granularity = 32
+    worker.m_store = ByteStore([])
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=0)
+        trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert trimmed == full
+        assert trimmed.hit_length == 32
+
+
+def test_full_hbm_partial_coordinator_lookahead_reserves_tail(tmp_path, monkeypatch):
+    # B2: full HBM hit with lookahead keeps the lookahead arbitration and
+    # never queries the external store.
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 96
+    lookahead = 16
+    hashes = make_hashes(token_len // 4)
+    worker = make_worker([attention_group()], hashes, token_len, partial=True, use_coordinator=True)
+    worker.cache_coordinator.num_hash_lookahead_tokens = lookahead
+    exists_spy = Mock(wraps=worker.m_store.exists)
+    worker.m_store.exists = exists_spy
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=token_len, hash_block_size=0)
+        trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=token_len, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert decode_hash_frames(recorder.frames) == []
+        assert trimmed == full
+        assert trimmed.hit_length == token_len - lookahead
+        assert trimmed.tail_key_boundaries == ()
+        exists_spy.assert_not_called()
+
+
+def test_full_hbm_partial_coordinator_hybrid_groups_skip_external_exists(tmp_path, monkeypatch):
+    # B2: hybrid Attention(16) + Mamba(64) full HBM hit obeys the joint
+    # mixed-group and last-token arbitration without any external exists call.
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 128
+    hashes = make_hashes(token_len // 4)
+    groups = [attention_group(16), mamba_group(64)]
+    worker = make_worker(groups, hashes, token_len, partial=True, use_coordinator=True)
+    exists_spy = Mock(wraps=worker.m_store.exists)
+    worker.m_store.exists = exists_spy
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0, 1], hbm_hit_tokens=token_len, hash_block_size=0)
+        trimmed = client.lookup(token_len, hashes, [0, 1], hbm_hit_tokens=token_len, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert decode_hash_frames(recorder.frames) == []
+        assert trimmed == full
+        assert trimmed.hit_length == token_len - worker.hash_block_size
+        assert trimmed.tail_key_boundaries == ()
+        exists_spy.assert_not_called()
+
+
+def test_full_hbm_partial_coordinator_without_hashes_returns_zero(tmp_path, monkeypatch):
+    # B2: token_len < hash_block_size leaves no request hashes to arbitrate.
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 3
+    hashes = make_hashes(1)
+    worker = make_worker([attention_group()], hashes, token_len, partial=True, use_coordinator=True)
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=token_len, hash_block_size=0)
+        trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=token_len, hash_block_size=4)
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert decode_hash_frames(recorder.frames) == []
+        assert trimmed == metadata.StoreLookupResult(0)
+        assert trimmed == full
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [b""],
+        [LOOKUP_MSG_V2],
+        [LOOKUP_MSG_V2, b"\x00\x00\x00\x00", b"\x00", b"\x00"],
+        [LOOKUP_MSG, b"\x00\x00\x00\x00"],
+    ],
+    ids=["empty_frame", "v2_header_only", "v2_below_minimum", "legacy_below_minimum"],
+)
+def test_server_rejects_truncated_frames_without_crashing(tmp_path, monkeypatch, frames):
+    # B4: empty or below-minimum frames must yield RESP_ERR and keep serving.
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(24)
+    worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
+    with running_rpc(worker, config), raw_req(config) as socket:
+        socket.send_multipart(frames)
+        assert socket.recv_multipart() == [RESP_ERR]
+        socket.send_multipart(v2_frames(96, hashes, 0))
+        assert socket.recv_multipart() != [RESP_ERR]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("hashes", "deadbeef"),
+        ("hashes", {"k": "v"}),
+        ("hashes", [1, 2]),
+        ("kv_group_ids", "0"),
+        ("kv_group_ids", {"a": 1}),
+        ("kv_group_ids", [True]),
+        ("kv_group_ids", ["0"]),
+        ("kv_group_ids", 123),
+    ],
+)
+def test_server_rejects_invalid_v2_field_types(tmp_path, monkeypatch, caplog, field, value):
+    # B4: wrongly typed hashes/group-id fields are rejected without crashing
+    # the REP loop and without ever logging request hash payloads.
+    config = make_config(tmp_path, monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    hashes = make_hashes(24)
+    sentinel = BlockHash(bytes.fromhex("feedface" * 8))
+    hashes[20] = sentinel
+    worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
+    frames = v2_frames(96, hashes[16:], 64)
+    encoder = MsgpackEncoder()
+    if field == "hashes":
+        frames[5:] = encoder.encode(value)
+    else:
+        frames[2:3] = encoder.encode(value)
+    with running_rpc(worker, config), raw_req(config) as socket:
+        socket.send_multipart(frames)
+        assert socket.recv_multipart() == [RESP_ERR]
+        socket.send_multipart(v2_frames(96, hashes, 0))
+        assert socket.recv_multipart() != [RESP_ERR]
+    assert sentinel.hex() not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("hbm_hit_tokens", "omitted_hashes"),
+    [(-1, 0), (65, 0), (16, -1), (16, 3), (0, 2)],
+)
+def test_lookup_scheduler_rejects_invalid_omitted_hashes(caplog, hbm_hit_tokens, omitted_hashes):
+    # S4: direct entry points validate coordinates before touching hashes and
+    # report a safe zero hit without leaking hash payloads into logs.
+    caplog.set_level(logging.DEBUG)
+    hashes = make_hashes(16)
+    sentinel = BlockHash(bytes.fromhex("feedface" * 8))
+    hashes[7] = sentinel
+    worker = make_worker([attention_group()], hashes, 64)
+    result = worker.lookup_scheduler(64, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, omitted_hashes=omitted_hashes)
+    assert result == metadata.StoreLookupResult(0)
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)
+    assert sentinel.hex() not in caplog.text
+
+
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("use_coordinator", [True, False])
+def test_lookup_scheduler_omitted_hashes_matches_full_hashes(use_coordinator, partial):
+    # S4: a suffix-only call with matching omitted_hashes is equivalent to the
+    # complete hash sequence with omitted_hashes=0.
+    hashes = make_hashes(16)
+    worker = make_worker([attention_group()], hashes, 64, partial=partial, use_coordinator=use_coordinator)
+    full = worker.lookup_scheduler(64, hashes, [0], hbm_hit_tokens=16, omitted_hashes=0)
+    trimmed = worker.lookup_scheduler(64, hashes[4:], [0], hbm_hit_tokens=16, omitted_hashes=4)
+    assert trimmed == full
+    assert full.hit_length > 16
+
+
+@pytest.mark.parametrize("response_kind", ["invalid_msgpack", "wrong_shape"])
+def test_v2_client_sanitizes_response_decode_errors(tmp_path, monkeypatch, caplog, response_kind):
+    # S4: a peer echoing a sentinel hash inside a malformed V2 response must
+    # not leak it into any log line; the client fails closed and closes.
+    config = make_config(tmp_path, monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    sentinel_hex = "feedface" * 8
+    ctx = zmq.Context()
+    server = ctx.socket(zmq.REP)
+    server.bind(f"ipc://{envs.VLLM_RPC_BASE_PATH}/lookup_rpc_port_0_dp_rank0")
+    errors = []
+
+    def serve():
+        try:
+            server.recv_multipart()
+            if response_kind == "invalid_msgpack":
+                server.send_multipart([b"\xc1" + sentinel_hex.encode()])
+            else:
+                server.send_multipart(MsgpackEncoder().encode((sentinel_hex,)))
+        except Exception as exc:  # pragma: no cover - defensive thread report
+            errors.append(exc)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    client = LookupKeyClient(config)
+    try:
+        result = client.lookup(64, make_hashes(16), [0], hbm_hit_tokens=32, hash_block_size=4)
+        assert result == metadata.StoreLookupResult(0)
+        assert client.closed is True
+    finally:
+        client.close()
+        thread.join(timeout=5)
+        server.close(linger=0)
+        ctx.term()
+    assert not errors
+    assert sentinel_hex not in caplog.text
+
+
+def _lookup_external_keys(worker, hashes, group_ids, hash_indices):
+    keys = []
+    for group_id in group_ids:
+        prefix = worker.token_database._get_key_prefix(group_id)
+        keys.extend(prefix + hashes[index].hex() for index in hash_indices)
+    return keys
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param("aligned_boundary", id="A-aligned-hbm-prefix"),
+        pytest.param("unaligned_boundary", id="B-unaligned-hbm-prefix"),
+        pytest.param("heterogeneous_lookahead", id="C-heterogeneous-lookahead"),
+        pytest.param("one_block_outside", id="D-tail-hash-outside-hbm"),
+    ],
+)
+def test_tail_boundary_inside_hbm_prefix_matches_full_hashes(tmp_path, monkeypatch, scenario):
+    if scenario == "aligned_boundary":
+        groups = [attention_group(block_size=16)]
+        token_len, hbm_hit_tokens, hash_block_size = 96, 64, 4
+        external_hash_indices = ()
+        lookahead_tokens = 0
+    elif scenario == "unaligned_boundary":
+        groups = [attention_group(block_size=64)]
+        token_len, hbm_hit_tokens, hash_block_size = 192, 100, 16
+        external_hash_indices = ()
+        lookahead_tokens = 0
+    elif scenario == "heterogeneous_lookahead":
+        groups = [attention_group(block_size=16), mamba_group(block_size=64)]
+        token_len, hbm_hit_tokens, hash_block_size = 192, 100, 16
+        external_hash_indices = (6, 7, 8, 9, 10, 11)
+        lookahead_tokens = 96
+    else:
+        groups = [attention_group(block_size=64)]
+        token_len, hbm_hit_tokens, hash_block_size = 192, 100, 16
+        external_hash_indices = (6, 7)
+        lookahead_tokens = 0
+
+    hashes = make_hashes(token_len // hash_block_size)
+    group_ids = tuple(range(len(groups)))
+    config = make_config(tmp_path, monkeypatch)
+    worker = make_worker(
+        groups,
+        hashes,
+        token_len,
+        partial=True,
+        use_coordinator=True,
+        hash_block_size=hash_block_size,
+    )
+    worker.cache_coordinator.num_hash_lookahead_tokens = lookahead_tokens
+
+    # The worker store represents external suffix availability. The HBM prefix
+    # is supplied by the caller and therefore needs no external keys.
+    if external_hash_indices:
+        external_keys = _lookup_external_keys(worker, hashes, group_ids, external_hash_indices)
+        worker.m_store = ByteStore(external_keys)
+    else:
+        worker.m_store = ByteStore()
+
+    with running_rpc(worker, config) as (client, _):
+        trimmed = client.lookup(
+            token_len,
+            hashes,
+            list(group_ids),
+            hbm_hit_tokens=hbm_hit_tokens,
+            hash_block_size=hash_block_size,
+        )
+        full = worker.lookup_scheduler(
+            token_len,
+            hashes,
+            list(group_ids),
+            use_layerwise=False,
+            hbm_hit_tokens=hbm_hit_tokens,
+        )
+
+    assert trimmed == full
+    if scenario == "one_block_outside":
+        assert full.hit_length > hbm_hit_tokens
+        assert trimmed.tail_key_boundaries
+        assert trimmed.tail_key_boundaries == full.tail_key_boundaries
+    else:
+        assert full.hit_length <= hbm_hit_tokens
+        assert trimmed.tail_key_boundaries == ()
+        assert trimmed.tail_key_boundaries == full.tail_key_boundaries
+
+
+def test_server_exception_branch_redacts_hash_payloads(tmp_path, monkeypatch, caplog):
+    config = make_config(tmp_path, monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    sentinel_hex = "cafebabe" * 8
+    hashes = make_hashes(16)
+    worker = make_worker(
+        [attention_group(block_size=16)],
+        hashes,
+        64,
+        partial=True,
+        use_coordinator=True,
+        hash_block_size=4,
+    )
+    original_lookup = worker.lookup_scheduler
+
+    def fail_lookup(*args, **kwargs):
+        raise RuntimeError(f"backend failure on key={sentinel_hex}")
+
+    with running_rpc(worker, config) as (client, _):
+        monkeypatch.setattr(worker, "lookup_scheduler", fail_lookup)
+        result = client.lookup(
+            64,
+            hashes,
+            [0],
+            hbm_hit_tokens=32,
+            hash_block_size=4,
+        )
+        assert result == metadata.StoreLookupResult(0)
+
+        # The first client is closed by the RESP_ERR path. A fresh client
+        # proves that the Server REP loop survived the backend exception.
+        monkeypatch.setattr(worker, "lookup_scheduler", original_lookup)
+        recovered_client = LookupKeyClient(config)
+        try:
+            recovered_client.socket.setsockopt(zmq.RCVTIMEO, 5000)
+            recovered = recovered_client.lookup(
+                64,
+                hashes,
+                [0],
+                hbm_hit_tokens=32,
+                hash_block_size=4,
+            )
+            assert recovered.hit_length > 0
+        finally:
+            recovered_client.close()
+
+    assert sentinel_hex not in caplog.text
+
+
+@pytest.mark.parametrize("field", ["token_len", "hbm_hit_tokens"])
+@pytest.mark.parametrize(
+    "raw_bytes",
+    [b"", b"\x00\x00\x01", b"\x00\x00\x00\x00\x01"],
+    ids=["0_bytes", "3_bytes", "5_bytes"],
+)
+def test_server_rejects_legacy_malformed_u32_frames(tmp_path, monkeypatch, field, raw_bytes):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(24)
+    worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
+    worker.lookup_scheduler = Mock(wraps=worker.lookup_scheduler)
+    encoder = MsgpackEncoder()
+    token_len = 96
+    hbm_hit_tokens = 64
+    token_bytes = raw_bytes if field == "token_len" else token_len.to_bytes(4, "big")
+    hbm_bytes = raw_bytes if field == "hbm_hit_tokens" else hbm_hit_tokens.to_bytes(4, "big")
+    frames = [
+        LOOKUP_MSG,
+        token_bytes,
+        encoder.encode([0])[0],
+        hbm_bytes,
+        *encoder.encode([h.hex() for h in hashes]),
+    ]
+    with running_rpc(worker, config) as (client, _), raw_req(config) as socket:
+        socket.send_multipart(frames)
+        assert socket.recv_multipart() == [RESP_ERR]
+        assert worker.lookup_scheduler.call_count == 0
+        result = client.lookup(96, hashes, [0], hbm_hit_tokens=64, hash_block_size=4)
+        assert result.hit_length > 0
+
+
+@pytest.mark.parametrize("payload_kind", ["ascii_hex", "raw_bytes"])
+def test_server_unknown_msg_type_redacts_raw_bytes(tmp_path, monkeypatch, caplog, payload_kind):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(24)
+    worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
+    caplog.set_level(logging.DEBUG)
+    sentinel_hex = "deadbeef" * 8
+    sentinel_raw = bytes.fromhex(sentinel_hex)
+    bad_msg = sentinel_hex.encode("ascii") if payload_kind == "ascii_hex" else sentinel_raw
+    with running_rpc(worker, config) as (client, _), raw_req(config) as socket:
+        socket.send_multipart([bad_msg])
+        assert socket.recv_multipart() == [RESP_ERR]
+        result = client.lookup(96, hashes, [0], hbm_hit_tokens=64, hash_block_size=4)
+        assert result.hit_length > 0
+    assert sentinel_hex not in caplog.text
+    assert repr(sentinel_raw) not in caplog.text
+    assert sentinel_raw[:4].hex() not in caplog.text
+    assert "\\xde\\xad\\xbe\\xef" not in caplog.text
+    assert f"len={len(bad_msg)}" in caplog.text
+
+
+@pytest.mark.parametrize("msg_kind", ["legacy", "v2"])
+@pytest.mark.parametrize("bad_groups", [[-1], [0, -2]], ids=["single_negative", "mixed_negative"])
+def test_server_rejects_negative_group_id(tmp_path, monkeypatch, msg_kind, bad_groups):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(24)
+    worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
+    worker.lookup_scheduler = Mock(wraps=worker.lookup_scheduler)
+    encoder = MsgpackEncoder()
+    if msg_kind == "v2":
+        frames = v2_frames(96, hashes, 64, group_ids=bad_groups)
+    else:
+        frames = [
+            LOOKUP_MSG,
+            (96).to_bytes(4, "big"),
+            encoder.encode(bad_groups)[0],
+            (64).to_bytes(4, "big"),
+            *encoder.encode([h.hex() for h in hashes]),
+        ]
+    with running_rpc(worker, config) as (client, _), raw_req(config) as socket:
+        socket.send_multipart(frames)
+        assert socket.recv_multipart() == [RESP_ERR]
+        assert worker.lookup_scheduler.call_count == 0
+        result = client.lookup(96, hashes, [0], hbm_hit_tokens=64, hash_block_size=4)
+        assert result.hit_length > 0
