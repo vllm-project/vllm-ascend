@@ -15,6 +15,8 @@ variants:
       ascend_910c: 8
     supported_hardware:
       - ascend_910c
+    extra_env: &ascend_aiv
+      HCCL_OP_EXPANSION_MODE: AIV
     extra_args:
       - '--enable-expert-parallel'
       - '--data-parallel-size'
@@ -46,13 +48,11 @@ variants:
     label: W8A8 (Ascend A3)
     precision: int8
     vram_minimum_gb: 513
-    description: ModelSlim INT8 W8A8 for one Atlas 800 A3 node (16x Ascend 910C) - tutorial layout TP4 + DP4 + EP with the Eagle3 GQA head. Requires --quantization ascend; weights come from ModelScope.
+    description: ModelSlim INT8 W8A8 for one Atlas 800 A3 node (16x Ascend 910C) - tutorial layout TP4 + DP4 + EP with DSpark. Requires --quantization ascend; weights come from ModelScope.
     tp:
       ascend_910c: 4
     supported_hardware:
       - ascend_910c
-    default_modes:
-      spec_decoding: eagle3_gqa
     extra_args:
       - '--enable-expert-parallel'
       - '--data-parallel-size'
@@ -92,13 +92,11 @@ variants:
     label: MXFP8 (Ascend A5)
     precision: mxfp8
     vram_minimum_gb: 513
-    description: NPU MXFP8 (W8A8C8, where C8 is dynamic KV-cache quantization) for one 950DT node (8x Ascend 950DT) - tutorial layout TP4 + DP2 + EP with the Eagle3 GQA head. Requires --quantization mxfp8 and --kv-cache-dtype fp8.
+    description: NPU MXFP8 (W8A8C8, where C8 is dynamic KV-cache quantization) for one 950DT node (8x Ascend 950DT) - tutorial layout TP4 + DP2 + EP with DSpark. Requires --quantization mxfp8 and --kv-cache-dtype fp8.
     tp:
       ascend_950dt_8x: 4
     supported_hardware:
       - ascend_950dt_8x
-    default_modes:
-      spec_decoding: eagle3_gqa
     extra_args:
       - '--enable-expert-parallel'
       - '--data-parallel-size'
@@ -159,9 +157,9 @@ guide_sections:
 
     | Layout | Weights | Variant or preset |
     | --- | --- | --- |
-    | A3, 128K, TP4 / DP4 | W8A8 | [ascend_w8a8](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_tp&nodes=1) |
+    | A3, 128K, TP4 / DP4 | W8A8 | [ascend_w8a8_128k](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_tp&nodes=1&preset=ascend_w8a8_128k) |
     | A3, 128K, TP8 / DP2 | BF16 | [ascend_bf16](?hardware=ascend_910c&variant=ascend_bf16&strategy=single_node_tp&nodes=1) |
-    | A5, 128K, TP4 / DP2 | MXFP8 | [ascend_mxfp8](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1) |
+    | A5, 128K, TP4 / DP2 | MXFP8 | [ascend_mxfp8_128k](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_128k) |
     | A3, 1M, TP4 / PP4 | W8A8 | [ascend_w8a8_1m](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_tp&nodes=1&preset=ascend_w8a8_1m) |
     | A5, 1M, TP8 / PP1 | MXFP8 | [ascend_mxfp8_1m_tp8](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_1m_tp8) |
     | A5, 1M, TP4 / PP2 | MXFP8 | [ascend_mxfp8_1m_pp2](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_1m_pp2) |
@@ -191,8 +189,14 @@ guide_sections:
     modelscope download --model MiniMax/MiniMax-M3              --local_dir ./MiniMax-M3
     modelscope download --model Eco-Tech/MiniMax-M3-w8a8-0626   --local_dir ./MiniMax-M3-w8a8
     modelscope download --model MiniMax/MiniMax-M3-MXFP8        --local_dir ./MiniMax-M3-MXFP8
-    modelscope download --model Inferact/MiniMax-M3-EAGLE3-GQA  --local_dir ./MiniMax-M3-EAGLE3
+    modelscope download --model nv-community/MiniMax-M3-DSpark  --local_dir ./MiniMax-M3-DSpark
     ```
+
+    The 128K W8A8 and MXFP8 single-node presets, both dual-node presets
+    and all 128K PD presets use DSpark with seven speculative tokens.
+    The draft runs eagerly and uses BF16 KV on 950DT. Select the linked
+    preset to include DSpark. Baseline, BF16 single-node and all 1M
+    layouts omit the draft model.
 
     `--quantization` must match the checkpoint: `ascend` for W8A8, `mxfp8` for
     MXFP8, and no value for BF16 - a stray quant method aborts the load.
@@ -236,7 +240,8 @@ guide_sections:
     | A3, 2 nodes, TP8 / DP4 / local DP2 | BF16 | [A3 BF16 dual-node](?hardware=ascend_910c&variant=ascend_bf16&strategy=multi_node_tp_dp&nodes=2&preset=ascend_bf16_dual_node) |
     | A3, 2 nodes, TP4 / DP8 / local DP4 | W8A8 | [A3 W8A8 dual-node](?hardware=ascend_910c&variant=ascend_w8a8&strategy=multi_node_tp_dp&nodes=2&preset=ascend_w8a8_dual_node) |
     | A3, 1 P + 2 D nodes, P TP4 / PP4 and D TP4 / DP8 | W8A8 | [A3 W8A8 PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd) |
-    | 950DT, 1 P + 1 D node, TP4 / DP2 per role | MXFP8 | [950DT MXFP8 PD](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd) |
+    | 950DT, 1 P + 1 D node, TP4 / DP2 per role | MXFP8 | [950DT MXFP8 PD (2 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd) |
+    | 950DT, 1 P + 2 D nodes, P TP4 / DP2 and D TP4 / DP4 | MXFP8 | [950DT MXFP8 PD (3 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd_3node) |
     | A3, 1 P + 2 D nodes, P TP8 / PP2 and D TP8 / DP4 | W8A8 | [A3 W8A8 1M PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_1m_pd) |
 
     In the A3 W8A8 dual-node layout, TP4 uses four NPUs per DP rank, so
@@ -260,8 +265,16 @@ guide_sections:
     the Ascend proxy. The default `ROUTER_PORT` is 8009 for the sub-1M presets
     and 18919 for A3 1M.
 
-    The 950DT preset follows the two-node SuperPod (UB) example. Set up the
-    CANN/Mooncake library paths and host devices as described in
+    The 950DT SuperPod (UB) presets default to one Prefill and one Decode
+    node. The three-node preset adds a second Decode node for 24 NPUs in
+    total. Each Decode node runs two TP4 ranks in the same DP4 group.
+    Start Decode ranks 0–1 on `$DECODE_NODE_1` first. Once the DP coordinator
+    starts, launch ranks 2–3 on `$DECODE_NODE_2`. The generated commands
+    and proxy use ports 31060 and 31061 on each distinct Decode host.
+    To use the tutorial's 31062 and 31063 on the second host, change its
+    `--port` to 31062 and the last two proxy `--decoder-ports` accordingly.
+
+    Set up the CANN/Mooncake library paths and host devices as described in
     [the 950DT tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#531-prefill-decode-disaggregation).
     Before running the generated shell or Docker commands, run
     `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in the same shell.
@@ -273,7 +286,7 @@ guide_sections:
     Check the reported KV token capacity on your hardware before serving a 1M
     request.
 
-    [Tutorial revision used for these settings](https://github.com/vllm-project/vllm-ascend/blob/ae51b78c2e47542089b98437a80ba874cce8100c/docs/source/tutorials/models/MiniMax-M3.md)
+    [Tutorial revision used for these settings](https://github.com/vllm-project/vllm-ascend/blob/cad15ec6d1850f9085307207f24c7341f5b65253/docs/source/tutorials/models/MiniMax-M3.md)
 hardware_overrides:
   npu:
     extra_args:
@@ -282,7 +295,6 @@ hardware_overrides:
       - mp
     extra_env:
       VLLM_USE_V2_MODEL_RUNNER: '1'
-      HCCL_OP_EXPANSION_MODE: AIV
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
 hardware_notes:
   ascend_910c:
@@ -305,16 +317,7 @@ features:
           npu: unsupported
       eagle3_gqa:
         hardware:
-          npu: supported
-        hardware_overrides:
-          ascend_910c:
-            args:
-              - '--speculative-config'
-              - '{"model":"Inferact/MiniMax-M3-EAGLE3-GQA","method":"eagle3","num_speculative_tokens":3}'
-          ascend_950dt_8x:
-            args:
-              - '--speculative-config'
-              - '{"model":"Inferact/MiniMax-M3-EAGLE3-GQA","method":"eagle3","num_speculative_tokens":3,"kv_cache_dtype":"bfloat16"}'
+          npu: unsupported
   encoder_parallel:
     hardware_overrides:
       npu:
@@ -322,8 +325,32 @@ features:
           - '--mm-encoder-tp-mode'
           - data
 
-# The variants provide the 128K single-node defaults for each ModelScope checkpoint.
+# Keep DSpark in the tutorial presets. The core speculative modes use Eagle3.
 presets:
+  ascend_w8a8_128k:
+    label: A3 W8A8 128K TP4 / DP4
+    source: &ascend_single_source
+      label: MiniMax-M3 tutorial 5.1
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#51-single-node-online-deployment
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w8a8]
+    default: true
+    env: *ascend_aiv
+    args:
+      - --speculative-config
+      - &ascend_a3_dspark '{"model":"nv-community/MiniMax-M3-DSpark","method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
+  ascend_mxfp8_128k:
+    label: 950DT MXFP8 128K TP4 / DP2
+    source: *ascend_single_source
+    hardware: ascend_950dt_8x
+    strategy: single_node_tp
+    variants: [ascend_mxfp8]
+    default: true
+    env: *ascend_aiv
+    args:
+      - --speculative-config
+      - &ascend_a5_dspark '{"model":"nv-community/MiniMax-M3-DSpark","method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","enforce_eager":true}'
   ascend_w8a8_1m:
     label: A3 W8A8 1M TP4 / PP4
     source: &ascend_1m_source
@@ -333,7 +360,7 @@ presets:
     strategy: single_node_tp
     variants: [ascend_w8a8]
     select: &ascend_single_1m_select
-      features: {reasoning: true, tool_calling: false, spec_decoding: false}
+      features: {reasoning: true, tool_calling: false}
     remove_args: &ascend_w8a8_1m_remove
       [--api-server-count, --limit-mm-per-prompt, --enable-prefix-caching]
     args: [
@@ -370,7 +397,8 @@ presets:
       --max-model-len, '1048576', --max-num-seqs, '1', --max-num-batched-tokens, '2048',
       --no-enable-prefix-caching, --no-async-scheduling,
     ]
-    env: &ascend_mxfp8_1m_env
+    env:
+      HCCL_OP_EXPANSION_MODE: AIV
       HCCL_BUFFSIZE: '256'
       HCCL_SOCKET_IFNAME: $IFACE_NAME
       GLOO_SOCKET_IFNAME: $IFACE_NAME
@@ -397,7 +425,11 @@ presets:
       --max-num-seqs, '1', --max-num-batched-tokens, '8192',
       --no-enable-prefix-caching, --no-async-scheduling,
     ]
-    env: *ascend_mxfp8_1m_env
+    env:
+      HCCL_BUFFSIZE: '256'
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
     json_args:
       --additional-config: *ascend_mxfp8_1m_config
   ascend_bf16_dual_node:
@@ -412,8 +444,10 @@ presets:
     default: true
     select:
       nodes: 2
-      features: {reasoning: true, tool_calling: false, spec_decoding: eagle3_gqa}
+      features: {reasoning: true, tool_calling: false}
     args:
+      - --speculative-config
+      - *ascend_a3_dspark
       - --host
       - 0.0.0.0
       - --port
@@ -439,8 +473,10 @@ presets:
     default: true
     select:
       nodes: 2
-      features: {reasoning: true, tool_calling: false, spec_decoding: eagle3_gqa}
+      features: {reasoning: true, tool_calling: false}
     args:
+      - --speculative-config
+      - *ascend_a3_dspark
       - --host
       - 0.0.0.0
       - --port
@@ -465,13 +501,16 @@ presets:
     router_port: 8009
     variants: [ascend_w8a8]
     default: true
-    select: &ascend_pd_with_eagle3
+    select: &ascend_pd_select
       frontend: python
       pd_router: ascend
       pd_connector: mooncake_ascend
       kv_offload: 'off'
-      features: {reasoning: true, tool_calling: false, spec_decoding: eagle3_gqa}
-    args: &ascend_pd_args
+      features: {reasoning: true, tool_calling: false}
+    args:
+      - --speculative-config
+      - *ascend_a3_dspark
+      - --disable-hybrid-kv-cache-manager
       - --host
       - 0.0.0.0
       - --served-model-name
@@ -535,16 +574,24 @@ presets:
     router_port: 8009
     variants: [ascend_mxfp8]
     default: true
-    select: *ascend_pd_with_eagle3
-    args: *ascend_pd_args
-    remove_args:
+    select: *ascend_pd_select
+    args: &ascend_a5_pd_args
+      - --speculative-config
+      - *ascend_a5_dspark
+      - --host
+      - 0.0.0.0
+      - --served-model-name
+      - minimax-m3
+      - --seed
+      - '1024'
+    remove_args: &ascend_a5_pd_remove
       - --async-scheduling
       - --limit-mm-per-prompt
-    env:
+    env: &ascend_a5_pd_env
       ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
       HCCL_OP_EXPANSION_MODE: AIV
     roles:
-      prefill:
+      prefill: &ascend_a5_prefill
         nodes: 1
         parallelism: dep
         tp: 4
@@ -573,7 +620,7 @@ presets:
         nodes: 1
         parallelism: dep
         tp: 4
-        args:
+        args: &ascend_a5_decode_args
           - --port
           - '31060'
           - --data-parallel-rpc-port
@@ -582,11 +629,11 @@ presets:
           - '256'
           - --max-num-batched-tokens
           - '32768'
-        remove_args: [--enable-chunked-prefill, --enable-prefix-caching]
-        env:
+        remove_args: &ascend_a5_decode_remove [--enable-chunked-prefill, --enable-prefix-caching]
+        env: &ascend_a5_decode_env
           HCCL_IF_IP: $DECODE_NODE_1
           HCCL_BUFFSIZE: '2048'
-        json_args:
+        json_args: &ascend_a5_decode_json
           --additional-config:
             # Remove the inherited false so Decode uses the runtime default.
             ascend_compilation_config: {fuse_qknorm_rope: null}
@@ -594,6 +641,27 @@ presets:
             kv_connector: MooncakeConnectorV1
             kv_port: '26900'
             kv_connector_extra_config: {use_ascend_direct: true}
+  ascend_mxfp8_pd_3node:
+    label: 950DT MXFP8 PD (3 nodes)
+    source: *ascend_pd_source
+    hardware: ascend_950dt_8x
+    strategy: pd_cluster
+    router_port: 8009
+    variants: [ascend_mxfp8]
+    select: *ascend_pd_select
+    args: *ascend_a5_pd_args
+    remove_args: *ascend_a5_pd_remove
+    env: *ascend_a5_pd_env
+    roles:
+      prefill: *ascend_a5_prefill
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 4
+        args: *ascend_a5_decode_args
+        remove_args: *ascend_a5_decode_remove
+        env: *ascend_a5_decode_env
+        json_args: *ascend_a5_decode_json
   ascend_w8a8_1m_pd:
     label: A3 W8A8 1M PD (3 nodes)
     source:
@@ -603,12 +671,7 @@ presets:
     strategy: pd_cluster
     router_port: 18919
     variants: [ascend_w8a8]
-    select:
-      frontend: python
-      pd_router: ascend
-      pd_connector: mooncake_ascend
-      kv_offload: 'off'
-      features: {reasoning: true, tool_calling: false, spec_decoding: false}
+    select: *ascend_pd_select
     remove_args: *ascend_w8a8_1m_remove
     args:
       - --max-model-len
@@ -696,6 +759,7 @@ strategy_overrides:
     hardware_overrides:
       ascend_910c:
         extra_env:
+          HCCL_OP_EXPANSION_MODE: AIV
           HCCL_IF_IP: $LOCAL_IP
           HCCL_SOCKET_IFNAME: $IFACE_NAME
   pd_cluster:
