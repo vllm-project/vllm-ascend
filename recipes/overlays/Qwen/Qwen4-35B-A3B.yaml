@@ -97,6 +97,7 @@ presets:
     label: A3 single-host P/D (W4A8, reference)
     hardware: ascend_910c
     strategy: single_node_tp
+    tp: 1
     variants: [ascend_w4a8]
     select:
       frontend: python
@@ -106,12 +107,12 @@ presets:
         spec_decoding: true
     source:
       label: Qwen4-35B-A3B deployment tutorial
-      href: https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L474
-      revision: a11c6e82cd8d9f203d703f2a0daba670a4b3425f
+      href: https://github.com/vllm-project/vllm-ascend/blob/cd5e4c3c6ff136f9f0a514e1d8a5662f58780e46/docs/source/tutorials/models/Qwen4-35B-A3B.md#L468
+      revision: cd5e4c3c6ff136f9f0a514e1d8a5662f58780e46
     runbook: |-
       Reference deployment only.
 
-      1. Start one tutorial container with the host `/etc/hccn.conf` mounted read-only. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L319-L321) in that container.
+      1. Start one tutorial container with the host `/etc/hccn.conf` mounted read-only. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend/blob/cd5e4c3c6ff136f9f0a514e1d8a5662f58780e46/docs/source/tutorials/models/Qwen4-35B-A3B.md#L313-L315) in that container.
       2. Run `docker exec -it "$NAME" bash` in two terminals to open a shell for each role in the same container. Initialize CANN and ATB in each new serving shell before running the import check and starting vLLM. Set `LOCAL_SERVICE_IP` and `SERVICE_NIC`, clear the proxy variables as described in the A3 setup note, and set the Mooncake library path in each shell:
 
          ```bash
@@ -122,11 +123,11 @@ presets:
       3. Check that both backends list `Qwen4-35B-A3B`:
 
          ```bash
-         curl --fail "http://127.0.0.1:18511/v1/models"
-         curl --fail "http://127.0.0.1:18513/v1/models"
+         curl --fail "http://127.0.0.1:18911/v1/models"
+         curl --fail "http://127.0.0.1:18913/v1/models"
          ```
 
-      4. In a third shell, start the [tutorial proxy](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L604-L618) from the vLLM-Ascend repository root on port `18510`, then send this request from another shell once the proxy is ready.
+      4. In a third shell, start the [tutorial proxy](https://github.com/vllm-project/vllm-ascend/blob/cd5e4c3c6ff136f9f0a514e1d8a5662f58780e46/docs/source/tutorials/models/Qwen4-35B-A3B.md#L599-L613) from the vLLM-Ascend repository root on port `18510`, then send this request from another shell once the proxy is ready.
 
          ```bash
          curl --fail "http://127.0.0.1:18510/v1/chat/completions" \
@@ -146,14 +147,16 @@ presets:
         remove_args: [--compilation-config]
         args:
           - '--port'
-          - '18511'
+          - '18911'
+          - '--pipeline-parallel-size'
+          - '2'
           - '--data-parallel-rpc-port'
           - '19511'
           - '--master-port'
           - '29610'
           - '--enforce-eager'
           - '--kv-transfer-config'
-          - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
+          - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
         env:
           HCCL_NPU_SOCKET_PORT_RANGE: '63000-63099'
           HCCL_BUFFSIZE: '512'
@@ -163,13 +166,20 @@ presets:
         remove_args: [--enable-chunked-prefill, --enable-prefix-caching]
         args:
           - '--port'
-          - '18513'
+          - '18913'
+          - '--data-parallel-size'
+          - '2'
           - '--data-parallel-rpc-port'
           - '19513'
           - '--master-port'
           - '29630'
+          - '--no-enable-prefix-caching'
+          - '--engram-config'
+          - '{"cpu_offload":true,"dp_shared_memory":true}'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32]}'
           - '--kv-transfer-config'
-          - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":1},"decode":{"dp_size":1,"tp_size":2,"pp_size":1}}}'
+          - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
         env:
           ASCEND_RT_VISIBLE_DEVICES: '2,3'
           HCCL_NPU_SOCKET_PORT_RANGE: '63100-63199'
