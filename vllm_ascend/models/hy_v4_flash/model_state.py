@@ -847,7 +847,7 @@ class FlashModelState(AscendModelState):
         return self.prepare_attn_with_engram(input_batch, req_states, cudagraph_mode, *args, **kwargs)
 
     def prepare_attn_with_engram(self, input_batch, req_states, cudagraph_mode, *args, **kwargs):
-        """Start lookup before metadata; prepare_inputs joins after embeddings."""
+        """Overlap native CPU lookup with metadata, then join on the caller stream."""
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
         parallel = self.vllm_config.parallel_config
         eligible = (
@@ -871,15 +871,22 @@ class FlashModelState(AscendModelState):
         try:
             prepared = self.prepare_engram_inputs(input_batch, req_states, rope_state=self.rope_state)
             metadata = self._prepare_attn_metadata(input_batch, cudagraph_mode, *args, **kwargs)
+            pending = getattr(self, "_engram_pending_rows", None)
+            if pending is not None:
+                pending.finish()
+                self._engram_pending_rows = None
+                graph_logger.info_once("HY4 Engram native CPU lookup overlaps attention metadata; joined before replay")
             # A per-batch result avoids rehashing or reusing another batch's inputs.
-            # The paired runner prepares embeddings before calling prepare_inputs.
             input_batch.hy4_prepared_engram_inputs = prepared
             return metadata
-        except BaseException:
-            self._finish_engram_rows(upload=False)
-            raise
         finally:
             self._engram_defer_lookup = False
+            pending = getattr(self, "_engram_pending_rows", None)
+            try:
+                if pending is not None:
+                    pending.wait()
+            finally:
+                self._engram_pending_rows = None
 
     def prefill_vocab_parameters(self):
         embedding = self._prefill_vocab_embedding
@@ -957,8 +964,6 @@ class FlashModelState(AscendModelState):
         if prepared is not None:
             del input_batch.hy4_prepared_engram_inputs
             prepared["positions"] = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
-            self._finish_engram_rows(upload=True)
-            graph_logger.info_once("HY4 Engram lookup overlaps metadata and input preparation; joined before replay")
             return prepared
         if self._reuse_eager_embeddings:
             return self._prepare_prefill_inputs(input_batch, req_states)
@@ -1149,23 +1154,3 @@ class FlashModelState(AscendModelState):
 
         for embedding, layer_hashes, output in zip(embeddings, hashes, rows, strict=True):
             output.copy_(embedding(layer_hashes))
-
-    def _finish_engram_rows(self, *, upload: bool) -> None:
-        pending = getattr(self, "_engram_pending_rows", None)
-        if pending is None:
-            return
-        try:
-            if upload:
-                pending.finish()
-            else:
-                pending.wait()
-        finally:
-            self._engram_pending_rows = None
-
-    def finish_execution(self, *, failed: bool) -> None:
-        # Embedding preparation can fail between metadata and prepare_inputs.
-        # Drain the CPU producer before the next step can reuse its workspace.
-        try:
-            self._finish_engram_rows(upload=False)
-        finally:
-            super().finish_execution(failed=failed)
