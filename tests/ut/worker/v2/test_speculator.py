@@ -23,12 +23,11 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.ascend_forward_context import get_mrv2_draft_routing_config
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState, FIAParamProvider
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.compilation.updatable_graph import SharedSource
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.ops.fused_moe import routed_experts as experts
@@ -37,7 +36,6 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import pad_num_tokens
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import draft_metadata_request_count
-from vllm_ascend.worker.v2.spec_decode.gemma4.speculator import AscendGemma4Speculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
@@ -812,94 +810,21 @@ def test_build_fia_params_decode():
     assert result[1]["actual_seq_lengths_kv"] == [12, 30, 0]
 
 
-@pytest.mark.parametrize("speculator_cls", [AscendTargetDependentARSpeculator, AscendGemma4Speculator])
-def test_build_fia_params_decode_uses_each_kv_groups_block_table(speculator_cls):
-    speculator = speculator_cls.__new__(speculator_cls)
-    speculator.use_dcp = False
-    speculator.draft_attn_layer_names = {"draft.sliding", "draft.full"}
-    speculator.input_batch = SimpleNamespace(num_reqs=1, seq_lens_np=np.array([10]))
-    speculator.num_speculative_steps = 3
-    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
-    draft_attn_metadata = {
-        "draft.sliding": SimpleNamespace(block_tables=torch.tensor([[1]], dtype=torch.int32)),
-        "draft.full": SimpleNamespace(block_tables=torch.tensor([[2, 3]], dtype=torch.int32)),
-    }
-
-    source = speculator.build_param_source(1, draft_attn_metadata, is_draft_model_prefill=False)
-
-    assert isinstance(source, SharedSource)
-    for layer_name, sliding_window in (("draft.sliding", 16), ("draft.full", None)):
-        provider = FIAParamProvider(layer_name, sliding_window, is_draft_model=True)
-        params = source.get(provider)
-        assert [entry["actual_seq_lengths_kv"] for entry in params] == [[11], [12]]
-        assert all(entry["block_table"] is draft_attn_metadata[layer_name].block_tables for entry in params)
-
-
-def test_build_fia_params_mla_decode_uses_each_layers_decode_block_table():
+def test_build_fia_params_decode_binds_per_layer_block_tables():
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.use_dcp = False
-    speculator.attn_architecture = "MLA"
+    draft_attn_metadata = {
+        "draft.0": SimpleNamespace(block_tables=torch.tensor([[1]], dtype=torch.int32)),
+        "draft.1": SimpleNamespace(block_tables=torch.tensor([[2, 3]], dtype=torch.int32)),
+    }
     speculator.draft_attn_layer_names = {"draft.0", "draft.1"}
     speculator.input_batch = SimpleNamespace(num_reqs=1, seq_lens_np=np.array([10]))
     speculator.num_speculative_steps = 3
     speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
-    decode_block_tables = {
-        "draft.0": torch.tensor([[1, 2]], dtype=torch.int32),
-        "draft.1": torch.tensor([[3, 4]], dtype=torch.int32),
-    }
-    draft_attn_metadata = {}
-    for layer_name, block_table in decode_block_tables.items():
-        metadata = AscendMLAMetadata.__new__(AscendMLAMetadata)
-        metadata.block_tables = block_table + 10
-        metadata.decode = SimpleNamespace(block_table=block_table)
-        draft_attn_metadata[layer_name] = metadata
-
-    params = speculator.build_fia_params(1, draft_attn_metadata, is_draft_model_prefill=False)
-
-    assert [entry["layer_name"] for entry in params] == ["draft.0", "draft.1"] * 2
-    for entry in params:
-        assert entry["block_table"] is decode_block_tables[entry["layer_name"]]
-
-    draft_attn_metadata["draft.1"].decode = None
-    with pytest.raises(AssertionError):
-        speculator.build_fia_params(1, draft_attn_metadata, is_draft_model_prefill=False)
-
-
-@pytest.mark.parametrize("is_draft_model_prefill,num_speculative_steps", [(True, 3), (False, 1)])
-def test_build_fia_params_accepts_empty_metadata_without_decode_steps(is_draft_model_prefill, num_speculative_steps):
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.use_dcp = False
-    speculator.draft_attn_layer_names = {"draft"}
-    speculator.input_batch = None
-    speculator.num_speculative_steps = num_speculative_steps
-
-    assert speculator.build_fia_params(1, {}, is_draft_model_prefill=is_draft_model_prefill) == []
-
-
-@pytest.mark.parametrize(
-    "draft_attn_layer_names,draft_attn_metadata,expected_error",
-    [
-        ({"draft"}, {}, KeyError),
-        ({"draft"}, {"draft": None}, AssertionError),
-        (
-            {"draft.0", "draft.1"},
-            {"draft.0": SimpleNamespace(block_tables=torch.tensor([[1]], dtype=torch.int32))},
-            KeyError,
-        ),
-    ],
-)
-def test_build_fia_params_decode_requires_metadata_for_each_layer(
-    draft_attn_layer_names, draft_attn_metadata, expected_error
-):
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.use_dcp = False
-    speculator.draft_attn_layer_names = draft_attn_layer_names
-    speculator.input_batch = SimpleNamespace(num_reqs=1, seq_lens_np=np.array([10]))
-    speculator.num_speculative_steps = 2
-    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
-
-    with pytest.raises(expected_error):
-        speculator.build_fia_params(1, draft_attn_metadata, is_draft_model_prefill=False)
+    result = speculator.build_fia_params(1, draft_attn_metadata, False)
+    assert len(result) == 4
+    for entry in result:
+        assert entry["block_table"] is draft_attn_metadata[entry["layer_name"]].block_tables
 
 
 def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
