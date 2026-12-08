@@ -56,7 +56,7 @@ public:
         baseColLen_ = tl_->baseColLen < colLen_ ? tl_->baseColLen : colLen_;
         usedCoreNum_ = tl_->usedCoreNum;
         activateLeft_ = tl_->activateLeft;
-        quantMode_ = tl_->quantMode;
+        quantMode_ = tl_->quantType;
         quantIsOne_ = tl_->quantIsOne;
         quantScaleIsEmpty_ = tl_->quantScaleIsEmpty;
         quantOffsetIsEmpty_ = tl_->quantOffsetIsEmpty;
