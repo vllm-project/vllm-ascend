@@ -1,4 +1,0 @@
-pr: 25192
-entries:
-  - category: bugfix
-    text: Fixed engine initialization failures after restarting a `FULL_AND_PIECEWISE` deployment with `npugraph_ex` enabled following real traffic. No configuration changes are required.
