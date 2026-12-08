@@ -5,6 +5,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -25,6 +26,7 @@ class Pointer:
 
 
 class CpuTile:
+    program: int = 0
     constexpr = int
     float32 = torch.float32
     int64 = torch.int64
@@ -84,8 +86,8 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
     for node in functions:
         node.decorator_list.clear()
     tile = CpuTile()
-    scope = {"tl": tile}
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), scope)
+    scope: dict[str, Any] = {"tl": tile}
+    exec(compile(ast.Module(body=list(functions), type_ignores=[]), str(path), "exec"), scope)
 
     rng = torch.Generator().manual_seed(724)
     hidden = channels * width
@@ -155,7 +157,7 @@ def test_final_combine_norm_materializes_residual_first(
     node.decorator_list.clear()
     stream_node.decorator_list.clear()
     tile = CpuTile()
-    scope = {"tl": tile, "_HC_INJECTION_SIGMOID_SCALE": 2.0}
+    scope: dict[str, Any] = {"tl": tile, "_HC_INJECTION_SIGMOID_SCALE": 2.0}
     exec(compile(ast.Module(body=[stream_node, node], type_ignores=[]), str(path), "exec"), scope)
     shape = (rows, channels * width)
     rng = torch.Generator().manual_seed(911)
@@ -234,8 +236,8 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
     for node in functions:
         node.decorator_list.clear()
     tile = CpuTile()
-    scope = {"tl": tile}
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), scope)
+    scope: dict[str, Any] = {"tl": tile}
+    exec(compile(ast.Module(body=list(functions), type_ignores=[]), str(path), "exec"), scope)
     hidden = width * channels
     rng = torch.Generator().manual_seed(713)
     residual = torch.randn((rows, hidden + pad), generator=rng, dtype=torch.bfloat16)[:, :hidden]
@@ -322,7 +324,7 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
 
             return launch
 
-    scope = {
+    scope: dict[str, Any] = {
         "torch": torch,
         "_textgr_decomposed_nz_supported": lambda: enabled,
         "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
@@ -330,7 +332,7 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
         "_hc_combine_final_rowpair": lambda *args: rowpair_sentinel,
         "_hc_combine_final_kernel": KernelLauncher(),
     }
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), scope)
+    exec(compile(ast.Module(body=list(functions), type_ignores=[]), str(path), "exec"), scope)
     extra = 16 if padded else 0
     residual = torch.zeros((rows, 10240 + extra), dtype=torch.bfloat16)[:, :10240]
     block = torch.zeros((rows, 2560), dtype=torch.bfloat16)
@@ -359,7 +361,7 @@ def test_rowpair_large_offsets_are_widened_before_multiplication(rows, strides):
     tile = CpuTile()
     tile.program = rows // 2 - 1
     addresses = []
-    scope = {"tl": tile, "_hc_combine_final_row_segment": lambda *args: addresses.append(args[:4])}
+    scope: dict[str, Any] = {"tl": tile, "_hc_combine_final_row_segment": lambda *args: addresses.append(args[:4])}
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     scope["_hc_combine_final_rowpair_kernel"](0, 0, 0, 0, rows, *strides, 2560, 4, True, 2048, 0)
     assert len(addresses) == 2
