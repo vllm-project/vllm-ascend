@@ -55,6 +55,7 @@ from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
     active_draft_request_count,
     draft_metadata_request_count,
 )
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import PhysicalKDSparkMixin
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
     build_dspark_draft_config,
@@ -288,11 +289,16 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         return seq_lens_cpu, is_prefilling
 
     # Graph capture builds metadata from the padded request shape.
-    def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
+    def build_draft_attn_metadatas(
+        self,
+        num_reqs_padded,
+        seq_lens_cpu_upper_bound,
+        num_tokens_padded=None,
+    ):
+        num_tokens_padded = num_tokens_padded or (num_reqs_padded * self.num_query_per_req)
         assert self.input_batch is not None
         num_reqs = active_draft_request_count(self)
         assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
-        num_tokens_padded = num_reqs_padded * self.num_query_per_req
         # GQA and MLA supply both values inside _build_attn_metadata.
         seq_lens_cpu, is_prefilling = None, None
         if self.attn_architecture not in ("GQA", "MLA"):
@@ -519,3 +525,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 num_speculative_tokens=num_speculative_tokens,
             )
         return draft_tokens
+
+
+class PhysicalKDSparkSpeculator(PhysicalKDSparkMixin, AscendDSparkSpeculator):
+    """DSpark with runtime-selectable physical draft widths."""

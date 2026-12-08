@@ -19,6 +19,7 @@ from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
@@ -85,6 +86,7 @@ def _make_runner(*args, **kwargs):
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
     runner.use_fia = False
+    runner._av_dsa_uses_cpu_length_bounds = False
     runner.sync_spec_pp_cpu_counts = False
     runner.speculative_config = None
     runner.speculator = None
@@ -1018,7 +1020,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     monkeypatch.setattr(vllm_model_runner, "get_offloader", NoopOffloader)
     monkeypatch.setattr("vllm_ascend.attention.mla_v1.get_offloader", NoopOffloader)
     monkeypatch.setattr("vllm_ascend.attention.mla_v1.maybe_trans_nz", lambda tensor: tensor)
-    monkeypatch.setattr("vllm_ascend.attention.mla_v1.torch_npu.npu_format_cast", lambda tensor, _format: tensor)
+    monkeypatch.setattr("vllm_ascend.attention.mla_v1.torch_npu.npu_format_cast", lambda tensor, *_args: tensor)
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", lambda _config: ())
 
     runner.load_model()
@@ -1632,13 +1634,36 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
     runner.pp_handler.broadcast_drafts.assert_not_called()
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_sample_tokens_forwards_physical_k_recommendation(asynchronous):
+    runner = _make_runner()
+    runner.is_last_pp_rank = True
+    runner.use_spec_pp = False
+    runner.pcp_manager = None
+    runner.adaptive_verification = SimpleNamespace(_physical_k_recommendation=(4, 3), _physical_k_cost_saving=3)
+    model_output = ModelRunnerOutput(req_ids=["req-0"], sampled_token_ids=[[17]])
+    assert not hasattr(model_output, "physical_k_recommendation")
+    async_output = SimpleNamespace(model_runner_output=model_output)
+    with patch.object(GPUModelRunner, "sample_tokens", return_value=async_output if asynchronous else model_output):
+        result = runner.sample_tokens(None)
+    if asynchronous:
+        assert result is async_output
+        result = result.model_runner_output
+    assert result.req_ids is model_output.req_ids
+    assert result.sampled_token_ids is model_output.sampled_token_ids
+    assert result.physical_k_recommendation == (4, 3)
+    assert result.physical_k_cost_saving == 3
+    assert runner.adaptive_verification._physical_k_recommendation is None
+    assert runner.adaptive_verification._physical_k_cost_saving is None
+
+
 @pytest.mark.parametrize("a5", [False, True])
 @pytest.mark.parametrize("architecture", ["DeepseekV41ForCausalLM", "OtherModel"])
 def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture):
     """Cache binding precedes KDA preparation and preserves PCP setup."""
     runner = _make_runner()
     runner.input_buffers = object()
-    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.compilation_config = SimpleNamespace(static_forward_context={}, cudagraph_mode=CUDAGraphMode.NONE)
     runner.vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(),
         compilation_config=runner.compilation_config,
@@ -1710,7 +1735,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
 def test_initialize_kv_cache_forwards_allocation_context():
     """Forward allocation context before preparing KDA state-copy plans."""
     runner = _make_runner()
-    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.compilation_config = SimpleNamespace(static_forward_context={}, cudagraph_mode=CUDAGraphMode.NONE)
     runner.vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(),
         compilation_config=runner.compilation_config,
@@ -1931,6 +1956,7 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
     draft_tokens = {"r0": [9], "r1": [8, 7]} if draft else {}
     scheduler_output = SimpleNamespace(
         scheduled_spec_decode_tokens=draft_tokens,
+        num_spec_tokens_to_schedule=2 if draft else 0,
         has_structured_output_requests=False,
         num_scheduled_tokens={"r0": 2, "r1": 2},
         scheduled_cached_reqs=SimpleNamespace(req_ids=["r0"] if speculator else []),
@@ -2046,6 +2072,31 @@ def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled)
         assert not buffers.positions[valid:padded].count_nonzero()
 
 
+@pytest.mark.parametrize(
+    ("full_cg", "has_prefill", "supports_bounds", "expected"),
+    [
+        (True, False, True, [3, 4]),
+        (True, True, True, [2, 3]),
+        (False, False, True, [2, 3]),
+        (True, False, False, [2, 3]),
+    ],
+)
+def test_av_dsa_decode_keeps_cpu_length_bounds(full_cg, has_prefill, supports_bounds, expected):
+    runner, scheduler_output, state, desc = _prepare_inputs_runner(full_cg=full_cg)
+    runner.adaptive_verification = object()
+    runner._av_dsa_uses_cpu_length_bounds = supports_bounds
+    state.has_prefill = has_prefill
+    if not has_prefill:
+        state.is_prefilling_np.fill(False)
+        state.num_computed_prefill_tokens_np[:] = state.prefill_len_np
+    runner.input_buffers.seq_lens[:2] = torch.tensor([2, 3])
+
+    _run_prepare_inputs(runner, scheduler_output, state, desc)
+
+    assert runner.input_buffers.seq_lens_cpu[:2].tolist() == expected
+    assert runner.input_buffers.seq_lens[:2].tolist() == [2, 3]
+
+
 @pytest.mark.parametrize("num_spec_tokens", [0, 1, 5])
 @pytest.mark.parametrize("full_cg", [False, True])
 def test_pd_tail_input_survives_upstream_decode_graph_classification(num_spec_tokens, full_cg):
@@ -2055,6 +2106,7 @@ def test_pd_tail_input_survives_upstream_decode_graph_classification(num_spec_to
     batch_state = _make_batch_state([127, 128], [query_len, query_len], [128, 128], num_spec_tokens)
     batch_state = batch_state._replace(req_ids=["r0", "r1"])
     scheduler_output.num_scheduled_tokens = dict.fromkeys(batch_state.req_ids, query_len)
+    scheduler_output.num_spec_tokens_to_schedule = num_spec_tokens
     scheduler_output.scheduled_spec_decode_tokens = (
         {req_id: [-1] * num_spec_tokens for req_id in batch_state.req_ids} if num_spec_tokens else {}
     )

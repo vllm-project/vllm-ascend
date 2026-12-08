@@ -11,6 +11,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     AscendDFlash2Speculator,
 )
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import PhysicalKProposerMixin
 
 
 class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
@@ -48,3 +49,7 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
                     "Standard tensor parallelism is supported."
                 )
         return model
+
+
+class PhysicalKLiLiCorrSpeculator(PhysicalKProposerMixin, AscendLiLiCorrSpeculator):
+    """LiLiCorr with runtime-selectable physical draft widths."""
