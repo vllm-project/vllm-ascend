@@ -51,6 +51,15 @@ class MockRequest:
         self.output_token_ids = [101]
 
 
+class TestHybridKVCacheTaskTracker(unittest.TestCase):
+    def test_registration_holds_completion_lock(self):
+        tracker = KVCacheTaskTracker()
+        with patch.object(tracker, "reqs_to_process") as pending:
+            pending.add.side_effect = lambda _: self.assertTrue(tracker.done_task_lock.locked())
+            tracker.add_req_to_process("request")
+            pending.add.assert_called_once_with("request")
+
+
 class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
     def _make_thread(self):
         thread = object.__new__(KVCacheRecvingThread)
