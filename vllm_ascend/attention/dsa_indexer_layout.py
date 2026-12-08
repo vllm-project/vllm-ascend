@@ -41,8 +41,8 @@ QUANT_MODE_MXFP4 = 5
 
 @cache
 def _dtype_size(dtype: torch.dtype) -> int:
-    """Itemsize of a torch dtype without allocating a device tensor."""
-    return torch.empty((), dtype=dtype).element_size()
+    '''Itemsize of a torch dtype without allocating a tensor.'''
+    return dtype.itemsize
 
 
 @dataclass(frozen=True)
