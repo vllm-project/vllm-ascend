@@ -258,18 +258,55 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 results.append((query_start_block * effective_block_size, query_start_block, 0))
                 continue
 
-            keys_by_block = [
-                self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(bh)) for bh in group_block_hashes
-            ]
+            key_cache = getattr(self, "_hit_key_str_cache", None)
+            if key_cache is None:
+                key_cache = {}
+                self._hit_key_str_cache = key_cache
+            elif len(key_cache) > 65536:
+                key_cache.clear()
+            cache_mode = (
+                group_id,
+                getattr(self, "dspark_prefix_keys", None) is not None,
+                bool(getattr(self, "layerwise_offload", False)),
+            )
+            keys_by_block = []
+            for bh in group_block_hashes:
+                ck = (*cache_mode, bh)
+                try:
+                    bkeys = key_cache.get(ck)
+                except TypeError:
+                    bkeys = None
+                    ck = None
+                if bkeys is None:
+                    bkeys = self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(bh))
+                    if ck is not None:
+                        key_cache[ck] = bkeys
+                keys_by_block.append(bkeys)
             if not keys_by_block:
                 continue
-            block_hits = self._query_layerwise_block_hits(keys_by_block)
-            num_hit_blocks = 0
-            for hit in block_hits:
-                if hit:
-                    num_hit_blocks += 1
-                else:
-                    break
+            kpb = len(keys_by_block[0])
+            if (
+                "_query_layerwise_block_hits" not in self.__dict__
+                and type(self)._query_layerwise_block_hits is LayerwiseKVPoolScheduler._query_layerwise_block_hits
+                and kpb > 0
+                and all(len(bk) == kpb for bk in keys_by_block)
+            ):
+                all_keys = [key for bk in keys_by_block for key in bk]
+                readable = self.store_scheduler.batch_is_readable(all_keys)
+                if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
+                    raise RuntimeError("Layerwise readability probe returned invalid results")
+                try:
+                    num_hit_blocks = readable.index(False) // kpb
+                except ValueError:
+                    num_hit_blocks = len(keys_by_block)
+            else:
+                block_hits = self._query_layerwise_block_hits(keys_by_block)
+                num_hit_blocks = 0
+                for hit in block_hits:
+                    if hit:
+                        num_hit_blocks += 1
+                    else:
+                        break
 
             results.append(
                 (

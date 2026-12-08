@@ -32,6 +32,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_utils import BlockHash
+
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
@@ -43,6 +45,23 @@ def selected(mask, index: int) -> bool:
 
 class BlockKeyDataPlane(LayerwiseDataPlane):
     """Session bookkeeping for backends addressing one object per block."""
+
+    def _make_cached_full_key(self, group_id: int, block_hash: BlockHash) -> str:
+        fk_cache = getattr(self, "_full_key_str_cache", None)
+        if fk_cache is None:
+            fk_cache = {}
+            self._full_key_str_cache = fk_cache
+        elif len(fk_cache) > 65536:
+            fk_cache.clear()
+        cache_key = (group_id, block_hash)
+        try:
+            full_key = fk_cache.get(cache_key)
+        except TypeError:
+            return self._worker._make_layerwise_full_key(group_id, block_hash_to_str(block_hash))
+        if full_key is None:
+            full_key = self._worker._make_layerwise_full_key(group_id, block_hash_to_str(block_hash))
+            fk_cache[cache_key] = full_key
+        return full_key
 
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
@@ -129,7 +148,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         request.save_block_keys = [None] * max(0, end_block - start_block)
         key_slots: list[tuple[str, int | None, int]] = []
         for block_index in range(start_block, min(end_block, len(group_block_hashes))):
-            key = worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[block_index]))
+            key = self._make_cached_full_key(0, group_block_hashes[block_index])
             request.save_block_keys[block_index - start_block] = key
             key_slots.append((key, block_index - start_block, block_index))
 
@@ -196,7 +215,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             for block_index in range(start_block, end_block):
                 current_entries.append(
                     (
-                        worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[block_index])),
+                        self._make_cached_full_key(0, group_block_hashes[block_index]),
                         block_index,
                     )
                 )
@@ -290,7 +309,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 store_mask = request.store_masks[group] if request.store_masks is not None else None
 
                 def key(index, group=group, hashes=hashes):
-                    return worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
+                    return self._make_cached_full_key(group, hashes[index])
 
                 if not resident_prefix:
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0

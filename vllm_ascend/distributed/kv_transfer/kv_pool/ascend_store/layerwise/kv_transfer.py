@@ -125,6 +125,20 @@ class LayerBatchBuilder:
         self._layer_cache_entry_offsets_np = np.asarray(layer_cache_entry_offsets, dtype=np.int64)
         self._block_ids_buf: np.ndarray | None = None
         self._block_gvas_buf: np.ndarray | None = None
+        self._cached_layer_meta: list[tuple[np.ndarray, np.ndarray, list[int], list[int]]] = []
+        num_cached_layers = min(num_layers, max(0, len(self._layer_cache_entry_offsets_np) - 1))
+        for lid in range(num_cached_layers):
+            b_off = int(self._layer_cache_entry_offsets_np[lid])
+            e_off = int(self._layer_cache_entry_offsets_np[lid + 1])
+            l_base = self._kv_caches_base_addr_np[b_off:e_off]
+            l_len = self._block_len_np[b_off:e_off]
+            l_stride = self._block_stride_np[b_off:e_off]
+            if l_len.size == 0:
+                l_inner = np.empty(0, dtype=np.int64)
+            else:
+                l_inner = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(l_len[:-1], dtype=np.int64)))
+            l_obj_off = int(self._block_len_np[:b_off].sum())
+            self._cached_layer_meta.append((l_base, l_stride, l_len.tolist(), (l_obj_off + l_inner).tolist()))
 
     def _ensure_buf(self, capacity: int) -> tuple[np.ndarray, np.ndarray]:
         if self._block_ids_buf is None or len(self._block_ids_buf) < capacity:
@@ -441,6 +455,7 @@ class LayerBatchBuilder:
             req_ids=req_ids,
             is_last_chunks=is_last_chunks,
             load_keys=all_load_keys,
+            block_ids_list=block_ids,
         )
 
     def build_addrs(
@@ -450,6 +465,26 @@ class LayerBatchBuilder:
     ) -> LayerBatchReqMeta | LayerRangeReqMeta:
         """Compute per-layer addresses from pre-computed shared block data."""
         if shared.block_keys is not None:
+            if 0 <= layer_id < len(self._cached_layer_meta):
+                layer_base_addrs, layer_block_stride, sizes, offsets = self._cached_layer_meta[layer_id]
+                n = int(shared.block_ids_arr.shape[0])
+                all_buffers = (
+                    (layer_base_addrs + shared.block_ids_arr[:, None] * layer_block_stride).tolist() if n else []
+                )
+                return LayerRangeReqMeta(
+                    req_ids=shared.req_ids,
+                    layer_id=layer_id,
+                    block_ids=(
+                        shared.block_ids_list
+                        if shared.block_ids_list is not None
+                        else (shared.block_ids_arr.tolist() if n else [])
+                    ),
+                    keys=shared.block_keys,
+                    all_buffers=all_buffers,
+                    all_sizes=[sizes] * n,
+                    all_offsets=[offsets] * n,
+                    load_keys=shared.load_keys,
+                )
             base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
             end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
             layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]

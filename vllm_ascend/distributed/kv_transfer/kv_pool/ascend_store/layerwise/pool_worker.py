@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -75,6 +76,18 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 
 if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
+
+
+def _freeze_gc_heap() -> None:
+    """Freeze long-lived objects out of serving-time GC scans."""
+    try:
+        from vllm.utils.gc_utils import freeze_gc_heap
+    except ImportError:
+        gc.collect()
+        gc.collect(0)
+        gc.freeze()
+    else:
+        freeze_gc_heap()
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
@@ -579,6 +592,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._register_dspark_prefix_cache(draft_caches)
         auxiliary_caches = draft_caches if getattr(self, "dspark_prefix_cache", None) is not None else None
         self._register_kv_caches(target_caches, auxiliary_caches, draft_names)
+        _freeze_gc_heap()
 
     def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
         prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)
@@ -652,8 +666,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
         self.wait_for_previous_save()
+        any_can_save = self.layerwise_offload or any(
+            bool(getattr(request, "can_save", True)) for request in metadata.requests
+        )
         try:
-            store_masks = [self._compute_reachable_store_masks(request) for request in metadata.requests]
+            store_masks = (
+                [self._compute_reachable_store_masks(request) for request in metadata.requests]
+                if any_can_save
+                else [None] * len(metadata.requests)
+            )
         finally:
             # Every rank must reach the publication barrier even when local
             # mask preparation fails.
@@ -1545,17 +1566,23 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Mooncake uses the projected stage-local cache layout, including any
         # draft layers. The GVA plane retains its existing PP key count.
         num_local = self._get_num_local_layers()
+        any_can_save = self.layerwise_offload or any(bool(getattr(request, "can_save", True)) for request in requests)
         if store_masks is None:
-            store_masks = [self._compute_reachable_store_masks(request) for request in requests]
+            store_masks = (
+                [self._compute_reachable_store_masks(request) for request in requests]
+                if any_can_save
+                else [None] * len(requests)
+            )
         for request, masks in zip(requests, store_masks, strict=True):
             request.store_masks = masks
         group_requests = self._data_plane.prepare_sessions(requests)
-        for local_layer in range(num_local):
-            for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
-                self._process_save_for_layer_batch(
-                    group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
-                )
-        self._build_shared_save_data()
+        if any_can_save:
+            for local_layer in range(num_local):
+                for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
+                    self._process_save_for_layer_batch(
+                        group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
+                    )
+            self._build_shared_save_data()
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_load_for_layer_batch(

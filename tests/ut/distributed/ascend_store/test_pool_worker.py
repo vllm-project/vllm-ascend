@@ -5552,6 +5552,55 @@ class TestLazyInitGate(unittest.TestCase):
         )
         self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
 
+    def test_process_layer_data_skips_save_prep_when_no_request_can_save(self):
+        plan = SimpleNamespace(
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    [f"model.layers.{layer}.attn"],
+                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32),
+                )
+                for layer in range(2)
+            ],
+            prefix_cache_retention_interval=None,
+        )
+        worker = make_worker(self, use_layerwise=True, kv_cache_config=plan)
+        worker.layerwise_offload = False
+        req_no_save = ReqMeta("r1", can_save=False)
+        worker._data_plane = SimpleNamespace(prepare_sessions=MagicMock(return_value={0: [req_no_save]}))
+        with (
+            patch.object(worker, "_compute_reachable_store_masks") as store_masks_fn,
+            patch.object(worker, "_process_save_for_layer_batch") as save_batch_fn,
+            patch.object(worker, "_build_shared_save_data") as shared_save_fn,
+            patch.object(worker, "_process_load_for_layer_batch") as load_batch_fn,
+            patch.object(worker, "_build_shared_load_data") as shared_load_fn,
+        ):
+            worker.process_layer_data([req_no_save])
+            store_masks_fn.assert_not_called()
+            save_batch_fn.assert_not_called()
+            shared_save_fn.assert_not_called()
+            self.assertEqual(load_batch_fn.call_count, 2)
+            shared_load_fn.assert_called_once()
+
+            req_save = ReqMeta("r2", can_save=True)
+            worker._data_plane.prepare_sessions.return_value = {0: [req_save]}
+            worker.process_layer_data([req_save])
+            store_masks_fn.assert_called_once_with(req_save)
+            self.assertEqual(save_batch_fn.call_count, 2)
+            shared_save_fn.assert_called_once()
+
+    def test_register_kv_caches_freezes_gc_heap(self):
+        worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+        worker.use_recoverssm = False
+        worker._dspark_draft_layer_names = ()
+        worker._set_num_blocks = MagicMock()
+        worker._register_dspark_prefix_cache = MagicMock()
+        worker._register_kv_caches = MagicMock()
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker._freeze_gc_heap"
+        ) as freeze_fn:
+            worker.register_kv_caches({"k": MagicMock()})
+        freeze_fn.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

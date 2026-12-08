@@ -105,6 +105,46 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
         self.assertEqual(payload["object_offsets"], [[30, 40], [50]])
         self.assertEqual(payload["results"], [30, -1])
 
+    def test_build_addrs_uses_cached_layer_metadata_and_handles_empty_blocks(self):
+        builder = LayerBatchBuilder(make_token_database(), page_size_bytes=60, num_layers=2)
+        request = ReqMeta("r1", block_ids=[2, 3], block_hashes=[])
+        request.save_block_keys = ["k0", "k1"]
+        task = LayerTransferTask(
+            layer_id=0,
+            layer_idx_in_group=0,
+            block_ranges=[LayerBlockRange(request, 0, 2)],
+            use_key_major_ranges=True,
+        )
+        shared = builder.build_shared(task)
+        assert shared is not None
+
+        meta_l0 = builder.build_addrs(shared, 0)
+        meta_l1 = builder.build_addrs(shared, 1)
+        assert isinstance(meta_l0, LayerRangeReqMeta)
+        assert isinstance(meta_l1, LayerRangeReqMeta)
+        self.assertEqual(meta_l0.block_ids, [2, 3])
+        self.assertEqual(meta_l0.all_buffers, [[1200, 2400], [1300, 2600]])
+        self.assertEqual(meta_l0.all_sizes, [[10, 20], [10, 20]])
+        self.assertEqual(meta_l0.all_offsets, [[0, 10], [0, 10]])
+        self.assertEqual(meta_l1.all_buffers, [[3600], [3900]])
+        self.assertEqual(meta_l1.all_sizes, [[30], [30]])
+        self.assertEqual(meta_l1.all_offsets, [[30], [30]])
+
+        empty_task = LayerTransferTask(
+            layer_id=0,
+            layer_idx_in_group=0,
+            block_ranges=[LayerBlockRange(request, 0, 0)],
+            use_key_major_ranges=True,
+        )
+        empty_shared = builder.build_shared(empty_task)
+        assert empty_shared is not None
+        empty_meta = builder.build_addrs(empty_shared, 0)
+        assert isinstance(empty_meta, LayerRangeReqMeta)
+        self.assertEqual(empty_meta.block_ids, [])
+        self.assertEqual(empty_meta.all_buffers, [])
+        self.assertEqual(empty_meta.all_sizes, [])
+        self.assertEqual(empty_meta.all_offsets, [])
+
     def test_key_major_ranges_use_full_object_offsets(self):
         request = ReqMeta("r1", block_ids=[2], block_hashes=[])
         request.save_block_keys = ["key"]
@@ -358,6 +398,39 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         )
         self.assertIsNone(request.load_last_block_key)
         self.assertEqual(slots[-1], ("model@r1_lastblock@0", 11, 1))
+
+    def test_block_key_full_key_cache_reuses_strings_and_bounds_size(self):
+        worker = self._make_worker()
+        with patch.object(worker, "_make_layerwise_full_key", wraps=worker._make_layerwise_full_key) as make_key:
+            req1 = ReqMeta(
+                "r1",
+                token_len_chunk=32,
+                save_start_token=0,
+                save_end_token=32,
+                block_ids=[1, 2],
+                block_hashes=[b"h0", b"h1"],
+                can_save=True,
+            )
+            req2 = ReqMeta(
+                "r2",
+                token_len_chunk=32,
+                save_start_token=0,
+                save_end_token=32,
+                block_ids=[3, 4],
+                block_hashes=[b"h0", b"h1"],
+                can_save=True,
+            )
+            worker.m_store.batch_put_start.return_value = [0, 0]
+            worker._data_plane._prepare_single_put_session(req1)
+            worker._data_plane._prepare_single_put_session(req2)
+
+            self.assertEqual(make_key.call_count, 2)
+            # Verify bound resets cleanly when exceeding capacity.
+            worker._data_plane._full_key_str_cache.update({(0, f"k{i}".encode()): f"v{i}" for i in range(65540)})
+            cached = worker._data_plane._make_cached_full_key(0, b"h_overflow")
+            self.assertEqual(len(worker._data_plane._full_key_str_cache), 1)
+            self.assertEqual(worker._data_plane._make_cached_full_key(0, b"h_overflow"), cached)
+            self.assertEqual(make_key.call_count, 3)
 
 
 class TestLayerwiseSessionTracker(unittest.TestCase):

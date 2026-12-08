@@ -2765,3 +2765,45 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
     assert load_spec.vllm_cached_tokens == aligned_local_tokens
     assert load_spec.kvpool_cached_tokens == pool_hit_tokens
     assert load_spec.can_load
+
+
+def test_contiguous_group_hits_caches_keys_and_validates_bool_probe():
+    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler.sharded_mamba_group_ids = set()
+    scheduler.layerwise_keys = SimpleNamespace(
+        make_hit_check_keys=MagicMock(side_effect=lambda group_id, h, _ranks: [f"g{group_id}:{h}"])
+    )
+    scheduler.tp_size, scheduler.put_step = 4, 4
+    scheduler.num_mamba_speculative_blocks_by_group = {}
+    scheduler._finished_partial_tail_metas = {}
+    scheduler.dspark_prefix_keys = None
+    scheduler.layerwise_offload = False
+    scheduler.dspark_draft_only_group_ids = frozenset()
+    scheduler.hash_block_size = 16
+    scheduler.grouped_block_size = [16]
+    scheduler.use_layerwise = True
+    readable_keys: set[str] = set()
+    scheduler.store_scheduler = SimpleNamespace(
+        batch_is_readable=MagicMock(side_effect=lambda keys: [key in readable_keys for key in keys])
+    )
+    request = SimpleNamespace(request_id="req", block_hashes=[b"h0", b"h1"])
+
+    assert scheduler._lookup_layerwise_contiguous(request, 32, 0) == 0
+    assert scheduler.layerwise_keys.make_hit_check_keys.call_count == 2
+    assert scheduler.store_scheduler.batch_is_readable.call_count == 1
+
+    # Repeated lookup reuses cached key strings while still probing readability.
+    readable_keys.update(["g0:6830", "g0:6831"])
+    assert scheduler._lookup_layerwise_contiguous(request, 32, 0) == 32
+    assert scheduler.layerwise_keys.make_hit_check_keys.call_count == 2
+    assert scheduler.store_scheduler.batch_is_readable.call_count == 2
+
+    # Mode change avoids stale key reuse.
+    scheduler.layerwise_offload = True
+    assert scheduler._lookup_layerwise_contiguous(request, 32, 0) == 32
+    assert scheduler.layerwise_keys.make_hit_check_keys.call_count == 4
+
+    # Non-bool probe outputs must raise RuntimeError like _query_layerwise_block_hits.
+    scheduler.store_scheduler.batch_is_readable = MagicMock(return_value=[1, 1])
+    with pytest.raises(RuntimeError, match="invalid results"):
+        scheduler._lookup_layerwise_contiguous(request, 32, 0)
