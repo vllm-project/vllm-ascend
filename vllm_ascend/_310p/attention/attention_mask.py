@@ -25,6 +25,13 @@ COMPRESSED_MASK_SEQ_LEN = 2048
 PAGED_ATTENTION_COMPRESSED_MASK_VALUE = -10000.0
 
 
+def make_dflash_window_mask(positions: torch.Tensor, columns: torch.Tensor, window: int, causal: bool) -> torch.Tensor:
+    distance = columns[None, :] - positions.to(dtype=columns.dtype)[:, None]
+    blocked = (distance <= -window) | ((distance > 0) if causal else (distance >= window))
+    additive = torch.zeros_like(distance, dtype=torch.float16).masked_fill_(blocked, float("-inf"))
+    return torch_npu.npu_format_cast(nd_to_nz_spec(additive).contiguous(), ACL_FORMAT_FRACTAL_NZ)
+
+
 def is_compressed_mask_supported() -> bool:
     return hasattr(torch_npu, "_npu_flash_attention_v3") and hasattr(torch_npu, "_npu_paged_attention_splitfuse_v2")
 
@@ -32,6 +39,7 @@ def is_compressed_mask_supported() -> bool:
 class AttentionMaskBuilder310:
     chunked_prefill_attn_mask = None
     compressed_chunked_prefill_attn_mask = None
+    compressed_non_causal_mask = None
     max_seqlen = 16384
 
     def __init__(self, device: torch.device, max_seqlen: int):
@@ -118,6 +126,14 @@ class AttentionMaskBuilder310:
             mask = torch.triu(mask, diagonal=1)
             cls.compressed_chunked_prefill_attn_mask = mask.mul_(PAGED_ATTENTION_COMPRESSED_MASK_VALUE)
         return cls.compressed_chunked_prefill_attn_mask
+
+    @classmethod
+    def get_compressed_non_causal_mask(cls, device: torch.device):
+        mask = cls.compressed_non_causal_mask
+        if mask is None or mask.device != device:
+            mask = torch.zeros((COMPRESSED_MASK_SEQ_LEN, COMPRESSED_MASK_SEQ_LEN), dtype=torch.float16, device=device)
+            cls.compressed_non_causal_mask = mask
+        return mask
 
     def get_attention_mask(self, causal: bool, model_config) -> torch.Tensor:
         """

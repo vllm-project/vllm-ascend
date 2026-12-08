@@ -1,10 +1,12 @@
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import (  # type: ignore[import-not-found]
@@ -31,6 +33,40 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     model_capture_wrapper,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
+
+
+@contextmanager
+def build_310p_dflash_capture_metadata(manager):
+    from vllm.v1.worker.gpu.spec_decode.dflash import cudagraph
+
+    from vllm_ascend._310p.attention.attention_mask import make_dflash_window_mask
+    from vllm_ascend.attention.attention_v1 import AscendAttentionState
+    from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+
+    original = cudagraph.build_attn_metadata
+
+    def build(**kwargs):
+        metadata = build_attn_metadata(**kwargs, attn_state=AscendAttentionState.ChunkedPrefill)
+        group_masks = {}
+        positions = manager.speculator.input_buffers.positions[: kwargs["num_tokens"]]
+        for value in metadata.values():
+            window = getattr(value, "dflash_window", None)
+            if window is None:
+                continue
+            key = (window, value.causal)
+            if key not in group_masks:
+                cols = torch.arange(kwargs["max_seq_len"], device=positions.device, dtype=torch.int32)
+                mask = make_dflash_window_mask(positions, cols, window, value.causal)
+                group_masks[key] = (positions, cols, window, value.causal, mask)
+            value.dflash_window_mask = group_masks[key][-1]
+        manager._310p_masks[kwargs["num_tokens"]] = tuple(group_masks.values())
+        return metadata
+
+    cudagraph.build_attn_metadata = build
+    try:
+        yield
+    finally:
+        cudagraph.build_attn_metadata = original
 
 
 class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
@@ -84,7 +120,13 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         one the installed vLLM expects.
         """
         prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
-        with communicator_switch(), model_capture_wrapper(self.speculator, False):
+        self._310p_masks = {}
+        capture_metadata = (
+            build_310p_dflash_capture_metadata(self)
+            if getattr(self.speculator, "requires_exact_draft_graph_shape", False)
+            else nullcontext()
+        )
+        with communicator_switch(), model_capture_wrapper(self.speculator, False), capture_metadata:
             super().capture(
                 forward_fn,
                 input_buffers,
@@ -97,8 +139,41 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
                 **prepare_kwargs,
             )
 
+    def dispatch(self, num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len=None, num_ubatches=1):
+        desc = super().dispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras,
+            max_query_len=max_query_len,
+            num_ubatches=num_ubatches,
+        )
+        if (
+            getattr(self.speculator, "requires_exact_draft_graph_shape", False)
+            and desc.cg_mode == CUDAGraphMode.FULL
+            and (desc.num_reqs != num_reqs or desc.num_tokens != num_tokens)
+        ):
+            # ATB uses capture-time host query lengths. Replaying for fewer
+            # requests would execute rows whose KV slots were not populated.
+            logger.info_once("310P DFlash uses eager drafting for padded graph batches.")
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=desc.num_active_loras,
+                num_ubatches=num_ubatches,
+            )
+        return desc
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
+        if getattr(self.speculator, "requires_exact_draft_graph_shape", False):
+            from vllm_ascend._310p.attention.attention_mask import make_dflash_window_mask
+
+            for positions, columns, window, causal, mask in self._310p_masks[desc.num_tokens]:
+                mask.copy_(make_dflash_window_mask(positions, columns, window, causal))
+            logger.info_once("310P DFlash draft graph replay %s", desc)
+            return super().run_fullgraph(desc)
         num_tokens = desc.num_tokens
         attn_backend = list(self.speculator.attn_backends.values())[0]
         if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):

@@ -890,7 +890,7 @@
 #
 # ** 16. File: worker/patch_spec_decode_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   MRv2-only (310P): CPU spec-decode helpers + draft MTP routing. Every target
+#   MRv2-only (310P): CPU spec-decode helpers and MTP/DFlash routing. Every target
 #   lives under `vllm.v1.worker.gpu.spec_decode.*` / `vllm_ascend.worker.v2.*`.
 #   1. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_prefill_inputs`
 #   2. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_decode_inputs`
@@ -908,6 +908,9 @@
 #    Future Plan:
 #       Remove when the upstream AR speculator builds these inputs on CPU or
 #       behind a device-agnostic path.
+#    DFlash routes to a 310P speculator that temporarily binds the upstream
+#    input writer for each proposal. Remove the binding when upstream exposes
+#    a backend-selectable draft input writer.
 #
 #   4. `vllm_ascend.worker.v2.aclgraph_utils.ModelWithContext.embed_input_ids`
 #    Why:

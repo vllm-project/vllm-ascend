@@ -151,8 +151,8 @@ class _Ascend310PModelStateMixin:
         if spec_config is None:
             return base_sampler, None
         method = getattr(spec_config, "method", None)
-        if method != "mtp":
-            raise NotImplementedError(f"310P MRv2 only supports MTP speculative decoding, got {method!r}.")
+        if method not in ("mtp", "dflash"):
+            raise NotImplementedError(f"310P MRv2 only supports MTP or DFlash speculative decoding, got {method!r}.")
         return base_sampler, RejectionSampler310V2(base_sampler, spec_config, device)
 
 
