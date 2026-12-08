@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch import nn
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import is_deferred_attention_layer
 
 import vllm_ascend.ops.kimi_kda as projection_module
@@ -1147,3 +1148,19 @@ def test_kda_forward_preserves_core_override():
     torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
     torch.testing.assert_close(owner_gate, gate[:2])
     assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output
+
+
+@pytest.mark.parametrize(
+    ("mode", "capturing", "expected"),
+    [
+        (CUDAGraphMode.NONE, False, True),
+        (CUDAGraphMode.NONE, True, False),
+        (CUDAGraphMode.FULL, False, False),
+        (CUDAGraphMode.PIECEWISE, False, False),
+    ],
+)
+def test_flashinfer_conv_dispatch_is_eager_only(monkeypatch, mode, capturing, expected):
+    context = SimpleNamespace(cudagraph_runtime_mode=mode, capturing=capturing)
+    monkeypatch.setattr(projection_module, "get_forward_context", lambda: context)
+    layer = SimpleNamespace(_enable_flashinfer_conv=True)
+    assert projection_module._flashinfer_conv_is_eager(layer) is expected

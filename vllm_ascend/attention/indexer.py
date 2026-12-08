@@ -58,11 +58,13 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.flashinfer_ascend import flashinfer_kimi_enabled, load_flashinfer_op
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
     _round_up,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
@@ -530,6 +532,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
+        self._flashinfer_prolog: Callable | None = None
+        self.register_buffer("_flashinfer_wk", None, persistent=False)
+        self.register_buffer("_flashinfer_wq", None, persistent=False)
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -597,6 +602,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.k_hadamard is None:
             hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.bfloat16, device="npu")
             self.k_hadamard = hadamard / (128**0.5)
+        self._prepare_flashinfer_prolog()
         if (
             type(self) is AscendSFAIndexerBackend
             and self._is_kimi_k31
@@ -625,6 +631,118 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 and self.c8_k_scale_cache_dtype == torch.float16
             ):
                 self._fused_k_cache = indexer_quant_cache_int8
+
+    @torch.no_grad()
+    def _prepare_flashinfer_prolog(self) -> None:
+        self._flashinfer_prolog = None
+        self._flashinfer_wk = self._flashinfer_wq = None
+        vllm_config = get_current_vllm_config()
+        if not (
+            type(self) is AscendSFAIndexerBackend
+            and self._is_kimi_k31
+            and flashinfer_kimi_enabled(vllm_config, require_eager=True)
+            and vllm_config.lora_config is None
+            and not self.use_pcp
+            and self._parallel_config.decode_context_parallel_size == 1
+            and self.enable_sparse_li_c8
+            and not self.enable_sparse_li_c4
+            and self.c8_k_cache_dtype == torch.float8_e4m3fn
+            and (self.q_lora_rank, self.n_head, self.head_dim, self.qk_rope_head_dim) == (1536, 32, 128, 0)
+        ):
+            return
+        wk = self.wk_weights_proj.weight
+        wq = self.wq_b.weight
+        wq_scale = getattr(self.wq_b, "weight_scale", None)
+        if (
+            wk.dtype != torch.bfloat16
+            or wk.shape != (160, 7168)
+            or self.wk_weights_proj.bias is not None
+            or wq.dtype not in (torch.uint8, torch.float8_e4m3fn)
+            or wq.shape != (1536, 4096)
+            or self.wq_b.bias is not None
+            or wq_scale is None
+            or wq_scale.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+            or wq_scale.shape != (24, 4096, 2)
+            or not wq_scale.is_contiguous()
+            or self.k_norm.weight.dtype != torch.float32
+            or self.k_norm.bias is None
+            or self.k_norm.bias.dtype != torch.float32
+            or getattr(self.k_norm, "eps", None) != 1e-6
+        ):
+            return
+        self._flashinfer_wk = torch_npu.npu_format_cast(wk, 2).contiguous()
+        # The service stores WQ_B in KN order, while FlashInfer consumes NK bytes.
+        self._flashinfer_wq = as_byte_view(torch_npu.npu_format_cast(wq, 2)).t().contiguous()
+        self._flashinfer_prolog = load_flashinfer_op("attention.indexer_prolog", "indexer_prolog")
+
+    def _run_flashinfer_prolog(self, hidden_states, q_c, k_hidden_states, metadata, compute_topk):
+        prolog = getattr(self, "_flashinfer_prolog", None)
+        tokens = hidden_states.size(0)
+        if (
+            prolog is None
+            or not compute_topk
+            or hidden_states is not k_hidden_states
+            or not isinstance(q_c, tuple)
+            or not 1 <= tokens <= 256
+            or metadata.num_actual_tokens != tokens
+            or metadata.num_decode_tokens != tokens
+            or metadata.kv_gather_block_ids is not None
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.shape != (tokens, 7168)
+            or hidden_states.device.type != "npu"
+        ):
+            return None
+        q, q_scale = q_c
+        if (
+            q.dtype != torch.float8_e4m3fn
+            or q.shape != (tokens, 1536)
+            or q_scale.dtype
+            not in (
+                torch.uint8,
+                torch.float8_e8m0fnu,
+            )
+            or q_scale.shape not in ((tokens, 48), (tokens, 24, 2))
+        ):
+            return None
+        k_cache, scales = self.k_cache.kv_cache
+        slots = metadata.slot_mapping
+        if (
+            k_cache.shape != (4096, 128, 1, 128)
+            or k_cache.dtype != torch.float8_e4m3fn
+            or scales.shape != (4096, 128, 1, 1)
+            or scales.dtype != torch.float32
+            or slots.numel() != tokens
+            or slots.dtype not in (torch.int32, torch.int64)
+            or any(not tensor.is_contiguous() for tensor in (q, q_scale, hidden_states, k_cache, scales, slots))
+        ):
+            return None
+        # FlashInfer writes these cache views in place. The backend can also
+        # receive padded or non-ND views, which must stay on the original path.
+        if any(torch_npu.get_npu_format(tensor) != ACL_FORMAT_FRACTAL_ND for tensor in (k_cache, scales)):
+            return None
+        try:
+            query, query_scale, _, weights = prolog(
+                hidden_states,
+                self._flashinfer_wk,
+                as_byte_view(q),
+                as_byte_view(q_scale).view(tokens, 24, 2),
+                self._flashinfer_wq,
+                as_byte_view(self.wq_b.weight_scale),
+                self.k_norm.weight,
+                self.k_norm.bias,
+                self.q_hadamard,
+                as_byte_view(k_cache),
+                scales,
+                slots.view(-1).to(torch.int32),
+                backend="catlass_dsl",
+            )
+        except ValueError as exc:
+            # FlashInfer checks slot bounds before it mutates the cache. Padded
+            # slots still need the existing path, which supports skipping them.
+            if str(exc) != "slots contains an address outside the fixed cache":
+                raise
+            return None
+        return (query.view(torch.float8_e4m3fn), query_scale, (tokens, self.n_head, self.head_dim)), weights
 
     def register_k_cache_warmup(self) -> None:
         """Register the INT8 epilogue after the worker binds the real cache."""
@@ -1118,42 +1236,48 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         inputs."""
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
-        q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
-        q_result = None
-        if q_stream is not None:
-            q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
-                hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
-            )
-        elif fuse_cache:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, quantize=False)
-        elif fuse_store:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, defer_scale_cast=True)
+        fused_prolog = self._run_flashinfer_prolog(hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk)
+        if fused_prolog is not None:
+            q_result, indexer_weights = fused_prolog
         else:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
-        k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
-        if fuse_cache:
-            int8_cache = self.c8_k_cache_dtype == torch.int8
-            slots = slot_mapping.view(-1)
-            assert self._fused_k_cache is not None
-            self._fused_k_cache(
-                self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
-                k_li,
-                slots if int8_cache else slots.to(torch.int32),
-                quant_mode="int8" if int8_cache else "fp8",
-                round_scale=False,  # Match npu_dynamic_quant's per-token FP32 scale.
+            q_stream, fuse_cache, fuse_store = self._select_execution_paths(
+                k_hidden_states, indexer_metadata, compute_topk
             )
-        elif fuse_store:
-            assert k_li_scale is not None
-            store_indexer_key_scale(
-                k_li,
-                k_li_scale,
-                slot_mapping,
-                self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
-            )
-        else:
-            self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
+            q_result = None
+            if q_stream is not None:
+                q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
+                    hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
+                )
+            elif fuse_cache:
+                k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, quantize=False)
+            elif fuse_store:
+                k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, defer_scale_cast=True)
+            else:
+                k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
+            k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+            if fuse_cache:
+                int8_cache = self.c8_k_cache_dtype == torch.int8
+                slots = slot_mapping.view(-1)
+                assert self._fused_k_cache is not None
+                self._fused_k_cache(
+                    self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
+                    self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                    k_li,
+                    slots if int8_cache else slots.to(torch.int32),
+                    quant_mode="int8" if int8_cache else "fp8",
+                    round_scale=False,  # Match npu_dynamic_quant's per-token FP32 scale.
+                )
+            elif fuse_store:
+                assert k_li_scale is not None
+                store_indexer_key_scale(
+                    k_li,
+                    k_li_scale,
+                    slot_mapping,
+                    self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
+                    self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                )
+            else:
+                self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
         if not compute_topk:
             return None
 

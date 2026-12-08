@@ -10,6 +10,7 @@ from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
@@ -38,6 +39,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, get_qkv_iproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.ops.flashinfer_ascend import flashinfer_kimi_enabled, load_flashinfer_op
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
     HeadParallelMergedColumnLinear,
@@ -70,6 +72,13 @@ def _kda_bfg_stream() -> torch.npu.Stream:
     if _KDA_BFG_STREAM is None:
         _KDA_BFG_STREAM = torch_npu.npu.Stream()
     return _KDA_BFG_STREAM
+
+
+def _flashinfer_conv_is_eager(layer) -> bool:
+    if not getattr(layer, "_enable_flashinfer_conv", False) or torch.compiler.is_compiling():
+        return False
+    context = get_forward_context()
+    return context.cudagraph_runtime_mode == CUDAGraphMode.NONE and not getattr(context, "capturing", False)
 
 
 class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
@@ -265,6 +274,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )(f"{prefix}.in_proj_qkvgfab")
         )
         super().__init__(config, vllm_config, prefix)
+        self._enable_flashinfer_conv = flashinfer_kimi_enabled(vllm_config)
         parallel_config = getattr(vllm_config, "parallel_config", None)
         self.pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
@@ -525,6 +535,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         gate = self.g_proj(gate_hidden)[0]
         if gate_layout.group is not None:
             gate = gate.contiguous()
+        received = None
         if packed_qkv_beta is not None:
             if qkv_beta_ready is not None:
                 with npu_stream_switch(aux):
@@ -535,7 +546,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 received.record_stream(main)
             else:
                 received = layout.all_to_all(packed_qkv_beta)
-            qkv, beta = layout.restore_qkv_beta(received, capacity)
+            if not _flashinfer_conv_is_eager(self):
+                qkv, beta = layout.restore_qkv_beta(received, capacity)
+                received = None
         else:
             beta = beta.unsqueeze(0)
         forget = forget.view(1, capacity, self.num_heads, self.head_dim)
@@ -550,8 +563,14 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 gate.record_stream(aux)
                 received_gate = gate_layout.all_to_all(gate)
 
+        packed_input = {} if received is None else {"packed_qkv_beta": received}
         norm_input = self._forward_core(
-            qkv, forget, beta, core_out, launch_gate=launch_gate_exchange if gate_layout.group is not None else None
+            qkv,
+            forget,
+            beta,
+            core_out,
+            launch_gate=launch_gate_exchange if gate_layout.group is not None else None,
+            **packed_input,
         )
         if gate_layout.group is not None:
             if received_gate is None:
@@ -867,7 +886,114 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
             maybe_save_kv_layer_to_connector("", [])
 
-    def _forward_core(self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None):
+    def _try_flashinfer_conv(
+        self, mixed_qkv, beta, received, attn_metadata, conv_state, conv_weights_t
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        # The packaged Conv1D mutates the state in eager mode only.
+        tokens = attn_metadata.num_actual_tokens
+        if (
+            mixed_qkv.device.type != "npu"
+            or mixed_qkv.dtype != torch.bfloat16
+            or self.head_dim != 128
+            or tokens == 0
+            or attn_metadata.num_prefills > 0
+            or not conv_state.is_contiguous()
+            or conv_state.dtype != torch.bfloat16
+            or conv_weights_t.shape != (4, conv_state.size(-1))
+            or conv_weights_t.dtype != torch.bfloat16
+        ):
+            return None
+        accepted = None
+        if attn_metadata.num_spec_decodes > 0 and attn_metadata.num_decodes == 0:
+            spec = attn_metadata.spec_decode_metadata
+            if spec is None or (
+                attn_metadata.spec_state_indices_tensor is None
+                if self.use_recoverssm
+                else attn_metadata.spec_sequence_masks is None
+            ):
+                return None
+            metadata = spec.spec_causal_conv1d
+            accepted = metadata.num_accepted_tokens
+            max_chunk_len = self.num_spec + 1
+        elif attn_metadata.num_decodes > 0 and attn_metadata.num_spec_decodes == 0:
+            decode = attn_metadata.non_spec_decode_metadata
+            if decode is None:
+                return None
+            metadata = decode.causal_conv1d
+            max_chunk_len = 1
+        else:
+            return None
+
+        if not 1 <= max_chunk_len <= 8:
+            return None
+        query_start_loc = metadata.query_start_loc
+        indices = _normalize_causal_cache_indices(metadata.cache_indices)
+        batch = query_start_loc.numel() - 1
+        if (
+            query_start_loc.ndim != 1
+            or query_start_loc.dtype != torch.int32
+            or not query_start_loc.is_contiguous()
+            or batch <= 0
+            or indices.shape != (batch,)
+            or indices.dtype != torch.int32
+            or (
+                accepted is not None
+                and (accepted.dtype != torch.int32 or accepted.shape != (batch,) or not accepted.is_contiguous())
+            )
+        ):
+            return None
+
+        dim = conv_state.size(-1)
+        heads = self.local_num_heads
+        if dim != 3 * heads * self.head_dim:
+            return None
+        if received is None:
+            if beta.dtype != torch.bfloat16 or beta.shape != (1, mixed_qkv.size(0), heads):
+                return None
+            if mixed_qkv.size(1) != dim or tokens > mixed_qkv.size(0):
+                return None
+            packed = torch.cat((mixed_qkv, beta.squeeze(0)), dim=-1).unsqueeze(0)
+            rank_heads = heads
+        else:
+            layout = self.qkv_layout
+            assert layout is not None
+            rank_heads = layout.heads
+            packed = received.view(layout.size, -1, 3 * layout.width + rank_heads)
+            if tokens > packed.size(1) or layout.size * rank_heads != heads:
+                return None
+        if rank_heads < 2 or rank_heads % 2:
+            return None
+
+        output = mixed_qkv.new_empty((tokens, dim))
+        raw_beta = mixed_qkv.new_empty((tokens, heads))
+        conv = load_flashinfer_op("attention.causal_conv1d", "causal_conv1d_update_fused")
+        conv(
+            packed,
+            conv_state,
+            conv_weights_t,
+            query_start_loc,
+            output,
+            raw_beta,
+            indices,
+            accepted,
+            num_tokens=tokens,
+            max_chunk_len=max_chunk_len,
+            null_block_id=0,
+            backend="ascendc",
+        )
+        return output, raw_beta.unsqueeze(0)
+
+    def _forward_core(
+        self,
+        mixed_qkv,
+        g1,
+        beta,
+        core_attn_out,
+        *,
+        beta_is_preprocessed=False,
+        launch_gate=None,
+        packed_qkv_beta=None,
+    ):
         """Original conv/spec/recurrent dispatch, with no dependency on output G."""
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
@@ -886,6 +1012,19 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # conv/recurrent kernels touch mamba state.
         wait_for_kv_layer_from_connector(self.prefix)
 
+        conv_state, recurrent_state = self.kv_cache
+        conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
+        fused_conv = None
+        if not beta_is_preprocessed and (packed_qkv_beta is not None or _flashinfer_conv_is_eager(self)):
+            fused_conv = self._try_flashinfer_conv(
+                mixed_qkv, beta, packed_qkv_beta, attn_metadata, conv_state, conv_weights_t
+            )
+        if fused_conv is not None:
+            mixed_qkv, beta = fused_conv
+        elif packed_qkv_beta is not None:
+            assert self.qkv_layout is not None
+            mixed_qkv, beta = self.qkv_layout.restore_qkv_beta(packed_qkv_beta, core_attn_out.size(1))
+
         num_actual_tokens = attn_metadata.num_actual_tokens
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         g1 = g1[:, :num_actual_tokens]
@@ -899,8 +1038,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 is_preprocessed=beta_is_preprocessed,
             )
 
-        conv_state, recurrent_state = self.kv_cache
-        conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
         spec_masks = attn_metadata.spec_sequence_masks
         spec_token_indices = attn_metadata.spec_token_indx
         non_spec_token_indices = attn_metadata.non_spec_token_indx
@@ -936,17 +1073,18 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             spec_meta = attn_metadata.spec_decode_metadata
             assert spec_meta is not None
             spec_conv_meta = spec_meta.spec_causal_conv1d
-            mixed_spec = self._run_causal_conv1d(
-                mixed_spec,
-                conv_weights_t,
-                conv_state,
-                spec_conv_meta.query_start_loc,
-                spec_conv_meta.cache_indices,
-                None,
-                run_mode=1,
-                max_query_len=self.num_spec + 1,
-                num_accepted_tokens=spec_conv_meta.num_accepted_tokens,
-            )
+            if fused_conv is None:
+                mixed_spec = self._run_causal_conv1d(
+                    mixed_spec,
+                    conv_weights_t,
+                    conv_state,
+                    spec_conv_meta.query_start_loc,
+                    spec_conv_meta.cache_indices,
+                    None,
+                    run_mode=1,
+                    max_query_len=self.num_spec + 1,
+                    num_accepted_tokens=spec_conv_meta.num_accepted_tokens,
+                )
             q_spec, k_spec, v_spec = (
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim) for x in mixed_spec.chunk(3, dim=-1)
             )
@@ -1006,7 +1144,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     prefill_meta.causal_conv1d.initial_state_mode,
                     run_mode=0,
                 )
-            elif attn_metadata.num_decodes > 0:
+            elif attn_metadata.num_decodes > 0 and fused_conv is None:
                 decode_meta = attn_metadata.non_spec_decode_metadata
                 assert decode_meta is not None
                 mixed_non_spec = self._run_causal_conv1d(

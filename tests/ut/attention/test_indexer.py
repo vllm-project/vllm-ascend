@@ -917,3 +917,65 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+def test_flashinfer_indexer_reuses_fused_query_and_cache_write():
+    hidden = torch.zeros(2, 7168, dtype=torch.bfloat16)
+    query = torch.zeros(64, 128, dtype=torch.float8_e4m3fn)
+    scale = torch.ones(64)
+    weights = torch.ones(2, 32, dtype=torch.bfloat16)
+    topk = torch.zeros(2, 1, dtype=torch.int32)
+    selector = Mock(return_value=topk)
+    metadata = SimpleNamespace(
+        cos=None,
+        sin=None,
+        num_actual_tokens=2,
+        kv_gather_block_ids=None,
+        actual_seq_lengths_query=torch.tensor([2]),
+        actual_seq_lengths_key=torch.tensor([2]),
+        topk_selector=selector,
+    )
+    backend = SimpleNamespace(
+        _run_flashinfer_prolog=Mock(return_value=((query, scale, (2, 32, 128)), weights)),
+        _select_execution_paths=Mock(),
+        _forward_q=Mock(),
+        write_cache=Mock(),
+        k_cache=SimpleNamespace(kv_cache=()),
+        wk_weights_proj=Mock(),
+        wq_b=Mock(),
+    )
+
+    assert AscendSFAIndexerBackend.forward(backend, hidden, hidden, hidden, metadata) is topk
+    backend._select_execution_paths.assert_not_called()
+    backend._forward_q.assert_not_called()
+    backend.write_cache.assert_not_called()
+    selector.assert_called_once_with(query, weights, backend, metadata, scale)
+
+
+def test_flashinfer_prolog_leaves_non_nd_cache_on_existing_path(monkeypatch):
+    def tensor(shape, dtype):
+        return SimpleNamespace(
+            shape=shape,
+            dtype=dtype,
+            device=SimpleNamespace(type="npu"),
+            is_contiguous=lambda: True,
+            size=lambda dim: shape[dim],
+        )
+
+    hidden = tensor((2, 7168), torch.bfloat16)
+    q = tensor((2, 1536), torch.float8_e4m3fn)
+    q_scale = tensor((2, 24, 2), torch.float8_e8m0fnu)
+    k_cache = tensor((4096, 128, 1, 128), torch.float8_e4m3fn)
+    k_scale = tensor((4096, 128, 1, 1), torch.float32)
+    prolog = Mock()
+    backend = SimpleNamespace(_flashinfer_prolog=prolog, k_cache=SimpleNamespace(kv_cache=(k_cache, k_scale)))
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        num_decode_tokens=2,
+        kv_gather_block_ids=None,
+        slot_mapping=torch.arange(2, dtype=torch.int32),
+    )
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda tensor: 0 if tensor is k_cache else 2, raising=False)
+
+    assert AscendSFAIndexerBackend._run_flashinfer_prolog(backend, hidden, (q, q_scale), hidden, metadata, True) is None
+    prolog.assert_not_called()

@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import WeightFormat
+from vllm_ascend.ops.flashinfer_ascend import flashinfer_kimi_enabled, load_flashinfer_op
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
@@ -377,6 +378,19 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             # Non-mega path (npu_grouped_matmul): format-cast to FRACTAL_NZ and
             # transpose to (in, out) so the packed FP4 K is interpreted correctly.
             w13 = layer.w13_weight.data
+            if (
+                self._is_situ(layer)
+                and self.group_size == 32
+                and w13.shape == (28, 6144, 1792)
+                and w13.dtype == torch.uint8
+                and flashinfer_kimi_enabled(get_current_vllm_config(), require_eager=True)
+            ):
+                prepare_w13 = load_flashinfer_op(
+                    "kimi_w13_situ.kimi_catlass_situ_adapter", "PreparedGroupedMatmulSituQuant"
+                )
+                layer._flashinfer_w13 = prepare_w13.from_model(
+                    w13.view(torch.float4_e2m1fn_x2), layer.w13_weight_scale.data
+                )
             if self._is_situ(layer):
                 # The native GMSQ schema requires FP4 semantic dtype metadata.
                 w13 = w13.view(torch.float4_e2m1fn_x2)
@@ -400,6 +414,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
+        if hasattr(layer, "_flashinfer_w13"):
+            del layer._flashinfer_w13
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 2)
         if getattr(layer, "activation", None) in (MoEActivation.SITU, "situ"):
             layer.w13_weight.data = layer.w13_weight.data.view(torch.uint8)
@@ -442,6 +458,22 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             and self.group_size == 32
             and (mlp_compute_input.activation_situ_linear_beta or 0.0) > 0.0
         ):
+            beta = 1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
+            linear_beta = mlp_compute_input.activation_situ_linear_beta or 0.0
+            prepared = getattr(layer, "_flashinfer_w13", None)
+            if prepared is not None and prepared.supports(
+                hidden_states, pertoken_scale, mlp_compute_input.group_list, beta, linear_beta
+            ):
+                out, out_scale = prepared(
+                    hidden_states,
+                    pertoken_scale,
+                    mlp_compute_input.group_list,
+                    mlp_compute_input.group_list_type,
+                    beta,
+                    linear_beta,
+                )
+                dispose_tensor(mlp_compute_input.hidden_states)
+                return out, maybe_normalize_mxfp_scale_layout(out_scale)
             if self.use_expert_weight_list:
                 w1 = layer.w13_weight_list
                 w1_scale = layer.w13_weight_scale_list
@@ -455,10 +487,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 x_scale=pertoken_scale,
                 group_list=mlp_compute_input.group_list,
                 group_list_type=mlp_compute_input.group_list_type,
-                beta=(
-                    1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
-                ),
-                linear_beta=mlp_compute_input.activation_situ_linear_beta or 0.0,
+                beta=beta,
+                linear_beta=linear_beta,
                 mxfp_quant_dtype=self.quant_type,
             )
             dispose_tensor(mlp_compute_input.hidden_states)
