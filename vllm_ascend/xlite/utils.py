@@ -247,6 +247,12 @@ class AttributeSetterMixin:
             return
         super().__setattr__(name, value)
 
+    def __getattr__(self, name: str) -> Any:
+        """Delegate to a ``__getattr__`` higher in the MRO, which raises like a missing attribute lookup would.
+        Declared so mypy accepts reads of attributes only defined in newer `xlite` versions; writes are already
+        covered by :meth:`__setattr__`."""
+        return super().__getattr__(name)  # type: ignore[misc]
+
     @contextmanager
     def condition(self, match_condition: Callable[..., bool], /) -> Generator["AttributeSetterMixin", None, None]:
         """Context manager that gates attribute setting on `match_condition`. Supports nested conditions, which are
