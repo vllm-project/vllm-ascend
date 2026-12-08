@@ -278,7 +278,7 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
             KVCacheGroupSpec(["state"], replace(MAMBA_SPEC, block_size=HASH_BLOCK_SIZE)),
         ]
     config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
-    core_options: dict[str, Any] = {"use_eagle": False} if vllm_version_is("0.34.0") else {}
+    core_options: dict[str, Any] = {"use_eagle": False, "pcp_world_size": 1} if vllm_version_is("0.34.0") else {}
     coordinator = AscendHybridKVCacheCoordinator(
         config,
         max_model_len=1024,
@@ -286,7 +286,6 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         scheduler_block_size=HASH_BLOCK_SIZE,
         hash_block_size=HASH_BLOCK_SIZE,
         num_hash_lookahead_tokens=1,
