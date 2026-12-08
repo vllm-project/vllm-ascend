@@ -195,11 +195,14 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
 def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
 
+    cache_config = CacheConfig()
+    # This test starts after Ascend's cache dtype registration and validation.
+    cache_config.cache_dtype = cache_dtype
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace(model_type="kimi_k31")
         ),
-        cache_config=CacheConfig(cache_dtype=cache_dtype),
+        cache_config=cache_config,
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8,
             cp_kv_cache_interleave_size=1,
