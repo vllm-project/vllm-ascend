@@ -7,9 +7,18 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP8_GROUP_SIZE, MXFP8_HEAD_DIM
+
 _FUSED_INDEX_HEAD_DIM = 128
 _FUSED_ROPE_DIM = 64
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
+_E4M3_MAX = 448.0
+_MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MXFP8_GROUP_SIZE
+
+# Keep one program per row for short inputs. For long prefills, batch
+# token/head rows per program to reduce the number of programs launched.
+_INDEXER_TILE_MIN_TOKENS = 2048
+_INDEXER_ROWS_PER_TILE = 32
 
 
 @triton.jit
@@ -612,14 +621,16 @@ def _quantize_qsa_indexer_rows_kernel(
     step0: tl.constexpr,
     step1: tl.constexpr,
     step2: tl.constexpr,
+    HEAD_DIM: tl.constexpr = _FUSED_INDEX_HEAD_DIM,
+    FP8_MAX: tl.constexpr = _E4M3_MAX,
 ):
     group = tl.program_id(0)
-    col = tl.arange(0, 128)
+    col = tl.arange(0, HEAD_DIM)
     v = tl.load(x + (group // heads * step0 + group % heads * step1) + col * step2).to(tl.float32)
-    scale = _qsa_indexer_div(tl.max(tl.abs(v), 0), 448.0)
+    scale = _qsa_indexer_div(tl.max(tl.abs(v), 0), FP8_MAX)
     scale = tl.where(scale == 0.0, 1.0, scale)
     fp8 = _qsa_indexer_div(v, scale).to(tl.float8e4nv)
-    tl.store(y + group * 128 + col, fp8.to(tl.uint8, bitcast=True))
+    tl.store(y + group * HEAD_DIM + col, fp8.to(tl.uint8, bitcast=True))
     tl.store(s + group, scale)
 
 
@@ -634,16 +645,18 @@ def _quantize_qsa_indexer_tile(
     head_stride: tl.constexpr,
     col_stride: tl.constexpr,
     ROWS: tl.constexpr,
+    HEAD_DIM: tl.constexpr = _FUSED_INDEX_HEAD_DIM,
+    FP8_MAX: tl.constexpr = _E4M3_MAX,
 ):
     row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    col = tl.arange(0, 128)
+    col = tl.arange(0, HEAD_DIM)
     offset = row // heads * token_stride + row % heads * head_stride
     valid = row < rows
     values = tl.load(x + offset[:, None] + col[None, :] * col_stride, valid[:, None], other=0).to(tl.float32)
-    scale = _qsa_indexer_div(tl.max(tl.abs(values), 1), 448.0)
+    scale = _qsa_indexer_div(tl.max(tl.abs(values), 1), FP8_MAX)
     scale = tl.where(scale == 0.0, 1.0, scale)
     codes = _qsa_indexer_div(values, scale[:, None]).to(tl.float8e4nv)
-    tl.store(y + row[:, None] * 128 + col[None, :], codes.to(tl.uint8, bitcast=True), valid[:, None])
+    tl.store(y + row[:, None] * HEAD_DIM + col[None, :], codes.to(tl.uint8, bitcast=True), valid[:, None])
     tl.store(scales + row, scale, valid)
 
 
@@ -652,10 +665,10 @@ def quantize_qsa_indexer_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     n, heads, _ = x.shape
     codes = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
     scale = torch.empty((n, heads, 1), dtype=torch.float32, device=x.device)
-    if n >= 2048:
+    if n >= _INDEXER_TILE_MIN_TOKENS:
         rows = n * heads
-        _quantize_qsa_indexer_tile[(triton.cdiv(rows, 32),)](
-            x, codes, scale, rows, heads, *x.stride(), ROWS=32, num_warps=1
+        _quantize_qsa_indexer_tile[(triton.cdiv(rows, _INDEXER_ROWS_PER_TILE),)](
+            x, codes, scale, rows, heads, *x.stride(), ROWS=_INDEXER_ROWS_PER_TILE, num_warps=1
         )
     elif n:
         _quantize_qsa_indexer_rows_kernel[(n * heads,)](x, codes, scale, heads, *x.stride(), num_warps=1)
@@ -674,18 +687,23 @@ def _store_qsa_mxfp8_kv_kernel(
     capacity: tl.constexpr,
     K_PAGE: tl.constexpr,
     V_PAGE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr = GBSA_PAGE_SIZE,
+    HEAD_DIM: tl.constexpr = MXFP8_HEAD_DIM,
+    K_SCALES_PER_HEAD: tl.constexpr = _MXFP8_K_SCALES_PER_HEAD,
 ):
     row = tl.program_id(0)
     slot = tl.load(slots + row)
     valid = (slot >= 0) & (slot < capacity)
     slot = tl.minimum(tl.maximum(slot, 0), capacity - 1).to(tl.int64)
-    dims = tl.arange(0, 256)
-    scale_dims = tl.arange(0, 8)
-    page = slot // 128
-    offset = (slot % 128) * 256
-    tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + row * 256 + dims, valid, 0), valid)
-    tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + row * 256 + dims, valid, 0), valid)
-    tl.store(scale_cache + slot * 8 + scale_dims, tl.load(scale + row * 8 + scale_dims, valid, 0), valid)
+    dims = tl.arange(0, HEAD_DIM)
+    scale_dims = tl.arange(0, K_SCALES_PER_HEAD)
+    page = slot // PAGE_SIZE
+    offset = (slot % PAGE_SIZE) * HEAD_DIM
+    src = row * HEAD_DIM + dims
+    tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + src, valid, 0), valid)
+    tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + src, valid, 0), valid)
+    scales = tl.load(scale + row * K_SCALES_PER_HEAD + scale_dims, valid, 0)
+    tl.store(scale_cache + slot * K_SCALES_PER_HEAD + scale_dims, scales, valid)
 
 
 def store_qsa_mxfp8_kv(
@@ -702,17 +720,20 @@ def store_qsa_mxfp8_kv(
         raise RuntimeError("QSA MXFP8 cache writes require NPU and Triton")
     if (
         key.ndim != 3
-        or key.shape[1:] != (1, 256)
+        or key.shape[1:] != (1, MXFP8_HEAD_DIM)
         or value.shape != key.shape
-        or scale.shape != (key.shape[0], 1, 8)
+        or scale.shape != (key.shape[0], 1, _MXFP8_K_SCALES_PER_HEAD)
         or key_cache.ndim != 4
-        or key_cache.shape[1:] != (128, 1, 256)
-        or any(t.stride(1) != 256 or t.stride(3) != 1 for t in (key_cache, value_cache))
+        or key_cache.shape[1:] != (GBSA_PAGE_SIZE, 1, MXFP8_HEAD_DIM)
+        or any(t.stride(1) != MXFP8_HEAD_DIM or t.stride(3) != 1 for t in (key_cache, value_cache))
         or value_cache.shape != key_cache.shape
-        or scale_cache.shape != (*key_cache.shape[:2], 1, 8)
+        or scale_cache.shape != (*key_cache.shape[:2], 1, _MXFP8_K_SCALES_PER_HEAD)
         or not all(t.is_contiguous() for t in (key, value, scale, scale_cache))
     ):
-        raise ValueError("QSA MXFP8 requires one D256 KV head, packed 128-token pages and contiguous K scales")
+        raise ValueError(
+            f"QSA MXFP8 requires one D{MXFP8_HEAD_DIM} KV head, "
+            f"packed {GBSA_PAGE_SIZE}-token pages and contiguous K scales"
+        )
     slots = slots.reshape(-1).contiguous()
     updates = min(slots.numel(), key.shape[0])
     if updates:
@@ -724,7 +745,7 @@ def store_qsa_mxfp8_kv(
             value_cache.view(torch.uint8),
             scale_cache,
             slots,
-            key_cache.shape[0] * 128,
+            key_cache.shape[0] * GBSA_PAGE_SIZE,
             key_cache.stride(0),
             value_cache.stride(0),
             num_warps=1,

@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
     _ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT,
     compact_current_destinations,
@@ -29,6 +30,10 @@ def fits_dense_page_budget(num_requests: int, query_tokens: int, history_tokens:
     return 0 < history_tokens <= budget
 
 
+def _page_count(tokens):
+    return (tokens + (GBSA_PAGE_SIZE - 1)) // GBSA_PAGE_SIZE
+
+
 def active_superset_page_bounds(
     lengths_cpu: torch.Tensor | None,
     num_requests: int,
@@ -37,7 +42,7 @@ def active_superset_page_bounds(
     """Return (max_active_cols, fits_superset_budget) from CPU seq-len upper bounds."""
     if lengths_cpu is None or lengths_cpu.device.type != "cpu" or num_requests <= 0 or table_cols <= 0:
         return 0, False
-    active_pages = ((lengths_cpu[:num_requests].to(torch.int64) + 127) // 128).clamp_min(0)
+    active_pages = _page_count(lengths_cpu[:num_requests].to(torch.int64)).clamp_min(0)
     total_pages = int(active_pages.sum().item())
     max_cols = min(int(active_pages.max().item()), table_cols)
     return max_cols, 0 < total_pages <= _ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT
@@ -57,18 +62,18 @@ def _single_request_pages(num_pages, slots, table, lengths, seq_len_bound, query
     # Keep the single-request path asynchronous. The CPU bound sizes storage
     # only. Live device lengths exclude padding and identify the mixed page
     # straddling the history boundary, which still needs restoration.
-    count = min((seq_len_bound + 127) // 128, table.shape[1])
-    history_count = min((seq_len_bound - query_len + 127) // 128, count)
+    count = min(_page_count(seq_len_bound), table.shape[1])
+    history_count = min(_page_count(seq_len_bound - query_len), count)
     compact = torch.arange(count, dtype=torch.int32, device=table.device)
     physical = table[0, :count].long()
-    valid = (compact * 128 < lengths[:1]) & (physical >= 0) & (physical < num_pages)
+    valid = (compact * GBSA_PAGE_SIZE < lengths[:1]) & (physical >= 0) & (physical < num_pages)
     pages = torch.where(valid, physical, -1)
     # Route padded columns to a throwaway slot, preserving physical page zero.
     page_map = torch.full((num_pages + 1,), -1, dtype=torch.int32, device=table.device)
     page_map.scatter_(0, torch.where(valid, physical, num_pages), compact)
     page_map = page_map[:num_pages]
     destinations = compact_current_destinations(num_pages, slots, page_map)
-    history = valid[:history_count] & (compact[:history_count] * 128 < lengths[:1] - query_len)
+    history = valid[:history_count] & (compact[:history_count] * GBSA_PAGE_SIZE < lengths[:1] - query_len)
     restore = torch.where(history, compact[:history_count], -1)
     return pages, destinations, page_map, restore
 

@@ -9,11 +9,12 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention_metadata,
 )
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-
-GBSA_COMPRESS_RATIO = 4
-GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
-GBSA_PAGE_SIZE = 128
-MXFP8_HEAD_DIM = 256
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_COMPRESS_RATIO,
+    GBSA_PAGE_SIZE,
+    GBSA_RESIDUAL_TOKENS,
+    MXFP8_HEAD_DIM,
+)
 
 
 def resolve_qsa_kv_layout(key_cache: torch.Tensor) -> tuple[int, str]:
@@ -179,4 +180,4 @@ def qsa_gbsa_attention(
     return output
 
 
-__all__ = ["GBSA_COMPRESS_RATIO", "GBSA_PAGE_SIZE", "GBSA_RESIDUAL_TOKENS", "qsa_gbsa_attention"]
+__all__ = ["GBSA_COMPRESS_RATIO", "GBSA_PAGE_SIZE", "GBSA_RESIDUAL_TOKENS", "MXFP8_HEAD_DIM", "qsa_gbsa_attention"]
