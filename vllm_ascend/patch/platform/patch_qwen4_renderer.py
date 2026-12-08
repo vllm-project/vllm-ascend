@@ -249,6 +249,9 @@ def _backport_qwen4_request_validation() -> None:
     from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
     from vllm.renderers.online_renderer import OnlineRenderer
 
+    if getattr(OnlineRenderer.preprocess_chat, "_vllm_ascend_qwen4_validation_patched", False):
+        return
+
     def _validate_qwen4_request_kwargs(renderer: Any, kwargs: dict[str, Any] | None) -> None:
         if isinstance(renderer, Qwen4Renderer) and kwargs:
             reserved = renderer._server_owned_chat_template_kwargs.intersection(kwargs)
@@ -276,6 +279,7 @@ def _backport_qwen4_request_validation() -> None:
         _validate_qwen4_request_kwargs(self.renderer, chat_template_kwargs)
         return result
 
+    _preprocess_qwen4_chat._vllm_ascend_qwen4_validation_patched = True  # type: ignore[attr-defined]
     OnlineRenderer.preprocess_chat = _preprocess_qwen4_chat
     PoolingIOProcessor._validate_chat_template = _validate_qwen4_pooling_chat_template
 

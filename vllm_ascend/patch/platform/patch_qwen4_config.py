@@ -20,6 +20,7 @@ from vllm.transformers_utils.config import _CONFIG_REGISTRY
 _QWEN4_EXP_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
 _QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
 _QWEN4_FRONTEND_MODE = "qwen4"
+_QWEN4_RENDERER_MODULE = "vllm_ascend.patch.platform.patch_qwen4_renderer"
 _QWEN4_PARSER_MODULE = "vllm_ascend.patch.platform.patch_qwen4_parser"
 
 try:
@@ -75,7 +76,7 @@ def register_qwen4_frontend() -> None:
     if _QWEN4_FRONTEND_MODE not in RENDERER_REGISTRY.renderers:
         RENDERER_REGISTRY.register(
             _QWEN4_FRONTEND_MODE,
-            "vllm_ascend.patch.platform.patch_qwen4_renderer",
+            _QWEN4_RENDERER_MODULE,
             "Qwen4Renderer",
         )
 

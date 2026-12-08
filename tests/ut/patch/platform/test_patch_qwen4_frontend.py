@@ -26,6 +26,7 @@ from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.tokenizers.hf import CachedHfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.tokenizers.registry import TokenizerRegistry
 from vllm.tool_parsers import ToolParserManager
+from vllm.utils.func_utils import supports_kw
 
 from vllm_ascend.patch.platform import patch_qwen4_config, patch_qwen4_renderer
 from vllm_ascend.patch.platform.patch_qwen4_config import register_qwen4_frontend
@@ -120,7 +121,14 @@ def _make_renderer(tokenizer: Any) -> Qwen4Renderer:
     return Qwen4Renderer(_MockVllmConfig(), tokenizer)  # type: ignore[arg-type]
 
 
-def test_qwen4_frontend_registries_and_upstream_preservation(monkeypatch) -> None:
+def test_qwen4_frontend_fallback_registration(monkeypatch) -> None:
+    monkeypatch.delitem(TokenizerRegistry.tokenizers, "qwen4", raising=False)
+    monkeypatch.delitem(RENDERER_REGISTRY.renderers, "qwen4", raising=False)
+    monkeypatch.delitem(ReasoningParserManager.reasoning_parsers, "qwen4", raising=False)
+    monkeypatch.delitem(ReasoningParserManager.lazy_parsers, "qwen4", raising=False)
+    monkeypatch.delitem(ToolParserManager.tool_parsers, "qwen4", raising=False)
+    monkeypatch.delitem(ToolParserManager.lazy_parsers, "qwen4", raising=False)
+
     register_qwen4_frontend()
     assert TokenizerRegistry.load_tokenizer_cls("qwen4") is CachedHfTokenizer
     assert RENDERER_REGISTRY.load_renderer_cls("qwen4") is Qwen4Renderer
@@ -129,6 +137,8 @@ def test_qwen4_frontend_registries_and_upstream_preservation(monkeypatch) -> Non
     assert tool_cls is Qwen4EngineToolParser and tool_cls.structural_tag_model == "qwen_3_coder"
     assert isinstance(RENDERER_REGISTRY.load_renderer("qwen4", _MockVllmConfig(), StubTokenizer()), Qwen4Renderer)  # type: ignore[arg-type]
 
+
+def test_qwen4_frontend_preserves_existing_upstream_entries(monkeypatch) -> None:
     sentinels = {
         "tok": ("vllm.tokenizers.upstream_sentinel", "SentinelTokenizer"),
         "ren": ("vllm.renderers.upstream_sentinel", "SentinelRenderer"),
@@ -137,7 +147,9 @@ def test_qwen4_frontend_registries_and_upstream_preservation(monkeypatch) -> Non
     }
     monkeypatch.setitem(TokenizerRegistry.tokenizers, "qwen4", sentinels["tok"])
     monkeypatch.setitem(RENDERER_REGISTRY.renderers, "qwen4", sentinels["ren"])
+    monkeypatch.delitem(ReasoningParserManager.reasoning_parsers, "qwen4", raising=False)
     monkeypatch.setitem(ReasoningParserManager.lazy_parsers, "qwen4", sentinels["rea"])
+    monkeypatch.delitem(ToolParserManager.tool_parsers, "qwen4", raising=False)
     monkeypatch.setitem(ToolParserManager.lazy_parsers, "qwen4", sentinels["tool"])
     register_qwen4_frontend()
     assert TokenizerRegistry.tokenizers["qwen4"] == sentinels["tok"]
@@ -175,39 +187,60 @@ def test_qwen4_config_patch_verifier_and_narrow_guards(monkeypatch, initial_mode
     assert "Qwen4MoeForConditionalGeneration" not in vllm_config.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 
+def _call_preprocess_chat(serving: Any, request: ChatCompletionRequest, default_kwargs: dict[str, Any] | None = None):
+    if supports_kw(OnlineRenderer.preprocess_chat, "default_template_kwargs"):
+        return asyncio.run(
+            OnlineRenderer.preprocess_chat(serving, request, request.messages, None, "auto", default_kwargs)
+        )
+    if default_kwargs is not None:
+        serving.renderer.chat_template_config = SimpleNamespace(
+            chat_template=None,
+            chat_template_content_format="auto",
+            default_chat_template_kwargs=default_kwargs,
+            resolve_reasoning_effort=lambda effort: effort,
+        )
+    return asyncio.run(OnlineRenderer.preprocess_chat(serving, request, request.messages))
+
+
 @pytest.mark.parametrize(
     "key", ["tokenize", "padding", "max_length", "tokenizer_kwargs", "return_dict", "return_tensors"]
 )
 def test_qwen4_rejects_server_owned_request_kwargs(key):
     renderer = _make_renderer(StubTokenizer())
-    serving = SimpleNamespace(renderer=renderer)
+    serving = SimpleNamespace(renderer=renderer, enable_prompt_token_ids=False)
     request = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], chat_template_kwargs={key: False})
     with pytest.raises(VLLMValidationError, match=f"server-owned tokenizer options: {key}") as error:
-        asyncio.run(OnlineRenderer.preprocess_chat(serving, request, request.messages, None, "auto", None))
+        _call_preprocess_chat(serving, request)
     assert error.value.parameter == "chat_template_kwargs"
-    with pytest.raises(VLLMValidationError, match=f"server-owned tokenizer options: {key}"):
-        PoolingIOProcessor._validate_chat_template(serving, None, request.chat_template_kwargs, False)
+    if hasattr(PoolingIOProcessor, "_validate_chat_template"):
+        with pytest.raises(VLLMValidationError, match=f"server-owned tokenizer options: {key}"):
+            PoolingIOProcessor._validate_chat_template(serving, None, request.chat_template_kwargs, False)
 
 
 def test_qwen4_online_validation_preserves_server_defaults_and_other_renderers():
     renderer = _make_renderer(StubTokenizer())
     renderer.render_chat_async = AsyncMock(return_value=([[]], [{}]))
     serving = SimpleNamespace(
-        renderer=renderer, model_config=renderer.model_config, trust_request_mm_kwargs=False, reasoning_effort_map=None
+        renderer=renderer,
+        model_config=renderer.model_config,
+        trust_request_mm_kwargs=False,
+        reasoning_effort_map=None,
+        enable_prompt_token_ids=False,
     )
     request = ChatCompletionRequest(
         messages=[{"role": "user", "content": "hi"}], chat_template_kwargs={"thinking": False}
     )
-    asyncio.run(
-        OnlineRenderer.preprocess_chat(serving, request, request.messages, None, "auto", {"return_dict": False})
-    )
-    params = renderer.render_chat_async.await_args.args[1]
+    _call_preprocess_chat(serving, request, {"return_dict": False})
+    await_args = renderer.render_chat_async.await_args
+    assert await_args is not None
+    params = await_args.args[1]
     assert params.chat_template_kwargs["thinking"] is False
     assert params.chat_template_kwargs["return_dict"] is False
 
-    PoolingIOProcessor._validate_chat_template(
-        SimpleNamespace(renderer=BaseRenderer), None, {"return_tensors": "pt"}, False
-    )
+    if hasattr(PoolingIOProcessor, "_validate_chat_template"):
+        PoolingIOProcessor._validate_chat_template(
+            SimpleNamespace(renderer=BaseRenderer), None, {"return_tensors": "pt"}, False
+        )
 
 
 @pytest.mark.parametrize(
