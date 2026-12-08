@@ -32,7 +32,7 @@ from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import get_pp_group, get_world_group, in_the_same_node_as
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
@@ -79,6 +79,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -167,6 +168,50 @@ if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
 
+_HCCL_AI_CPU_EXPANSION_MODE = 2
+
+
+def _create_pp_broadcast_group() -> torch.distributed.ProcessGroup:
+    pp_group = get_pp_group()
+    group_ranks = pp_group.group_ranks
+    use_aicpu_by_group = [False] * len(group_ranks)
+
+    if get_current_hardware_profile().use_aicpu_for_cross_node_pp_broadcast:
+        cross_node = torch.zeros(len(group_ranks), dtype=torch.int32, device="cpu")
+        local_group_index = next(i for i, ranks in enumerate(group_ranks) if pp_group.rank in ranks)
+        cross_node[local_group_index] = int(not all(in_the_same_node_as(pp_group.cpu_group)))
+        torch.distributed.all_reduce(
+            cross_node,
+            op=torch.distributed.ReduceOp.MAX,
+            group=get_world_group().cpu_group,
+        )
+        use_aicpu_by_group = [bool(flag) for flag in cross_node.tolist()]
+
+    broadcast_group = None
+    # Every rank enters the same nonempty batches in the same order.
+    for use_aicpu in (False, True):
+        ranks_to_create = [ranks for ranks, flag in zip(group_ranks, use_aicpu_by_group) if flag == use_aicpu]
+        if not ranks_to_create:
+            continue
+        # Keep Vector Cores available while PP waits for the sampler.
+        options = create_hccl_pg_options(
+            "pp_broadcast",
+            hccl_op_expansion_mode=_HCCL_AI_CPU_EXPANSION_MODE if use_aicpu else None,
+        )
+        subgroup, _ = torch.distributed.new_subgroups_by_enumeration(
+            ranks_to_create,
+            timeout=get_distributed_timeout_or_none(),
+            backend="hccl",
+            pg_options=options,
+            group_desc="pp_broadcast",
+        )
+        if subgroup is not None:
+            broadcast_group = subgroup
+
+    assert broadcast_group is not None
+    return broadcast_group
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -227,15 +272,7 @@ class NPUModelRunner(GPUModelRunner):
             assert self.pp_handler is not None
             old_broadcast_group = self.pp_handler.broadcast_group
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
-                broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
-                    get_pp_group().group_ranks,
-                    timeout=get_distributed_timeout_or_none(),
-                    backend="hccl",
-                    pg_options=create_hccl_pg_options("pp_broadcast"),
-                    group_desc="pp_broadcast",
-                )
-                assert broadcast_group is not None
-                self.pp_handler.broadcast_group = broadcast_group
+                self.pp_handler.broadcast_group = _create_pp_broadcast_group()
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders

@@ -35,9 +35,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.device import get_hardware_profile
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner, _create_pp_broadcast_group
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
@@ -1438,6 +1440,81 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
         set_offloader(previous_offloader)
 
 
+@pytest.mark.parametrize("rank", range(4))
+@pytest.mark.parametrize(
+    ("device_type", "cross_node_groups", "expected_batches"),
+    [
+        pytest.param(AscendDeviceType.A3, [0, 0], [(None, [[0, 2], [1, 3]])], id="a3-single-host"),
+        pytest.param(AscendDeviceType.A3, [1, 1], [(2, [[0, 2], [1, 3]])], id="a3-cross-host"),
+        pytest.param(AscendDeviceType.A3, [1, 0], [(None, [[1, 3]]), (2, [[0, 2]])], id="a3-mixed"),
+        pytest.param(AscendDeviceType.A5, [1, 1], [(None, [[0, 2], [1, 3]])], id="a5-cross-host"),
+    ],
+)
+def test_create_pp_broadcast_group(monkeypatch, rank, device_type, cross_node_groups, expected_batches):
+    group_ranks = [[0, 2], [1, 3]]
+    local_group_index = next(i for i, ranks in enumerate(group_ranks) if rank in ranks)
+    local_ranks = group_ranks[local_group_index]
+    pp_cpu_group = object()
+    world_cpu_group = object()
+    subgroup = object()
+    same_node = Mock(return_value=[True, not cross_node_groups[local_group_index]])
+    get_world_group = Mock(return_value=SimpleNamespace(cpu_group=world_cpu_group))
+    timeout = timedelta(seconds=30)
+
+    def all_reduce(flags, *, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert group is world_cpu_group
+        expected = [0, 0]
+        expected[local_group_index] = cross_node_groups[local_group_index]
+        assert flags.tolist() == expected
+        flags.copy_(torch.tensor(cross_node_groups, dtype=flags.dtype))
+
+    def create_subgroups(ranks, **kwargs):
+        return (subgroup if local_ranks in ranks else None), []
+
+    create = Mock(side_effect=create_subgroups)
+    reduce = Mock(side_effect=all_reduce)
+    monkeypatch.setattr(
+        "vllm_ascend.utils.torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options",
+        lambda: SimpleNamespace(hccl_config=None),
+    )
+    monkeypatch.setattr("vllm_ascend.utils.calculate_dp_buffer_size", lambda: 50)
+    prefix = "vllm_ascend.worker.v2.model_runner"
+    monkeypatch.setattr(f"{prefix}.get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(
+        f"{prefix}.get_pp_group",
+        # Subgroup enumeration and the local member view may order ranks differently.
+        lambda: SimpleNamespace(
+            rank=rank, ranks=tuple(reversed(local_ranks)), group_ranks=group_ranks, cpu_group=pp_cpu_group
+        ),
+    )
+    monkeypatch.setattr(f"{prefix}.in_the_same_node_as", same_node)
+    monkeypatch.setattr(f"{prefix}.get_world_group", get_world_group)
+    monkeypatch.setattr(f"{prefix}.get_distributed_timeout_or_none", lambda: timeout)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    monkeypatch.setattr(torch.distributed, "new_subgroups_by_enumeration", create)
+
+    assert _create_pp_broadcast_group() is subgroup
+    assert create.call_count == len(expected_batches)
+    for call, (expansion_mode, ranks) in zip(create.call_args_list, expected_batches):
+        assert call.args == (ranks,)
+        assert call.kwargs["backend"] == "hccl"
+        assert call.kwargs["group_desc"] == "pp_broadcast"
+        assert call.kwargs["timeout"] == timeout
+        expected_config = {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
+        if expansion_mode is not None:
+            expected_config["hccl_op_expansion_mode"] = expansion_mode
+        assert call.kwargs["pg_options"].hccl_config == expected_config
+    if device_type is AscendDeviceType.A3:
+        same_node.assert_called_once_with(pp_cpu_group)
+        get_world_group.assert_called_once_with()
+        reduce.assert_called_once()
+    else:
+        same_node.assert_not_called()
+        get_world_group.assert_not_called()
+        reduce.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("use_pp", "backend_name", "env_buffer_size"),
     [
@@ -1449,6 +1526,10 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     ],
 )
 def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_size):
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_runner.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A5),
+    )
     if env_buffer_size is None:
         monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
     else:
