@@ -1,0 +1,11 @@
+pr: 25035
+entries:
+  - category: performance
+    text: >-
+      Memcache pooling with `use_layerwise=true` and `--enforce-eager` now allows
+      CPU layer dispatch to overlap KV loading for single-group attention with
+      independent KV buffers. Graph execution, hybrid or recurrent state, buffer
+      reuse, shared KV sources, KVPP, and companion draft caches retain their
+      existing load synchronization. Failures in the new load event protocol
+      terminate the worker to avoid leaving inference or shutdown waiting
+      indefinitely.
