@@ -46,6 +46,13 @@ FLASHMLA_KV_LAYOUT = "PA_BBND"
 FLASHMLA_MAX_BATCH_SIZE = 65535
 
 
+def split_flashmla_cache(cache: torch.Tensor, latent_dim: int, *, quantized: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose NoPE and RoPE slices without changing physical page strides."""
+    if quantized and cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
+        return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
+    return cache[..., :latent_dim], cache[..., latent_dim:]
+
+
 def target_attn_groups_without_draft_flashmla(
     attn_groups: list[list["AttentionGroup"]], draft_layer_names: set[str]
 ) -> list[list["AttentionGroup"]]:
@@ -168,13 +175,6 @@ def flashmla_cache_shape(impl, spec, component_shape, nope_dim, rope_dim, vllm_c
     ):
         return pages, heads, (nope_dim + rope_dim) // 32, block_size, 32
     return (*component_shape, nope_dim + rope_dim)
-
-
-def split_flashmla_cache(cache: torch.Tensor, latent_dim: int, *, quantized: bool) -> tuple[torch.Tensor, torch.Tensor]:
-    """Expose NoPE and RoPE slices without changing physical page strides."""
-    if quantized and cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
-        return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
-    return cache[..., :latent_dim], cache[..., latent_dim:]
 
 
 def _check_mask_and_kv_layout(mask_mode: int, layout_kv: str, sliding_window: int | None = None) -> None:
@@ -449,12 +449,7 @@ class QuantFlashMLAImpl:
         _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
         op = self.fast_metadata_op
         if op is not None:
-            args = (
-                cache_seqlens.contiguous(),
-                cu_seqlens_q.contiguous(),
-                seqused_q.contiguous() if seqused_q is not None else None,
-                self.config.num_heads,
-            )
+            args = (cache_seqlens, cu_seqlens_q, seqused_q, self.config.num_heads)
             if out is not None and hasattr(op, "out"):
                 op.out(*args, out=out)
                 return out
