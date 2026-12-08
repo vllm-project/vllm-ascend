@@ -824,6 +824,12 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
 ### 5.4 Pooled Prefill-Decode Disaggregation
 
+!!! warning "Validation only"
+
+    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists non-layerwise MemCache KV pooling as unsupported for Qwen3.6-35B-A3B on A3 and 950DT. Use the examples in this section to validate the configurations.
+
+    In a single-host A3 validation run, the W8A8 configuration used four NPUs and verified service startup, Mooncake KV transfer, and prefix reads from the shared DRAM pool. The 950DT example is pending hardware validation.
+
 Add a shared MemCache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
 
 #### 5.4.1 Prepare MemCache
