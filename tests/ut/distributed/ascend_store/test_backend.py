@@ -61,6 +61,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_b
     YuanrongConfig,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 
 def _format_log_call(call):
@@ -197,6 +198,30 @@ class TestBackendRegistry(unittest.TestCase):
         for backend_name in ("unknown", " Mooncake "):
             with self.subTest(backend=backend_name):
                 self.assertEqual(resolve_backend({"backend": backend_name}), (backend_name.lower(), None))
+
+    def test_pool_profile_derives_protocol_flags(self):
+        for config, enabled, backend, block_key, gva in (
+            ({}, True, MooncakeBackend, True, False),
+            ({"backend": "MEMCACHE"}, True, MemcacheBackend, False, True),
+            ({}, False, MooncakeBackend, False, False),
+        ):
+            with self.subTest(config=config, enabled=enabled):
+                profile = KVPoolProfile.from_config(config, enabled)
+                self.assertIs(profile.backend_class, backend)
+                self.assertEqual(profile.plane_kind, backend.layerwise_data_plane)
+                self.assertEqual(profile.use_block_key_layerwise, block_key)
+                self.assertEqual(profile.use_layerwise_transfer, gva)
+                self.assertTrue(profile.uses_hybrid(True, None))
+                self.assertFalse(profile.uses_hybrid(False, [object()]))
+                self.assertEqual(profile.uses_hybrid(False, [object(), object()]), block_key)
+
+    def test_pool_profile_rejects_unknown_padded_and_bulk_only_backends(self):
+        for backend_name in ("unknown", " Mooncake ", "yuanrong"):
+            with (
+                self.subTest(backend_name=backend_name),
+                self.assertRaisesRegex(ValueError, "does not support layerwise KV pooling"),
+            ):
+                KVPoolProfile.from_config({"backend": backend_name}, True)
 
 
 def _make_mooncake_store_config(**overrides) -> MooncakeStoreConfig:

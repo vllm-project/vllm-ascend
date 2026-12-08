@@ -34,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
     LookupKeyServer,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 
 # isort: on
 
@@ -45,21 +46,24 @@ class TestKVPoolWorkerConstruction(unittest.TestCase):
         config, cache = MagicMock(), MagicMock()
         for layerwise, name in ((False, "KVPoolWorker"), (True, "LayerwiseKVPoolWorker")):
             with self.subTest(layerwise=layerwise), patch.object(connector, name, autospec=True) as worker:
-                self.assertIs(connector.create_kv_pool_worker(config, layerwise, cache), worker.return_value)
-                worker.assert_called_once_with(config, layerwise, cache)
+                profile = KVPoolProfile.from_config({}, layerwise)
+                self.assertIs(connector.create_kv_pool_worker(config, profile, cache), worker.return_value)
+                worker.assert_called_once_with(config, profile, cache)
 
     def test_layerwise_constructor_matches_base_signature(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
 
         config, cache = MagicMock(), MagicMock()
+        config.kv_transfer_config.kv_connector_extra_config = {}
+        profile = KVPoolProfile.from_config({}, True)
         with (
             patch.object(LayerwiseKVPoolWorker, "enable_kv_events", False, create=True),
             patch.object(BaseKVPoolWorker, "__init__", autospec=True, return_value=None) as initialize,
             patch.object(LayerwiseKVPoolWorker, "_init_layerwise_config") as configure,
         ):
-            worker = LayerwiseKVPoolWorker(config, True, cache)
-            initialize.assert_called_once_with(worker, config, True, cache)
+            worker = LayerwiseKVPoolWorker(config, profile, cache)
+            initialize.assert_called_once_with(worker, config, profile, cache)
             configure.assert_called_once_with()
 
 
@@ -367,7 +371,7 @@ class TestAscendStoreConnector(unittest.TestCase):
                 cache = types.SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)])
                 with patch(f"{module}.create_kv_pool_scheduler") as scheduler:
                     connector = AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
-                    scheduler.assert_called_once_with(config, False, cache)
+                    scheduler.assert_called_once_with(config, connector._pool_profile, cache)
                     self.assertIs(connector.connector_scheduler, scheduler.return_value)
 
     def test_pp_handshake_metadata_is_ignored(self):
@@ -882,6 +886,9 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
                 role=KVConnectorRole.WORKER,
                 kv_cache_config=None,
             )
+            profile = mock_worker_cls.call_args.args[1]
+            self.assertTrue(profile.use_block_key_layerwise)
+            self.assertIs(profile, connector._pool_profile)
             connector.wait_for_save()
             mock_worker_cls.return_value.wait_for_save.assert_not_called()
             connector._get_connector_metadata = MagicMock(return_value=MagicMock())
@@ -1034,7 +1041,7 @@ def _scheduler_connector(backend="mooncake", use_layerwise=False):
 
     connector = AscendStoreConnector.__new__(AscendStoreConnector)
     connector._role = KVConnectorRole.SCHEDULER
-    connector.backend_name = backend
+    connector._pool_profile = KVPoolProfile.from_config({"backend": backend}, use_layerwise)
     connector.use_layerwise = use_layerwise
     scheduler = MagicMock()
     scheduler.load_specs = {"req-a": object()}
@@ -1060,7 +1067,6 @@ class TestAscendStoreResetCache(unittest.TestCase):
 
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
         connector._role = KVConnectorRole.WORKER
-        connector.backend_name = "mooncake"
         connector.use_layerwise = False
         self.assertIsNone(connector.reset_cache())
 

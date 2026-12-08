@@ -33,6 +33,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import get_bulk_by_memory_location
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
 from vllm_ascend.utils import vllm_version_is
 
@@ -404,7 +405,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
     worker.use_kvpp = False
     worker.use_hybrid = True
-    worker.use_layerwise = False
+    worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, False)
     worker.use_mla = True
     worker.use_sparse = True
     worker.tp_mismatch = False

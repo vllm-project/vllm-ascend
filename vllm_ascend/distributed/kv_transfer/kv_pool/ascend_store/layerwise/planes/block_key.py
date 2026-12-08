@@ -58,7 +58,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         if not (
             worker.block_key_hybrid
             and worker.kv_role == "kv_producer"
-            and worker.backend_name == "mooncake"
+            and worker._pool_profile.backend_name == "mooncake"
             and worker.kv_cache_config is not None
             and worker.cacheable_group_ids
             and supports_bounded_replay(worker.vllm_config.model_config)

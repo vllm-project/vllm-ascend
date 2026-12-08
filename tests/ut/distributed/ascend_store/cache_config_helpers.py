@@ -9,7 +9,12 @@ from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, reso
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.utils import vllm_version_is
+
+
+def make_pool_profile(config, use_layerwise=False):
+    return KVPoolProfile.from_config(config.kv_transfer_config.kv_connector_extra_config, use_layerwise)
 
 
 def make_resolved_cache_config(config, cache=None):

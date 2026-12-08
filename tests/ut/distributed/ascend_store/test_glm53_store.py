@@ -18,7 +18,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalcu
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_pool_profile, make_resolved_cache_config
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
 from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
@@ -33,6 +33,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
@@ -177,7 +178,9 @@ class TestGLM53Store(unittest.TestCase):
                     "MooncakeBackend.create_scheduler_client",
                 )
                 scheduler = KVPoolScheduler(
-                    worker.vllm_config, False, make_resolved_cache_config(worker.vllm_config, plan)
+                    worker.vllm_config,
+                    make_pool_profile(worker.vllm_config),
+                    make_resolved_cache_config(worker.vllm_config, plan),
                 )
                 self.assertEqual(worker.hash_block_size, prefix_unit or 512)
                 self.assertEqual(scheduler.hash_block_size, worker.hash_block_size)
@@ -431,7 +434,7 @@ class TestGLM53Store(unittest.TestCase):
 
         state_shards = tp_size * pcp_size
         self.assertEqual(len(readable), pp_size * (1 + 3 * state_shards))
-        backend_class = worker.layerwise_backend
+        backend_class = worker._pool_profile.backend_class
         start_patch(self, f"{backend_class.__module__}.{backend_class.__name__}.create_scheduler_client")
         # The scheduler builds its coordinator from vllm_config, which
         # make_worker pins to retention 0 (semantic checkpoints only); this
@@ -439,7 +442,7 @@ class TestGLM53Store(unittest.TestCase):
         workers[0][0].vllm_config.cache_config.prefix_cache_retention_interval = None
         scheduler = create_kv_pool_scheduler(
             workers[0][0].vllm_config,
-            True,
+            make_pool_profile(workers[0][0].vllm_config, True),
             make_resolved_cache_config(workers[0][0].vllm_config, workers[0][0].kv_cache_config),
         )
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable for key in keys]
@@ -471,10 +474,12 @@ class TestGLM53Store(unittest.TestCase):
             "MooncakeBackend.create_scheduler_client",
         )
         scheduler = create_kv_pool_scheduler(
-            worker.vllm_config, True, make_resolved_cache_config(worker.vllm_config, plan)
+            worker.vllm_config,
+            make_pool_profile(worker.vllm_config, True),
+            make_resolved_cache_config(worker.vllm_config, plan),
         )
-        self.assertTrue(worker.use_block_key_layerwise)
-        self.assertTrue(scheduler.use_block_key_layerwise)
+        self.assertTrue(worker._pool_profile.use_block_key_layerwise)
+        self.assertTrue(scheduler._pool_profile.use_block_key_layerwise)
         self.assertEqual(worker.cacheable_group_ids, [0, 2, 3, 4])
         self.assertEqual(scheduler.cacheable_group_ids, worker.cacheable_group_ids)
         worker.register_kv_caches(make_glm53_caches(plan))
@@ -490,7 +495,6 @@ class TestGLM53Store(unittest.TestCase):
         errors = []
         events = [threading.Event(), threading.Event()]
         worker = SimpleNamespace(
-            use_block_key_layerwise=False,
             block_key_hybrid=False,
             _attention_saved_layers=set(),
             num_layers=2,
@@ -502,7 +506,7 @@ class TestGLM53Store(unittest.TestCase):
             prefetch_layer_map={},
             kv_send_thread=SimpleNamespace(request_queue=pending, raise_if_failed=MagicMock()),
         )
-        worker.layerwise_backend = MagicMock()
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
         worker._get_num_local_layers = MethodType(LayerwiseKVPoolWorker._get_num_local_layers, worker)
         worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
         worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
@@ -539,7 +543,6 @@ class TestGLM53Store(unittest.TestCase):
         pending: queue.Queue[str] = queue.Queue()
         pending.put("failed-save")
         worker = SimpleNamespace(
-            use_block_key_layerwise=False,
             block_key_hybrid=False,
             _attention_saved_layers=set(),
             num_layers=1,
@@ -554,7 +557,7 @@ class TestGLM53Store(unittest.TestCase):
                 raise_if_failed=MagicMock(side_effect=[None, RuntimeError("save failed")]),
             ),
         )
-        worker.layerwise_backend = MagicMock()
+        worker._pool_profile = KVPoolProfile.from_config({"backend": "memcache"}, True)
         worker._get_num_local_layers = MethodType(LayerwiseKVPoolWorker._get_num_local_layers, worker)
         worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
         worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)

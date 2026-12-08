@@ -11,7 +11,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_pool_profile, make_resolved_cache_config
 
 # isort: split
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata, LoadSpec, ReqMeta
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.profile import KVPoolProfile
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -289,7 +290,9 @@ class TestMooncakeHybrid(unittest.TestCase):
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
         with patch.object(mooncake_backend.MooncakeBackend, "create_scheduler_client"):
             scheduler = create_kv_pool_scheduler(
-                config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config, worker.kv_cache_config)
+                config,
+                pool_profile=make_pool_profile(config, True),
+                kv_cache_config=make_resolved_cache_config(config, worker.kv_cache_config),
             )
         self.assertEqual(scheduler.cacheable_group_ids, [0, 1, 2])
         self.assertEqual(scheduler.hash_block_size, 16)
@@ -451,7 +454,8 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.dspark_prefix_keys = None
         scheduler.num_mamba_speculative_blocks_by_group = {}
         scheduler.block_key_hybrid = True
-        scheduler.layerwise_backend = mooncake_backend.MooncakeBackend
+        scheduler._pool_profile = KVPoolProfile.from_config({}, True)
+        assert scheduler._pool_profile.backend_class is not None
         scheduler.model_name = "model"
         scheduler.tp_size = 2
         scheduler.pp_size = 1
@@ -459,7 +463,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.num_mamba_speculative_blocks_by_group = {}
         scheduler.grouped_block_size = [16, 32]
         with patch.object(mooncake_layerwise, "hybrid_layout_id", return_value="layout"):
-            scheduler.layerwise_keys = scheduler.layerwise_backend.bind_layerwise_keys(
+            scheduler.layerwise_keys = scheduler._pool_profile.backend_class.bind_layerwise_keys(
                 vllm_config=SimpleNamespace(
                     parallel_config=SimpleNamespace(pipeline_parallel_size=1, tensor_parallel_size=2)
                 ),
@@ -743,7 +747,9 @@ class TestMooncakeHybrid(unittest.TestCase):
             ),
         ):
             scheduler = create_kv_pool_scheduler(
-                config, kv_cache_config=make_resolved_cache_config(config, group_config), use_layerwise=True
+                config,
+                kv_cache_config=make_resolved_cache_config(config, group_config),
+                pool_profile=make_pool_profile(config, True),
             )
             self.assertTrue(scheduler.block_key_hybrid)
             request = SimpleNamespace(request_id="r", block_hashes=[bytes([i]) * 32 for i in range(4)])

@@ -337,10 +337,10 @@ def test_mtp_members_keep_hbm_and_enter_native_store_layers(request, monkeypatch
     target_layers = runtime.model_config.hf_config.num_hidden_layers
     create_worker = test_pool_worker.create_kv_pool_worker
 
-    def create(config, use_layerwise, kv_cache_config):
+    def create(config, pool_profile, kv_cache_config):
         config.model_config.hf_text_config = runtime.model_config.hf_text_config
         config.speculative_config = runtime.speculative_config
-        return create_worker(config, use_layerwise, kv_cache_config)
+        return create_worker(config, pool_profile, kv_cache_config)
 
     monkeypatch.setattr(test_pool_worker, "create_kv_pool_worker", create)
     worker = test_pool_worker.make_worker(
