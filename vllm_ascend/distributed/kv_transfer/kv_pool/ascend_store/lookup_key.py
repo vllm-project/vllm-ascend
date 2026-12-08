@@ -107,9 +107,22 @@ class LookupKeyClient:
         return StoreLookupResult(hit_length, boundaries)
 
     def reset(self) -> bool:
-        """Ask rank 0 to drain queued puts, then ``remove_all(force=True)``."""
-        self.socket.send(RESET_MSG)
-        resp = self.socket.recv()
+        """Ask rank 0 to drain queued puts, then ``remove_all(force=True)``.
+
+        The worker drain is bounded but can still outlive the 1 s receive
+        timeout set in ``__init__``. The REQ socket then waits forever for a
+        reply nobody reads, so every later send fails with EFSM. Close it like
+        ``lookup()`` does and re-raise; the caller recreates the client.
+        """
+        if self._closed:
+            return False
+        try:
+            self.socket.send(RESET_MSG)
+            resp = self.socket.recv()
+        except zmq.ZMQError:  # type: ignore[attr-defined]
+            logger.exception("KV pool reset failed; closing the lookup client")
+            self.close()
+            raise
         return bytes(resp) == RESP_OK
 
     def close(self):

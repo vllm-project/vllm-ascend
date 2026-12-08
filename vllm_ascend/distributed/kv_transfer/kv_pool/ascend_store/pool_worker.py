@@ -1074,6 +1074,14 @@ class BaseKVPoolWorker(ABC):
         pool is left untouched when the drain cannot be confirmed: a put already
         on the send thread could then land after ``remove_all`` and repopulate
         the pool with the previous weights.
+
+        The deadline is ``DRAIN_QUEUED_SAVES_TIMEOUT_S``, while the scheduler
+        side already gives up after the 1 s ``LookupKeyClient`` receive timeout.
+        A drain that takes longer therefore surfaces as a failed reset even when
+        it completes and wipes the pool afterwards, and until it finishes this
+        request thread serves no lookup, so lookups on this engine time out and
+        report no external hits. Wiping on top of an in-flight put is still the
+        worse outcome.
         """
         send_thread = self.kv_send_thread
         if send_thread is not None and not self._wait_for_send_queue_idle(DRAIN_QUEUED_SAVES_TIMEOUT_S):
