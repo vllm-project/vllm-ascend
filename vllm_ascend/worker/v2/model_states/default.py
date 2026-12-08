@@ -39,6 +39,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata, ModelState
 from vllm.v1.worker.utils import AttentionGroup
 
+import vllm_ascend.worker.metadata_async as metadata_async
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.core.kv_cache_compat import (
@@ -86,7 +87,7 @@ class AscendModelState(DefaultModelState):
     pcp_context: "AscendPCPAttentionContext | None" = None
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
-    device_metadata: "TargetDeviceMetadata | None" = None
+    device_metadata: "TargetDeviceMetadata | metadata_async.AsyncTargetDeviceMetadata | None" = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
     attn_metadata: dict[str, Any]
@@ -98,8 +99,7 @@ class AscendModelState(DefaultModelState):
 
     def finish_execution(self, *, failed: bool) -> None:
         """Join auxiliary metadata work even if input preparation failed."""
-        if self.device_metadata is not None:
-            self.device_metadata.finish()
+        metadata_async.finish_metadata(self.device_metadata, failed=failed)
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
@@ -518,6 +518,8 @@ class AscendModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+        *,
+        before_metadata_build: "Callable[[AscendPCPAttentionContext | None], None] | None" = None,
     ) -> dict[str, Any]:
         """Override prepare_attn method because `build_attn_metadata` is different from vllm."""
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
@@ -683,6 +685,8 @@ class AscendModelState(DefaultModelState):
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
         self._decoder_replay_common_metadata = {}
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
+        if before_metadata_build is not None:
+            before_metadata_build(pcp_context)
         self.attn_metadata = build_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,

@@ -25,7 +25,7 @@ from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 from vllm_ascend.utils import should_skip_allreduce_across_dp_group
-from vllm_ascend.worker.device_metadata import DeviceMetadataTask
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 from .decoder_replay_layers import AscendDecoderReplayLayers
@@ -43,6 +43,7 @@ class DecoderReplayInputs:
     encoder_replay_start: torch.Tensor
     pcp_context: "AscendPCPAttentionContext | None" = None
     metadata_producer_stream: torch.npu.Stream | None = None
+    defer_pcp_metadata_wait: bool = False
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,18 @@ class _DecoderReplayPlan:
     requires_compaction: bool
     # Whether PCP replay is active, not merely whether a PCP context exists.
     uses_pcp_replay: bool
+
+
+@dataclass(frozen=True)
+class _DecoderReplayPreparation:
+    inputs: DecoderReplayInputs
+    plan: _DecoderReplayPlan
+    replica_info: torch.Tensor | None
+    work: dist.Work | None
+
+    def wait(self) -> None:
+        if self.work is not None:
+            self.work.wait()
 
 
 class DecoderReplayState:
@@ -79,6 +92,7 @@ class DecoderReplayState:
         self.first_swa_builder: tuple[int, list[str], AscendDSAV41MetadataBuilder] | None = None
         self.metadata: dict[str, AscendDSAV41Metadata] = {}
         self.metadata_ready: torch.npu.Event | None = None
+        self._pending_pcp_metadata_tasks: list[DeviceMetadataTask] = []
         self.num_tokens = 0
         self.num_actual_tokens = 0
         self.dp_tokens: torch.Tensor | None = None
@@ -287,7 +301,67 @@ class DecoderReplayState:
             return
 
         # PCP retains its existing order because compaction performs device collectives.
-        if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None:
+        if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None and not inputs.defer_pcp_metadata_wait:
+            torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
+        self._prepare_compact_replay(inputs, plan)
+
+    def begin_prepare(
+        self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False
+    ) -> _DecoderReplayPreparation | None:
+        # Default to the original batch so no replay state leaks across steps.
+        self.layers.rows = None
+        self.layers.context_factory = None
+        self.layers.num_padded_rows = None
+        self.replay_pcp_context = None
+        self.dp_tokens = None
+        self.metadata = {}
+
+        # Initialize before early exits: capture and profile may also need warmup.
+        if self.slots is None:
+            self._initialize(inputs)
+        if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
+            return None
+
+        # Compaction requires coordinated execution lengths across DP replicas.
+        parallel = self.config.parallel_config
+        if parallel.data_parallel_size > 1 and (
+            should_skip_allreduce_across_dp_group(self.config) or should_skip_dp_coordination()
+        ):
+            return None
+
+        plan = self._build_replay_plan(inputs)
+        replica_info, work = self._start_async_dp_coordination(plan)
+        return _DecoderReplayPreparation(inputs, plan, replica_info, work)
+
+    def finish_prepare(self, preparation: _DecoderReplayPreparation) -> None:
+        inputs, plan = preparation.inputs, preparation.plan
+        preparation.wait()
+        self.num_actual_tokens = int(plan.kept_lens.sum())
+        self.num_tokens = plan.num_tokens
+
+        # Dummy batches have no valid tokens but may still need collective padding.
+        if inputs.batch.is_dummy:
+            self.num_actual_tokens = 0
+
+        replica_info = preparation.replica_info
+
+        # No replica needs compaction; keep the original execution context.
+        any_replica_compacts = plan.requires_compaction
+        if replica_info is not None:
+            self.dp_tokens = replica_info[1]
+            any_replica_compacts = bool(replica_info[0].any())
+        if not any_replica_compacts:
+            return
+
+        # A peer compacted its batch; only update the cross-DP token counts locally.
+        # Keep rows unset to reuse attention metadata, including dummy PCP contexts
+        # that need not provide token ownership indices.
+        if not plan.requires_compaction:
+            self.layers.context_factory = self.forward_context
+            return
+
+        # Keep the existing collective ordering for producers that require it.
+        if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None and not inputs.defer_pcp_metadata_wait:
             torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
         self._prepare_compact_replay(inputs, plan)
 
@@ -346,6 +420,21 @@ class DecoderReplayState:
         self.dp_tokens = replica_info[1]
         return bool(replica_info[0].any())
 
+    def _start_async_dp_coordination(self, plan: _DecoderReplayPlan) -> tuple[torch.Tensor | None, dist.Work | None]:
+        dp_size = self.config.parallel_config.data_parallel_size
+        if dp_size == 1:
+            return None, None
+
+        dp_group = get_dp_group()
+        # Each rank writes its own column; reduction shares all replicas' values.
+        # Row 0 records compaction flags; row 1 records padded execution lengths.
+        replica_info = torch.zeros((2, dp_size), dtype=torch.int32)
+        replica_info[:, dp_group.rank_in_group] = torch.tensor(
+            [plan.requires_compaction, plan.num_tokens], dtype=torch.int32
+        )
+        work = dist.all_reduce(replica_info, group=dp_group.cpu_group, async_op=True)
+        return replica_info, work
+
     def _prepare_compact_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
         batch = inputs.batch
         num_reqs = batch.num_reqs
@@ -372,11 +461,11 @@ class DecoderReplayState:
             self.replay_pcp_context = self._build_replay_pcp_context(inputs, global_kept)
             self.layers.num_padded_rows = plan.num_tokens
 
-        producer = None if plan.uses_pcp_replay else inputs.metadata_producer_stream
-        if producer is None:
-            self.metadata = self._build_metadata(plan.replay_inputs, offsets)
+        producer = inputs.metadata_producer_stream
+        if producer is not None and (not plan.uses_pcp_replay or inputs.defer_pcp_metadata_wait):
+            self._submit_compact_metadata(plan.replay_inputs, offsets, producer, pcp=plan.uses_pcp_replay)
         else:
-            self._submit_compact_metadata(plan.replay_inputs, offsets, producer)
+            self.metadata = self._build_metadata(plan.replay_inputs, offsets)
         # PCP selects valid rows and pads downstream; other paths may include padding row indices.
         num_selected_rows = self.num_actual_tokens if plan.uses_pcp_replay else plan.num_tokens
         self.layers.rows = self.rows[:num_selected_rows]
@@ -384,7 +473,7 @@ class DecoderReplayState:
         self.layers.context_factory = self.forward_context
 
     def _submit_compact_metadata(
-        self, inputs: DecoderReplayInputs, offsets: np.ndarray, producer: torch.npu.Stream
+        self, inputs: DecoderReplayInputs, offsets: np.ndarray, producer: torch.npu.Stream, *, pcp: bool = False
     ) -> None:
         tasks: list[DeviceMetadataTask] = []
         builders = [builder for _, _, builder in self.builders]
@@ -399,6 +488,14 @@ class DecoderReplayState:
                 for builder in builders:
                     builder.take_device_metadata_tasks()
                 raise
+        if pcp:
+            async_tasks = []
+            for task in tasks:
+                if task.stage in (DeviceMetadataStage.ATTENTION, DeviceMetadataStage.INDEXER):
+                    async_tasks.append(task)
+                else:
+                    task.run()
+            tasks = async_tasks
         if tasks:
             main = torch.npu.current_stream()
             # Target planners are already on this stream. The wait orders
@@ -409,6 +506,10 @@ class DecoderReplayState:
                     for task in tasks:
                         task.run()
                 self.metadata_ready = producer.record_event()
+                if pcp:
+                    # Keep compact inputs captured by the tasks alive until
+                    # the owning main stream has enqueued its completion wait.
+                    self._pending_pcp_metadata_tasks = tasks
             except BaseException:
                 main.wait_stream(producer)
                 raise
@@ -417,9 +518,14 @@ class DecoderReplayState:
         if self.metadata_ready is not None:
             torch.npu.current_stream().wait_event(self.metadata_ready)
             self.metadata_ready = None
+            self._pending_pcp_metadata_tasks.clear()
 
     def _build_metadata(
-        self, inputs: DecoderReplayInputs, offsets: np.ndarray, *, tasks: list[DeviceMetadataTask] | None = None
+        self,
+        inputs: DecoderReplayInputs,
+        offsets: np.ndarray,
+        *,
+        tasks: list[DeviceMetadataTask] | None = None,
     ) -> dict[str, AscendDSAV41Metadata]:
         batch = inputs.batch
         num_reqs = batch.num_reqs

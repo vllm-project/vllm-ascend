@@ -35,6 +35,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -1632,12 +1633,22 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
     runner.pp_handler.broadcast_drafts.assert_not_called()
 
 
-@pytest.mark.parametrize("a5", [False, True])
-@pytest.mark.parametrize("architecture", ["DeepseekV41ForCausalLM", "OtherModel"])
-def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture):
+@pytest.mark.parametrize(
+    "a5, architecture, declares_metadata_support",
+    [
+        (True, "DeepseekV41ForCausalLM", True),
+        (True, "OtherModel", False),
+        (False, "DeepseekV41ForCausalLM", False),
+        (False, "OtherModel", False),
+        (False, "CompatibleCheckpointAlias", True),
+    ],
+)
+def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture, declares_metadata_support):
     """Cache binding precedes KDA preparation and preserves PCP setup."""
     runner = _make_runner()
     runner.input_buffers = object()
+    if declares_metadata_support:
+        runner.model.supports_graph_external_target_metadata = True
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(),
@@ -1652,6 +1663,8 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     runner.speculator = SimpleNamespace()
     runner.model_config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace())
     runner.vllm_config.model_config = runner.model_config
+    runner.vllm_config.parallel_config = ParallelConfig()
+    runner.vllm_config.lora_config = None
     kv_cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     original = vllm_model_runner.ModelCudaGraphManager
     seen = {}
@@ -1677,6 +1690,13 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=a5),
+        patch(
+            "vllm_ascend.worker.v2.model_runner.get_ascend_device_type",
+            return_value=AscendDeviceType.A5 if a5 else AscendDeviceType.A3,
+        ),
+        patch(
+            "vllm_ascend.worker.metadata_async.AsyncTargetDeviceMetadata", return_value="async metadata"
+        ) as async_metadata_cls,
         patch("vllm_ascend.worker.v2.model_runner.TargetDeviceMetadata", return_value="metadata") as metadata_cls,
         patch("vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy", side_effect=_prepare_kda) as prepare_kda,
         patch.object(GPUModelRunner, "initialize_kv_cache", _super),
@@ -1691,10 +1711,12 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         seen["factory"](runner.vllm_config, torch.device("cpu"), CUDAGraphMode.FULL, **query_kwargs)
 
     prepare_kda.assert_called_once_with(runner.compilation_config.static_forward_context, 8)
-    assert runner.model_state.device_metadata == (
-        "metadata" if a5 and architecture == "DeepseekV41ForCausalLM" else None
-    )
-    assert metadata_cls.call_count == int(a5 and architecture == "DeepseekV41ForCausalLM")
+    uses_existing_metadata = a5 and architecture == "DeepseekV41ForCausalLM"
+    uses_async_metadata = not a5 and declares_metadata_support
+    expected_metadata = "metadata" if uses_existing_metadata else "async metadata" if uses_async_metadata else None
+    assert runner.model_state.device_metadata == expected_metadata
+    assert metadata_cls.call_count == int(uses_existing_metadata)
+    assert async_metadata_cls.call_count == int(uses_async_metadata)
     assert seen["cfg"] == kv_cache_config
     assert seen["cfg"] is not kv_cache_config
     assert vllm_model_runner.ModelCudaGraphManager is original

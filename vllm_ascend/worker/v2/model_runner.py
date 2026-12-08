@@ -79,6 +79,8 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -134,6 +136,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+from vllm_ascend.worker.metadata_async import create_async_target_metadata
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -647,6 +650,17 @@ class NPUModelRunner(GPUModelRunner):
             )
             else None
         )
+
+        supports_external_metadata = getattr(self.model, "supports_graph_external_target_metadata", False) is True
+        candidate = create_async_target_metadata(
+            self.vllm_config,
+            supports_graph_external_target_metadata=supports_external_metadata,
+            packed_cache=uses_a5_packed_cache(),
+            is_a3=get_ascend_device_type() == AscendDeviceType.A3,
+        )
+        if candidate is not None:
+            self.model_state.device_metadata = candidate
+            logger.info("A3 target metadata async enabled")
 
         # Register the exact bound state-copy layouts; kernel_warmup owns
         # compilation before model dummy runs and graph capture.
