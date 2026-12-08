@@ -5,8 +5,7 @@
 
 from __future__ import annotations
 
-import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -36,12 +35,8 @@ if TYPE_CHECKING:
 # multi-layer load time.
 LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
 MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
-
-# A partial snapshot can be visible to readers before the rank responsible for
-# saving it has published its final layer.
 MEMCACHE_UNMATCHED_STATE = -3101
-PARTIAL_LEASE_RETRY_COUNT = 10
-PARTIAL_LEASE_RETRY_INTERVAL_S = 0.001
+MEMCACHE_UNMATCHED_KEY = -3102
 
 
 @dataclass
@@ -54,6 +49,19 @@ class _LoadGroup:
 
 
 _LoadPlan = tuple[ReqMeta, list[_LoadGroup], dict[str, None]]
+
+
+def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> range | list[int]:
+    """Select visible blocks, allowing the region beyond a short mask."""
+    if mask is None or start >= min(end, len(mask)):
+        return range(start, end)
+    mask_end = min(end, len(mask))
+    if isinstance(mask, np.ndarray):
+        selected = (np.flatnonzero(mask[start:mask_end]) + start).tolist()
+    else:
+        selected = [index for index in range(start, mask_end) if mask[index]]
+    selected.extend(range(mask_end, end))
+    return selected
 
 
 class GvaDataPlane(LayerwiseDataPlane):
@@ -116,7 +124,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     worker._record_failed_request(request)
                     worker._snapshot_keys.pop(request.req_id, None)
                 request.can_save = False
-                request.save_keys = []
+                request.transfer.save_keys = []
 
     def _alloc_gvas_for_save_for_request(
         self, requests: list[ReqMeta], hash_strings: dict[BlockHash | str, str], public_allocated: set[str]
@@ -145,13 +153,9 @@ class GvaDataPlane(LayerwiseDataPlane):
             all_group_gvas: list[np.ndarray] = []
             all_group_block_ids: list[np.ndarray] = []
             all_group_save_keys: list[str] = []
-            request.partial_save_gva_per_group = [0] * worker.num_kv_cache_groups
+            request.transfer.partial_save_gva_per_group = [0] * worker.num_kv_cache_groups
             for group_id in range(worker.num_kv_cache_groups):
-                block_ids_by_group = (
-                    request.block_ids_by_group_np[group_id]
-                    if (request.block_ids_by_group_np is not None and group_id < len(request.block_ids_by_group_np))
-                    else request.block_ids_np
-                )
+                block_ids_by_group = request.get_block_ids_array(group_id)
                 if block_ids_by_group is None:
                     raise RuntimeError(f"Block IDs are not initialized for request {request.req_id}")
                 save_owner = worker._is_layerwise_save_owner(group_id)
@@ -180,18 +184,14 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if request.load_spec is not None and not request.load_spec.layerwise_previous_step:
                     save_start_block = request.load_spec.clamp_save_start(save_start_block, effective_block_size)
                 group_store_mask = (
-                    request.store_masks[group_id]
-                    if request.store_masks is not None and group_id < len(request.store_masks)
+                    request.transfer.store_masks[group_id]
+                    if request.transfer.store_masks is not None and group_id < len(request.transfer.store_masks)
                     else None
                 )
                 end_limit = min(save_end_block, len(block_ids_by_group))
                 if not worker.layerwise_offload or worker.group_uses_align_state[group_id]:
                     end_limit = min(end_limit, len(group_block_hashes))
-                candidate_blocks = [
-                    block_idx
-                    for block_idx in range(save_start_block, end_limit)
-                    if group_store_mask is None or block_idx >= len(group_store_mask) or group_store_mask[block_idx]
-                ]
+                candidate_blocks = _select_block_indices(save_start_block, end_limit, group_store_mask)
                 assert worker.layerwise_keys is not None
                 make_full_key = worker.layerwise_keys.make_full_key
                 rank = worker.metadata[group_id].head_or_tp_rank
@@ -296,7 +296,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                         )
                     if worker.layerwise_offload and partial_gva <= 0:
                         return False
-                    request.partial_save_gva_per_group[group_id] = (
+                    request.transfer.partial_save_gva_per_group[group_id] = (
                         partial_gva if 0 < partial_gva < MEMCACHE_SSD_HIT_GVA else 0
                     )
 
@@ -324,11 +324,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
 
             if all_group_gvas:
-                request.save_keys = all_group_save_keys
-                request.block_gvas_by_group_np = all_group_gvas
-                request.block_ids_by_group_np = all_group_block_ids
-                request.block_gvas_np = all_group_gvas[0]
-                request.gva_block_offset = 0
+                request.transfer.save_keys = all_group_save_keys
+                request.transfer.block_gvas_by_group_np = all_group_gvas
+                request.transfer.block_ids_by_group_np = all_group_block_ids
+                request.transfer.block_gvas_np = all_group_gvas[0]
+                request.transfer.gva_block_offset = 0
         return None
 
     # --- load path -----------------------------------------------------------
@@ -360,11 +360,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                     group.gvas[group.block_indices] = values
                     partial_gvas.append(0)
             if groups:
-                request.load_keys = [key for group in groups for key in group.keys]
-                request.load_block_gvas_by_group_np = [group.gvas for group in groups]
-                request.load_block_gvas_np = groups[0].gvas
-                request.partial_load_gva_per_group = partial_gvas
-                request.load_gva_block_offset = 0
+                request.transfer.load_keys = [key for group in groups for key in group.keys]
+                request.transfer.load_block_gvas_by_group_np = [group.gvas for group in groups]
+                request.transfer.load_block_gvas_np = groups[0].gvas
+                request.transfer.partial_load_gva_per_group = partial_gvas
+                request.transfer.load_gva_block_offset = 0
 
     def _fail_load_preparation(self, request: ReqMeta) -> None:
         logger.error("Memcache load preparation failed for %s", request.req_id)
@@ -379,7 +379,8 @@ class GvaDataPlane(LayerwiseDataPlane):
 
         public_gvas: dict[str, int] = {}
         missing_keys: set[str] = set()
-        for keys in self._worker._layerwise_key_batches(list(public_keys)):
+        if public_keys:
+            keys = list(public_keys)
             addresses = self._lease_load_gvas(keys, missing_keys=missing_keys)
             if addresses is not None:
                 public_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
@@ -405,8 +406,9 @@ class GvaDataPlane(LayerwiseDataPlane):
                 continue
 
             private_gvas: dict[str, int] = {}
-            for keys in self._worker._layerwise_key_batches(list(private_keys)):
-                addresses = self._lease_load_gvas(keys, retry_private=True)
+            if private_keys:
+                keys = list(private_keys)
+                addresses = self._lease_load_gvas(keys)
                 if addresses is not None:
                     private_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
             if len(private_gvas) != len(private_keys):
@@ -417,63 +419,73 @@ class GvaDataPlane(LayerwiseDataPlane):
                 for group in groups
             ]
 
-    def _lease_load_gvas(
-        self, keys: list[str], *, retry_private: bool = False, missing_keys: set[str] | None = None
-    ) -> list[int] | None:
+    def _lease_load_gvas(self, keys: list[str], *, missing_keys: set[str] | None = None) -> list[int] | None:
+        if not keys:
+            return []
         worker = self._worker
-        infos = worker.m_store.batch_get_key_info(keys, for_load=True)
+        store = worker.m_store
+        step_load_keys = worker._step_load_keys
+
+        new_keys = [key for key in keys if key not in step_load_keys]
+        not_ready: set[str] = set()
+        if new_keys:
+            results = store.batch_add_lease(new_keys, LAYERWISE_READ_LEASE_TTL_MS)
+            if results is None or len(results) != len(new_keys):
+                return None
+
+            for key, status in zip(new_keys, results, strict=True):
+                if status == 0:
+                    step_load_keys.add(key)
+                elif status in (MEMCACHE_UNMATCHED_STATE, MEMCACHE_UNMATCHED_KEY):
+                    not_ready.add(key)
+                else:
+                    logger.warning("load_gvas: key=%s lease failed result=%d", key, status)
+
+        # The SDK's default Layerwise query also synchronously rewarms SSD hits.
+        infos = store.batch_get_key_info(keys)
         if infos is None or len(infos) != len(keys):
+            logger.error("Memcache key-info response length mismatch")
+            if missing_keys is not None:
+                missing_keys.update(keys)
             return None
-        readable_indices = []
-        for index, (key, info) in enumerate(zip(keys, infos, strict=True)):
-            size = info.size() if info is not None else 0
-            if size and size > 0 and any(address > 0 for address in info.gva_list()):
-                readable_indices.append(index)
-            else:
-                # A missing or empty public entry can still have a saved page
-                # under this request's private key.
-                if missing_keys is not None and size == 0:
-                    missing_keys.add(key)
-                logger.warning("load_gvas: key=%s has no readable GVA", key)
 
         gvas = [0] * len(keys)
-        readable_keys = [keys[index] for index in readable_indices]
-        new_keys = [key for key in readable_keys if key not in worker._step_load_keys]
-        results = worker.m_store.batch_add_lease(new_keys, LAYERWISE_READ_LEASE_TTL_MS) if new_keys else []
-        if results is None or len(results) != len(new_keys):
-            return None
-        result_by_key = dict(zip(new_keys, results, strict=True))
-        worker._step_load_keys.update(key for key, status in result_by_key.items() if status == 0)
-
-        leased_indices = []
-        for index, key in zip(readable_indices, readable_keys, strict=True):
-            if key in worker._step_load_keys:
-                leased_indices.append(index)
+        pending: list[tuple[int, str]] = []
+        for index, (key, info) in enumerate(zip(keys, infos, strict=True)):
+            size = info.size() if info is not None else 0
+            if info is None or size <= 0:
+                if size == 0 and missing_keys is not None:
+                    missing_keys.add(key)
                 continue
-            status = result_by_key[key]
-            if retry_private and status == MEMCACHE_UNMATCHED_STATE:
-                for _ in range(PARTIAL_LEASE_RETRY_COUNT):
-                    time.sleep(PARTIAL_LEASE_RETRY_INTERVAL_S)
-                    retry = worker.m_store.batch_add_lease([key], LAYERWISE_READ_LEASE_TTL_MS)
-                    if retry is None or len(retry) != 1:
-                        return None
-                    status = retry[0]
-                    if status != MEMCACHE_UNMATCHED_STATE:
-                        break
-                if status == 0:
-                    worker._step_load_keys.add(key)
-                    leased_indices.append(index)
-                    continue
-            logger.warning("load_gvas: key=%s lease failed result=%d", key, status)
 
-        # Refresh only after each lease pins the current allocation.
-        if leased_indices:
-            infos = worker.m_store.batch_get_key_info([keys[index] for index in leased_indices])
-            if infos is None or len(infos) != len(leased_indices):
-                return None
-            for index, info in zip(leased_indices, infos, strict=True):
-                if info is not None:
-                    gvas[index] = next((address for address in info.gva_list() if address > 0), 0)
+            gva = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+            if key in step_load_keys:
+                gvas[index] = gva
+            elif gva and key in not_ready:
+                pending.append((index, key))
+
+        if not pending:
+            return gvas
+
+        # A newly readable key needs a lease and a fresh address under that lease.
+        results = store.batch_add_lease([key for _, key in pending], LAYERWISE_READ_LEASE_TTL_MS)
+        if results is None or len(results) != len(pending):
+            return gvas
+
+        acquired: list[tuple[int, str]] = []
+        for (index, key), status in zip(pending, results, strict=True):
+            if status == 0:
+                step_load_keys.add(key)
+                acquired.append((index, key))
+            else:
+                logger.warning("load_gvas: key=%s lease failed after query result=%d", key, status)
+
+        if acquired:
+            infos = store.batch_get_key_info([key for _, key in acquired])
+            if infos is not None and len(infos) == len(acquired):
+                for (index, _), info in zip(acquired, infos, strict=True):
+                    if info is not None and info.size() > 0:
+                        gvas[index] = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
         return gvas
 
     def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
@@ -493,7 +505,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.req_id,
             )
         block_hashes = request.block_hashes
-        request.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
+        request.transfer.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
 
         groups: list[_LoadGroup] = []
         public_keys: dict[str, None] = {}
@@ -521,11 +533,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 full_blocks, get_saved_key = snapshot
                 partial_block_index = worker._resolve_layerwise_load_partial(cached_tokens, effective_block_size)
 
-            block_ids_by_group = (
-                request.block_ids_by_group_np[group_id]
-                if (request.block_ids_by_group_np is not None and group_id < len(request.block_ids_by_group_np))
-                else request.block_ids_np
-            )
+            block_ids_by_group = request.get_block_ids_array(group_id)
             if (
                 worker.layerwise_offload
                 and cached_tokens > 0
@@ -556,15 +564,14 @@ class GvaDataPlane(LayerwiseDataPlane):
                 continue
 
             group_load_mask = (
-                request.load_masks[group_id]
-                if request.load_masks is not None and group_id < len(request.load_masks)
+                request.transfer.load_masks[group_id]
+                if request.transfer.load_masks is not None and group_id < len(request.transfer.load_masks)
                 else None
             )
             block_indices = [
                 block_idx
-                for block_idx in range(load_start_block, full_blocks)
+                for block_idx in _select_block_indices(load_start_block, full_blocks, group_load_mask)
                 if block_idx != partial_block_index
-                and (group_load_mask is None or block_idx >= len(group_load_mask) or group_load_mask[block_idx])
             ]
             if any(block_idx >= full_len for block_idx in block_indices):
                 logger.error(

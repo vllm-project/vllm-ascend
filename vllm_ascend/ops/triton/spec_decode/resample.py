@@ -8,6 +8,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.utils import vllm_version_is
 
 _RESAMPLE_BLOCK_SIZE = 1024
 
@@ -55,6 +56,7 @@ def _resample_kernel(
     num_reqs,
     num_blocks,
     vocab_size,
+    draft_vocab_size,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
@@ -120,7 +122,7 @@ def _resample_kernel(
                         + req_state_idx * draft_logits_stride_0
                         + resample_idx * draft_logits_stride_1
                         + vocab_offsets,
-                        mask=vocab_mask,
+                        mask=vocab_mask & (vocab_offsets < draft_vocab_size),
                         other=float("-inf"),
                     ).to(tl.float32)
                     draft_block_logits = draft_block_logits / temperature
@@ -182,6 +184,7 @@ def _categorical_finalize_kernel(
     pos_ptr,
     cumulative_log_p_ptr,
     vocab_size,
+    draft_vocab_size,
     num_blocks,
     BLOCK_SIZE: tl.constexpr,
     PADDED_NUM_BLOCKS: tl.constexpr,
@@ -308,7 +311,7 @@ def _categorical_finalize_kernel(
     if HAS_DRAFT_LOGITS:
         draft_block_logits = tl.load(
             draft_logits_ptr + req_state_idx * draft_logits_stride_0 + resample_idx * draft_logits_stride_1 + token_ids,
-            mask=valid_token_mask & is_random_residual & has_total_mass,
+            mask=valid_token_mask & (token_ids < draft_vocab_size) & is_random_residual & has_total_mass,
             other=float("-inf"),
         ).to(tl.float32)
         draft_block_logits = draft_block_logits / tl.where(temperature != 0.0, temperature, 1.0)
@@ -390,6 +393,7 @@ def resample(
         return
 
     vocab_size = target_logits.shape[1]
+    draft_vocab_size = vocab_size
     if vocab_size == 0:
         raise ValueError("vocab_size must be greater than 0")
     if target_logits.stride(-1) != 1:
@@ -402,12 +406,12 @@ def resample(
             raise ValueError("draft_logits cannot be None when has_draft_logits=True")
         if draft_logits.stride(-1) != 1:
             raise ValueError("draft_logits vocabulary dimension must be contiguous")
-        # In some cases (e.g. MiMo v2.5 Pro + DFlash) the target model's
-        # vocab size is larger than the draft's due to padding. Clamp so the
-        # kernels only read the draft logits within their valid range; the
-        # target padding columns are never sampled anyway because their
-        # logits are dominated by real tokens.
-        vocab_size = min(vocab_size, draft_logits.size(-1))
+        draft_vocab_size = draft_logits.size(-1)
+        if vllm_version_is("0.34.0"):
+            vocab_size = min(vocab_size, draft_vocab_size)
+        else:
+            # Main treats target-only tokens as having zero draft mass.
+            assert draft_vocab_size <= vocab_size
     elif draft_logits is None:
         draft_logits = target_logits.new_empty(1, 1, 1)
 
@@ -440,6 +444,7 @@ def resample(
         num_reqs,
         num_blocks,
         vocab_size,
+        draft_vocab_size,
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
@@ -472,6 +477,7 @@ def resample(
         pos,
         cumulative_log_p,
         vocab_size,
+        draft_vocab_size,
         num_blocks,
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),

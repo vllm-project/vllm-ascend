@@ -326,6 +326,12 @@ the project's external automation through `workflow_dispatch` instead. This is b
 design, not a missing cron entry, because the external scheduler has more control
 over when resource-heavy NPU jobs run.
 
+No workflow outside the `schedule_` family carries a native cron trigger.
+`pr_main2main_command.yml` also patrols the open main2main auto PRs every two
+hours, but as a `repository_dispatch` event (`main2main-patrol`) that the
+project's external scheduler fires on that cadence — the same external-control
+pattern the `schedule_` family uses — so it does not appear in the table below.
+
 Workflows with a native GitHub cron trigger:
 
 | Workflow | Additional triggers |

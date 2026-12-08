@@ -1,3 +1,8 @@
+import functools
+import os
+import subprocess
+import sys
+import textwrap
 from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -264,7 +269,7 @@ def test_all2all_lora_indices_restores_dtype_after_exchange() -> None:
     exchanged = torch.tensor([7, 8], dtype=torch.int64)
     handle = Mock()
     with patch(
-        "vllm_ascend.lora.fused_moe.async_all_to_all",
+        "vllm_ascend.ops.fused_moe.moe_utils.async_all_to_all",
         return_value=(None, exchanged, handle),
     ) as all_to_all:
         all2all_lora_indices(context, output_splits="out", input_splits="in", ep_group="ep")
@@ -394,3 +399,234 @@ def test_packed_single_lora_matmul(add_inputs: bool) -> None:
     if add_inputs:
         expected.add_(original)
     torch.testing.assert_close(y, expected)
+
+
+_LORA_MODULES = (
+    "vllm_ascend.lora.lora_ops",
+    "vllm_ascend.lora.fused_moe",
+    "vllm_ascend.lora.utils",
+    "vllm_ascend.lora.punica_npu",
+    "vllm_ascend.lora.quant_moe",
+)
+
+
+def _run_fresh_python(code: str, *args: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    return subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(code), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _has_importable_real_torch_npu() -> bool:
+    result = _run_fresh_python("import torch_npu")
+    return result.returncode == 0
+
+
+@pytest.mark.parametrize("module_name", _LORA_MODULES)
+def test_lora_modules_import_without_preloading_ops_cpu_stub(module_name: str) -> None:
+    """CPU-stubbed fresh-process import must not cycle through vllm_ascend.ops."""
+    code = """
+        import importlib, importlib.util, sys, types
+
+        stub = types.ModuleType("torch_npu")
+        stub.__spec__ = importlib.util.spec_from_loader("torch_npu", loader=None)
+        stub.__path__ = []
+        sys.modules["torch_npu"] = stub
+
+        assert "vllm_ascend.ops" not in sys.modules
+        importlib.import_module(sys.argv[1])
+        assert "vllm_ascend.ops" not in sys.modules
+    """
+    result = _run_fresh_python(code, module_name)
+    assert result.returncode == 0, f"Failed importing {module_name} with CPU stub:\n{result.stderr}"
+
+
+@pytest.mark.parametrize("module_name", _LORA_MODULES)
+def test_lora_modules_import_without_preloading_ops_real_torch_npu(module_name: str) -> None:
+    """Real-torch_npu fresh-process import must not cycle through vllm_ascend.ops."""
+    if not _has_importable_real_torch_npu():
+        pytest.skip("real torch_npu runtime is unavailable")
+    code = """
+        import importlib, sys
+
+        assert "vllm_ascend.ops" not in sys.modules
+        importlib.import_module(sys.argv[1])
+        assert "vllm_ascend.ops" not in sys.modules
+    """
+    result = _run_fresh_python(code, module_name)
+    assert result.returncode == 0, f"Failed importing {module_name} with real torch_npu:\n{result.stderr}"
+
+
+def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> None:
+    """Standalone LoRA import -> ops init -> deferred-import entry points stay usable."""
+    code = """
+        import importlib.util, sys, types
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock, patch
+
+        def _stub_mod(name, is_pkg=False):
+            mod = types.ModuleType(name)
+            mod.__spec__ = importlib.util.spec_from_loader(name, loader=None)
+            if is_pkg:
+                mod.__path__ = []
+            sys.modules[name] = mod
+            return mod
+
+        torch_npu = _stub_mod("torch_npu", is_pkg=True)
+        torch_npu.npu = MagicMock()
+        torch_npu._C = MagicMock()
+        torch_npu.float4_e2m1fn_x2 = 296
+        torch_npu.hifloat8 = 290
+        torch_npu.float8_e8m0fnu = 293
+        sys.modules["torch_npu._C"] = torch_npu._C
+        sys.modules["torch_npu._C._distributed_c10d"] = torch_npu._C._distributed_c10d
+
+        acl = _stub_mod("acl", is_pkg=True)
+        acl.rt = _stub_mod("acl.rt")
+        acl.rt.memcpy = MagicMock()
+
+        for mod_name in ("fla_npu", "fla_npu.ops", "fla_npu.ops.ascendc"):
+            _stub_mod(mod_name, is_pkg=True)
+
+        triton_runtime = MagicMock()
+        triton_runtime.driver.active.utils.get_device_properties.return_value = {
+            "num_aic": 8,
+            "num_vectorcore": 8,
+        }
+        sys.modules["triton.runtime"] = triton_runtime
+
+        build_info = _stub_mod("vllm_ascend._build_info")
+        build_info.__device_type__ = "A2"
+
+        import torch
+
+        torch.npu = MagicMock()
+        torch.npu.is_available = MagicMock(return_value=False)
+        torch.npu.current_device = MagicMock(return_value="cpu")
+        torch.npu.current_stream = MagicMock(return_value=SimpleNamespace(record_event=Mock(return_value=object())))
+        sys.modules["torch.npu"] = torch.npu
+        torch.version.cann = None
+
+        assert "vllm_ascend.ops" not in sys.modules
+
+        # 1. Standalone LoRA imports must not pull in vllm_ascend.ops.
+        import vllm_ascend.lora.fused_moe as lora_fused_moe
+        import vllm_ascend.lora.punica_npu  # noqa: F401
+        import vllm_ascend.lora.quant_moe as lora_quant_moe
+        import vllm_ascend.lora.utils as lora_utils
+
+        assert "vllm_ascend.ops" not in sys.modules
+
+        # 2. Initialize vllm_ascend.ops after standalone LoRA imports.
+        import vllm_ascend.ops  # noqa: F401
+
+        assert "vllm_ascend.ops" in sys.modules
+
+        # 3. Exercise deferred-import entry points with device kernels mocked.
+        ctx = SimpleNamespace(permuted_lora_indices=torch.tensor([1, 2], dtype=torch.int32))
+        exchanged = torch.tensor([7, 8], dtype=torch.int64)
+        handle = Mock()
+        with patch(
+            "vllm_ascend.ops.fused_moe.moe_utils.async_all_to_all",
+            return_value=(None, exchanged, handle),
+        ) as mock_a2a:
+            lora_fused_moe.all2all_lora_indices(ctx, output_splits="out", input_splits="in", ep_group="ep")
+        mock_a2a.assert_called_once()
+        handle.wait.assert_called_once()
+        assert torch.equal(ctx.exchanged_lora_indices, torch.tensor([7, 8], dtype=torch.int32))
+
+        from vllm_ascend.ops.linear import AscendQKVParallelLinear
+
+        fake_qkv = object.__new__(AscendQKVParallelLinear)
+        assert (
+            lora_utils.AscendMergedQKVParallelLinearWithLoRA.can_replace_layer(
+                source_layer=fake_qkv,
+                lora_config=SimpleNamespace(max_loras=1, fully_sharded_loras=False),
+                packed_modules_list=["q_proj", "k_proj", "v_proj"],
+                model_config=None,
+            )
+            is True
+        )
+
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        gate_up = torch.randn(2, 6)
+        with patch("vllm_ascend.ops.activation.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="oai") as oai:
+            assert lora_quant_moe._apply_moe_activation(gate_up, MoEActivation.SWIGLUOAI, 0.0, 1.0, 0.0) == "oai"
+            oai.assert_called_once_with(gate_up)
+        with patch(
+            "vllm_ascend.ops.activation.AscendSwigluStepAndMul.swiglustep_forward",
+            return_value="step",
+        ) as step:
+            assert lora_quant_moe._apply_moe_activation(gate_up, MoEActivation.SWIGLUSTEP, 0.0, 1.0, 0.0) == "step"
+            step.assert_called_once()
+
+        from vllm_ascend.ascend_forward_context import MoECommType
+        from vllm_ascend.device.device_op import DeviceOperator
+        from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
+        from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+        from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
+        from vllm_ascend.quantization.quant_type import QuantType
+
+        mlp_input = MoEMlpComputeInput(
+            hidden_states=torch.randn(2, 4, dtype=torch.bfloat16),
+            group_list=torch.tensor([1, 1], dtype=torch.int64),
+            group_list_type=1,
+            dynamic_scale=None,
+            topk_scales=None,
+            weights=MoEWeights(
+                w1=[torch.ones(1, 4, 6, dtype=torch.int8)],
+                w2=[torch.ones(1, 3, 4, dtype=torch.int8)],
+                w1_scale=[torch.ones(1, 6)],
+                w2_scale=[torch.ones(1, 4, dtype=torch.bfloat16)],
+            ),
+            quant=MoEQuantParams(quant_type=QuantType.W8A8),
+            fusion=True,
+            activation="silu",
+            expanded_row_idx=torch.tensor([0, 1], dtype=torch.int32),
+            topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
+            lora_context=SimpleNamespace(use_ep=False),
+        )
+        down_out = torch.randn(2, 4, dtype=torch.bfloat16)
+        with (
+            patch("vllm_ascend.lora.quant_moe._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+            patch.object(
+                DeviceOperator,
+                "npu_dynamic_quant",
+                side_effect=[
+                    (torch.ones(2, 4, dtype=torch.int8), torch.ones(2)),
+                    (torch.ones(2, 3, dtype=torch.int8), torch.ones(2)),
+                ],
+            ) as mock_dq,
+            patch(
+                "vllm_ascend.lora.quant_moe.torch_npu.npu_grouped_matmul",
+                return_value=[torch.randn(2, 6, dtype=torch.bfloat16)],
+                create=True,
+            ),
+            patch(
+                "vllm_ascend.lora.quant_moe._apply_moe_activation",
+                return_value=torch.randn(2, 3, dtype=torch.bfloat16),
+            ),
+            patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out) as mock_gmm2,
+            patch(
+                "vllm_ascend.lora.quant_moe._recover_moe_lora_routing_allgather",
+                return_value=(torch.tensor([0, 1]), torch.tensor([0, 1])),
+            ),
+            patch("vllm_ascend.lora.quant_moe.moe_lora_apply_w13"),
+            patch("vllm_ascend.lora.quant_moe.moe_lora_apply_w2"),
+        ):
+            out, _ = lora_quant_moe.quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
+        assert out is down_out
+        assert mock_dq.call_count == 2
+        mock_gmm2.assert_called_once()
+    """
+    result = _run_fresh_python(code)
+    assert result.returncode == 0, f"Deferred-import transition failed:\n{result.stderr}"

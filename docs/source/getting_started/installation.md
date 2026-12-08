@@ -37,6 +37,9 @@ The following hardware and software stack is validated together for this release
     | Framework | TorchNPU | `{{ release_torch_npu_version }}` | Connects PyTorch to the Ascend runtime |
     | Kernel acceleration | Triton Ascend | `{{ release_triton_ascend_version }}` | Used on A2, A3, and 950DT Products; not used on Atlas 300I Duo or Atlas 200I Pro |
     | Kernel acceleration | FLA NPU | `{{ release_fla_npu_version }}` | Provides convolution and gated delta-rule operators on A2, A3, and 950DT Products; not required on Atlas 300I Duo or Atlas 200I Pro |
+    | KV transfer | mooncake-transfer-engine-npu | `{{ release_mooncake_version }}` | Transfers KV cache between Prefill and Decode nodes |
+    | KV Cache Pool | memfabric-hybrid | `{{ release_memfabric_hybrid_version }}` | Provides the hybrid memory communication layer |
+    | KV Cache Pool | memcache-hybrid | `{{ release_memcache_hybrid_version }}` | Provides the Memcache KV Cache Pool backend |
     | Inference engine | vLLM | `{{ release_vllm_version }}` | Model inference engine |
     | Hardware plugin | vLLM Ascend | `{{ release_vllm_ascend_version }}` | Connects vLLM to the Ascend software stack |
 
@@ -136,6 +139,8 @@ The output must be `default=ascend`. If it prints `runc`, check the `Runtimes:` 
 The container commands in this guide assume Ascend Docker Runtime **26.3.0 or later**, whose default mount lists include `/usr/local/Ascend/driver/version.info` and `/etc/ascend_install.info`. The installed version is the `version=` field in `/usr/local/Ascend/Ascend-Docker-Runtime/ascend_docker_runtime_install.info` (for example `version=v26.3.0`). With an earlier release, mount those two paths explicitly with `-v <path>:<path>` or upgrade.
 
 To mount an extra host path, create a lowercase `.list` file in `/etc/ascend-docker-runtime.d/`, one path per line, and name it in `ASCEND_RUNTIME_MOUNTS` for the containers that need it, for example `-e ASCEND_RUNTIME_MOUNTS=mylist,base`: that variable replaces the default list, so include `base`; otherwise the container loses the driver libraries and `npu-smi`. The default lists mount `/usr/local/bin/npu-smi`; on a product that installs `npu-smi` under `/usr/local/sbin`, such as Atlas 200I Pro, mount that path explicitly as the tutorial commands do.
+
+If the container exits during startup with a GLIBC version error, the host GLIBC is newer than the one in the image. See [Why does the container fail to start with a GLIBC version error?](../faqs.md#faq-glibc-version-error) for the two workarounds.
 
 {% include "getting_started/installation/prebuilt_image.inc.md" %}
 

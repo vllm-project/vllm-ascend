@@ -156,6 +156,7 @@ from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
+    C8VScaleCacheEntry,
     communicator_switch,
     prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
@@ -201,6 +202,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
+        self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -704,8 +706,37 @@ class NPUModelRunner(GPUModelRunner):
                 value_scale_cache = layer.kv_cache[3]
                 assert value_scale_cache.shape[0] % num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-                self._c8_mxfp_v_scale_caches.append((layer.v_cache_scale, value_scale_cache, kernel_blocks_per_page))
+                # Keep a host copy so kv_cache wake-up does not read weights-pool
+                # memory that may still be unmapped or discarded (level-2 sleep).
+                self._c8_mxfp_v_scale_caches.append(
+                    C8VScaleCacheEntry(
+                        value_scale=layer.v_cache_scale,
+                        value_scale_cache=value_scale_cache,
+                        kernel_blocks_per_page=kernel_blocks_per_page,
+                        value_scale_cpu=layer.v_cache_scale.detach().to(device="cpu", copy=True),
+                    )
+                )
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+
+    def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
+        """Refresh host CPU copies of static V scales after weight reload/update.
+
+        Skip overwriting a snapshot if the live parameter contains zeros (e.g. a
+        level-2 discarded page untouched by a partial update or a checkpoint
+        without v_cache_scale); sanitized E8M0 scales never contain 0.
+        """
+        for entry in self._c8_mxfp_v_scale_caches:
+            refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
+            if bool((refreshed != 0).all()):
+                entry.value_scale_cpu = refreshed
+
+    def restore_c8_mxfp_v_scale_caches(self) -> None:
+        """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""
+        for entry in self._c8_mxfp_v_scale_caches:
+            fill_mxfp_v_scale_cache(
+                entry.value_scale_cpu.to(device=entry.value_scale_cache.device),
+                entry.value_scale_cache,
+            )
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -1032,22 +1063,19 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, req_ids)
+        self._update_seq_lens_cpu(scheduler_output, batch_req_state)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
         idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
         num_reqs = len(req_ids)
 
+        # The batch state already assembled the per-request draft counts in
+        # batch order; reuse them for both build_attn_state and the logits path.
+        num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
         num_valid_tokens = num_scheduled_tokens_np
-        if scheduler_output.scheduled_spec_decode_tokens:
-            num_valid_tokens = np.array(
-                [
-                    num_toks - len(scheduler_output.scheduled_spec_decode_tokens.get(i, []))
-                    for num_toks, i in zip(num_scheduled_tokens_np, req_ids)
-                ],
-                dtype=np.int32,
-            )
+        if num_draft_tokens_per_req is not None:
+            num_valid_tokens = (num_scheduled_tokens_np - num_draft_tokens_per_req).astype(np.int32, copy=False)
         attn_state = build_attn_state(
             self.vllm_config,
             self.input_buffers.seq_lens_np,
@@ -1057,10 +1085,7 @@ class NPUModelRunner(GPUModelRunner):
             kv_cache_config=self.kv_cache_config,
         )
 
-        # Get the number of draft tokens for each request.
-        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
-        num_draft_tokens_per_req = None
-        if not draft_tokens:
+        if num_draft_tokens_per_req is None:
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
@@ -1069,11 +1094,6 @@ class NPUModelRunner(GPUModelRunner):
             expanded_idx_mapping = idx_mapping
             expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
         else:
-            num_draft_tokens_per_req = np.fromiter(
-                (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
-                dtype=np.int32,
-                count=num_reqs,
-            )
             num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
             total_num_draft_tokens = int(num_draft_tokens_per_req.sum())
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
@@ -1162,7 +1182,7 @@ class NPUModelRunner(GPUModelRunner):
             query_start_loc = self.input_buffers.query_start_loc
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
-        if draft_tokens:
+        if num_draft_tokens_per_req is not None:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
             )
@@ -1419,6 +1439,11 @@ class NPUModelRunner(GPUModelRunner):
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
+        # An idle DP lockstep forward must keep recording: its experts
+        # execute the tokens the other ranks dispatched, and gate-clearing
+        # the forward would drop exactly that load from the rearrangement.
+        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
+        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1435,6 +1460,7 @@ class NPUModelRunner(GPUModelRunner):
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
+            recording_ctx,
         ):
             output = super()._dummy_run(
                 num_tokens,
@@ -1631,28 +1657,51 @@ class NPUModelRunner(GPUModelRunner):
             )
             self.num_computed_tokens_event.record()
 
+    def _sync_num_computed_tokens(self):
+        """Block until the num_computed_tokens D2H copy has landed.
+
+        Stable symbol contract: ``async_scheduling_metrics.yaml`` mounts
+        ``async_scheduling_d2h_sync_handler`` on this method by qualified
+        name, so renaming or inlining it silently drops the
+        ``async_scheduling:d2h_sync_ms`` metric. Keep the yaml entry in
+        sync when refactoring (``test_provider_yaml_symbols_exist_in_current_vllm_ascend_source``
+        fails first). Retire the method together with its yaml entry once
+        the v2 model runner pipeline is stable.
+        """
+        self.num_computed_tokens_event.synchronize()
+
     def _update_seq_lens_cpu(
         self,
         scheduler_output: SchedulerOutput,
-        req_ids: list[str],
+        batch_req_state: BatchReqState,
     ):
-        num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        req_ids = batch_req_state.req_ids
+        req_id_to_index = self.req_states.req_id_to_index
+        # The mirrors are CPU tensors; ``.numpy()`` is zero-copy, so bulk writes
+        # stay visible to the torch views (and to the PCP NumPy state) while
+        # avoiding ~8 us per element for scalar tensor indexing.
+        num_computed_tokens_cpu = self.req_states.num_computed_tokens_cpu.numpy()
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            self.num_computed_tokens_event.synchronize()
-            for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
-                req_index = self.req_states.req_id_to_index[req_id]
-                self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
+            self._sync_num_computed_tokens()
+            cached_req_ids = scheduler_output.scheduled_cached_reqs.req_ids
+            if cached_req_ids:
+                cached_indices = np.fromiter(
+                    (req_id_to_index[req_id] for req_id in cached_req_ids),
+                    dtype=np.int64,
+                    count=len(cached_req_ids),
+                )
+                d2h_num_computed_tokens_cpu = self.num_computed_tokens_cpu.numpy()
+                num_computed_tokens_cpu[cached_indices] = d2h_num_computed_tokens_cpu[cached_indices]
 
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
-        for i, req_id in enumerate(req_ids):  # type: ignore
-            req_index = self.req_states.req_id_to_index[req_id]
-            num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
-            self.input_buffers.seq_lens_cpu[i] = num_computed_tokens + num_scheduled_tokens[req_id]
+        self.input_buffers.seq_lens_np[: len(req_ids)] = (
+            num_computed_tokens_cpu[batch_req_state.idx_mapping_np] + batch_req_state.num_scheduled_tokens
+        )
 
     def _pad_query_start_loc_for_fia(
         self,

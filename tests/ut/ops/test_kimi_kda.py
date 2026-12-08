@@ -554,11 +554,22 @@ def test_kda_empty_forward_context_clears_preallocated_output():
     assert torch.equal(core_attn_out, torch.zeros_like(core_attn_out))
 
 
-def test_kda_conv_weight_is_packed_once_in_kernel_layout(kda_attention):
+def test_kda_conv_weight_is_repacked_by_post_load_hook(kda_attention):
     source = kda_attention.conv1d.weight
-    kda_attention.process_weights_after_loading()
+    original_ptr = kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME).data_ptr()
+
+    # vLLM versions call the hook with or without the model dtype.
+    kda_attention.process_weights_after_loading(torch.bfloat16)
     packed = kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME)
     assert packed.is_contiguous()
+    assert packed.data_ptr() == original_ptr
+    torch.testing.assert_close(packed, source[:, 0, :].T.to(torch.bfloat16), rtol=0, atol=0)
+
+    with torch.no_grad():
+        source.add_(1)
+    kda_attention.process_weights_after_loading()
+    packed = kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME)
+    assert packed.data_ptr() == original_ptr
     torch.testing.assert_close(packed, source[:, 0, :].T.to(torch.bfloat16), rtol=0, atol=0)
 
 
@@ -566,7 +577,7 @@ def test_kda_conv_weight_is_packed_once_in_kernel_layout(kda_attention):
     "defer_processing",
     [False, True] if "defer_processing" in signature(initialize_layerwise_reload).parameters else [False],
 )
-def test_kda_conv_weight_is_repacked_by_post_load_hook(kda_attention, defer_processing):
+def test_kda_conv_weight_is_repacked_on_layerwise_reload(kda_attention, defer_processing):
     model = nn.Module()
     model.kda = kda_attention
     config = SimpleNamespace(dtype=torch.bfloat16, quantization=None, word_embeddings_untied_by_checkpoint=False)
