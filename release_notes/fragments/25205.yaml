@@ -1,0 +1,9 @@
+pr: 25205
+entries:
+  - category: bugfix
+    text: >-
+      AscendStore blockwise transfers now preserve physical layer ownership for
+      nonuniform pipeline partitions and hybrid cache groups. PP pool objects
+      use a new layout namespace and will initially miss existing cached objects;
+      upgrade producers and consumers together and align prefill_pp_size and
+      prefill_pp_layer_partition with the producer.
