@@ -28,6 +28,31 @@ def test_restores_engine_handlers_after_backend_import(raises):
         assert install.call_count == 2
 
 
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_restore_failure_preserves_primary_error_and_restores_other_handler(body_fails):
+    original = {signal.SIGTERM: object(), signal.SIGINT: object()}
+    body_error = RuntimeError("backend import failed")
+    restore_error = OSError("signal restoration failed")
+
+    def restore(signum, handler):
+        if signum == signal.SIGTERM:
+            raise restore_error
+
+    expected = body_error if body_fails else restore_error
+    with (
+        patch("signal.getsignal", side_effect=original.__getitem__),
+        patch("signal.signal", side_effect=restore) as install,
+        pytest.raises(type(expected)) as call,
+        preserve_termination_handlers(),
+    ):
+        if body_fails:
+            raise body_error
+
+    assert call.value is expected
+    install.assert_any_call(signal.SIGTERM, original[signal.SIGTERM])
+    install.assert_any_call(signal.SIGINT, original[signal.SIGINT])
+
+
 def test_preserves_default_and_ignored_handlers():
     handlers: dict[signal.Signals, object] = {signal.SIGTERM: signal.SIG_DFL, signal.SIGINT: signal.SIG_IGN}
     with (
