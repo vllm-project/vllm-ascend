@@ -1,0 +1,5 @@
+pr: 25130
+entries:
+  - category: feature
+    text: Enable prefill context parallelism for supported A5 FlashMLA attention layers with unquantized KV.
+    hardware: [A5]
