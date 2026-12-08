@@ -13,6 +13,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -104,3 +105,21 @@ class TestAscendKVBlockZeroer310(TestBase):
             self._init_kv_cache(kv, kv)
 
         can_memset.assert_called_once_with(kv)
+
+    def test_zero_block_ids_falls_back_when_acl_binding_is_missing(self):
+        kv = torch.ones(6, 2, 3)
+        block_bytes = kv[0].numel() * kv.element_size()
+        kv_block_zeroer._get_acl_memset.cache_clear()
+        self.addCleanup(kv_block_zeroer._get_acl_memset.cache_clear)
+        with (
+            patch.dict(sys.modules, {"acl": None}),
+            patch.object(kv_block_zeroer, "_can_use_direct_memset", return_value=(True, block_bytes)),
+            patch("torch.npu.current_stream") as current_stream,
+        ):
+            self._init_kv_cache(kv, kv)
+            self.zeroer.zero_block_ids([1])
+
+        current_stream.assert_not_called()
+        self.assertTrue(torch.all(kv[:2] == 1))
+        self.assertTrue(torch.all(kv[2:4] == 0))
+        self.assertTrue(torch.all(kv[4:] == 1))

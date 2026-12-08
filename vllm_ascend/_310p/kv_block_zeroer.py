@@ -14,44 +14,35 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-import ctypes
 from collections.abc import Iterable
 from functools import cache
 from typing import Any
 
 import torch
+import torch_npu
 from vllm.logger import logger
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
 )
-
-try:
-    import torch_npu
-except ImportError:  # pragma: no cover - CPU-only test environments
-    torch_npu = None
-else:
-    from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 
 
 @cache
 def _get_acl_memset():
     try:
-        memset = ctypes.CDLL("libascendcl.so").aclrtMemsetAsync
-    except (AttributeError, OSError) as exc:
-        logger.warning_once("aclrtMemsetAsync is unavailable; falling back to KV slice zeroing: %s", exc)
+        import acl  # type: ignore[import-not-found, import-untyped]  # NPU worker runtime.
+
+        return acl.rt.memset_async
+    except (ImportError, AttributeError, OSError) as exc:
+        logger.warning_once("acl.rt.memset_async is unavailable; falling back to KV slice zeroing: %s", exc)
         return None
-    memset.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_size_t, ctypes.c_void_p)
-    memset.restype = ctypes.c_int
-    return memset
 
 
 def _can_use_direct_memset(kv: torch.Tensor) -> tuple[bool, int]:
     """Return (can_memset, block_bytes) only when dim-0 physical layout is proven safe."""
-    if torch_npu is None:
-        return False, 0
-    if kv.device.type != "npu" or kv.ndim < 2 or kv.shape[0] <= 0:
+    if kv.device.type != "npu" or kv.ndim < 2 or kv.numel() == 0:
         return False, 0
     if kv.storage_offset() != 0 or not kv.is_contiguous():
         return False, 0
@@ -65,7 +56,7 @@ def _can_use_direct_memset(kv: torch.Tensor) -> tuple[bool, int]:
     elif fmt != ACL_FORMAT_FRACTAL_ND:
         return False, 0
     block_bytes = (kv.numel() // kv.shape[0]) * kv.element_size()
-    if block_bytes <= 0 or kv.untyped_storage().nbytes() != kv.shape[0] * block_bytes:
+    if kv.untyped_storage().nbytes() != kv.shape[0] * block_bytes:
         return False, 0
     return True, block_bytes
 

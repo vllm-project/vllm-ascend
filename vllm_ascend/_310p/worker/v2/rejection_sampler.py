@@ -15,13 +15,13 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
 from vllm_ascend._310p.worker.v2.sample.logprob import gather_logprobs
+from vllm_ascend._310p.worker.v2.sample.rejection_greedy import (
+    rejection_greedy_sample_pytorch,
+    rejection_greedy_sample_spec_len_1_pytorch,
+)
 from vllm_ascend._310p.worker.v2.spec_utils import (
     get_num_sampled_and_rejected_cpu,
     probabilistic_rejection_sample_cpu,
-)
-from vllm_ascend.worker.v2.sample.rejection_greedy import (
-    rejection_greedy_sample_pytorch,
-    rejection_greedy_sample_spec_len_1_pytorch,
 )
 
 _SAMPLING_EPS = 1e-5
