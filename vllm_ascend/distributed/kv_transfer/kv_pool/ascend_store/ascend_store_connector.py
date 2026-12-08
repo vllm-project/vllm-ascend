@@ -158,10 +158,11 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        # AscendStore's external coordinator retains the trailing EAGLE-block
-        # drop and prompt-token replay boundaries. It does not propagate the
-        # core lookahead length through its store/lookup masks.
-        return False
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        return extra_config.get("backend", "mooncake").lower() in {
+            "memcache",
+            "mooncake",
+        } and not extra_config.get("use_layerwise", False)
 
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
@@ -405,6 +406,14 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
+
+    def unregister_kv_caches(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.m_store.unregister_kv_caches()
+
+    def restore_kv_caches(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.m_store.restore_kv_caches()
 
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
         """Fence the previous save before this step can reuse KV blocks.
