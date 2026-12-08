@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -23,14 +24,15 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     RequestTracker,
     StoreLookupResult,
+    block_hash_to_bytes,
     block_hash_to_str,
     get_block_hashes,
     get_sharded_mamba_group_ids,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BoundaryKVPoolScheduler
 
 
-class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
+class LayerwiseKVPoolScheduler(BoundaryKVPoolScheduler):
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -81,6 +83,40 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
 
+    def _supports_boundary_saves(self) -> bool:
+        return (
+            self.enable_partial_hash_hits
+            and (self.use_layerwise_transfer or self.use_block_key_layerwise)
+            and self.cache_coordinator is not None
+        )
+
+    def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
+        if self._supports_boundary_saves():
+            super().retain_blocks_for_save(req_meta)
+
+    def register_finished_partial_tail(
+        self,
+        request: Request,
+        block_ids: tuple[list[int], ...],
+        partial_tail_offloads: list[tuple[int, int, int]],
+    ) -> bool:
+        if not self._supports_boundary_saves():
+            return False
+        return super().register_finished_partial_tail(request, block_ids, partial_tail_offloads)
+
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if num_external_tokens or self.layerwise_offload:
+            return
+        load_spec = self.load_specs.get(request.request_id)
+        if load_spec is None or not load_spec.tail_key_boundaries:
+            return
+        # Core kept the HBM tail. Preserve the known store coverage for
+        # save-range clamping, but do not create a transfer for those bytes.
+        load_spec.vllm_cached_tokens = max(load_spec.vllm_cached_tokens, load_spec.pool_hit_tokens)
+        load_spec.tail_key_boundaries = ()
+        logger.info_once("Preserving Core-selected local tail without external restore", scope="process")
+
     def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
         return store_skip_tokens > 0
 
@@ -128,6 +164,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids)
+        if not self.layerwise_offload and self._supports_boundary_saves():
+            self._get_or_create_request_tracker(request.request_id)
+            return self._lookup_partial_layerwise(request, num_prompt_tokens, num_computed_tokens)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
         if self.use_block_key_layerwise:
             if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
@@ -146,6 +185,31 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             return StoreLookupResult(self._get_layerwise_hit_tokens(request, prompt_token_len, num_computed_tokens))
 
         raise RuntimeError(f"Unsupported layerwise data plane: {self.layerwise_data_plane!r}")
+
+    def _lookup_partial_layerwise(
+        self, request: Request, token_len: int, num_computed_tokens: int
+    ) -> StoreLookupResult:
+        coordinator = self.cache_coordinator
+        assert coordinator is not None
+        hashes = request.block_hashes[: token_len // self.hash_block_size]
+        hbm_hit_tokens = 0 if self.layerwise_offload else num_computed_tokens
+        groups = coordinator.cacheable_group_ids
+        if self.use_block_key_layerwise:
+            # Keep the block-key backend's group-local RPC batches.
+            batches = [[(group, value) for value in hashes] for group in groups]
+        else:
+            # The coordinator already accounts for the aligned HBM prefix.
+            # Only a key after it can extend the external hit.
+            remote_hashes = hashes[hbm_hit_tokens // self.hash_block_size :]
+            batches = [[(group, value) for group in groups for value in remote_hashes]]
+        present = set()
+        for candidates in batches:
+            keys = [self._make_layerwise_hit_check_keys(group, block_hash_to_str(value)) for group, value in candidates]
+            hits = self._query_layerwise_block_hits(keys)
+            present.update(
+                (group, block_hash_to_bytes(value)) for (group, value), hit in zip(candidates, hits, strict=True) if hit
+            )
+        return coordinator.resolve_partial_store_hit(hashes, token_len, present, hbm_hit_tokens=hbm_hit_tokens)
 
     def _get_layerwise_hit_tokens(
         self,

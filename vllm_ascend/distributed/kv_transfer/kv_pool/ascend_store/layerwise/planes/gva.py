@@ -509,6 +509,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.req_id,
             )
         block_hashes = request.block_hashes
+        tail_boundaries = dict(request.load_spec.tail_key_boundaries)
         request.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
 
         groups: list[_LoadGroup] = []
@@ -535,6 +536,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     groups.append(_LoadGroup(np.zeros(0, dtype=np.int64), [], [], False, {}))
                     continue
                 full_blocks, get_saved_key = snapshot
+            if restore_previous_step or group_id in tail_boundaries:
                 partial_block_index = worker._resolve_layerwise_load_partial(cached_tokens, effective_block_size)
 
             block_ids_by_group = (
@@ -607,8 +609,14 @@ class GvaDataPlane(LayerwiseDataPlane):
                         return None
                     key, is_public = saved_key
                 else:
-                    block_hash = block_hash_to_str(group_block_hashes[block_idx])
-                    key = worker._make_layerwise_full_key(group_id, block_hash)
+                    if block_idx == partial_block_index:
+                        hash_index = tail_boundaries[group_id] // worker.hash_block_size - 1
+                        if not 0 <= hash_index < len(block_hashes):
+                            return None
+                        hash_value = block_hashes[hash_index]
+                    else:
+                        hash_value = group_block_hashes[block_idx]
+                    key = worker._make_layerwise_full_key(group_id, block_hash_to_str(hash_value))
                     is_public = True
                 if is_public:
                     public_keys[key] = None

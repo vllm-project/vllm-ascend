@@ -447,11 +447,13 @@ class LayerBatchBuilder:
         self,
         shared: SharedBlockData,
         layer_id: int,
+        *,
+        contiguous_group_layers: int = 1,
     ) -> LayerBatchReqMeta | LayerRangeReqMeta:
-        """Compute per-layer addresses from pre-computed shared block data."""
+        """Compute addresses for a layer or a contiguous block-key span."""
         if shared.block_keys is not None:
             base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
-            end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
+            end_offset = int(self._layer_cache_entry_offsets_np[layer_id + contiguous_group_layers])
             layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
             layer_block_len = self._block_len_np[base_offset:end_offset]
             layer_block_stride = self._block_stride_np[base_offset:end_offset]
@@ -627,7 +629,9 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             if self._session_tracker is not None:
                 self._session_tracker.revoke_put_keys(keys)
 
-    def _handle_range_request(self, req_meta: LayerRangeReqMeta, final_group_layer: bool | None = None) -> None:
+    def _handle_range_request(
+        self, req_meta: LayerRangeReqMeta, final_group_layer: bool | None = None, *, wait_for_layer: bool = True
+    ) -> None:
         layer_id = req_meta.layer_id
         if self._active_put_keys is None or layer_id == 0:
             self._active_put_keys = set(req_meta.keys)
@@ -635,7 +639,8 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         active_indices = [index for index, key in enumerate(req_meta.keys) if key in self._active_put_keys]
         active_keys = [req_meta.keys[index] for index in active_indices]
         if active_keys:
-            self.sync_save_events[layer_id].synchronize()
+            if wait_for_layer:
+                self.sync_save_events[layer_id].synchronize()
             active_buffers = [req_meta.all_buffers[index] for index in active_indices]
             active_sizes = [req_meta.all_sizes[index] for index in active_indices]
             active_offsets = [req_meta.all_offsets[index] for index in active_indices]
@@ -678,21 +683,113 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 raise RuntimeError("Mooncake offload failed to publish shared KV/state")
         self._active_put_keys = None
 
+    def _build_range_save_meta(self, task: LayerTransferTask, layer_id: int) -> LayerRangeReqMeta:
+        shared = task.shared_block_data
+        if shared is None:
+            raise RuntimeError("Layerwise range save requires shared block metadata")
+        builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
+        if task.contiguous_group_layers == 1:
+            req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
+        else:
+            req_meta = builder.build_addrs(
+                shared, task.layer_idx_in_group, contiguous_group_layers=task.contiguous_group_layers
+            )
+        if not isinstance(req_meta, LayerRangeReqMeta):
+            raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
+        req_meta.layer_id = layer_id
+        return req_meta
+
+    def _copy_boundary_ranges(self, transfer_tasks: list[LayerTransferTask], layer_id: int) -> None:
+        # Boundary-only tasks hold a full layer stack for every object and
+        # have their own sender and put sessions. A put batch may therefore
+        # contain objects from multiple groups without changing visibility.
+        packed = LayerRangeReqMeta([], layer_id, [], [], [], [], [])
+        for task in transfer_tasks:
+            req_meta = self._build_range_save_meta(task, layer_id)
+            assert task.final_group_layer and not req_meta.req_ids and task.snapshot_range_addrs is not None
+            packed.block_ids.extend(req_meta.block_ids)
+            packed.keys.extend(req_meta.keys)
+            for buffers, sizes, offsets in zip(
+                task.snapshot_range_addrs, req_meta.all_sizes, req_meta.all_offsets, strict=True
+            ):
+                merged_buffers, merged_sizes, merged_offsets = self._coalesce_boundary_ranges(buffers, sizes, offsets)
+                packed.all_buffers.append(merged_buffers)
+                packed.all_sizes.append(merged_sizes)
+                packed.all_offsets.append(merged_offsets)
+        assert len(set(packed.keys)) == len(packed.keys)
+        if transfer_tasks[0].snapshot_whole_keys:
+            self._publish_boundary_objects(packed)
+            return
+        self._active_put_keys = None
+        try:
+            self._handle_range_request(packed, True, wait_for_layer=False)
+            if len(transfer_tasks) > 1:
+                logger.info_once("Mooncake cross-group boundary put enabled", scope="process")
+        finally:
+            self._active_put_keys = None
+
+    def _publish_boundary_objects(self, packed: LayerRangeReqMeta) -> None:
+        # The whole-object API concatenates buffers in the supplied order.
+        # Only a complete, gapless remote object is safe to send through it.
+        try:
+            for sizes, offsets in zip(packed.all_sizes, packed.all_offsets, strict=True):
+                cursor = 0
+                for size, offset in zip(sizes, offsets, strict=True):
+                    if offset != cursor or size <= 0:
+                        raise ValueError("Boundary object is not a complete contiguous extent")
+                    cursor += size
+            result = self.m_store.put(packed.keys, packed.all_buffers, packed.all_sizes)
+            if isinstance(result, list) and len(result) == len(packed.keys):
+                committed = [key for key, ok in zip(packed.keys, result, strict=True) if ok]
+            else:
+                committed = packed.keys if result is True else []
+            if self._session_tracker is not None:
+                self._session_tracker.commit_put_keys(committed)
+            if len(committed) != len(packed.keys):
+                message = f"{type(self.m_store).__name__} whole-object boundary publication failed"
+                if self.raise_on_transfer_failure:
+                    raise RuntimeError(message)
+                logger.warning(message)
+            logger.info_once("%s whole-object boundary put enabled", type(self.m_store).__name__, scope="process")
+        finally:
+            # The whole-object API owns rollback. Never revoke a key after an
+            # ambiguous whole-object completion.
+            self._remove_started_keys(packed.keys)
+
+    @staticmethod
+    def _coalesce_boundary_ranges(
+        buffers: list[int], sizes: list[int], offsets: list[int]
+    ) -> tuple[list[int], list[int], list[int]]:
+        merged_buffers: list[int] = []
+        merged_sizes: list[int] = []
+        merged_offsets: list[int] = []
+        for buffer, size, offset in zip(buffers, sizes, offsets, strict=True):
+            if (
+                merged_sizes
+                and buffer == merged_buffers[-1] + merged_sizes[-1]
+                and offset == merged_offsets[-1] + merged_sizes[-1]
+            ):
+                merged_sizes[-1] += size
+            else:
+                merged_buffers.append(buffer)
+                merged_sizes.append(size)
+                merged_offsets.append(offset)
+        return merged_buffers, merged_sizes, merged_offsets
+
     def _handle_range_layer_tasks(self, transfer_tasks: list[LayerTransferTask]) -> None:
         layer_id = transfer_tasks[0].layer_id
+        wait_snapshot = transfer_tasks[0].snapshot_wait
         try:
+            if wait_snapshot is not None:
+                wait_snapshot()
+                self._copy_boundary_ranges(transfer_tasks, layer_id)
+                return
             for task in transfer_tasks:
-                shared = task.shared_block_data
-                if shared is None:
-                    raise RuntimeError("Layerwise range save requires shared block metadata")
-                builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-                if not isinstance(req_meta, LayerRangeReqMeta):
-                    raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
-                req_meta.layer_id = layer_id
+                req_meta = self._build_range_save_meta(task, layer_id)
                 self._active_put_keys = self._group_put_keys.get(task.group_id)
                 try:
-                    self._handle_range_request(req_meta, task.final_group_layer or layer_id == self.final_layer_id)
+                    final = task.final_group_layer or layer_id == self.final_layer_id
+                    self._handle_range_request(req_meta, final)
                 finally:
                     self._group_put_keys[task.group_id] = self._active_put_keys
                 for req_id in req_meta.req_ids:
@@ -705,11 +802,17 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             # groups whose first physical layer has not been visited yet.
             with self._put_started_keys_lock:
                 keys_to_revoke = list(self._put_started_keys)
-            self._revoke_range_keys(keys_to_revoke)
+            if transfer_tasks[0].snapshot_whole_keys:
+                self._remove_started_keys(keys_to_revoke)
+            else:
+                self._revoke_range_keys(keys_to_revoke)
             self._group_put_keys.clear()
             raise
         finally:
-            self.layer_save_finished_events[layer_id].set()
+            if transfer_tasks[0].snapshot_done is None:
+                self.layer_save_finished_events[layer_id].set()
+            else:
+                transfer_tasks[0].snapshot_done.set()
             transfer_tasks.clear()
             self.request_queue.task_done()
 
@@ -752,7 +855,10 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                     self.dec_stored_request(req_id)
                     if self.try_finish_and_delete_stored_request(req_id):
                         self.set_finished_request(req_id)
-            self.layer_save_finished_events[layer_id].set()
+            if request[0].snapshot_done is None:
+                self.layer_save_finished_events[layer_id].set()
+            else:
+                request[0].snapshot_done.set()
             request.clear()
             self.request_queue.task_done()
 
@@ -778,10 +884,13 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             all_save_keys.extend(shared.save_keys)
             write_finish_keys.extend(task.write_finish_keys)
             all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
+            all_addrs.append(req_meta.addr_array if task.snapshot_src_addrs is None else task.snapshot_src_addrs)
             all_sizes.append(req_meta.size_array)
         if has_any_save:
-            self.sync_save_events[physical_layer].synchronize()
+            if (wait_snapshot := transfer_tasks[0].snapshot_wait) is None:
+                self.sync_save_events[physical_layer].synchronize()
+            else:
+                wait_snapshot()
             gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
             addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
             size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]

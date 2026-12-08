@@ -91,6 +91,8 @@ def _mock_scheduler_clients():
 def test_layerwise_metadata_preserves_request_tables_and_skips_bulk_checkpoints():
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
     scheduler.use_block_key_layerwise = False
+
+    scheduler.enable_partial_hash_hits = False
     scheduler.use_layerwise = True
     scheduler.kv_role = "kv_both"
     scheduler.can_put = True
@@ -137,6 +139,7 @@ def test_layerwise_state_lookup_keeps_tp_rank_separate_from_pcp_without_scratch_
 
 def test_layerwise_declines_finished_partial_tail():
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler.enable_partial_hash_hits = False
 
     assert scheduler.register_finished_partial_tail(MagicMock(), ([1], [2]), [(1, 2, 64)]) is False
 
@@ -2722,6 +2725,8 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
 def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key):
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
     scheduler.layerwise_offload = False
+
+    scheduler.enable_partial_hash_hits = False
     scheduler.use_block_key_layerwise = block_key
     scheduler.use_layerwise_transfer = not block_key
     scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
@@ -2765,3 +2770,50 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
     assert load_spec.vllm_cached_tokens == aligned_local_tokens
     assert load_spec.kvpool_cached_tokens == pool_hit_tokens
     assert load_spec.can_load
+
+
+@pytest.mark.parametrize("external_tokens", [0, 64])
+@pytest.mark.parametrize("offload", [False, True])
+def test_layerwise_obeys_core_partial_tail_admission(external_tokens, offload):
+    config = make_config(block_size=256, extra_config={"backend": "memcache"})
+    scheduler = create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config))
+    scheduler.layerwise_offload = offload
+    spec = LoadSpec(768, 832, True, kvpool_store_skip_tokens=832, tail_key_boundaries=(TailKeyBoundary(0, 832),))
+    request = SimpleNamespace(request_id="partial-tail")
+    scheduler.load_specs[request.request_id] = spec
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([1, 2, 3, 4],)
+    scheduler.update_state_after_alloc(request, blocks, external_tokens)
+
+    assert spec.can_load and spec.pool_hit_tokens == 832
+    if not external_tokens and not offload:
+        assert spec.vllm_cached_tokens == 832 and not spec.tail_key_boundaries
+    else:
+        assert spec.vllm_cached_tokens == 768 and spec.tail_key_boundaries == (TailKeyBoundary(0, 832),)
+
+
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("block_key", [False, True])
+def test_layerwise_partial_lookup_batches_relevant_groups(offload, block_key):
+    config = make_config(block_size=256, extra_config={"backend": "memcache"})
+    scheduler = create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config))
+    scheduler.layerwise_offload = offload
+    scheduler.use_block_key_layerwise = block_key
+    scheduler.hash_block_size = 64
+    hashes = [b"a", b"b", b"c", b"d"]
+    request = SimpleNamespace(block_hashes=hashes)
+    coordinator = MagicMock()
+    coordinator.cacheable_group_ids = [0, 3]
+    scheduler.cache_coordinator = coordinator
+    scheduler._make_layerwise_hit_check_keys = lambda group, value: [f"{group}/{value}"]
+    scheduler._query_layerwise_block_hits = MagicMock(side_effect=lambda keys: [True] * len(keys))
+    local = 0 if offload else 128
+    tail = hashes if block_key else hashes[local // 64 :]
+    group_keys = [[[f"{group}/{value.hex()}"] for value in tail] for group in (0, 3)]
+    expected = group_keys if block_key else [group_keys[0] + group_keys[1]]
+
+    assert scheduler._lookup_partial_layerwise(request, 256, 128) is coordinator.resolve_partial_store_hit.return_value
+    assert [item.args[0] for item in scheduler._query_layerwise_block_hits.call_args_list] == expected
+    coordinator.resolve_partial_store_hit.assert_called_once_with(
+        hashes, 256, {(group, value) for group in (0, 3) for value in tail}, hbm_hit_tokens=local
+    )

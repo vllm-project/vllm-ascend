@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from threading import Event
 
 import numpy as np
 import torch
@@ -172,6 +173,12 @@ class LayerTransferTask:
     use_key_major_ranges: bool = False
     # Group-local completion differs from the physical model layer boundary.
     final_group_layer: bool = False
+    contiguous_group_layers: int = 1
+    snapshot_src_addrs: np.ndarray | None = None
+    snapshot_range_addrs: list[list[int]] | None = None
+    snapshot_wait: Callable[[], None] | None = None
+    snapshot_done: Event | None = None
+    snapshot_whole_keys: bool = False
 
 
 @dataclass

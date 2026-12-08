@@ -18,6 +18,10 @@ KV Cache supports the following three external storage backends, choose the stor
 | Memcache backend | Based on MemFabric; choose it when A3 HCCS high-speed interconnect for lower transfer latency, or layer-by-layer KV transfer (`use_layerwise`), is needed. |
 | Yuanrong backend | Based on openyuanrong-datasystem (an openEuler open-source distributed foundation for integrated training and inference); choose it when multi-node deployment, Remote H2D transfer, or openEuler ecosystem integration is needed. |
 
+### Fine-Grained Prefix Hits with Layerwise Pooling
+
+With prefix caching enabled, set `use_layerwise: true` in `kv_connector_extra_config` and pass `--prefix-match-unit` to allow external prefix hits at recoverable boundaries within a physical KV cache page. This mode supports the Memcache and Mooncake backends with resident KV caches. The hit boundary accounts for all participating cache groups, including recurrent-state groups that need a checkpoint at the recovered prefix. With `--prefix-match-unit` unset, external prefix lookup uses complete cache blocks.
+
 ### Constraints and Limitations
 
 **Common**

@@ -40,7 +40,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
-    ExternalCachedBlockPool,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseTransferLayout,
@@ -60,6 +59,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     _circular_shift,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -69,7 +69,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     KeyMetadata,
     ReqMeta,
     StoreLookupResult,
-    TailKeyBoundary,
     block_hash_to_bytes,
     block_hash_to_str,
     get_block_hashes,
@@ -247,9 +246,15 @@ class BaseKVPoolWorker(ABC):
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
         self.block_size = self.grouped_block_size[0]
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
-        # Match the scheduler's whole-page protocol for layerwise and HiSparse.
+        reuse_layout = get_layerwise_reuse_layout(kv_cache_config) if self.use_layerwise else None
         self.enable_partial_hash_hits = (
-            not use_layerwise
+            (
+                not self.use_layerwise
+                or (
+                    self.backend_name in {"memcache", "mooncake"}
+                    and (reuse_layout is None or not reuse_layout.has_layer_reuse)
+                )
+            )
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
@@ -476,7 +481,8 @@ class BaseKVPoolWorker(ABC):
         self._closed = True
 
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
-        if self.kv_cache_config is None or not self.use_hybrid:
+        layerwise_partial = self.use_layerwise and self.enable_partial_hash_hits
+        if self.kv_cache_config is None or not (self.use_hybrid or layerwise_partial):
             return None
         retention_interval = self.kv_cache_config.prefix_cache_retention_interval
         return AscendStoreCoordinator(
@@ -1225,29 +1231,6 @@ class BaseKVPoolWorker(ABC):
                 yield index
             offset = end
 
-    def _tail_key_boundaries(
-        self,
-        coordinator: AscendStoreCoordinator,
-        hashes: Sequence[BlockHash],
-        hit: int,
-        pool: ExternalCachedBlockPool,
-    ) -> tuple[TailKeyBoundary, ...]:
-        """Find the stored key for each group's last recoverable physical page."""
-        boundaries = []
-        hit_index = hit // self.hash_block_size - 1
-        for group in coordinator.cacheable_group_ids:
-            page = coordinator.group_effective_block_sizes[group]
-            # A later key in this page can contain all Attention bytes
-            # needed at hit. Mamba managers require an exact state key.
-            page_end = min(((hit - 1) // page + 1) * page // self.hash_block_size, len(hashes))
-            for index in range(hit_index, page_end):
-                if pool.contains(group, hashes[index]):
-                    boundaries.append(TailKeyBoundary(group, (index + 1) * self.hash_block_size))
-                    break
-            else:
-                raise ValueError(f"No recoverable tail value for group {group} at {hit}")
-        return tuple(boundaries)
-
     def _lookup_with_coordinator(
         self,
         token_len: int,
@@ -1280,13 +1263,7 @@ class BaseKVPoolWorker(ABC):
             if not keys:
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
-            pool = ExternalCachedBlockPool(
-                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
-            )
-            hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
-            if hit <= hbm_hit_tokens:
-                return StoreLookupResult(hit)
-            return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
+            return coordinator.resolve_partial_store_hit(hashes, token_len, present, hbm_hit_tokens=hbm_hit_tokens)
 
         def query_group_hits(
             group_id: int,

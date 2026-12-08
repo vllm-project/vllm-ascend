@@ -9,8 +9,8 @@ Two session protocols live here, both ending in the same worker store I/O:
   object per block plus a request-scoped trailing partial-block key. The
   requests themselves carry the session slots.
 * Hybrid (multi-group): per-group request views isolate each group's key
-  slots while preserving real request ownership; only complete blocks are
-  published, and reachability masks gate both load and save entries.
+  slots while preserving real request ownership. Reachability masks gate
+  complete pages, and exact scheduler-approved tails use boundary hash keys.
 """
 
 from __future__ import annotations
@@ -248,9 +248,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
     def _prepare_group_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """Views isolate per-group key slots while preserving real request ownership.
 
-        Hybrid pooling publishes only complete blocks. Partial compressor/SWA state
-        is not a portable snapshot: the shared coordinator supplies aligned extents
-        and masks for the reachable state at each boundary.
+        The coordinator supplies masks for ordinary pages and chooses exact
+        tail keys when Core can recover at a boundary inside a physical page.
         """
         worker = self._worker
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
@@ -270,6 +269,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 and 0 < cached_tokens <= request.computed_prefix_tokens
             )
             load_masks = None if resident_prefix else worker._compute_reachable_load_masks(request, cached_tokens)
+            tail_boundaries = dict(request.load_spec.tail_key_boundaries) if request.load_spec is not None else {}
             for group in worker.cacheable_group_ids:
                 # Skip private rings before deriving token hashes: their physical
                 # capacity need not even be divisible by the hash block size.
@@ -293,27 +293,42 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     return worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
 
                 if not resident_prefix:
-                    start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    load_end = min(len(ids), cached_tokens // block_size)
+                    spec = request.load_spec
+                    start = spec.vllm_cached_tokens // block_size if spec is not None else 0
+                    full_end = min(len(ids), cached_tokens // block_size)
                     entries = (
                         [
                             (key(index), index)
-                            for index in range(start, min(load_end, len(hashes)))
+                            for index in range(start, min(full_end, len(hashes)))
                             if selected(load_mask, index)
                         ]
-                        if request.load_spec is not None and request.load_spec.can_load
+                        if spec is not None and spec.can_load
                         else []
                     )
+                    tail_slot = None
+                    if group in tail_boundaries and spec is not None and spec.can_load:
+                        tail_end = tail_boundaries[group]
+                        tail_slot = (cached_tokens - 1) // block_size
+                        hash_index = tail_end // worker.hash_block_size - 1
+                        if not start <= tail_slot < len(ids) or ids[tail_slot] <= 0:
+                            raise ValueError("Mooncake boundary load has no allocated destination page")
+                        if not 0 <= hash_index < len(request.block_hashes):
+                            raise ValueError("Mooncake boundary load has no exact prefix hash")
+                        tail_key = worker._make_layerwise_full_key(
+                            group, block_hash_to_str(request.block_hashes[hash_index])
+                        )
+                        entries = [(name, idx) for name, idx in entries if idx != tail_slot]
+                        entries.append((tail_key, tail_slot))
                     entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
                     entries = [
-                        (name, index)
-                        for name, index in entries
-                        if start <= index < load_end and selected(load_mask, index)
+                        (name, idx)
+                        for name, idx in entries
+                        if idx == tail_slot or (start <= idx < full_end and selected(load_mask, idx))
                     ]
-                    view.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
-                    for name, index in entries:
-                        view.load_block_keys[index] = name
-                        get_slots.append((view, name, ids[index], index))
+                    view.load_block_keys = [None] * (max((idx for _, idx in entries), default=-1) + 1)
+                    for name, idx in entries:
+                        view.load_block_keys[idx] = name
+                        get_slots.append((view, name, ids[idx], idx))
 
                 start = request.save_start_token // block_size
                 end = min(request.save_end_token // block_size, len(hashes), len(ids))

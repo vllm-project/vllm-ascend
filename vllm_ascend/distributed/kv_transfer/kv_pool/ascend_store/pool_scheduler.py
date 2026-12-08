@@ -28,6 +28,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_backing_bytes,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -137,9 +140,14 @@ class BaseKVPoolScheduler(ABC):
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
         self._block_size = self.grouped_block_size[0]
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
-        # Layerwise and HiSparse external transfers use complete pages.
         self.enable_partial_hash_hits = (
-            not use_layerwise
+            (
+                not self.use_layerwise
+                or (
+                    self.backend_name in {"memcache", "mooncake"}
+                    and get_layerwise_reuse_backing_bytes(kv_cache_config) is None
+                )
+            )
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
@@ -222,7 +230,10 @@ class BaseKVPoolScheduler(ABC):
 
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
         """Build the hybrid cache-hit/mask coordinator (mirrors the worker)."""
-        if self.kv_cache_config is None or not self.use_hybrid:
+        layerwise_partial = (
+            self.use_layerwise and self.backend_name in {"memcache", "mooncake"} and self.enable_partial_hash_hits
+        )
+        if self.kv_cache_config is None or not (self.use_hybrid or layerwise_partial):
             return None
         return AscendStoreCoordinator(
             self.kv_cache_config.kv_cache_groups,
@@ -770,13 +781,11 @@ class BaseKVPoolScheduler(ABC):
                     if req_meta is not None:
                         meta.add_request(req_meta)
 
-        # Layerwise transfer uses the request tracker's block tables. Only
-        # bulk transfer can consume and pin Core's standalone checkpoints.
-        if self.use_layerwise:
+        if self.use_layerwise and not self._supports_boundary_saves():
             return meta
 
         state = getattr(scheduler_output, "kv_connector_block_state", None)
-        if state is not None and state.boundary_state_offloads and self.can_put:
+        if state is not None and state.boundary_state_offloads and self.can_put and self._supports_boundary_saves():
             self._handle_boundary_state_offloads(state.boundary_state_offloads, meta)
         self._apply_current_save_block_ids(meta, scheduler_output)
         # Finish-time sources were pinned before request cleanup and do not
@@ -787,6 +796,9 @@ class BaseKVPoolScheduler(ABC):
         for req_meta in meta.requests:
             self.retain_blocks_for_save(req_meta)
         return meta
+
+    def _supports_boundary_saves(self) -> bool:
+        return True
 
     def _handle_boundary_state_offloads(
         self, offloads: dict[str, list[tuple[int, int, int]]], meta: AscendConnectorMetadata
@@ -901,8 +913,8 @@ class BaseKVPoolScheduler(ABC):
             return False
 
 
-class KVPoolScheduler(BaseKVPoolScheduler):
-    """Scheduler for whole-block KV pool transfers."""
+class BoundaryKVPoolScheduler(BaseKVPoolScheduler):
+    """Share Core checkpoint planning and source-block ownership across transfer modes."""
 
     def __init__(
         self,
@@ -1077,6 +1089,10 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         self._finished_partial_tail_metas[request.request_id] = req_meta
         # The store job owns exact block refs, so request cleanup need not wait.
         return False
+
+
+class KVPoolScheduler(BoundaryKVPoolScheduler):
+    """Scheduler for bulk KV pool transfers."""
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         # Core may reschedule the request with zero computed tokens after an
