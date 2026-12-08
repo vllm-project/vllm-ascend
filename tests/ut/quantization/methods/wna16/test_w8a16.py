@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import torch
+from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
@@ -21,6 +22,20 @@ class TestAscendW8A16LinearMethod(TestBase):
 
         weight = self.method.get_weight(256, 128, torch.float16)
         self.assertEqual(weight["weight"].dtype, torch.int8)
+
+    def test_get_weight_packed(self):
+        self.method.quant_format = "pack-quantized"
+
+        weight = self.method.get_weight(256, 128)
+
+        self.assertEqual(weight["weight_packed"].dtype, torch.int32)
+        self.assertEqual(weight["weight_packed"].shape, (128, 64))
+        self.assertEqual(weight["weight_shape"].dtype, torch.int64)
+        self.assertEqual(weight["weight_shape"].shape, (2,))
+        self.assertEqual(weight["_packed_dim"], 1)
+        self.assertEqual(weight["_packed_factor"], 4)
+        self.assertEqual(weight["_packed_param_names"], ("weight_packed",))
+        self.assertEqual(weight["_parameter_attrs"], {"weight_shape": {}})
 
     def test_get_per_channel_param(self):
         for output_size, dtype in [(128, torch.bfloat16), (256, torch.float16)]:
@@ -67,3 +82,30 @@ class TestAscendW8A16LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.data.shape, (128,))
         self.assertEqual(layer.weight_offset.data.shape, (128,))
         mock_npu_format_cast.assert_called_once()
+
+    @patch("vllm_ascend.utils.get_ascend_config")
+    @patch("torch_npu.npu_format_cast")
+    def test_process_packed_weights_after_loading(self, mock_npu_format_cast, mock_get_config):
+        mock_config = MagicMock()
+        mock_config.weight_nz_mode = 1
+        mock_get_config.return_value = mock_config
+        mock_npu_format_cast.side_effect = identity
+
+        unpacked_weight = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
+        layer = torch.nn.Module()
+        layer.weight_packed = torch.nn.Parameter(
+            pack_to_int32(unpacked_weight, 8),
+            requires_grad=False,
+        )
+        layer.weight_shape = torch.nn.Parameter(
+            torch.tensor(unpacked_weight.shape),
+            requires_grad=False,
+        )
+        layer.weight_scale = torch.nn.Parameter(torch.randn(128, 1), requires_grad=False)
+        layer.weight_offset = torch.nn.Parameter(torch.zeros(128, 1), requires_grad=False)
+
+        self.method.process_weights_after_loading(layer)
+
+        self.assertTrue(torch.equal(layer.weight_packed.data, unpacked_weight.T))
+        self.assertEqual(layer.weight_scale.data.shape, (128,))
+        self.assertEqual(layer.weight_offset.data.shape, (128,))
