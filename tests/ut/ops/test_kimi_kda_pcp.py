@@ -284,6 +284,7 @@ def test_pcp_causal_order_decode_sharding_and_padding(
     local_mapping = context.padded_gather_idx.chunk(2)[rank]
     context = replace(context, local_token_indices=local_mapping[local_input[:, 0] >= 0])
     group = SimpleNamespace(
+        world_size=2,
         rank_in_group=rank,
         all_gather=Mock(return_value=gathered),
         all_reduce=Mock(side_effect=lambda rows: rows),

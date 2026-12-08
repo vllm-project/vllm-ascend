@@ -32,7 +32,8 @@ def _head_parallel_rank(tp_group, pcp_group) -> int:
 
 def load_head_shard(param, loaded_weight, rank: int, *, dim: int = 0) -> None:
     shard_size = param.size(dim)
-    default_weight_loader(param, loaded_weight.narrow(dim, rank * shard_size, shard_size))
+    shard = loaded_weight.narrow(dim, rank * shard_size, shard_size)
+    default_weight_loader(param, shard.view_as(param))
 
 
 def get_head_sharded_state_shape(vllm_config, upstream_get_shape):
@@ -217,13 +218,9 @@ class HeadParallelRowLinear(RowParallelLinear):
             torch.ops.vllm.recurrent_pcp_reduce_output(output, local_output, reduce_tp, self.pcp_output_layer_name)
             output = local_output
         else:
-            if self.pcp_group is not None and self.pcp_group.world_size > 1:
-                output = reduce_recurrent_pcp_projection(output, self.pcp_group, pcp_output_indices)
-            if reduce_tp:
-                if self.pcp_group is None and pcp_output_indices is not None:
-                    output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-                else:
-                    output = self.tp_group.all_reduce(output)
+            output = reduce_recurrent_pcp_projection(
+                output, self.pcp_group, pcp_output_indices, tp_group=self.tp_group if reduce_tp else None
+            )
         if not self.return_bias:
             return output
         return output, self.bias if self.skip_bias_add else None

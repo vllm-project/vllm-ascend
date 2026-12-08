@@ -286,11 +286,20 @@ def pcp_gather_tokens_fake(hidden_states: torch.Tensor, pcp_size: int, layer_nam
 
 
 def reduce_recurrent_pcp_projection(
-    partial: torch.Tensor, pcp_group, output_indices: torch.Tensor | None
+    partial: torch.Tensor, pcp_group, output_indices: torch.Tensor | None, *, tp_group=None
 ) -> torch.Tensor:
-    if output_indices is not None:
-        return pcp_group.reduce_scatter(partial[output_indices], dim=0)
-    return pcp_group.all_reduce(partial)
+    """Combine the head contributions, then reduce over TP if the decoder has not deferred it."""
+    if pcp_group is not None and pcp_group.world_size > 1:
+        if output_indices is None:
+            partial = pcp_group.all_reduce(partial)
+        else:
+            partial = pcp_group.reduce_scatter(partial[output_indices], dim=0)
+    if tp_group is not None:
+        if pcp_group is None and output_indices is not None:
+            # An explicit projection group can own the packed reduction.
+            return tp_group.reduce_scatter(partial[output_indices], dim=0)
+        return tp_group.all_reduce(partial)
+    return partial
 
 
 def finish_recurrent_pcp_projection(
@@ -324,9 +333,9 @@ def recurrent_pcp_reduce_output(partial: torch.Tensor, output: torch.Tensor, red
     """Reduce head partials and write the current rank's padded token rows."""
     metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
     indices = getattr(metadata, "pcp_output_indices", None)
-    reduced = reduce_recurrent_pcp_projection(partial, get_pcp_group(), indices)
-    if reduce_tp:
-        reduced = get_tp_group().all_reduce(reduced)
+    reduced = reduce_recurrent_pcp_projection(
+        partial, get_pcp_group(), indices, tp_group=get_tp_group() if reduce_tp else None
+    )
     finish_recurrent_pcp_projection(
         reduced,
         metadata,

@@ -321,18 +321,24 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
             pcp_group=SimpleNamespace(world_size=pcp),
         )
 
+    head_rank = tp * pcp - 1
     monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: tp * pcp)
-    monkeypatch.setattr(head_parallel, "get_head_parallel_rank", lambda: 0)
+    monkeypatch.setattr(head_parallel, "get_head_parallel_rank", lambda: head_rank)
     for name in ("HeadParallelColumnLinear", "HeadParallelMergedColumnLinear", "HeadParallelRowLinear"):
         monkeypatch.setattr(head_parallel, name, projection)
     monkeypatch.setattr(mamba_mixer2, "mamba_v2_sharded_weight_loader", lambda *args: Mock())
     monkeypatch.setattr(gdn, "initialize_packed_conv_weight", Mock())
     monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
-    monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
+    monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=pcp - 1))
     with registry.activate():
         assert len(registry) == 0
         gdn.shard_gdn_heads_over_pcp(model, parallel)
         assert len(registry) == 0
+    checkpoint = torch.arange(model.num_v_heads, dtype=torch.float32)
+    for param, weight in ((model.dt_bias, checkpoint), (model.A_log, checkpoint[:, None])):
+        param.weight_loader(param, weight)
+        torch.testing.assert_close(param, checkpoint.chunk(tp * pcp)[head_rank])
+
     # KV-cache initialization constructs the PCP builder after model loading.
     with registry.activate():
         build_metadata(worker.vllm_config, ["0"], builders.AscendGDNPCPMetadataBuilder)
