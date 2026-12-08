@@ -351,9 +351,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 layer.cann_mega_moe_w13_weight_list = list(layer.w13_weight.data.unbind(dim=0))
                 layer.cann_mega_moe_w2_weight_list = list(layer.w2_weight.data.unbind(dim=0))
             else:
-                layer.cann_mega_moe_w13_weight_list = [
-                    weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)
-                ]
+                layer.cann_mega_moe_w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
                 layer.cann_mega_moe_w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
 
             layer.cann_mega_moe_w13_weight_scale_list = [
