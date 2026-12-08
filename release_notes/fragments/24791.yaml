@@ -1,8 +1,0 @@
-pr: 24791
-entries:
-  - category: bugfix
-    text: >-
-      AscendStore KV pooling restores transfer clients and buffer registrations
-      on all participating workers during HBM and non-HBM retry recovery.
-      Requests preempted and rescheduled in the same scheduler step retain
-      their new KV allocation and loading state, avoiding recompute failures.

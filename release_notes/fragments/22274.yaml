@@ -3,7 +3,7 @@ entries:
   - category: feature
     text: >-
       Ascend fault-tolerant retry can recover supported KV-cache HBM UCE faults
-      with KV pooling disabled, in eager mode or with V2 target-model ACL graphs. HBM retry requires abort=true;
+      with or without AscendStore KV pooling, in eager mode or with V2 target-model ACL graphs. HBM retry requires abort=true;
       affected DPs release cancelled-batch blocks and discard cached prefixes.
       Non-KV faults require an engine restart. Workers report faults before
       device reset, which waits for a coordinated recovery command.
@@ -21,3 +21,9 @@ entries:
       Draft and encoder graph recovery is not supported. Failed graph recovery
       requires an engine restart. Non-HBM retry and scale-down do not trigger
       this MC2 rebuilding or graph recapture.
+  - category: bugfix
+    text: >-
+      AscendStore KV pooling restores transfer clients and buffer registrations
+      on all participating workers during HBM and non-HBM retry recovery.
+      Requests preempted and rescheduled in the same scheduler step retain
+      their new KV allocation and loading state, avoiding recompute failures.
