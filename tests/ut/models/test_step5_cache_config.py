@@ -379,11 +379,10 @@ def test_step5_builder_characterization() -> None:
         is_layer_compact=True, is_block_compact=True, is_block_outermost=False
     )
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.utils import vllm_version_is
 
     specs = _step5_kv_cache_spec()
     builder = AscendKVCacheConfigBuilder()
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    inputs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(vllm_config, inputs)
     plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=3)
 
