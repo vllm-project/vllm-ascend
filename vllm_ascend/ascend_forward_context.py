@@ -219,6 +219,12 @@ def use_cann_megamoe_for_batch(
         # decode-size bound. The forward path always passes an explicit value.
         if num_tokens is None or int(num_tokens) <= 0:
             return False
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        if not getattr(scheduler_config, "max_num_seqs", None):
+            # Partial config (unit tests, pre-init): the decode bound cannot be
+            # derived, so keep the historical all-batch behaviour instead of
+            # guessing prefill from an unknown budget.
+            return True
         is_decode_batch = int(num_tokens) <= _mega_moe_decode_token_bound(vllm_config)
     if not is_decode_batch:
         logger.info_once("MegaMoe decode-only: prefill batches use the non-fused MC2/ALLGATHER path.")
