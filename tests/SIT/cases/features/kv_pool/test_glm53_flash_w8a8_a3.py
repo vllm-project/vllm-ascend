@@ -299,5 +299,7 @@ def test_glm53_flash_pd_mooncake_128k() -> None:
         perf_prompt_tokens=GLM53_PERF_PROMPT_TOKENS,
         perf_shared_tokens=GLM53_PERF_SHARED_TOKENS,
         perf_seed_block_tokens=GLM53_PERF_SEED_BLOCK_TOKENS,
+        # Trim the highest and lowest per-wave throughput before averaging.
+        trim_perf_waves=True,
     )
     run_pool_ab_case(config, case)

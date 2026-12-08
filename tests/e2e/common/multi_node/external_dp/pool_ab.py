@@ -122,6 +122,9 @@ class PoolABCase:
     perf_seed_block_tokens: int = 0
     token_identity: bool = False
     acceptance_ratio: float | None = None
+    # Drop the highest and lowest per-wave throughput before averaging; the
+    # default keeps the aggregate of the last five waves.
+    trim_perf_waves: bool = False
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -639,4 +642,5 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             perf_shared_tokens=case.perf_shared_tokens,
             perf_seed_block_tokens=case.perf_seed_block_tokens,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
+            trim_perf_waves=case.trim_perf_waves,
         )
