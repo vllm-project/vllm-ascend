@@ -1805,7 +1805,7 @@ def test_swa_reachable_block_mask_sparse_with_lcm_alignment() -> None:
 
     mask = SlidingWindowManager.reachable_block_mask(
         start_block=0,
-        end_block=256,  # 256 × 32 = 8192 tokens (2 × alignment_tokens)
+        end_block=256,  # 256 Ã— 32 = 8192 tokens (2 Ã— alignment_tokens)
         alignment_tokens=alignment_tokens,
         **cache_lookup_params(spec),
         **({"use_eagle": False} if vllm_version_is("0.34.0") else {}),
@@ -1817,7 +1817,7 @@ def test_swa_reachable_block_mask_sparse_with_lcm_alignment() -> None:
 
     true_blocks = sum(mask)
 
-    # need = cdiv(window−1, block_size) = cdiv(127, 32) = 4
+    # need = cdiv(windowâˆ’1, block_size) = cdiv(127, 32) = 4
     # per_segment = alignment_tokens // block_size = 4096 // 32 = 128
     # Each 128-block segment caches the last 4 blocks (= 0 % sparse padding).
     total_blocks = len(mask)
@@ -1832,31 +1832,22 @@ def test_swa_reachable_block_mask_sparse_with_lcm_alignment() -> None:
 def test_native_replicated_draft_owns_separate_group_and_block_span(dcp):
     specs = _make_kimi_k3_dspark_kv_cache_specs(draft_replication_size=2)
     assert _get_kimi_k3_dspark_mixed_kv_cache_groups(specs) is None
-    layers = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    layers = make_layer_cache_configs(specs)
     groups = planning._get_kv_cache_groups_uniform_page_size(layers)
-    if vllm_version_is("0.34.0"):
-        assert any(not g.kv_cache_spec.dcp_sharded and isinstance(g.kv_cache_spec, FullAttentionSpec) for g in groups)
-    else:
-        assert any(
-            not g.dcp_sharded
-            and g.manager_cls is FullAttentionManager
-            and all(isinstance(spec, FullAttentionSpec) for spec in g.distinct_specs)
-            for g in groups
-        )
+    assert any(
+        not g.dcp_sharded
+        and g.manager_cls is FullAttentionManager
+        and all(isinstance(spec, FullAttentionSpec) for spec in g.distinct_specs)
+        for g in groups
+    )
     config = _make_vllm_config(enable_prefix_caching=True, dcp=dcp, block_size=384)
     cache = KVCacheConfig(num_blocks=100, kv_cache_tensors=[], kv_cache_groups=groups)
     scheduler, hashed = resolve_kv_cache_block_sizes(cache, config)
     assert scheduler == 384 * dcp
     assert hashed == 384
-    if vllm_version_is("0.34.0"):
-        coordinator = _make_coordinator_for_effective_block_size(dcp_world_size=dcp, enable_caching=True)
-        for group in groups:
-            spec = group.kv_cache_spec
-            assert coordinator._get_effective_block_size(spec) == spec.block_size * (dcp if spec.dcp_sharded else 1)
-    else:
-        for group in groups:
-            expected = group.block_size * (dcp if group.dcp_sharded else 1)
-            assert _native_manager(group, dcp, scheduler).block_size == expected
+    for group in groups:
+        expected = group.block_size * (dcp if group.dcp_sharded else 1)
+        assert _native_manager(group, dcp, scheduler).block_size == expected
 
 
 @pytest.mark.parametrize("dcp", [1, 2, 8])
