@@ -3,6 +3,7 @@
 """V4.1 replicated-cache adapters for MRV2 PCP."""
 
 import dataclasses
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar
@@ -13,7 +14,6 @@ from vllm.forward_context import get_forward_context
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 from vllm_ascend.attention import dsa_v41 as v41
-from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
 from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPMetadataBuilder,
 )
@@ -25,8 +25,15 @@ from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Metadata,
     AscendDSAV41MetadataBuilder,
 )
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, is_pcp_enabled, uses_pcp_sharded_layout
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, get_storage_block_size
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    apply_prefill_as_decode_mask,
+    has_requests_to_run_as_prefill,
+    is_pcp_enabled,
+    uses_pcp_sharded_layout,
+)
+from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
+from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
@@ -143,7 +150,9 @@ def build_v41_pcp_c2_metadata(
     """Use upstream segment ownership; send chunk ends and each request's ring tail."""
     query_lens = batch.num_scheduled_tokens[: batch.num_reqs]
     query_start_rows = batch.query_start_loc_np[: batch.num_reqs + 1]
-    is_prefilling = batch.is_prefilling_np[: batch.num_reqs]
+    is_prefilling = apply_prefill_as_decode_mask(
+        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+    )[: batch.num_reqs]
     manager = PCPManager.__new__(PCPManager)
     manager.pcp_world_size, manager.dcp_world_size = world, 1
     manager.shard_decode_requests = decode_sharded
@@ -260,7 +269,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.use_pcp = self._pcp_world_size > 1
         self._pcp_rank = get_pcp_group().rank_in_group
-        self._is_decode_sharded = is_pcp_decode_sharding_enabled(vllm_config)
+        self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._hidden_restore_idx_buffer = torch.empty(self._max_tokens, dtype=torch.int64, device=device)
 
@@ -382,7 +391,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             slot_mapping=slots[:num_tokens].fill_(-1),
             flat_slot_mapping=self._flat_slot_mapping[:num_tokens].fill_(-1),
             compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
-            storage_block_size=get_storage_block_size(self.kv_cache_spec),
+            storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,
             cache_kind=self._cache_kind,
@@ -491,7 +500,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             raise ValueError("V4.1 PCP metadata sharing requires matching batch signatures")
         mode = shared.get("mode")
         if mode is None:
-            has_prefill = bool(pcp_context.global_batch.is_prefilling_np.any())
+            has_prefill = has_requests_to_run_as_prefill(pcp_context.global_batch)
             mode = (has_prefill, has_prefill or self._is_decode_sharded)
             shared["mode"] = mode
         has_prefill, needs_global_metadata = mode
@@ -644,20 +653,62 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
     supports_pcp: ClassVar[bool] = True
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
-        if not isinstance(metadata.swa, AscendDSAV41PCPMetadata):
+        swa = metadata.swa
+        if not isinstance(swa, AscendDSAV41PCPMetadata):
             return super()._prepare_inputs_and_caches(attn, hidden_states, metadata, metadata_by_prefix)
         projector = attn.dsa_attn.dsa_attn.impl
         global_metadata = self._global_layer_metadata(metadata_by_prefix)
-        prepared = self._preprocess(attn, hidden_states, metadata, global_metadata)
+        start_swa_cache_write = None
+        if (
+            global_metadata.swa.num_prefills
+            and self.multistream_dsv4_dsa_overlap
+            and getattr(attn, "packed_cache_ops", None) is None
+        ):
+
+            def start_write(kv: torch.Tensor) -> Callable[[], None]:
+                restore_rows = self._start_swa_rows_gather(kv, swa)
+
+                def finish():
+                    AscendDSAV41Impl._write_swa_cache(attn, global_metadata.swa, restore_rows())
+
+                return finish
+
+            start_swa_cache_write = start_write
+        prepared = self._preprocess(
+            attn, hidden_states, metadata, global_metadata, start_swa_cache_write=start_swa_cache_write
+        )
         projector._parallel_o_proj.all_gather_weights()
         return prepared
 
     @staticmethod
-    def _gather_cache_rows(rows, metadata):
+    def _pack_cache_rows(rows, metadata):
         padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
         padded[: rows.shape[0]].copy_(rows)
+        return padded
+
+    @classmethod
+    def _gather_cache_rows(cls, rows, metadata):
+        padded = cls._pack_cache_rows(rows, metadata)
         gathered = get_pcp_group().all_gather(padded, dim=0)
         return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
+
+    @classmethod
+    def _start_swa_rows_gather(cls, rows, metadata) -> Callable[[], torch.Tensor]:
+        if rows.shape[0] == metadata.local_num_tokens_after_padding:
+            send = rows.contiguous()
+        else:
+            send = cls._pack_cache_rows(rows, metadata)
+        gathered, work = all_gather_async(send, get_pcp_group())
+
+        def finish():
+            # Keep the send alive and register the consumer of an aux-stream allocation.
+            _ = send
+            if work is not None:
+                work.wait()
+            gathered.record_stream(torch.npu.current_stream())
+            return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
+
+        return finish
 
     def _compress_local_c2(self, attn, hidden_states, local_metadata, global_metadata):
         """Pool each local chunk with its predecessor, then update the persistent request rings."""

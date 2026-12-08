@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Checkpoint-facing name and shape conversions."""
+"""Checkpoint-name conversion and metadata missing from HF meta models."""
+
+from typing import Any
 
 import regex as re
+import torch
 
 _DSV4_SELF_ATTN_RENAMES = (
     # Descriptive HF names -> the compact names the checkpoint/loader expect.
@@ -78,6 +81,132 @@ def deepseek_v4_checkpoint_name(name: str) -> str:
         if name.endswith(old):
             return name[: -len(old)] + new
     return name
+
+
+def qwen3_draft_parameters(config, parameters):
+    """Adapt a meta Qwen3 schema to upstream's EAGLE3/DFlash loaders.
+
+    These loaders prepend ``model.`` themselves. Embedding and output weights
+    are omitted intentionally: the proposer shares the target's copies.
+    """
+    architecture = config.architectures[0]
+    eagle = architecture == "Eagle3Qwen3ForCausalLM"
+    result = []
+    for name, shape, dtype in parameters:
+        if name in ("model.embed_tokens.weight", "lm_head.weight"):
+            continue
+        name = name.removeprefix("model.")
+        if (
+            eagle
+            and name.startswith("layers.0.self_attn.")
+            and name.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight"))
+        ):
+            shape = (shape[0], 2 * shape[1])
+        result.append((name, shape, dtype))
+    hidden = config.hidden_size
+    result.append(("fc.weight", (hidden, 3 * hidden), torch.bfloat16))
+    if eagle:
+        result.extend(
+            (f"layers.{i}.hidden_norm.weight", (hidden,), torch.bfloat16) for i in range(config.num_hidden_layers)
+        )
+    else:
+        result.append(("hidden_norm.weight", (hidden,), torch.bfloat16))
+    return result
+
+
+def deepseek_v4_draft_parameters(config, parameters, *, method: str):
+    """Convert a V4 decoder and append method-specific ``mtp.0.*`` parameters."""
+    result = []
+    for name, shape, dtype in parameters:
+        name = name.removeprefix("model.")
+        if not name.startswith("layers.0."):
+            continue
+        name = "mtp.0." + name.removeprefix("layers.0.")
+        name = name.replace(".self_attn.", ".attn.").replace(".mlp.", ".ffn.")
+        name = name.replace(".input_layernorm.", ".attn_norm.").replace(".post_attention_layernorm.", ".ffn_norm.")
+        result.append((name, shape, dtype))
+    hidden, hc = config.hidden_size, config.hc_mult
+    result.extend(
+        [
+            ("mtp.0.norm.weight", (hidden,), torch.bfloat16),
+            ("mtp.0.hc_head_fn", (hc, hc * hidden), torch.float32),
+            ("mtp.0.hc_head_base", (hc,), torch.float32),
+            ("mtp.0.hc_head_scale", (1,), torch.float32),
+        ]
+    )
+    if method == "mtp":
+        result.extend(
+            [
+                ("mtp.0.e_proj.weight", (hidden, hidden), torch.bfloat16),
+                ("mtp.0.h_proj.weight", (hidden, hidden), torch.bfloat16),
+                ("mtp.0.enorm.weight", (hidden,), torch.bfloat16),
+                ("mtp.0.hnorm.weight", (hidden,), torch.bfloat16),
+            ]
+        )
+    elif method == "dspark":
+        rank = config.dspark_markov_rank
+        result.extend(
+            [
+                ("mtp.0.main_proj.weight", (hidden, hidden * len(config.dspark_target_layer_ids)), torch.bfloat16),
+                ("mtp.0.main_norm.weight", (hidden,), torch.bfloat16),
+                ("mtp.0.markov_head.markov_w1.weight", (config.vocab_size, rank), torch.bfloat16),
+                ("mtp.0.markov_head.markov_w2.weight", (config.vocab_size, rank), torch.bfloat16),
+                ("mtp.0.confidence_head.proj.weight", (1, hidden + rank), torch.float32),
+            ]
+        )
+    else:
+        raise ValueError(f"Unsupported DeepSeek V4 draft method: {method}")
+    return result
+
+
+def deepseek_v4_vision_params(config: Any) -> list[tuple[str, tuple[int, ...], torch.dtype]]:
+    """Describe vision and router parameters absent from the HF text meta model.
+
+    The shared weight source enumerates the text backbone, expands expert
+    shards and applies ``deepseek_v4_checkpoint_name``. This adapter adds only
+    missing checkpoint entries; it does not allocate or generate weights.
+
+    Shapes follow the vision checkpoint: fused ViT gate/up projections,
+    downsampled aligner input and four image-marker vectors. Vision-only router
+    biases remain FP32; vision and marker payloads use BF16, including markers whose
+    served parameters are FP32 and are cast by the loader on copy.
+    """
+    dim = int(config.vision_dim)
+    inter = int(config.vision_inter_dim)
+    patch = int(config.vision_patch_size)
+    ratio = int(config.vision_downsample_ratio)
+    hidden = int(config.hidden_size)
+    params: list[tuple[str, tuple[int, ...], torch.dtype]] = [
+        ("vision.patch_embed.proj.weight", (dim, 3 * patch * patch), torch.bfloat16),
+        ("vision.patch_embed.proj.bias", (dim,), torch.bfloat16),
+        ("vision.norm.weight", (dim,), torch.bfloat16),
+    ]
+    for layer in range(int(config.vision_n_layers)):
+        prefix = f"vision.blocks.{layer}"
+        params += [
+            (f"{prefix}.norm1.weight", (dim,), torch.bfloat16),
+            (f"{prefix}.attn.wqkv.weight", (3 * dim, dim), torch.bfloat16),
+            (f"{prefix}.attn.wqkv.bias", (3 * dim,), torch.bfloat16),
+            (f"{prefix}.attn.wo.weight", (dim, dim), torch.bfloat16),
+            (f"{prefix}.attn.wo.bias", (dim,), torch.bfloat16),
+            (f"{prefix}.norm2.weight", (dim,), torch.bfloat16),
+            (f"{prefix}.mlp.w1.weight", (2 * inter, dim), torch.bfloat16),
+            (f"{prefix}.mlp.w2.weight", (dim, inter), torch.bfloat16),
+        ]
+    params += [
+        ("aligner.w1.weight", (hidden, dim * ratio * ratio), torch.bfloat16),
+        ("aligner.w1.bias", (hidden,), torch.bfloat16),
+        ("aligner.w2.weight", (hidden, hidden), torch.bfloat16),
+        ("aligner.w2.bias", (hidden,), torch.bfloat16),
+    ]
+    params += [(name, (hidden,), torch.bfloat16) for name in ("image_start", "image_end", "image_newline", "image_pad")]
+    # HF's text meta model omits the vision-only router bias. Its persistent
+    # e_score_correction_bias buffer is already enumerated by the shared source.
+    expert_shape = (int(config.n_routed_experts),)
+    for layer in range(int(config.num_hidden_layers)):
+        prefix = f"model.layers.{layer}.mlp.gate"
+        params.append((f"{prefix}.bias_vl", expert_shape, torch.float32))
+    return params
 
 
 def minimax_m3_checkpoint_name(name: str) -> str:

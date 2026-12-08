@@ -43,7 +43,16 @@ def _validate_rope_positions(
 
 
 @triton.jit(
-    do_not_specialize=["num_tokens", "front_core_num", "num_tokens_each_front_core", "num_tokens_each_tail_core"]
+    do_not_specialize=[
+        "num_tokens",
+        "front_core_num",
+        "num_tokens_each_front_core",
+        "num_tokens_each_tail_core",
+        "position_stride_axis",
+        "position_stride_token",
+        "cache_stride",
+        "cache_rows",
+    ]
 )
 def split_qkv_rmsnorm_mrope_kernel(
     in_qkv_ptr: torch.Tensor,
@@ -60,27 +69,27 @@ def split_qkv_rmsnorm_mrope_kernel(
     front_core_num,
     num_tokens_each_front_core,
     num_tokens_each_tail_core,
-    num_q_heads: tl.constexpr,
-    num_kv_heads: tl.constexpr,
-    head_size: tl.constexpr,
-    q_size: tl.constexpr,
-    kv_size: tl.constexpr,
-    eps: tl.constexpr,
+    NUM_Q_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    Q_SIZE: tl.constexpr,
+    KV_SIZE: tl.constexpr,
+    EPS: tl.constexpr,
     mrope_section_t,
     mrope_section_h,
     mrope_section_w,
-    has_bias: tl.constexpr,
-    is_interleaved: tl.constexpr,
-    rope_dim: tl.constexpr,
-    half_rope_dim: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    IS_INTERLEAVED: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    HALF_ROPE_DIM: tl.constexpr,
     IS_PARTIAL_ROPE: tl.constexpr,
-    gate_size: tl.constexpr,
-    positions_ptr=None,
-    POSITION_STRIDE_AXIS: tl.constexpr = 0,
-    POSITION_STRIDE_TOKEN: tl.constexpr = 0,
-    CACHE_STRIDE: tl.constexpr = 0,
-    CACHE_ROWS: tl.constexpr = 0,
-    GATHER_CACHE: tl.constexpr = False,
+    GATE_SIZE: tl.constexpr,
+    positions_ptr,
+    position_stride_axis,
+    position_stride_token,
+    cache_stride,
+    cache_rows,
+    GATHER_CACHE: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
 
@@ -94,53 +103,53 @@ def split_qkv_rmsnorm_mrope_kernel(
             num_tokens_each_front_core * front_core_num + (block_idx - front_core_num) * num_tokens_each_tail_core
         )
 
-    q_rmsnorm_weight = tl.load(q_weight_ptr + tl.arange(0, head_size))
-    k_rmsnorm_weight = tl.load(k_weight_ptr + tl.arange(0, head_size))
+    q_rmsnorm_weight = tl.load(q_weight_ptr + tl.arange(0, HEAD_SIZE))
+    k_rmsnorm_weight = tl.load(k_weight_ptr + tl.arange(0, HEAD_SIZE))
 
     if GATHER_CACHE:
         # Match (1 + weight) in the parameter dtype, including BF16 rounding.
         q_rmsnorm_weight = (q_rmsnorm_weight.to(tl.float32) + 1.0).to(q_rmsnorm_weight.dtype)
         k_rmsnorm_weight = (k_rmsnorm_weight.to(tl.float32) + 1.0).to(k_rmsnorm_weight.dtype)
 
-    if has_bias:
-        q_bias = tl.load(q_bias_ptr + tl.arange(0, head_size))
-        k_bias = tl.load(k_bias_ptr + tl.arange(0, head_size))
+    if HAS_BIAS:
+        q_bias = tl.load(q_bias_ptr + tl.arange(0, HEAD_SIZE))
+        k_bias = tl.load(k_bias_ptr + tl.arange(0, HEAD_SIZE))
 
     for index in range(loop_num):
         ## load ##
         # q
-        in_q_offset = in_qkv_ptr + (block_offset + index) * (q_size + gate_size + 2 * kv_size)
-        if gate_size > 0:
+        in_q_offset = in_qkv_ptr + (block_offset + index) * (Q_SIZE + GATE_SIZE + 2 * KV_SIZE)
+        if GATE_SIZE > 0:
             in_q_gate_tensor = (
-                tl.load(in_q_offset + tl.arange(0, q_size + gate_size))
+                tl.load(in_q_offset + tl.arange(0, Q_SIZE + GATE_SIZE))
                 .to(tl.float32)
-                .reshape(num_q_heads, head_size * 2)
+                .reshape(NUM_Q_HEADS, HEAD_SIZE * 2)
             )
             in_q_tensor = extract_slice(
                 in_q_gate_tensor,
                 offsets=(0, 0),
-                sizes=(num_q_heads, head_size),
+                sizes=(NUM_Q_HEADS, HEAD_SIZE),
                 strides=(1, 1),
             )
             in_gate_tensor = extract_slice(
                 in_q_gate_tensor,
-                offsets=(0, head_size),
-                sizes=(num_q_heads, head_size),
+                offsets=(0, HEAD_SIZE),
+                sizes=(NUM_Q_HEADS, HEAD_SIZE),
                 strides=(1, 1),
-            ).reshape(q_size)
+            ).reshape(Q_SIZE)
         else:
-            in_q_tensor = tl.load(in_q_offset + tl.arange(0, q_size)).to(tl.float32).reshape(num_q_heads, head_size)
+            in_q_tensor = tl.load(in_q_offset + tl.arange(0, Q_SIZE)).to(tl.float32).reshape(NUM_Q_HEADS, HEAD_SIZE)
 
         # k
-        in_k_offset = in_q_offset + q_size + gate_size
-        in_k_tensor = tl.load(in_k_offset + tl.arange(0, kv_size)).to(tl.float32).reshape(num_kv_heads, head_size)
+        in_k_offset = in_q_offset + Q_SIZE + GATE_SIZE
+        in_k_tensor = tl.load(in_k_offset + tl.arange(0, KV_SIZE)).to(tl.float32).reshape(NUM_KV_HEADS, HEAD_SIZE)
         # v
-        in_v_offset = in_k_offset + kv_size
-        in_v_tensor = tl.load(in_v_offset + tl.arange(0, kv_size))
+        in_v_offset = in_k_offset + KV_SIZE
+        in_v_tensor = tl.load(in_v_offset + tl.arange(0, KV_SIZE))
 
         # cos, sin
-        cos_offsets = tl.arange(0, half_rope_dim)
-        if is_interleaved:
+        cos_offsets = tl.arange(0, HALF_ROPE_DIM)
+        if IS_INTERLEAVED:
             h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
             w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
             t_mask = ~(h_mask | w_mask)
@@ -152,20 +161,20 @@ def split_qkv_rmsnorm_mrope_kernel(
             )
 
         if GATHER_CACHE:
-            position_row = positions_ptr + (block_offset + index) * POSITION_STRIDE_TOKEN
-            t_pos = tl.minimum(tl.maximum(tl.load(position_row), 0), CACHE_ROWS - 1)
-            h_pos = tl.minimum(tl.maximum(tl.load(position_row + POSITION_STRIDE_AXIS), 0), CACHE_ROWS - 1)
-            w_pos = tl.minimum(tl.maximum(tl.load(position_row + 2 * POSITION_STRIDE_AXIS), 0), CACHE_ROWS - 1)
-            t_cos_offset = cos_sin_ptr + t_pos.to(tl.int64) * CACHE_STRIDE
-            h_cos_offset = cos_sin_ptr + h_pos.to(tl.int64) * CACHE_STRIDE
-            w_cos_offset = cos_sin_ptr + w_pos.to(tl.int64) * CACHE_STRIDE
+            position_row = positions_ptr + (block_offset + index) * position_stride_token
+            t_pos = tl.minimum(tl.maximum(tl.load(position_row), 0), cache_rows - 1)
+            h_pos = tl.minimum(tl.maximum(tl.load(position_row + position_stride_axis), 0), cache_rows - 1)
+            w_pos = tl.minimum(tl.maximum(tl.load(position_row + 2 * position_stride_axis), 0), cache_rows - 1)
+            t_cos_offset = cos_sin_ptr + t_pos.to(tl.int64) * cache_stride
+            h_cos_offset = cos_sin_ptr + h_pos.to(tl.int64) * cache_stride
+            w_cos_offset = cos_sin_ptr + w_pos.to(tl.int64) * cache_stride
         else:
-            t_cos_offset = cos_sin_ptr + (block_offset + index) * rope_dim
-            h_cos_offset = t_cos_offset + num_tokens * rope_dim
-            w_cos_offset = h_cos_offset + num_tokens * rope_dim
-        t_sin_offset = t_cos_offset + half_rope_dim
-        h_sin_offset = h_cos_offset + half_rope_dim
-        w_sin_offset = w_cos_offset + half_rope_dim
+            t_cos_offset = cos_sin_ptr + (block_offset + index) * ROPE_DIM
+            h_cos_offset = t_cos_offset + num_tokens * ROPE_DIM
+            w_cos_offset = h_cos_offset + num_tokens * ROPE_DIM
+        t_sin_offset = t_cos_offset + HALF_ROPE_DIM
+        h_sin_offset = h_cos_offset + HALF_ROPE_DIM
+        w_sin_offset = w_cos_offset + HALF_ROPE_DIM
 
         t_cos_tensor = tl.load(t_cos_offset + cos_offsets, mask=t_mask, other=0)
         h_cos_tensor = tl.load(h_cos_offset + cos_offsets, mask=h_mask, other=0)
@@ -174,64 +183,64 @@ def split_qkv_rmsnorm_mrope_kernel(
         h_sin_tensor = tl.load(h_sin_offset + cos_offsets, mask=h_mask, other=0)
         w_sin_tensor = tl.load(w_sin_offset + cos_offsets, mask=w_mask, other=0)
 
-        cos_tensor = (t_cos_tensor + h_cos_tensor + w_cos_tensor).to(tl.float32).reshape(1, half_rope_dim)
-        cos_tensor = tl.broadcast_to(cos_tensor, (2, half_rope_dim)).reshape(1, rope_dim)
+        cos_tensor = (t_cos_tensor + h_cos_tensor + w_cos_tensor).to(tl.float32).reshape(1, HALF_ROPE_DIM)
+        cos_tensor = tl.broadcast_to(cos_tensor, (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
 
-        sin_tensor = (t_sin_tensor + h_sin_tensor + w_sin_tensor).to(tl.float32).reshape(1, half_rope_dim)
-        sin_tensor = tl.broadcast_to(sin_tensor, (2, half_rope_dim)).reshape(1, rope_dim)
+        sin_tensor = (t_sin_tensor + h_sin_tensor + w_sin_tensor).to(tl.float32).reshape(1, HALF_ROPE_DIM)
+        sin_tensor = tl.broadcast_to(sin_tensor, (2, HALF_ROPE_DIM)).reshape(1, ROPE_DIM)
 
         ## compute ##
         # q-rmsnorm
         squares = in_q_tensor * in_q_tensor
-        variances = tl.sum(squares, axis=1) / head_size
-        reciprocal_std = (1 / tl.sqrt(variances + eps)).reshape(num_q_heads, 1)
+        variances = tl.sum(squares, axis=1) / HEAD_SIZE
+        reciprocal_std = (1 / tl.sqrt(variances + EPS)).reshape(NUM_Q_HEADS, 1)
         q_normalized = in_q_tensor * reciprocal_std
         q_normalized = q_normalized * q_rmsnorm_weight
-        if has_bias:
+        if HAS_BIAS:
             q_normalized = q_normalized + q_bias
 
         # k-rmsnorm
         squares = in_k_tensor * in_k_tensor
-        variances = tl.sum(squares, axis=1) / head_size
-        reciprocal_std = (1 / tl.sqrt(variances + eps)).reshape(num_kv_heads, 1)
+        variances = tl.sum(squares, axis=1) / HEAD_SIZE
+        reciprocal_std = (1 / tl.sqrt(variances + EPS)).reshape(NUM_KV_HEADS, 1)
         k_normalized = in_k_tensor * reciprocal_std
         k_normalized = k_normalized * k_rmsnorm_weight
-        if has_bias:
+        if HAS_BIAS:
             k_normalized = k_normalized + k_bias
 
         # q-mrope
         x1 = extract_slice(
             q_normalized,
             offsets=(0, 0),
-            sizes=(num_q_heads, half_rope_dim),
+            sizes=(NUM_Q_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         x2 = extract_slice(
             q_normalized,
-            offsets=(0, half_rope_dim),
-            sizes=(num_q_heads, half_rope_dim),
+            offsets=(0, HALF_ROPE_DIM),
+            sizes=(NUM_Q_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
-        cat_x = tl.zeros((num_q_heads, rope_dim), dtype=tl.float32)
+        cat_x = tl.zeros((NUM_Q_HEADS, ROPE_DIM), dtype=tl.float32)
         cat_x = insert_slice(
             cat_x,
             -x2,
             offsets=(0, 0),
-            sizes=(num_q_heads, half_rope_dim),
+            sizes=(NUM_Q_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         cat_x = insert_slice(
             cat_x,
             x1,
-            offsets=(0, half_rope_dim),
-            sizes=(num_q_heads, half_rope_dim),
+            offsets=(0, HALF_ROPE_DIM),
+            sizes=(NUM_Q_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         if IS_PARTIAL_ROPE:
             orig_qk = extract_slice(
                 q_normalized,
                 offsets=(0, 0),
-                sizes=(num_q_heads, rope_dim),
+                sizes=(NUM_Q_HEADS, ROPE_DIM),
                 strides=(1, 1),
             )
         else:
@@ -242,35 +251,35 @@ def split_qkv_rmsnorm_mrope_kernel(
         y1 = extract_slice(
             k_normalized,
             offsets=(0, 0),
-            sizes=(num_kv_heads, half_rope_dim),
+            sizes=(NUM_KV_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         y2 = extract_slice(
             k_normalized,
-            offsets=(0, half_rope_dim),
-            sizes=(num_kv_heads, half_rope_dim),
+            offsets=(0, HALF_ROPE_DIM),
+            sizes=(NUM_KV_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
-        cat_y = tl.zeros((num_kv_heads, rope_dim), dtype=tl.float32)
+        cat_y = tl.zeros((NUM_KV_HEADS, ROPE_DIM), dtype=tl.float32)
         cat_y = insert_slice(
             cat_y,
             -y2,
             offsets=(0, 0),
-            sizes=(num_kv_heads, half_rope_dim),
+            sizes=(NUM_KV_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         cat_y = insert_slice(
             cat_y,
             y1,
-            offsets=(0, half_rope_dim),
-            sizes=(num_kv_heads, half_rope_dim),
+            offsets=(0, HALF_ROPE_DIM),
+            sizes=(NUM_KV_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         if IS_PARTIAL_ROPE:
             orig_qk = extract_slice(
                 k_normalized,
                 offsets=(0, 0),
-                sizes=(num_kv_heads, rope_dim),
+                sizes=(NUM_KV_HEADS, ROPE_DIM),
                 strides=(1, 1),
             )
         else:
@@ -282,14 +291,14 @@ def split_qkv_rmsnorm_mrope_kernel(
                 q_normalized,
                 roped_q,
                 offsets=(0, 0),
-                sizes=(num_q_heads, rope_dim),
+                sizes=(NUM_Q_HEADS, ROPE_DIM),
                 strides=(1, 1),
             )
             k_normalized = insert_slice(
                 k_normalized,
                 roped_k,
                 offsets=(0, 0),
-                sizes=(num_kv_heads, rope_dim),
+                sizes=(NUM_KV_HEADS, ROPE_DIM),
                 strides=(1, 1),
             )
         else:
@@ -298,23 +307,23 @@ def split_qkv_rmsnorm_mrope_kernel(
 
         ## store ##
         # out_q
-        out_q_offset = out_q_ptr + (block_offset + index) * q_size
-        out_q_indices = tl.arange(0, q_size)
-        tl.store(out_q_offset + out_q_indices, q_normalized.reshape(q_size))
+        out_q_offset = out_q_ptr + (block_offset + index) * Q_SIZE
+        out_q_indices = tl.arange(0, Q_SIZE)
+        tl.store(out_q_offset + out_q_indices, q_normalized.reshape(Q_SIZE))
 
         # out_k
-        out_k_offset = out_k_ptr + (block_offset + index) * kv_size
-        out_k_indices = tl.arange(0, kv_size)
-        tl.store(out_k_offset + out_k_indices, k_normalized.reshape(kv_size))
+        out_k_offset = out_k_ptr + (block_offset + index) * KV_SIZE
+        out_k_indices = tl.arange(0, KV_SIZE)
+        tl.store(out_k_offset + out_k_indices, k_normalized.reshape(KV_SIZE))
 
         # out_v
-        out_v_offset = out_v_ptr + (block_offset + index) * kv_size
-        tl.store(out_v_offset + tl.arange(0, kv_size), in_v_tensor)
+        out_v_offset = out_v_ptr + (block_offset + index) * KV_SIZE
+        tl.store(out_v_offset + tl.arange(0, KV_SIZE), in_v_tensor)
 
         # out_gate
-        if gate_size > 0:
-            out_gate_offset = out_gate_ptr + (block_offset + index) * gate_size
-            tl.store(out_gate_offset + tl.arange(0, gate_size), in_gate_tensor)
+        if GATE_SIZE > 0:
+            out_gate_offset = out_gate_ptr + (block_offset + index) * GATE_SIZE
+            tl.store(out_gate_offset + tl.arange(0, GATE_SIZE), in_gate_tensor)
 
 
 def triton_split_qkv_rmsnorm_mrope(
@@ -392,6 +401,7 @@ def triton_split_qkv_rmsnorm_mrope(
 
     has_bias = q_bias is not None
 
+    gather_cache = positions is not None
     split_qkv_rmsnorm_mrope_kernel[(block_dim,)](
         qkv,
         q_weight,
@@ -423,11 +433,11 @@ def triton_split_qkv_rmsnorm_mrope(
         IS_PARTIAL_ROPE,
         gate_size,
         positions_ptr=positions,
-        POSITION_STRIDE_AXIS=positions.stride(0) if positions is not None and positions.ndim == 2 else 0,
-        POSITION_STRIDE_TOKEN=positions.stride(-1) if positions is not None else 0,
-        CACHE_STRIDE=cos_sin.stride(0),
-        CACHE_ROWS=cos_sin.shape[0],
-        GATHER_CACHE=positions is not None,
+        position_stride_axis=(positions.stride(0) if positions.ndim == 2 else 0) if gather_cache else None,
+        position_stride_token=positions.stride(-1) if gather_cache else None,
+        cache_stride=cos_sin.stride(0) if gather_cache else None,
+        cache_rows=cos_sin.shape[0] if gather_cache else None,
+        GATHER_CACHE=gather_cache,
     )
 
     return q_output, k_output, v_output, gate_output

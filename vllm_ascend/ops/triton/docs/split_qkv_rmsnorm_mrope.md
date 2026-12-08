@@ -60,6 +60,19 @@ Extends the existing shared split/norm/MRoPE operator. PR #22086 adds optional
 direct rotary lookup and in-kernel unit weight offsets, and routes eligible
 QSA model calls through it. Omitting positions preserves the legacy semantics.
 
+The wrapper uses one Triton launch entry for gathered-cache and full-cache
+inputs, containing the normalization and rotary computation. Lookup mode is
+selected by the compile-time `GATHER_CACHE` flag. Gathered-cache calls pass `None` for the
+position pointer, both position strides, cache stride and cache row count.
+These parameters are unused in that mode.
+
+Full-cache calls pass the actual position strides, cache stride and cache row
+count as runtime parameters listed in `do_not_specialize`. This includes the
+changing axis stride of contiguous `[3, T]` positions. Vector dimensions and
+other existing specialization policies are unchanged. CPU launch tests check
+the mode and metadata contract; device compilation and timing are validated
+separately.
+
 ## Test Cases
 
 New QSA-mode tests compare against legacy gathered inputs and pre-offset

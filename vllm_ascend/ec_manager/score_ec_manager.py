@@ -5,14 +5,9 @@ from typing import TYPE_CHECKING, Any
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.request import Request
 
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.33.0"):
-    from vllm.config.ec_manager_config import EncoderCacheManagerMetadata as _ScoreMetadataBase
-else:
-    # Native #63373 removed the empty MRv1 marker. This is Ascend's local
-    # policy payload; inheriting object does not add native MRv2 transport.
-    _ScoreMetadataBase = object
+# This is Ascend's local policy payload; inheriting object does not add
+# native MRv2 transport.
+_ScoreMetadataBase = object
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -462,6 +457,25 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
         if mm_hash in self.npu_cache and mm_hash not in self.npu_freeable:
             self.npu_freeable[mm_hash] = self.npu_cache[mm_hash]
             self.npu_num_freeable_slots += self.npu_cache[mm_hash].num_embeds
+
+    def try_rollback_allocations(self, request: Request, input_ids: list[int]) -> bool:
+        """Release unexecuted CPU allocations when no other request needs them."""
+        cancelled = dict.fromkeys(request.mm_features[i].identifier for i in input_ids)
+        if any(len(self.cached[mm_hash]) > 1 for mm_hash in cancelled):
+            return False
+
+        for input_id in list(self.get_cached_input_ids(request)):
+            if request.mm_features[input_id].identifier in cancelled:
+                self.free_encoder_input(request, input_id)
+        for mm_hash in cancelled:
+            # New score-cache allocations live on the CPU. Once their last
+            # reference is released, the slots are already counted as freeable.
+            self.cpu_num_free_slots += self.cpu_freeable.pop(mm_hash).num_embeds
+            del self.cpu_cache[mm_hash]
+            del self.cached[mm_hash]
+            if mm_hash not in self.cpu_freed:
+                self.cpu_freed.append(mm_hash)
+        return True
 
     def get_manager_metadata(self) -> "ScoreEncoderCacheManagerMetadata":
         promoting = self.promoting

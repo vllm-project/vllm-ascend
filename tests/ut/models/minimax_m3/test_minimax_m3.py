@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 from transformers import PretrainedConfig
-from vllm.config import CompilationMode
+from vllm.config import CompilationConfig, CompilationMode
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.minimax_m3 import (
@@ -20,11 +20,42 @@ from vllm_ascend.models.minimax_m3 import (
     _sparse_attention_layer_ids,
 )
 from vllm_ascend.models.minimax_m3.minimax_m3 import (
+    _MMRS_MAX_TOKENS,
+    _MMRS_MIN_TOKENS,
     MiniMaxM3DecoderLayer,
     MiniMaxM3MLP,
     MiniMaxM3Model,
+    MiniMaxM3SparseAttention,
     MiniMaxM3SwiGLUOAI,
 )
+
+
+def test_c8_key_scales_follow_physical_page_stride():
+    raw = torch.zeros(3, 20)
+    cache = raw.as_strided((3, 2, 4, 1), (20, 4, 1, 1), storage_offset=8)
+    slots = torch.tensor([0, -1, 5, 11])
+    scales = torch.arange(1, 9, dtype=torch.float32)
+    key = torch.zeros(4, 2, 2)
+    layer = SimpleNamespace(head_dim=2, num_kv_heads=2, int8_v_scale=torch.ones(2, 2))
+
+    def scatter(destination, indices, updates):
+        rows = indices.flatten()
+        valid = rows >= 0
+        destination[rows[valid]] = updates[valid]
+
+    with (
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.torch_npu.npu_dynamic_quant",
+            return_value=(key.to(torch.int8), scales),
+            create=True,
+        ),
+        patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", side_effect=scatter, create=True),
+    ):
+        MiniMaxM3SparseAttention._quantize_kv_int8(layer, key, key, cache, slots)
+
+    expected = torch.zeros_like(raw)
+    expected[[0, 0, 1, 1, 2, 2], [8, 12, 9, 13, 11, 15]] = scales[[0, 1, 4, 5, 6, 7]]
+    torch.testing.assert_close(raw, expected)
 
 
 class _FakeQKVProj(nn.Module):
@@ -128,10 +159,43 @@ def _make_decoder_layer(*, use_sequence_parallel: bool, is_moe: bool = True) -> 
 
 
 class TestMiniMaxM3Modeling(unittest.TestCase):
+    def test_dspark_last_stage_loads_target_embedding(self):
+        pp = SimpleNamespace(world_size=4, is_first_rank=False, is_last_rank=True)
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=PretrainedConfig(
+                    vocab_size=4, hidden_size=2, num_hidden_layers=4, rms_norm_eps=1e-6, num_local_experts=0
+                )
+            ),
+            cache_config=None,
+            compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+            quant_config=None,
+            speculative_config=SimpleNamespace(
+                method="dspark",
+                uses_target_hidden_states=True,
+                draft_model_config=SimpleNamespace(may_use_target_embed=True),
+            ),
+        )
+        module = "vllm_ascend.models.minimax_m3.minimax_m3"
+        with (
+            patch(f"{module}.get_pp_group", return_value=pp),
+            patch("vllm.distributed.parallel_state.get_pp_group", return_value=pp),
+            patch(f"{module}.make_layers", return_value=(3, 4, nn.ModuleList())),
+            patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
+            patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
+            patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
+        ):
+            model = MiniMaxM3Model(vllm_config=config)
+            weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+            assert model.load_weights([("embed_tokens.weight", weight)]) == {"embed_tokens.weight"}
+            torch.testing.assert_close(model.embed_tokens.weight, weight)
+
+    def test_mmrs_token_limits(self):
+        self.assertEqual(_MMRS_MIN_TOKENS, 256)
+        self.assertEqual(_MMRS_MAX_TOKENS, 16384)
+
     def test_pp_auxiliary_states_match_unsplit_target(self):
         from vllm.v1.worker.gpu.pp_utils import PPHandler
-
-        from vllm_ascend.utils import vllm_version_is
 
         class TargetLayer(nn.Module):
             use_sequence_parallel = False
@@ -168,10 +232,12 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                     )
                     if not group.is_last_rank:
                         incoming = PPHandler.relay_aux_hidden_states(handler, incoming, output)
-                    elif vllm_version_is("0.33.0"):
-                        return output
-                    else:
+                    elif hasattr(PPHandler, "add_upstream_aux_hidden_states"):
+                        # vLLM main merges the earlier stages' slots in the runner.
                         return PPHandler.add_upstream_aux_hidden_states(handler, incoming, output)
+                    else:
+                        # v0.34.0 already collects them through the model's forward.
+                        return output
 
         expected = run((0, 6))
         for cuts in ((0, 2, 4, 6), (0, 0, 3, 6), (0, 3, 6, 6)):
@@ -218,16 +284,13 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                         torch.testing.assert_close(state, torch.full((2, 4), 12.0 + 11 * index))
 
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_shard")
-    @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_reduce_scatter")
     def test_decoder_enters_sequence_parallel(
         self,
-        reduce_scatter: Mock,
         shard: Mock,
     ) -> None:
         layer = _make_decoder_layer(use_sequence_parallel=True)
         hidden_states = torch.arange(6, dtype=torch.float32).reshape(3, 2)
         residual = hidden_states + 10
-        reduce_scatter.side_effect = lambda value: torch.nn.functional.pad(value, (0, 0, 0, 1))[:2]
         shard.side_effect = lambda value: torch.nn.functional.pad(value, (0, 0, 0, 1))[:2]
 
         output, output_residual = layer(
@@ -236,25 +299,23 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             residual=residual,
         )
 
-        reduce_scatter.assert_called_once()
+        # The O-projection custom op owns the hidden-states ReduceScatter on
+        # every path, so the decoder only shards the residual.
         shard.assert_called_once()
         torch.testing.assert_close(shard.call_args.args[0], residual)
         self.assertEqual(layer.self_attn.input_shapes, [torch.Size([3, 2])])
-        self.assertEqual(output.shape, torch.Size([2, 2]))
+        self.assertEqual(output.shape, torch.Size([3, 2]))
         self.assertEqual(output_residual.shape, torch.Size([2, 2]))
 
-    @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_reduce_scatter")
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_all_gather")
     def test_consecutive_moe_keeps_residual_sharded(
         self,
         all_gather: Mock,
-        reduce_scatter: Mock,
     ) -> None:
         layer = _make_decoder_layer(use_sequence_parallel=True)
         hidden_states = torch.arange(4, dtype=torch.float32).reshape(2, 2)
         residual = hidden_states + 10
         all_gather.side_effect = lambda value: torch.cat((value, value + 100), dim=0)
-        reduce_scatter.side_effect = lambda value: value[:2]
 
         output, output_residual = layer(
             positions=torch.arange(3),
@@ -264,25 +325,21 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         )
 
         # Only the normalized attention input is gathered. The residual stays
-        # sharded and the attention partial output is reduce-scattered.
+        # sharded and the O-projection owns the hidden ReduceScatter.
         all_gather.assert_called_once()
-        reduce_scatter.assert_called_once()
         self.assertEqual(layer.self_attn.input_shapes, [torch.Size([3, 2])])
         torch.testing.assert_close(output_residual, residual)
-        self.assertEqual(output.shape, torch.Size([2, 2]))
+        self.assertEqual(output.shape, torch.Size([3, 2]))
 
-    @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_reduce_scatter")
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_all_gather")
     def test_dense_decoder_keeps_sequence_parallel_region(
         self,
         all_gather: Mock,
-        reduce_scatter: Mock,
     ) -> None:
         layer = _make_decoder_layer(use_sequence_parallel=True, is_moe=False)
         hidden_states = torch.arange(4, dtype=torch.float32).reshape(2, 2)
         residual = hidden_states + 10
         all_gather.side_effect = lambda value: torch.cat((value, value + 100), dim=0)
-        reduce_scatter.side_effect = lambda value: value[:2]
 
         output, output_residual = layer(
             positions=torch.arange(3),
@@ -292,9 +349,8 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         )
 
         all_gather.assert_called_once()
-        reduce_scatter.assert_called_once()
         self.assertEqual(layer.self_attn.input_shapes, [torch.Size([3, 2])])
-        self.assertEqual(output.shape, torch.Size([2, 2]))
+        self.assertEqual(output.shape, torch.Size([3, 2]))
         self.assertEqual(output_residual.shape, torch.Size([2, 2]))
 
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_reduce_scatter")

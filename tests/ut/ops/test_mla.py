@@ -11,9 +11,11 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from tests.ut.base import TestBase
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
+    AscendSFAIndexerMetadata,
 )
 from vllm_ascend.attention.sfa_v1 import PreprocessType
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
+from vllm_ascend.utils import vllm_version_is
 
 
 class TestAscendSFAIndexerBackend(TestBase):
@@ -38,9 +40,13 @@ class TestAscendSFAIndexerBackend(TestBase):
         mock_indexer.k_cache = MagicMock()
         mock_indexer.k_cache.prefix = "model.layers.0.indexer"
         mock_indexer.k_cache.head_dim = 132
-        mock_indexer.k_cache.get_kv_cache_spec.return_value = MLAAttentionSpec(
-            block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8
-        )
+        spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8)
+        if vllm_version_is("0.34.0"):
+            mock_indexer.k_cache.get_kv_cache_spec.return_value = spec
+        else:
+            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+            mock_indexer.k_cache.get_kv_cache_config.return_value = FullAttentionManager.layer_config(spec)
         return mock_indexer
 
     @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
@@ -131,6 +137,7 @@ class TestAscendSFAIndexerBackend(TestBase):
 
     def _make_forward_indexer(self):
         indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+        indexer.topk_tokens = 2048
         indexer.head_dim = 128
         indexer.n_head = 2
         indexer.qk_rope_head_dim = 64
@@ -150,8 +157,12 @@ class TestAscendSFAIndexerBackend(TestBase):
         return indexer
 
     def _make_indexer_metadata(self):
-        return SimpleNamespace(
+        return AscendSFAIndexerMetadata(
+            num_actual_tokens=2,
             slot_mapping=MagicMock(name="slot_mapping"),
+            seq_lens=torch.tensor([2], dtype=torch.int32),
+            cum_query_lens=torch.tensor([2], dtype=torch.int32),
+            block_table=torch.tensor([[0]], dtype=torch.int32),
             cache_scatter_indices=MagicMock(name="cache_scatter_indices"),
             uses_pcp_sharded_layout=False,
             num_decode_tokens=0,
@@ -178,8 +189,9 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.write_cache = MagicMock(side_effect=lambda *args, **kwargs: calls.append("write_cache"))
         expected_topk = torch.zeros(2, 2048, dtype=torch.int32)
 
-        def _select(*args):
+        def _select(*args, topk):
             calls.append("select")
+            self.assertEqual(topk, expected_topk.shape[-1])
             return expected_topk
 
         hidden_states = torch.zeros(2, 32)
@@ -443,7 +455,7 @@ class TestAscendMultiHeadLatentAttention(TestBase):
     def test_marks_layers_only_when_fused_preprocess_type_resolved(
         self, mock_tp_size, mock_get_vllm_config, mock_indexer_cls
     ):
-        for resolved_type, should_mark in ((PreprocessType.MLAPO, True), (None, False)):
+        for resolved_type, should_mark in ((PreprocessType.PROLOG_V3, True), (None, False)):
             with self.subTest(resolved_type=resolved_type):
                 fused_qkv_a_proj = SimpleNamespace()
                 q_proj = SimpleNamespace()

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
@@ -74,3 +77,26 @@ def test_qsa_lightning_v2_prepare_replay_uses_updated_metadata(dtype):
         inputs[2][1:].add_(increment)
         graph.replay()
         _assert_outputs(captured, _reference(*inputs))
+
+
+@torch.inference_mode()
+def test_selector_packs_groups_with_strided_sequence_lengths():
+    # Request 1 must retain both complete groups; reading the intervening zero
+    # in storage used to mask both IDs even though preparation saw length 8.
+    lengths = torch.tensor([4, 0, 8, 0], dtype=torch.int32, device="npu")[::2]
+    query = torch.ones(2, 4, _HEAD_DIM, dtype=torch.bfloat16, device="npu")
+    cache = torch.ones(2, 16, 1, _HEAD_DIM, dtype=torch.bfloat16, device="npu")
+    metadata = SimpleNamespace(
+        seq_lens=lengths,
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32, device="npu"),
+        logical_positions=torch.tensor([3, 7], dtype=torch.int64, device="npu"),
+        token_to_req=torch.tensor([0, 1], dtype=torch.int32, device="npu"),
+        block_table=torch.tensor([[0], [1]], dtype=torch.int32, device="npu"),
+        num_actual_tokens=2,
+    )
+    actual = qsa_select_paged_tokens_lightning_v2(query, cache, metadata, 2048, 4).cpu()
+    assert actual[0, 0].item() == 0
+    assert torch.all(actual[0, 1:] == -1)
+    # Equal scores may return either order; both logical IDs must survive packing.
+    torch.testing.assert_close(actual[1, :2].sort().values, torch.tensor([0, 1], dtype=torch.int32), rtol=0, atol=0)
+    assert torch.all(actual[1, 2:] == -1)
