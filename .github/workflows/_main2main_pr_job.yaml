@@ -133,13 +133,13 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Checkout the install action
+      - name: Checkout the install script
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/actions/install-main2main-flow
+            .github/workflows/scripts/install_main2main_flow.sh
           sparse-checkout-cone-mode: false
 
       - name: Install opencode
@@ -173,7 +173,7 @@ jobs:
           git config --global --add safe.directory '*'
 
       - name: Install main2main_flow
-        uses: ./.github/actions/install-main2main-flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
 
       - name: Run main2main PR action
         env:
@@ -217,17 +217,17 @@ jobs:
       has-fixables: ${{ steps.scan.outputs.has_fixables }}
       head-sha: ${{ steps.scan.outputs.head_sha }}
     steps:
-      - name: Checkout the install action
+      - name: Checkout the install script
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/actions/install-main2main-flow
+            .github/workflows/scripts/install_main2main_flow.sh
           sparse-checkout-cone-mode: false
 
       - name: Install main2main_flow
-        uses: ./.github/actions/install-main2main-flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
 
       - name: Collect and classify the failures
         id: scan
@@ -287,13 +287,13 @@ jobs:
       vllm-versions: ${{ steps.apply.outputs.vllm_versions }}
       test-groups: ${{ steps.apply.outputs.test_groups }}
     steps:
-      - name: Checkout the install action
+      - name: Checkout the install script
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/actions/install-main2main-flow
+            .github/workflows/scripts/install_main2main_flow.sh
           sparse-checkout-cone-mode: false
 
       - name: Install opencode
@@ -327,7 +327,7 @@ jobs:
           git config --global --add safe.directory '*'
 
       - name: Install main2main_flow
-        uses: ./.github/actions/install-main2main-flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
 
       - name: Download the failure evidence
         uses: actions/download-artifact@v8
@@ -399,17 +399,17 @@ jobs:
       MAIN2MAIN_GIT_NAME: submitter-dev
       MAIN2MAIN_GIT_EMAIL: 339081302+submitter-dev@users.noreply.github.com
     steps:
-      - name: Checkout the install action
+      - name: Checkout the install script
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/actions/install-main2main-flow
+            .github/workflows/scripts/install_main2main_flow.sh
           sparse-checkout-cone-mode: false
 
       - name: Install main2main_flow
-        uses: ./.github/actions/install-main2main-flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
 
       - name: Write the verified branch back or dispatch the retry
         env:

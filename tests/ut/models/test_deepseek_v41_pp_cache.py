@@ -400,7 +400,7 @@ class _ModelLayer(torch.nn.Module):
         self.layer_idx = index
         self.engram = None
 
-    def forward(self, positions, hidden, pre_mix, scaling, input_ids=None):
+    def forward(self, positions, hidden, pre_mix, scaling, input_ids=None, **kwargs):
         del positions, scaling, input_ids
         hidden = (hidden.float() + pre_mix.unsqueeze(-1) * (self.layer_idx + 1)).to(hidden.dtype)
         return hidden, pre_mix + (self.layer_idx + 1) / 8
@@ -501,7 +501,7 @@ def test_replay_preserves_pp_states_and_full_source_writes(runtime, monkeypatch,
         }
         for layer in model.layers[start:end]:
 
-            def forward(positions, hidden, mix, unused, input_ids=None, layer=layer):
+            def forward(positions, hidden, mix, unused, input_ids=None, layer=layer, **kwargs):
                 n, index = len(positions), layer.layer_idx
                 calls[index] = positions.tolist()
                 if index == 2:

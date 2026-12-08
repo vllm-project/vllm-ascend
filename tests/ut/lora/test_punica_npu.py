@@ -61,7 +61,7 @@ def _make_wrapper(
 @pytest.mark.parametrize(
     ("device_type", "max_lora_rank", "expect_torch_ops"),
     [
-        (AscendDeviceType._310P, 8, True),
+        (AscendDeviceType._310P, 8, False),
         (AscendDeviceType.A2, 128, True),
         (AscendDeviceType.A2, 16, False),
     ],
@@ -95,6 +95,57 @@ def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_t
         assert wrapper.bgmv_shrink is bgmv_shrink
     else:
         assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink
+
+
+def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
+    with (
+        patch(
+            "vllm_ascend.lora.punica_npu.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType._310P),
+        ),
+        patch(
+            "vllm_ascend.lora.punica_npu.get_ascend_device_type",
+            return_value=AscendDeviceType._310P,
+        ),
+        patch("vllm_ascend.lora.punica_npu.refresh_all_lora_classes"),
+    ):
+        wrapper = PunicaWrapperNPU(
+            8,
+            2,
+            torch.device("cpu"),
+            lora_config=SimpleNamespace(
+                max_lora_rank=32,
+                max_loras=1,
+                fully_sharded_loras=False,
+                lora_dtype=torch.float16,
+            ),
+        )
+    # The Triton/matmul fast path stays A2/A3-only, but the mask must exist so
+    # the shape fallback works when a direct kernel rejects rank > slice size.
+    assert wrapper._single_lora_slot is False
+    assert wrapper._single_lora_mask is not None
+
+
+def test_lora_linear_falls_back_to_matmul_when_rank_exceeds_slice() -> None:
+    wrapper = _make_wrapper(device_type=AscendDeviceType._310P)
+    wrapper._single_lora_slot = False
+    wrapper._single_lora_mask = torch.ones(4, 1, dtype=torch.float16)
+    wrapper._lora_linear_kernel = Mock()
+    wrapper._lora_linear_matmul = Mock()
+    wrapper._wrapper_id = next(lora_ops._LORA_WRAPPER_IDS)
+    lora_ops._LORA_WRAPPERS[wrapper._wrapper_id] = wrapper
+
+    y = torch.zeros(2, 32, dtype=torch.float16)
+    x = torch.ones(2, 8, dtype=torch.float16)
+    a = [torch.zeros(1, 1, 32, 8, dtype=torch.float16) for _ in range(2)]
+    b = [torch.zeros(1, 1, 16, 32, dtype=torch.float16) for _ in range(2)]
+    packed_a = torch.zeros(1, 1, 32, 8, dtype=torch.float16)
+    packed_b = torch.zeros(1, 1, 32, 32, dtype=torch.float16)
+
+    lora_ops.lora_linear(wrapper._wrapper_id, y, x, a, b, 1.0, [16, 16], packed_a, packed_b, True)
+
+    wrapper._lora_linear_kernel.assert_not_called()
+    wrapper._lora_linear_matmul.assert_called_once()
 
 
 def test_prefill_calls_sgmv_when_lora_active() -> None:
