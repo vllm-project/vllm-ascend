@@ -309,7 +309,7 @@
 /vllm_ascend/third_party/ @linfeng-yuan
 
 # observability
-/vllm_ascend/observability @wenjinhust
+/vllm_ascend/observability @wenjinhust @djh95
 
 # profiler
 # /vllm_ascend/profiler
