@@ -1,0 +1,4 @@
+pr: 24118
+entries:
+  - category: bugfix
+    text: Ascend file logs can be turned off, given their own level, and pruned through --additional-config under ascend_log.file. Rotated segments stay until pruning is enabled, and a file still being written by a live process is not deleted.
