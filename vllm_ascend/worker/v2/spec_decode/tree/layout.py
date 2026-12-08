@@ -5,7 +5,7 @@ import torch
 
 @dataclass
 class TreeLayout:
-    """Flattened draft tree for a batch of parallel-draft logits.
+    """Flattened draft trees indexed by request slots or batch rows.
 
     Naming:
         node_id: vertex id including root (root=0, draft nodes 1..N).
@@ -49,3 +49,50 @@ class TreeLayout:
         logit_counts = cu_num_logits[1 : num_reqs + 1] - cu_num_logits[:num_reqs]
         counts = torch.minimum(self.num_nodes, torch.minimum(query_counts, logit_counts) - 1)
         return counts.clamp(min=0, max=self.tokens.shape[1]).to(torch.int32)
+
+    def reset(self, idx: int) -> None:
+        """Clear the topology in a reused request slot."""
+        self.num_nodes[idx] = 0
+        self.depths[idx].zero_()
+        self.parents[idx].fill_(-1)
+        self.visibility[idx].zero_()
+        self.first_child[idx].fill_(-1)
+        self.next_sibling[idx].fill_(-1)
+
+    def publish(self, idx_mapping: torch.Tensor, tree: "TreeLayout") -> None:
+        """Write proposal topology into request slots."""
+        self.depths[idx_mapping] = tree.depths
+        self.parents[idx_mapping] = tree.parents
+        self.visibility[idx_mapping] = tree.visibility
+        self.num_nodes[idx_mapping] = tree.num_nodes
+        self.first_child[idx_mapping] = tree.first_child
+        self.next_sibling[idx_mapping] = tree.next_sibling
+
+    def gather(self, idx_mapping: torch.Tensor) -> "TreeLayout":
+        """Collect trees in batch row order."""
+        return TreeLayout(
+            visibility=self.visibility[idx_mapping],
+            num_nodes=self.num_nodes[idx_mapping],
+            tokens=self.tokens[idx_mapping],
+            depths=self.depths[idx_mapping],
+            parents=self.parents[idx_mapping],
+            first_child=self.first_child[idx_mapping],
+            next_sibling=self.next_sibling[idx_mapping],
+        )
+
+
+@dataclass
+class TreeAcceptance:
+    """Device-side result shared by verification and accepted-state transport.
+
+    ``path_node_ids`` is [R, K], excludes the root and uses -1 for its unused
+    suffix. The other fields are [R]. ``num_sampled`` includes the bonus token
+    and ``last_accepted_node_id`` is the last accepted node, or zero for the root.
+    An inactive row has zero sampled tokens and uses the root node ID.
+    Buffers belong to the verifier and remain valid until its next call.
+    """
+
+    path_node_ids: torch.Tensor
+    num_sampled: torch.Tensor
+    last_accepted_node_id: torch.Tensor
+    active: torch.Tensor

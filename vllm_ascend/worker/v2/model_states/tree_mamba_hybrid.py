@@ -34,7 +34,7 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridMod
 if TYPE_CHECKING:
     from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBuilder
     from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePagePointers
-    from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
+    from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
 
 
 def _pad_batch_rows(table: torch.Tensor, num_reqs: int) -> torch.Tensor:
@@ -259,16 +259,17 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         tree_prev_num_sampled = num_sampled_buffer.new_zeros((num_reqs,))
         tree_prev_num_sampled[: input_batch.num_reqs] = num_sampled_buffer[input_batch.idx_mapping]
 
+        layout = input_batch.tree_layout
         model_specific_metadata = AscendTreeMambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             # ``None`` unless the runner populated the draft-tree layout.
-            tree_parents=input_batch.tree_parents,
-            tree_num_nodes=input_batch.tree_num_nodes,
+            tree_parents=layout.parents if layout is not None else None,
+            tree_num_nodes=layout.num_nodes if layout is not None else None,
             tree_prev_path=tree_prev_path,
             tree_prev_num_sampled=tree_prev_num_sampled,
-            tree_depths=input_batch.tree_depths,
+            tree_depths=layout.depths if layout is not None else None,
         )
         # Uniform real-only FULL batches already have token-major Tree rows.
         # Keep mixed, truncated and padded batches on the generic metadata path.
@@ -340,7 +341,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=model_specific_metadata,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
-            tree_visibility=input_batch.tree_visibility,
+            tree_visibility=layout.visibility if layout is not None else None,
             for_cudagraph_capture=for_capture,
         )
         tree = model_specific_metadata.shared_gdn_tree
@@ -445,7 +446,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # out of the module level (same reason as get_extra_attn_kwargs).
         from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
         from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch, GDNTreePagePointers
-        from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
+        from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
 
         conv_width = None
         for cache_group in attn_groups:
