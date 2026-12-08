@@ -31,8 +31,8 @@ def _patch_model_config_tokenizer_mode() -> None:
     orig_post_init = ModelConfig.__post_init__
 
     @functools.wraps(orig_post_init)
-    def _qwen4_model_config_post_init(self: ModelConfig) -> None:
-        orig_post_init(self)
+    def _qwen4_model_config_post_init(self: ModelConfig, *args, **kwargs) -> None:
+        orig_post_init(self, *args, **kwargs)
         if self.tokenizer_mode == "auto" and getattr(self, "_architecture", None) == _QWEN4_MOE_ARCHITECTURE:
             self.tokenizer_mode = _QWEN4_FRONTEND_MODE
             logger.info(

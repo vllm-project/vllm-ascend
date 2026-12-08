@@ -178,7 +178,8 @@ def test_qwen4_frontend_patch_preserves_upstream_registrations(monkeypatch) -> N
 def test_model_config_auto_selects_qwen4_tokenizer_mode(
     monkeypatch, architecture: str, initial_mode: str, expected_mode: str
 ) -> None:
-    def fake_orig_post_init(self) -> None:
+    def fake_orig_post_init(self, model_path, *, revision) -> None:
+        assert (model_path, revision) == ("checkpoint", "main")
         self._architecture = architecture
 
     monkeypatch.setattr(ModelConfig, "__post_init__", fake_orig_post_init)
@@ -189,7 +190,7 @@ def test_model_config_auto_selects_qwen4_tokenizer_mode(
     assert ModelConfig.__post_init__ is wrapped
 
     fake_cfg = type("FakeModelConfig", (), {"tokenizer_mode": initial_mode})()
-    ModelConfig.__post_init__(fake_cfg)  # type: ignore[arg-type]
+    ModelConfig.__post_init__(fake_cfg, "checkpoint", revision="main")  # type: ignore[arg-type]
     assert fake_cfg.tokenizer_mode == expected_mode
 
 
