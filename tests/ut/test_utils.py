@@ -872,25 +872,8 @@ _QFA = "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
 _QSA = "vllm_ascend.models.qwen4_exp.qsa.AscendQSABackend"
 
 
-def _mxfp_config(size, *, explicit=False, hybrid=False):
-    return SimpleNamespace(
-        cache_config=SimpleNamespace(
-            block_size=size,
-            cache_dtype="mxfp8",
-            user_specified_block_size=explicit,
-            kv_cache_dtype_skip_layers=[],
-            enable_prefix_caching=True,
-        ),
-        model_config=SimpleNamespace(is_hybrid=hybrid, hf_config=SimpleNamespace(model_type="test")),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
-        speculative_config=None,
-        kv_transfer_config=None,
-    )
-
-
-def _resolve_mxfp_size(config, *backends):
-    from contextlib import nullcontext
-
+def _resolve_mxfp_size(backends, size=None, *, hybrid=False):
+    from vllm.config.cache import CacheConfig
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.utils.import_utils import resolve_obj_by_qualname
 
@@ -901,44 +884,43 @@ def _resolve_mxfp_size(config, *backends):
         layer = mock.Mock(spec=AttentionLayerBase)
         layer.get_attn_backend.return_value = resolve_obj_by_qualname(name)
         layers[name] = layer
-    config.compilation_config = SimpleNamespace(static_forward_context=layers)
+    cache = CacheConfig(block_size=size)
+    cache.cache_dtype = "mxfp8"
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        cache_config=cache,
+        model_config=SimpleNamespace(is_hybrid=hybrid, hf_config=SimpleNamespace(model_type="test")),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
     utils.refresh_block_size(config)
-    with mock.patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()):
+    with mock.patch("vllm.config.vllm.set_current_vllm_config"):
         NPUPlatform.update_block_size_for_backend(config)
+    return config.cache_config.block_size
 
 
-@pytest.mark.parametrize(("backend", "expected"), [(_QFA, 512), (_QSA, 128)])
-def test_mxfp_default_block_size(backend, expected):
-    from vllm.config.cache import CacheConfig
-
-    config = _mxfp_config(CacheConfig.DEFAULT_BLOCK_SIZE)
-    _resolve_mxfp_size(config, backend)
-    assert config.cache_config.block_size == expected
-
-
-def test_mxfp_mixed_backends_require_common_block_size():
-    from vllm.config.cache import CacheConfig
-
-    config = _mxfp_config(CacheConfig.DEFAULT_BLOCK_SIZE)
-    _resolve_mxfp_size(config, _QSA, _QFA)
-    assert config.cache_config.block_size == 512
-
-    with pytest.raises(ValueError, match="does not support --block-size 1792"):
-        _resolve_mxfp_size(_mxfp_config(1792, explicit=True), _QSA, _QFA)
+@pytest.mark.parametrize(
+    ("backends", "size", "expected"),
+    [
+        ((_QFA,), None, 512),
+        ((_QSA,), None, 128),
+        ((_QSA, _QFA), None, 512),
+        ((_QFA,), 3072, 3072),
+        ((_QSA,), 1792, 1792),
+    ],
+)
+def test_mxfp_block_size(backends, size, expected):
+    assert _resolve_mxfp_size(backends, size) == expected
 
 
-@pytest.mark.parametrize(("backend", "size"), [(_QFA, 3072), (_QSA, 1792)])
-def test_mxfp_preserves_explicit_block_size(backend, size):
-    config = _mxfp_config(size, explicit=True)
-    _resolve_mxfp_size(config, backend)
-    assert config.cache_config.block_size == size
-
-
-@pytest.mark.parametrize(("backend", "size"), [(_QFA, 1792), (_QSA, 1793)])
-def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backend, size):
-    config = _mxfp_config(size, explicit=True, hybrid=True)
-    with pytest.raises(ValueError, match=f"{backend.split('.')[-1]} does not support --block-size {size}"):
-        _resolve_mxfp_size(config, backend)
+@pytest.mark.parametrize(
+    ("backends", "size", "unsupported"),
+    [((_QSA, _QFA), 1792, _QFA), ((_QSA,), 1793, _QSA)],
+)
+def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
+    with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
+        _resolve_mxfp_size(backends, size, hybrid=True)
 
 
 @pytest.fixture
