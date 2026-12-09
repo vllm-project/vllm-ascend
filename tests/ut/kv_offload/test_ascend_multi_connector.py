@@ -69,6 +69,107 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
     )
 
 
+def _hisparse_pd_store_config():
+    config = _hisparse_store_multi_config()
+    config.additional_config = {}
+    transfer = config.kv_transfer_config
+    transfer.kv_role = "kv_consumer"
+    transfer.kv_connector_extra_config["connectors"] = [
+        {
+            "kv_connector": name,
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": extra,
+        }
+        for name, extra in (
+            ("HiSparseConnector", {"transfer_backend": "memfabric"}),
+            ("MooncakeConnectorV2", {"transfer_backend": "memfabric"}),
+            ("AscendStoreConnector", {"backend": "memcache", "enable_lookup": False}),
+        )
+    ]
+    return config
+
+
+def test_hisparse_pd_store_only_contributes_capacity():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import ascend_store_connector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import memcache_backend
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
+
+    config = _hisparse_pd_store_config()
+    store_config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(**config.kv_transfer_config.kv_connector_extra_config["connectors"][-1]),
+        parallel_config=config.parallel_config,
+    )
+    kv_cache_config = SimpleNamespace(hisparse_host_num_blocks=4)
+    request = SimpleNamespace(request_id="decode-request")
+
+    assert not is_hisparse_ascendstore_enabled(config, kv_cache_config)
+    with (
+        patch.object(
+            MultiConnector,
+            "_get_connector_classes_and_configs",
+            return_value=[(ascend_store_connector.AscendStoreConnector, store_config)],
+        ),
+        patch.object(MultiConnector, "all_children_support_hma", return_value=True),
+        patch.object(memcache_backend, "MemcacheBackend") as create_backend,
+    ):
+        scheduler = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, kv_cache_config)
+        worker = AscendMultiConnector(config, KVConnectorRole.WORKER, kv_cache_config)
+        assert not scheduler.supports_divergent_local_hybrid_hits
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert scheduler.request_finished_all_groups(request, ([1],)) == (False, None)
+        create_backend.assert_not_called()
+
+        worker.register_kv_caches({"layer": object()})
+        worker.register_kv_caches({"layer": object()})
+        metadata = scheduler.build_connector_meta(None)
+        (store_metadata,) = metadata.metadata
+        assert not store_metadata.requests
+        worker.bind_connector_metadata(metadata)
+        worker.start_load_kv(None)
+        worker.wait_for_save()
+        worker.shutdown()
+        worker.shutdown()
+        create_backend.assert_called_once_with(
+            config.parallel_config, extra_config={"backend": "memcache", "enable_lookup": False}
+        )
+        assert create_backend.return_value.mock_calls == [call.close()]
+
+
+@pytest.mark.parametrize(
+    ("child", "field", "value"),
+    [
+        (2, "enable_lookup", True),
+        (2, "save_decode_cache", True),
+        (2, "use_layerwise", True),
+        (2, "backend", "mooncake"),
+        (1, "transfer_backend", "mooncake"),
+        (1, "use_layerwise", True),
+        (0, "transfer_backend", "acl"),
+    ],
+)
+def test_hisparse_pd_store_rejects_active_or_mismatched_connectors(child, field, value):
+    config = _hisparse_pd_store_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[child]["kv_connector_extra_config"][field] = value
+    with (
+        patch.object(MultiConnector, "__init__") as initialize_children,
+        pytest.raises(ValueError, match="PD disaggregation is unsupported"),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    initialize_children.assert_not_called()
+
+
+def test_hisparse_pd_store_rejects_external_multi_connector():
+    config = _hisparse_pd_store_config()
+    config.kv_transfer_config.kv_connector_module_path = MultiConnector.__module__
+    with (
+        patch.object(MultiConnector, "__init__") as initialize_children,
+        pytest.raises(ValueError, match="PD disaggregation is unsupported"),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    initialize_children.assert_not_called()
+
+
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])
 def test_hisparse_rejects_duplicate_children_and_legacy_store_alias(child):
     config = _hisparse_store_multi_config()

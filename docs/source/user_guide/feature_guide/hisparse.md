@@ -98,6 +98,22 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+#### Contributing pool capacity from Decode
+
+For the disaggregated SFA setup above, a Decode worker can also contribute
+DRAM to an existing [MemCache pool](kv_cache_pool_ascend_store.md).
+Use the built-in `MultiConnector` with exactly these three children:
+
+- `HiSparseConnector` with `transfer_backend: "memfabric"`.
+- `MooncakeConnectorV2` with `transfer_backend: "memfabric"` and `use_layerwise: false`.
+- `AscendStoreConnector` with `backend: "memcache"` and `enable_lookup: false`.
+
+Set `kv_role` to `kv_consumer` on the parent and all three children. Leave
+`save_decode_cache`, `use_layerwise`, and `load_async` disabled on
+`AscendStoreConnector` and omit `consumer_is_to_load` and `consumer_is_to_put`.
+Configure the store's pool endpoints and DRAM capacity as on other MemCache
+contributors. Prefill continues to use its existing pool configuration.
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse

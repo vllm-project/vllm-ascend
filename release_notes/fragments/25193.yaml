@@ -1,0 +1,4 @@
+pr: 25193
+entries:
+  - category: bugfix
+    text: HiSparse Decode workers using Mooncake MemFabric Pull can contribute DRAM to the shared MemCache pool with AscendStore lookup and Decode cache saving disabled.

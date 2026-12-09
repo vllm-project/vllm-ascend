@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse import is_passive_hisparse_pd_store
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 if TYPE_CHECKING:
@@ -46,7 +47,12 @@ def has_hisparse_cache_layout(config: KVCacheConfig | None) -> bool:
 
 def is_hisparse_ascendstore_enabled(vllm_config: Any, config: KVCacheConfig | None) -> bool:
     transfer = vllm_config.kv_transfer_config
-    return has_hisparse_cache_layout(config) and transfer is not None and transfer.has_connector("AscendStoreConnector")
+    return (
+        has_hisparse_cache_layout(config)
+        and transfer is not None
+        and transfer.has_connector("AscendStoreConnector")
+        and not is_passive_hisparse_pd_store(transfer)
+    )
 
 
 def _checkpoint_identity(model: ModelConfig) -> tuple[str, str | None, str | None, str, str | None]:
