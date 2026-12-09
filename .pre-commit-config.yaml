@@ -31,6 +31,9 @@ repos:
   rev: v1.32.0
   hooks:
   - id: typos
+    # Serial run: pre-commit defaults to one typos process per CPU, which
+    # can exhaust memory on --all-files in constrained envs (e.g. WSL).
+    require_serial: true
     args: [
       "--force-exclude",
       "--exclude", "csrc/**"
