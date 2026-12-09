@@ -7,9 +7,15 @@ import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import TypedDict
 
 import pytest
 import torch
+
+
+class _MetadataCalls(TypedDict):
+    li: int
+    gbsa: list[str]
 
 
 def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
@@ -20,7 +26,7 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/input_adapter.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
-    calls = {"li": 0, "gbsa": []}
+    calls: _MetadataCalls = {"li": 0, "gbsa": []}
 
     def lightning_metadata(*args, **kwargs):
         del args
@@ -67,6 +73,7 @@ class AscendQwen4ExpQSAAttention:
         self.num_heads = 4
         self.num_kv_heads = 2
         self.head_dim = 256
+        self.kv_cache_dtype = "auto"
         self.kv_cache = torch.empty(2, 1, 128, self.num_kv_heads, self.head_dim, device="meta").unbind()
         self.rotary_emb = SimpleNamespace(cos_sin_cache=torch.arange(64 * 8).reshape(64, 8).float())
         self.q_norm = SimpleNamespace(weight=torch.empty(1))
