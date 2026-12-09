@@ -18,15 +18,10 @@ from vllm_ascend.worker.v2 import attn_utils
 def _runtime_views(raw, spec, num_blocks, *, block_stride=None):
     from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
-    shapes = AscendDSAC4Backend.get_runtime_shapes(spec, num_blocks, None)
-    dtypes = (spec.dtype, spec.scale_dtype) if getattr(spec, "scale_dim", 0) else (spec.dtype,)
-    cache_shapes = [
-        (blocks, tokens, heads, content_bytes // get_dtype_size(dtype))
-        for (blocks, heads, tokens, content_bytes), dtype in zip(shapes, dtypes)
-    ]
+    shapes, dtypes = AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, num_blocks)
     return create_cache_component_views(
         raw,
-        cache_shapes,
+        shapes,
         dtypes,
         spec.page_size_bytes if block_stride is None else block_stride,
     )
@@ -135,6 +130,7 @@ def test_unified_dsv4_rejects_undersized_block_stride(monkeypatch):
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
+            use_mla=False,
         ),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
@@ -178,6 +174,7 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
+            use_mla=False,
         ),
     )
     num_blocks, descriptors = cache.cache_config(groups, num_blocks=3)
@@ -253,6 +250,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
+            use_mla=False,
         ),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
@@ -318,9 +316,9 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
         "get_kv_cache_shape",
         Mock(side_effect=AssertionError("Runtime shapes must derive from the spec")),
     )
-    assert AscendDSAC4Backend.get_runtime_shapes(spec, 3, None, 128) == (
-        (3, 1, 32, 128),
-        (3, 1, 32, get_dtype_size(scale_dtype)),
+    assert AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size=128) == (
+        ((3, 32, 1, 128), (3, 32, 1, 1)),
+        (torch.int8, scale_dtype),
     )
     raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.int8)
     components = _runtime_views(raw, spec, 3)
