@@ -13,10 +13,12 @@ import torch.multiprocessing as mp
 import tests.ut.conftest  # noqa: F401
 
 # isort: split
+from vllm.config import CacheConfig
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
+from vllm_ascend.worker.worker import NPUWorker
 
 
 def test_topk_overlaps_first_main_gather(monkeypatch):
@@ -139,3 +141,66 @@ def _distributed_worker(rank, init_method):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
 def test_sharded_pages_match_global_history(tmp_path):
     mp.spawn(_distributed_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
+
+
+def _qsa_workspace_layer(vllm_config, cache_config):
+    compressed = SimpleNamespace(
+        cache_config=cache_config,
+        compress_ratio=4,
+        head_size=128,
+        dtype=torch.bfloat16,
+        get_attn_backend=lambda: qsa.AscendPCPQSAIndexerBackend,
+    )
+    return SimpleNamespace(
+        vllm_config=vllm_config,
+        indexer=SimpleNamespace(compressed_key_cache=compressed),
+        num_kv_heads=1,
+        head_dim=256,
+        kv_cache_torch_dtype=torch.bfloat16,
+        get_attn_backend=lambda: qsa.AscendQSABackend,
+    )
+
+
+def test_set_kv_cache_layout_syncs_draft_interleave_before_qsa_workspace_reservation(monkeypatch):
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
+
+    cache_config = CacheConfig(block_size=256)
+    target_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(max_model_len=2048),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
+    )
+    draft_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(max_model_len=2048),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
+    )
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.vllm_config = target_config
+    worker.model_runner = SimpleNamespace(
+        cp_interleave=1,
+        speculator=SimpleNamespace(vllm_config=target_config, draft_vllm_config=draft_config),
+    )
+
+    worker.set_kv_cache_layout("BLNHC", 256)
+    assert worker.model_runner.cp_interleave == 256
+    assert draft_config.parallel_config.cp_kv_cache_interleave_size == 256
+
+    qsa_dcp.reserve_qsa_gather_workspace(_qsa_workspace_layer(target_config, cache_config))
+    workspace.lock()
+    qsa_dcp.reserve_qsa_gather_workspace(_qsa_workspace_layer(draft_config, cache_config))
+
+
+def test_reserve_qsa_gather_workspace_rejects_indivisible_interleave(monkeypatch):
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
+
+    cache_config = CacheConfig(block_size=256)
+    config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(max_model_len=2048),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
+    )
+    with pytest.raises(ValueError, match="must be divisible by compression ratio 4"):
+        qsa_dcp.reserve_qsa_gather_workspace(_qsa_workspace_layer(config, cache_config))

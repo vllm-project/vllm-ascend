@@ -120,7 +120,7 @@ from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
-from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -1452,6 +1452,26 @@ class NPUWorker(GPUWorker):
             return allocator.use_memory_pool(tag=tag)
         return nullcontext()
 
+    def _sync_dcp_kv_cache_interleave_size(self) -> None:
+        """Propagate EngineCore's resolved DCP interleave to runner and draft configs."""
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is None:
+            return
+        interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        if hasattr(model_runner, "cp_interleave"):
+            model_runner.cp_interleave = interleave_size
+        speculator = getattr(model_runner, "speculator", None)
+        if speculator is None:
+            return
+        for config in (getattr(speculator, "vllm_config", None), getattr(speculator, "draft_vllm_config", None)):
+            if config is not None and config.parallel_config.decode_context_parallel_size > 1:
+                config.parallel_config.cp_kv_cache_interleave_size = interleave_size
+
+    def set_kv_cache_layout(self, kv_cache_layout: str, cp_kv_cache_interleave_size: int) -> None:
+        """Adopt EngineCore's resolved KV layout and CP interleave before profiling."""
+        super().set_kv_cache_layout(kv_cache_layout, cp_kv_cache_interleave_size)
+        self._sync_dcp_kv_cache_interleave_size()
+
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
         # EngineCore resolves these after planning the cache groups. Adopt the
@@ -1459,14 +1479,8 @@ class NPUWorker(GPUWorker):
         self.cache_config.hash_block_size = kv_cache_config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
 
+        self._sync_dcp_kv_cache_interleave_size()
         speculator = getattr(self.model_runner, "speculator", None)
-        if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
-            # EngineCore has published the final interleave. Sync draft config
-            # copies before initializing the KV cache and attention metadata.
-            interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
-            for config in (getattr(speculator, "vllm_config", None), getattr(speculator, "draft_vllm_config", None)):
-                if config is not None and config.parallel_config.decode_context_parallel_size > 1:
-                    config.parallel_config.cp_kv_cache_interleave_size = interleave_size
 
         speculative = self.vllm_config.speculative_config
         if (
