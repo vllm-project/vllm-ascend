@@ -317,6 +317,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
         # See Configuration Parameters section for detailed parameter descriptions
         if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }; then
             echo 200000 > /proc/sys/vm/nr_hugepages
+            export MC_STORE_USE_HUGEPAGE=1
             export HCCL_IF_IP=$LOCAL_IP
             export GLOO_SOCKET_IFNAME=$NIC_NAME
             export TP_SOCKET_IFNAME=$NIC_NAME
@@ -453,6 +454,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     # See Configuration Parameters section for detailed parameter descriptions
     if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }; then
         echo 200000 > /proc/sys/vm/nr_hugepages
+        export MC_STORE_USE_HUGEPAGE=1
         export HCCL_IF_IP=$LOCAL_IP
         export GLOO_SOCKET_IFNAME=$NIC_NAME
         export TP_SOCKET_IFNAME=$NIC_NAME
@@ -650,7 +652,11 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
 1. Reserve huge pages **on the host** (not inside the container — the `echo` silently fails there without privileges):
 
    ```shell
-   # Host: reserve at least rank_count x segment_size / 2MB (+ headroom)
+   # Host: the reservation is PER HOST. Reserve at least
+   # (ranks on this host x segment_size) / 2MB (+ headroom).
+   # e.g. 8 ranks x 25GB = 102400 pages; 200000 (~400GB) is the generic
+   # default used by the launch scripts below and covers a typical
+   # 8-rank A2 node with headroom.
    echo 200000 > /proc/sys/vm/nr_hugepages
 
    # Verify: HugePages_Total x Hugepagesize must cover the total segment budget
@@ -665,7 +671,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    export MC_STORE_USE_HUGEPAGE=1
    ```
 
-   **Note:** the example launch scripts in this page already run `echo 200000 > /proc/sys/vm/nr_hugepages` in their A2 / A3-RoCE branch, but reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused. Set both.
+   **Note:** the example launch scripts in this page reserve pages with `echo 200000 > /proc/sys/vm/nr_hugepages` **and** export `MC_STORE_USE_HUGEPAGE=1` in their A2 / A3-RoCE branch. Both steps are required: reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused.
 
 3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
 
@@ -938,6 +944,7 @@ Expected output: MetaService starts successfully with no errors.
     # See Configuration Parameters section for detailed parameter descriptions
     if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }; then
         echo 200000 > /proc/sys/vm/nr_hugepages
+        export MC_STORE_USE_HUGEPAGE=1
         export HCCL_IF_IP=$LOCAL_IP
         export GLOO_SOCKET_IFNAME=$NIC_NAME
         export TP_SOCKET_IFNAME=$NIC_NAME
@@ -1052,6 +1059,7 @@ Expected output: MetaService starts successfully with no errors.
     # See Configuration Parameters section for detailed parameter descriptions
     if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }; then
         echo 200000 > /proc/sys/vm/nr_hugepages
+        export MC_STORE_USE_HUGEPAGE=1
         export HCCL_IF_IP=$LOCAL_IP
         export GLOO_SOCKET_IFNAME=$NIC_NAME
         export TP_SOCKET_IFNAME=$NIC_NAME
