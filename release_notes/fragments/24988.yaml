@@ -1,0 +1,4 @@
+pr: 24988
+entries:
+  - category: bugfix
+    text: Fixed an AscendStore reset_prefix_cache hang in which a send queue that could not drain blocked the KV pool lookup server forever; reset_store now waits with a deadline and reports the failure while leaving the pool untouched.

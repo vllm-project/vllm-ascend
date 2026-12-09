@@ -1702,6 +1702,26 @@ class TestLookupKeyClient(unittest.TestCase):
         client = LookupKeyClient(config)
         self.assertFalse(client.reset())
 
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
+    def test_reset_zmq_error_closes_client_and_reraises(self, mock_context_cls, mock_make_socket):
+        config = MagicMock()
+        config.parallel_config.data_parallel_rank = 0
+        config.kv_transfer_config.kv_connector_extra_config = {}
+        mock_socket = MagicMock()
+        mock_make_socket.return_value = mock_socket
+        mock_socket.recv.side_effect = ZMQError("timeout")
+
+        client = LookupKeyClient(config)
+        with self.assertRaises(ZMQError):
+            client.reset()
+        self.assertTrue(client.closed)
+        mock_socket.close.assert_called_once_with(linger=0)
+        client.ctx.term.assert_called_once_with()
+        # A retry must come from a rebuilt client, never from the dead socket.
+        self.assertFalse(client.reset())
+        mock_socket.send.assert_called_once_with(b"reset")
+
 
 class TestKVPoolSchedulerResetStore(unittest.TestCase):
     def _scheduler(self):
@@ -1710,6 +1730,7 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         scheduler.use_layerwise = False
         scheduler.vllm_config = MagicMock()
         scheduler.client = MagicMock()
+        scheduler.client.closed = False
         scheduler.client.reset.return_value = True
         scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(1)
         scheduler._async_loading_req_ids = set()
@@ -1736,6 +1757,20 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         scheduler = self._scheduler()
         scheduler.client.reset.side_effect = RuntimeError("zmq")
         self.assertFalse(scheduler.reset_store())
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_reset_store_rebuilds_closed_client(self, mock_client_cls):
+        """A reset RPC failure closes the REQ socket; the retry must rebuild it."""
+        scheduler = self._scheduler()
+        scheduler.client.closed = True
+        fresh_client = MagicMock()
+        fresh_client.closed = False
+        fresh_client.reset.return_value = True
+        mock_client_cls.return_value = fresh_client
+
+        self.assertTrue(scheduler.reset_store())
+        mock_client_cls.assert_called_once_with(scheduler.vllm_config)
+        fresh_client.reset.assert_called_once_with()
 
     def test_reset_store_rejects_inflight_sends(self):
         scheduler = self._scheduler()

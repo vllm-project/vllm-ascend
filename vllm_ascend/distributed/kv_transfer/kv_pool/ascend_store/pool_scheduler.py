@@ -889,7 +889,9 @@ class BaseKVPoolScheduler(ABC):
         if stale_ids:
             self._async_loading_req_ids.clear()
 
-        if self.client is None:
+        if self.client is None or self.client.closed:
+            # A failed reset closes its REQ socket, so it must not be reused:
+            # every send on it would fail with EFSM. Rebuild it like lookup does.
             self.client = LookupKeyClient(self.vllm_config)
         try:
             ok = self.client.reset()
