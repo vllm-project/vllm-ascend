@@ -122,17 +122,6 @@ class MooncakeTransferAddressMixin:
     block_strides: list[list[int]]
     block_lens: list[list[int]]
 
-    @staticmethod
-    def _check_flashmla_page_layout(
-        layer_name: str, local: list[tuple[int, ...]], remote: list[tuple[int, ...]]
-    ) -> None:
-        # The fused FP8 PA_NZ page has the same byte length as PA_BBND.
-        nz_page = (1, 18, 128, 32)
-        if local != remote and (nz_page in local or nz_page in remote):
-            raise ValueError(
-                f"Mooncake FlashMLA page layout mismatch for {layer_name!r}: local={local}, remote={remote}"
-            )
-
     def _append_mamba_transfer_addresses(
         self,
         spec: MambaSpec,

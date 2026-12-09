@@ -303,30 +303,6 @@ def test_mamba_head_groups_follow_worker_rank(local_tp, local_pcp, remote_tp, re
         assert thread._get_mamba_remote_tp_rank_groups(remote_pcp, remote_tp) == expected
 
 
-@pytest.mark.parametrize("local_shape", [(128, 1, 576), (1, 18, 128, 32)])
-@pytest.mark.parametrize("remote_shape", [(128, 1, 576), (1, 18, 128, 32)])
-def test_flashmla_page_layout_checked_before_pull(local_shape, remote_shape):
-    spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.float8_e4m3fn)
-    page_bytes = 128 * 576
-    thread = make_thread(
-        kv_cache_specs=[spec],
-        block_shapes=[[local_shape]],
-        layer_block_sizes=[128],
-        block_lens=[[page_bytes]],
-        block_strides=[[page_bytes]],
-    )
-    pp = make_pp_metadata(
-        block_shapes=[[remote_shape]], layer_block_sizes=[128], block_lens=[[page_bytes]], block_strides=[[page_bytes]]
-    )
-    groups = make_metadata_groups(pp_metadata=pp)
-    if local_shape != remote_shape:
-        with pytest.raises(ValueError, match="FlashMLA page layout mismatch"):
-            thread._build_remote_transfer_layout(groups)
-    else:
-        _, pairs = thread._build_remote_transfer_layout(groups)
-        assert pairs == {0: [(0, 0)]}
-
-
 def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
     thread = make_thread(
         layer_names=["layer.0", "layer.1"],

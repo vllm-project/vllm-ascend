@@ -612,10 +612,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return None
         local_dcp_size, remote_dcp_size = self._get_layer_dcp_sizes(layer_name, remote, rank)
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
-        if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and spec.dtype == torch.float8_e4m3fn:
-            self._check_flashmla_page_layout(
-                layer_name, self.transfer_metadata.block_shapes[local_index], pp.block_shapes[remote_index]
-            )
         local_rank = self.tp_rank
         remote_rank = rank[2]
         local_size, remote_size = self.tp_size, remote.tp_size

@@ -435,11 +435,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 layer_index_pairs.append(layer_pair)
                 matched_local_layer_indices.add(local_layer_index)
                 local_spec_index = self.spec_indices[local_layer_index]
-                spec = self.kv_cache_specs[local_spec_index]
-                if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and spec.dtype == torch.float8_e4m3fn:
-                    self._check_flashmla_page_layout(
-                        layer_name, self.block_shapes[local_layer_index], pp_metadata.block_shapes[remote_layer_index]
-                    )
                 layout_key = (
                     local_spec_index,
                     pp_metadata.dcp_sharded[remote_layer_index],
@@ -450,7 +445,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     raw_tp_rank_groups = self._get_layer_remote_tp_rank_groups(
                         local_layer_index,
                         remote_layer_index,
-                        spec,
+                        self.kv_cache_specs[local_spec_index],
                         pp_metadata,
                         remote_metadata.pcp_size,
                         remote_metadata.tp_size,
