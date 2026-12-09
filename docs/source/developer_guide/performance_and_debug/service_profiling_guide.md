@@ -29,9 +29,9 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
 ### 0. Installation and Configuration
 
-No additional packages need to be installed; it can be enabled through command-line configuration. Currently, vLLM enables **Python stack** by default, which can significantly inflate the collected performance data. If you do not wish to collect **python stack**, you can disable it using `torch_profiler_with_stack=false`.
+The Ascend PyTorch Profiler is included with `torch_npu`. To find the Python call site of an operator, set `profiler_kwargs.with_stack` to `true` in a single `/start_profile` request. Operator call stacks are off by default because they add collection overhead.
 
-On Ascend, `torch_profiler_with_stack` controls module hierarchy collection through `torch_npu.profiler.with_modules`. Operator-level call stacks use `torch_npu.profiler.with_stack` and are disabled by default because of their collection overhead. To enable them by default, keep `torch_profiler_with_stack` enabled and pass `--additional-config '{"torch_npu_profiler_with_stack": true}'`. You can also set `with_stack` for a single session.
+The worker records the model's module hierarchy by default. The `torch_profiler_with_stack` setting in `--profiler-config` controls this through `torch_npu.profiler.with_modules`. To also collect operator call stacks in sessions without an override, keep `torch_profiler_with_stack` enabled and pass `--additional-config '{"torch_npu_profiler_with_stack": true}'` at startup.
 
 ### 1. Preparation for Collection
 
@@ -58,13 +58,7 @@ python3 -m vllm.entrypoints.openai.api_server \
 
 Performance collection is controlled by sending API requests. You can start collection after stabilizing the actual business data and collect profiling for a few seconds before stopping; or you can start collection first, then send business requests, and finally stop.
 
-Send the following request to start the profiling service:
-
-```bash
-curl -X POST http://localhost:8080/start_profile
-```
-
-To collect operator call stacks for one session, send this request:
+To collect operator call stacks for one session, including with the startup configuration shown above, send this request.
 
 ```bash
 curl -X POST http://localhost:8080/start_profile \
@@ -72,7 +66,11 @@ curl -X POST http://localhost:8080/start_profile \
   -d '{"profiler_kwargs":{"with_stack":true}}'
 ```
 
-Set `with_stack` to `false` to turn off operator call stacks for that session. When the next request omits `with_stack`, the startup default applies again. The override leaves module hierarchy collection unchanged.
+Use `false` to turn off operator call stacks for one session. To use the startup defaults, omit the request body.
+
+```bash
+curl -X POST http://localhost:8080/start_profile
+```
 
 Send the following request to stop the profiling service:
 
