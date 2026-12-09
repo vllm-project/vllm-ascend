@@ -13,6 +13,9 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_sharded_mamba_group_ids,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
@@ -21,13 +24,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
     ReqMeta,
-    RequestTracker,
     StoreLookupResult,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
-    get_sharded_mamba_group_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
@@ -114,8 +118,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             )
         return None
 
-    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> AscendConnectorMetadata:
-        metadata = super().build_connector_meta(scheduler_output)
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
+    ) -> AscendConnectorMetadata:
+        metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
         if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
             # All ranks need the same keys, including ranks that share a writer.
             metadata.snapshot_batch_id = uuid4().hex

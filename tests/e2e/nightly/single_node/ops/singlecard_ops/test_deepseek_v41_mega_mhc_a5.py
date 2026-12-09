@@ -5,13 +5,13 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.device.hardware_profile import supports_deepgemm_mega_mhc
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc
+from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 
 
 def test_bf16_mega_mhc_shifted_mix():
     if not supports_deepgemm_mega_mhc():
-        pytest.skip("DeepGEMM MegaMHC requires an Ascend 950 with 32 Cube cores")
+        pytest.skip("MegaMHC requires Ascend 950 with 32 Cube cores and the optional DeepGEMM-Ascend package")
 
     # Distinct post and delayed-pre mixes make interchanged arguments observable.
     generator = torch.Generator().manual_seed(41)
