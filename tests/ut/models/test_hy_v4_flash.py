@@ -133,3 +133,113 @@ def test_long_flash_indexpool_completes_group_across_prefill_chunks():
     groups = keys.view(2, 4, 128).float()
     expected = gated_pool(groups, groups, torch.zeros(4, 128), torch.ones(128), 1e-6).bfloat16()
     torch.testing.assert_close(_cache_rows(pool, block_table, torch.arange(2)), _quantized_vectors(expected))
+
+
+def test_write_cache_rows_casts_to_fp16_cache_dtype():
+    from vllm_ascend.models.hy4_flash.long_context import _cache_rows, _write_cache_rows
+
+    cache = torch.zeros(2, 2, 1, 3, dtype=torch.float16)
+    slots = torch.tensor([0, 3])
+    values = torch.tensor([[1.0, -2.5, 3.25], [0.5, 4.0, -1.0]], dtype=torch.bfloat16)
+    _write_cache_rows(cache, slots, values)
+    block_table = torch.tensor([0, 1])
+    torch.testing.assert_close(_cache_rows(cache, block_table, torch.tensor([0, 3])), values.to(torch.float16))
+
+
+@pytest.mark.parametrize("activation_strategy", ["token", "tensor"])
+def test_a2_w8a8_checkpoint_requires_dynamic_per_token_activations(activation_strategy):
+    from vllm_ascend.models.hy4_flash.model import _validate_a2_w8a8
+
+    common = {"type": "int", "num_bits": 8, "symmetric": True}
+    group = {
+        "weights": dict(common, strategy="channel", dynamic=False),
+        "input_activations": dict(common, strategy=activation_strategy, dynamic=True),
+    }
+    config = {"format": "int-quantized", "config_groups": {"group_0": group}}
+    if activation_strategy == "token":
+        _validate_a2_w8a8(config)
+    else:
+        with pytest.raises(ValueError, match="dynamic token activations"):
+            _validate_a2_w8a8(config)
+
+
+def test_absorbed_w8a8_kv_matches_scaled_local_projection(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.hy4_flash import long_context
+
+    monkeypatch.setattr(long_context.torch_npu, "npu_format_cast", lambda weight, fmt: weight)
+    checkpoint = torch.arange(-9, 9, dtype=torch.int8).reshape(6, 3)
+    scales = torch.tensor([0.125, 0.25, 0.5, 1.0, 2.0, 4.0])
+    projection = SimpleNamespace(weight=checkpoint.T.contiguous(), weight_scale_fp32=scales)
+    attention = SimpleNamespace(
+        kv_b_proj=projection, num_local_heads=2, kv_lora_rank=3, qk_nope_head_dim=1, v_head_dim=2
+    )
+
+    long_context.absorb_kv_projection(attention, torch.bfloat16)
+
+    expected = (checkpoint.float() * scales[:, None]).reshape(2, 3, 3).bfloat16()
+    torch.testing.assert_close(attention._key_projection, expected[:, :1])
+    torch.testing.assert_close(attention._value_projection, expected[:, 1:].transpose(1, 2))
+
+
+def test_missing_w8a8_projection_scale_rejected_at_end_of_weight_stream():
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.hy4_flash.model import AscendHYV4FlashModel
+
+    model = AscendHYV4FlashModel.__new__(AscendHYV4FlashModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(engram_layer_ids=[])
+    model.w8a8 = True
+    model.proj = nn.Module()
+    model.proj.weight = nn.Parameter(torch.zeros(3, 2, dtype=torch.int8), requires_grad=False)
+    model.loaded_parts = {"proj.weight": {None}}
+    with pytest.raises(ValueError, match=r"proj\.weight_scale"):
+        model.verify_loaded_parts()
+    model.loaded_parts["proj.weight_scale"] = {None}
+    model.verify_loaded_parts()
+
+
+def test_symmetric_checkpoint_initializes_dense_and_expert_zero_points(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.hy4_flash.model import AscendHYV4FlashModel, HYV4FlashModel
+
+    model = AscendHYV4FlashModel.__new__(AscendHYV4FlashModel)
+    nn.Module.__init__(model)
+    model.w8a8 = True
+    model.layers = [SimpleNamespace(self_attn=SimpleNamespace(long_context=True))]
+    model.proj = nn.Module()
+    stems = ("weight", "w13_weight", "w2_weight")
+    for stem in stems:
+        model.proj.register_parameter(stem + "_offset", nn.Parameter(torch.full((2,), 5.0), requires_grad=False))
+    scales = {"proj." + stem + "_scale" for stem in stems}
+    monkeypatch.setattr(HYV4FlashModel, "load_weights", lambda self, weights: scales.copy())
+    loaded = model.load_weights(iter(()))
+    assert loaded == scales | {"proj." + stem + "_offset" for stem in stems}
+    for param in model.proj.parameters():
+        torch.testing.assert_close(param, torch.zeros_like(param))
+
+
+def test_a2_index_vectors_match_native_e4m3_after_hadamard():
+    from vllm.models.hy_v4_flash.nvidia.indexpool_ops import fwht_quantize  # type: ignore[import-not-found]
+
+    from vllm_ascend.models.hy4_flash.long_context import _a2_quantized_vectors
+
+    generator = torch.Generator().manual_seed(9)
+    values = torch.randn((32, 128), generator=generator).bfloat16()
+    values[0].zero_()
+    values[1] *= 1e-7
+    quantized, scales = fwht_quantize(values)
+    expected = (quantized.float() * scales[:, None]).bfloat16()
+    torch.testing.assert_close(_a2_quantized_vectors(values), expected, rtol=0, atol=0)
+
+
+def test_a2_tnd_kv_packs_only_live_rows_in_request_order():
+    from vllm_ascend.models.hy4_flash.long_context import _pack_kv_pages
+
+    cache = torch.arange(12).reshape(6, 2, 1, 1)
+    tables = torch.tensor([[3, 1, 4], [0, 5, 2]], dtype=torch.int32)
+    packed = _pack_kv_pages(cache, tables, [3, 4])
+    assert packed[:, 0, 0].tolist() == [6, 7, 2, 0, 1, 10, 11]

@@ -56,6 +56,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendAttentionState,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.deepseek_v41.engram.hash_state import AscendNgramHashState
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
@@ -74,6 +75,28 @@ def _dense_flash_limit(config):
     return min(config.sliding_window, pool_limit, config.index_topk)
 
 
+def _validate_a2_w8a8(config: dict[str, Any]) -> None:
+    """Validate the per-output-channel weights and per-token activation contract."""
+    weight_args = {"type": "int", "num_bits": 8, "strategy": "channel", "symmetric": True, "dynamic": False}
+    input_args = {"type": "int", "num_bits": 8, "strategy": "token", "symmetric": True, "dynamic": True}
+    groups = config.get("config_groups")
+    if not isinstance(groups, dict) or not groups or config.get("kv_cache_scheme") or config.get("transform_config"):
+        raise ValueError("HY4 Flash W8A8 requires linear quantization groups without KV quantization or transforms.")
+    for group in groups.values():
+        if not isinstance(group, dict):
+            raise ValueError("Invalid HY4 Flash W8A8 quantization group.")
+        weights, inputs = group.get("weights"), group.get("input_activations")
+        if (
+            not isinstance(weights, dict)
+            or not isinstance(inputs, dict)
+            or not all(weights.get(k) == v for k, v in weight_args.items())
+            or not all(inputs.get(k) == v for k, v in input_args.items())
+            or (group.get("format") or config.get("format")) != "int-quantized"
+            or group.get("output_activations") is not None
+        ):
+            raise ValueError("HY4 Flash W8A8 requires symmetric channel weights and dynamic token activations.")
+
+
 def validate_ascend_hy4_flash(vllm_config: VllmConfig) -> None:
     config = vllm_config.model_config
     text = config.hf_text_config
@@ -81,7 +104,14 @@ def validate_ascend_hy4_flash(vllm_config: VllmConfig) -> None:
     text.verify_parallel_config(vllm_config.parallel_config)
     if current_platform.device_type != "npu":
         raise ValueError("Ascend HY4 Flash requires an NPU.")
-    if config.dtype != torch.bfloat16:
+    profile = get_current_hardware_profile()
+    fp16 = config.dtype == torch.float16 and profile.supports(HardwareCapability.HY4_FLASH_FP16)
+    if fp16:
+        if config.quantization is not None:
+            raise ValueError("HY4 Flash FP16 on A2 requires unquantized weights.")
+        if vllm_config.cache_config.cache_dtype not in ("auto", "float16"):
+            raise ValueError("HY4 Flash FP16 on A2 requires an FP16 KV cache.")
+    elif config.dtype != torch.bfloat16:
         raise ValueError("Ascend HY4 Flash requires BF16 compute.")
     if vllm_config.kv_transfer_config is not None or vllm_config.lora_config is not None:
         raise ValueError("Ascend HY4 Flash does not support KV transfer or LoRA.")
@@ -93,7 +123,15 @@ def validate_ascend_hy4_flash(vllm_config: VllmConfig) -> None:
     if quantization == "compressed-tensors":
         from vllm.models.hy_v4.dfly_config import _validate_checkpoint_quantization  # type: ignore[import-not-found]
 
-        _validate_checkpoint_quantization(vllm_config.model_config.model_arch_config.quantization_config)
+        checkpoint = config.model_arch_config.quantization_config
+        if (
+            isinstance(checkpoint, dict)
+            and checkpoint.get("format") == "int-quantized"
+            and profile.supports(HardwareCapability.HY4_FLASH_W8A8)
+        ):
+            _validate_a2_w8a8(checkpoint)
+        else:
+            _validate_checkpoint_quantization(checkpoint)
     elif quantization == "fp8":
         fp8_quant = vllm_config.quant_config
         if list(getattr(fp8_quant, "weight_block_size", None) or []) != [128, 128]:
@@ -125,7 +163,7 @@ def validate_ascend_hy4_flash(vllm_config: VllmConfig) -> None:
         config.get_multimodal_config().get_limit_per_prompt(m) for m in ("image", "video")
     ):
         raise ValueError("Ascend HY4 Flash currently requires image and video limits of zero.")
-    if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"):
+    if not fp16 and vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"):
         raise ValueError("Ascend HY4 Flash requires BF16 KV cache.")
     if not vllm_config.engram_config or not vllm_config.engram_config.cpu_offload:
         raise ValueError("Ascend HY4 Flash requires CPU-offloaded Engram tables.")
@@ -437,6 +475,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        self.w8a8 = getattr(vllm_config.quant_config, "quant_format", None) == "int-quantized"
         self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash = None
         if self.config.engram_layer_ids:
@@ -487,11 +526,33 @@ class AscendHYV4FlashModel(HYV4FlashModel):
             hidden, _ = layer(positions, hidden, None)
         return self.norm(self.hc_head(hidden))
 
+    def verify_loaded_parts(self) -> None:
+        super().verify_loaded_parts()
+        if not self.w8a8:
+            return
+        # A missing per-channel scale would leave the corresponding int8 matrix unusable.
+        for name, weight in self.named_parameters():
+            if weight.dtype == torch.int8 and name.endswith((".weight", ".w13_weight", ".w2_weight")):
+                if name + "_scale" not in self.loaded_parts:
+                    raise ValueError(f"Missing HY4 Flash W8A8 checkpoint scales: {name}_scale")
+
     def load_weights(self, weights):
         if not self.layers[0].self_attn.long_context:
             # IndexPool scoring cannot change selection inside the dense limit.
             weights = ((name, value) for name, value in weights if ".self_attn.indexer." not in name)
-        return super().load_weights(weights)
+        loaded = super().load_weights(weights)
+        if self.w8a8:
+            # The symmetric checkpoint omits zero points. Ascend registers these
+            # as parameters and the vLLM loader audits their initialization.
+            offsets = set()
+            for name in loaded:
+                if name.endswith((".weight_scale", ".w13_weight_scale", ".w2_weight_scale")):
+                    offset = name.removesuffix("_scale") + "_offset"
+                    if offset not in loaded:
+                        self.get_parameter(offset).zero_()
+                        offsets.add(offset)
+            loaded.update(offsets)
+        return loaded
 
 
 class AscendHYV4FlashModelState(EngramModelState):

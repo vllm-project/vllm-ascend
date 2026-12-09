@@ -20,6 +20,7 @@ from vllm.models.hy_v4_flash.nvidia.indexpool_ops import (  # type: ignore[impor
 )
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
 
@@ -63,10 +64,28 @@ def _cache_rows(cache, block_table, positions):
 
 def _write_cache_rows(cache, slots, values):
     block_size = cache.shape[1]
-    cache[slots // block_size, slots % block_size, 0] = values
+    cache[slots // block_size, slots % block_size, 0] = values.to(cache.dtype)
+
+
+def _a2_quantized_vectors(vectors):
+    """Apply the IndexPool Hadamard transform and E4M3FN rounding in FP32."""
+    x = vectors.reshape(-1, INDEX_DIM).bfloat16().float()
+    for stride in (1, 2, 4, 8, 16, 32, 64):
+        left, right = x.reshape(-1, 2, stride).unbind(1)
+        x = torch.stack((left + right, left - right), dim=1).reshape(-1, INDEX_DIM)
+    x = x * INDEX_DIM**-0.5
+    scale = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
+    normalized = (x / scale).clamp(-448.0, 448.0)
+    # E4M3 has three fraction bits and a minimum normal exponent of -6.
+    step = torch.exp2(torch.floor(torch.log2(normalized.abs().clamp_min(2**-6))) - 3)
+    return (torch.round(normalized / step) * step * scale).bfloat16().view_as(vectors)
 
 
 def _quantized_vectors(vectors):
+    if vectors.device.type == "npu" and get_current_hardware_profile().supports(
+        HardwareCapability.HY4_FLASH_TND_SPARSE_ATTENTION
+    ):
+        return _a2_quantized_vectors(vectors)
     quantized, scales = fwht_quantize(vectors.reshape(-1, INDEX_DIM).bfloat16())
     return (quantized.float() * scales[:, None]).to(torch.bfloat16).view_as(vectors)
 
@@ -145,7 +164,7 @@ class AscendHYV4FlashIndexPool(nn.Module):
         pooled = _quantized_vectors(rotate_indexer(pooled, starts, self.rope_dim, self.rope_parameters))
         block_size = pool_cache.shape[1]
         blocks = block_tables[owners, groups // block_size].long()
-        pool_cache[blocks, groups % block_size, 0] = pooled
+        pool_cache[blocks, groups % block_size, 0] = pooled.to(pool_cache.dtype)
 
     def _select_indices(self, query, weights, keys, positions):
         # Preserve near-tied logits until the weighted reduction and top-k.
@@ -197,15 +216,32 @@ class AscendHYV4FlashIndexPool(nn.Module):
 
 
 def absorb_kv_projection(attention, dtype):
-    weight = attention.kv_b_proj.weight
-    if weight.dtype != dtype:
+    projection = attention.kv_b_proj
+    weight = torch_npu.npu_format_cast(projection.weight.detach(), ACL_FORMAT_FRACTAL_ND)
+    if weight.dtype == torch.int8:
+        # W8A8 post-processing transposes this TP shard to [rank, local_outputs].
+        scales = getattr(projection, "weight_scale_fp32", None)
+        outputs = attention.num_local_heads * (attention.qk_nope_head_dim + attention.v_head_dim)
+        if scales is None or scales.shape != (outputs,) or weight.shape != (attention.kv_lora_rank, outputs):
+            raise ValueError("HY4 Flash MLA requires a processed W8A8 KV projection with one scale per output.")
+        weight = (weight.T.float() * scales[:, None]).to(dtype)
+    elif weight.dtype != dtype:
         raise ValueError(f"HY4 Flash long-context MLA needs a dense {dtype} kv_b_proj weight.")
     heads = attention.num_local_heads
-    weight = torch_npu.npu_format_cast(weight.detach(), ACL_FORMAT_FRACTAL_ND)
     weight = weight.reshape(heads, attention.qk_nope_head_dim + attention.v_head_dim, attention.kv_lora_rank)
     key, value = weight.split((attention.qk_nope_head_dim, attention.v_head_dim), dim=1)
     attention._key_projection = key.contiguous()
     attention._value_projection = value.transpose(1, 2).contiguous()
+
+
+def _pack_kv_pages(cache, block_tables, seq_lens):
+    """Gather live KV rows in request order for the TND sparse attention ABI."""
+    block_size = cache.shape[1]
+    parts = []
+    for table, length in zip(block_tables, seq_lens):
+        num_blocks = (length + block_size - 1) // block_size
+        parts.append(cache.index_select(0, table[:num_blocks].long()).flatten(0, 1)[:length])
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
 def run_paged_sparse_attention(attention, hidden, q_c, positions, q, latent, rope, output):
@@ -231,20 +267,34 @@ def run_paged_sparse_attention(attention, hidden, q_c, positions, q, latent, rop
         _write_cache_rows(rope_cache, slots, rope[:tokens, 0])
         q_nope, q_rope = q[:tokens].split((attention.qk_nope_head_dim, attention.qk_rope_head_dim), dim=-1)
         q_absorbed = torch.bmm(q_nope.transpose(0, 1), attention._key_projection).transpose(0, 1).contiguous()
-        attended, softmax_max, softmax_sum = torch.ops._C_ascend.npu_sparse_flash_attention(
+        block_table = metadata.block_tables
+        seq_lens = metadata.seq_lens_gpu[: len(metadata.seq_lens_list)].contiguous()
+        if get_current_hardware_profile().supports(HardwareCapability.HY4_FLASH_TND_SPARSE_ATTENTION):
+            # A2 only returns the softmax statistics needed by HY4's sink with
+            # nonpaged KV. Cache ownership and writes remain paged in vLLM.
+            kv_cache = _pack_kv_pages(kv_cache, block_table, metadata.seq_lens_list)
+            rope_cache = _pack_kv_pages(rope_cache, block_table, metadata.seq_lens_list)
+            seq_lens = seq_lens.cumsum(0, dtype=torch.int32)
+            block_table = None
+            layout = "TND"
+            sparse_attention = torch_npu.npu_sparse_flash_attention
+        else:
+            layout = "PA_BSND"
+            sparse_attention = torch.ops._C_ascend.npu_sparse_flash_attention
+        attended, softmax_max, softmax_sum = sparse_attention(
             query=q_absorbed,
             key=kv_cache,
             value=kv_cache,
             sparse_indices=topk[:, None, :].contiguous(),
             scale_value=attention.scaling,
             sparse_block_size=1,
-            block_table=metadata.block_tables,
+            block_table=block_table,
             actual_seq_lengths_query=metadata.query_start_loc[1:].contiguous(),
-            actual_seq_lengths_kv=metadata.seq_lens_gpu[: len(metadata.seq_lens_list)].contiguous(),
+            actual_seq_lengths_kv=seq_lens,
             query_rope=q_rope.contiguous(),
             key_rope=rope_cache,
             layout_query="TND",
-            layout_kv="PA_BSND",
+            layout_kv=layout,
             sparse_mode=3,
             attention_mode=2,
             return_softmax_lse=True,

@@ -570,3 +570,23 @@ For common environment and installation issues, refer to the [Public FAQs](../..
 Follow `prefill.log` and `decode.log` while weights load and Decode graphs are captured. Start the proxy after both services report `Application startup complete` and their `/health` endpoints return `200`.
 
 If a service exits, inspect its first error and check the model/source paths, visible NPUs, Engram configuration, and UB endpoint directory against the corresponding role script.
+
+## 11 Ascend 910B (Atlas A2)
+
+On Atlas A2 (Ascend 910B2C), the HY4 Flash text route supports:
+
+- **Unquantized BF16** (`--dtype bfloat16 --kv-cache-dtype auto`) and **unquantized FP16** (`--dtype float16 --kv-cache-dtype auto`);
+- **Symmetric dynamic W8A8 INT8** (`compressed-tensors`, `format="int-quantized"`, per-channel INT8 weights and per-token dynamic INT8 activations) with `--dtype bfloat16 --kv-cache-dtype auto`.
+
+For long-context execution beyond the sliding window on A2, `IndexPool` applies Hadamard transform and E4M3FN rounding in FP32, and sparse attention gathers live KV pages into `TND` layout when calling `torch_npu.npu_sparse_flash_attention(..., return_softmax_lse=True)` to preserve the attention sink statistics.
+
+Example eager text-only launch on 16 Ascend 910B2C devices (BF16 or W8A8 INT8):
+
+```bash
+vllm serve "$MODEL" --host 127.0.0.1 --served-model-name hy4 \
+  --tensor-parallel-size 16 --enable-expert-parallel --dtype bfloat16 \
+  --max-model-len 1024 --max-num-seqs 1 --max-num-batched-tokens 1024 \
+  --enforce-eager --no-enable-prefix-caching \
+  --engram-config '{"cpu_offload":true}' --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --load-format safetensors
+```
