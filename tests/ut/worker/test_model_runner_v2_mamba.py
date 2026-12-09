@@ -1764,11 +1764,13 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
     state = _MetadataState(
         vllm_config=SimpleNamespace(num_speculative_tokens=0, parallel_config=None),
         max_model_len=16,
-        mamba_prefix_caching=False,
+        _align_mode=False,
+        prefix_caching=False,
     )
     batch = SimpleNamespace(
         num_reqs=1,
         num_reqs_after_padding=1,
+        mamba_prefill_checkpoints=None,
         num_tokens=1,
         num_tokens_after_padding=1,
         is_prefilling_np=np.array([False]),
