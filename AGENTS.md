@@ -48,11 +48,11 @@ Read linked documentation when it applies to the current task, using the relevan
 
 ### No New Environment Variables
 
-Do not add new environment variables. User-facing configuration belongs in vLLM's additional config mechanism: a typed key under `--additional-config` (offline: `LLM(additional_config={...})`), following the existing sub-config patterns in [vllm_ascend/ascend_config.py](vllm_ascend/ascend_config.py) and documented in [Additional Configuration](docs/source/user_guide/configuration/additional_config.md). The project has already migrated most configuration from environment variables to additional config (see the [migration guide](docs/source/user_guide/configuration/additional_config.md#migration-guide)); do not reverse it.
+Adding an environment variable is not allowed. New configuration goes into vLLM's additional config mechanism: a typed key under `--additional-config` (offline: `LLM(additional_config={...})`), following the existing sub-config patterns in [vllm_ascend/ascend_config.py](vllm_ascend/ascend_config.py) and documented in [Additional Configuration](docs/source/user_guide/configuration/additional_config.md). The project has already migrated most configuration from environment variables to additional config (see the [migration guide](docs/source/user_guide/configuration/additional_config.md#migration-guide)); do not reverse it.
 
-An environment variable is a last resort, only when additional config cannot cover the case — for example, a value needed before vLLM config exists (process bootstrap, subprocess launch). A strong reason is required; "it is simpler" is not one.
+The only exception is a variable that must be introduced because additional config cannot cover the case, for example a value needed before the vLLM config exists (process bootstrap, subprocess launch). In that case the PR must state the strong reason. "It is simpler" is not one, and neither is "the surrounding code already uses an environment variable".
 
-When an environment variable is truly unavoidable, define it in the centralized `env_variables` dictionary in [vllm_ascend/envs.py](vllm_ascend/envs.py).
+When an environment variable must be introduced, define it in the centralized `env_variables` dictionary in [vllm_ascend/envs.py](vllm_ascend/envs.py).
 
 **Requirements:**
 
@@ -73,10 +73,9 @@ For a **new additional config key** (the recommended channel), the PR must show:
 - A table entry in [Additional Configuration](docs/source/user_guide/configuration/additional_config.md) with type, default, and behavior
 - A name that generalizes beyond the model or workload that motivated it
 
-For a **new environment variable** (exceptional), the PR must show a strong reason on top:
+For a **new environment variable**, the PR must show why it must be introduced. This is the exception, and it is held to the strongest bar:
 
-- Why additional config cannot cover the use case
-- The variable name follows the `VLLM_ASCEND_*` naming convention
+- The strong reason additional config cannot cover the use case
 - The default value works for all supported hardware
 - Documentation is added to the `env_variables` dict and reflected in the user-facing [environment variables](docs/source/user_guide/configuration/env_vars.md) page
 
