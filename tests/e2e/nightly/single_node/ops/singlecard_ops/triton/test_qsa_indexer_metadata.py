@@ -114,6 +114,101 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
             assert (buffer[rows:].cpu() == -99).all()
 
 
+@torch.inference_mode()
+def test_paired_metadata_npugraph_replays_updated_inputs():
+    rows, ring_size, ratio = 8, 768, 4
+    offsets = torch.tensor([0, 2, 4, 8], dtype=torch.int32)
+    lengths = torch.tensor([128, 132, 136], dtype=torch.int32)
+    slots = torch.arange(rows, dtype=torch.int64)
+    tables = (
+        torch.tensor([[1], [2], [3]], dtype=torch.int32),
+        torch.tensor([[4, 5], [6, 7], [8, 9]], dtype=torch.int32),
+    )
+    device_offsets = offsets.to("npu")
+    device_lengths = lengths.to("npu")
+    device_slots = slots.to("npu")
+    device_tables = tuple(table.to("npu") for table in tables)
+    builders = (make_builder(ring_size, 1, rows), make_builder(0, ratio, rows))
+
+    def build_pair():
+        finalizers = StepMetadataFinalizers()
+        metadata = tuple(
+            builder.build_for_cudagraph_capture(
+                SimpleNamespace(
+                    query_start_loc=device_offsets,
+                    query_start_loc_cpu=offsets,
+                    seq_lens=device_lengths,
+                    num_actual_tokens=rows,
+                    num_reqs=lengths.numel(),
+                    max_query_len=4,
+                    max_seq_len=136,
+                    block_table_tensor=table,
+                    slot_mapping=device_slots,
+                    step_finalizers=finalizers,
+                    _token_to_req_indices_cache=None,
+                )
+            )
+            for builder, table in zip(builders, device_tables)
+        )
+        finalizers.finalize()
+        return tuple(owner.slot_mapping for owner in metadata)
+
+    def torch_reference():
+        requests = torch.searchsorted(offsets[1:], torch.arange(rows, dtype=torch.int32), right=True).int()
+        return tuple(
+            _build_qsa_metadata_torch(
+                SimpleNamespace(
+                    num_actual_tokens=rows,
+                    query_start_loc=offsets,
+                    query_start_loc_cpu=offsets,
+                    seq_lens=lengths,
+                    block_table_tensor=table,
+                    slot_mapping=slots,
+                    token_to_req_indices=lambda _: requests,
+                ),
+                torch.empty_like(requests),
+                torch.empty_like(slots),
+                torch.empty_like(requests),
+                torch.empty_like(slots),
+                storage_block_size=builder.storage_block_size,
+                compress_ratio=builder.compress_ratio,
+                circular_buffer_size=builder.kv_cache_spec.block_size,
+            )[3]
+            for builder, table in zip(builders, tables)
+        )
+
+    build_pair()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
+        captured_slots = build_pair()
+    for output, builder in zip(captured_slots, builders):
+        assert output.data_ptr() == builder.slot_mapping_buffer.data_ptr()
+
+    def check_replay(expected):
+        graph.replay()
+        for output, reference in zip(captured_slots, expected):
+            torch.testing.assert_close(output.cpu(), reference, atol=0, rtol=0)
+
+    initial = torch_reference()
+    check_replay(initial)
+
+    # Move tokens between requests without changing the captured row count.
+    offsets[1:3] += 2
+    device_offsets.copy_(offsets)
+    moved = torch_reference()
+    assert all(not torch.equal(after, before) for after, before in zip(moved, initial))
+    check_replay(moved)
+
+    # Remap both owners on the same graph. Keep each captured input address.
+    for table, device_table, shift in zip(tables, device_tables, (10, 20)):
+        table.add_(shift)
+        device_table.copy_(table)
+    remapped = torch_reference()
+    assert all(not torch.equal(after, before) for after, before in zip(remapped, moved))
+    check_replay(remapped)
+
+
 def test_separate_local_and_global_layouts():
     offsets = torch.tensor([0, 4], dtype=torch.int32)
     lengths = torch.tensor([16, 20], dtype=torch.int32)
