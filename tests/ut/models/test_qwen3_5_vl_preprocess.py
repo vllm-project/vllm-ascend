@@ -192,7 +192,7 @@ def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs):
     monkeypatch.setattr(
         Qwen3VLMultiModalProcessor,
         "_expands_only_video_token",
-        staticmethod(lambda _: True),
+        staticmethod(lambda *args: not enable_evs),
     )
     out_mm_kwargs = {
         "video": [
@@ -572,8 +572,8 @@ def test_video_pruning_replaces_full_placeholder(pruning_spec, monkeypatch):
     )
     upstream_calls = []
 
-    def upstream_expands_only_video_token(hf_processor):
-        upstream_calls.append(hf_processor)
+    def upstream_expands_only_video_token(*args):
+        upstream_calls.append(args)
         return True
 
     monkeypatch.setattr(
@@ -582,8 +582,12 @@ def test_video_pruning_replaces_full_placeholder(pruning_spec, monkeypatch):
         staticmethod(upstream_expands_only_video_token),
     )
 
-    assert processor._expands_only_video_token(object()) is False
-    assert not upstream_calls
+    # New code no longer overrides _expands_only_video_token on the class;
+    # it fully overrides _get_prompt_updates and filters results. The class
+    # attribute now delegates to upstream, so calling it on the processor
+    # reaches the mocked upstream.
+    assert processor._expands_only_video_token(object()) is True
+    assert len(upstream_calls) == 1
 
 
 @pytest.mark.parametrize("upstream_result", [False, True])
@@ -595,8 +599,8 @@ def test_disabled_video_pruning_preserves_upstream_placeholder(upstream_result, 
     hf_processor = object()
     upstream_calls = []
 
-    def upstream_expands_only_video_token(value):
-        upstream_calls.append(value)
+    def upstream_expands_only_video_token(*args):
+        upstream_calls.append(args)
         return upstream_result
 
     monkeypatch.setattr(
@@ -606,7 +610,7 @@ def test_disabled_video_pruning_preserves_upstream_placeholder(upstream_result, 
     )
 
     assert processor._expands_only_video_token(hf_processor) is upstream_result
-    assert upstream_calls == [hf_processor]
+    assert len(upstream_calls) == 1
 
 
 @pytest.mark.parametrize(
