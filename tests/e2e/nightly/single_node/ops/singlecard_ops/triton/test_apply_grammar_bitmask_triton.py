@@ -8,6 +8,7 @@ import torch_npu  # noqa: F401
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.apply_grammar_bitmask import (
+    _apply_grammar_bitmask_kernel_impl,
     apply_grammar_bitmask_npu,
 )
 
@@ -188,7 +189,12 @@ def test_apply_grammar_bitmask_no_recompile_across_num_masks(monkeypatch):
     import triton.compiler
 
     device = torch.device("npu:0")
-    vocab_size = VOCAB_SIZE
+    # Use vocab_size == BLOCK_SIZE so num_vocab_blocks == 1 and the sweep
+    # crosses total_tasks == 1 -> 2 (the integer specialization boundary in
+    # Triton-Ascend when do_not_specialize is absent). Use a fresh MASK_STRIDE
+    # not warmed by earlier tests in this module.
+    vocab_size = BLOCK_SIZE
+    mask_stride = 16
     bitmask_words = (vocab_size + 31) // 32
     logits = torch.randn((64, vocab_size), dtype=torch.bfloat16, device=device)
     cu_num_logits = torch.arange(0, 65, dtype=torch.int32, device=device)
@@ -201,7 +207,7 @@ def test_apply_grammar_bitmask_no_recompile_across_num_masks(monkeypatch):
         compile_calls += 1
         return orig_compile(*args, **kwargs)
 
-    # Warm the single specialization with num_masks=1.
+    # Warm the single specialization with num_masks=1 (total_tasks=1).
     mapping_1 = torch.zeros((1,), dtype=torch.int32, device=device)
     bitmask_1 = torch.full((1, bitmask_words), -1, dtype=torch.int32, device=device)
     apply_grammar_bitmask_npu(
@@ -212,18 +218,34 @@ def test_apply_grammar_bitmask_no_recompile_across_num_masks(monkeypatch):
         bitmask_1,
         bitmask_1.stride(0),
         vocab_size,
-        MASK_STRIDE=MASK_STRIDE,
+        MASK_STRIDE=mask_stride,
         BLOCK_SIZE=BLOCK_SIZE,
     )
     torch.npu.synchronize()
 
-    # Patch both entry points; the positive control below verifies patch effectiveness.
-    monkeypatch.setattr(triton.compiler, "compile", _counting_compile)
-    if getattr(triton, "compile", None) is orig_compile:
-        monkeypatch.setattr(triton, "compile", _counting_compile)
+    # Patch the warmed JITFunction's cached compile callable (Triton binds
+    # ``self.compile`` during the first call's binder init) to avoid
+    # leaking the spy into unrelated kernels; fall back to module aliases
+    # only if the instance attribute is absent.
+    orig_kernel_compile = getattr(_apply_grammar_bitmask_kernel_impl, "compile", None)
+    if callable(orig_kernel_compile):
+        if orig_kernel_compile is orig_compile:
+            monkeypatch.setattr(_apply_grammar_bitmask_kernel_impl, "compile", _counting_compile)
+        else:
+
+            def _counting_kernel_compile(*args, **kwargs):
+                nonlocal compile_calls
+                compile_calls += 1
+                return orig_kernel_compile(*args, **kwargs)
+
+            monkeypatch.setattr(_apply_grammar_bitmask_kernel_impl, "compile", _counting_kernel_compile)
+    else:
+        monkeypatch.setattr(triton.compiler, "compile", _counting_compile)
+        if getattr(triton, "compile", None) is orig_compile:
+            monkeypatch.setattr(triton, "compile", _counting_compile)
 
     for num_masks in (2, 3, 4, 16, 17, 64, 1):
-        mapping = torch.arange(num_masks, dtype=torch.int32, device=device) * MASK_STRIDE
+        mapping = torch.arange(num_masks, dtype=torch.int32, device=device) * mask_stride
         bitmask = torch.full((num_masks, bitmask_words), -1, dtype=torch.int32, device=device)
         apply_grammar_bitmask_npu(
             logits,
@@ -233,15 +255,15 @@ def test_apply_grammar_bitmask_no_recompile_across_num_masks(monkeypatch):
             bitmask,
             bitmask.stride(0),
             vocab_size,
-            MASK_STRIDE=MASK_STRIDE,
+            MASK_STRIDE=mask_stride,
             BLOCK_SIZE=BLOCK_SIZE,
         )
     torch.npu.synchronize()
 
     assert compile_calls == 0
 
-    # Positive control: changing MASK_STRIDE to a fresh constexpr must trigger compilation
-    # (guards against false-green patching if Triton changes its compile entry point).
+    # Positive control: changing MASK_STRIDE to a fresh constexpr must trigger
+    # exactly 1 compile entry call (guards against false-green patching).
     apply_grammar_bitmask_npu(
         logits,
         logits.stride(0),
@@ -250,8 +272,8 @@ def test_apply_grammar_bitmask_no_recompile_across_num_masks(monkeypatch):
         bitmask_1,
         bitmask_1.stride(0),
         vocab_size,
-        MASK_STRIDE=MASK_STRIDE + 1,
+        MASK_STRIDE=mask_stride + 1,
         BLOCK_SIZE=BLOCK_SIZE,
     )
     torch.npu.synchronize()
-    assert compile_calls >= 1
+    assert compile_calls == 1
