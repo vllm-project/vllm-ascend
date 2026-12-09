@@ -1,0 +1,4 @@
+pr: 25267
+entries:
+  - category: performance
+    text: Registered Qwen4Exp PLE lookup (BF16/INT8/MXFP8) and QSA LightningV2 input preparation Triton kernels into JIT kernel warmup to avoid first-request compilation latency.
