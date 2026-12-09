@@ -65,7 +65,7 @@ def try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin):
         or query.dtype != torch.bfloat16
         or not query.is_contiguous()
         or dim != 128
-        or not 0 < tokens <= 8
+        or not 0 < tokens <= 16
         or not 0 < heads <= 64
         or log_positions.shape != (tokens,)
         or weight.shape != (heads,)
