@@ -4,5 +4,6 @@ entries:
     text: Qwen3 attention can use fused Q/K RMSNorm and RoPE on Ascend without model-level compilation for supported BF16 inputs when `fuse_qknorm_rope` is enabled.
   - category: breaking
     text: >-
-      All compiler fusion passes are planned for removal in the next vLLM Ascend release.
+      The `torch.compile` model compilation path and all compiler fusion passes in vLLM Ascend are deprecated and planned for removal in the next vLLM Ascend release.
       Removing `QKNormRopeFusionPass` may affect RMSNorm and RoPE fusion in Gemma4.
+      For supported workloads, set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` to use Breakable ACLGraph.
