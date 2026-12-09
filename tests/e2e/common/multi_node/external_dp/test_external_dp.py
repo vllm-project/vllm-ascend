@@ -15,6 +15,10 @@ import pytest
 
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
     PROXY_BACKEND_MOTOR,
+    TEST_CONTENT_CHAT_COMPLETION,
+    TEST_CONTENT_MESSAGES,
+    TEST_CONTENT_RESPONSES,
+    TEST_CONTENT_SPEC_DECODE_ACCEPTANCE,
     ExternalDPConfig,
     ExternalDPConfigLoader,
     RankInfo,
@@ -44,17 +48,17 @@ from tests.e2e.common.spec_decode import (
     make_chat_warmup_fn,
     select_acceptance_case,
 )
-from tests.SIT.cases.features.anthropic_api_compatibility.messages_checks import (
+from tests.SIT.cases.features.openai_api_compatibility.anthropic_api_compatibility.messages_checks import (
     MESSAGES_HEADERS,
     MESSAGES_PATH,
     messages_cases,
 )
-from tests.SIT.cases.features.api_test_client import (
+from tests.SIT.cases.features.openai_api_compatibility.responses_checks import RESPONSES_PATH, responses_cases
+from tests.SIT.cases.features.openai_api_compatibility.utility.api_test_client import (
     API_CONNECT_TIMEOUT_SECONDS,
     API_REQUEST_TIMEOUT_SECONDS,
     capture_request,
 )
-from tests.SIT.cases.features.openai_api_compatibility.responses_checks import RESPONSES_PATH, responses_cases
 from tools.aisbench import run_aisbench_cases
 from tools.profiling.capture import ProfileSpec, ServeManifest, profile_root
 
@@ -347,8 +351,8 @@ def _run_benchmarks_with_acceptance_window_ext(
 
 async def _run_api_checks(config: ExternalDPConfig, target: str, log_dir: Path) -> None:
     checks = (
-        ("responses", RESPONSES_PATH, responses_cases, None),
-        ("messages", MESSAGES_PATH, messages_cases, MESSAGES_HEADERS),
+        (TEST_CONTENT_RESPONSES, RESPONSES_PATH, responses_cases, None),
+        (TEST_CONTENT_MESSAGES, MESSAGES_PATH, messages_cases, MESSAGES_HEADERS),
     )
     selected = [check for check in checks if check[0] in config.test_content]
     if not selected:
@@ -429,7 +433,7 @@ async def test_external_dp() -> None:
                 first_server_cmd = _get_first_server_cmd(config, ranks, all_commands)
                 completion_server, tokenize_server, metrics_servers = _build_external_dp_servers(config, ranks)
 
-                if "chat_completion" in config.test_content:
+                if TEST_CONTENT_CHAT_COMPLETION in config.test_content:
                     logger.info("Running chat_completion tests")
                     _run_chat_completion_ext(config, completion_server, tokenize_server, first_server_cmd)
 
@@ -440,7 +444,7 @@ async def test_external_dp() -> None:
                         target,
                         _format_benchmark_cases(config),
                     )
-                if "spec_decode_acceptance" in config.test_content:
+                if TEST_CONTENT_SPEC_DECODE_ACCEPTANCE in config.test_content:
                     _run_benchmarks_with_acceptance_window_ext(
                         config=config,
                         ranks=ranks,
