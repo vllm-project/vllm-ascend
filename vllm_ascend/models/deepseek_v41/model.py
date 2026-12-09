@@ -156,7 +156,11 @@ if TYPE_CHECKING:
 if TYPE_CHECKING or not vllm_version_is("0.34.0"):
     from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 else:
-    WeightReloadValidator = object  # v0.34.0 validates at the Ascend worker entry point.
+
+    class WeightReloadValidator:
+        # v0.34.0 validates at the Ascend worker entry point. The compile
+        # decorator appends another mixin, so this base cannot be object itself.
+        pass
 
 
 def _retain_local_engram_tables(model):
