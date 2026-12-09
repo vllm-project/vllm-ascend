@@ -386,22 +386,18 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     ],
 )
 def test_hy4_vocab_indices_require_sharded_prefill(monkeypatch, model_type, role, tp_size, expected):
-    module = "vllm_ascend.ops.vocab_parallel_embedding"
-    config = (
-        SimpleNamespace(
-            model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(model_type=model_type)),
-            kv_transfer_config=SimpleNamespace(kv_role=role),
-        )
-        if model_type is not None
-        else None
+    from vllm_ascend.models.hy_v4_flash import vocab
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(model_type=model_type)),
+        kv_transfer_config=SimpleNamespace(kv_role=role),
     )
-    get_config = MagicMock(return_value=config)
-    monkeypatch.setattr(f"{module}.get_current_vllm_config_or_none", get_config)
-    monkeypatch.setattr(f"{module}.HAS_TRITON", True)
-    monkeypatch.setattr(f"{module}.is_950", lambda: True)
+    monkeypatch.setattr(vocab, "HAS_TRITON", True)
+    monkeypatch.setattr(vocab, "is_950", lambda: True)
     layer, _ = _exchange_embedding(monkeypatch, VocabParallelMode.STANDARD, tp_size=tp_size)
-    assert layer._use_hy4_vocab_indices is expected
-    assert get_config.call_count == int(tp_size > 1)
+    assert layer.sharded_lookup is None
+    vocab.PrefillVocabLookup.configure(layer, config)
+    assert isinstance(layer.sharded_lookup, vocab.PrefillVocabLookup) is expected
 
 
 @pytest.mark.parametrize(

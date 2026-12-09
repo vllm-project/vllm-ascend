@@ -15,6 +15,8 @@ entries:
       speculative decoding. ModelSlim W4A8_MXFP checkpoints with group size
       32 use --quantization ascend on both services. Dedicated Prefill can
       also use W4A4_MXFP4 with group size 32 while Decode uses W4A8_MXFP.
+      Eager Prefill uses the standard vLLM sampler, including greedy sampling.
+      Producers using enable_sparse_prefill_catlass require ascend-catlass==2.3.0.
       Dedicated Prefill supports
       TP4 and eager TP2/PP2. Use hy4flash_dfly_dp_graph for local TP1/DP
       draft graph capture with FULL_DECODE_ONLY. Local DP ranks can share a
@@ -40,6 +42,8 @@ entries:
       INT8 tables. CPU-offloaded INT8 Engram weights on eligible Prefill
       instances are read and dequantized directly on the NPU.
       Eligible DP Prefill ranks select experts before gathering routing data.
+      W4A4 Prefill fuses clipped SwiGLU and FP4 quantization for supported
+      group layouts. Paged Decode batches IndexPool tail key encoding.
       Eligible eager TP1 Prefill overlaps index and output-gate projections
       with attention work and uses fused iHC boundaries and wider attention
       batches. Set --attention_config.indexer_kv_dtype fp8 on Prefill to

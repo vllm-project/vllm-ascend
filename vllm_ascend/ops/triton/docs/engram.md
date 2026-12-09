@@ -2,9 +2,8 @@
 
 ## Responsibilities
 
-Model code owns embedding tables, request state and auxiliary streams. The
-Triton implementations live in `ops/triton`; moving them does not change the
-table layout or arithmetic.
+Model code owns embedding tables, request state and auxiliary streams. Shared
+Triton implementations live in `ops/triton`. HY4-specific kernels live with the model.
 
 | Source | Operation and layout |
 | --- | --- |
@@ -19,12 +18,13 @@ table layout or arithmetic.
 
 ## HY4 Flash on Ascend 950DT
 
+The model-specific kernels live in [engram_kernels.py](../../../models/hy_v4_flash/engram_kernels.py).
 HY4 keeps table ownership and checkpoint loading in its model layer. The
 worker schedules native BF16 host lookup and owns the pinned buffers until
 the device has consumed them. The model uses the V4.1 host registration
 implementation for private and DP-shared UVA tables.
 
-- `engram_lookup.py` gathers HY4 rows into FP32 outputs shaped
+- `engram_kernels.py` gathers HY4 rows into FP32 outputs shaped
   `[tokens, local_heads, width]`. A negative hash produces zero. A positive
   hash outside the local vocabulary is clamped to the shard boundary. FP8
   tables use one BF16 scale per row. Contiguous BF16 mappings retain their
@@ -32,7 +32,7 @@ implementation for private and DP-shared UVA tables.
 - HY4 groupwise INT8 checkpoints use the model lookup fallback. It gathers
   the INT8 codes, multiplies by their FP32 group scales and zeroes hashes
   outside the local vocabulary shard before returning rows on the input device.
-- `engram_gate.py` applies HY4's learned per-channel residual scales. The
+- `engram_kernels.py` applies HY4's learned per-channel residual scales. The
   single-channel, four-channel and fused-residual Prefill paths use the same
   gate calculation, including BF16 rounding after scaling, square root and sign.
   Decode retains its packed and individual projection paths.

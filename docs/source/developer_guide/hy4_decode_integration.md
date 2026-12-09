@@ -32,7 +32,8 @@ to that host's per-device transport descriptors. Start the PD proxy separately.
 For native CPU Engram lookup, compile `engram_row_lookup_cpu.cpp` with
 `g++ -O3 -std=c++17 -shared -fPIC -fvisibility=hidden` and install the resulting
 `engram_row_lookup_cpu.so` beside its source before starting workers.
-An absent library retains host gather. CPU offload and DP shared tables
+Platform wheels can include a prebuilt library. Source-only wheels include the
+C++ source for compilation on the deployment host. An absent library retains host gather. CPU offload and DP shared tables
 remain controlled by `--engram-config`.
 
 ### ModelSlim checkpoints

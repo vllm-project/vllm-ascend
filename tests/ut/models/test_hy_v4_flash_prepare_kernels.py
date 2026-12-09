@@ -195,6 +195,7 @@ def test_compact_draft_c8_rows_preserves_request_order(queries):
         expected_indices[max(count, 1) :] = -1
         assert torch.equal(indices[query, 0, 0], expected_indices)
 
+
 @pytest.mark.parametrize("queries", [1, 6])
 def test_compact_draft_c8_rows_shares_causal_history(queries):
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES

@@ -3,12 +3,10 @@
 """Experimental direct-paged C8 attention for HY4 sparse Decode."""
 
 import torch
-from vllm.logger import init_logger
+from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
-
-logger = init_logger(__name__)
 
 
 def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):

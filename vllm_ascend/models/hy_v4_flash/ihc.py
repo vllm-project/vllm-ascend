@@ -601,6 +601,7 @@ class FlashHCLayer(HYV4HCLayer):
         pre = self.hc_pre
         width, channels = self.config.hidden_size, pre.hc_mult
         weight = pre.hc_fn.weight
+        shard = embedding.sharded_lookup.shard_parameters(embedding)
         if (
             channels != 4
             or not 0 < width <= 4096
@@ -611,12 +612,12 @@ class FlashHCLayer(HYV4HCLayer):
             or pre.hc_scale.dtype != torch.float32
             or pre.hc_base.shape != (2 * channels,)
             or pre.hc_base.dtype != torch.float32
-            or embedding.hy4_prefill_vocab_parameters() is None
+            or shard is None
             or embedding.weight.shape[1] != width
             or embedding.weight.dtype != torch.bfloat16
         ):
             return
-        org_start, org_end, added_start, added_end, added_local, _ = embedding.hy4_prefill_vocab_parameters()
+        org_start, org_end, added_start, added_end, added_local, _ = shard
         vocab_size = embedding.num_embeddings
         ranges = [(org_start, org_end, 0), (added_start, added_end, added_local)]
         # CANN changes FP32 accumulation across batch shapes. Use the exact

@@ -11,8 +11,9 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.models.hy_v4_flash.rope import has_prefill_rope_row, prefill_rope_position
 from vllm_ascend.ops.triton.block_table.compute_slot_mappings import _slots_from_positions
-from vllm_ascend.ops.triton.hy4_vocab_lookup import rank_local_vocab_index
 from vllm_ascend.worker.v2.input_batch import PreparedPrefillInputs
+
+from .vocab import rank_local_vocab_index
 
 
 @triton.jit

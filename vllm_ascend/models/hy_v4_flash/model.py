@@ -7,7 +7,7 @@ from functools import cache
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
+from vllm.distributed import get_pp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -18,8 +18,7 @@ from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.device.device_config import get_ascend_device_type, is_950
-from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 
@@ -30,8 +29,8 @@ from .config import has_cann_prefill_operators, is_decode_consumer, uses_eager_p
 from .engram import FlashEngram, FlashNgramHashState
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
+from .vocab import PrefillVocabLookup
 
-FLASHCOMM_950_PEER_BYTES = 768 * 1024
 logger = init_logger_ascend(__name__)
 
 
@@ -346,19 +345,9 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     engram_hash_cls = FlashNgramHashState
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        if vllm_config.parallel_config.use_sequence_parallel_moe and get_ascend_device_type() == AscendDeviceType.A5:
-            parallel = vllm_config.parallel_config
-            native_tp2 = parallel.tensor_parallel_size == 2 and parallel.pipeline_parallel_size == 2
-            for group in (get_tp_group(), get_ep_group()):
-                # The dedicated TP2 x PP2 prefill path uses native two-rank
-                # collectives. Keep the payload cap on larger or unqualified groups.
-                group.device_communicator.max_sequence_collective_peer_bytes = (
-                    None
-                    if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
-                    else FLASHCOMM_950_PEER_BYTES
-                )
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        PrefillVocabLookup.configure(self.embed_tokens, vllm_config)
         if self.enable_ihc and get_pp_group().is_last_rank:
             self.hc_head = FlashHCHeadLayer(
                 self.config,

@@ -363,9 +363,7 @@ def test_prefill_indexer_uses_configured_group_geometry(rows, ratio, budget):
     weights = torch.ones(rows, 16, device="npu")
     positions = torch.arange(first, first + rows, dtype=torch.int64, device="npu")
     tail = prepare_tail(positions, ratio)
-    selected = select_many_c8(
-        query, weights, pack_c8_li_rows(pool), first + 16, tail=tail, ratio=ratio, budget=budget
-    )
+    selected = select_many_c8(query, weights, pack_c8_li_rows(pool), first + 16, tail=tail, ratio=ratio, budget=budget)
     assert selected.shape == (rows, (budget + 1) * ratio)
     assert torch.equal(selected[:, -ratio:], tail)
     history = selected[:, :-ratio]

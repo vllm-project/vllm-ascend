@@ -127,3 +127,43 @@ def test_hy4_prefill_cache_mapping_matches_mrv2(fusion_first):
             for group_pages in pages
         ]
         torch.testing.assert_close(first_slots, torch.tensor(expected_slots, dtype=torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="HY4 Prefill targets A5")
+def test_prefill_vocab_keeps_rank_mask_after_weight_replacement():
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.models.hy_v4_flash.vocab import PrefillVocabLookup
+    from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
+
+    # Isolate one TP rank's contribution before the existing all-reduce.
+    layer = object.__new__(AscendVocabParallelEmbedding)
+    torch.nn.Module.__init__(layer)
+    reference = torch.arange(1, 49, dtype=torch.bfloat16, device="npu").view(6, 8)
+    layer.weight = torch.nn.Parameter(torch.empty_like(reference), requires_grad=False)
+    layer.tp_size = 2
+    layer.parallel_mode = VocabParallelMode.STANDARD
+    layer.output_reduce_group = layer.token_exchange_group = None
+    layer.quant_method = UnquantizedEmbeddingMethod()
+    layer.shard_indices = SimpleNamespace(
+        org_vocab_start_index=8,
+        org_vocab_end_index=11,
+        num_org_vocab_padding=1,
+        added_vocab_start_index=20,
+        added_vocab_end_index=22,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(model_type="hy_v4_flash")),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+    )
+    PrefillVocabLookup.configure(layer, config)
+    layer.weight.copy_(reference)
+    assert layer.sharded_lookup.shard_parameters(layer) == (8, 11, 20, 22, 4, 6)
+    ids = torch.tensor([7, 8, 10, 11, 20, 21, 22], dtype=torch.int32, device="npu")
+    zero = torch.zeros_like(reference[0])
+    expected = torch.stack([zero, reference[0], reference[2], zero, reference[4], reference[5], zero])
+    torch.testing.assert_close(layer(ids), expected, rtol=0, atol=0)
+    # A reloaded tensor can lack the sentinel row. Recompute the rank mask.
+    layer.weight = torch.nn.Parameter(reference * 2, requires_grad=False)
+    assert layer.sharded_lookup.shard_parameters(layer) is None
+    torch.testing.assert_close(layer(ids), 2 * expected, rtol=0, atol=0)

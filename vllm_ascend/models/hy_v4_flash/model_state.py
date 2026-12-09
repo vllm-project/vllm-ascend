@@ -19,11 +19,6 @@ from vllm_ascend.ascend_forward_context import enable_read_only_prefill_mc2_mask
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
-from vllm_ascend.ops.triton.engram_lookup import (
-    pack_engram_row_hashes,
-    scatter_engram_rows,
-    try_gather_decode_engram_rows,
-)
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -32,6 +27,11 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from .attention_metadata import flash_metadata_batch
 from .attention_ops import uses_decode_fusions
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
+from .engram_kernels import (
+    pack_engram_row_hashes,
+    scatter_engram_rows,
+    try_gather_decode_engram_rows,
+)
 from .rope import Hy4PrefillRopeState, has_prefill_rope_row, prefill_rope_position
 from .sparse_catlass import validate_backend as validate_catlass_backend
 
@@ -719,7 +719,8 @@ class FlashModelState(AscendModelState):
                 self.prompt_embeds_state is None
                 and self.mm_pruner is None
                 and not self._flash_model.uses_dfly
-                and embedding.hy4_prefill_vocab_parameters() is not None
+                and getattr(embedding, "sharded_lookup", None) is not None
+                and embedding.sharded_lookup.shard_parameters(embedding) is not None
             ):
                 self._prefill_vocab_embedding = embedding
             first_layer = self._flash_model.layers[0]
@@ -781,7 +782,8 @@ class FlashModelState(AscendModelState):
             inputs.update(self.prepare_engram_inputs(input_batch, req_states))
         indices = prefill.vocab_indices if prefill is not None else None
         if indices is not None and not self.supports_mm_inputs:
-            inputs["inputs_embeds"] = self._prefill_vocab_embedding.embed_hy4_local_indices(indices)
+            embedding = self._prefill_vocab_embedding
+            inputs["inputs_embeds"] = embedding.sharded_lookup.embed_local_indices(embedding, indices)
             prefill.text_vocab_embeddings = True
         if prefill is not None and prefill.text_vocab_embeddings:
             inputs["first_ihc_vocab"] = True
@@ -892,7 +894,7 @@ class FlashModelState(AscendModelState):
 
     def prefill_vocab_parameters(self):
         embedding = self._prefill_vocab_embedding
-        return None if embedding is None else embedding.hy4_prefill_vocab_parameters()
+        return None if embedding is None else embedding.sharded_lookup.shard_parameters(embedding)
 
     def prepare_inputs_embeds(
         self, scheduled_encoder_inputs, input_batch: "AscendInputBatch", req_states
@@ -921,7 +923,8 @@ class FlashModelState(AscendModelState):
         indices = prefill.vocab_indices if prefill is not None else None
         needs_mm_token_mask = is_mm_embed is not None and getattr(self.model, "_has_oov_mm_tokens", False)
         if indices is not None and not mm_embeds and not needs_mm_token_mask:
-            embeddings = self._prefill_vocab_embedding.embed_hy4_local_indices(indices)
+            embedding = self._prefill_vocab_embedding
+            embeddings = embedding.sharded_lookup.embed_local_indices(embedding, indices)
             prefill.text_vocab_embeddings = True
         else:
             embeddings = self.model.embed_input_ids(
