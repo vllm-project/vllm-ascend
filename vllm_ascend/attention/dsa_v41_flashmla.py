@@ -19,6 +19,7 @@ from vllm_ascend.attention.dsa_v41 import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,
@@ -265,6 +266,31 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 attn.rotary_emb.flashmla_rope_table,
             )
 
+    @staticmethod
+    def _prefill_swa_slots(attn, metadata, latent):
+        if (
+            getattr(metadata, "num_prefills", 0) > 0
+            and metadata.num_decodes == 0
+            and metadata.global_metadata is None
+            and metadata.positions is not None
+            and metadata.flat_slot_mapping is not None
+            and latent.dtype == torch.bfloat16
+            and latent.shape[-1] == 512
+            and (getattr(attn.kv_norm, "bias", None) is None or not getattr(attn.kv_norm, "bias_loaded", True))
+        ):
+            return metadata.flat_slot_mapping[: latent.shape[0]]
+        return None
+
+    def _write_prefill_swa(self, attn, metadata, latent, slots):
+        self.kv_ops.fused_norm_rope_write(
+            attn.dsa_attn.swa_cache_layer.kv_cache,
+            slots,
+            latent,
+            attn.kv_norm,
+            metadata.positions[: latent.shape[0]],
+            attn.rotary_emb.flashmla_rope_table,
+        )
+
     def _can_project_c2(self, compressor, hidden_states):
         return (
             compressor.c2_projection_weight is not None
@@ -355,15 +381,19 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                 else:
                     q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
-                kv = (
-                    self._project_kv(attn, hidden_states, cos, sin)
-                    if prefill_qkv is None
-                    else self._normalize_kv(attn, prefill_qkv[1], cos, sin)
-                )
+                swa = local_metadata.swa
+                slots = None if prefill_qkv is None else self._prefill_swa_slots(attn, swa, prefill_qkv[1])
+                if slots is not None:
+                    self._write_prefill_swa(attn, swa, prefill_qkv[1], slots)
+                else:
+                    kv = (
+                        self._project_kv(attn, hidden_states, cos, sin)
+                        if prefill_qkv is None
+                        else self._normalize_kv(attn, prefill_qkv[1], cos, sin)
+                    )
+                    self._write_swa_cache(attn, swa, kv)
             else:
                 q = qr = None
-                kv = hidden_states.new_empty((0, attn.head_dim))
-            self._write_swa_cache(attn, local_metadata.swa, kv)
         prepared_indexer = None
         if q is not None:
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
@@ -371,30 +401,69 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
 
     def _multistream_projected_qkv(self, attn, cos, sin, swa_metadata, projected):
-        main_stream = torch.npu.current_stream()
-        aux_stream = dsv4_dsa_overlap_stream()
         wq_b = attn.dsa_attn.dsa_attn.impl.cv_wq_b
         q_a, kv = projected
-        qr = attn.q_norm(q_a)
-        q_b_quant, q_b_scale = wq_b.quantize(qr)
+        fused_indexer = self.role.is_index_source and attn.indexer.fused_prologue_qw is not None
+        q_b_input = None
+        if getattr(swa_metadata, "num_decodes", None) == 0:
+            q_b_input = self._fuse_prefill_q_norm(attn, wq_b, q_a, fused_indexer)
+        if q_b_input is None:
+            qr = attn.q_norm(q_a)
+            q_b_input = wq_b.quantize(qr)
+        else:
+            qr = None
 
-        # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
-        # A5 prefill/mixed cache publication follows the stream join below.
         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
-        part3_start = main_stream.record_event()
-        with npu_stream_switch(aux_stream):
-            aux_stream.wait_event(part3_start)
-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
-            if not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
-        q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
-        main_stream.wait_stream(aux_stream)
+        slots = self._prefill_swa_slots(attn, swa_metadata, kv)
+        run_aux = slots is None or not write_cache_on_main
+        if run_aux:
+            # Keep the existing placement of cache publication relative to the Q-B GEMM.
+            main_stream = torch.npu.current_stream()
+            aux_stream = dsv4_dsa_overlap_stream()
+            part3_start = main_stream.record_event()
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(part3_start)
+                if slots is not None:
+                    self._write_prefill_swa(attn, swa_metadata, kv, slots)
+                else:
+                    kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
+                    self._apply_rotary(attn, kv, cos, sin)
+                    kv = kv.squeeze(1)
+                    if not write_cache_on_main:
+                        self._write_swa_cache(attn, swa_metadata, kv)
+        q = wq_b.matmul(*q_b_input, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+        if run_aux:
+            main_stream.wait_stream(aux_stream)
         if write_cache_on_main:
-            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
-        if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
-            qr = (q_b_quant, q_b_scale)
-        return q, qr
+            if slots is not None:
+                self._write_prefill_swa(attn, swa_metadata, kv, slots)
+            else:
+                self._write_swa_cache(attn, swa_metadata, kv)
+        return q, q_b_input if fused_indexer else qr
+
+    def _fuse_prefill_q_norm(self, attn, wq_b, q_a, fused_indexer):
+        scheme = getattr(wq_b, "_mxfp8_quant_method", None)
+        norm = attn.q_norm
+        if (
+            (self.role.is_index_source and not fused_indexer)
+            or scheme is None
+            or scheme.group_size != MX_GROUP_SIZE
+            or wq_b._has_communication
+            or q_a.dtype != torch.bfloat16
+            or norm.weight.dtype != q_a.dtype
+            or (getattr(norm, "bias", None) is not None and getattr(norm, "bias_loaded", True))
+            or not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            or not hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
+        ):
+            return None
+        quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+            q_a,
+            norm.weight,
+            epsilon=norm.variance_epsilon,
+            scale_alg=scheme.dynamic_mx_quant_scale_alg,
+            dst_type=torch.float8_e4m3fn,
+        )
+        return quantized, scale
 
     def _compress_and_write_caches(
         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None
