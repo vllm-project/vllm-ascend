@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gather and dequantize INT8/MXFP8 PLE rows from registered host memory."""
 
+from dataclasses import dataclass
+
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 PLE_GROUP_SIZE = 32
@@ -128,3 +132,61 @@ def lookup_quantized(code_chunk_ptrs, scales, embedding_ids, output, shard_start
         triton.next_power_of_2(width),
         is_mxfp8,
     )
+
+
+class PleLookupQuantizedKernel(AscendTritonJitKernel["PleLookupQuantizedKernel.CompileKey"]):
+    """JIT warmup owner for the quantized (INT8/MXFP8) PLE host-lookup kernel."""
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        width: int
+        chunk_rows: int
+        is_mxfp8: bool
+        ids_dtype: torch.dtype
+
+    kernel = _lookup_quantized
+
+    def get_warmup_keys(self, width: int, chunk_rows: int, is_mxfp8: bool) -> list[CompileKey]:
+        return [self.CompileKey(width, chunk_rows, is_mxfp8, dtype) for dtype in (torch.int32, torch.int64)]
+
+    def warmup_inputs(self, key: CompileKey) -> dict[str, dict[str, object]]:
+        scale_dtype = torch.uint8 if key.is_mxfp8 else torch.float32
+        scale_cols = key.width // PLE_GROUP_SIZE
+        return {
+            "launch_kwargs": {
+                "code_chunk_ptrs": TritonWarmupTensor(torch.int64, (1,), (1,)),
+                "scales": TritonWarmupTensor(scale_dtype, (1, scale_cols), (scale_cols, 1)),
+                "embedding_ids": TritonWarmupTensor(key.ids_dtype, (1,), (1,)),
+                "output": TritonWarmupTensor(torch.bfloat16, (1, key.width), (key.width, 1)),
+                "shard_start": 0,
+                "shard_end": 2,
+                "EMBEDDING_WIDTH": key.width,
+                "CHUNK_ROWS": key.chunk_rows,
+                "GROUP_SIZE": PLE_GROUP_SIZE,
+                "BLOCK_SIZE": triton.next_power_of_2(key.width),
+                "IS_MXFP8": key.is_mxfp8,
+            }
+        }
+
+    def __call__(self, launch_kwargs: dict[str, object]):
+        return self.launch(((1,), launch_kwargs), {})
+
+
+_PLE_LOOKUP_QUANTIZED_KERNEL = PleLookupQuantizedKernel()
+
+
+def register_ple_lookup_quantized_warmup(width: int, chunk_rows: int, *, is_mxfp8: bool) -> bool:
+    """Register the quantized PLE lookup kernel for JIT warmup."""
+    if (
+        not isinstance(is_mxfp8, bool)
+        or isinstance(width, bool)
+        or isinstance(chunk_rows, bool)
+        or not isinstance(width, int)
+        or not isinstance(chunk_rows, int)
+        or width <= 0
+        or width % PLE_GROUP_SIZE != 0
+        or chunk_rows <= 0
+    ):
+        return False
+    _PLE_LOOKUP_QUANTIZED_KERNEL.register_warmup(width, chunk_rows, is_mxfp8)
+    return True
