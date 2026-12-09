@@ -219,6 +219,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
 
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=256
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "${WEIGHT_PATH}" \
@@ -229,6 +230,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --trust-remote-code \
       --quantization ascend \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --data-parallel-size 4 \
       --api-server-count 1 \
