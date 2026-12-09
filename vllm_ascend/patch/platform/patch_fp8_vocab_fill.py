@@ -23,13 +23,18 @@ Why: Once lm_head is quantized to MXFP8 the param dtype becomes FLOAT8_E4M3FN, a
      (EZ1001: Tensor self not implemented for DT_FLOAT8_E4M3FN), and it validates by
      dtype rather than by whether the slice is empty, so the engine fails to start
      even when there are no padding rows.
-How: Wrap weight_loader on the vllm-ascend side. Only when the param dtype is fp8,
-     fill_ is replaced by a zero-fill through a uint8 view (the fp8 bit pattern
-     0x00 is +0.0). Non-fp8 dtypes keep the original implementation, the runtime
-     hot path is not involved, and there is no behaviour change.
+How: Wrap weight_loader on the vllm-ascend side. Inside the call, and only for an fp8
+     param, torch.Tensor.fill_ is temporarily replaced by a zero-fill through a uint8
+     view (the fp8 bit pattern 0x00 is +0.0). The override is gated on the loading
+     thread, delegates every non-fp8 tensor to the original fill_, and is reference
+     counted so that a concurrent loader cannot restore it too early. Non-fp8 params
+     never enter the override at all, the runtime hot path is not involved, and there
+     is no behaviour change.
 Future plan: This patch can be removed once CANN supports fp8 InplaceFillScalar, or
      once vLLM adds the dtype check inside the loader itself.
 """
+
+import threading
 
 import torch
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -39,6 +44,14 @@ _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 _orig_weight_loader = VocabParallelEmbedding.weight_loader
 _orig_fill_ = torch.Tensor.fill_
 
+# Set only on the thread that is executing our weight_loader. Any other thread
+# reaching the override falls through to the original fill_ unchanged.
+_loading = threading.local()
+# The global override is reference counted so that a concurrent loader cannot
+# restore the original fill_ while another call still needs the override.
+_swap_lock = threading.Lock()
+_swap_depth = 0
+
 
 def _fp8_safe_fill_(self, value):
     """fill_ for fp8 tensors: bypass aclnnInplaceFillScalar, unsupported on NPU.
@@ -47,9 +60,12 @@ def _fp8_safe_fill_(self, value):
     point, so the saved _orig_fill_ must be called (unbound call), otherwise it
     would recurse infinitely.
     """
+    if not getattr(_loading, "active", False) or self.dtype not in _FP8_DTYPES:
+        return _orig_fill_(self, value)
     if value == 0:
         _orig_fill_(self.data.view(torch.uint8), 0)
         return self
+    # fp8 torch.full is not available on NPU, so build the value on CPU first.
     cpu = torch.full(self.shape, float(value), dtype=self.dtype)
     self.data.copy_(cpu.to(self.device))
     return self
@@ -58,11 +74,21 @@ def _fp8_safe_fill_(self, value):
 def _fp8_safe_weight_loader(self, param, *args, **kwargs):
     if param.dtype not in _FP8_DTYPES:
         return _orig_weight_loader(self, param, *args, **kwargs)
-    torch.Tensor.fill_ = _fp8_safe_fill_
+
+    global _swap_depth
+    _loading.active = True
+    with _swap_lock:
+        if _swap_depth == 0:
+            torch.Tensor.fill_ = _fp8_safe_fill_
+        _swap_depth += 1
     try:
         return _orig_weight_loader(self, param, *args, **kwargs)
     finally:
-        torch.Tensor.fill_ = _orig_fill_
+        with _swap_lock:
+            _swap_depth -= 1
+            if _swap_depth == 0:
+                torch.Tensor.fill_ = _orig_fill_
+        _loading.active = False
 
 
 VocabParallelEmbedding.weight_loader = _fp8_safe_weight_loader
