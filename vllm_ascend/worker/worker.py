@@ -1184,10 +1184,17 @@ class NPUWorker(GPUWorker):
             # Ascend 310P) importing or running warmup_kernels crashes at
             # runtime, so the warmup must stay behind the capability gate.
             if HAS_TRITON and self._support_v2_triton_warmup():
+                from contextlib import nullcontext
+
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
 
                 logger.info("Warming up V2 prefill/decode Triton kernels.")
-                with self.model_runner.eplb.suppress():
+                # Mirror upstream: hold the EPLB record gate closed around the
+                # dummy forward. Guarded because a runner that never initialises
+                # eplb (or a non-NPUModelRunner mock) must not raise
+                # AttributeError here, before the warmup itself even starts.
+                eplb = getattr(self.model_runner, "eplb", None)
+                with (eplb.suppress() if eplb is not None else nullcontext()):
                     warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
         npugraph_memory_bytes = 0
