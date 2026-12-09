@@ -1,0 +1,8 @@
+pr: 25347
+entries:
+  - category: feature
+    text: >-
+      Added experimental FlashInfer Mega GDN prefill and RecoverSSM decode
+      support for Qwen3.6-35B on A3 with TP1 and eager execution. Install a
+      compatible two-operator FlashInfer A3 wheel and set enable_mega_gdn in
+      additional config to true to opt in; it remains disabled by default.
