@@ -65,7 +65,13 @@ _DENSE_SP_FUSED_DTYPES = (torch.bfloat16, torch.float16)
 # Minimum total token count for fusion: prefill and mixed batches have large
 # token counts; pure decode batches (concurrency ~8, 1 token/seq) stay below
 # this threshold and fall back to the unfused GEMM + collective path.
-_DENSE_SP_FUSED_MIN_TOKENS = 128
+# A3 bf16 TP2 measurement (Qwen3.8-27B, 3-round paired medians) shows the
+# fused kernels are net-positive from 16k tokens (+2.6%~+3.4% TTFT) and
+# slightly negative at 2k (-4.5%), where the per-call scheduling and
+# data-staging overhead of the fused op outweighs the communication saved.
+# 8192 keeps every measured-positive batch fused while leaving small
+# prefills and all decode batches on the unfused path.
+_DENSE_SP_FUSED_MIN_TOKENS = 8192
 
 
 def _dense_sp_can_fuse(
