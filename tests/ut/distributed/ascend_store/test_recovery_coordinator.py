@@ -346,16 +346,20 @@ def test_store_mask_fast_path_single_attention_group():
 # ----- store_mask with retention_interval (DSV4 sparse SWA checkpointing) -----
 
 
-def test_replay_boundary_core_signature_compatibility(monkeypatch):
+@pytest.mark.parametrize("lookahead_tokens", [0, 4])
+def test_replay_boundary_core_signature_compatibility(monkeypatch, lookahead_tokens):
     replay = Mock(wraps=coordinator_module.replay_boundaries)
     monkeypatch.setattr(coordinator_module, "replay_boundaries", replay)
     coord = _make_coord([KVCacheGroupSpec(["L0"], _mamba_align())], hash_block_size=8, retention_interval=0)
-    coord.num_hash_lookahead_tokens = 4
+    coord.num_hash_lookahead_tokens = lookahead_tokens
     coord.store_mask(64, num_prompt_tokens=65)
     if vllm_version_is("0.34.0"):
-        replay.assert_called_once_with(65, 32, use_eagle=False)
+        if lookahead_tokens:
+            replay.assert_not_called()
+        else:
+            replay.assert_called_once_with(65, 32, use_eagle=False)
     else:
-        replay.assert_called_once_with(65, 4)
+        replay.assert_called_once_with(65, lookahead_tokens)
 
 
 @pytest.mark.parametrize("partial_hits", [False, True])
@@ -405,7 +409,7 @@ def test_store_mask_retention_interval_zero_eagle_keeps_lookup_tail():
     back from it. The retained SWA tail must span the ``need`` contiguous
     blocks the lookup requires (cdiv(8 - 1, 8) + 1 = 2 here); the non-EAGLE
     boundary leaves only one of them inside the saved prefix."""
-    lookahead_tokens = 5
+    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 5
     coord = _make_coord(
         _retention_groups(),
         hash_block_size=8,
@@ -433,7 +437,7 @@ def test_store_mask_retention_interval_zero_eagle_round_trip(num_prompt_tokens):
     96). The unaligned prompt hit 0 before the fix; the aligned one already
     hit."""
     groups = _retention_groups()
-    lookahead_tokens = 5
+    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 5
     coord = _make_coord(
         groups,
         hash_block_size=8,
@@ -494,8 +498,13 @@ def test_store_mask_excludes_mamba_groups_lookup_unaffected():
     assert masks[0] == [True] * 4  # full attn stays dense
     assert masks[1] == [False] * 4
 
-    coord = _make_coord(groups, hash_block_size=16, retention_interval=32, enable_partial_hash_hits=True)
-    assert coord.store_mask(64)[1] == [False] * 4
+    periodic = _make_coord(groups, hash_block_size=16, retention_interval=32, enable_partial_hash_hits=True)
+    if vllm_version_is("0.34.0"):
+        assert periodic.store_mask(64)[1] == [False] * 4
+        assert periodic.lookup_mask(64)[1] is None
+    else:
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            periodic.store_mask(64)
 
     assert coord.lookup_mask(64)[1] is None
 
@@ -507,11 +516,12 @@ def test_lookup_with_eagle_pops_last_full_attention_block():
     """Sanity: with use_eagle, find_longest_cache_hit drops the last block.
     Pairs with the load_mask test below to lock the round-trip contract."""
     groups = [KVCacheGroupSpec(["L0"], _full(16))]
-    coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=2)
+    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 2
+    coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
     # The main scheduler bounds lookup by hashes with enough known tokens.
-    lookup_len = 64 if vllm_version_is("0.34.0") else 64 - coord.num_hash_lookahead_tokens
+    lookup_len = 64 - lookahead_tokens
     _masks, hit = coord.find_longest_cache_hit(hs, max_length=lookup_len, cached_block_pool=cmap)
     # 4 blocks present, eagle pops 1 → 3 blocks = 48 tokens.
     assert hit == 48
@@ -528,11 +538,12 @@ def test_load_mask_with_eagle_does_not_double_prune_full_attention():
     uninitialized in local KV.
     """
     groups = [KVCacheGroupSpec(["L0"], _full(16))]
-    coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=2)
+    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 2
+    coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
     # The main scheduler bounds lookup by hashes with enough known tokens.
-    lookup_len = 64 if vllm_version_is("0.34.0") else 64 - coord.num_hash_lookahead_tokens
+    lookup_len = 64 - lookahead_tokens
     _masks, hit = coord.find_longest_cache_hit(hs, max_length=lookup_len, cached_block_pool=cmap)
     assert hit == 48  # eagle popped 1 block
 
@@ -551,12 +562,13 @@ def test_load_mask_with_eagle_hybrid_full_plus_swa():
         KVCacheGroupSpec(["L0"], _full(16)),
         KVCacheGroupSpec(["L1"], _swa(16, 32)),
     ]
-    coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=2)
+    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 2
+    coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     hs = _hashes(4)
     exists = {(g, bytes(h)) for g in (0, 1) for h in hs}
     cmap = ExternalCachedBlockPool(16, exists)
     # The main scheduler bounds lookup by hashes with enough known tokens.
-    lookup_len = 64 if vllm_version_is("0.34.0") else 64 - coord.num_hash_lookahead_tokens
+    lookup_len = 64 - lookahead_tokens
     _masks, hit = coord.find_longest_cache_hit(hs, max_length=lookup_len, cached_block_pool=cmap)
     # FullAttn dictates the convergence; eagle pops one block off it.
     assert hit == 48
@@ -635,7 +647,7 @@ def test_eagle_flag_propagates_to_all_merged_swa_groups():
         KVCacheGroupSpec(["L1"], swa),
         KVCacheGroupSpec(["L2"], swa, is_eagle_group=True),
     ]
-    lookahead_tokens = 3
+    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 3
     coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     if vllm_version_is("0.34.0"):
         assert coord.eagle_group_ids == {2}
@@ -681,7 +693,7 @@ def test_dsv4_five_group_eagle_store_lookup_round_trip():
         KVCacheGroupSpec(["c4_state"], _swa(block_size=4, sliding_window=8)),
         KVCacheGroupSpec(["c128_state"], _swa(block_size=8, sliding_window=128)),
     ]
-    lookahead_tokens = 4
+    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 4
     coord = _make_coord(groups, hash_block_size=4, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     token_len = 768
     hashes = _hashes(token_len // coord.hash_block_size)

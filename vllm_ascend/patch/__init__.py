@@ -195,11 +195,19 @@
 #       Override verify_parallel_config to accept DP > 1 or PCP > 1 and keep
 #       the elastic-EP restrictions. Skip this patch when vLLM does not provide
 #       EngramConfig.
+#   2. `vllm.config.vllm.VllmConfig._resolve_and_verify_engram_config`
+#    Why:
+#       Ascend's unified additional_config.engram_config must be resolved before
+#       upstream applies defaults, validates Engram, and computes config hashes.
+#    How:
+#       Normalize generic fields and embedded/standalone pool settings into the
+#       existing typed configs, then call the upstream resolver unchanged.
 #    Related PR (if no, explain why):
 #       No, Ascend-specific PCP topology support.
 #    Future Plan:
 #       Remove this patch once upstream natively supports Engram PCP, including
 #       DP x PCP groups and parallel validation.
+#       Remove the input adapter when upstream accepts the unified configuration.
 #
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -922,23 +930,11 @@
 #
 # ** 18. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   The `bind_kv_cache` / `bind_kv_cache_to_layers` implementations are shared:
-#   `worker/patch_attn_utils.py` rebinds them onto
-#   `vllm.v1.worker.gpu.attn_utils` and onto `vllm.v1.worker.utils`. The
-#   `vllm.v1.worker.utils` binding is consumed by the V1 Model Runner and by the
-#   310P V2 Model Runner (`vllm_ascend/_310p/worker/v2/model_runner.py` imports
-#   `bind_kv_cache` from it by name), so it is installed from
-#   `worker/patch_attn_utils.py`.
-#   1. `vllm.v1.worker.utils.bind_kv_cache`
-#    Why:
-#       'bind_kv_cache' func will raise an exception when current_platform is npu.
-#    How：
-#       Replace with a new bind_kv_cache.
-#       Skip the raise.
-#    Related PR (if no, explain why):
-#       It need discuss.
-#    Future Plan:
-#       Remove this patch after discussing with vllm community and adapting bind_kv_cache to npu.
+#   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
+#   `worker/patch_attn_utils.py` installs it onto
+#   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
+#   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
+#   directly.
 #
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1065,32 +1061,23 @@
 #    Future Plan:
 #       Remove this patch once upstream stops treating alias layouts as packed.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils._allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils._reshape_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`,
-#      plus the by-name rebinds in
-#      `vllm.v1.worker.gpu.model_runner.init_kv_cache.__globals__`
-#      (`allocate_kv_cache`, `bind_kv_cache`)
+#   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
+#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`
 #    Why:
-#       Ascend allocates per-layer (k, v) KV caches and needs its own
-#       allocate/reshape/bind path; the upstream symbols are GPU-specific.
-#       Upstream has two live variants across versions: vLLM #51718 made
-#       `allocate_kv_cache` the live symbol, and vLLM main (#53781) routes
-#       `init_kv_cache` through `bind_kv_cache_to_layers`, so rebinding both
-#       keeps every supported version covered.
-#    How：
-#       Rebind the upstream allocate/reshape/bind symbols (and the copies already
-#       captured by name inside `init_kv_cache.__globals__`) to the
-#       `vllm_ascend.worker.v2.attn_utils` /
-#       `vllm_ascend.patch.worker.patch_bind_kv_cache` implementations.
+#       Ascend allocates materialized per-layer (k, v) tuples and Mamba state
+#       lists/tuples rather than upstream's standardized single-tensor layout
+#       (vLLM #51718), so it needs its own allocation and layer-binding hooks.
+#    How:
+#       Rebind `allocate_kv_cache` to
+#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main` and
+#       `bind_kv_cache_to_layers` to
+#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/51718
 #       https://github.com/vllm-project/vllm/pull/53781
 #    Future Plan:
 #       Remove once upstream exposes a backend hook for KV cache
-#       allocation/binding.
+#       allocation/binding or Ascend aligns with the single-tensor layout.
 #
 #   5. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
 #    Why:
@@ -1313,10 +1300,14 @@
 # ** File: worker/patch_v2_static_kernel.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # Targets: CudaGraphManager.capture and BreakableCUDAGraphCapture._end_segment.
-# Why: upstream has no device callback for capture warmup or segment optimization.
+# Why: vLLM v0.34.0 lacks the graph warmup hook. Segment optimization still needs a patch.
 # How: wrap the existing warmup input factory and optimize completed graph segments.
-# Related PR: none; the device extension points are still a local design proposal.
-# Future Plan: remove when upstream exposes device warmup and segment-finalization hooks.
+# Related PR: https://github.com/vllm-project/vllm/pull/70190
+# TODO: When upgrading to vLLM v0.35 and dropping v0.34.0 support, remove _wrap_capture
+#       and its registration. Override _warmup_for_capture in AscendGraphManagerMixin.
+#       Call prepare_static_kernels(forward_fn, config) when enable_static_kernel is true
+#       and enable_npugraph_ex is false. Otherwise call super()._warmup_for_capture(forward_fn).
+#       Keep _wrap_end_segment until upstream provides a segment-finalization hook.
 #
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
