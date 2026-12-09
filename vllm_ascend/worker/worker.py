@@ -1150,6 +1150,20 @@ class NPUWorker(GPUWorker):
 
         kernel_warmup(self)
 
+        # MRv2 sampling/spec-decode Triton kernels (e.g. _categorical_sample_kernel)
+        # are not AscendTritonJitKernel instances, so kernel_warmup prunes them and
+        # they compile lazily on the first real request (measured: startup 0 ->
+        # +8 compiles after one request). On 128K that pushes TTFT from 8.4s to
+        # 17.9s and drops throughput from ~99 to ~86 tokens/s.
+        # Reuse upstream dummy prefill/decode to trigger those compiles at startup.
+        # Must run before capture_model(): warmup can grow the workspace.
+        kernel_config = getattr(self.vllm_config, "kernel_config", None)
+        if getattr(kernel_config, "enable_jit_warmup", True):
+            from vllm.v1.worker.gpu.warmup import warmup_kernels
+
+            logger.info("Warming up V2 prefill/decode Triton kernels.")
+            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
