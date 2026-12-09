@@ -29,6 +29,11 @@ vLLM Ascend provides two graph paths:
 
 ## How Graph Mode Works on Ascend
 
+!!! warning "Model compilation deprecated"
+    The `torch.compile` model compilation path and all compiler fusion passes in vLLM Ascend are deprecated and planned for removal in the next vLLM Ascend release.
+    For supported workloads, use `--compilation-config '{"use_breakable_cudagraph": true}'` to enable Breakable ACLGraph for runtime graph capture and replay without model compilation.
+    Validate your workload with Breakable ACLGraph before upgrading.
+
 The default graph path on Ascend involves two stages: **compile-time optimization** and **runtime capture/replay**. ACLGraph handles the runtime capture/replay. The compile-time stage differs by `cudagraph_mode`:
 
 - **FULL_AND_PIECEWISE**: Default mode, same as the upstream vLLM strategy. The compile-time path follows PIECEWISE compilation, while the runtime may still use full-graph behavior for uniform decode batches.

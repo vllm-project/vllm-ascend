@@ -1876,6 +1876,13 @@ def _setup_compile_backend(
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
 
+    if compilation_config.mode == CompilationMode.VLLM_COMPILE:
+        logger.warning_once(
+            "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
+            "are deprecated and planned for removal in the next vLLM Ascend release. "
+            "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
+        )
+
 
 def _setup_worker_and_scheduler(
     vllm_config: VllmConfig,
