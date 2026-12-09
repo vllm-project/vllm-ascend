@@ -1,0 +1,7 @@
+pr: 24424
+entries:
+  - category: feature
+    text: >-
+      Added unified TileLang GDN RecoverSSM operators under ops/tilelang/qwen/
+      for four-token speculative decoding on Ascend A3 (BF16 checkpoints) and
+      Ascend A5 (BF16/FP32 checkpoints).
