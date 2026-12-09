@@ -24,6 +24,7 @@ from vllm.utils.network_utils import get_open_port
 # from tests.e2e.conftest import MooncakeLauncher, RemoteOpenAIServer
 from tests.e2e.conftest import RemoteOpenAIServer
 from tools.aisbench import maybe_download_from_modelscope, run_aisbench_cases
+from tools.spec_decode_metrics import capture_baseline, measure_acceptance_rate, validate_acceptance_rates
 
 MODELS = [
     "vllm-ascend/Qwen3-30B-A3B-W8A8",
@@ -32,6 +33,10 @@ MODELS = [
 eagle_model = maybe_download_from_modelscope("vllm-ascend/Qwen3-a3B_eagle3")
 
 TENSOR_PARALLELS = [1, 4]
+ACCEPTANCE_BASELINES = {
+    1: [0.6575, 0.418, 0.269],
+    4: [0.6592, 0.4261, 0.2774],
+}
 
 prompts = [
     "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her "
@@ -138,6 +143,14 @@ async def test_models(model: str, tp_size: int) -> None:
             )
             choices: list[openai.types.CompletionChoice] = batch.choices
             assert choices[0].text, "empty response"
-        # aisbench test
+        # Run both GSM8K-lite rounds and measure acceptance only in round 2.
         run_aisbench_cases(model, port, aisbench_cases)
+        baseline = capture_baseline(server, num_speculative_tokens=3)
+
         run_aisbench_cases(model, port, aisbench_cases)
+
+        _, acceptance_rates = measure_acceptance_rate(
+            server, num_speculative_tokens=3, baseline=baseline
+        )
+        print(f"GSM8K-lite TP{tp_size} round=2 EAGLE3 acceptance rates: {acceptance_rates}")
+        validate_acceptance_rates(acceptance_rates, ACCEPTANCE_BASELINES[tp_size], tolerance=0.05)
