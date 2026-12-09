@@ -5774,36 +5774,40 @@ class TestLazyInitGate(unittest.TestCase):
             # eager-setup failure, so it must not request the deferral.
             ("sparse non-C8 keeps eager init", False, True, "auto", None, False),
         ]
-        for use_sparse, cache_dtype in ((False, "auto"), (True, "auto"), (True, "bfloat16")):
-            cases.append(
-                (
-                    f"qwen flash next defers (sparse={use_sparse}, dtype={cache_dtype})",
-                    False,
-                    use_sparse,
-                    cache_dtype,
-                    ["Qwen4ExpForConditionalGeneration"],
-                    True,
+        for architecture in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"):
+            for use_sparse, cache_dtype in ((False, "auto"), (True, "auto"), (True, "bfloat16")):
+                cases.append(
+                    (
+                        f"qwen flash next defers ({architecture}, sparse={use_sparse}, dtype={cache_dtype})",
+                        False,
+                        use_sparse,
+                        cache_dtype,
+                        [architecture],
+                        True,
+                    )
                 )
-            )
         # Architecture match is exact, including list membership.
         for architectures in (
             None,
             [],
             ["Qwen4ExpForCausalLM"],
             ["Qwen4ExpForConditionalGenerationExtra"],
+            ["Qwen4MoeForCausalLM"],
+            ["Qwen4MoeForConditionalGenerationExtra"],
             ["LlamaForCausalLM"],
         ):
             cases.append((f"no lazy init for {architectures}", False, True, "auto", architectures, False))
-        cases.append(
-            (
-                "matching architecture inside a list defers",
-                False,
-                False,
-                "auto",
-                ["OtherArchitecture", "Qwen4ExpForConditionalGeneration"],
-                True,
+        for architecture in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"):
+            cases.append(
+                (
+                    f"matching architecture inside a list defers ({architecture})",
+                    False,
+                    False,
+                    "auto",
+                    ["OtherArchitecture", architecture],
+                    True,
+                )
             )
-        )
         for name, use_compress, use_sparse, cache_dtype, architectures, expected in cases:
             with self.subTest(name):
                 backend_cls = self._run_init_backend(
