@@ -1,0 +1,9 @@
+pr: 25087
+entries:
+  - category: feature
+    text: >-
+      Added opt-in INT8 KV caching for DeepSeek V4.1 on Ascend A3 using the CANN
+      mixed-quant sparse flash MLA operator. Set --kv-cache-dtype int8 with the
+      CANN ops-transformer Python operators built from master.
+    model: deepseek-v4.1
+    hardware: [A3]
