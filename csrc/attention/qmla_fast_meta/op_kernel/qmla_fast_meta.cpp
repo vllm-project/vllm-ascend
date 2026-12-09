@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // One AIV builds the FA and FD records for all schedule sections.
-#include "fast_meta.h"
+#include "qmla_fast_meta_tiling.h"
 #include "kernel_operator.h"
 
 namespace {
@@ -18,7 +18,7 @@ struct SplitInfo {
     uint32_t wsCount;
 };
 
-__global__ __vector__ void QmlaFastMetaKernel(
+__aicore__ inline void BuildSchedule(
     GM_ADDR lengths, GM_ADDR cu, GM_ADDR used,
     GM_ADDR schedule, uint32_t requests, uint32_t heads, uint32_t cores, uint32_t schedCols, uint32_t secNum)
 {
@@ -246,10 +246,12 @@ __global__ __vector__ void QmlaFastMetaKernel(
 }
 }  // namespace
 
-extern "C" void launch_qmla_fast_meta(
-    void* stream, uint8_t* lengths, uint8_t* cu, uint8_t* used, uint8_t* schedule,
-    uint32_t requests, uint32_t heads, uint32_t cores, uint32_t schedCols, uint32_t secNum)
+extern "C" __global__ __aicore__ void qmla_fast_meta(
+    GM_ADDR lengths, GM_ADDR cu, GM_ADDR used, GM_ADDR schedule, GM_ADDR workspace, GM_ADDR tiling)
 {
-    QmlaFastMetaKernel<<<1, nullptr, stream>>>(
-        lengths, cu, used, schedule, requests, heads, cores, schedCols, secNum);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(QmlaFastMetaTilingData);
+    GET_TILING_DATA_WITH_STRUCT(QmlaFastMetaTilingData, data, tiling);
+    BuildSchedule(lengths, cu, used, schedule, data.requests, data.heads, data.cores,
+                  data.scheduleCols, data.sections);
 }
