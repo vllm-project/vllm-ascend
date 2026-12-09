@@ -275,7 +275,7 @@ def test_lifecycle_hooks_reset_and_prepare_roles_without_a_pool_reference(has_ma
     model = torch.nn.Module()
     if has_manager:
         model._expert_offload_manager = manager
-    runner = SimpleNamespace(model=model)
+    runner = SimpleNamespace(model=model, model_state=SimpleNamespace(kvpp_is_dummy_run=False))
     batch = SimpleNamespace(
         num_reqs=2,
         num_tokens=12,
