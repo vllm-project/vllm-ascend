@@ -8,7 +8,6 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import spec_step_seed
 
-import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Hierarchical sampling: prepare 8K coarse-block masses once, then sample
@@ -17,13 +16,11 @@ _COARSE_BLOCK_SIZE = 8192
 _FINE_BLOCK_SIZE = 1024
 _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
 
-# Fused single-kernel path (one launch, one alloc per call). Disable with
-# VLLM_ASCEND_FUSED_SAMPLE=0 to fall back to the two-kernel prepare/sample
-# pair. The fused kernel keeps the per-token hierarchical stats in registers
-# instead of global workspaces, so NUM_BLOCKS is compile-time specialized
-# (bounded, see _FUSED_MAX_NUM_BLOCKS).
+# Fused single-kernel path (one launch, one alloc per call). The fused kernel
+# keeps the per-token hierarchical stats in registers instead of global
+# workspaces, so NUM_BLOCKS is compile-time specialized (bounded, see
+# _FUSED_MAX_NUM_BLOCKS).
 _FUSED_MAX_NUM_BLOCKS = 64
-_FUSED_SAMPLE_ENABLED = envs_ascend.VLLM_ASCEND_FUSED_SAMPLE
 
 
 def _get_vectorcore_num() -> int:
@@ -575,44 +572,43 @@ def _categorical_sample(
     if num_tokens == 0:
         return torch.empty(0, dtype=torch.int64, device=logits.device)
 
-    if _FUSED_SAMPLE_ENABLED:
-        num_blocks_f = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
-        padded_f = triton.next_power_of_2(num_blocks_f)
-        # The fused kernel is host-launch-bound, which only pays off while the
-        # grid covers one token per program (M <= vector cores). Past that,
-        # grid-stride serializes tokens per program and the two-kernel pair's
-        # token x block parallelism wins (measured crossover: M=64).
-        if padded_f <= _FUSED_MAX_NUM_BLOCKS and num_tokens <= _get_vectorcore_num():
-            sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
-            grid = (min(_get_vectorcore_num(), num_tokens),)
-            # Mirror the two-kernel dispatch: the draft step is bound only
-            # when the logits cache is present, so sampling is invariant to
-            # fusion toggles for cache-absent calls.
-            draft_step = logits_cache_col if logits_cache is not None else None
-            _fused_sample_kernel[grid](
-                sampled,
-                logits,
-                logits.stride(0),
-                expanded_idx_mapping,
-                temperature,
-                seed,
-                pos,
-                logits_cache,
-                logits_cache.stride(0) if logits_cache is not None else 0,
-                logits_cache.stride(1) if logits_cache is not None else 0,
-                draft_step,
-                num_tokens,
-                vocab_size,
-                num_blocks_f,
-                COARSE_BLOCK_SIZE=_COARSE_BLOCK_SIZE,
-                FINE_BLOCK_SIZE=_FINE_BLOCK_SIZE,
-                NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
-                NUM_BLOCKS=padded_f,
-                APPLY_TEMPERATURE=apply_temperature,
-                IS_DRAFTING=is_drafting,
-                PER_TOKEN_COL=draft_step is not None and draft_step.dim() > 0,
-            )
-            return sampled
+    num_blocks_f = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
+    padded_f = triton.next_power_of_2(num_blocks_f)
+    # The fused kernel is host-launch-bound, which only pays off while the
+    # grid covers one token per program (M <= vector cores). Past that,
+    # grid-stride serializes tokens per program and the two-kernel pair's
+    # token x block parallelism wins (measured crossover: M=64).
+    if padded_f <= _FUSED_MAX_NUM_BLOCKS and num_tokens <= _get_vectorcore_num():
+        sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
+        grid = (min(_get_vectorcore_num(), num_tokens),)
+        # Mirror the two-kernel dispatch: the draft step is bound only when
+        # the logits cache is present, so sampling is invariant to batch
+        # size and path selection for cache-absent calls.
+        draft_step = logits_cache_col if logits_cache is not None else None
+        _fused_sample_kernel[grid](
+            sampled,
+            logits,
+            logits.stride(0),
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            logits_cache,
+            logits_cache.stride(0) if logits_cache is not None else 0,
+            logits_cache.stride(1) if logits_cache is not None else 0,
+            draft_step,
+            num_tokens,
+            vocab_size,
+            num_blocks_f,
+            COARSE_BLOCK_SIZE=_COARSE_BLOCK_SIZE,
+            FINE_BLOCK_SIZE=_FINE_BLOCK_SIZE,
+            NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
+            NUM_BLOCKS=padded_f,
+            APPLY_TEMPERATURE=apply_temperature,
+            IS_DRAFTING=is_drafting,
+            PER_TOKEN_COL=draft_step is not None and draft_step.dim() > 0,
+        )
+        return sampled
 
     num_blocks = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
     padded_num_blocks = triton.next_power_of_2(num_blocks)

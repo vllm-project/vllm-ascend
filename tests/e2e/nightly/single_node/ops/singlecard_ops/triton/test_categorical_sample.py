@@ -892,57 +892,6 @@ def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch):
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-def test_categorical_sample_fused_disable_falls_back(monkeypatch):
-    """Disabling the fused path must restore the two-kernel output exactly."""
-    torch.manual_seed(9)
-    num_tokens = 16
-    logits = torch.randn(
-        num_tokens,
-        VOCAB_SIZE,
-        dtype=torch.float32,
-        device=DEVICE,
-    )
-    expanded_idx_mapping = torch.arange(
-        num_tokens,
-        dtype=torch.int32,
-        device=DEVICE,
-    )
-    temperature = torch.tensor(
-        [0.0, 1.0] * (num_tokens // 2),
-        dtype=torch.float32,
-        device=DEVICE,
-    )
-    seed, pos = _seed_and_pos(num_tokens, num_tokens)
-
-    sampled_default = _sample(
-        logits,
-        expanded_idx_mapping,
-        temperature,
-        seed,
-        pos,
-        apply_temperature=True,
-    )
-
-    monkeypatch.setattr(categorical_sample_module, "_FUSED_SAMPLE_ENABLED", False)
-    sampled_fallback = _sample(
-        logits,
-        expanded_idx_mapping,
-        temperature,
-        seed,
-        pos,
-        apply_temperature=True,
-    )
-    torch.npu.synchronize()
-
-    assert sampled_fallback.dtype == torch.int64
-    assert sampled_fallback.shape == (num_tokens,)
-    torch.testing.assert_close(sampled_default, sampled_fallback, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
 @pytest.mark.parametrize("per_token_col", [False, True])
 @pytest.mark.parametrize("cache_present", [False, True])
 def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch, per_token_col, cache_present):
