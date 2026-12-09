@@ -1282,7 +1282,6 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     from vllm_ascend.worker.v2.model_states import default
 
     state = default.AscendModelState.__new__(default.AscendModelState)
-    state.model = torch.nn.Module()
     state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     state.model_config = SimpleNamespace(max_model_len=2048)
     state.kvpp_runtime = None
