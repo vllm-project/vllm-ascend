@@ -13,6 +13,8 @@ Sections and links without a translation keep their configured labels.
 
 import os
 
+# ``TITLES`` is a path-keyed lookup: entry order is not significant and does
+# not mirror the nav order in ``mkdocs.yml``.
 TITLES = {
     "community/contributors.md": {"en": "Contributors", "zh": "贡献者"},
     "community/governance.md": {"en": "Governance", "zh": "治理"},
@@ -64,7 +66,6 @@ TITLES = {
     },
     "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
     "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
-    "developer_guide/contribution/index.md": {"en": "Contribute to vLLM Ascend", "zh": "参与贡献"},
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
     "developer_guide/contribution/nightly_ci_test.md": {
         "en": "Nightly and weekly CI tests",
