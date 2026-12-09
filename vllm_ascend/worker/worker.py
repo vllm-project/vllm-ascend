@@ -1189,6 +1189,14 @@ class NPUWorker(GPUWorker):
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
 
                 logger.info("Warming up V2 prefill/decode Triton kernels.")
+                # The dummy forwards below allocate real activation buffers, so
+                # they transiently raise the memory watermark. The activation
+                # peak used for the --kv-cache-memory suggestion is unaffected:
+                # it was frozen during memory profiling (see
+                # _determine_available_memory, which snapshots torch_peak_increase
+                # before this method runs). A tight budget can nevertheless be
+                # pushed over the edge by these buffers, which is another reason
+                # to keep the warmup behind enable_jit_warmup.
                 # Mirror upstream: hold the EPLB record gate closed around the
                 # dummy forward. Guarded because a runner that never initialises
                 # eplb (or a non-NPUModelRunner mock) must not raise
