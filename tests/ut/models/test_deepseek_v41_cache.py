@@ -1420,11 +1420,12 @@ def test_projected_model_entry_forwards_fused_norm_and_keeps_fp32_state(config, 
         assert out.data_ptr() == pointer and out.dtype == torch.bfloat16
         assert kwargs["prev_rows"] is prev_rows
         assert kwargs["prev_row_indices"] is prev_row_indices
-        assert kwargs["norm_w"] is (None if bias_loaded else compressor.norm.weight)
+        assert kwargs["norm_w"] is compressor.norm.weight
+        assert kwargs["norm_b"] is (compressor.norm.bias if bias_loaded else None)
         assert kwargs["rms_eps"] == compressor.norm.variance_epsilon
         # The kernel now returns normalized rows. Applying norm again in the
         # model would violate this contract and this test's exact comparison.
-        out.copy_(pooled if bias_loaded else expected)
+        out.copy_(expected)
         return out
 
     monkeypatch.setattr("vllm_ascend.ops.triton.compressor.compressor_triton.compressor_from_projected", kernel)

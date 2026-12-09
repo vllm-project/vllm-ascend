@@ -61,6 +61,7 @@ class TestIndexerKFusionDispatch(TestCase):
             self.slots,
             self.key_cache,
             self.scale_cache,
+            bias=None,
         )
         quant.assert_not_called()
         scatter.assert_not_called()
@@ -78,27 +79,23 @@ class TestIndexerKFusionDispatch(TestCase):
             self._update()
         self.indexer.wk.assert_not_called()
 
-    def test_loaded_norm_bias_keeps_norm_rope_quant_and_scatter_path(self):
+    def test_loaded_norm_bias_is_forwarded_to_fusion_without_separate_ops(self):
         self.indexer.k_norm.bias_loaded = True
-        quantized = torch.ones_like(self.projected, dtype=torch.int8)
-        scale = torch.ones(3, 1)
+        self.indexer.k_norm.bias = torch.linspace(-1, 1, 128)
         with (
             patch(f"{FUSION_MODULE}.indexer_k_norm_rope_int8_store") as fused,
             patch(f"{INDEXER_MODULE}.DeviceOperator.apply_partial_rotary_inplace") as rope,
-            patch(f"{INDEXER_MODULE}.torch_npu.npu_dynamic_quant", return_value=(quantized, scale)) as quant,
+            patch(f"{INDEXER_MODULE}.torch_npu.npu_dynamic_quant") as quant,
             patch(f"{INDEXER_MODULE}.scatter_cache_sk") as scatter,
         ):
             self._update()
-        fused.assert_not_called()
-        self.indexer.k_norm.assert_called_once_with(self.projected)
-        self.assertEqual(rope.call_args.kwargs, dict(start=64, end=128))
-        self.assertEqual(quant.call_args.kwargs, dict(dst_type=torch.int8))
-        self.assertEqual(scatter.call_count, 2)
-        self.assertIs(scatter.call_args_list[0].args[0], self.key_cache)
-        self.assertIs(scatter.call_args_list[0].args[1], self.slots)
-        self.assertIs(scatter.call_args_list[0].args[2], quantized)
-        self.assertIs(scatter.call_args_list[1].args[0], self.scale_cache)
-        torch.testing.assert_close(scatter.call_args_list[1].args[2], scale.unsqueeze(-1).half())
+        fused.assert_called_once()
+        self.assertIs(fused.call_args.kwargs["bias"], self.indexer.k_norm.bias)
+        self.assertIs(fused.call_args.args[0], self.projected)
+        self.indexer.k_norm.assert_not_called()
+        rope.assert_not_called()
+        quant.assert_not_called()
+        scatter.assert_not_called()
 
     def test_packed_cache_and_optional_folded_publication_keep_original_path(self):
         for folded in (False, True):

@@ -67,9 +67,6 @@ class DeepseekV41Compressor(nn.Module):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
 
         ring_state = cast(torch.Tensor, self.state_cache.kv_cache)
-        # Fuse RMSNorm only when the loaded Norm has no bias.
-        # Keep the original path for checkpoints with a loaded bias.
-        fuse_norm = not getattr(self.norm, "bias_loaded", False)
         pooled = compressor_from_projected(
             kv,
             scores,
@@ -80,10 +77,11 @@ class DeepseekV41Compressor(nn.Module):
             num_cores=self._ring_num_cores,
             prev_rows=prev_rows,
             prev_row_indices=prev_row_indices,
-            norm_w=self.norm.weight if fuse_norm else None,
+            norm_w=self.norm.weight,
+            norm_b=self.norm.bias if getattr(self.norm, "bias_loaded", False) else None,
             rms_eps=self.norm.variance_epsilon,
         )
-        return pooled if fuse_norm else self.norm(pooled)
+        return pooled
 
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""

@@ -247,6 +247,8 @@ def _pool_kernel(
     TOKEN_ALIGNED: tl.constexpr = False,
     FUSE_TOKEN_NORM: tl.constexpr = False,
     rms_eps=0.0,
+    norm_b_ptr=None,
+    HAS_TOKEN_NORM_BIAS: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
@@ -354,6 +356,10 @@ def _pool_kernel(
                     pooled_bf16 = pooled.to(tl.bfloat16).to(tl.float32)
                     mean_square = tl.sum(pooled_bf16 * pooled_bf16, axis=0) / HEAD_DIM
                     pooled = pooled_bf16 * tl.rsqrt(mean_square + rms_eps) * norm_w
+                    if HAS_TOKEN_NORM_BIAS:
+                        # Match RMSNorm's BF16 result followed by in-place bias.
+                        norm_b = tl.load(norm_b_ptr + offs_h).to(tl.float32)
+                        pooled = (pooled.to(tl.bfloat16).to(tl.float32) + norm_b).to(tl.bfloat16)
                 tl.store(out_ptr + out_row * HEAD_DIM + offs_h, pooled.to(tl.bfloat16))
             else:
                 pooled_bf16 = pooled.to(tl.bfloat16).to(tl.float32)
@@ -758,6 +764,7 @@ class C2PoolKernel(AscendTritonJitKernel["C2PoolKernel.CompileKey"]):
         has_prev_rows: bool
         fuse_token_norm: bool
         norm_dtype: torch.dtype
+        bias_dtype: torch.dtype | None
 
     def dispatch(
         self,
@@ -766,16 +773,18 @@ class C2PoolKernel(AscendTritonJitKernel["C2PoolKernel.CompileKey"]):
         has_prev_rows: bool,
         fuse_token_norm: bool,
         norm_dtype: torch.dtype,
+        bias_dtype: torch.dtype | None,
     ) -> "C2PoolKernel.CompileKey":
         return self.CompileKey(
             head_dim=head_dim,
             has_prev_rows=has_prev_rows,
             fuse_token_norm=fuse_token_norm,
             norm_dtype=norm_dtype,
+            bias_dtype=bias_dtype,
         )
 
     def get_warmup_keys(self, *, head_dim: int) -> list["C2PoolKernel.CompileKey"]:
-        # Bias is finalized after construction, so precompile both norm modes.
+        # Bias is finalized after construction, so cover optional loaded bias.
         # With norm disabled the launcher passes the BF16 output as a dummy
         # norm pointer; FP32 is reachable only when a weight is actually used.
         return [
@@ -784,10 +793,12 @@ class C2PoolKernel(AscendTritonJitKernel["C2PoolKernel.CompileKey"]):
                 has_prev_rows=has_prev_rows,
                 fuse_token_norm=fuse_token_norm,
                 norm_dtype=norm_dtype,
+                bias_dtype=bias_dtype,
             )
             for has_prev_rows in (False, True)
             for fuse_token_norm in (False, True)
             for norm_dtype in ((torch.bfloat16, torch.float32) if fuse_token_norm else (torch.bfloat16,))
+            for bias_dtype in ((None, torch.bfloat16, torch.float32) if fuse_token_norm else (None,))
         ]
 
     def warmup_inputs(self, key: "C2PoolKernel.CompileKey") -> dict[str, Any]:
@@ -798,11 +809,10 @@ class C2PoolKernel(AscendTritonJitKernel["C2PoolKernel.CompileKey"]):
             kv=TritonWarmupTensor(torch.float32, shape=(2, key.head_dim)),
             score=TritonWarmupTensor(torch.float32, shape=(2, key.head_dim)),
             cache=TritonWarmupTensor(torch.float32, shape=(2, STATE_RING_ROWS, 2 * key.head_dim)),
-            prev_rows=(
-                TritonWarmupTensor(torch.float32, shape=(1, 2 * key.head_dim)) if key.has_prev_rows else None
-            ),
+            prev_rows=(TritonWarmupTensor(torch.float32, shape=(1, 2 * key.head_dim)) if key.has_prev_rows else None),
             prev_row_indices=TritonWarmupTensor(torch.int64, shape=(1,)) if key.has_prev_rows else None,
             norm_w=TritonWarmupTensor(key.norm_dtype, shape=(key.head_dim,)),
+            norm_b=TritonWarmupTensor(key.bias_dtype, shape=(key.head_dim,)) if key.bias_dtype is not None else None,
             meta=TritonWarmupTensor(torch.int32, shape=(5, 1)),
             block_table=TritonWarmupTensor(torch.int32, shape=(1,)),
             total_group_slots=1,
@@ -826,6 +836,7 @@ class C2PoolKernel(AscendTritonJitKernel["C2PoolKernel.CompileKey"]):
         prev_rows: torch.Tensor | None,
         prev_row_indices: torch.Tensor | None,
         norm_w: torch.Tensor,
+        norm_b: torch.Tensor | None,
         meta: torch.Tensor,
         block_table: torch.Tensor,
         *,
@@ -851,6 +862,7 @@ class C2PoolKernel(AscendTritonJitKernel["C2PoolKernel.CompileKey"]):
             TOKEN_ALIGNED=True,
             HAS_PREV_ROWS=has_prev_rows,
             FUSE_TOKEN_NORM=fuse_token_norm,
+            HAS_TOKEN_NORM_BIAS=norm_b is not None,
         )
 
 
@@ -872,6 +884,7 @@ def compressor_from_projected(
     prev_row_indices,
     norm_w=None,
     rms_eps=1e-20,
+    norm_b=None,
 ):
     """Pool C2 into token-aligned BF16 rows; PCP updates the ring after gathering.
 
@@ -879,7 +892,9 @@ def compressor_from_projected(
     lengths, output bases (reserved), input bases, and actual global block IDs.
     Optional norm_w fuses RMSNorm after the BF16 pooling round-trip;
     omit it to preserve the original unnormalized output for reference tests.
-    Positive rms_eps and finite weights are required for zero padding.
+    Optional norm_b adds loaded bias after the BF16 norm boundary, including
+    on incomplete-pair/padded rows. It requires norm_w. Positive rms_eps and
+    finite weights/bias are required. Unnormalized padding remains zero.
     Controls must be bounded by the input rows and request table; padded requests
     have used length and block ID zero. No tensor contents are read by the host.
     With prev_rows, chunk predecessors come from the gather or the old ring,
@@ -922,12 +937,25 @@ def compressor_from_projected(
             or not 0 < rms_eps < float("inf")
         ):
             raise ValueError("Invalid C2 RMSNorm weight or epsilon")
+    if norm_b is not None and (
+        norm_w is None
+        or norm_b.shape != (width,)
+        or norm_b.device != kv.device
+        or norm_b.dtype not in (torch.bfloat16, torch.float32)
+        or not norm_b.is_contiguous()
+    ):
+        raise ValueError("Invalid C2 RMSNorm bias; requires norm_w and contiguous BF16/FP32 [width]")
     batches = metadata.shape[1]
     has_work = tokens > 0 and batches > 0 and max_query_len > 0
     if has_work and kv.device.type != "npu":
         raise ValueError("Projected Triton compressor requires an NPU")
     # Validate before modifying the caller-owned output buffer.
-    out.zero_()
+    if norm_b is None:
+        out.zero_()
+    else:
+        # Separate norm also adds bias to every zero/incomplete/padded row.
+        # Broadcast into stable caller-owned storage without an intermediate.
+        out.copy_(norm_b)
     if not has_work:
         return out
     groups = (max_query_len + 1) // 2
@@ -941,6 +969,7 @@ def compressor_from_projected(
         prev_rows=prev_rows,
         prev_row_indices=prev_row_indices,
         norm_w=norm_w if norm_w is not None else out,
+        norm_b=norm_b,
         meta=metadata,
         block_table=metadata[4],
         total_group_slots=batches * groups,

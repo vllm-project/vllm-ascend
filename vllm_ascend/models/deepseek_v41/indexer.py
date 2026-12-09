@@ -112,7 +112,7 @@ class DeepseekV41Indexer(nn.Module):
             self.k_norm = RMSNorm(self.width, eps=config.rms_norm_eps, dtype=torch.bfloat16)
             if self.packed_cache_ops is None:
                 # The runner holds its registry active while constructing the
-                # model. Loaded-bias checkpoints keep the existing runtime path.
+                # model, before checkpoint loading finalizes optional bias.
                 _INDEXER_K_FUSION_KERNEL.register_warmup(head_dim=self.width, rotary_dim=self.rope_width)
             self.k_cache = DeepseekV41CacheLayer(
                 vllm_config,
@@ -156,9 +156,9 @@ class DeepseekV41Indexer(nn.Module):
         if not self.owns_k or latent.shape[0] == 0:
             return
 
-        # Fuse only the ordinary INT8 cache path without a loaded Norm bias.
-        # A5 packed/folded caches and biased Norm retain their original path.
-        if self.packed_cache_ops is None and not getattr(self.k_norm, "bias_loaded", False):
+        # Ordinary INT8 caches share the fused path with or without loaded bias.
+        # A5 packed/folded caches retain their original publication path.
+        if self.packed_cache_ops is None:
             from vllm_ascend.ops.triton.indexer_k_fusion import indexer_k_norm_rope_int8_store
 
             if cos.shape[-1] != self.rope_width:
@@ -175,6 +175,7 @@ class DeepseekV41Indexer(nn.Module):
                 slots,
                 k_cache,
                 scale_cache,
+                bias=self.k_norm.bias if getattr(self.k_norm, "bias_loaded", False) else None,
             )
             return
 

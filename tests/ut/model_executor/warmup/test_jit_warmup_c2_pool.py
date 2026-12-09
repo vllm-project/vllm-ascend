@@ -25,8 +25,8 @@ class TestC2PoolWarmup(TestCase):
 
     def test_keys_cover_pcp_norm_and_weight_signatures(self):
         keys = self.owner.get_warmup_keys(head_dim=512)
-        self.assertEqual(len(keys), 6)
-        self.assertEqual(len(set(keys)), 6)
+        self.assertEqual(len(keys), 14)
+        self.assertEqual(len(set(keys)), 14)
         self.assertEqual(
             {(key.has_prev_rows, key.fuse_token_norm) for key in keys},
             {(pcp, norm) for pcp in (False, True) for norm in (False, True)},
@@ -36,8 +36,13 @@ class TestC2PoolWarmup(TestCase):
             self.assertEqual(inputs["prev_rows"] is not None, key.has_prev_rows)
             self.assertEqual(inputs["prev_row_indices"] is not None, key.has_prev_rows)
             self.assertEqual(inputs["norm_w"].dtype, key.norm_dtype)
+            self.assertEqual(inputs["norm_b"] is None, key.bias_dtype is None)
+            if key.bias_dtype is not None:
+                self.assertTrue(key.fuse_token_norm)
+                self.assertEqual(inputs["norm_b"].dtype, key.bias_dtype)
             if not key.fuse_token_norm:
                 self.assertEqual(key.norm_dtype, torch.bfloat16)
+                self.assertIsNone(key.bias_dtype)
             self.assertEqual(self.owner.compile_key(vars(key)), key)
 
     def test_compile_binds_every_argument_without_execution(self):
@@ -54,6 +59,10 @@ class TestC2PoolWarmup(TestCase):
                 self.assertEqual(bound["HAS_PREV_ROWS"], key.has_prev_rows)
                 self.assertEqual(bound["FUSE_TOKEN_NORM"], key.fuse_token_norm)
                 self.assertEqual(bound["norm_w_ptr"].dtype, key.norm_dtype)
+                self.assertEqual(bound["HAS_TOKEN_NORM_BIAS"], key.bias_dtype is not None)
+                self.assertEqual(bound["norm_b_ptr"] is None, key.bias_dtype is None)
+                if key.bias_dtype is not None:
+                    self.assertEqual(bound["norm_b_ptr"].dtype, key.bias_dtype)
                 self.assertEqual(bound["prev_rows_ptr"] is not None, key.has_prev_rows)
                 self.assertIsInstance(bound["rms_eps"], float)
                 self.assertEqual(bound["EPS"], 0.0)
@@ -76,7 +85,7 @@ class TestC2PoolWarmup(TestCase):
             patch("vllm.distributed.is_global_first_rank", return_value=False),
         ):
             registry.warmup()
-        self.assertEqual(compile_key.call_count, 6)
+        self.assertEqual(compile_key.call_count, 14)
 
     def test_runtime_uses_actual_grid_and_dynamic_request_bounds(self):
         key = self.owner.get_warmup_keys(head_dim=512)[-1]
@@ -122,13 +131,17 @@ class TestC2PoolWarmup(TestCase):
             with self.subTest(key=key):
                 events = []
                 out = tensor((17, 512), torch.bfloat16)
-                out.zero_.side_effect = lambda: events.append("zero")
+                out.zero_.side_effect = lambda events=events: events.append("zero")
+                out.copy_.side_effect = lambda value, events=events: events.append("bias")
                 metadata = tensor((5, 3), torch.int32)
                 norm = tensor((512,), key.norm_dtype) if key.fuse_token_norm else None
+                bias = tensor((512,), key.bias_dtype) if key.bias_dtype is not None else None
                 pool = MagicMock(arg_names=self.owner.kernel.arg_names)
-                pool.__getitem__.return_value.side_effect = lambda **kwargs: events.append("pool")
+                pool.__getitem__.return_value.side_effect = lambda events=events, **kwargs: events.append("pool")
                 write = MagicMock()
-                write.__getitem__.return_value.side_effect = lambda *args, **kwargs: events.append("write")
+                write.__getitem__.return_value.side_effect = lambda *args, events=events, **kwargs: events.append(
+                    "write"
+                )
                 owner = self.module._C2_POOL_KERNEL
                 with patch.object(owner, "kernel", pool), patch.object(self.module, "_cache_update_kernel", write):
                     result = self.module.compressor_from_projected(
@@ -142,12 +155,18 @@ class TestC2PoolWarmup(TestCase):
                         prev_rows=tensor((3, 1024), torch.float32) if key.has_prev_rows else None,
                         prev_row_indices=tensor((3,), torch.int64) if key.has_prev_rows else None,
                         norm_w=norm,
+                        norm_b=bias,
                         rms_eps=1e-6,
                     )
                 self.assertIs(result, out)
-                self.assertEqual(events, ["zero", "pool"] if key.has_prev_rows else ["zero", "pool", "write"])
+                initialize = "zero" if bias is None else "bias"
+                self.assertEqual(events, [initialize, "pool"] if key.has_prev_rows else [initialize, "pool", "write"])
+                if bias is not None:
+                    out.copy_.assert_called_once_with(bias)
                 kwargs = pool.__getitem__.return_value.call_args.kwargs
                 self.assertIs(kwargs["norm_w_ptr"], norm if norm is not None else out)
+                self.assertIs(kwargs["norm_b_ptr"], bias)
+                self.assertEqual(kwargs["HAS_TOKEN_NORM_BIAS"], bias is not None)
                 self.assertIs(kwargs["block_table_ptr"], metadata[4])
                 self.assertEqual(kwargs["HAS_PREV_ROWS"], key.has_prev_rows)
                 self.assertEqual(kwargs["FUSE_TOKEN_NORM"], key.fuse_token_norm)

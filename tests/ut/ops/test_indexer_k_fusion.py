@@ -64,6 +64,9 @@ class TestIndexerKFusionValidation(unittest.TestCase):
             ("k_pre", torch.ones(3, 256, dtype=torch.bfloat16)[:, ::2], "stride"),
             ("weight", torch.ones(127), "weight"),
             ("weight", torch.ones(128, dtype=torch.float16), "weight"),
+            ("bias", torch.ones(127), "bias"),
+            ("bias", torch.ones(128, dtype=torch.float16), "bias"),
+            ("bias", torch.ones(1).expand(128), "positive stride"),
             ("slots", torch.zeros(3, dtype=torch.int32), "slots"),
             ("slots", torch.zeros(3, 2), "slots"),
             ("cos", torch.ones(3, 64, dtype=torch.bfloat16), "FP32"),
@@ -193,8 +196,47 @@ class TestIndexerKFusionValidation(unittest.TestCase):
                             "WEIGHT_STRIDE": vector_stride,
                             "COS_COL_STRIDE": vector_stride,
                             "SIN_COL_STRIDE": vector_stride,
+                            "BIAS_STRIDE": 0,
+                            "HAS_BIAS": False,
                         },
                     )
+
+    def test_bias_dtype_stride_and_device_are_forwarded_or_rejected_before_write(self):
+        device = SimpleNamespace(type="npu", index=0)
+
+        def tensor(shape, strides, dtype, tensor_device=device):
+            return SimpleNamespace(
+                shape=shape,
+                ndim=len(shape),
+                dtype=dtype,
+                device=tensor_device,
+                stride=lambda axis: strides[axis],
+            )
+
+        args = dict(
+            k_pre=tensor((3, 128), (128, 1), torch.bfloat16),
+            weight=tensor((128,), (1,), torch.bfloat16),
+            eps=1e-6,
+            cos=tensor((3, 64), (64, 1), torch.float32),
+            sin=tensor((3, 64), (64, 1), torch.float32),
+            slots=tensor((3, 2), (2, 1), torch.int32),
+            k_cache=tensor((2, 4, 1, 128), (512, 128, 128, 1), torch.int8),
+            scale_cache=tensor((2, 4, 1, 1), (4, 1, 1, 1), torch.float16),
+        )
+        owner = self.module._INDEXER_K_FUSION_KERNEL
+        for dtype in (torch.bfloat16, torch.float32):
+            bias = tensor((128,), (2,), dtype)
+            kernel = MagicMock(arg_names=owner.kernel.arg_names)
+            with patch.object(owner, "kernel", kernel):
+                self.module.indexer_k_norm_rope_int8_store(**args, bias=bias)
+            bound = kernel.__getitem__.return_value.call_args.kwargs
+            self.assertIs(bound["bias_ptr"], bias)
+            self.assertTrue(bound["HAS_BIAS"])
+            self.assertEqual(bound["BIAS_STRIDE"], 2)
+        foreign_bias = tensor((128,), (1,), torch.float32, SimpleNamespace(type="npu", index=1))
+        with patch.object(owner, "kernel") as kernel, self.assertRaisesRegex(ValueError, "one NPU"):
+            self.module.indexer_k_norm_rope_int8_store(**args, bias=foreign_bias)
+        kernel.__getitem__.assert_not_called()
 
 
 class TestCompressorFusedNormValidation(unittest.TestCase):
@@ -236,6 +278,32 @@ class TestCompressorFusedNormValidation(unittest.TestCase):
             with self.subTest(eps=eps), self.assertRaisesRegex(ValueError, "RMSNorm weight or epsilon"):
                 self.module.compressor_from_projected(**self.args, norm_w=torch.ones(128), rms_eps=eps)
 
+    def test_invalid_bias_is_rejected_before_modifying_output(self):
+        for bias in (torch.ones(127), torch.ones(128, dtype=torch.float16), torch.ones(256)[::2]):
+            with self.subTest(shape=bias.shape, dtype=bias.dtype):
+                output = torch.full((2, 128), 7, dtype=torch.bfloat16)
+                args = {**self.args, "kv": torch.ones(2, 128), "scores": torch.zeros(2, 128), "out": output}
+                with self.assertRaisesRegex(ValueError, "RMSNorm bias"):
+                    self.module.compressor_from_projected(**args, norm_w=torch.ones(128), norm_b=bias)
+                torch.testing.assert_close(output, torch.full_like(output, 7), rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "requires norm_w"):
+            self.module.compressor_from_projected(**self.args, norm_b=torch.ones(128))
+
+    def test_no_work_rows_receive_bias_without_touching_ring_state(self):
+        # max_query_len=0 means all carrier rows are padding: separate norm
+        # maps these zeros to bias even though the pooling kernel has no work.
+        for dtype in (torch.bfloat16, torch.float32):
+            bias = torch.linspace(-1, 1, 128, dtype=dtype)
+            output = torch.full((3, 128), 7, dtype=torch.bfloat16)
+            before_state = self.args["state_cache"].clone()
+            args = {**self.args, "kv": torch.ones(3, 128), "scores": torch.zeros(3, 128), "out": output}
+            with patch.object(self.module, "_C2_POOL_KERNEL") as pool:
+                result = self.module.compressor_from_projected(**args, norm_w=torch.ones(128), norm_b=bias)
+            self.assertIs(result, output)
+            pool.assert_not_called()
+            torch.testing.assert_close(result, bias.to(torch.bfloat16).expand_as(output), rtol=0, atol=0)
+            torch.testing.assert_close(self.args["state_cache"], before_state, rtol=0, atol=0)
+
     def test_nonempty_cpu_rejection_preserves_caller_output(self):
         output = torch.full((2, 128), 7, dtype=torch.bfloat16)
         args = {
@@ -266,16 +334,16 @@ class TestCompressorModelNormDispatch(unittest.TestCase):
         with patch.dict("sys.modules", {name: MagicMock() for name in names}):
             cls.module = _load_launcher("vllm_ascend/models/deepseek_v41/compressor.py")
 
-    def test_bias_fallback_and_fused_output_are_each_normalized_once(self):
+    def test_loaded_bias_and_bias_free_output_use_one_fused_normalization(self):
         for bias_loaded in (False, True):
             with self.subTest(bias_loaded=bias_loaded):
-                raw = torch.ones(2, 128, dtype=torch.bfloat16)
-                normalized = torch.full_like(raw, 3)
+                normalized = torch.full((2, 128), 3, dtype=torch.bfloat16)
                 norm = MagicMock(
                     return_value=normalized,
                     weight=torch.ones(128, dtype=torch.bfloat16),
                     variance_epsilon=1e-6,
                     bias_loaded=bias_loaded,
+                    bias=torch.linspace(-1, 1, 128),
                 )
                 pooled = torch.empty(4, 128, dtype=torch.bfloat16)
                 state = torch.zeros(2, 32, 1, 256)
@@ -287,7 +355,7 @@ class TestCompressorModelNormDispatch(unittest.TestCase):
                 )
                 metadata = SimpleNamespace(c2_ring_metadata=torch.zeros(5, 1, dtype=torch.int32), max_query_len=2)
                 kernel_module = ModuleType("vllm_ascend.ops.triton.compressor.compressor_triton")
-                kernel_module.compressor_from_projected = MagicMock(return_value=raw if bias_loaded else normalized)
+                kernel_module.compressor_from_projected = MagicMock(return_value=normalized)
                 with patch.dict("sys.modules", {kernel_module.__name__: kernel_module}):
                     result = self.module.DeepseekV41Compressor.pool_projected(
                         compressor,
@@ -299,10 +367,9 @@ class TestCompressorModelNormDispatch(unittest.TestCase):
                     )
                 self.assertIs(result, normalized)
                 call = kernel_module.compressor_from_projected.call_args
-                self.assertIs(call.kwargs["norm_w"], None if bias_loaded else norm.weight)
+                self.assertIs(call.kwargs["norm_w"], norm.weight)
+                self.assertIs(call.kwargs["norm_b"], norm.bias if bias_loaded else None)
                 self.assertEqual(call.kwargs["rms_eps"], norm.variance_epsilon)
                 self.assertEqual(call.args[2].data_ptr(), state.data_ptr())
                 self.assertEqual(call.args[4].data_ptr(), pooled.data_ptr())
-                self.assertEqual(norm.call_count, int(bias_loaded))
-                if bias_loaded:
-                    norm.assert_called_once_with(raw)
+                norm.assert_not_called()

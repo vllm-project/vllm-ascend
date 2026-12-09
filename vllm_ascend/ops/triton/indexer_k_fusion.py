@@ -4,9 +4,9 @@
 
 Only k_cache and scale_cache are modified, at valid unique [block, slot]
 coordinates. Inputs must be finite and RoPE tables must repeat each angle
-twice for interleaved rotation. Packed/folded caches and biased normalization
-are handled by the production caller's existing path. See docs/indexer_k_fusion.md.
-Hardware acceptance remains required; this module alone is not validation.
+twice for interleaved rotation. Optional loaded RMSNorm bias is applied after
+the BF16 normalization boundary. Packed/folded caches use the production
+caller's existing path. See docs/indexer_k_fusion.md.
 """
 
 from dataclasses import dataclass
@@ -75,6 +75,9 @@ def _indexer_k_norm_rope_int8_store_kernel(
     HEAD_DIM: tl.constexpr,
     ROTARY_DIM: tl.constexpr,
     QUANT_MAX: tl.constexpr,
+    bias_ptr,
+    BIAS_STRIDE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.load(slots_ptr + row * slots_row_stride).to(tl.int64)
@@ -93,6 +96,12 @@ def _indexer_k_norm_rope_int8_store_kernel(
         # The unfused RMSNorm produces BF16 before RoPE consumes its output.
         even_values = (even_values * inv_rms * even_weight).to(tl.bfloat16).to(tl.float32)
         odd_values = (odd_values * inv_rms * odd_weight).to(tl.bfloat16).to(tl.float32)
+        if HAS_BIAS:
+            even_bias = tl.load(bias_ptr + even_offsets * BIAS_STRIDE).to(tl.float32)
+            odd_bias = tl.load(bias_ptr + odd_offsets * BIAS_STRIDE).to(tl.float32)
+            # Ascend RMSNorm adds bias in-place to its BF16 output before RoPE.
+            even_values = (even_values + even_bias).to(tl.bfloat16).to(tl.float32)
+            odd_values = (odd_values + odd_bias).to(tl.bfloat16).to(tl.float32)
 
         rotary_offsets = even_offsets - (HEAD_DIM - ROTARY_DIM)
         rotary_mask = rotary_offsets >= 0
@@ -137,6 +146,8 @@ class IndexerKFusionKernel(AscendTritonJitKernel["IndexerKFusionKernel.CompileKe
         weight_stride: int
         cos_col_stride: int
         sin_col_stride: int
+        bias_dtype: torch.dtype | None
+        bias_stride: int
 
     def dispatch(
         self,
@@ -148,6 +159,8 @@ class IndexerKFusionKernel(AscendTritonJitKernel["IndexerKFusionKernel.CompileKe
         weight_stride: int,
         cos_col_stride: int,
         sin_col_stride: int,
+        bias_dtype: torch.dtype | None,
+        bias_stride: int,
     ) -> "IndexerKFusionKernel.CompileKey":
         return self.CompileKey(
             head_dim=head_dim,
@@ -157,6 +170,8 @@ class IndexerKFusionKernel(AscendTritonJitKernel["IndexerKFusionKernel.CompileKe
             weight_stride=weight_stride,
             cos_col_stride=cos_col_stride,
             sin_col_stride=sin_col_stride,
+            bias_dtype=bias_dtype,
+            bias_stride=bias_stride,
         )
 
     def get_warmup_keys(
@@ -165,6 +180,7 @@ class IndexerKFusionKernel(AscendTritonJitKernel["IndexerKFusionKernel.CompileKe
         head_dim: int,
         rotary_dim: int,
         vector_strides: tuple[int, int, int] = (1, 1, 1),
+        bias_stride: int = 1,
     ) -> list["IndexerKFusionKernel.CompileKey"]:
         # Production weights and source-selected RoPE rows have unit column
         # strides. Other supported views can register their own vector strides.
@@ -178,9 +194,12 @@ class IndexerKFusionKernel(AscendTritonJitKernel["IndexerKFusionKernel.CompileKe
                 weight_stride=vector_strides[0],
                 cos_col_stride=vector_strides[1],
                 sin_col_stride=vector_strides[2],
+                bias_dtype=bias_dtype,
+                bias_stride=bias_stride if bias_dtype is not None else 0,
             )
             for weight_dtype in (torch.bfloat16, torch.float32)
             for slots_dtype in (torch.int32, torch.int64)
+            for bias_dtype in (None, torch.bfloat16, torch.float32)
         ]
 
     def warmup_inputs(self, key: "IndexerKFusionKernel.CompileKey") -> dict[str, Any]:
@@ -204,6 +223,11 @@ class IndexerKFusionKernel(AscendTritonJitKernel["IndexerKFusionKernel.CompileKe
             slots=TritonWarmupTensor(key.slots_dtype, shape=(1, 2)),
             key_cache=TritonWarmupTensor(torch.int8, shape=(1, 1, 1, key.head_dim)),
             scale_cache=TritonWarmupTensor(torch.float16, shape=(1, 1, 1, 1)),
+            bias=(
+                TritonWarmupTensor(key.bias_dtype, shape=(key.head_dim,), strides=(key.bias_stride,))
+                if key.bias_dtype is not None
+                else None
+            ),
             rms_eps=1e-6,
         )
 
@@ -217,6 +241,7 @@ class IndexerKFusionKernel(AscendTritonJitKernel["IndexerKFusionKernel.CompileKe
         slots: torch.Tensor,
         key_cache: torch.Tensor,
         scale_cache: torch.Tensor,
+        bias: torch.Tensor | None,
         *,
         rms_eps: float,
     ) -> LaunchSpec:
@@ -238,6 +263,8 @@ class IndexerKFusionKernel(AscendTritonJitKernel["IndexerKFusionKernel.CompileKe
             HEAD_DIM=input.shape[1],
             ROTARY_DIM=cos.shape[1],
             QUANT_MAX=INT8_QUANT_MAX,
+            BIAS_STRIDE=bias.stride(0) if bias is not None else 0,
+            HAS_BIAS=bias is not None,
             enable_fp_fusion=False,
         )
 
@@ -256,6 +283,8 @@ def indexer_k_norm_rope_int8_store(
     slots: torch.Tensor,
     k_cache: torch.Tensor,
     scale_cache: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
 ) -> None:
     """Publish pre-normalization wk output into caller-owned K/scale caches.
 
@@ -264,7 +293,9 @@ def indexer_k_norm_rope_int8_store(
     power of two; 0 < R <= D and R is even. Inputs use one NPU. k_pre is
     BF16, weight BF16/FP32, cos/sin FP32, slots INT32/INT64, and caches
     INT8/FP16. Cache rows may have physical padding. Valid slots must be
-    unique; out-of-range slots are skipped. Inputs must not alias outputs.
+    unique; out-of-range slots are skipped. Optional bias is BF16/FP32 [D]
+    with a positive stride, added to the BF16 norm output before RoPE.
+    Inputs must not alias outputs.
 
     The caller guarantees finite values, paired RoPE columns, unique slots
     and stream ordering. Checking tensor contents here would synchronize
@@ -278,6 +309,10 @@ def indexer_k_norm_rope_int8_store(
         raise ValueError("D must be an even power of two with stride(1)=1")
     if weight.shape != (head_dim,) or weight.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("weight must be BF16/FP32 [D]")
+    if bias is not None and (
+        bias.shape != (head_dim,) or bias.dtype not in (torch.bfloat16, torch.float32) or bias.stride(0) <= 0
+    ):
+        raise ValueError("bias must be BF16/FP32 [D] with a positive stride")
     if not 0 < eps < float("inf"):
         raise ValueError("Require finite positive model RMSNorm epsilon")
     if slots.shape != (num_tokens, 2) or slots.dtype not in (torch.int32, torch.int64):
@@ -309,6 +344,8 @@ def indexer_k_norm_rope_int8_store(
     ):
         raise ValueError("Require internally contiguous, nonoverlapping cache rows")
     tensors = (weight, cos, sin, slots, k_cache, scale_cache)
+    if bias is not None:
+        tensors += (bias,)
     if k_pre.device.type != "npu" or any(tensor.device != k_pre.device for tensor in tensors):
         raise ValueError("All tensors must share one NPU")
     if num_tokens == 0:
@@ -321,5 +358,6 @@ def indexer_k_norm_rope_int8_store(
         slots=slots,
         key_cache=k_cache,
         scale_cache=scale_cache,
+        bias=bias,
         rms_eps=float(eps),
     )
