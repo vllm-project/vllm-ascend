@@ -100,6 +100,8 @@ class HardwareCapability(Enum):
     DSV4_COMPRESSED_CACHE = auto()
     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
     DSV41_PACKED_CACHE = auto()
+    # Fuse compressor normalization, partial RoPE, and paged Long KV writes.
+    DSV41_LONG_KV_STORE = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
     ENGRAM_UNROTATED_GATE = auto()
     # Separate inverse-rotation MatMul followed by a chunked fused A3 gate.
@@ -446,6 +448,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_STANDARD_CAPABILITIES
             | {
+                HardwareCapability.DSV41_LONG_KV_STORE,
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
