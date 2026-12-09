@@ -153,7 +153,7 @@ def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
 
 
 def test_lora_linear_falls_back_to_matmul_when_rank_exceeds_slice() -> None:
-    wrapper = _make_wrapper(device_type=AscendDeviceType._310P)
+    wrapper = _make_wrapper()
     wrapper._single_lora_slot = False
     wrapper._single_lora_mask = torch.ones(4, 1, dtype=torch.float16)
     wrapper._lora_linear_kernel = Mock()
