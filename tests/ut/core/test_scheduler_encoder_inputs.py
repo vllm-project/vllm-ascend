@@ -338,12 +338,18 @@ def test_encoder_budget_cannot_split_a_full_prefill(scheduler_cls):
     assert output.num_scheduled_tokens[successor.request_id] == successor.num_prompt_tokens
 
 
-@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
 def test_clipped_speculative_padding_schedules_one_token(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
     scheduler.num_spec_tokens = 3
+    scheduler.num_lookahead_tokens = 3
     scheduler.need_mamba_block_aligned_split = True
-    request = _image_request([], prompt_tokens=1)
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (BLOCK_SIZE, False)
+    connector.update_state_after_alloc.return_value = None
+    connector.build_connector_meta.return_value = None
+    scheduler.connector = connector
+    request = _image_request([], prompt_tokens=BLOCK_SIZE + 1)
     scheduler.add_request(request)
     with patch.object(scheduler, "_mamba_block_aligned_split", return_value=2) as align:
         output = scheduler.schedule()
