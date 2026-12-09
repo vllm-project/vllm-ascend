@@ -1,0 +1,7 @@
+pr: 25245
+entries:
+  - category: dependency
+    text: >-
+      Bumped the pinned `fastokens` dependency from `0.3.5` to `0.3.6` so
+      `VLLM_USE_FASTOKENS=1` satisfies upstream vLLM's minimum version
+      requirement without failing at tokenizer initialization.
