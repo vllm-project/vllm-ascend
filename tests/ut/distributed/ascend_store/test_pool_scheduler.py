@@ -90,6 +90,7 @@ def _mock_scheduler_clients():
 
 def test_layerwise_metadata_preserves_request_tables_and_skips_bulk_checkpoints():
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler._newly_allocated_req_ids = set()
     scheduler.use_block_key_layerwise = False
     scheduler.use_layerwise = True
     scheduler.kv_role = "kv_both"
@@ -1153,9 +1154,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
         request_tracker.update.assert_called_once_with(new_block_ids, 128)
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_build_connector_meta_new_req(self, mock_client_cls):
-        config = self._make_config()
+    def _new_request_step(self, config):
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
 
         # Setup a request via update_state_after_alloc
@@ -1186,8 +1185,60 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         sched_output.scheduled_cached_reqs = MagicMock()
         sched_output.scheduled_cached_reqs.req_ids = []
 
+        return scheduler, request, sched_output
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_build_connector_meta_new_req(self, mock_client_cls):
+        scheduler, _, sched_output = self._new_request_step(self._make_config())
         meta = self._build_connector_meta(scheduler, sched_output)
         self.assertTrue(len(meta.requests) >= 1)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_build_connector_meta_same_step_preempt_and_resume(self, mock_client_cls):
+        config = self._make_config()
+        config.use_v2_model_runner = True
+        scheduler, request, sched_output = self._new_request_step(config)
+        sched_output.preempted_req_ids = {"r1", "old"}
+        scheduler._request_trackers["r1"] = MagicMock()
+        scheduler._unfinished_requests["old"] = (MagicMock(), [[9]])
+        scheduler._async_loading_req_ids.update({"r1", "old"})
+
+        meta = self._build_connector_meta(scheduler, sched_output)
+        self.assertTrue(len(meta.requests) >= 1)
+        self.assertIs(scheduler._unfinished_requests["r1"][0], request)
+        self.assertNotIn("old", scheduler._unfinished_requests)
+        self.assertEqual(meta.preempted_req_ids, {"r1", "old"})
+        self.assertEqual(meta.loading_req_ids, {"r1"})
+        self.assertEqual(scheduler._request_trackers["r1"].allocated_block_ids_by_group, [[0, 1]])
+
+        # A later preemption without another allocation must retire this state.
+        sched_output.scheduled_new_reqs = []
+        sched_output.num_scheduled_tokens = {}
+        sched_output.kv_connector_block_state = None
+        scheduler.build_connector_meta(sched_output)
+        self.assertNotIn("r1", scheduler._unfinished_requests)
+        self.assertNotIn("r1", scheduler._async_loading_req_ids)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_preempted_request_reallocated_for_async_load(self, mock_client_cls):
+        scheduler, request, output = self._new_request_step(self._make_config())
+        scheduler.load_async = True
+        scheduler.load_specs["r1"] = LoadSpec(0, 32, can_load=False)
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = [[20, 21]]
+        scheduler.update_state_after_alloc(request, blocks, 32)
+        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        output.preempted_req_ids = {"r1"}
+        output.scheduled_new_reqs = []
+        output.num_scheduled_tokens = {}
+
+        meta = self._build_connector_meta(scheduler, output)
+
+        self.assertEqual(meta.loading_req_ids, {"r1"})
+        self.assertEqual([req.req_id for req in meta.requests], ["r1"])
+        self.assertTrue(meta.requests[0].load_spec.can_load)
+        self.assertEqual(scheduler._unfinished_requests["r1"], (request, [[20, 21]]))
+        self.assertEqual(scheduler._request_trackers["r1"].allocated_block_ids_by_group, [[20, 21]])
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_new_request_uses_full_mrv2_reprefill_range(self, mock_client_cls):
@@ -1545,6 +1596,7 @@ def test_connector_metadata_preserves_unscheduled_request_order(unfinished_ids, 
     scheduler._request_trackers = {}
     scheduler._unfinished_requests = {req_id: (SimpleNamespace(request_id=req_id), []) for req_id in unfinished_ids}
     scheduler._preempted_req_ids = set()
+    scheduler._newly_allocated_req_ids = set()
     scheduler._async_loading_req_ids = set()
     scheduler._process_new_request = MagicMock(return_value=None)
     scheduler._process_async_load_request = MagicMock(
@@ -1582,6 +1634,7 @@ def test_connector_metadata_without_pending_requests_does_not_scan_cached_ids(cl
     scheduler._request_trackers = {}
     scheduler._unfinished_requests = {} if cleared_by == "already-empty" else {"retired": (None, [])}
     scheduler._preempted_req_ids = set()
+    scheduler._newly_allocated_req_ids = set()
     scheduler._async_loading_req_ids = set()
     scheduler._process_new_request = MagicMock(return_value=None)
     scheduler._process_async_load_request = MagicMock()
@@ -1627,6 +1680,7 @@ def test_connector_metadata_filter_has_linear_key_lookup_work():
     scheduler._request_trackers = {}
     scheduler._unfinished_requests = {req_id: (None, []) for req_id in request_ids + pending_ids}
     scheduler._preempted_req_ids = set()
+    scheduler._newly_allocated_req_ids = set()
     scheduler._async_loading_req_ids = set()
     scheduler._process_async_load_request = MagicMock(
         side_effect=lambda req_id, *_: SimpleNamespace(req_id=req_id, can_save=False)

@@ -416,6 +416,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             num_speculative_tokens=num_spec,
+            num_spec_tokens_for_verification=num_spec,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         device_metadata=None,
@@ -486,6 +487,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             num_speculative_tokens=3,
+            num_spec_tokens_for_verification=3,
             speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive),
             parallel_config=SimpleNamespace(),
         ),
@@ -680,7 +682,9 @@ def test_mamba_padding_is_independent_of_pcp_context(
     mock_build_attn_metadata, graph_mode, use_pcp_padding, has_pcp_context
 ):
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=0, parallel_config=SimpleNamespace()),
+        vllm_config=SimpleNamespace(
+            num_speculative_tokens=0, num_spec_tokens_for_verification=0, parallel_config=SimpleNamespace()
+        ),
         max_model_len=1024,
         recoverssm=None,
         _align_mode=False,
@@ -1475,7 +1479,9 @@ def test_init_model_state_uses_override_then_default():
 def test_prepare_attn_uses_promised_varlen_capture_bound(mock_build_attn_metadata):
     """A 16x1 dummy capture must allow a real 9-token verification query."""
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=8, parallel_config=SimpleNamespace()),
+        vllm_config=SimpleNamespace(
+            num_speculative_tokens=8, num_spec_tokens_for_verification=8, parallel_config=SimpleNamespace()
+        ),
         max_model_len=32768,
         _align_mode=False,
         prefix_caching=False,
@@ -1524,7 +1530,7 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     builders = [SimpleNamespace(mamba_aligned_state_indices=None) for _ in range(24)]
     groups = [[SimpleNamespace(get_metadata_builder=lambda _, b=b: b)] for b in builders]
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=3, parallel_config=None),
+        vllm_config=SimpleNamespace(num_speculative_tokens=3, num_spec_tokens_for_verification=3, parallel_config=None),
         num_accepted_tokens_gpu=torch.tensor([1, 4, 2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=None,

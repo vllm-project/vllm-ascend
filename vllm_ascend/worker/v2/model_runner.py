@@ -38,6 +38,7 @@ from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
@@ -125,6 +126,7 @@ from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
     is_c8_mxfp_kv_quant,
     is_deepseek_v41,
+    is_pd_decode_recompute_scheduler_enabled,
     lmhead_tp_enable,
     lmhead_tp_max_num_logits,
     lmhead_tp_pad_rows,
@@ -354,7 +356,10 @@ class NPUModelRunner(GPUModelRunner):
             from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
 
             bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
-        self.decode_query_len = self.num_speculative_steps + bonus_tokens
+        verification_width = (
+            self.num_speculative_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
+        )
+        self.decode_query_len = verification_width + bonus_tokens
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
@@ -1029,6 +1034,32 @@ class NPUModelRunner(GPUModelRunner):
                     max_query_len,
                     batch_state.decode_graph_eligible,
                 )
+        # The PD consumer recomputes the last prompt token as decode. A one-token
+        # prompt has no computed prefix, so the upstream tail mask misses it.
+        # Mark it before FlashMLA orders the batch so decode-only fused WoA/WoB can handle it.
+        if (
+            batch_state is not None
+            and batch_state.has_prefill
+            and getattr(getattr(self.vllm_config, "attention_config", None), "backend", None)
+            is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+            and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
+        ):
+            new_tokens = batch_state.num_scheduled_tokens
+            if batch_state.num_draft_tokens_np is not None:
+                new_tokens = new_tokens - batch_state.num_draft_tokens_np
+            single_token_prompt = (
+                batch_state.is_prefilling_np
+                & (batch_state.prefill_len_np == 1)
+                & (batch_state.num_computed_prefill_tokens_np == 0)
+                & (new_tokens == 1)
+            )
+            tail_mask = batch_state.prefill_runs_as_decode_np
+            if single_token_prompt.any():
+                batch_state = batch_state._replace(
+                    prefill_runs_as_decode_np=(
+                        single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
+                    ),
+                )
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
@@ -1516,7 +1547,21 @@ class NPUModelRunner(GPUModelRunner):
             return False
 
         if is_deepseek_v41(self.model_config.hf_config):
-            return True
+            spec = self.speculative_config
+            transfer = self.vllm_config.kv_transfer_config
+            colocated = transfer is None or (
+                getattr(transfer, "kv_connector", None) == "AscendStoreConnector" and transfer.kv_role == "kv_both"
+            )
+            # Mixed colocated batches build FlashMLA Prefill gather ranges
+            # on the host, including decode rows after draft rejection.
+            return not (
+                getattr(getattr(self.vllm_config, "attention_config", None), "backend", None)
+                is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+                and spec is not None
+                and spec.method == "dspark"
+                and self.vllm_config.scheduler_config.async_scheduling
+                and colocated
+            )
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
         if callable(model_can_skip) and model_can_skip() is True:

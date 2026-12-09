@@ -690,6 +690,7 @@ def _make_vllm_config(
         ),
         speculative_config=speculative_config,
         num_speculative_tokens=num_speculative_tokens,
+        num_spec_tokens_for_verification=num_speculative_tokens,
         use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         scheduler_config=SimpleNamespace(
@@ -1812,6 +1813,13 @@ def test_varlen_graph_capability_requires_adaptive_recurrent_path(builder_cls, a
     # a caller asks before MRV2 configuration validation has completed.
     config.speculative_config.parallel_drafting = True
     assert builder_cls.get_varlen_cudagraph_max_query_len(config, None) == (4 if adaptive else None)
+
+
+def test_gdn_verification_width_on_prefill_only_node():
+    config = _make_vllm_config(num_speculative_tokens=3, enable_adaptive_verification=True)
+    config.num_spec_tokens_for_verification = 0
+    width = AscendGDNAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(config, None)
+    assert width == (4 if vllm_version_is("0.34.0") else 1)
 
 
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
