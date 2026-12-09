@@ -527,6 +527,7 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
     kv_cache_spec = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4
     )
+    main_builder.kv_cache_spec = kv_cache_spec
     indexer_builder = qsa.AscendPCPQSAIndexerMetadataBuilder(
         kv_cache_spec,
         ["indexer"],

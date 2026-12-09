@@ -14,7 +14,7 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -98,6 +98,22 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
+def filter_skipped_qsa_scales(
+    layers: torch.nn.ModuleList, weights: Iterable[tuple[str, torch.Tensor]]
+) -> Iterable[tuple[str, torch.Tensor]]:
+    # AutoWeightsLoader has applied the ModelSlim mapper before entering the
+    # backbone. Its paths use local layer IDs even for MTP, whose runtime layer
+    # IDs start after the target. The constructed owner knows the effective dtype.
+    skipped = {
+        f"layers.{index}.self_attn.attn.v_cache_scale"
+        for index, layer in enumerate(layers)
+        if getattr(getattr(layer, "self_attn", None), "skip_qsa_mxfp4_scale", False)
+    }
+    if not skipped:
+        return weights
+    return ((name, weight) for name, weight in weights if name not in skipped)
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
     """Qwen4Exp backbone with Ascend-safe graph shape annotations."""
 
@@ -132,6 +148,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
             self._dynamic_arg_dims = {
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)

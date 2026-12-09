@@ -64,6 +64,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
         layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
+        # A one-token prompt extension still needs Union attention on the original BF16 K/V.
+        self.requires_separate_prefill = vllm_config.cache_config.cache_dtype == "mxfp4"
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs

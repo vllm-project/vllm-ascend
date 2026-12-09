@@ -24,10 +24,19 @@ def selector(monkeypatch):
                 torch.empty(0),
             )
         ),
+        quant_lightning_indexer_v2_metadata=Mock(return_value=torch.empty(1024, dtype=torch.int32)),
+        quant_lightning_indexer_v2=Mock(
+            side_effect=lambda q, k, w, qs, ks, topk, **kwargs: (
+                torch.zeros(q.shape[0], 1, topk, dtype=torch.int32),
+                torch.empty(0),
+            )
+        ),
     )
     for name, op in (
         ("lightning_indexer_metadata", bindings.lightning_indexer_v2_metadata),
         ("lightning_indexer", bindings.lightning_indexer_v2),
+        ("quant_lightning_indexer_metadata", bindings.quant_lightning_indexer_v2_metadata),
+        ("quant_lightning_indexer", bindings.quant_lightning_indexer_v2),
     ):
         monkeypatch.setattr(torch.ops.cann_ops_transformer, name, op, raising=False)
 
@@ -53,7 +62,9 @@ def selector(monkeypatch):
         )
 
     preparation.__dict__.update(prepare_qsa_lightning_v2_inputs=Mock(side_effect=reference_prepare))
-    for module in (upstream, packing, utilities, preparation):
+    quantization = ModuleType("vllm_ascend.ops.triton.qwen4_exp.mxfp4")
+    quantization.quantize_qsa_mxfp4 = Mock()
+    for module in (upstream, packing, utilities, preparation, quantization):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/lightning_indexer.py"
     spec = importlib.util.spec_from_file_location("vllm_ascend.models.qwen4_exp.qsa_liv2_contract", source)
@@ -79,6 +90,31 @@ def _inputs():
         compress_ratio=4,
         out=torch.full((6, 2051), 99, dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("planar", [False, True])
+def test_fp8_selector_keeps_per_token_fp32_scales(selector, planar):
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
+
+    module, bindings, _, _ = selector
+    inputs = _inputs()
+    inputs["query"].fill_(2)
+    if planar:
+        inputs["compressed_key_cache"] = (
+            torch.zeros(3, 32, 1, 128, dtype=torch.float8_e4m3fn),
+            torch.ones(3, 32, 1, 1, dtype=torch.float32),
+        )
+    else:
+        inputs["compressed_key_cache"] = torch.zeros(3, 32, 1, 132, dtype=torch.uint8)
+    inputs["attn_metadata"].qsa_mxfp4_lightning_v2_metadata = torch.full((1024,), 5)
+    module.qsa_select_paged_tokens_lightning_v2(**inputs, indexer_format=QSAIndexerFormat.FP8_E4M3)
+    args, kwargs = bindings.quant_lightning_indexer_v2.call_args
+    assert args[0].dtype == args[1].dtype == torch.float8_e4m3fn
+    assert args[3].dtype == args[4].dtype == torch.float32
+    assert args[3].shape == (6, 4) and args[4].shape == (3, 32, 1)
+    torch.testing.assert_close(args[0].float() * args[3].unsqueeze(-1), inputs["query"].float())
+    assert kwargs["quant_mode"] == bindings.quant_lightning_indexer_v2_metadata.call_args.kwargs["quant_mode"] == 1
+    assert kwargs["metadata"] is bindings.quant_lightning_indexer_v2_metadata.return_value
 
 
 @pytest.mark.parametrize("prepared", [False, True])

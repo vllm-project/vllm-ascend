@@ -178,7 +178,7 @@ def test_phase_metadata_required_to_cover_requests(implementation):
 
 
 def load_builder(*, full_graph=False):
-    from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP4Spec, QSAMXFP8Spec, QSAMXSpec
 
     source = MODEL_DIR / "qsa.py"
     builder = next(
@@ -204,7 +204,9 @@ def load_builder(*, full_graph=False):
 
     namespace: dict[str, Any] = dict(
         Any=Any,
+        QSAMXFP4Spec=QSAMXFP4Spec,
         QSAMXFP8Spec=QSAMXFP8Spec,
+        QSAMXSpec=QSAMXSpec,
         _qsa_full_graph_replay=SimpleNamespace(get=lambda: full_graph),
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),

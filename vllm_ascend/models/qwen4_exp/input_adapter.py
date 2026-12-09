@@ -16,10 +16,11 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
+from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
+from .qsa_quantization import INDEXER_HEAD_DIM, indexer_metadata_field, indexer_quant_mode
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
@@ -34,15 +35,13 @@ def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
     )
 
 
-def _layer_indexer_format(layer: Any) -> QSAIndexerFormat:
+def _layer_indexer_quant_mode(layer: Any) -> int:
     fmt = getattr(layer.indexer, "qsa_indexer_format", None)
     if isinstance(fmt, QSAIndexerFormat):
-        return fmt
+        return fmt.quant_mode
     compressed_cache = getattr(layer.indexer, "compressed_key_cache", None)
     dtype = getattr(compressed_cache, "dtype", None)
-    if dtype == torch.uint8:
-        return QSAIndexerFormat.FP8_E4M3
-    return QSAIndexerFormat.BF16
+    return indexer_quant_mode(dtype, getattr(compressed_cache, "head_size", INDEXER_HEAD_DIM + 4))
 
 
 class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
@@ -286,7 +285,6 @@ class Qwen4ExpPreparedInputAdapter:
         *,
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
-        indexer_format = _layer_indexer_format(layer)
         rows = metadata.num_actual_tokens
         requests = metadata.seq_lens.shape[0]
         lengths = metadata.seq_lens[:requests]
@@ -295,8 +293,8 @@ class Qwen4ExpPreparedInputAdapter:
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
-        fp8_quantized = indexer_format is QSAIndexerFormat.FP8_E4M3
-        field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
+        mode = _layer_indexer_quant_mode(layer)
+        field = indexer_metadata_field(mode)
         signature = (
             field,
             int(layer.indexer.index_n_heads),
@@ -325,9 +323,9 @@ class Qwen4ExpPreparedInputAdapter:
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
         ops = torch.ops.cann_ops_transformer
-        metadata_op = ops.quant_lightning_indexer_metadata if fp8_quantized else ops.lightning_indexer_metadata
-        if fp8_quantized:
-            common["quant_mode"] = 1
+        metadata_op = ops.quant_lightning_indexer_metadata if mode else ops.lightning_indexer_metadata
+        if mode:
+            common["quant_mode"] = mode
         generated = metadata_op(
             layer.indexer.index_n_heads,
             1,
@@ -361,15 +359,15 @@ class Qwen4ExpPreparedInputAdapter:
             # Sharded PCP can leave a rank without local query rows.
             main.qsa_gbsa_metadata = None
             main.qsa_mxfp8_gbsa_metadata = None
+            main.qsa_mxfp4_gbsa_metadata = None
             return
         requests = int(raw.seq_lens.shape[0])
         token_to_req = raw.token_to_req[:rows]
         positions = raw.logical_positions[:rows]
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         is_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
-        field = "qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_gbsa_metadata"
-        quant_mode = int(GBSAQuantMode.MXFP8) if is_mxfp8 else 0
-
+        explicit_residuals = kv_format is QSAKVCacheFormat.MXFP4_C4
+        field, mode = kv_format.gbsa_metadata
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
         graph_cu_q: torch.Tensor | None = None
         fixed_width = 0
@@ -436,8 +434,8 @@ class Qwen4ExpPreparedInputAdapter:
             positions.add(1).clamp_min(0),
             raw.seq_lens[token_to_req.to(torch.int64)],
         ).to(torch.int32)
-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
-        counts = counts.clamp_max(max_groups)
+        full_group_boundary = visible + (GBSA_COMPRESS_RATIO - 1) if explicit_residuals else visible
+        counts = full_group_boundary.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
         sparse_idx = torch.zeros(
             (num_kv_heads, rows, max_groups),
@@ -460,9 +458,9 @@ class Qwen4ExpPreparedInputAdapter:
             layout_kv=layout_kv,
             layout_sparse_pattern=4,
             mask_mode=1,
-            quant_mode=quant_mode,
+            quant_mode=mode,
             softmax_precision=0,
-            residual_block_mode=1,
+            residual_block_mode=0 if explicit_residuals else 1,
             is_consistent_topk=False,
         )
         generated = generic_block_sparse_attention_metadata(

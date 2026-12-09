@@ -12,6 +12,12 @@ from typing import TypedDict
 import pytest
 import torch
 
+from vllm_ascend.models.qwen4_exp.qsa_quantization import (
+    INDEXER_HEAD_DIM,
+    indexer_metadata_field,
+    indexer_quant_mode,
+)
+
 
 class _MetadataCalls(TypedDict):
     li: int
@@ -21,7 +27,6 @@ class _MetadataCalls(TypedDict):
 def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
     from vllm_ascend.models.qwen4_exp.gbsa import resolve_qsa_kv_layout
-    from vllm_ascend.ops.gbsa import GBSAQuantMode
 
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/input_adapter.py"
     module = ast.parse(source.read_text())
@@ -45,6 +50,9 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
 
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", lightning_metadata, raising=False)
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", lightning_metadata, raising=False
+    )
     namespace = {
         "torch": torch,
         "os": os,
@@ -52,10 +60,12 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         "QSAIndexerFormat": QSAIndexerFormat,
         "QSAKVCacheFormat": QSAKVCacheFormat,
         "layer_kv_format": layer_kv_format,
-        "GBSAQuantMode": GBSAQuantMode,
         "GBSA_COMPRESS_RATIO": 4,
         "GBSA_PAGE_SIZE": 128,
         "resolve_qsa_kv_layout": resolve_qsa_kv_layout,
+        "INDEXER_HEAD_DIM": INDEXER_HEAD_DIM,
+        "indexer_quant_mode": indexer_quant_mode,
+        "indexer_metadata_field": indexer_metadata_field,
         "generic_block_sparse_attention_metadata": gbsa_metadata,
     }
     exec(compile(module, str(source), "exec"), namespace)
@@ -246,6 +256,53 @@ def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):
         main.qsa_gbsa_metadata,
         torch.tensor([2, 10, 20], dtype=torch.int32),
     )
+
+
+def test_mixed_indexer_modes_reuse_only_matching_prepared_schedules(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layers = [AscendQwen4ExpQSAAttention() for _ in range(3)]
+    cases = (
+        (torch.bfloat16, 128, 0, "qsa_lightning_v2_metadata"),
+        (torch.uint8, 132, 1, "qsa_quant_lightning_v2_metadata"),
+        (torch.uint8, 68, 5, "qsa_mxfp4_lightning_v2_metadata"),
+    )
+    for layer, (dtype, width, _, _) in zip(layers, cases):
+        layer.indexer.compressed_key_cache.dtype = dtype
+        layer.indexer.compressed_key_cache.head_size = width
+    adapter = adapter_cls(layers)
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([12], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        num_actual_tokens=1,
+    )
+    calls = []
+
+    def generate(mode, lengths):
+        calls.append(mode)
+        return torch.stack((torch.full_like(lengths, mode), lengths))
+
+    ops = torch.ops.cann_ops_transformer
+    monkeypatch.setattr(ops, "lightning_indexer_metadata", lambda *a, **kw: generate(0, kw["seqused_k"]))
+    monkeypatch.setattr(
+        ops, "quant_lightning_indexer_metadata", lambda *a, **kw: generate(kw["quant_mode"], kw["seqused_k"])
+    )
+    pointers = {}
+    for step in (0, 1):
+        metadata.seq_lens.add_(step * 4)
+        prepared = {}
+        for layer, (_, _, mode, field) in zip(layers, cases):
+            adapter._prepare_lightning(layer, metadata, prepared_this_step=prepared)
+            # A second layer with identical geometry and dtype shares this
+            # schedule during the current step without another CANN call.
+            adapter._prepare_lightning(layer, metadata, prepared_this_step=prepared)
+            schedule = getattr(metadata, field)
+            torch.testing.assert_close(schedule, torch.tensor([[mode], [3 + step]], dtype=torch.int32))
+            if step:
+                assert schedule.data_ptr() == pointers[mode]
+            else:
+                pointers[mode] = schedule.data_ptr()
+    assert len(set(pointers.values())) == 3
+    assert calls == [0, 1, 5, 0, 1, 5]
 
 
 def test_compatible_layers_share_one_schedule_per_step(monkeypatch):
@@ -568,3 +625,42 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
 
     assert calls["gbsa"] == []
     assert main.qsa_gbsa_metadata is None
+
+
+@pytest.mark.parametrize("cache_dtype", ["mxfp8", "mxfp4"])
+def test_packed_schedule_excludes_empty_graph_request(monkeypatch, cache_dtype):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.kv_cache_dtype = cache_dtype
+    adapter = adapter_cls([layer])
+    captured = []
+
+    def record(indices, counts, *args, **kwargs):
+        captured.append(kwargs)
+        assert counts[0].tolist() == [511 if cache_dtype == "mxfp8" else 512, 512, 512, 0, 0, 0]
+        return torch.zeros(1, dtype=torch.int32)
+
+    namespace = adapter_cls._prepare_gbsa.__globals__
+    monkeypatch.setitem(namespace, "generic_block_sparse_attention_metadata", record)
+    main = SimpleNamespace(
+        num_actual_tokens=3,
+        block_table=torch.zeros((2, 32), dtype=torch.int32),
+        qsa_graph_query_offsets=torch.tensor([0, 3, 6]),
+        max_query_len=3,
+    )
+    raw = SimpleNamespace(
+        token_to_req=torch.tensor([0, 0, 0, 1, 1, 1]),
+        logical_positions=torch.tensor([2046, 2047, 2048, -1, -1, -1]),
+        seq_lens=torch.tensor([2049, 0], dtype=torch.int32),
+    )
+    step = {}
+    for _ in range(2):
+        adapter._prepare_gbsa(layer, main, raw, full_graph=True, prepared_this_step=step)
+    assert len(captured) == 1
+    assert captured[0]["cu_seqlens_q"].tolist() == [0, 3, 6]
+    if cache_dtype == "mxfp8":
+        assert captured[0]["seqused_q"].tolist() == [3, 0]
+        assert captured[0]["quant_mode"] == 6 and captured[0]["residual_block_mode"] == 1
+    else:
+        assert captured[0]["seqused_q"] is None
+        assert captured[0]["quant_mode"] == 4 and captured[0]["residual_block_mode"] == 0

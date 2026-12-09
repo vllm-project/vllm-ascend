@@ -1108,6 +1108,15 @@ class NPUModelRunner(GPUModelRunner):
                         single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
                     ),
                 )
+        if (
+            batch_state is not None
+            and getattr(self.model_state, "requires_separate_prefill", False) is True
+            and batch_state.has_prefill
+        ):
+            # Keep the original scheduler phase if the backend needs a separate
+            # prefill operator even for a cached prompt's last token.
+            batch_state = batch_state._replace(prefill_runs_as_decode_np=None, decode_graph_eligible=False)
+            uniform_token_count = None
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)

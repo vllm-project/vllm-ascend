@@ -33,3 +33,11 @@ def test_hif8_handler_reports_custom_quant_mode():
     assert handler.name == "hif8"
     assert handler.torch_dtype() is torch.uint8
     assert handler.quant_mode() == KVQuantMode.CUSTOM
+
+
+def test_mxfp4_kv_cache_uses_packed_uint8_storage():
+    from vllm_ascend.core.kv_cache_dtype_handlers import Mxfp4AscendHandler
+
+    assert "mxfp4" in KV_CACHE_DTYPES
+    assert STR_DTYPE_TO_TORCH_DTYPE["mxfp4"] is torch.uint8
+    assert Mxfp4AscendHandler().quant_mode() == KVQuantMode.CUSTOM

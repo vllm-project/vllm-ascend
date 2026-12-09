@@ -6,7 +6,8 @@
 | --- | --- |
 | BF16 prefill with a request plan | Union GBSA |
 | MXFP8 prefill on a KV producer with a request plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
-| Direct attention, including decode-only graph replay | Standard GBSA with BF16 or [A5 MXFP8](qsa.md) inputs |
+| MXFP4 Union prefill on Ascend 950 | Restore selected historical K/V pages, overlay the current BF16 rows, then run Union GBSA |
+| Direct attention, including decode-only graph replay | Standard GBSA with BF16, [A5 MXFP8](qsa.md), or Ascend 950 MXFP4 inputs |
 
 - **Packing**: the indexer selects 2048 tokens in groups of four. A compact row therefore contains 512 complete-group IDs followed by three residual-token slots. `pack_qsa_group_indices_npu` writes the complete groups and reconstructs up to three visible residual tokens. `-1` denotes an invalid lane.
 - **Standard GBSA preparation** uses `prepare_qsa_gbsa_inputs` to compact valid complete-group IDs in selection order and replicate them per KV head. GBSA metadata generation and attention execution use `residual_block_mode=1` to include the residual tail implicitly.
@@ -49,6 +50,37 @@ The Qwen3.8 LightningIndexer ABI fixes `token_topk=2048`, `compress_ratio=4`, an
 The first `groups` entries in each compact row are group IDs; the final three entries are token positions, with `-1` marking unused tail slots. Let `current_visible = min(max(position + 1, 0), request_length)`. Tail slots are valid when their token positions are nonnegative and below `request_length`. If any are valid, preparation sets the effective visible length to `max(valid_tail_token + 1)`; otherwise it uses `floor(current_visible / 4) * 4`. Complete-group IDs must be nonnegative and less than `floor(effective_visible / 4)` to count as valid.
 
 Only the first `sparse_count[head, row]` output indices may be consumed. Entries after that prefix are unspecified. Full-group IDs can be noncontiguous. The effective visible length defines the boundary used for group validity and implicit residual selection; sparse counts give the number of selected complete groups.
+
+### Ascend 950 QSA MXFP4 pages
+
+The QSA cache stores two E2M1 values per byte, with the even channel in the low nibble.
+Each 128-token K page occupies consecutive bytes, followed by the corresponding V page.
+Consecutive K pages (or V pages) can be farther apart when a shared GDN state needs extra space.
+The block table continues to index the 128-token pages. K and V scales use separate contiguous storage.
+GBSA decode uses logical head dimension 192 or 256 for metadata, attention scaling and output.
+Its mode 4 takes E8M0 scales for every group of 32 Q/K channels and a calibrated scale for each V channel.
+The V scale is constant across tokens and repeated in each page's scale storage.
+
+`quantize_qsa_mxfp4` packs Q/K for GBSA and LightningIndexerV2 at head widths 128, 192, and 256.
+It computes one E8M0 exponent per 32 values using ModelSlim FA3's
+`floor(log2(amax * 8/7 + 9.6e-7)) - 2`, including rounding intermediate results to the input dtype.
+It writes contiguous E2M1 bytes and E8M0 scales shaped `[..., D/64, 2]`.
+The head width specializes the kernel, and the input row count sets the launch grid.
+
+`quantize_qsa_mxfp4_value` takes BF16 or FP16 values shaped `[T,H,D]` and one inverse scale per local head and
+channel. A Triton program reads one strided head row and writes contiguous packed bytes to a new
+`[T,H,D/2]` tensor. Like the Q/K quantizer, it chooses the nearest E2M1 level and rounds midpoint ties
+away from zero. Head count and head width specialize the kernel. The token count determines its launch grid.
+
+Union prefill uses BF16/FP16 pages. `materialize_prepared_pages` uses the physical page ID and
+the K and V tensors' independent page strides to read either dense or interleaved C4 history.
+It applies each local KV head's K group scales and V channel scales. The scatter reads the
+token, head and channel strides of the original K and V projections independently.
+The CPU tests in `tests/ut/models/qwen4_exp/test_gbsa_mxfp4.py` run the packing, restoration and scatter
+kernel bodies against NumPy references for one and two local heads.
+The 950 tests in `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa_mxfp4.py`
+cover packed bytes, selected-page restoration and current tokens at both head dimensions.
+They also compare CANN mode 4 decode on dense pages with interleaved cache writes and reads, including page padding.
 
 ## Constraints
 

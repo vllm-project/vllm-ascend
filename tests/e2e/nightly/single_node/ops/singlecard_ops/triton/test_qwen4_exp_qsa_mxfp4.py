@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+import pytest
+import torch
+from vllm.triton_utils import HAS_TRITON
+
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, quantize_qsa_mxfp4_value
+from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_cache_rows
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
+
+pytestmark = pytest.mark.skipif(
+    not HAS_TRITON or get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend 950 MXFP4 GBSA"
+)
+
+
+def _decode(packed):
+    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
+    levels = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    return levels[(codes & 7).long()] * torch.where(codes < 8, 1, -1)
+
+
+@pytest.mark.parametrize("dim", [192, 256])
+@pytest.mark.parametrize("interleaved", [False, True], ids=["dense", "interleaved"])
+def test_c4_cache_and_union_history(dim, interleaved):
+    # Each case covers all midpoints (ties away from zero), saturation, alternating
+    # channel scales, and a non-contiguous projection view.
+    midpoint = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5.0, -8.0])
+    codes = torch.tensor([0xA1, 0xC3, 0xE5, 0xF7], dtype=torch.uint8)
+    exponents = (torch.arange(dim) % 3 + 126).to(torch.uint8)
+    scales = torch.exp2(exponents.float() - 127)
+    values = (midpoint.repeat(dim // 8) * scales).bfloat16()
+    source = torch.stack([values, -values], dim=-1).unsqueeze(0).unsqueeze(0).npu()
+    value = quantize_qsa_mxfp4_value(source[..., 0], scales.reciprocal().npu())
+    torch.testing.assert_close(value.cpu().flatten(), codes.repeat(dim // 8), rtol=0, atol=0)
+
+    generator = torch.Generator().manual_seed(75)
+    k = torch.randn(2, 128, 1, dim, dtype=torch.bfloat16, generator=generator)
+    # Check the higher FA3 exponent and exact midpoints at several scales.
+    powers = torch.exp2(torch.arange(-16, 17)).unsqueeze(1)
+    k[1, : len(powers), 0, :32] = 0
+    k[1, : len(powers), 0, :4] = powers * torch.tensor([1.875, 0.125, -0.625, 1.25])
+    packed_k, ks = quantize_qsa_mxfp4(k.npu())
+    ks_bytes = ks.view(torch.uint8).flatten(-2)
+    packed_v = value.expand(2, 128, 1, -1).contiguous()
+    packed_v[0].zero_()
+    if interleaved:
+        backing = torch.stack((packed_k, packed_v), dim=1)
+        packed_k, packed_v = backing[:, 0], backing[:, 1]
+    v_scales = exponents.repeat_interleave(2).expand(2, 2, 1, dim * 2).contiguous().npu()
+    fresh_k = torch.full((1, 1, dim), 0.625, dtype=torch.bfloat16)
+    fresh_v = -fresh_k
+    out_k, out_v = materialize_prepared_pages(
+        (packed_k, packed_v, ks_bytes, v_scales),
+        (fresh_k.npu(), fresh_v.npu()),
+        torch.tensor([1, 0], device="npu"),
+        torch.tensor([3], device="npu"),
+    )
+    amax = k.abs().unflatten(-1, (-1, 32)).amax(-1)
+    expected_exp = ((amax / 0.875 + 9.6e-7).log2().floor() - 2).float()
+    torch.testing.assert_close(ks_bytes.cpu(), (expected_exp + 127).to(torch.uint8), rtol=0, atol=0)
+    key_scales = expected_exp.exp2().repeat_interleave(32, dim=-1)
+    # Larger magnitudes come first for midpoint ties in argmin.
+    levels = torch.tensor([6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.5, 0.0])
+    normalized = k.float() / key_scales
+    indices = (normalized.abs().unsqueeze(-1) - levels).abs().argmin(-1)
+    quantized = levels[indices] * normalized.sign()
+    torch.testing.assert_close(_decode(packed_k.cpu()), quantized, rtol=0, atol=0)
+    expected_k = (quantized * key_scales).bfloat16().flip(0)
+    expected_v = torch.zeros_like(expected_k)
+    expected_v[0] = (_decode(value.cpu()) * scales).bfloat16()
+    expected_k[0, 3], expected_v[0, 3] = fresh_k[0], fresh_v[0]
+    torch.testing.assert_close(out_k.cpu(), expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(out_v.cpu(), expected_v, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dim", [192, 256])
+def test_c4_decode_gbsa(dim):
+    import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+    q, qs = quantize_qsa_mxfp4(torch.ones(2, 12, dim, device="npu", dtype=torch.bfloat16))
+    keys = torch.full((3, 128, 1, dim), -1, dtype=torch.bfloat16)
+    keys[0].fill_(1)
+    keys[2, 0].fill_(1)
+    k, ks = quantize_qsa_mxfp4(keys.npu())
+    target = torch.tensor([-2, 1], dtype=torch.bfloat16).repeat(dim // 2)
+    values = (-target).expand_as(keys).clone()
+    values[2, 0, 0] = target
+    v = quantize_qsa_mxfp4_value(values.flatten(0, 1).npu(), torch.ones(dim, device="npu")).view_as(k)
+    vs = torch.full((3, 2, 1, dim, 2), 127, dtype=torch.uint8, device="npu").view(torch.float8_e8m0fnu)
+    indices = torch.tensor([[0, -1, -1, -1]] * 2, dtype=torch.int32, device="npu")
+    table = torch.tensor([[2], [0]], dtype=torch.int32, device="npu")
+    requests = torch.arange(2, device="npu")
+    positions = torch.full_like(requests, 3)
+    lengths = torch.full_like(requests, 4)
+
+    def decode(key_cache, value_cache):
+        out = torch.empty(2, 12, dim, dtype=torch.bfloat16, device="npu")
+        return qsa_gbsa_attention(
+            q,
+            key_cache,
+            value_cache,
+            indices,
+            table,
+            requests,
+            positions,
+            lengths,
+            out,
+            q_scale=qs,
+            k_scale=ks,
+            v_scale=vs,
+        ).cpu()
+
+    # Request 0 selects the first token by its key. Request 1 has a constant V.
+    dense = decode(k, v)
+    expected = torch.stack((target, -target))[:, None].expand_as(dense)
+    torch.testing.assert_close(dense, expected, rtol=0.18, atol=0)
+    slots = torch.arange(k.shape[0] * 128, device="npu")
+    for padding_rows in (0, 2):
+        # Start inside the backing, as for a layer after the first slab slot.
+        backing = torch.zeros(4, 2 * 128 + padding_rows, 1, dim // 2, dtype=torch.uint8, device="npu")
+        key_cache, value_cache = backing[1:, :128], backing[1:, 128:256]
+        for cache, payload in ((key_cache, k), (value_cache, v)):
+            qsa_store_cache_rows(cache, slots, payload.flatten(0, 1))
+        torch.testing.assert_close(decode(key_cache, value_cache), dense, rtol=0, atol=0)
