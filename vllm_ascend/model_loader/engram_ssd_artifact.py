@@ -241,6 +241,10 @@ def prepare_artifact(model: str | Path, directory: str | Path, layers: dict[int,
         target.mkdir(exist_ok=True)
         tmp = target / "table.bin.incomplete"
         tmp.unlink(missing_ok=True)
+        # The manifest commits this generation. A crash between the two
+        # renames can leave a full-sized orphan on a single-table SSD.
+        if not manifest.exists():
+            table.unlink(missing_ok=True)
         if shutil.disk_usage(root).free < size + SPACE_MARGIN_BYTES:
             raise OSError(f"Insufficient SSD space in {root}: need {size + SPACE_MARGIN_BYTES} free bytes")
         logger.info("Preparing Engram SSD table from %s: %d bytes -> %s", model, size, table)

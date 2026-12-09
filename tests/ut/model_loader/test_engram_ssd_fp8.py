@@ -4,6 +4,7 @@ import importlib.util
 import json
 import struct
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import numpy as np
@@ -154,3 +155,36 @@ def test_explicit_same_size_wrong_pack_is_rejected(tmp_path):
     layout = {"version": result["artifact_version"], "layers": {1: {"rows": 3}}}
     with pytest.raises(SSDManifestError, match="content sample"):
         SSDManifest.load(result["manifest"], layout, [str(other)])
+
+
+def test_incomplete_manifest_recovers_with_one_table_budget(tmp_path, monkeypatch):
+    model = tmp_path / "model"
+    codes, scales = make_checkpoint(model, "F8_E4M3")
+    target = tmp_path / "ssd"
+    size = artifact.TILE_ROWS * 264
+    real_replace = artifact.os.replace
+
+    def fail_manifest(src, dest):
+        if dest.name == "manifest.json":
+            raise OSError("interrupted manifest publication")
+        real_replace(src, dest)
+
+    def disk_usage(path):
+        used = sum(p.stat().st_size for p in path.glob("*/table.bin"))
+        return SimpleNamespace(free=size + artifact.SPACE_MARGIN_BYTES - used)
+
+    monkeypatch.setattr(artifact.shutil, "disk_usage", disk_usage)
+    with monkeypatch.context() as fault:
+        fault.setattr(artifact.os, "replace", fail_manifest)
+        with pytest.raises(OSError, match="interrupted manifest"):
+            prepare_artifact(model, target, {1: len(codes)})
+    assert len(list(target.glob("*/table.bin"))) == 1
+    assert not list(target.glob("*/manifest.json"))
+
+    result = prepare_artifact(model, target, {1: len(codes)})
+    table = Path(result["table_paths"][0])
+    rows = np.fromfile(table, np.uint8).reshape(-1, 264)
+    np.testing.assert_array_equal(rows[:len(codes)], np.concatenate((codes, scales), axis=1))
+    assert not rows[len(codes):].any()
+    monkeypatch.setattr(artifact, "_write_table", lambda *args: pytest.fail("committed table was rebuilt"))
+    assert prepare_artifact(model, target, {1: len(codes)}) == result

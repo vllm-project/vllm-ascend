@@ -5,6 +5,7 @@ This uses the engine-parent CPU group, never the worker's per-step group.
 A failed activation is fatal to startup; the process group is not reused.
 """
 
+import math
 import threading
 from datetime import timedelta
 from time import monotonic
@@ -49,8 +50,8 @@ class ProtocolEpoch:
 
 def activate_workers(model_executor, *, dp_group, worker_count: int, timeout_s: float) -> None:
     """Rendezvous after warmup, activate local workers, agree global success."""
-    if timeout_s <= 0 or worker_count < 1:
-        raise ValueError("activation requires a positive timeout and worker count")
+    if not math.isfinite(timeout_s) or timeout_s <= 0 or worker_count < 1:
+        raise ValueError("activation requires a finite positive timeout and a positive worker count")
     deadline = monotonic() + timeout_s
 
     def remaining() -> float:

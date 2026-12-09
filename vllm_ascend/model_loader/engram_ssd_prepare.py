@@ -76,7 +76,11 @@ def prepare_ssd_config(vllm_config) -> None:
     cfg = EngramSSDSettings(**(options | reader_io(options)))
     cfg.io_cpus_for_rank(0, groups)
     query, prefetch = shared_bank_rows(vllm_config, hash_columns, cfg.prefill_lookahead)
-    available = next((int(line.split()[1]) * 1024 for line in Path("/proc/meminfo").read_text().splitlines()
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+    except OSError:
+        meminfo = ""
+    available = next((int(line.split()[1]) * 1024 for line in meminfo.splitlines()
                       if line.startswith("MemAvailable:")), None)
 
     def layout_for(row_bytes, io=None):

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+import vllm_ascend.ops  # noqa: F401 - register ops before importing the model-side UVA wrapper.
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer, gather_dequantize_host_uva
 from vllm_ascend.models.deepseek_v41.engram.ssd.engine import SSDFillEngine, SSDReadError, SSDInputError
@@ -25,7 +26,11 @@ def test_ssd_fill_uva_output(tmp_path, dtype):
     row_bytes = 264 if fp8 else 288
     if fp8:
         scales = np.tile(np.arange(123, 131, dtype=np.uint8), (17, 1))
+        # Select row 16 in the UVA lookup below; finite payload 4 * 2^-127 is normal in BF16.
+        scales[16, :2] = [0, 255]
+        codes[16, [0, 32]] = 0x48  # E4M3FN 4.0
         scale_values = torch.pow(2.0, torch.from_numpy(scales).float() - 127)
+        scale_values[torch.from_numpy(scales) == 255] = float("nan")
     else:
         scales = np.tile(np.array([0.25, 0.5, 1, 2, 4, 8, 0.125, 1], np.float32), (17, 1))
         scales *= (1 + np.arange(17, dtype=np.float32)[:, None] / 16)
@@ -105,3 +110,26 @@ def test_dual_disk_native_layout(tmp_path, row_bytes):
                        threads_per_disk=1, qd=4, row_bytes=row_bytes) as engine:
         assert engine.fill(ids, slots, codes, scales)["rows"] == len(ids)
         np.testing.assert_array_equal(np.concatenate((codes, scales), axis=1), gold)
+
+
+@pytest.mark.parametrize("use_mask", [False, True])
+@pytest.mark.parametrize(("tokens", "start", "cols"), [(0, 1, 3), (1, 1, 3), (131, 1, 3), (24, 0, 24), (1024, 0, 24)])
+def test_pack_rows_exact(tokens, start, cols, use_mask):
+    from vllm_ascend.ops.triton.engram_pack import pack_rows
+
+    # Strided columns, a nonzero head offset and a partial last tile.
+    width = 2 * (start + cols)
+    source = torch.arange(tokens * 2 * width, dtype=torch.int32).reshape(tokens, 2, width) % 13 - 2
+    hashes = source.to("npu")[:, :, ::2]
+    keep = torch.arange(tokens) % 3 != 0
+    sentinel = -777
+    output = torch.full((2 * tokens * cols + 4,), sentinel, dtype=torch.int32, device="npu")
+    pack_rows(hashes, keep.to("npu") if use_mask else None, output, start, cols, (0, 100), (7, 9))
+    selected = source[:, :, ::2][:, :, start:start + cols].transpose(0, 1)
+    valid = (selected >= 0) & (selected < torch.tensor([7, 9])[:, None, None])
+    if use_mask:
+        valid &= keep[None, :, None]
+    expected = torch.where(valid, selected + torch.tensor([0, 100], dtype=torch.int32)[:, None, None], -1)
+    actual = output.cpu()
+    torch.testing.assert_close(actual[:-4], expected.flatten(), atol=0, rtol=0)
+    assert (actual[-4:] == sentinel).all()
