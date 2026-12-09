@@ -52,6 +52,7 @@ from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (
     NPUIPCTrainerWeightTransferEngine,
     NPUIPCWeightTransferEngine,
 )
+from vllm_ascend.distributed.weight_transfer.packed_tensor import NPUPackedIpcChunk
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.npu_ipc_engine"
 
@@ -114,7 +115,10 @@ def test_unpacked_send_stores_reduce_tensor_args_only():
     rebuild_args = (None, None, None, None, None, None, 999, None)
     fake_reduce = MagicMock(return_value=("rebuild_func_sentinel", rebuild_args))
 
-    with patch("vllm.distributed.weight_transfer.ipc_engine.reduce_tensor", fake_reduce):
+    with (
+        patch("vllm.distributed.weight_transfer.ipc_engine.reduce_tensor", fake_reduce),
+        patch("torch.accelerator.synchronize"),
+    ):
         from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (
             NPUIPCTrainerWeightTransferEngine,
         )
@@ -288,7 +292,7 @@ def test_packed_sender_waits_before_reusing_each_chunk(is_sender):
         assert kwargs["npu_uuid"] == "node-0"
         assert kwargs["buffer_size_bytes"] == 16
         for i in range(2):
-            yield dict(
+            yield NPUPackedIpcChunk(
                 names=[f"w{i}"], dtype_names=["float32"], shapes=[[4]], tensor_sizes=[16], ipc_handle={"node-0": (i,)}
             )
             assert events[-1] == "sync"
@@ -304,6 +308,14 @@ def test_packed_sender_waits_before_reusing_each_chunk(is_sender):
     expected_chunk = ["update", "sync", "reuse"] if is_sender else ["sync", "reuse"]
     assert events == expected_chunk * 2
     assert engine.client.update_weights.call_count == (2 if is_sender else 0)
+    for i, call in enumerate(engine.client.update_weights.call_args_list):
+        payload = call.args[0]
+        assert isinstance(payload, dict)
+        assert payload["names"] == [f"w{i}"]
+        assert payload["dtype_names"] == ["float32"]
+        assert payload["shapes"] == [[4]]
+        assert payload["tensor_sizes"] == [16]
+        assert payload["ipc_handles"] == {"node-0": (i,)}
 
 
 @pytest.mark.parametrize("is_sender", [False, True])

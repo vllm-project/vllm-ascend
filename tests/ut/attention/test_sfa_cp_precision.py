@@ -21,7 +21,7 @@ def _make_impl(rank: int, interleave_size: int = 2) -> AscendSFADCPImpl:
     impl._sharded_indexer = False
     impl.dcp_size = 2
     impl.dcp_rank = rank
-    impl._dcp_interleave_size = interleave_size
+    impl.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=interleave_size))
     impl._dcp_index_topk = 8
     impl.qk_rope_head_dim = 1
     return impl
@@ -111,7 +111,9 @@ def test_sfa_query_prep_propagates_triton_failure(query_prep):
 def test_sfa_dcp_sparse_indices_are_compacted_per_owner_rank() -> None:
     replicated_indices = torch.tensor([[0, 2, 1, 3, 4, 6, -1, 5]], dtype=torch.int32)
 
-    rank0 = _make_impl(0)._remap_sparse_indices(replicated_indices)
+    impl = _make_impl(0, interleave_size=1)
+    impl.vllm_config.parallel_config.cp_kv_cache_interleave_size = 2
+    rank0 = impl._remap_sparse_indices(replicated_indices)
     rank1 = _make_impl(1)._remap_sparse_indices(replicated_indices)
 
     torch.testing.assert_close(
@@ -213,7 +215,16 @@ def test_sfa_custom_op_passes_optional_lse_to_combine():
         actual = kernels.dcp_a2a_fused(output, lse, 1, 1, "", return_lse=True)
     assert actual is expected
     combine.assert_called_once_with(
-        output, lse, 1, 1, scatter_group=None, pcp_group=None, return_lse=True, defer_combine=False, softmax_sum=None
+        output,
+        lse,
+        1,
+        1,
+        scatter_group=None,
+        pcp_group=None,
+        return_lse=True,
+        defer_combine=False,
+        softmax_sum=None,
+        output_mask=None,
     )
 
 

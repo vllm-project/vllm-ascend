@@ -5,7 +5,6 @@ import numpy as np
 import torch
 import torch_npu
 from vllm.config import VllmConfig
-from vllm.distributed import get_dcp_group
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
@@ -31,9 +30,12 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     DCPMetadataBuilderMixin,
     use_history_current_split_decode,
 )
-from vllm_ascend.attention.utils import MLAPO_MAX_SUPPORTED_TOKENS, AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import (
+    MLAPO_MAX_SUPPORTED_TOKENS,
+    AscendCommonAttentionMetadata,
+    has_requests_to_run_as_prefill,
+)
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine
 from vllm_ascend.utils import cp_decode_comm_stream
 
@@ -82,8 +84,6 @@ class DCPChunkedContextMetadata(ChunkedContextMetadata):
     padded_local_cu_seq_lens_lst: list[list[int]] | None = None
     pcp_global_req_indices: list[int] | None = None
     pcp_global_block_table: torch.Tensor | None = None
-    # Per-chunk offsets in the gathered buffer, indexed by logical DCP rank.
-    kv_rank_offsets: list[list[int]] | None = None
 
 
 @dataclass
@@ -158,11 +158,6 @@ class AscendMlaDCPMetadataBuilder(
         supports_dcp_with_varlen: bool = True,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls, supports_dcp_with_varlen)
-        # ProcessGroup payloads follow sorted global ranks. Keep logical DCP
-        # rank order for attention and translate it into source offsets below.
-        dcp_ranks = get_dcp_group().ranks
-        collective_ranks = sorted(dcp_ranks)
-        self.dcp_collective_rank_order = [collective_ranks.index(rank) for rank in dcp_ranks]
         self.cp_local_block_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
         self.cp_virtual_block_size = self.cp_local_block_size * self.dcp_size
         self.block_size = (self.block_size * self.cp_virtual_block_size) // np.gcd(
@@ -198,7 +193,7 @@ class AscendMlaDCPMetadataBuilder(
             may have only one local fragment, so row counts need not be 2:1.
         """
         context = getattr(self, "_pcp_context", None)
-        if not self.use_pcp or context is None or not context.global_batch.is_prefilling_np.any():
+        if not self.use_pcp or context is None or not has_requests_to_run_as_prefill(context.global_batch):
             return None, None, None
         if self._pcp_cache_group_idx is None or context.local_to_global_req_indices is None:
             raise ValueError("PCP+DCP chunks require global tables and the upstream request mapping.")
@@ -298,7 +293,6 @@ class AscendMlaDCPMetadataBuilder(
             padded_local_cu_seq_lens_lst=padded_local_cu_chunk_seq_lens_cpu.tolist(),
             pcp_global_req_indices=local_rows,
             pcp_global_block_table=block_table,
-            kv_rank_offsets=[[rank * toks for rank in self.dcp_collective_rank_order] for toks in seq_tot],
         )
 
     def build_decode_metadata(
@@ -329,6 +323,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     understand this class
     """
 
+    supports_split_query_dcp = True
     can_return_lse_for_decode: bool = True
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
@@ -480,9 +475,8 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
 
     def _forward_external_flashmla(self, preprocessed, fused_cache, metadata):
         assert metadata.external_flashmla is not None
-        if not isinstance(fused_cache, torch.Tensor):
+        if not isinstance(fused_cache, torch.Tensor) and not getattr(self, "use_a3_mla_sink", False):
             raise RuntimeError("DCP FlashMLA requires the original fused BBND cache")
-        record_attention_compute_start()
         # The framework owns stream ordering, exchange, reduction and V-up.
         return self._forward_decode_split_attention(
             preprocessed.ql_nope,
@@ -491,7 +485,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             None,
             preprocessed.current_k_nope,
             preprocessed.current_k_pe,
-            fused_cache.shape[1],
+            fused_cache[0].shape[1] if isinstance(fused_cache, tuple) else fused_cache.shape[1],
             metadata,
             q_descale=preprocessed.dequant_scale_q_nope,
         )
@@ -503,16 +497,22 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert k_nope is not None and k_pe is not None
         if self.use_quant_flashmla and (k_nope.dtype != current.cache.dtype or k_pe.dtype != current.cache.dtype):
             raise RuntimeError("QuantFlashMLA DCP current KV must use the writer's quantized FP8 rows")
+        if isinstance(current.cache, tuple):
+            content_cache, rope_cache = current.cache
+        else:
+            content_cache = current.cache[..., : self.kv_lora_rank]
+            rope_cache = current.cache[..., self.kv_lora_rank :]
         torch_npu.npu_scatter_pa_kv_cache(
             key=k_nope.reshape(-1, 1, self.kv_lora_rank).contiguous(),
             value=k_pe.reshape(-1, 1, self.qk_rope_head_dim).contiguous(),
-            key_cache=current.cache[..., : self.kv_lora_rank],
-            value_cache=current.cache[..., self.kv_lora_rank :],
+            key_cache=content_cache,
+            value_cache=rope_cache,
             slot_mapping=current.slots,
             cache_mode="Norm",
         )
-        current.query[..., : self.kv_lora_rank].copy_(q_nope)
-        current.query[..., self.kv_lora_rank :].copy_(q_pe)
+        if current.query is not None:
+            current.query[..., : self.kv_lora_rank].copy_(q_nope)
+            current.query[..., self.kv_lora_rank :].copy_(q_pe)
 
     def _run_dcp_flashmla_attention(self, flash, q_nope, q_pe, k_nope, k_pe, *, attention_kind, q_descale=None):
         """Adapt FlashMLA to TND/TN1; current KV/Q must already be staged."""
@@ -522,12 +522,17 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             query, cache = current.query, current.cache
             adapter, schedule = current.adapter, current.schedule
             block_table, cache_lens, attn_mask = current.block_table, flash.used_q, current.attn_mask
+            output_mask = getattr(current, "output_mask", None)
         else:
             query, cache = flash.query, k_nope
             adapter, schedule = flash.adapter, flash.schedule
             block_table, cache_lens, attn_mask = flash.block_table, flash.cache_lens, None
-            query[..., : self.kv_lora_rank].copy_(q_nope)
-            query[..., self.kv_lora_rank :].copy_(q_pe)
+            output_mask = getattr(flash, "output_mask", None)
+            if query is not None:
+                query[..., : self.kv_lora_rank].copy_(q_nope)
+                query[..., self.kv_lora_rank :].copy_(q_pe)
+        if query is None:
+            query = (q_nope, q_pe)
         scale_kwargs = {}
         if self.use_quant_flashmla:
             if q_descale is None:
@@ -545,6 +550,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             seqused_q=flash.used_q,
             metadata=schedule,
             attn_mask=attn_mask,
+            **({"output_mask": output_mask, "normalize_output": False} if output_mask is not None else {}),
             **scale_kwargs,
         )
         return output.transpose(0, 1), lse.transpose(0, 1).unsqueeze(-1)
@@ -710,13 +716,15 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             else:
                 current = flash.current
                 assert current is not None
+                current_caches = current.cache if isinstance(current.cache, tuple) else (current.cache,)
+                current_tensors += current_caches
                 current_tensors += (
                     current.query,
-                    current.cache,
                     current.schedule,
                     current.block_table,
                     current.slots,
                     current.attn_mask,
+                    getattr(current, "output_mask", None),
                     flash.cu,
                     flash.used_q,
                     flash.token_live,
@@ -761,6 +769,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             history_output,
             history_lse,
             defer_combine=True,
+            output_mask=getattr(flash, "output_mask", None),
         )
         if has_current:
             main_stream.wait_event(current_attn_done)
@@ -772,6 +781,11 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             scatter_dim=1,
             local_output=current_output,
             local_lse=current_lse,
+            **(
+                {"local_output_mask": flash.current.output_mask}
+                if has_current and flash is not None and getattr(flash.current, "output_mask", None) is not None
+                else {}
+            ),
         )
         return self._v_up_proj_batch_major(attn_output)
 
@@ -954,14 +968,12 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert chunked_context.cu_seq_lens_lst is not None
         assert chunked_context.max_seq_lens is not None
         assert chunked_context.local_chunk_starts is not None
-        assert chunked_context.kv_rank_offsets is not None
 
         padded_local_chunk_seq_lens_lst = chunked_context.padded_local_chunk_seq_lens[chunk_idx]
         local_context_lens_allranks = chunked_context.local_context_lens_allranks
         sum_seq_len = chunked_context.cu_seq_lens_lst[chunk_idx][-1]
         max_seq_len = chunked_context.max_seq_lens[chunk_idx]
         local_chunk_starts = chunked_context.local_chunk_starts[chunk_idx]
-        kv_rank_offsets = chunked_context.kv_rank_offsets[chunk_idx]
         cache_kv_c_k_pe = torch.cat([kv_c_normed, k_pe], dim=-1)
         cache_kv_c_k_pe = self._dcp_all_gather(cache_kv_c_k_pe, 0)
 
@@ -990,7 +1002,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                     padded_local_chunk_seq_len,
                 )
                 if local_chunk_len != 0:
-                    src_start = kv_rank_offsets[rank] + src_token_idx
+                    src_start = rank * toks + src_token_idx
                     kv_c_segment = allgatered_kv_c_normed[src_start : src_start + local_chunk_len]
                     k_pe_segment = allgatered_k_pe[src_start : src_start + local_chunk_len]
                     kv_c_segments.append(kv_c_segment)

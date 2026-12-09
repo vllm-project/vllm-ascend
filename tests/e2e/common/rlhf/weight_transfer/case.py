@@ -6,19 +6,21 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from vllm import envs
 
 from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     deepseek_v4_checkpoint_name,
+    deepseek_v4_draft_parameters,
     deepseek_v4_vision_params,
     expand_fused_expert_params,
     expand_minimax_m3_params,
     minimax_m3_checkpoint_name,
+    qwen3_draft_parameters,
 )
 
 if TYPE_CHECKING:
@@ -44,9 +46,12 @@ class WeightUpdateModelCase:
     checkpoint_param_expander: Callable[[str, tuple[int, ...]], list[tuple[str, tuple[int, ...]]]] = (
         expand_fused_expert_params
     )
+    checkpoint_parameter_adapter: Callable | None = None
     expert_intermediate_size: int | None = None
     trust_remote_code: bool = True
     extra_server_args: tuple[str, ...] = ()
+    # None preserves the existing single-file startup checkpoint.
+    checkpoint_shard_size_bytes: int | None = None
     prompts: tuple[str | tuple[int, ...], ...] = (
         "The capital of France is",
         "Explain why the sky is blue in one sentence:",
@@ -108,12 +113,77 @@ QWEN35_CASE = WeightUpdateModelCase(
 QWEN_CASES = (QWEN35_CASE,)
 
 
+def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    """Payload source for Qwen3.8-Flash-Next with initialized PLE hash buffers."""
+    # Imported lazily: ``weight_source`` imports this module.
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import Qwen38WeightSource
+
+    return Qwen38WeightSource(case, device)
+
+
+# Keep Qwen3.8-Flash-Next separate from ``QWEN_CASES``: it currently exercises
+# unpacked TP2 IPC only and is not part of the HCCL / direct-reload Qwen matrix.
+QWEN38_CASE = WeightUpdateModelCase(
+    id="qwen3.8-flash-next-4layers-small-ple-mrope-head128",
+    model="Qwen/Qwen3.8-Flash-Next",
+    hf_overrides={
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "language_model_only": False,
+        "text_config": {
+            "num_hidden_layers": 4,
+            # Overrides run after config normalization; use the runtime QSA name.
+            "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+            "ple_layer_ids": [2],
+            "ngram_vocab_size_base": 4096,
+            "head_dim": 128,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.5,
+            },
+            "mtp_num_hidden_layers": 0,
+            "mtp": {
+                "hybrid": True,
+                "layer_types": [],
+                "mtp_use_hidden_state_from_layer": None,
+                "num_hidden_layers": 0,
+                "rope_theta": 10000000,
+            },
+        },
+    },
+    # Enumerate the text model on meta while retaining the conditional-generation
+    # architecture/MRoPE in both inference servers.
+    meta_config_attribute="text_config",
+    checkpoint_model_prefix="model.language_model.",
+    checkpoint_shard_size_bytes=2 * 2**30,
+    weight_source_factory=_qwen38_weight_source,
+    extra_server_args=(
+        "--max-num-seqs",
+        "4",
+        "--limit-mm-per-prompt",
+        '{"image":0,"video":0}',
+        "--engram-config",
+        '{"cpu_offload":false}',
+        "--kv-cache-memory-bytes",
+        str(4 * 2**30),
+    ),
+)
+
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
-    id="deepseek-v4-flash-bf16-derived-gate",
-    model="kylesayrs/DeepSeek-V4-Flash-bf16",
+    id="deepseek-v4-flash-bf16",
+    model="deepseek-ai/DeepSeek-V4-Flash",
     hf_overrides={
         "num_hidden_layers": 4,
         "n_routed_experts": 8,
+        # The official checkpoint is quantized; this fixture generates BF16 weights.
+        "quantization_config": None,
+        # Transformers aliases these fields; override both to avoid its 18432 default.
+        "intermediate_size": 2048,
+        "moe_intermediate_size": 2048,
+        "compress_ratios": [0, 0, 4, 128],
     },
     checkpoint_name_map=deepseek_v4_checkpoint_name,
     # The HF ``from_config`` model sizes every expert MLP by
@@ -133,18 +203,10 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
 DEEPSEEK_CASES = (DEEPSEEK_V4_CASE,)
 
 
-def _dsv41_engram_args() -> tuple[str, ...]:
-    """``--engram-config`` for the V4.1 lane, or nothing when engram is off.
-
-    Gated because ``EngramConfig.verify_model_config()`` rejects an engram config
-    for a model with no n-gram embeddings, so a lane served from a config with
-    ``engram_layer_ids == []`` must not pass it at all. ``cpu_offload`` stays
-    switchable to tell the host/UVA-backed table apart from a device one.
-    """
-    if os.environ.get("DSV41_ENGRAM", "1") != "1":
-        return ()
-    offload = "true" if os.environ.get("DSV41_ENGRAM_CPU_OFFLOAD", "1") == "1" else "false"
-    return ("--engram-config", f'{{"cpu_offload": {offload}}}')
+# Turning Engram back on needs all of: `engram_layer_ids` pointing at a kept layer,
+# the vocabulary reductions (`engram_vocab_size`, `engram_num_embeddings`), and
+# `("--engram-config", '{"cpu_offload": false}')` in `extra_server_args` - plus the
+# loader change that installs a transferred table (see the scope note above).
 
 
 def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
@@ -156,57 +218,55 @@ def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.devic
     return DeepseekV41WeightSource(case, device)
 
 
-# Engram host-offload coverage. The published V4.1 checkpoint ships two Engram
-# tables of 384M x 256 BF16 rows (`text_config.engram_num_embeddings`), i.e.
-# ~183 GiB each; reloading one must update the registered host range instead of
-# materializing the table on the device, which is the OOM this lane guards.
+# DeepSeek-V4.1 weight-transfer coverage.
 #
-# `full_transfer_matrix=False` keeps the case on the unpacked NPU IPC path only:
-# `pytest_model_cases` selects a non-matrix case for `npu_ipc` with
-# `packed=False` and drops it from every other lane, so the packed buffer
-# lifecycle cannot mask a reload regression here.
+# TODO(#22162): Engram is off (`engram_layer_ids: []`) until the loader installs a
+# transferred table; serving a synthesised checkpoint instead would only make the
+# lane look green.
 #
-# Scope.  The lane covers the host/UVA table across a level-2 sleep -> wake ->
-# weight transfer -> KV-cache wake cycle, plus the value update of every
-# non-Engram parameter: the payload is regenerated per round, so the post-update
-# generation has to reproduce a reference started from the same payload.
-#
-# It does NOT cover an Engram *value* update, and passing this lane must not be
-# read as evidence that one lands.  `AscendParallelEngramEmbedding._weight_loader`
-# deliberately ignores `loaded_weight` and re-reads the rows from the indexed
-# shard bound by `bind_checkpoint` - that streaming is what keeps a
-# 22.89 GiB-per-rank table off the device - while `iter_full()` regenerates the
-# same fixed-seed payload every round (W0 == W1 == W2) and the oracle compares
-# against the startup reference.  A transfer that never landed therefore still
-# matches.  Covering it needs distinct per-round payloads, a loader that consumes
-# the transferred tensor inside the reload window, and a per-round reference;
-# tracked separately.
-DEEPSEEK_V41_ENGRAM_CASE = WeightUpdateModelCase(
-    id="deepseek-v4.1-flash-engram-cpu-offload",
-    # V4.1 cannot be enumerated through Transformers, so the lane is served from
-    # a local copy of the released config (plus its tokenizer) rather than a repo
-    # id. All 40 layers and the released shape parameters are kept so the
-    # published headers stay authoritative; only the expert count, the engram
-    # vocabulary and the MTP stages are reduced, and that reduction lives in the
-    # model directory's own config.json rather than in ``--hf-overrides``.
-    model=os.environ.get("DSV41_MODEL_DIR", ""),
-    # The reduction lives in that config.json; a nested override would replace the
-    # sub-config (see ``_dsv41_text_config``).
-    hf_overrides={},
-    extra_server_args=(
-        "--tokenizer-mode",
-        "deepseek_v41",
-        # The flag, not the default of ``cpu_offload``, is what enables offload.
-        *_dsv41_engram_args(),
-    ),
+# `full_transfer_matrix=False` keeps the case on the unpacked NPU IPC path only.
+DEEPSEEK_V41_CASE = WeightUpdateModelCase(
+    id="deepseek-v4.1-flash-bf16-6l",
+    # Served from the published repo like the V4 lanes (config/tokenizer via HF cache).
+    model="deepseek-ai/DeepSeek-V4.1-Flash",
+    # Flat keys: ``DeepseekV41Config`` flattens ``text_config`` before vLLM applies
+    # overrides, so a nested ``{"text_config": {...}}`` would replace the sub-config
+    # instead (see ``_dsv41_text_config``).
+    #
+    # A plain six-layer prefix of the released stack: the payload comes from the
+    # published headers, so a layer promoted to an ``index``/``kv`` *source* would
+    # need ``compressor``/``indexer`` weights only the real sources have. Covers
+    # ratio 0 at 0-1, the first source at 2 and its consumers at 3-5; ratio 1 and
+    # candidate blocks start at layer 20 (21 layers), a nightly-sized lane.
+    hf_overrides={
+        "num_hidden_layers": 6,
+        "compress_ratios": [0, 0, 2, 2, 2, 2],
+        "index_source_layer_ids": [2],
+        "kv_source_layer_ids": [2],
+        "n_routed_experts": 8,
+        "num_nextn_predict_layers": 0,
+        "dspark_noise_token_id": None,
+        # No Engram table: see the scope note above.
+        "engram_layer_ids": [],
+        "max_position_embeddings": 4096,
+        "rope_scaling": {
+            "rope_type": "yarn",
+            "factor": 1.0,
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "original_max_position_embeddings": 4096,
+        },
+        "image_token_id": 0,
+        # The lane is served in bf16; the released descriptor would quantize it.
+        "dtype": "bfloat16",
+        "quantization_config": None,
+    },
+    extra_server_args=("--tokenizer-mode", "deepseek_v41"),
     weight_source_factory=_deepseek_v41_weight_source,
-    skip_reason=(
-        None if os.environ.get("DSV41_MODEL_DIR") else "set DSV41_MODEL_DIR to a DeepSeek-V4.1 checkpoint directory"
-    ),
 )
 
 
-DEEPSEEK_V41_CASES = (DEEPSEEK_V41_ENGRAM_CASE,)
+DEEPSEEK_V41_CASES = (DEEPSEEK_V41_CASE,)
 
 
 DEEPSEEK_V4_VISION_CASE = WeightUpdateModelCase(
@@ -326,6 +386,137 @@ PACKED_LANE_SKIP_REASON = (
 MODEL_CASES = (*QWEN_CASES, *DEEPSEEK_CASES, *DEEPSEEK_V41_CASES, *GLM_CASES, MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE)
 
 
+@dataclass(frozen=True)
+class DraftWeightUpdateCase:
+    """A target/draft pair exercising a real speculative architecture."""
+
+    id: str
+    target: WeightUpdateModelCase
+    draft: WeightUpdateModelCase
+    method: str
+    draft_architecture: str
+    num_speculative_tokens: int = 2
+    draft_sample_method: str = "greedy"
+
+
+# Keep the published hidden/MLP/head dimensions, vocabulary and tokenizer.
+# Like the target cases above, reduce depth rather than inventing a tiny width.
+QWEN3_DRAFT_TARGET = WeightUpdateModelCase(
+    id="qwen3-reduced",
+    model="Qwen/Qwen3-8B",
+    hf_overrides={"num_hidden_layers": 4, "layer_types": ["full_attention"] * 4},
+)
+
+
+QWEN3_EAGLE3_CASE = DraftWeightUpdateCase(
+    id="qwen3-eagle3",
+    target=QWEN3_DRAFT_TARGET,
+    method="eagle3",
+    draft_architecture="Eagle3Qwen3ForCausalLM",
+    draft=replace(
+        QWEN3_DRAFT_TARGET,
+        id="qwen3-eagle3-draft",
+        hf_overrides={
+            "num_hidden_layers": 1,
+            "layer_types": ["full_attention"],
+            "architectures": ["Eagle3Qwen3ForCausalLM"],
+            "draft_vocab_size": 151936,
+            # MRV2 uses 1-based capture-after indices.
+            "eagle_aux_hidden_state_layer_ids": [1, 2, 3],
+        },
+        checkpoint_parameter_adapter=qwen3_draft_parameters,
+    ),
+)
+QWEN3_DFLASH_CASE = DraftWeightUpdateCase(
+    id="qwen3-dflash",
+    target=QWEN3_DRAFT_TARGET,
+    method="dflash",
+    draft_architecture="DFlashQwen3ForCausalLM",
+    draft=replace(
+        QWEN3_DRAFT_TARGET,
+        id="qwen3-dflash-draft",
+        hf_overrides={
+            "num_hidden_layers": 1,
+            "layer_types": ["full_attention"],
+            "architectures": ["DFlashDraftModel"],
+            "draft_vocab_size": 151936,
+            "eagle_aux_hidden_state_layer_ids": [1, 2, 3],
+            "block_size": 3,
+            "num_target_layers": 4,
+            # DFlash uses zero-based target decoder indices.
+            "dflash_config": {"mask_token_id": 151669, "target_layer_ids": [0, 1, 2]},
+        },
+        checkpoint_parameter_adapter=qwen3_draft_parameters,
+    ),
+)
+DEEPSEEK_V4_DSPARK_CASE = DraftWeightUpdateCase(
+    id="deepseek-v4-flash-dspark",
+    method="dspark",
+    draft_architecture="DSparkDeepseekV4ForCausalLM",
+    draft_sample_method="probabilistic",
+    target=replace(
+        DEEPSEEK_V4_CASE,
+        id="deepseek-v4-flash-dspark-target",
+        model="deepseek-ai/DeepSeek-V4-Flash-0731",
+        skip_reason=None,
+    ),
+    draft=replace(
+        DEEPSEEK_V4_CASE,
+        id="deepseek-v4-flash-dspark-draft",
+        model="deepseek-ai/DeepSeek-V4-Flash-0731",
+        skip_reason=None,
+        checkpoint_parameter_adapter=partial(deepseek_v4_draft_parameters, method="dspark"),
+        hf_overrides={
+            "num_hidden_layers": 4,
+            "n_routed_experts": 8,
+            "quantization_config": None,
+            "intermediate_size": 2048,
+            "moe_intermediate_size": 2048,
+            "num_hash_layers": 0,
+            "mlp_layer_types": ["moe"] * 4,
+            "compress_ratios": [0] * 5,
+            "n_mtp_layers": 1,
+            "dspark_num_mtp_layers": 1,
+            "dspark_block_size": 2,
+            "dspark_target_layer_ids": [0, 1, 2],
+            "dspark_markov_rank": 256,
+            "enable_confidence_head": True,
+            "dspark_noise_token_id": 128799,
+        },
+    ),
+)
+
+DEEPSEEK_V4_MTP_CASE = DraftWeightUpdateCase(
+    id="deepseek-v4-flash-mtp",
+    method="mtp",
+    draft_architecture="DeepSeekV4MTP",
+    target=replace(
+        DEEPSEEK_V4_CASE,
+        id="deepseek-v4-flash-mtp-target",
+        skip_reason=None,
+    ),
+    draft=replace(
+        DEEPSEEK_V4_CASE,
+        id="deepseek-v4-flash-mtp-draft",
+        skip_reason=None,
+        hf_overrides={
+            "num_hidden_layers": 4,
+            "n_routed_experts": 8,
+            "quantization_config": None,
+            "intermediate_size": 2048,
+            "moe_intermediate_size": 2048,
+            "num_hash_layers": 0,
+            "mlp_layer_types": ["moe"] * 4,
+            "compress_ratios": [0] * 5,
+            "num_nextn_predict_layers": 1,
+        },
+        checkpoint_parameter_adapter=partial(deepseek_v4_draft_parameters, method="mtp"),
+    ),
+)
+
+DRAFT_MODEL_CASES = (QWEN3_EAGLE3_CASE, QWEN3_DFLASH_CASE, DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE)
+
+
 def pytest_model_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase, ...] = MODEL_CASES) -> list[Any]:
     """Select coverage and mark known limitations before entering a runner."""
     # Case data and adapters remain usable without importing pytest.
@@ -346,3 +537,26 @@ def pytest_model_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase
                 pytest.param(case, packed, id=f"{'packed' if packed else 'unpacked'}-{case.id}", marks=marks)
             )
     return parameters
+
+
+def pytest_qwen_reload_cases(backend: str) -> list[Any]:
+    """Exercise both reload modes for unpacked Qwen transfer; keep the packed skip once."""
+    import pytest
+
+    cases = []
+    for parameter in pytest_model_cases(backend, model_cases=QWEN_CASES):
+        case, packed = parameter.values
+        for mode in ("layerwise",) if packed else ("layerwise", "direct"):
+            cases.append(pytest.param(case, packed, mode, marks=parameter.marks, id=f"{parameter.id}-{mode}"))
+    return cases
+
+
+def pytest_qwen38_flash_reload_cases(backend: str) -> list[Any]:
+    """Exercise layerwise unpacked reload for Qwen3.8-Flash-Next."""
+    import pytest
+
+    cases = []
+    for parameter in pytest_model_cases(backend, model_cases=(QWEN38_CASE,)):
+        case, packed = parameter.values
+        cases.append(pytest.param(case, packed, "layerwise", marks=parameter.marks, id=f"{parameter.id}-layerwise"))
+    return cases

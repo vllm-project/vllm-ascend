@@ -73,6 +73,8 @@ def runtime(monkeypatch):
         WeightSwitchGatherSpec=lambda *a, **kw: None,
         register_scheme=lambda *a: lambda cls: cls,
         __name__=__name__,
+        as_quantized_activation=lambda x, key: None,
+        kInt8DynamicTokenSym=object(),
     )
     exec((ROOT / "vllm_ascend/quantization/prepared_linear_input.py").read_text(), scope)
     load_nodes("vllm_ascend/quantization/methods/w8a8/w8a8_dynamic.py", ["AscendW8A8DynamicLinearMethod"], scope)
