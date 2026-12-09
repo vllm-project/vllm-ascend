@@ -13,13 +13,14 @@ reviewer applies "ai-review" label
 workflow checks the reviewer's allowlist membership
         │
         ▼
-orchestrator reads the previous summary and assembles the prompt
+freeze PR, last published snapshot and pending discussion replies
         │
         ▼
-dsh agent (headless) ──► new findings posted inline where possible
+preprocessor groups changes → reviewers inspect code → reporter grades evidence
         │
         ▼
-summary comment updated (verdict, findings and saved state)
+first round: post summary → publish findings → fill in discussion links
+later rounds: publish findings and replies → update the existing summary
         │
         ▼
 new top-level /ai-review comment ──► next round
@@ -28,60 +29,73 @@ new push ──► ai-review-passed revoked
 
 ### Triggering and the gray-release gate
 
-- An operator listed in `.github/agent-review/allowlist.txt` can start a review by applying the `ai-review` label to a PR. Applying the label requires permission to manage PR labels on GitHub. If an unlisted person applies it, the bot posts a notice and removes the label.
-- Once the bot posts its first review summary, the PR author or any listed operator can request another review. Only listed operators can waive findings or stop the review by command. To join the pilot, comment on RFC #21451.
-- During the gray release the maintainer's bot account posts the review comments. A command gets one feedback line on the original comment, such as `[🤖 AI review bot]: ⏳ Review requested` with a **View run** link. A rejection or completed waiver updates that line.
+- An operator listed in `.github/agent-review/allowlist.txt` can start a review by applying the `ai-review` label to a PR. If the PR has no summary yet, the bot posts a usage guide and starts Round 1. If a summary already exists, reapplying `ai-review` only resets the round quota without running AI. If an unlisted person applies the label, the bot posts a notice and removes it.
+- Once enabled, the PR author and listed operators can request reviews (`/ai-review`) and waive findings (`/ai-review-waive`). Listed operators can also run `/ai-review-restart` to start a fresh session with a new summary, or `/ai-review-clean` to remove all AI review comments on the PR. To join the pilot, comment on RFC #21451.
+- GitHub Actions shows progress while the agents work. The bot posts the round summary after the reporter finishes.
 
 ### Review rounds
 
-Each round is one agent invocation. The prompt includes the following information.
+The workflow freezes the current PR, the pinned upstream source and developer
+replies. The first round reviews the full PR. In later rounds the preprocessor
+compares the new evidence with the last successfully published review and
+identifies the scope whose previous coverage still applies. After a rebase
+it also considers changes on the base branch. If the old Git objects are
+unavailable, the next round uses the current full diff and the saved findings.
 
-1. The path to the trusted project guidelines, the knowledge-base map and the domains the PR touches.
-2. The PR title and description, target branch tip, merge base, head and `git diff --stat`.
-3. The last published review's head, merge base, coverage status and summary, plus a separate list of unfinished static checks.
-4. Open and resolved findings, waived findings and their reasons, the triggering comment (if any) and the expected review format.
-
-The agent runs in a Git worktree at the reviewed head and uses Git to inspect changes from the merge base. It reads applicable checklists from the trusted checkout. After about ten minutes, it is asked to finish with the evidence it has. The workflow stops the agent after twelve minutes.
-
-The review summary explains what the agent checked, what it concluded and which claims still need runtime evidence. A separate list names the static checks left for the next round. A round with unfinished checks cannot pass. The PR author or an allowlisted operator can comment `/ai-review` to continue those checks and review any new changes. A completed review has an empty list and keeps its summary for the next round.
+The preprocessor groups related paths, historical findings and developer
+replies by the evidence needed to investigate them. Several replies about
+one guard can share a reviewer. Independent questions can go to different
+reviewers even when the round contains only replies. A single group goes
+directly to a reviewer. Multiple groups go to native reviewers, with up to
+five active by default and the remaining groups dispatched as slots open.
+The reporter reconciles the reviewers' evidence and assigns final severities. The review reads source, tests and
+workflow files statically. It does not run tests or wait for CI results.
 
 ### Documentation changes
 
-When the current PR diff changes either root README (`README.md` or `README.zh.md`), Markdown in `docs/` or `vllm_ascend/ops/triton/docs/`, or Chinese translations in `docs/source/locale/zh_CN/LC_MESSAGES/`, the agent reviews the documentation against internal standards and reports documentation findings alongside code findings in the same round.
+When the current PR diff changes either root README (`README.md` or `README.zh.md`), Markdown in `docs/`, `vllm_ascend/ops/triton/docs/`, or `vllm_ascend/ops/tilelang/docs/`, or Chinese translations in `docs/source/locale/zh_CN/LC_MESSAGES/`, the agent reviews the documentation against internal standards and reports documentation findings alongside code findings in the same round.
 
-If you withdraw a documentation change, include the reason and finding ID in the next review request. The agent can mark that finding `resolved` after verifying the affected content was withdrawn. If you moved the content and the issue persists, the finding stays open.
+If you withdraw a documentation change, reply with the reason in the finding discussion. The agent can mark that finding `resolved` after verifying the affected content was withdrawn. If you moved the content and the issue persists, the finding stays open.
 
 ### Multi-round interaction and termination
 
-Before the first review, the bot posts the summary title so the summary appears before the inline discussions. The heading changes to **Reviewing** when the agent step starts. Once the inline comments are ready, the bot updates the summary with the outcome and finding links. **Review passed** means no blocking findings remain. SHOULD-FIX and NIT items can still be open. During later rounds the last published result stays visible below the current activity. A failed review or publication shows **Review failed** with a **View logs** link. The hidden `ai-review-state` JSON block records the reviewed commit, published rounds and finding history. Only a published result or a notice that the code changed during review counts as a round.
-
-Waivers, stop commands and discarded results can update the comment. The next review still receives the snapshot, summary and unfinished checks from the last round that published a review result.
+The first summary appears after inference and before the first review threads.
+The bot posts each round's new findings together in a single review. Later
+rounds update the same summary. Open findings are visible immediately.
+Resolved findings, waivers and round history are available in expandable
+tables. During a run or after a failure, the board shows a status message
+and retains the last published review. The Actions artifact contains stage
+outputs. **Review passed** means no `MUST-FIX` remains open.
 
 | Event | Effect |
 |---|---|
-| PR author or allowlisted operator comments `/ai-review` | Request one review of the current PR. Add a note such as `/ai-review F001 F002 fixed in this commit` to explain changes to several findings in one comment. The agent still reviews the PR as a whole. |
-| Author pushes a commit | Revoke `ai-review-passed`. The next `/ai-review` reviews all changes together. |
-| Allowlisted operator comments `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Permanently waive one or all open finding IDs on this PR. The original comment shows who waived the finding, the commit and the reason. The bot updates the verdict without calling the agent. |
-| Someone removes the label on GitHub, or an allowlisted operator comments `/ai-review-stop` | Stop review and remove both labels. Wait for the Stop workflow to finish before reapplying `ai-review`. |
-| Review covers the full diff, no MUST-FIX remains open and no human decision is pending | The orchestrator applies `ai-review-passed`. |
-| Round cap reached (5 per commit) | Push changes and request review again, or ask an allowlisted reviewer to restart the session. |
-| Session budget exhausted (15 published rounds) | An allowlisted reviewer can remove and reapply the label to reset both counts. Existing findings are retained. |
+| PR author or allowlisted operator comments `/ai-review [focus note]` | The preprocessor explains on the command what it will recheck or why it declined the request. The round also processes mandatory changes and pending replies. |
+| Author pushes a commit | Revoke `ai-review-passed`. The next `/ai-review` considers the changes since the last published review. |
+| PR author or allowlisted operator comments `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Immediately waive one or all open finding IDs (reason required), resolve their threads and update the summary and gate without running AI. |
+| Allowlisted operator comments `/ai-review-restart [focus note]` | Ignore prior state, run a fresh full review from Round 1 and publish a new summary comment. |
+| Allowlisted operator comments `/ai-review-clean` | Remove all AI review comments and threads on this PR and clear `ai-review-passed`. |
+| Someone removes `ai-review` | Remove `ai-review-passed` and reset commit status. |
+| No `MUST-FIX` remains open | Apply `ai-review-passed` and set commit status to `success`. |
+| Round quota exhausted (15 rounds) | An allowlisted reviewer can remove and reapply `ai-review` to reset the quota without running AI or losing existing findings. |
 
 Waived IDs stay archived in the PR summary after a push. Before reporting a new problem, the agent consults the waiver list to avoid repeating a behavior and impact the reviewer already accepted. A distinct defect or an impact outside the waiver can receive a new ID, even on the same line.
 
-The summary shows a collapsed group for each severity, including groups with zero open findings. Expand a group and follow a finding ID to its inline discussion. Resolved and waived findings appear in separate groups when present. If GitHub cannot attach a finding to a changed line, its details appear in the summary. Expand the review details to read the last round's conclusions.
-
-Each new inline comment explains the problem and suggests a fix. A precise local fix includes a read-only diff against the reviewed commit. The original suggestion stays visible after a finding is resolved or waived. The outcome and its evidence appear below it.
+The summary shows counts by severity and a linked round history. Open a finding
+to see the original problem, evidence and suggested fix. Each finding's full
+thread conversation is supplied to the agents; any human replies posted after
+the bot's last reply are answered in the next round. New findings appear on a
+changed line or directly on a changed file. A missing companion change is
+discussed at the change that requires it. The bot replies with the evidence or
+waiver reason before resolving the affected thread. Previously closed threads
+that a person reopens are left available for discussion.
 
 Each PR allows one running review job and one pending job. When another authorized request enters a full queue, it replaces the pending job.
-
-`ai-review-passed` is **not an approve**. Human review remains the merge gate.
 
 ## For PR authors
 
 1. When you want a deep review, ask an allowlisted reviewer to apply the `ai-review` label to your PR.
-2. Read the summary comment for the verdict and the full list of findings. Follow a finding ID to its inline discussion. The **Review commands** section at the bottom explains how to request another review, waive a finding, or stop AI review for the PR.
-3. Fix what is marked `MUST-FIX` and push your changes. When ready, post a **top-level PR comment** starting with `/ai-review` to request another round. Inline replies do not start a round.
+2. Follow a finding link in the summary to read its evidence and reply in that discussion.
+3. Push your fixes and submit a separate top-level `/ai-review` comment to request the next round.
 4. Everything is optional: without the label your PR flow is unchanged.
 
 ## Knowledge base maintenance
@@ -90,7 +104,8 @@ The review rules live in `.github/agent-review/` and follow the project's owners
 
 ```text
 .github/agent-review/
-├── instructions.md        # output protocol (maintainers)
+├── prompts/               # shared rules and four role contracts
+├── L0/general.md          # general defect and evidence criteria
 ├── allowlist.txt          # operators who can start reviews and use bot commands
 ├── domains.yaml           # coarse path-glob → domain registry (maintainers)
 ├── L1/checklist.md        # cross-domain global rules (maintainers)
@@ -110,9 +125,7 @@ During the gray release, maintainer feedback on the agent's inline comments (agr
 | Path | Role |
 |---|---|
 | `.github/workflows/ai_review.yml` | trigger orchestration (label / comment / push), gates, agent job on the self-hosted CPU pool |
-| `.github/workflows/scripts/ai_review.py` | state machine, prompt assembly, finding parsing, inline comment posting |
+| `.github/workflows/scripts/ai_review.py` | authorization, source collection, agent stages, publication and artifact files |
 | `.github/workflows/dockerfiles/Dockerfile.ai-review` | preinstalled agent image (Node + dsh CLI) |
 | `.github/workflows/_schedule_ai_review_image_build.yaml` | image build workflow (Dockerfile changes or manual dispatch) |
 | `.github/agent-review/` | instructions, knowledge base, allowlist, domain registry |
-
-The agent engine is deliberately decoupled: the orchestrator invokes a configurable command (a repository variable), so the underlying engine can be replaced without workflow surgery.
