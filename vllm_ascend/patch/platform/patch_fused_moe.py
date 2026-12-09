@@ -178,10 +178,14 @@ def _ascend_FusedMoE(
     routed_experts_cls = _adapt_routed_experts_cls(routed_experts_cls)
     routed_experts_args = dict(routed_experts_args) if routed_experts_args is not None else {}
     routed_experts_args["n_shared_experts"] = n_shared_experts
+    # Forward num_experts/top_k positionally: the wrapper consumes the
+    # leading positionals, so passing the remaining *args positionally
+    # would rebind them onto num_experts/top_k of the original factory
+    # ("got multiple values for argument 'num_experts'", #25223).
     runner = _original_FusedMoE(
+        num_experts,
+        top_k,
         *args,
-        num_experts=num_experts,
-        top_k=top_k,
         renormalize=renormalize,
         use_grouped_topk=use_grouped_topk,
         num_expert_group=num_expert_group,
