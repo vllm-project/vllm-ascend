@@ -706,18 +706,6 @@ jobs:
             echo "=== task dir file count ==="
             find "${TASK_DIR}" -type f | wc -l
 
-            echo "=== building test_case_map.json ==="
-            if ! python3 -c "import regex" >/dev/null 2>&1; then
-              python3 -m pip install regex
-            fi
-            python3 .github/workflows/scripts/test_selector.py \
-              --build-map \
-              --coverage-dir "${TASK_DIR}" \
-              --source-dir "${COVERAGE_PKG_DIR}/covstub" \
-              --map-file test_case_map.json
-            test -s test_case_map.json
-            du -h test_case_map.json
-
             tar cf coverage.tar -C coverage vllm-ascend
             echo "Packed coverage/vllm-ascend into coverage.tar"
             du -h coverage.tar
@@ -730,6 +718,34 @@ jobs:
               echo "TASK_DATE=${TASK_DATE}"
               echo "TASK_NAME=${TASK_NAME}"
             } >> "${GITHUB_ENV}"
+
+        - name: Build test case map
+          uses: lb-actions/precision-test@v1.1.1
+          with:
+            repo: vllm_ascend
+            build-map: true
+            coverage-dir: coverage/vllm-ascend/${{ env.TASK_NAME }}
+            source-dir: coverage/vllm-ascend/covstub
+            map-file: test_case_map.json
+
+        - name: Check test case map
+          run: |
+            set -euo pipefail
+            test -s test_case_map.json
+            du -h test_case_map.json
+
+        # TEMP: keep the generated map and coverage package for inspection.
+        - name: Upload generated coverage map
+          continue-on-error: true
+          uses: actions/upload-artifact@v7
+          with:
+            name: test-case-map-${{ inputs.coverage-file-suffix || 'main' }}-${{ inputs.vllm }}
+            path: |
+              test_case_map.json
+              coverage.tar
+              coverage_version.txt
+            if-no-files-found: error
+            retention-days: 7
 
         - name: Record current release coverage branch
           run: |

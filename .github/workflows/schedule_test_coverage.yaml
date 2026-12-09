@@ -137,7 +137,17 @@ jobs:
               env = os.environ.copy()
               env["GITHUB_OUTPUT"] = output_path
               script = os.path.join(root, ".github/workflows/scripts/select_tests.py")
-              subprocess.run([sys.executable, script, "--all-tests"], cwd=root, env=env, check=True)
+              # TEMP: run CPU UT only while testing map generation. Restore
+              # --all-tests to collect the full suite again.
+              ut_list = os.path.join(root, ".coverage-ut-only.txt")
+              with open(ut_list, "w", encoding="utf-8") as handle:
+                  handle.write("tests/ut\n")
+              subprocess.run(
+                  [sys.executable, script, "--test-list-file", ut_list],
+                  cwd=root,
+                  env=env,
+                  check=True,
+              )
               parsed = {}
               for line in open(output_path, encoding="utf-8"):
                   if "=" not in line:
