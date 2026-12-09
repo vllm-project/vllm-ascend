@@ -253,7 +253,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
-        capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
+        capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
                 return super().capture(

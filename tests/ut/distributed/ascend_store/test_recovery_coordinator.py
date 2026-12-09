@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_block_hashes,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def chunk_hashes_for_block_size(hashes, hash_size, block_size):
@@ -492,7 +493,7 @@ def test_store_mask_excludes_mamba_groups_lookup_unaffected():
     assert masks[1] == [False] * 4
 
     periodic = _make_coord(groups, hash_block_size=16, retention_interval=32, enable_partial_hash_hits=True)
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         assert periodic.store_mask(64)[1] == [False] * 4
         assert periodic.lookup_mask(64)[1] is None
     else:

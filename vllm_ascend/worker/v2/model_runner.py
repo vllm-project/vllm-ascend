@@ -145,6 +145,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     initialize_kernel_block_table_buffers,
     skip_ring_state_update,
 )
+
 if not vllm_version_is("0.35.0"):
     from vllm.distributed.pp_transport import NcclBroadcast
 
@@ -230,7 +231,7 @@ class NPUModelRunner(GPUModelRunner):
         if self.use_pp:
             assert self.pp_handler is not None
             broadcasts: list[NcclBroadcast] = []
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             else:
                 sampled_broadcast = self.pp_handler.broadcasts["sampled"]
@@ -248,7 +249,7 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if vllm_version_is("0.34.0"):
+                if vllm_version_is("0.35.0"):
                     self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
                 else:
                     for channel in broadcasts:

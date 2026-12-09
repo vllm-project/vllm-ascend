@@ -47,6 +47,7 @@ from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBui
 from vllm_ascend.utils import (
     model_uses_kimi_kda,
     model_uses_kpool_indexer,
+    vllm_version_is,
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -587,7 +588,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             model_specific_metadata.mamba_prefill_checkpoints = input_batch.mamba_prefill_checkpoints
         # Varlen graphs capture evenly split dummy rows (possibly one token
         # each), but must allow the descriptor's full K+1 replay query bound.

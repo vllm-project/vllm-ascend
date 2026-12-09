@@ -131,10 +131,11 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
+    vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
-if vllm_version_is("0.34.0"):
+if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
 else:
     from vllm.distributed.pp_transport import AsyncIntermediateTensors

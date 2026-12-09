@@ -24,6 +24,7 @@ from weakref import ref
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -360,7 +361,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
                     retention_interval=interval,
                 )
                 coord.enable_partial_hash_hits = True
-                if interval == 512 and not vllm_version_is("0.34.0"):
+                if interval == 512 and not vllm_version_is("0.35.0"):
                     with self.assertRaisesRegex(ValueError, "must be 0 or None"):
                         coord.store_mask(1024, num_prompt_tokens=769)
                     continue

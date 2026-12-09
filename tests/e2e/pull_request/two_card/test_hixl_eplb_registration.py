@@ -320,7 +320,7 @@ def _failed_initialization_worker(rank: int, port: int) -> None:
 
     rpc = SimpleNamespace(worker=SimpleNamespace(rebuild=rebuild), rank=rank, handle_output=unexpected_response)
     payload: tuple[str, tuple[()], dict[str, object], None] = ("rebuild", (), {}, None)
-    rpc_request = payload if vllm_version_is("0.34.0") else (1, *payload)
+    rpc_request = payload if vllm_version_is("0.35.0") else (1, *payload)
     try:
         WorkerProc._execute_worker_rpc(rpc, rpc_request)
     except SystemExit as error:

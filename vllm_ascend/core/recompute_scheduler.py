@@ -248,7 +248,7 @@ class RecomputeScheduler(Scheduler):
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
-        hold = None if vllm_version_is("0.34.0") else self.prefill_hold
+        hold = None if vllm_version_is("0.35.0") else self.prefill_hold
         defer_prefills = (
             hold.hold if hold is not None else throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
@@ -325,7 +325,7 @@ class RecomputeScheduler(Scheduler):
             encoder_evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
-                if vllm_version_is("0.34.0"):
+                if vllm_version_is("0.35.0"):
                     (
                         encoder_inputs_to_schedule,
                         num_new_tokens,
@@ -425,7 +425,7 @@ class RecomputeScheduler(Scheduler):
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
                             if (
-                                not vllm_version_is("0.34.0")
+                                not vllm_version_is("0.35.0")
                                 and self.ec_connector is not None
                                 and not self.is_encoder_decoder
                             ):
@@ -515,7 +515,7 @@ class RecomputeScheduler(Scheduler):
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                 encoder_compute_budget = new_encoder_compute_budget
             if encoder_inputs_to_schedule or external_load_encoder_input:
-                if vllm_version_is("0.34.0"):
+                if vllm_version_is("0.35.0"):
                     self._allocate_encoder_inputs(
                         request,
                         (encoder_inputs_to_schedule or []) + external_load_encoder_input,
@@ -782,7 +782,7 @@ class RecomputeScheduler(Scheduler):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
-                        if vllm_version_is("0.34.0"):
+                        if vllm_version_is("0.35.0"):
                             (
                                 encoder_inputs_to_schedule,
                                 num_new_tokens,
@@ -821,13 +821,13 @@ class RecomputeScheduler(Scheduler):
                         and not self.scheduler_config.enable_chunked_prefill
                         and not self.is_mm_encoder_only
                         and 0 < num_new_tokens < request.num_tokens - num_computed_tokens
-                        and not vllm_version_is("0.34.0")
+                        and not vllm_version_is("0.35.0")
                     ):
                         # Encoder cache pressure cannot split a prompt that requires full prefill.
                         num_new_tokens = 0
 
                     if num_new_tokens == 0:
-                        if vllm_version_is("0.34.0"):
+                        if vllm_version_is("0.35.0"):
                             break
                         # Mismatch cleanup owns its references; encoder-decoder inputs have no cache hits.
                         if (
@@ -882,7 +882,7 @@ class RecomputeScheduler(Scheduler):
                     # The request cannot be scheduled.
 
                     # On main, encoder-decoder requests have no allocation to release yet.
-                    if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.34.0")):
+                    if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.35.0")):
                         self.encoder_cache_manager.free(request)
                     break
 
@@ -984,7 +984,7 @@ class RecomputeScheduler(Scheduler):
                         num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                     encoder_compute_budget = new_encoder_compute_budget
                 if encoder_inputs_to_schedule or external_load_encoder_input:
-                    if vllm_version_is("0.34.0"):
+                    if vllm_version_is("0.35.0"):
                         self._allocate_encoder_inputs(
                             request,
                             (encoder_inputs_to_schedule or []) + external_load_encoder_input,
@@ -1013,7 +1013,7 @@ class RecomputeScheduler(Scheduler):
         if hold is not None and not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
 
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             self.encoder_cache_manager.restore_unused_evictions(
                 {
                     mm_hash: size
@@ -1123,7 +1123,7 @@ class RecomputeScheduler(Scheduler):
             scheduler_output.kv_connector_metadata = meta
 
         if self.ec_connector is not None:
-            if not vllm_version_is("0.34.0"):
+            if not vllm_version_is("0.35.0"):
                 # Commit only inputs that remain scheduled after same-step preemption.
                 for req_id, input_ids in scheduler_output.scheduled_encoder_inputs.items():
                     request = self.requests[req_id]

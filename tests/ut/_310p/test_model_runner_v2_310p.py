@@ -652,12 +652,12 @@ def test_config_rejects_non_tp_parallelism(setting: str) -> None:
 @pytest.mark.parametrize("scale", [None, 0.0])
 def test_config_accepts_greedy_mtp(scale):
     spec = SimpleNamespace(method="mtp")
-    if not model_runner_module.vllm_version_is("0.34.0"):
+    if not model_runner_module.vllm_version_is("0.35.0"):
         spec.draft_temperature_scale = scale
     NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
 
 
-@pytest.mark.skipif(model_runner_module.vllm_version_is("0.34.0"), reason="release has no draft_temperature_scale")
+@pytest.mark.skipif(model_runner_module.vllm_version_is("0.35.0"), reason="release has no draft_temperature_scale")
 @pytest.mark.parametrize("scale", [0.5, 1.0])
 def test_runner_rejects_positive_mtp_draft_temperature_scale(scale):
     spec = SimpleNamespace(method="mtp", draft_temperature_scale=scale, draft_sample_method="probabilistic")

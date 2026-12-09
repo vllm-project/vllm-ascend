@@ -22,6 +22,7 @@ from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
 
 
 class _FakeNpuPlatform:
@@ -869,7 +870,7 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
     rpc = SimpleNamespace(rank=0, worker=SimpleNamespace(step=state.step), handle_output=MagicMock())
     payload: tuple[str, tuple[()], dict[str, object], None] = ("step", (), {}, None)
     with pytest.raises(SystemExit, match="worker must terminate") as fatal:
-        WorkerProc._execute_worker_rpc(rpc, payload if vllm_version_is("0.34.0") else (1, *payload))
+        WorkerProc._execute_worker_rpc(rpc, payload if vllm_version_is("0.35.0") else (1, *payload))
     assert fatal.value.__cause__ is failure.value
     rpc.handle_output.assert_not_called()
     assert session._storage_refs == storage_refs
