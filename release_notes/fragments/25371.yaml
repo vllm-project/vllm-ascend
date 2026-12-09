@@ -1,0 +1,4 @@
+pr: 25371
+entries:
+  - category: breaking
+    text: AscendStore KV pooling with MemCache or Mooncake now requires kv_connector_extra_config.standalone=true. Set this flag and start the external pool processes before vLLM.
