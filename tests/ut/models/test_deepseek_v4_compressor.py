@@ -214,6 +214,9 @@ class TestCompressorShapeGuard:
         with pytest.raises(ValueError, match="head_dim=512"):
             self._call(hidden_dim=5120, head_dim=256, cmp_ratio=4)
 
-    def test_rejects_out_of_range_ratio(self):
+    @pytest.mark.parametrize("bad_ratio", [1, 129])
+    def test_rejects_out_of_range_ratio(self, bad_ratio):
+        # 1 is below the lower bound (2), 129 is above the upper bound (128);
+        # both sides of the `2 <= cmp_ratio <= 128` guard must raise.
         with pytest.raises(ValueError, match="2 <= cmp_ratio <= 128"):
-            self._call(hidden_dim=5120, head_dim=512, cmp_ratio=1)
+            self._call(hidden_dim=5120, head_dim=512, cmp_ratio=bad_ratio)
