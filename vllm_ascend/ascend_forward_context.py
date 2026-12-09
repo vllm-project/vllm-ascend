@@ -349,20 +349,20 @@ def get_standard_mc2_capacity(tp_size: int):
 
 
 def set_mc2_mask(vllm_config, device):
-    from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
-
-    global _reserved_mc2_mask, _mrv2_prefill_mc2_mask
-    if _reserved_mc2_mask is not None:
-        return
-    if is_moe_model(vllm_config):
+    global _reserved_mc2_mask
+    if _reserved_mc2_mask is None and is_moe_model(vllm_config):
         _reserved_mc2_mask = torch.zeros(
             vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
         )
-        if uses_eager_prefill_fusions(vllm_config):
-            capacity = _reserved_mc2_mask.numel()
-            _mrv2_prefill_mc2_mask = torch.arange(2 * capacity, device=device, dtype=torch.int32) < capacity
-    else:
-        _reserved_mc2_mask = None
+
+
+def enable_read_only_prefill_mc2_mask() -> None:
+    """Reuse an immutable mask for a model that opted in to eager Prefill."""
+    global _mrv2_prefill_mc2_mask
+    if _reserved_mc2_mask is not None and _mrv2_prefill_mc2_mask is None:
+        capacity = _reserved_mc2_mask.numel()
+        device = _reserved_mc2_mask.device
+        _mrv2_prefill_mc2_mask = torch.arange(2 * capacity, device=device, dtype=torch.int32) < capacity
 
 
 def get_mrv2_prefill_mc2_mask(num_actual_tokens: int, padded_num_tokens: int) -> torch.Tensor | None:

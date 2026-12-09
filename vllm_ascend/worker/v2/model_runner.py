@@ -343,13 +343,7 @@ class NPUModelRunner(GPUModelRunner):
             # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
             self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
 
-        from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
-
-        self._hy4_prefill = None
-        if uses_eager_prefill_fusions(vllm_config):
-            from vllm_ascend.models.hy_v4_flash.prefill import FlashPrefill
-
-            self._hy4_prefill = FlashPrefill(self.max_num_reqs, self.device, self.input_buffers.is_padding)
+        self._prefill_batch_preparer = None
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
@@ -473,6 +467,16 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
+
+        self._init_prefill_batch_preparer()
+
+    def _init_prefill_batch_preparer(self):
+        create_prefill_preparer = getattr(self.model_state, "create_prefill_batch_preparer", None)
+        self._prefill_batch_preparer = (
+            create_prefill_preparer(self.max_num_reqs, self.device, self.input_buffers.is_padding)
+            if callable(create_prefill_preparer)
+            else None
+        )
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -1140,7 +1144,7 @@ class NPUModelRunner(GPUModelRunner):
 
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
-        prefill = self._hy4_prefill
+        prefill = self._prefill_batch_preparer
         if prefill is not None and num_tokens == num_tokens_after_padding <= prefill.no_padding.numel():
             return prefill.no_padding[:num_tokens]
         mask = self.input_buffers.is_padding[:num_tokens_after_padding]
@@ -1206,7 +1210,7 @@ class NPUModelRunner(GPUModelRunner):
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
             expanded_idx_mapping = idx_mapping
-            prefill = self._hy4_prefill
+            prefill = self._prefill_batch_preparer
             if prefill is not None and num_reqs <= prefill.local_positions.numel():
                 cu_num_logits = prefill.logit_offsets[: num_reqs + 1]
                 expanded_local_pos = prefill.local_positions[:num_reqs]
@@ -1311,9 +1315,9 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
 
-        hy4_inputs = None
-        if self._hy4_prefill is not None:
-            hy4_inputs = self._hy4_prefill.prepare_batch(
+        prepared_prefill = None
+        if self._prefill_batch_preparer is not None:
+            prepared_prefill = self._prefill_batch_preparer.prepare_batch(
                 self,
                 batch_req_state,
                 batch_desc,
@@ -1323,8 +1327,8 @@ class NPUModelRunner(GPUModelRunner):
                 has_padding=num_reqs != num_reqs_padded or num_tokens != num_tokens_after_padding,
             )
         padding_mask_prepared = False
-        if hy4_inputs is not None:
-            logits_indices = hy4_inputs.logits_indices
+        if prepared_prefill is not None:
+            logits_indices = prepared_prefill.logits_indices
         else:
             # Graph dispatch may classify a PD prompt-tail step as decode, but
             # its input still comes from all_token_ids rather than sampled tokens.
@@ -1371,7 +1375,7 @@ class NPUModelRunner(GPUModelRunner):
         # Main computes DCP lengths in the inherited execute_model after PCP
         # partitioning (vLLM #55212).
 
-        if hy4_inputs is None:
+        if prepared_prefill is None:
             # Some input token ids are directly read from the last sampled tokens
             # and draft tokens. Also, get the logits indices to sample tokens from.
             logits_indices = combine_sampled_and_draft_tokens(
@@ -1462,7 +1466,7 @@ class NPUModelRunner(GPUModelRunner):
         input_batch.hy4_skip_cpu_length_wait = skip_cpu_length_wait
         if hasattr(self.model_state, "prepare_attn_with_engram"):
             input_batch.hy4_engram_req_states = self.req_states
-        input_batch.hy4_prefill = hy4_inputs
+        input_batch.prepared_prefill = prepared_prefill
         return input_batch
 
     def prepare_inputs(
@@ -1480,7 +1484,7 @@ class NPUModelRunner(GPUModelRunner):
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch: AscendInputBatch):
-        prefill = input_batch.hy4_prefill
+        prefill = input_batch.prepared_prefill
         if prefill is not None and prefill.attention_inputs is not None:
             return prefill.attention_inputs
         return super().prepare_attn(input_batch)
@@ -1858,7 +1862,7 @@ class NPUModelRunner(GPUModelRunner):
             or self.dcp_size != 1
             or self.adaptive_verification is not None
             or self.ascend_config.sparse_kv_offload_config.enabled
-            or self._hy4_prefill is not None
+            or self._prefill_batch_preparer is not None
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_req_state.has_prefill
         ):

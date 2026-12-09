@@ -198,7 +198,7 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(mapped, tp, fu
         prepare_engram_dummy_inputs=lambda *_: {"prepared_engram": (hashes, rows)},
     )
     state._prepare_engram_rows = gather.__get__(state)
-    batch = Mock(hy4_prefill=None, is_dummy=False)
+    batch = Mock(prepared_prefill=None, is_dummy=False)
     prepare(state, batch, Mock(), rope_state=object())
     packed = hash_kernel.call_args.kwargs["packed_output"]
     assert (packed is not None) == (route == "cpu")

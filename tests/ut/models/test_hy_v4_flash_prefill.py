@@ -140,7 +140,7 @@ def test_prefill_history_reuse_preserves_candidates_and_outputs(
     model.use_cann_prefill = False
     model.use_pd_decode = False
     model.fuse_c8_prefill_window = False
-    model.fuse_prefill_causal_prefix = False
+    model.use_eager_prefill_fusions = False
     model.latent_dim = latent
     model.kv_width = latent + rope
     model.kv_storage_width = 656
@@ -534,3 +534,120 @@ def test_eager_prefill_batch_uses_current_runner_buffers(monkeypatch):
     assert fusion.prepare_batch(*args, draft_tokens={0: [2]}, has_padding=False) is None
     req.num_computed_prefill_tokens_np[1] = 12
     assert fusion.prepare_batch(*args, draft_tokens={}, has_padding=False) is None
+
+
+@pytest.mark.parametrize(
+    ("history", "rows", "width", "page_count_delta", "backend", "compact_prefix", "skip_pack"),
+    [
+        (2048, 16, 2048, 0, "catlass", 0, True),
+        (2048, 16, 2047, 0, "cann", 0, True),
+        (2048, 16, 2048, -1, "cann", 0, False),
+        (2048, 15, 2048, 0, "cann", 0, False),
+        (2047, 16, 2048, 0, "cann", 0, True),
+        (2043, 16, 2048, 0, "cann", 1, True),
+    ],
+)
+def test_eager_sparse_prefill_dispatch(
+    monkeypatch, history, rows, width, page_count_delta, backend, compact_prefix, skip_pack
+):
+    class NpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("npu:0")
+
+    catlass = attention_backend.sparse_catlass
+    monkeypatch.setattr(catlass, "MIN_QUERY_ROWS", 16)
+    monkeypatch.setattr(catlass, "is_950", lambda: True)
+    monkeypatch.setattr(catlass, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_prefill_catlass=True))
+
+    seq_len = history + rows
+    pages = (seq_len + 63) // 64
+    query = torch.empty(rows, 32, 576, dtype=torch.bfloat16).as_subclass(NpuTensor)
+    cache = torch.empty(pages * 64, 784, dtype=torch.uint8).as_subclass(NpuTensor)
+    table = torch.arange(pages + page_count_delta, dtype=torch.int32).as_subclass(NpuTensor).unsqueeze(0)
+    sink = torch.zeros(32, dtype=torch.float32).as_subclass(NpuTensor)
+    meta = SimpleNamespace(
+        prefill_reqs=(True,), precise_decode_reqs=(), seq_lens=(seq_len,), query_start_loc=(0, rows), block_table=table
+    )
+    indexer = SimpleNamespace(ratio=4, budget=511, encode_keys=lambda keys, _pos: keys)
+    layer = SimpleNamespace(
+        use_cann_prefill=True,
+        fuse_c8_qk=True,
+        use_c8_prefill_li=False,
+        use_eager_prefill_fusions=False,
+        batch_verify_attention=False,
+        incremental_index_pool=False,
+        fuse_c8_prefill_window=False,
+        topk_snapshot=None,
+        indexer=indexer,
+        learnable_sink_param=sink,
+        scale=1.0,
+        _read_index_rows=lambda _cache, _table, _bs, history, _dim: (history, history),
+    )
+    index_query = torch.zeros(rows, 1)
+    monkeypatch.setattr(
+        attention_backend, "_encode_eager_index_queries", lambda *a, **k: (index_query, index_query, False)
+    )
+    monkeypatch.setattr(attention_backend, "logical_positions", lambda start, stop, _device: torch.arange(start, stop))
+    monkeypatch.setattr(attention_backend.compressed_indexer, "eligible", lambda *_a: False)
+    monkeypatch.setattr(
+        attention_backend,
+        "_select_sparse_prefill_fallback",
+        lambda *_a, **_kw: (torch.zeros((rows, width), dtype=torch.int32), None),
+    )
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, _wv: context)
+    calls = []
+
+    def check_async_pack(*_a):
+        calls.append("check_async_pack")
+        return False
+
+    def run_catlass(*_a):
+        calls.append("catlass")
+        return torch.ones(rows, 1)
+
+    def run_cann(*_a, **kwargs):
+        calls.append("cann")
+        assert kwargs["packed_pages"] is None
+        assert kwargs["compact_prefix"] == compact_prefix
+        return torch.ones(rows, 1)
+
+    monkeypatch.setattr(attention_backend, "supports_paged_cache_copy", check_async_pack)
+    monkeypatch.setattr(catlass, "attend", run_catlass)
+    monkeypatch.setattr(attention_ops, "attend_c8_v2", run_cann)
+    out = torch.zeros(rows, 1)
+    attention_backend._attend_eager(
+        layer, meta, cache, 64, index_query, index_query, torch.arange(rows), query, None, out
+    )
+    assert calls == ([backend] if skip_pack else ["check_async_pack", backend])
+    torch.testing.assert_close(out, torch.ones_like(out))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_catlass_dependency_is_checked_only_when_enabled(monkeypatch, enabled):
+    catlass = attention_backend.sparse_catlass
+    monkeypatch.setattr(catlass, "is_950", lambda: True)
+    monkeypatch.setattr(catlass, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_prefill_catlass=enabled))
+    monkeypatch.setitem(sys.modules, f"{catlass.__package__}.sparse_catlass_kernel", None)
+    if enabled:
+        with pytest.raises(RuntimeError, match="requires ascend-catlass"):
+            catlass.validate_backend()
+    else:
+        catlass.validate_backend()
+
+
+@pytest.mark.parametrize("processor_layout", ["supported", "reordered", "unknown"])
+def test_optional_prefill_sampler_checks_processor_identity(processor_layout):
+    from vllm_ascend.models.hy_v4_flash import prefill_sampling
+
+    processors = [
+        object.__new__(prefill_sampling.LogitBiasState),
+        object.__new__(prefill_sampling.PenaltiesState),
+        object.__new__(prefill_sampling.BadWordsState),
+    ]
+    if processor_layout == "reordered":
+        processors[:2] = processors[1::-1]
+    elif processor_layout == "unknown":
+        processors[-1] = object()
+    sampler = prefill_sampling.PrefillSampler(SimpleNamespace(logits_processors=processors))
+    assert sampler._supports_logits_processors() is (processor_layout == "supported")

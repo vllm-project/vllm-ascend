@@ -18,7 +18,7 @@
 #
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, TypedDict
+from typing import TypedDict
 
 import numpy as np
 import torch
@@ -45,8 +45,14 @@ def mamba_prefill_checkpoint_fields(
     checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
     return {"mamba_prefill_checkpoints": checkpoints}
 
-if TYPE_CHECKING:
-    from vllm_ascend.models.hy_v4_flash.prefill import HY4PrefillInputs
+
+@dataclass
+class PreparedPrefillInputs:
+    """Optional model-provided tensors prepared before the input batch is assembled."""
+
+    logits_indices: torch.Tensor
+    lookback_token_ids: torch.Tensor | None
+    attention_inputs: tuple[tuple[torch.Tensor, ...], torch.Tensor] | None
 
 
 class AscendInputBuffers(InputBuffers):
@@ -101,8 +107,7 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
-    hy4_prefill: "HY4PrefillInputs | None" = field(default=None, repr=False, compare=False)
-    hy4_text_vocab_embeddings: bool = field(default=False, repr=False, compare=False)
+    prepared_prefill: PreparedPrefillInputs | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def make_dummy(

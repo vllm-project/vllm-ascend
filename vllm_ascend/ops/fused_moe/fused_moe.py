@@ -21,8 +21,6 @@ import weakref
 import torch
 import torch.nn.functional as F
 from vllm import envs
-
-from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -40,8 +38,6 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_comm_type_for_layer
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
-from vllm_ascend.models.hy_v4_flash.attention_metadata import get_flash_attention_metadata
-from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
@@ -144,7 +140,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # the router does not take a routed_scaling_factor at all.
     _router_routed_scaling_factor: float | None = None
 
-    _hy4_prefill_shared_overlap = False
+    should_overlap_shared_activation = None
 
     def __init__(
         self,
@@ -217,18 +213,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
         ):
             raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
-
-        vllm_config = get_current_vllm_config_or_none()
-        self._hy4_prefill_shared_overlap = (
-            shared_experts is not None
-            and vllm_config is not None
-            and vllm_config.model_config is not None
-            and moe_config.dp_group.world_size > 1
-            and moe_config.pcp_size == 1
-            and not moe_config.is_sequence_parallel
-            and not enable_dbo
-            and uses_eager_prefill_fusions(vllm_config)
-        )
 
         self.ascend_shared_experts = None
         if shared_experts is not None:
@@ -848,16 +832,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
             if (
                 submitted_gate_up is not None
-                and self._hy4_prefill_shared_overlap
+                and self.should_overlap_shared_activation is not None
                 and _EXTRA_CTX.moe_comm_type is MoECommType.ALLGATHER
+                and self.should_overlap_shared_activation()
             ):
-                batch = get_flash_attention_metadata()
-                if batch is not None and batch.prefill_reqs and all(batch.prefill_reqs):
-                    # SwiGLU and input quantization depend only on the local
-                    # Gate-Up. The Down matmul retains its routed-combine wait.
-                    submitted_gate_up = self.ascend_shared_experts.enqueue_activation_before_routed(
-                        submitted_gate_up,
-                    )
+                # SwiGLU and input quantization depend only on the local
+                # Gate-Up. The Down matmul retains its routed-combine wait.
+                submitted_gate_up = self.ascend_shared_experts.enqueue_activation_before_routed(submitted_gate_up)
 
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,

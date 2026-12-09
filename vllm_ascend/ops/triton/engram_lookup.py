@@ -762,6 +762,9 @@ def _read_adaptive_mapped_rows(
                             )
                             for first_column in range(0, WIDTH, REUSE_COLS):
                                 column = first_column + columns
+                                local = tl.minimum(
+                                    tl.maximum(hash_id.to(tl.int64) - vocab_start, 0), vocab_end - vocab_start - 1
+                                )
                                 values = tl.load(
                                     weight + local * WIDTH + column,
                                     (hash_id >= 0) & (column < WIDTH),

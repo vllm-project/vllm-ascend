@@ -29,6 +29,9 @@ implementation for private and DP-shared UVA tables.
   hash outside the local vocabulary is clamped to the shard boundary. FP8
   tables use one BF16 scale per row. Contiguous BF16 mappings retain their
   batched and repeated-row paths.
+- HY4 groupwise INT8 checkpoints use the model lookup fallback. It gathers
+  the INT8 codes, multiplies by their FP32 group scales and zeroes hashes
+  outside the local vocabulary shard before returning rows on the input device.
 - `engram_gate.py` applies HY4's learned per-channel residual scales. The
   single-channel, four-channel and fused-residual Prefill paths use the same
   gate calculation, including BF16 rounding after scaling, square root and sign.
@@ -239,6 +242,12 @@ The kernels do not establish model-level collective or stream ordering.
 
 CPU unit tests cover pool routing, contributor/consumer ownership, chunk
 boundaries and backend selection:
+
+The test exercises the model prefetch fallback with CPU-resident INT8 codes
+and FP32 group scales. It compares exact values on the output device against
+a CPU reference with the shard mask. It covers the HY4
+16-head, 96-wide layout, high- and low-reuse batches, and strided hashes that
+include invalid IDs and shard offsets above the int32 range.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \

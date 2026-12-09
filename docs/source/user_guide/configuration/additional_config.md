@@ -570,7 +570,8 @@ Validate correctness, quality and performance on the deployment hardware before 
 
 | Key | Type | Default | Behavior |
 | --- | --- | --- | --- |
-| `enable_sparse_prefill_catlass` | boolean | `false` | Experimental Ascend 950 BF16 [T,32,576] C8 prefill, T>=2048, explicit ratio=4/budget=511 full-history proof. Reads 64/128-token paged cache directly; requires isolated ascend-catlass 2.3.0. Other inputs retain CANN. |
+| `enable_sparse_prefill_catlass` | boolean | `false` | Experimental Ascend 950 BF16 [T,32,576] C8 prefill, T>=2048, explicit ratio=4/budget=511 full-history proof. Reads 64/128-token paged cache directly; requires ascend-catlass 2.3.0 in the producer environment, checked at startup. Other inputs retain CANN. |
+| `enable_eager_prefill_greedy_sampling` | boolean | `false` | Experimental HY4 eager producer greedy sampling. Uses the standard vLLM sampler for unsupported processors and sampling requests. |
 
 This opt-in backend changes no model weights or cache-transfer format. Complete
 operator and model accuracy qualification before enabling it for serving.

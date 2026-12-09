@@ -10,7 +10,6 @@ from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
@@ -834,7 +833,9 @@ BANDED_HEADS = 16
 BANDED_FUSED_HEADS = 4 * BANDED_HEADS
 BANDED_MIN_QUERIES = 512
 BANDED_MAX_QUERIES = 4096
+BANDED_FULL_HEAD_MAX_QUERIES = 8192
 C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
+C8_DENSE_MAX_QUERIES = 8192
 
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
@@ -852,7 +853,18 @@ def _pack_c8_pages(cache, block_table, block_size, num_pages):
 
 
 def attend_c8_v2(
-    query, cache, block_table, block_size, selected, seq_len, sink, scale, *, compact_prefix, packed_pages=None
+    query,
+    cache,
+    block_table,
+    block_size,
+    selected,
+    seq_len,
+    sink,
+    scale,
+    *,
+    compact_prefix,
+    packed_pages=None,
+    allow_wide_queries=False,
 ):
     # The native paging layout requires a dense C8 row. HY4 caches with
     # appended state need packing, shared by all head groups in this chunk.
@@ -880,24 +892,6 @@ def attend_c8_v2(
         if packed_pages is None:
             packed_pages = _pack_c8_pages(cache, block_table, block_size, num_pages)
         packed = packed_pages.view(num_pages, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
-    if (
-        get_ascend_config().enable_sparse_prefill_catlass
-        and dense_shape
-        and not compact_prefix
-        and block_size == 64
-        and query.shape[1:] == (32, 576)
-        and query.dtype == torch.bfloat16
-        and sink.dtype == torch.float32
-        and query.device.type == "npu"
-        and is_950()
-        and packed.is_contiguous()
-        and num_pages <= 4096
-        and selected.ndim == 2
-        and sink.shape == (32,)
-    ):
-        from .sparse_catlass import attend
-
-        return attend(query, packed, selected.to(torch.int32).unsqueeze(1), sink, scale, seq_len)
     context = []
     if compact_prefix:
         early_kv_len = seq_len - query.size(0) + compact_prefix
@@ -944,9 +938,16 @@ def attend_c8_v2(
                 layout = paged_layout
             # Explicit sparse indices make query rows independent. Reuse the
             # same packed KV while keeping each native head group within the query tile limit.
+            # Long-context 32-head prefill accepts up to 8192 explicit query rows.
+            # Each selected index still addresses the same packed KV row.
             tiles = 1
             if native_group:
-                tiles = (q.size(0) + BANDED_MAX_QUERIES - 1) // BANDED_MAX_QUERIES
+                max_queries = (
+                    C8_DENSE_MAX_QUERIES
+                    if allow_wide_queries and heads == 32 and not compact_prefix
+                    else BANDED_MAX_QUERIES
+                )
+                tiles = (q.size(0) + max_queries - 1) // max_queries
             query_tiles = q.tensor_split(tiles) if tiles > 1 else (q,)
             index_tiles = indices.tensor_split(tiles) if tiles > 1 else (indices,)
             head_sink = sink[head_start:head_stop].contiguous()
@@ -1000,12 +1001,17 @@ def _prepare_banded_c8(cache, block_table, block_size, seq_len):
 
 
 def supports_banded_window(query, sink, window):
+    max_queries = (
+        BANDED_FULL_HEAD_MAX_QUERIES
+        if HAS_TRITON and query.ndim == 3 and query.shape[1] == BANDED_FUSED_HEADS
+        else BANDED_MAX_QUERIES
+    )
     return (
         query.device.type == "npu"
         and query.dtype == torch.bfloat16
         and query.ndim == 3
         and query.shape[-1] == 576
-        and BANDED_MIN_QUERIES <= query.shape[0] <= BANDED_MAX_QUERIES
+        and BANDED_MIN_QUERIES <= query.shape[0] <= max_queries
         and window == 512
         and query.shape[1] >= BANDED_HEADS
         and sink.dtype == torch.float32
@@ -1066,9 +1072,12 @@ def _attend_c8_banded(query, cache, block_table, block_size, seq_len, sink, scal
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
 
 
-def attend_c8_window(query, cache, block_table, block_size, seq_len, sink, scale, *, window):
+def attend_c8_window(query, cache, block_table, block_size, seq_len, sink, scale, *, window, allow_wide_queries=False):
     """Attend to full causal windows, limiting each launch to its local KV pages."""
-    if query.size(0) <= BANDED_MAX_QUERIES:
+    num_queries = query.size(0)
+    if num_queries <= BANDED_MAX_QUERIES or (
+        allow_wide_queries and seq_len - num_queries >= window - 1 and supports_banded_window(query, sink, window)
+    ):
         return _attend_c8_window_chunk(query, cache, block_table, block_size, seq_len, sink, scale, window)
     contexts = []
     start = seq_len - query.size(0)
@@ -1121,9 +1130,6 @@ def _attend_c8_window_chunk(query, cache, block_table, block_size, seq_len, sink
 class PrefillAttentionOps:
     """Operator implementations selected once for a dedicated Prefill attention layer."""
 
-    pack_attention_projections = staticmethod(pack_attention_projections)
-    attend_c8_v2 = staticmethod(attend_c8_v2)
-    attend_c8_window = staticmethod(attend_c8_window)
     copy_pool_keys = staticmethod(cache.copy_prefill_pool_keys)
     encode_indexpool_fp8 = staticmethod(indexpool_ops.encode_prefill_pool_fp8)
     gather_c8_qk = staticmethod(cache.gather_prefill_c8_qk)

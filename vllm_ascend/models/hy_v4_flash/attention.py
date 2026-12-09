@@ -96,7 +96,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
     def __init__(self, vllm_config, config, layer_idx, prefix, *, reuse_target=False):
         super().__init__()
         self.use_cann_prefill = uses_prefill_ops(vllm_config) and not reuse_target
-        self._use_fused_prefill_input_projection = not reuse_target and uses_eager_prefill_fusions(vllm_config)
+        self.use_eager_prefill_fusions = self.use_cann_prefill and uses_eager_prefill_fusions(vllm_config)
         self._prefill_input_projection = None
         self._prefill_shared_input_schemes = None
         self.use_pd_decode = is_decode_consumer(vllm_config)
@@ -148,8 +148,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         index_ratio = config.compressed_indexer_compress_ratio
         index_budget = config.compressed_indexer_group_topk - 1
         c8_index_geometry = (
-            0 < index_ratio <= 128 and (index_ratio & (index_ratio - 1)) == 0
-            and 0 < index_budget <= 2048
+            0 < index_ratio <= 128 and (index_ratio & (index_ratio - 1)) == 0 and 0 < index_budget <= 2048
         )
         self.use_c8_prefill_li = (
             self.use_cann_prefill
@@ -170,7 +169,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and (self.local_heads, self.nope_dim, self.rope_dim, self.v_dim) == (64, 192, 64, 256)
             and has_cann_prefill_operators("flash_attn", "flash_attn_metadata")
         )
-        self.fuse_prefill_causal_prefix = self.use_cann_prefill and uses_eager_prefill_fusions(vllm_config)
         self.fuse_indexpool_select = use_a5_c8 and not reuse_target
         self.share_swa_c8_reads = use_a5_c8
         self.fuse_swa_q_norm = (
@@ -508,7 +506,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
             and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
         ):
-            q_nope, q_pe, kv_c, k_pe = self.ops.pack_attention_projections(q, kv, self.rope_dim)
+            q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
         else:
             kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
             q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
@@ -961,7 +959,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         return q_a.contiguous(), kv.contiguous()
 
     def process_weights_after_loading(self):
-        if self._use_fused_prefill_input_projection:
+        if self.use_eager_prefill_fusions:
             self._prefill_input_projection, self._prefill_shared_input_schemes = (
                 self._prepare_prefill_input_projection()
             )

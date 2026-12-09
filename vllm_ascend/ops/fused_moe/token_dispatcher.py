@@ -25,7 +25,7 @@ from typing import Generic
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
@@ -370,17 +370,6 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.max_num_tokens = kwargs.get("max_num_tokens")
-        config = get_current_vllm_config_or_none()
-        self._hy4_prefill_mask = False
-        if config is not None and config.model_config is not None:
-            model = getattr(config.model_config.hf_text_config, "model_type", None)
-            if model == "hy_v4_flash":
-                from vllm.triton_utils import HAS_TRITON
-
-                from vllm_ascend.device.device_config import is_950
-                from vllm_ascend.models.hy_v4_flash.config import uses_prefill_ops
-
-                self._hy4_prefill_mask = HAS_TRITON and is_950() and uses_prefill_ops(config)
         num_experts_local = kwargs.get("num_local_experts", 0)
         self.num_experts_local = (
             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
@@ -443,21 +432,9 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         else:
             quant_mode = -1
 
+        mask = token_dispatch_input.local_expert_weight_mask
         fuse_local_mask = (
-            expert_map is not None
-            and self._hy4_prefill_mask
-            and topk_ids.device.type == "npu"
-            and topk_ids.dtype == expert_map.dtype == torch.int32
-            and topk_weights.dtype == torch.float32
-            and topk_ids.ndim == 2
-            and topk_ids.shape == topk_weights.shape
-            and topk_ids.shape[0] >= 512
-            and topk_ids.shape[1] == 16
-            and expert_map.ndim == 1
-            and expert_map.numel() == 512
-            and topk_ids.is_contiguous()
-            and topk_weights.is_contiguous()
-            and expert_map.is_contiguous()
+            expert_map is not None and mask is not None and mask.supports(expert_map, topk_ids, topk_weights)
         )
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
@@ -482,15 +459,13 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             act_quant_type=act_quant_type,
         )
         if fuse_local_mask:
-            from vllm_ascend.models.hy_v4_flash.moe import mask_local_experts
-
             # MXFP8's second expert projection returns BF16 on this dispatch path.
             bf16_combine = quant_type == QuantType.W8A8MXFP and sorted_hidden_states.dtype in (
                 torch.bfloat16,
                 torch.float8_e4m3fn,
             )
             weight_dtype = torch.bfloat16 if bf16_combine else topk_weights.dtype
-            topk_weights = mask_local_experts(expert_map, topk_ids, topk_weights, dtype=weight_dtype)
+            topk_weights = mask.apply(expert_map, topk_ids, topk_weights, dtype=weight_dtype)
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 

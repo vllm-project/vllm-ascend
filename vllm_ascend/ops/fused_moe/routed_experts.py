@@ -41,7 +41,6 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
-from vllm_ascend.models.hy_v4_flash.config import uses_eager_prefill_fusions
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
@@ -423,7 +422,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     matching upstream vLLM's RoutedExperts responsibility split.
     """
 
-    _use_hy4_dp_local_topk = False
+    use_dp_local_topk = False
+    local_expert_weight_mask = None
 
     def __init__(
         self,
@@ -443,15 +443,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.n_shared_experts = n_shared_experts
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
-        self._use_hy4_dp_local_topk = (
-            vllm_config.model_config is not None
-            and uses_eager_prefill_fusions(vllm_config)
-            and vllm_config.lora_config is None
-            and not vllm_config.parallel_config.enable_eplb
-            and not vllm_config.parallel_config.enable_dbo
-            and not ascend_config.enable_force_eplb
-            and not self.mix_placement
-        )
         self.global_redundant_expert_num: int = 0
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
@@ -716,7 +707,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
-        prepare = moe_comm_method.prepare_finalize if self._use_hy4_dp_local_topk else None
+        prepare = moe_comm_method.prepare_finalize if self.use_dp_local_topk else None
         prepare_quant_type = self.quant_type
         if (
             prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)

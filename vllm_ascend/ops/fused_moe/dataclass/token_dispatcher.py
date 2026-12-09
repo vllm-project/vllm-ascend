@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 import numpy as np
 import torch
@@ -63,6 +63,16 @@ class MoEAllToAllCombineMetadata:
     hidden_shape_before_permute: torch.Size
 
 
+class LocalExpertWeightMask(Protocol):
+    """Optional layer-supplied implementation for AllGather's local expert mask."""
+
+    def supports(self, expert_map: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> bool: ...
+
+    def apply(
+        self, expert_map: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, *, dtype: torch.dtype
+    ) -> torch.Tensor: ...
+
+
 @dataclass(frozen=True, slots=True)
 class MoETokenDispatchInput:
     """Input to token dispatch."""
@@ -72,6 +82,7 @@ class MoETokenDispatchInput:
     topk_ids: torch.Tensor
     routing: MoeRouterInput
     quant: MoEQuantParams
+    local_expert_weight_mask: LocalExpertWeightMask | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,4 +105,5 @@ def build_token_dispatch_input(
         topk_ids=fused_experts_input.topk_ids,
         routing=fused_experts_input.routing,
         quant=fused_experts_input.quant,
+        local_expert_weight_mask=getattr(fused_experts_input.layer, "local_expert_weight_mask", None),
     )

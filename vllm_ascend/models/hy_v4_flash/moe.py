@@ -8,14 +8,15 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashMoE
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
 from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import is_decode_batch, is_prefill_batch
-from .config import uses_prefill_ops
+from .config import uses_eager_prefill_fusions, uses_prefill_ops
 
 ROUTER_TILE_ROWS = 64
 
@@ -109,6 +110,30 @@ class AscendFlashMoE(HYV4FlashMoE):
         if (mixed_serving or eager_producer) and is_950() and not envs.VLLM_BATCH_INVARIANT:
             self.gate.enable_prefill_router(mixed_serving=mixed_serving)
 
+        runner = self.experts
+        routed = runner.routed_experts
+        if HAS_TRITON and is_950() and uses_prefill_ops(vllm_config):
+            routed.local_expert_weight_mask = _FlashLocalExpertWeightMask()
+        if uses_eager_prefill_fusions(vllm_config):
+            ascend_config = get_ascend_config()
+            parallel = vllm_config.parallel_config
+            routed.use_dp_local_topk = (
+                vllm_config.lora_config is None
+                and not parallel.enable_eplb
+                and not parallel.enable_dbo
+                and not ascend_config.enable_force_eplb
+                and not routed.mix_placement
+            )
+            moe_config = runner.moe_config
+            if (
+                runner.ascend_shared_experts is not None
+                and moe_config.dp_group.world_size > 1
+                and moe_config.pcp_size == 1
+                and not moe_config.is_sequence_parallel
+                and not parallel.enable_dbo
+            ):
+                runner.should_overlap_shared_activation = _is_pure_prefill
+
     def forward(self, hidden_states):
         if (
             not is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
@@ -125,6 +150,33 @@ class AscendFlashMoE(HYV4FlashMoE):
         norm = self.combine_output_norm
         result = torch_npu.npu_rms_norm(combined, norm.weight, norm.variance_epsilon)[0]
         return result.view(original_shape)
+
+
+def _is_pure_prefill():
+    return is_prefill_batch(get_flash_attention_metadata())
+
+
+class _FlashLocalExpertWeightMask:
+    @staticmethod
+    def supports(expert_map, ids, weights):
+        return (
+            ids.device.type == "npu"
+            and ids.dtype == expert_map.dtype == torch.int32
+            and weights.dtype == torch.float32
+            and ids.ndim == 2
+            and ids.shape == weights.shape
+            and ids.shape[0] >= 512
+            and ids.shape[1] == 16
+            and expert_map.ndim == 1
+            and expert_map.numel() == 512
+            and ids.is_contiguous()
+            and weights.is_contiguous()
+            and expert_map.is_contiguous()
+        )
+
+    @staticmethod
+    def apply(expert_map, ids, weights, *, dtype):
+        return mask_local_experts(expert_map, ids, weights, dtype=dtype)
 
 
 @triton.jit(do_not_specialize=["elements"])

@@ -474,7 +474,8 @@ class FlashEmbedding(nn.Module):
 
     def _allocate_storage(self, shape, dtype, leaf):
         read_only = self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16
-        map_weight = self.map_host_weight or read_only
+        map_prefill_weight = self.map_host_weight and dtype != torch.int8 and leaf != "scale"
+        map_weight = map_prefill_weight or read_only
         if self._shared_group is not None and shape[0]:
             if not map_weight:
                 buffer = PageableEngramBuffer(shape, dtype, self._shared_group)
@@ -528,7 +529,7 @@ class FlashEmbedding(nn.Module):
         if self.cpu_offload:
             storage = {
                 "device": "cpu",
-                "pin_memory": self.map_host_weight,
+                "pin_memory": map_prefill_weight and self.map_host_weight,
             }
         return torch.empty(shape, dtype=dtype, **storage)
 
