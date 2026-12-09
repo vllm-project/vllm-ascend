@@ -382,7 +382,6 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
     result = a5_indexer._common(
         query,
         torch.ones(2, 1),
-        (torch.zeros(1), torch.zeros(2, 1, 4)),
         source_metadata,
         1,
         quantized,

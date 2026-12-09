@@ -114,6 +114,8 @@ class TestStandardConnectorHooks(unittest.TestCase):
             return None, None
 
         layer_metadata = SimpleNamespace(
+            attention=None,
+            indexer=None,
             swa=SimpleNamespace(num_actual_tokens=1),
             positions=torch.zeros(1),
             rope=lambda *args: (None, None),

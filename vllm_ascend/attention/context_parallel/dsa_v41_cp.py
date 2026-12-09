@@ -141,6 +141,7 @@ def build_v41_pcp_c2_metadata(
     device,
     *,
     decode_sharded,
+    dcp_world_size=1,
     min_send_rows,
     num_local_reqs,
     num_ring_rows,
@@ -154,7 +155,7 @@ def build_v41_pcp_c2_metadata(
         batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
     )[: batch.num_reqs]
     manager = PCPManager.__new__(PCPManager)
-    manager.pcp_world_size, manager.dcp_world_size = world, 1
+    manager.pcp_world_size, manager.dcp_world_size = world, dcp_world_size
     manager.shard_decode_requests = decode_sharded
     rank_segments = [manager._get_rank_segments(r, query_lens, is_prefilling, query_start_rows) for r in range(world)]
     rank_send_rows = []
@@ -263,8 +264,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
     _request_capacity_factor: ClassVar[int] = 2
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        if vllm_config.parallel_config.decode_context_parallel_size != 1:
-            raise NotImplementedError("V4.1 PCP currently requires DCP=1 for replicated caches.")
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, build_local_compressor_metadata=True)
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.use_pcp = self._pcp_world_size > 1
@@ -591,6 +590,47 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
 
         if not needs_global_metadata:
             return local_metadata
+        if (layout := global_metadata.dcp_read_layout) is not None:
+            # All ranks pack the global request list in the same order. Kernels
+            # index rows in local query order, including repeated PCP fragments.
+            rows = pcp_context.local_to_global_req_indices
+            if rows is None:
+                if not pcp_context.global_batch.is_dummy:
+                    raise ValueError("Missing global request rows for V4.1 PCP+DCP")
+                rows = (0,) * local_metadata.num_reqs
+            local_metadata.dcp_read_layout = layout.for_query_rows(rows, local_metadata.num_reqs)
+        # A5 packed sparse kernels can round differently when only physical page
+        # order changes. Build a transient logical read view for eager producers.
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        if layout is not None and self._cache_kind == "long_kv":
+            # All ranks use the global mode, including ranks without a local query.
+            local_metadata.reuse_dcp_long_kv = (
+                has_prefill
+                and self._uses_a5_packed_cache
+                and transfer is not None
+                and transfer.is_kv_producer
+                and self.vllm_config.model_config.enforce_eager
+                and self.vllm_config.parallel_config.pipeline_parallel_size == 1
+                and not pcp_context.global_batch.is_dummy
+            )
+        if (
+            self._uses_a5_packed_cache
+            and transfer is not None
+            and transfer.is_kv_producer
+            and self.vllm_config.model_config.enforce_eager
+            and not pcp_context.global_batch.is_dummy
+            and local_metadata.num_actual_tokens
+            and self._cache_kind in {"swa", "long_kv", "index_k"}
+        ):
+            table = local_metadata.dcp_read_layout.block_table if layout is not None else local_metadata.block_table
+            local_metadata.packed_read_layout = v41.PackedPageReadLayout.build(
+                table,
+                local_metadata.seq_lens,
+                local_metadata.query_start_loc,
+                local_metadata.max_seq_len,
+                local_metadata.logical_block_size,
+                self._window_size if self._cache_kind == "swa" else None,
+            )
         c2_metadata = shared.get("c2_metadata")
         if c2_metadata is None:
             batch = pcp_context.global_batch
@@ -600,6 +640,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 self._pcp_rank,
                 self._seq_lens.device,
                 decode_sharded=self._is_decode_sharded,
+                dcp_world_size=self.dcp_size,
                 min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
                 num_local_reqs=local_common.num_reqs,
                 num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
