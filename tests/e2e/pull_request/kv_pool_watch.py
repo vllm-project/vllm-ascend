@@ -88,6 +88,8 @@ def _gate_error_tail(output: str, limit: int = GATE_ERROR_LINE_LIMIT) -> str:
 def _skip_gate(gate: str, reason: str) -> NoReturn:
     print(f"[{gate}] {reason}", flush=True)
     pytest.skip(reason)
+    # pytest.skip() always raises; keep the NoReturn contract explicit for mypy.
+    raise AssertionError(reason)
 
 
 def ensure_memcache_transfer(protocol: str, local_rank_size: int, *, optional: bool = False) -> bool:
