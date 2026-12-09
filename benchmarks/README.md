@@ -1,9 +1,5 @@
 # vLLM Ascend Benchmarks
 
-For DeepSeek V4.1 Indexer K and C2 fusion implementation, device tests and
-native-versus-fused operator measurements, see
-[DeepSeek V4.1 fusion validation](deepseek_v41_fusions.md).
-
 ## Introduction
 
 This document outlines the benchmarking methodology for vllm-ascend, aimed at evaluating the performance under a variety of workloads. The primary goal is to help developers assess whether their pull requests improve or degrade vllm-ascend's performance.
