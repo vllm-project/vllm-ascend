@@ -1,0 +1,7 @@
+pr: 24918
+entries:
+  - category: feature
+    text: >-
+      Added Qwen3.6 DMTP residual draft support on Ascend with Model Runner V2.
+      Compatible drafts use paged fused attention to read their shared context
+      window directly from the KV cache.
