@@ -691,7 +691,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
 
     def _read_index_rows(self, cache, block_table, block_size, logical, position_ndim):
         index_columns = slice(self.kv_storage_width, self.token_storage_width)
-        rows = self._gather(cache, block_table, block_size, logical, index_columns)
+        rows = self._gather(cache, block_table, block_size, logical, index_columns).flatten(0, -2)
         if self.use_fp8_cache:
             rows = rows.view(torch.bfloat16)
         coords = rows[:, INDEX_DIM:].contiguous().view(torch.int64)
