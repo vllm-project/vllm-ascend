@@ -756,11 +756,11 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         return latent
 
     @staticmethod
-    def _write_swa_cache(attn, metadata, value):
+    def _write_swa_cache(attn, metadata, value, *, rotate=None):
         if isinstance(metadata, AscendDSAV41PCPMetadata):
             value = AscendDSAV41PCPImpl._gather_cache_rows(value, metadata)
             metadata = metadata.global_metadata
-        AscendDSAV41Impl._write_swa_cache(attn, metadata, value)
+        AscendDSAV41Impl._write_swa_cache(attn, metadata, value, rotate=rotate)
 
     def _compress_and_write_caches(
         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None

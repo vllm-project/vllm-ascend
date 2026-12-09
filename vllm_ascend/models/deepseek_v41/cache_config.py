@@ -28,6 +28,11 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant import (
+    SLOT_BYTES,
+    TURBOQUANT_CACHE_DTYPE,
+    align_v41_tq_page,
+)
 from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -69,7 +74,25 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
+def make_mla_cache_spec(*, block_size, head_size, compress_ratio, turboquant: bool = False):
+    if turboquant:
+        # DeepSeek-V4.1 TQ4: one 258B row per compressed position. The row
+        # keeps ``SLOT_BYTES`` width (256 code bytes + one FP16 scale) and the
+        # physical slot is aligned in ``get_layer_tuples``; ``real_page_size``
+        # already divides the logical block by ``tokens_per_state``.
+        if compress_ratio not in (1, 2):
+            raise ValueError(f"DeepSeek V4.1 TQ4 requires compress_ratio in (1, 2), got {compress_ratio}")
+        return AscendMLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=SLOT_BYTES,
+            dtype=torch.uint8,
+            tokens_per_state=compress_ratio,
+            model_version="deepseek_v41",
+            cache_dtype_str=TURBOQUANT_CACHE_DTYPE,
+            scale_dim=0,
+            scale_dtype=torch.uint8,
+        )
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -172,6 +195,14 @@ def get_layer_tuples(specs):
 
     layer_tuples: list[tuple[str, ...]] = []
     page_sizes: list[int] = []
+    # A TQ4 slot is padded to whole 258B rows on a PA boundary, so a state ring
+    # that exactly filled the unpadded page (131072B) can no longer be a
+    # contiguous view of it. The ring keeps its own descriptor in that case.
+    tq4_slots = any(
+        getattr(specs[name], "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE
+        and specs[name].head_size == SLOT_BYTES
+        for name in full
+    )
     for slot_idx, kv_name in enumerate(full):
         prefix = kv_name.rsplit(".", 1)[0]
         index_name = prefix + ".indexer.k_cache"
@@ -179,7 +210,8 @@ def get_layer_tuples(specs):
         folded_spec = specs.get(folded_name)
         index_spec = specs[index_name]
         kv_spec = specs[kv_name]
-        aliases = ([state[slot_idx]] if slot_idx < len(state) else []) + target_swa[slot_idx :: len(full)]
+        state_alias = [state[slot_idx]] if slot_idx < len(state) and not tq4_slots else []
+        aliases = state_alias + target_swa[slot_idx :: len(full)]
         kv_bytes = kv_spec.unpadded_page_size_bytes
         index_bytes = index_spec.unpadded_page_size_bytes
         folded_bytes = folded_spec.unpadded_page_size_bytes if folded_spec is not None else 0
@@ -189,8 +221,19 @@ def get_layer_tuples(specs):
             kv_bytes + index_bytes + folded_bytes,
             *(specs[name].unpadded_page_size_bytes for name in aliases),
         )
+        if getattr(kv_spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE and kv_spec.head_size == SLOT_BYTES:
+            # A 258B-row plane can only be addressed by the fused kernel when
+            # the physical slot holds whole rows on a PA boundary. SWA (131072B)
+            # currently dominates the slot, so this rounds it to 132096B.
+            capacity = align_v41_tq_page(capacity)
         layer_tuples.append((kv_name, index_name, *((folded_name,) if folded_spec is not None else ()), *aliases))
         page_sizes.append(capacity)
+    if tq4_slots:
+        # Independent ring pages: the FP32 compressor kernel requires
+        # contiguous ring state, which a padded TQ4 slot cannot provide.
+        for name in state:
+            layer_tuples.append((name,))
+            page_sizes.append(specs[name].unpadded_page_size_bytes)
     return page_sizes, layer_tuples
 
 
@@ -201,6 +244,11 @@ def _group_layer_specs(specs):
     page_sizes, layer_tuples = get_layer_tuples(specs)
     padded = {}
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
+        if len(layer_tuple) == 1:
+            # Standalone slot (TQ4 B320 state ring): the whole page is its own.
+            name = layer_tuple[0]
+            padded[name] = replace(specs[name], page_size_padded=page_size)
+            continue
         kv_name, index_name, *rest = layer_tuple
         folded_name = index_name + "_folded"
         has_folded = folded_name in rest
@@ -229,6 +277,7 @@ def _group_layer_specs(specs):
             if isinstance(padded[name], AscendSlidingWindowMLASpec) and ".mtp." not in f".{name}"
         ]
         for layer_tuple in layer_tuples
+        if len(layer_tuple) > 1
     ]
     # Stage-local SWA counts need not be divisible by the number of KV sources.
     for names in zip_longest(*swa_columns):

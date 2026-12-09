@@ -1,0 +1,10 @@
+pr: 25380
+entries:
+  - category: feature
+    text: >-
+      Added a generalized heterogeneous P/D KV export path. A GLM
+      sparse-attention prefill worker can export KV blocks to a decode worker
+      through the Mooncake connector (kv_connector_extra_config.final_prefill_export),
+      and a DeepSeek-V4.1 prefill worker running BF16 can hand KV to a decode
+      worker running TQ4 (VLLM_ASCEND_DS41_TQ4_PD=1). Both paths are opt-in and
+      leave homogeneous deployments unchanged.

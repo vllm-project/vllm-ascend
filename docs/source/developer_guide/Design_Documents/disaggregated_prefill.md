@@ -58,7 +58,9 @@ Our design diagram is shown below, illustrating the pull and push schemes respec
 
 For SFA models, `MooncakeLayerwiseConnector` can transfer the contiguous packed C8 main cache directly. Attention writes the quantized NoPE data, BF16 RoPE data and dynamic scales before recording the cache-write event. The connector waits for that event and copies the bytes without applying the legacy K/V INT8 quantization again. Indexer K and its scale tensor are transferred as separate components of the same physical layer.
 
-For FP8 main and indexer caches, configure both P and D with `--kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8`. Both ends must use matching cache layouts. This path requires main and indexer components to share one KV cache group with the same block-size scale. Noncontiguous packed main caches, TurboQuant, and DCP-replicated indexer layouts with different component block-size scales remain unsupported.
+For FP8 main and indexer caches, configure both P and D with `--kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8`. Both ends must use matching cache layouts. This path requires main and indexer components to share one KV cache group with the same block-size scale. Noncontiguous packed main caches, TurboQuant, and DCP-replicated indexer layouts with different component block-size scales remain unsupported, except for the opt-in final-prefill export path below.
+
+With `kv_connector_extra_config.final_prefill_export`, a `MooncakeConnectorV1` producer can convert packed SFA pages into the decode cache format (`c8_to_tq4`, `bf16_to_tq4`, or `bf16_to_c8`). The producer must be eager, PCP=DCP=1, and the destination must publish the expected byte ABI for the selected mode. Conversion failures raise and drain the source pages; the path never silently degrades to a same-dtype copy. Same-dtype transfers keep the existing path.
 
 This transfer path still requires end-to-end validation on Ascend hardware, including configurations that combine it with `AscendStoreConnector` through `MultiConnector`.
 

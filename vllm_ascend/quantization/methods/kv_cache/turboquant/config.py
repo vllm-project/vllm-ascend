@@ -2,14 +2,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ctypes
+import os
 
 import torch
+from vllm.logger import logger
 
 from vllm_ascend.ascend_config import KVPPConfig, validate_additional_config_bool
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import model_uses_sfa_sparse
 
-from . import TURBOQUANT_CACHE_DTYPE, is_turboquant
+from . import (
+    TURBOQUANT_CACHE_DTYPE,
+    V41_COMPRESS_RATIOS,
+    V41_MODEL_TYPES,
+    is_turboquant,
+    v41_compress_ratios,
+)
+
+# P/D disaggregation: the V4.1 decode side needs TQ4 allowed explicitly (prefill stays BF16).
+V41_TQ4_PD_ENV = "VLLM_ASCEND_DS41_TQ4_PD"
 
 
 def _validate_turboquant_common(vllm_config) -> None:
@@ -54,19 +65,40 @@ def _validate_turboquant_sfa(vllm_config) -> None:
 
 
 def _validate_turboquant_dsa(vllm_config) -> None:
-    """Checks for the compressed-cache (DeepSeek V4) path."""
+    """Checks for the compressed-cache path (DeepSeek V4 and V4.1)."""
     model = vllm_config.model_config
     hf = getattr(model, "hf_text_config", None)
     if hf is None:
         hf = getattr(model, "hf_config", None)
-    if hf is None or getattr(hf, "model_type", None) != "deepseek_v4":
-        raise ValueError(f"Ascend {TURBOQUANT_CACHE_DTYPE} currently requires DeepSeek V4")
+    model_type = getattr(hf, "model_type", None) if hf is not None else None
+    is_v41 = model_type in V41_MODEL_TYPES
+    if not is_v41 and model_type != "deepseek_v4":
+        raise ValueError(f"Ascend {TURBOQUANT_CACHE_DTYPE} currently requires DeepSeek V4 or V4.1")
+    if not getattr(vllm_config, "use_v2_model_runner", True):
+        raise ValueError("DeepSeek V4 TurboQuant requires VLLM_USE_V2_MODEL_RUNNER=1")
     head_dims = (getattr(hf, "head_dim", None), getattr(hf, "qk_rope_head_dim", None))
     if head_dims != (512, 64):
         raise ValueError("DeepSeek V4 TurboQuant requires head_dim=512 and qk_rope_head_dim=64")
+    if is_v41:
+        ratios = v41_compress_ratios(hf)
+        if not ratios:
+            raise ValueError("DeepSeek V4.1 TurboQuant requires compress_ratios with at least one pooled plane")
+        if not set(ratios).issubset(set(V41_COMPRESS_RATIOS)):
+            raise ValueError(
+                f"DeepSeek V4.1 TurboQuant supports compress ratios {V41_COMPRESS_RATIOS}, got {ratios}"
+            )
     if getattr(hf, "index_topk", None) not in (512, 1024):
         raise ValueError("MixedQuantSparseFlashMla TurboQuant requires index_topk=512 or 1024")
-    if getattr(vllm_config.attention_config, "indexer_kv_dtype", None) != "int8":
+    indexer_kv_dtype = getattr(vllm_config.attention_config, "indexer_kv_dtype", None)
+    if is_v41:
+        # V4.1 pins the indexer cache to INT8 in make_index_cache_spec, so an
+        # unset ("auto") request already resolves to the required layout.
+        if indexer_kv_dtype not in ("auto", "int8"):
+            raise ValueError(
+                "DeepSeek V4.1 TurboQuant requires attention_config.indexer_kv_dtype='int8' "
+                "(the Lightning Indexer cache writer produces INT8 keys)"
+            )
+    elif indexer_kv_dtype != "int8":
         raise ValueError(
             "DeepSeek V4 TurboQuant on Ascend A2/A3 requires "
             "attention_config.indexer_kv_dtype='int8' because the "
@@ -80,7 +112,22 @@ def _validate_turboquant_dsa(vllm_config) -> None:
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         raise ValueError("DeepSeek V4 TurboQuant packed cache does not yet support KV layer parallelism")
     if vllm_config.kv_transfer_config is not None:
-        raise ValueError("DeepSeek V4 TurboQuant packed cache does not yet support KV transfer")
+        # V4.1 P(BF16)/D(TQ4) disaggregation is opt-in: the D worker pulls BF16
+        # rows, converts them with the same quantizer the single-node lane uses
+        # and stores 258B rows, so the connector needs the conversion hook.
+        if is_v41 and os.environ.get(V41_TQ4_PD_ENV) == "1":
+            logger.warning(
+                "DeepSeek V4.1 TurboQuant P/D is enabled (%s=1): D expects a BF16 producer and "
+                "converts the pulled pages; P must stay on BF16 KV.",
+                V41_TQ4_PD_ENV,
+            )
+        else:
+            raise ValueError("DeepSeek V4 TurboQuant packed cache does not yet support KV transfer")
+    if is_v41:
+        # V4.1 keeps every cache plane as a strided view of the layer-outermost
+        # slot, which the fused operator consumes directly; an A3 host has no
+        # NnopbaseSupportTensorV2 and V4.1 does not need it.
+        return
     # Packed cache views must reach the fused operator without materializing
     # a full contiguous BF16/uint8 cache on every attention invocation.
     for library in (None, "libnnopbase.so"):

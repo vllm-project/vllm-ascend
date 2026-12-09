@@ -90,6 +90,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # DeepSeek-V4.1 TQ4 P/D staging (see docs/20).
+    "VLLM_ASCEND_DS41_TQ4_PD": lambda: os.getenv("VLLM_ASCEND_DS41_TQ4_PD", "0"),
 }
 
 # end-env-vars-definition

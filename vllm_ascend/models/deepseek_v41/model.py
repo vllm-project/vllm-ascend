@@ -93,6 +93,7 @@ from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
+from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
     get_rotation_path,
@@ -791,13 +792,26 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
     def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False):
-        block_size = cache_config.block_size
+        from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
+        from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
+
+        cache_dtype = cache_config.cache_dtype
+        if cache_dtype == TURBOQUANT_CACHE_DTYPE:
+            # TQ4 only repacks the long-KV plane. The sliding-window plane is
+            # the fused operator's BF16 ``ori_kv`` input and must keep its
+            # 1024B rows; a UINT8 SWA cache would also hit the scatter kernel's
+            # missing UINT8 entry point.
+            block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
+            dtype = torch.bfloat16
+            cache_dtype = "bfloat16"
+        else:
+            block_size = cache_config.block_size
         spec = make_swa_cache_spec(
             block_size=block_size,
             window_size=window_size,
             head_size=head_dim,
             dtype=dtype,
-            cache_dtype=cache_config.cache_dtype,
+            cache_dtype=cache_dtype,
             bounded_replay=bounded_replay,
         )
         super().__init__(get_current_vllm_config(), prefix, spec)
@@ -946,6 +960,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     block_size=block_size,
                     head_size=width,
                     compress_ratio=role.compress_ratio,
+                    turboquant=is_turboquant(vllm_config),
                 ),
             )
         self.compressor = (

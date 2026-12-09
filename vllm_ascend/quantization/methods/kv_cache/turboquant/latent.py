@@ -10,6 +10,8 @@ from importlib import import_module
 import numpy as np
 import torch
 
+from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
+
 from . import HEAD_DIM
 
 # The historical DeepSeek V4 Lloyd-Max codebook was trained from 400,000
@@ -48,6 +50,34 @@ CENTROIDS = (
 )
 
 
+def unpack_dsa_tq4(packed: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
+    """Dequantize packed TurboQuant rows back to the rotated latent.
+
+    ``packed`` holds ``[..., code_bytes + 2]`` bytes: one byte per pair of
+    4-bit Lloyd-Max codes followed by the FP16 scale ``s_t``. Byte ``j``
+    carries ``codes[2j]`` in its low nibble and ``codes[2j + 1]`` in its high
+    nibble (the layout ``compress`` packs and the fused TurboQuant channel
+    reads), so the dims interleave rather than split into halves.
+
+    Element ``2j`` is ``centroids[low]`` and ``2j + 1`` is ``centroids[high]``,
+    both scaled by ``s_t``. Pure torch with no ops-nn dependency, so the
+    geometry and the round trip stay testable on CPU without an NPU.
+    """
+    code_bytes = int(packed.shape[-1]) - 2
+    if code_bytes <= 0 or code_bytes % 2:
+        raise ValueError(f"TurboQuant row width must be 2 + an even byte count, got {packed.shape[-1]}")
+    # int32 keeps both the codes and the gather indices at half the int64
+    # footprint, which matters at one gather per layer per decode step.
+    codes = packed[..., :code_bytes].to(torch.int32)
+    low = codes & 0x0F
+    high = (codes >> 4) & 0x0F
+    scale = packed[..., code_bytes:].contiguous().view(torch.float16).to(torch.float32)
+    low_value = centroids[low] * scale
+    high_value = centroids[high] * scale
+    interleaved = torch.stack((low_value, high_value), dim=-1)
+    return interleaved.reshape(*packed.shape[:-1], 2 * code_bytes)
+
+
 class TurboQuantLatent:
     """Initialize before graph capture.
 
@@ -62,6 +92,7 @@ class TurboQuantLatent:
         self.rotation: torch.Tensor | None = None
         self.centroids: torch.Tensor | None = None
         self.norm_lut: torch.Tensor | None = None
+        self.centroid_consts: tuple[float, ...] | None = None
 
     def _initialize(self, device):
         if self.rotation is not None:
@@ -70,8 +101,11 @@ class TurboQuantLatent:
             return
         if self._legacy_hadamard:
             self.rotation, self.inverse_rotation, self.centroids, self.norm_lut = _get_legacy_transforms(device)
-            return
-        self._initialize_transforms(device)
+        else:
+            self._initialize_transforms(device)
+        if self.centroid_consts is None:
+            assert self.centroids is not None
+            self.centroid_consts = tuple(float(v) for v in self.centroids.detach().to("cpu").tolist())
 
     def _initialize_transforms(self, device):
         h = np.ones((1, 1), dtype=np.float32)
@@ -103,6 +137,20 @@ class TurboQuantLatent:
         assert inverse_rotation is not None
         return (x.float().reshape(-1, HEAD_DIM) @ inverse_rotation).to(x.dtype).reshape(x.shape)
 
+    def unpack(self, packed):
+        """Expand 258B TurboQuant rows back into rotated latents.
+
+        Exact inverse of the byte layout :meth:`compress` writes: one nibble
+        pair per byte (``codes[2j]`` in the low nibble, ``codes[2j + 1]`` in
+        the high one) followed by the FP16 scale. The result stays in the
+        rotated basis the operator consumes; call :meth:`inverse` on the
+        attention output, not here.
+        """
+        self._initialize(packed.device)
+        centroids = self.centroids
+        assert centroids is not None
+        return unpack_dsa_tq4(packed, centroids)
+
     def compress(self, x):
         self._initialize(x.device)
         rotation = self.rotation
@@ -122,6 +170,55 @@ class TurboQuantLatent:
         selected_norm = norm_lut[packed.long()].sum(-1).sqrt()
         scale = (norm.float() / selected_norm).to(torch.float16)
         return torch.cat((packed, scale.view(torch.uint8).reshape(-1, 2)), dim=-1).unsqueeze(1)
+
+
+def unpack_c8_kv(packed, tile_size=SFA_QSFA_TILE_SIZE):
+    """Decode the existing SFA C8 ABI, retaining BF16 RoPE and FP32 scales."""
+    rope_dim = 64
+    if tile_size <= 0 or HEAD_DIM % tile_size:
+        raise ValueError("Invalid SFA INT8 quantization tile size")
+    scale_count = HEAD_DIM // tile_size
+    rope_end = HEAD_DIM + rope_dim * 2
+    if (packed.dtype != torch.int8
+            or packed.shape[-1] != rope_end + scale_count * 4):
+        raise ValueError("Invalid SFA INT8 cache layout")
+    rows = packed.reshape(-1, packed.shape[-1])
+    scales = rows[:, rope_end:].contiguous().view(torch.float32)
+    nope = (rows[:, :HEAD_DIM].float().reshape(-1, scale_count, tile_size)
+            * scales.unsqueeze(-1)).reshape(-1, HEAD_DIM).bfloat16()
+    rope = rows[:, HEAD_DIM:rope_end].contiguous().view(torch.bfloat16)
+    return nope, rope
+
+
+def pack_c8_kv(packed, quantizer):
+    """Convert a bounded C8 chunk using the unchanged TurboQuant quantizer."""
+    return pack_bf16_kv(*unpack_c8_kv(packed), quantizer)
+
+
+def pack_bf16_c8(nope, rope, tile_size=SFA_QSFA_TILE_SIZE):
+    """Pack BF16 SFA latent into the existing C8 ABI (int8 nope + bf16 rope + fp32 scales)."""
+    import torch_npu
+
+    if tile_size <= 0 or HEAD_DIM % tile_size:
+        raise ValueError("Invalid SFA INT8 quantization tile size")
+    k_nope, knope_scale = torch_npu.npu_dynamic_block_quant(
+        nope.reshape(-1, 1, HEAD_DIM),
+        dst_type=torch.int8,
+        row_block_size=1,
+        col_block_size=tile_size,
+    )
+    k_nope = k_nope.view(-1, HEAD_DIM)
+    k_rope = rope.reshape(-1, 64).contiguous().view(torch.int8)
+    scales = knope_scale.to(torch.float32).view(-1, HEAD_DIM // tile_size).contiguous().view(torch.int8)
+    return torch.cat((k_nope, k_rope, scales), dim=-1)
+
+
+def pack_bf16_kv(nope, rope, quantizer):
+    """Pack GLM BF16 KV identically for the colocated mirror and P/D export."""
+    rows = quantizer.compress(nope.reshape(-1, HEAD_DIM)).reshape(-1, HEAD_DIM // 2 + 2)
+    scale = rows[:, HEAD_DIM // 2:].contiguous().view(torch.float16).reshape(-1, 1)
+    rope = (rope.reshape(-1, 64).float() / (scale.float() + 1e-20)).bfloat16()
+    return torch.cat((rows[:, :HEAD_DIM // 2], rope.view(torch.uint8), rows[:, HEAD_DIM // 2:]), -1)
 
 
 @cache
