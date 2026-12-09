@@ -16,6 +16,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.linear_op import CustomColumnParallelOp, CustomRowParallelOp
+from vllm_ascend.utils import is_internal_npu_format
 
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
@@ -67,13 +68,17 @@ def _dense_sp_can_fuse(
     """Whether the inputs are eligible for the fused matmul-collective kernel.
 
     The decision is purely structural (shapes / dtypes / TP size / token
-    count) so the same path is taken during compile tracing, warmup, ACL
-    graph capture and replay.  The threshold is applied to the **total**
-    token count: for column-parallel layers ``x`` is the sequence-parallel
-    shard (``is_shard=True``), so ``x.shape[0] * world_size`` recovers the
-    full token count; for row-parallel layers ``x`` is already the full
-    sequence.  This keeps the threshold consistent across projections at
-    every TP size.
+    count / weight layout) so the same path is taken during compile tracing,
+    warmup, ACL graph capture and replay.  The threshold is applied to the
+    **total** token count: for column-parallel layers ``x`` is the
+    sequence-parallel shard (``is_shard=True``), so ``x.shape[0] *
+    world_size`` recovers the full token count; for row-parallel layers
+    ``x`` is already the full sequence.  This keeps the threshold consistent
+    across projections at every TP size.
+
+    NZ-layout weights are rejected: the fused kernels run with
+    ``comm_mode="ai_cpu"`` (column side) / no explicit mode (row side), and
+    TorchNPU documents NZ ``x2`` support only with ``aiv``.
     """
     num_tokens = x.shape[0] * world_size if is_shard else x.shape[0]
     return (
@@ -82,6 +87,7 @@ def _dense_sp_can_fuse(
         and weight.ndim == 2
         and x.dtype in _DENSE_SP_FUSED_DTYPES
         and weight.dtype == x.dtype
+        and not is_internal_npu_format(weight)
         and num_tokens >= _DENSE_SP_FUSED_MIN_TOKENS
         and x.shape[1] == weight.shape[1]
     )
@@ -413,6 +419,10 @@ def install_dense_sp_fused_op(proj, op_cls) -> bool:
         return False
     weight = getattr(proj, "weight", None)
     if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.dtype not in _DENSE_SP_FUSED_DTYPES:
+        return False
+    if is_internal_npu_format(weight):
+        # NZ weights need comm_mode="aiv" fusion support, which the fused
+        # matmul-collective kernels do not provide here; stay unfused.
         return False
     proj.custom_op = op_cls(proj)
     return True

@@ -318,7 +318,12 @@ class TestSpDecoderLayerForward:
             mlp_calls.append(x)
             return torch.full((4, 2), 5.0)
 
-        layer = _make_forward_layer("full_attention", use_sp=False, mlp=_mlp)
+        # The non-SP path resumes the upstream add-norm-quant fusion, which
+        # inspects ``mlp.gate_up_proj`` for its custom-op guard; the mock MLP
+        # must stay a plain callable AND expose the projection attribute.
+        mlp = MagicMock()
+        mlp.side_effect = _mlp
+        layer = _make_forward_layer("full_attention", use_sp=False, mlp=mlp)
 
         with (
             patch.object(patch_qwen3_5, "sp_all_gather") as all_gather,
