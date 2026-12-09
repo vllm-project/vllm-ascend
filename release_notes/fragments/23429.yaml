@@ -1,5 +1,0 @@
-pr: 23429
-entries:
-  - category: performance
-    hardware: [A3]
-    text: Reduced combined KDA verification and ordinary state commit latency by an average of 5.3% on A3, measured with speculative window lengths of 4 and 6 tokens across three batch shapes and four acceptance patterns, including patterns in which some requests accept no tokens.
