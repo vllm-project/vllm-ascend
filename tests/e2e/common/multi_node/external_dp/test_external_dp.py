@@ -44,9 +44,17 @@ from tests.e2e.common.spec_decode import (
     make_chat_warmup_fn,
     select_acceptance_case,
 )
-from tests.SIT.cases.features.anthropic_api_compatibility.messages_checks import run_messages_checks
-from tests.SIT.cases.features.api_test_client import API_CONNECT_TIMEOUT_SECONDS, API_REQUEST_TIMEOUT_SECONDS
-from tests.SIT.cases.features.openai_api_compatibility.responses_checks import run_responses_checks
+from tests.SIT.cases.features.anthropic_api_compatibility.messages_checks import (
+    MESSAGES_HEADERS,
+    MESSAGES_PATH,
+    messages_cases,
+)
+from tests.SIT.cases.features.api_test_client import (
+    API_CONNECT_TIMEOUT_SECONDS,
+    API_REQUEST_TIMEOUT_SECONDS,
+    capture_request,
+)
+from tests.SIT.cases.features.openai_api_compatibility.responses_checks import RESPONSES_PATH, responses_cases
 from tools.aisbench import run_aisbench_cases
 from tools.profiling.capture import ProfileSpec, ServeManifest, profile_root
 
@@ -338,11 +346,11 @@ def _run_benchmarks_with_acceptance_window_ext(
 
 
 async def _run_api_checks(config: ExternalDPConfig, target: str, log_dir: Path) -> None:
-    checks = {
-        "responses": run_responses_checks,
-        "messages": run_messages_checks,
-    }
-    selected = [name for name in checks if name in config.test_content]
+    checks = (
+        ("responses", RESPONSES_PATH, responses_cases, None),
+        ("messages", MESSAGES_PATH, messages_cases, MESSAGES_HEADERS),
+    )
+    selected = [check for check in checks if check[0] in config.test_content]
     if not selected:
         return
     timeout = httpx.Timeout(API_REQUEST_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS)
@@ -351,13 +359,19 @@ async def _run_api_checks(config: ExternalDPConfig, target: str, log_dir: Path) 
         models = await asyncio.wait_for(client.get("/v1/models"), timeout=API_REQUEST_TIMEOUT_SECONDS)
         models.raise_for_status()
         model = models.json()["data"][0]["id"]
-        for name in selected:
-            logger.info("Running /v1/%s checks via %s", name, target)
-            try:
-                await checks[name](client, model, log_dir / name)
-            except (AssertionError, httpx.HTTPError, KeyError, TimeoutError, ValueError) as exc:
-                logger.exception("/v1/%s checks failed; see %s", name, log_dir / name)
-                failures.append(f"/v1/{name}: {type(exc).__name__}: {exc}")
+        for name, path, build_cases, headers in selected:
+            for case in build_cases(model):
+                case_dir = log_dir / name / case.name
+                try:
+                    raw, content_type = await capture_request(
+                        client, path, case.payload, case_dir, headers=headers, expected_statuses=case.expected_statuses
+                    )
+                    case.check(raw, content_type)
+                except (AssertionError, httpx.HTTPError, LookupError, TimeoutError, TypeError, ValueError) as exc:
+                    logger.exception("%s %s FAILED. Artifacts: %s", path, case.name, case_dir)
+                    failures.append(f"{path} {case.name}: {type(exc).__name__}: {exc}")
+                else:
+                    logger.info("%s %s PASSED. Artifacts: %s", path, case.name, case_dir)
     assert not failures, "\n".join(failures)
 
 
