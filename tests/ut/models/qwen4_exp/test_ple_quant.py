@@ -107,7 +107,9 @@ def test_resident_fp8_reuses_view_until_weight_storage_changes():
     assert layer._ascend_ple_weight_bytes is not cached_view
 
 
-def test_resident_fp8_compiles_with_current_weight_despite_stale_eager_view():
+def test_resident_fp8_compiles_with_current_weight_despite_stale_eager_view(monkeypatch):
+    # CPU UTs mock NPU APIs, so Dynamo must not query a real accelerator stream.
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     method = AscendPLEResidentFp8EmbeddingMethod()
     layer = SimpleNamespace(weight=torch.zeros(2, 4, dtype=torch.float8_e4m3fn))
     ids = torch.tensor([1])
