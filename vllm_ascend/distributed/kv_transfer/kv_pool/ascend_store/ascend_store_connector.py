@@ -465,7 +465,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def finish_forward(self) -> None:
         if self.use_layerwise and self.has_connector_metadata():
             assert self.connector_worker is not None
-            cast(LayerwiseKVPoolWorker, self.connector_worker).load_dflash_draft_kv()
+            worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
+            worker._check_npu_reuse_forward_complete()
+            worker.load_dflash_draft_kv()
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self.use_layerwise:
@@ -537,6 +539,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.use_layerwise:
             assert self.connector_worker is not None
             worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
+            worker._check_npu_reuse_forward_complete()
             if self.has_connector_metadata():
                 worker.save_dflash_draft_kv(self._get_connector_metadata())
             return

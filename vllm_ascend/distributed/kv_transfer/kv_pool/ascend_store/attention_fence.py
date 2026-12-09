@@ -64,10 +64,11 @@ class AttentionLoadGate:
         return True
 
 
-def reset_attention_load_gate() -> AttentionLoadGate:
-    """Create a per-layer load gate for future-layer prefetch tasks."""
+def reset_attention_load_gate(load_gate: AttentionLoadGate | None = None) -> AttentionLoadGate:
+    """Bind the current layer's prefetch gate, creating one when needed."""
     global _attention_load_gate
-    load_gate = AttentionLoadGate()
+    if load_gate is None:
+        load_gate = AttentionLoadGate()
     with _lock:
         _attention_load_gate = load_gate
     return load_gate
