@@ -84,19 +84,18 @@ def test_native_layer_policy_preserves_store_align_without_hbm_apc(monkeypatch, 
 
     from vllm_ascend.core.kv_cache_compat import get_group_layout
 
+    class RecurrentLayer(MambaBase):
+        mamba_type = MambaAttentionBackendEnum.GDN_ATTN
+        defer_hybrid_cache_alignment = True
+
+        def get_state_shape(self):
+            return ((4, 8), (2, 8, 8))
+
+        def get_state_dtype(self):
+            return (torch.float16, torch.float32)
+
     config = _config(connector)
-    layer = SimpleNamespace(
-        get_state_shape=lambda: ((4, 8), (2, 8, 8)),
-        get_state_dtype=lambda: (torch.float16, torch.float32),
-        state_alignment=1,
-        use_flashinfer_replayssm=False,
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        is_kv_cache_tp_replicated=False,
-        get_kv_cache_checkpoint_alignment=lambda _config: None,
-        is_draft_layer=False,
-        defer_hybrid_cache_alignment=True,
-    )
-    layer.get_kv_cache_config = lambda cfg: MambaBase.get_kv_cache_config(layer, cfg)
+    layer = RecurrentLayer()
     # Layer 0 stays independent; four remaining layers rotate over three buffers.
     layers = {f"model.layers.{i}.self_attn": layer for i in range(5)}
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
