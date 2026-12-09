@@ -780,11 +780,10 @@ def test_partition_batch_assigns_mla_short_prefill_as_sharded_decode(pcp_rank, e
 @pytest.mark.parametrize("query_len", [1, 4])
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
 def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_len, graph_mode):
-    """Exercise upstream tensor partitioning with uneven owners and graph rows."""
+    """Exercise upstream tensor partitioning with rebalanced owners and graph rows."""
     buffers = AscendInputBuffers(4, 4 * query_len, device=torch.device("cpu"))
     base = InputBatch.make_dummy(num_reqs=4, num_tokens=4 * query_len, input_buffers=buffers)
     base.req_ids = [f"r{i}" for i in range(4)]
-    base.is_dummy = False
     base.has_prefill = False
     base.num_draft_tokens = 4 * (query_len - 1)
     base.idx_mapping = torch.arange(4, dtype=torch.int32)
@@ -794,7 +793,7 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
     base.query_start_loc_np = np.arange(5, dtype=np.int32) * query_len
     base.query_start_loc.copy_(torch.from_numpy(base.query_start_loc_np))
     base.is_prefilling_np = np.zeros(4, dtype=np.bool_)
-    scheduler_context = np.array([10000, 10, 10, 10], dtype=np.int32)
+    scheduler_context = np.array([1000, 10, 1000, 10], dtype=np.int32)
     # Execution lengths are corrected after planning; only these lengths may
     # reach the actual positions and attention sequence-length metadata.
     base.num_computed_tokens_np = scheduler_context - 1
@@ -806,7 +805,7 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
     base.input_ids.copy_(torch.arange(4 * query_len, dtype=torch.int32))
     base.positions.copy_(torch.from_numpy((base.num_computed_tokens_np[:, None] + np.arange(query_len)).ravel()))
     base.is_padding.fill_(False)
-    batch = AscendInputBatch(**base.__dict__, seq_lens_np=seq_lens.copy(), attn_state="decode")
+    batch = AscendInputBatch(**_input_batch_fields(base), seq_lens_np=seq_lens.copy(), attn_state="decode")
     padded_rows = 4 if graph_mode == CUDAGraphMode.FULL else 3
     desc = BatchExecutionDescriptor(graph_mode, padded_rows * query_len, padded_rows, query_len)
     locals_by_rank = []
@@ -821,10 +820,8 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
             batch.req_ids, batch.num_scheduled_tokens, batch.is_prefilling_np, scheduler_context
         )
         plan = manager._decode_partition_plan
-        # The flatten guard rejects the 10000-vs-10 context spread (max scan
-        # stays far above the fleet mean), so the layout falls back to
-        # round-robin instead of forcing a straggle-free-looking split.
-        np.testing.assert_array_equal(plan.owner_ranks, [0, 1, 0, 1])
+        assert plan is not None
+        np.testing.assert_array_equal(plan.owner_ranks, [0, 0, 1, 1])
         assert plan.max_num_local_rows == 2
         assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 2 * query_len
         with (
@@ -835,8 +832,7 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
         expected = np.flatnonzero(plan.owner_ranks == rank)
         assert local.req_ids == [batch.req_ids[i] for i in expected]
         assert local.num_tokens == len(expected) * query_len
-        # With the round-robin fallback, both ranks keep 2 rows; only FULL graphs
-        # pad up to the requested row count.
+        # Both ranks keep two real rows. FULL also pads to the graph row count.
         assert local.num_tokens_after_padding == (
             padded_rows * query_len if graph_mode == CUDAGraphMode.FULL else len(expected) * query_len
         )

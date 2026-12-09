@@ -19,6 +19,8 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from heapq import merge
+from operator import itemgetter
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -308,7 +310,7 @@ class AscendPCPManager(PCPManager):
 
     @property
     def decode_balance_enabled(self) -> bool:
-        return self.is_decode_sharded and self.decode_balance_policy == "load_balance"
+        return self.decode_balance_policy == "load_balance" and self.is_decode_sharded
 
     def clear_decode_partition_plan(self) -> None:
         self._decode_partition_plan = None
@@ -338,7 +340,10 @@ class AscendPCPManager(PCPManager):
             or np.any(cost_context_lens < 0)
         ):
             raise ValueError("Invalid PCP decode planning metadata.")
-        owners = self._balance_decode_owners(counts, prefilling, cost_context_lens)
+        decode_indices = np.flatnonzero((counts > 0) & ~prefilling)
+        if decode_indices.size == 0:
+            return
+        owners = self._balance_decode_owners(counts, prefilling, cost_context_lens, decode_indices)
         max_num_tokens, max_num_local_rows = self._get_partition_maxima(counts, prefilling, owners)
         # Keep the dispatch snapshot independent of mutable runner metadata.
         for values in (counts, prefilling, owners):
@@ -465,14 +470,15 @@ class AscendPCPManager(PCPManager):
                     self.clear_decode_partition_plan()
                     raise RuntimeError("PCP FULL graph global request capacity is smaller than the decode plan.")
 
-    def _balance_decode_owners(self, counts: np.ndarray, prefilling: np.ndarray, computed: np.ndarray) -> np.ndarray:
+    def _balance_decode_owners(
+        self, counts: np.ndarray, prefilling: np.ndarray, computed: np.ndarray, decode_indices: np.ndarray
+    ) -> np.ndarray:
         """Place decode requests by estimated attention work within rank capacity.
 
         Prefill chunks reserve rows and tokens. Greedy placement prefers ranks
         with fewer decode rows, breaking ties by their estimated work. Keep
         round-robin if placement fails or the new peak is too high.
         """
-        decode_indices = np.flatnonzero((counts > 0) & ~prefilling)
         round_robin = np.full(len(counts), -1, dtype=np.int32)
         round_robin[decode_indices] = np.arange(len(decode_indices)) % self.pcp_world_size
         if len(decode_indices) <= 1 or self.pcp_world_size == 1:
@@ -560,9 +566,28 @@ class AscendPCPManager(PCPManager):
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
-        """Preserve PCP+DCP prefill balancing and apply planned decode owners."""
-        if self.dcp_world_size <= 1 and not self.is_decode_sharded:
-            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+        """Preserve prefill segments and apply planned PCP decode owners."""
+        if self.dcp_world_size <= 1:
+            owners = self._decode_owner_ranks
+            if owners is None:
+                yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+                return
+
+            decode_chunks = (
+                (int(req_idx), 0, int(num_scheduled_tokens[req_idx])) for req_idx in np.flatnonzero(owners == rank)
+            )
+            if not is_prefilling.any():
+                yield from decode_chunks
+                return
+
+            # Keep upstream prefill offsets and request order, including short
+            # prefills with fewer chunks than ranks.
+            prefill_chunks = (
+                chunk
+                for chunk in super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+                if is_prefilling[chunk[0]]
+            )
+            yield from merge(prefill_chunks, decode_chunks, key=itemgetter(0))
             return
 
         pcp_size = self.pcp_world_size
@@ -575,16 +600,7 @@ class AscendPCPManager(PCPManager):
             if query_len == 0:
                 continue
             if replicated[req_idx]:
-                if not self.shard_decode_requests:
-                    # DCP requires decode queries on every participating rank.
-                    yield req_idx, 0, query_len
-                elif self._decode_owner_ranks is not None:
-                    # Sharded decode uses the planned owner instead of the
-                    # round-robin ordinal when a decode balance plan exists.
-                    owner_rank = int(self._decode_owner_ranks[req_idx])
-                    if rank == owner_rank:
-                        yield req_idx, 0, query_len
-                elif replicated_ordinal % pcp_size == rank:
+                if not self.shard_decode_requests or replicated_ordinal % pcp_size == rank:
                     yield req_idx, 0, query_len
                 replicated_ordinal += 1
                 continue
@@ -713,7 +729,7 @@ class AscendPCPManager(PCPManager):
                 self.decode_balance_enabled
                 and self.vllm_config.parallel_config.pipeline_parallel_size > 1
                 and self.vllm_config.speculative_config is not None
-                and bool(np.any((input_batch.num_scheduled_tokens > 0) & ~input_batch.is_prefilling_np))
+                and bool(np.any((input_batch.num_scheduled_tokens > 0) & ~effective_is_prefilling))
             ):
                 # Each PP stage derives its plan independently from shared
                 # scheduler counts, so row alignment across stages only holds

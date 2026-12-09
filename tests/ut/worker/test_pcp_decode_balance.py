@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.worker.v2 import model_runner as runner_module
+from vllm_ascend.worker.v2 import pcp_manager as pcp_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
@@ -129,13 +130,19 @@ class TestDecodeBalance(TestCase):
 
     def test_round_robin_budget_counts_uneven_prefill_chunks(self):
         manager = make_manager()
-        # The nine-token prefill reserves five tokens on rank 0 and four on rank 1.
+        # Upstream PCP places three prefill tokens on rank 0 and six on rank 1.
         batch = prepare(manager, [99999, 100, 80, 80, 60], [9, 4, 4, 4, 4], [True, False, False, False, False])
         plan = manager._decode_partition_plan
         np.testing.assert_array_equal(plan.owner_ranks, [-1, 0, 1, 1, 0])
         self.assertEqual(plan.max_num_local_rows, 4)
-        self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 13)
+        self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 14)
         manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 16, None))
+
+    def test_short_prefill_only_uses_upstream_without_plan(self):
+        manager = make_manager(4)
+        batch = prepare(manager, [0, 0], [1, 3], [True, True])
+        self.assertIsNone(manager._decode_partition_plan)
+        self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 2)
 
     def test_changed_phase_mask_invalidates_the_snapshot(self):
         manager = make_manager()
@@ -166,17 +173,27 @@ class TestDecodeBalance(TestCase):
             manager.validate_decode_dispatch(BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, 1))
 
     def test_partition_rejects_missing_plan_under_pp_speculation(self):
-        manager = make_manager()
-        manager.vllm_config.parallel_config.pipeline_parallel_size = 2
-        manager.vllm_config.speculative_config = object()
-        batch = prepare(manager, [1000, 1, 1000, 1])
-        manager.clear_decode_partition_plan()
-        with (
-            patch.object(PCPManager, "partition_batch") as parent,
-            self.assertRaisesRegex(RuntimeError, r"plan lost under PP\+speculation"),
-        ):
-            manager.partition_batch(batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 2))
-        parent.assert_not_called()
+        for cached_tail in (False, True):
+            with self.subTest(cached_tail=cached_tail):
+                manager = make_manager()
+                manager.vllm_config.parallel_config.pipeline_parallel_size = 2
+                manager.vllm_config.speculative_config = object()
+                batch = prepare(manager, [1000, 1, 1000, 1])
+                manager.clear_decode_partition_plan()
+                if cached_tail:
+                    batch.is_prefilling_np[:] = True
+                    batch.prefill_runs_as_decode_np = batch.is_prefilling_np.copy()
+                with (
+                    patch.object(PCPManager, "partition_batch") as parent,
+                    patch.object(
+                        pcp_module,
+                        "replace",
+                        side_effect=lambda batch, **kwargs: SimpleNamespace(**(vars(batch) | kwargs)),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, r"plan lost under PP\+speculation"),
+                ):
+                    manager.partition_batch(batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 2))
+                parent.assert_not_called()
 
     def test_partition_cleans_up_on_failure_and_rejects_changed_order(self):
         for changed in (False, True):
