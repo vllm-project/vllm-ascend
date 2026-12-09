@@ -88,8 +88,13 @@ def reserve_qsa_gather_workspace(layer) -> None:
     parallel = config.parallel_config
     compressed = layer.indexer.compressed_key_cache
     block = compressed.cache_config.block_size
-    index_page = select_common_block_size(block, [compressed.get_attn_backend()]) // compressed.compress_ratio
     main_page = select_common_block_size(block, [layer.get_attn_backend()])
+    # The composite group shares the GBSA page unless the indexer selects its own kernel block.
+    index_backend = compressed.get_attn_backend()
+    index_block = main_page
+    if getattr(index_backend, "selects_kernel_blocks_per_attention_group", False):
+        index_block = select_common_block_size(block, [index_backend])
+    index_page = index_block // compressed.compress_ratio
     for ratio, page, components, heads, width, dtype in (
         (1, main_page, 2, layer.num_kv_heads, layer.head_dim, layer.kv_cache_torch_dtype),
         (compressed.compress_ratio, index_page, 1, 1, compressed.head_size, compressed.dtype),
