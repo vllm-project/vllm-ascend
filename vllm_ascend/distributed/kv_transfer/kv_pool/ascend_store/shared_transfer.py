@@ -326,6 +326,9 @@ class SharedPoolTransfer:
         self.draft_layouts = {}
         self.request_states = {}
         self.draft_request_states = {}
+        self._topology_layouts = {}
+        self._topology_lock = threading.Lock()
+        self._caches = None
         self.regions = {}
         self.saves = []
         self.loads = []
@@ -363,6 +366,7 @@ class SharedPoolTransfer:
             )
 
     def register(self, caches):
+        self._caches = caches
         worker = self.worker
         config = worker.kv_cache_config
         modules = getattr(getattr(worker.vllm_config, "compilation_config", None), "static_forward_context", {})
@@ -422,7 +426,7 @@ class SharedPoolTransfer:
                 logger.info("Shared pool P prefix prefetch disabled for overlapping cache buffers")
         self._registered = True
 
-    def _register_group(self, gid, chunk_size, specs, caches, layouts, request_states, *, draft=False):
+    def _register_group(self, gid, chunk_size, specs, caches, layouts, request_states, *, draft=False, store_tp=None):
         if not specs:
             return
         worker = self.worker
@@ -447,7 +451,7 @@ class SharedPoolTransfer:
                 identity,
                 _head_ownership(specs, worker.vllm_config, draft=draft),
                 local_tp=worker.tp_size,
-                store_tp=extra["store_tp_size"],
+                store_tp=extra["store_tp_size"] if store_tp is None else store_tp,
                 rank=worker.tp_rank,
                 chunk_size=chunk_size,
                 hash_block_size=worker.hash_block_size,
@@ -455,12 +459,40 @@ class SharedPoolTransfer:
             )
             layout.register(tensors, config.num_blocks)
             layouts[gid] = layout
-        for entries in tensors.values():
-            for tensor in entries:
-                storage = tensor.untyped_storage()
-                self.regions[storage.data_ptr()] = storage.nbytes()
+        if store_tp is None:
+            for entries in tensors.values():
+                for tensor in entries:
+                    storage = tensor.untyped_storage()
+                    self.regions[storage.data_ptr()] = storage.nbytes()
 
-    def prefix_layouts(self):
+    def prefix_layouts(self, store_tp=None):
+        if store_tp is not None:
+            if type(store_tp) is not int or store_tp < self.worker.tp_size or store_tp % self.worker.tp_size:
+                raise ValueError("Store TP must be a positive multiple of local TP")
+            default_tp = self.worker.vllm_config.kv_transfer_config.kv_connector_extra_config["store_tp_size"]
+            if store_tp != default_tp:
+                # Native buffers stay registered once. Only address plans and
+                # object keys vary; never replace a live receive's layouts.
+                with self._topology_lock:
+                    if store_tp not in self._topology_layouts:
+                        layouts = []
+                        for gid, layout, draft in self.prefix_layouts():
+                            registered = {}
+                            self._register_group(
+                                gid,
+                                layout.chunk_size,
+                                layout.specs,
+                                self._caches,
+                                registered,
+                                {},
+                                draft=draft,
+                                store_tp=store_tp,
+                            )
+                            layouts.append((gid, registered[gid], draft))
+                        self._topology_layouts[store_tp] = tuple(layouts)
+                    selected = self._topology_layouts[store_tp]
+                yield from selected
+                return
         for gid, layout in self.layouts.items():
             yield gid, layout, False
         for gid, layout in self.draft_layouts.items():
@@ -470,12 +502,12 @@ class SharedPoolTransfer:
         yield from self.request_states.items()
         yield from self.draft_request_states.items()
 
-    def describe_groups(self):
+    def describe_groups(self, store_tp=None):
         if not self._registered:
             raise RuntimeError("Shared pool caches have not been registered")
         prefix_groups = set(self.layouts) | set(self.draft_layouts)
         state_groups = set(self.request_states) | set(self.draft_request_states)
-        families = [(draft, gid, layout.family) for gid, layout, draft in self.prefix_layouts()]
+        families = [(draft, gid, layout.family) for gid, layout, draft in self.prefix_layouts(store_tp)]
         for draft, states in ((False, self.request_states), (True, self.draft_request_states)):
             families.extend((draft, gid, layout.metadata.cache_family) for gid, layout in states.items())
         return {
@@ -494,7 +526,7 @@ class SharedPoolTransfer:
 
     def _chunks(self, request, *, writing):
         load = request.load_spec
-        for gid, layout, draft in self.prefix_layouts():
+        for gid, layout, draft in self.prefix_layouts(request.store_tp):
             if writing and layout.replicated and layout.writer_rank != 0:
                 continue
             length = request.save_end_token if writing else load.kvpool_cached_tokens

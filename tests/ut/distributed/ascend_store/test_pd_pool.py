@@ -10,7 +10,7 @@ import torch
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta, block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemCacheAllocationError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes
@@ -356,7 +356,11 @@ def test_pd_adopts_per_group_attention_hits_and_restores_state():
 
     common = SimpleNamespace(
         io=MagicMock(),
-        prefix_layouts=lambda: [(0, layout(0), False), (1, layout(1), False), (2, layout(2, state=True), False)],
+        prefix_layouts=lambda store_tp=None: [
+            (0, layout(0), False),
+            (1, layout(1), False),
+            (2, layout(2, state=True), False),
+        ],
         request_state_layouts=lambda: [(3, SimpleNamespace(snapshot=lambda block, digest, end: [(3, end, block)]))],
     )
     worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
@@ -983,7 +987,19 @@ def test_deferred_draft_publication_propagates_pin_failure(monkeypatch, fail_pin
 
 
 @pytest.mark.parametrize(
-    "advertised,local_tp,expected_error", [(8, 4, False), (4, 4, True), (None, 4, True), (None, 8, False)]
+    "advertised,local_tp,expected_error",
+    [
+        (8, 4, False),
+        (4, 4, False),
+        (None, 4, False),
+        (None, 8, False),
+        (2, 4, True),
+        (6, 4, True),
+        (0, 4, True),
+        (-4, 4, True),
+        (True, 4, True),
+        ("8", 4, True),
+    ],
 )
 def test_pool_pd_store_topology_validated_before_copy(advertised, local_tp, expected_error):
     scheduler = PoolPDScheduler(MagicMock(), local_tp=local_tp, store_tp=8)
@@ -996,6 +1012,7 @@ def test_pool_pd_store_topology_validated_before_copy(advertised, local_tp, expe
         req, SimpleNamespace(get_block_ids=lambda: [[1]], get_unhashed_block_ids_all_groups=lambda: [[1]]), 2
     )
     receive = scheduler.receives["r"]
+    assert receive.store_tp == (local_tp if advertised is None else advertised)
     assert bool(receive.load_error) == expected_error
     if expected_error:
         common = MagicMock()
@@ -1019,3 +1036,145 @@ def test_pd_incompatible_group_schema_reaches_request_load_failure():
     blocks = SimpleNamespace(get_block_ids=lambda: [[2]], get_unhashed_block_ids_all_groups=lambda: [[2]])
     scheduler.update_state_after_alloc(req, blocks, 2)
     assert "cache schema" in scheduler.receives["r"].load_error
+
+
+@pytest.mark.parametrize("length", [3, 4, 5])
+@pytest.mark.parametrize("mtp", [False, True])
+def test_pd_mixed_producer_topologies_restore_and_release_per_request(monkeypatch, length, mtp):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    schemas = {}
+    for tp in (4, 2):
+        for rank in range(tp):
+            common, _ = transfer(backend, tp, rank, False, True, mtp=mtp, store_tp=tp)
+            schemas[tp] = common.describe_groups()["handoff_schema"]
+            producer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_size=tp))
+            tail = PoolPDRequest(
+                f"p{tp}",
+                length,
+                "prompt",
+                [[1, 2]],
+                [b"h2", b"h4"],
+                store_tp=tp,
+                handoff_ttl_s=60,
+                handoff_id=f"handoff-{tp}",
+            )
+            full = ReqMeta(
+                tail.request_id,
+                block_ids_by_group=tail.block_ids,
+                block_hashes=tail.block_hashes,
+                can_save=True,
+                save_end_token=length // 4 * 4,
+            )
+            producer.prepare(PoolPDMetadata(step(full), tails=[tail]))
+            producer.finish()
+            common.close()
+
+    for rank in range(2):
+        # D starts with its own TP, without knowing either producer's topology.
+        common, actual = transfer(backend, 2, rank, False, False, mtp=mtp, store_tp=2)
+        reference, expected = transfer(MemoryBackend(), 2, rank, False, True, mtp=mtp, store_tp=2)
+        decoder = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_size=2))
+        default_schema = common.describe_groups()["handoff_schema"]
+        receives = [
+            PoolPDRequest(
+                f"d{tp}",
+                length,
+                "prompt",
+                [[block]],
+                [b"h2", b"h4"],
+                store_tp=tp,
+                handoff_schema=schemas[tp],
+                handoff_id=f"handoff-{tp}",
+            )
+            for tp, block in ((4, 1), (2, 2))
+        ]
+        decoder.start_load(PoolPDMetadata(step(), receives=receives))
+        result = decoder.take_results()
+        assert result.finished_recving == {"d4", "d2"} and not result.failed_recving
+        for name, tensors in actual.items():
+            for output, wanted in zip(tensors, expected[name], strict=True):
+                for block in (1, 2):
+                    for token in range(min(length, 4)):
+                        page, offset = divmod(token, 2)
+                        torch.testing.assert_close(
+                            output[block * 2 + page, :, offset],
+                            wanted[2 + page, :, offset],
+                            rtol=0,
+                            atol=0,
+                        )
+        # Continuations use their producer's keys, without replacing D's
+        # ordinary pool lookup layout or another request's address plans.
+        for receive in receives:
+            writeback = ReqMeta(
+                receive.request_id,
+                block_ids_by_group=receive.block_ids,
+                block_hashes=receive.block_hashes,
+                can_save=True,
+                save_end_token=4,
+                store_tp=receive.store_tp,
+            )
+            plans = common._plans(writeback, writing=True)
+            layout = next(common.prefix_layouts(receive.store_tp))[1]
+            assert {plan.key for plan in plans} == set(layout.object_keys(block_hash_to_str(b"h4")))
+        assert common.describe_groups()["handoff_schema"] == default_schema
+        common.close()
+        reference.close()
+    assert not backend.soft_pins and not backend.leases
+
+
+@pytest.mark.parametrize("local_hit", [False, True])
+def test_pd_dynamic_topology_schema_failure_does_not_copy_or_release(monkeypatch, local_hit):
+    backend = MemoryBackend()
+    common, _ = transfer(backend, 2, 0, False, False, store_tp=2)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_size=2))
+    receive = PoolPDRequest(
+        "bad",
+        3,
+        "prompt",
+        [[2]],
+        [],
+        store_tp=4,
+        handoff_schema="wrong",
+        handoff_id="handoff",
+    )
+    get = MagicMock()
+    unpin = MagicMock()
+    monkeypatch.setattr(backend, "get", get)
+    monkeypatch.setattr(backend, "soft_pin_dec", unpin)
+    metadata = PoolPDMetadata(step(), releases=[receive]) if local_hit else PoolPDMetadata(step(), receives=[receive])
+    worker.start_load(metadata)
+    get.assert_not_called()
+    unpin.assert_not_called()
+    if not local_hit:
+        assert worker.take_results().failed_recving == {"bad"}
+    common.close()
+
+
+def test_pd_scheduler_preserves_producer_topology_in_writeback_and_local_hit_release():
+    pool = MagicMock()
+    scheduler = PoolPDScheduler(pool, local_tp=2, handoff_schema="tp2")
+    output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={})
+    reqs = []
+    for tp in (4, 2):
+        req = request([1, 2, 3], request_id=f"r{tp}")
+        req.kv_transfer_params = dict(
+            do_remote_prefill=True,
+            pool_pd_protocol=POOL_PD_PROTOCOL,
+            remote_num_prompt_tokens=3,
+            pool_pd_store_tp=tp,
+            pool_pd_schema=f"tp{tp}",
+            pool_pd_handoff_id=f"h{tp}",
+        )
+        assert scheduler.get_num_new_matched_tokens(req, 2) == (0, False)
+        scheduler.update_state_after_alloc(req, SimpleNamespace(get_block_ids=lambda: [[1]]), 0)
+        reqs.append(ReqMeta(req.request_id))
+    pool.build_connector_meta.return_value = step(*reqs)
+    metadata = scheduler.build_connector_meta(output)
+    assert [r.store_tp for r in metadata.releases] == [4, 2]
+    assert [r.handoff_schema for r in metadata.releases] == ["tp4", "tp2"]
+    assert not any(r.load_error for r in metadata.releases)
+    assert [r.store_tp for r in metadata.pool.requests] == [4, 2]
+    scheduler.update_connector_output(SimpleNamespace(failed_recving={"r4"}))
+    pool.build_connector_meta.return_value = step(reqs[0])
+    assert scheduler.build_connector_meta(output).pool.requests[0].store_tp is None
