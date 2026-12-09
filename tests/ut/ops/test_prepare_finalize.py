@@ -14,6 +14,8 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
 class TestPrepareAndFinalize(unittest.TestCase):
@@ -302,6 +304,86 @@ class TestPrepareAndFinalize(unittest.TestCase):
 
         # Should concat back
         self.assertEqual(final_result.shape[0], 2)
+
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_quant")
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_mx_quant")
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_pcp_group")
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize._EXTRA_CTX", max_tokens_across_pcp=2)
+    def test_allgather_pcp_pre_quant_and_pre_routed(
+        self, _ctx, mock_get_pcp_group, mock_mx_quantize, mock_dyn_quantize
+    ):
+        self.moe_config.pcp_size = 2
+        self.moe_config.is_sequence_parallel = False
+        hidden_1 = torch.ones((1, 64), dtype=torch.bfloat16)
+        val_u8 = torch.arange(128, dtype=torch.uint8).reshape(2, 64)
+        scale_u8 = torch.tensor([[[120, 121]], [[127, 127]]], dtype=torch.uint8)
+        mock_mx_quantize.return_value = (val_u8.view(torch.float8_e4m3fn), scale_u8.view(torch.float8_e8m0fnu))
+        w8_val = torch.ones((2, 64), dtype=torch.int8)
+        w8_scale = torch.tensor([0.5, 0.25], dtype=torch.float32)
+        mock_dyn_quantize.return_value = (w8_val, w8_scale)
+        pcp_group = mock_get_pcp_group.return_value
+        pcp_group.all_gather.side_effect = lambda tensor, dim: torch.cat((tensor, tensor), dim=dim)
+        pcp_group.reduce_scatter.side_effect = lambda tensor, dim: tensor.chunk(2, dim=dim)[0]
+
+        with self.subTest(case="prepare-w4a8mxfp"):
+            out = PrepareAndFinalizeWithAllGather(self.moe_config).prepare(
+                hidden_1, torch.tensor([[1.0, 2.0]]), quant_type=QuantType.W4A8MXFP
+            )
+            self.assertEqual(mock_mx_quantize.call_args.args[0].shape, (2, 64))
+            self.assertEqual(mock_mx_quantize.call_args.kwargs["dst_type"], torch.float8_e4m3fn)
+            self.assertEqual(mock_mx_quantize.call_args.kwargs["scale_alg"], DynamicMXQuantScaleAlg.CEIL)
+            self.assertEqual(pcp_group.all_gather.call_count, 3)
+            torch.testing.assert_close(pcp_group.all_gather.call_args_list[0].args[0].view(torch.uint8), val_u8)
+            torch.testing.assert_close(
+                pcp_group.all_gather.call_args_list[1].args[0], torch.tensor([[1.0, 2.0], [0.0, 0.0]])
+            )
+            torch.testing.assert_close(pcp_group.all_gather.call_args_list[2].args[0].view(torch.uint8), scale_u8)
+            self.assertEqual(out.hidden_states.dtype, torch.float8_e4m3fn)
+            self.assertEqual(out.pertoken_scale.dtype, torch.float8_e8m0fnu)
+
+        with self.subTest(case="prepare-w8a8"):
+            pcp_group.all_gather.reset_mock()
+            out = PrepareAndFinalizeWithAllGather(self.moe_config).prepare(
+                hidden_1, torch.tensor([[1.0, 2.0]]), quant_type=QuantType.W8A8
+            )
+            mock_dyn_quantize.assert_called_once()
+            self.assertEqual(pcp_group.all_gather.call_count, 3)
+            self.assertEqual(out.hidden_states.dtype, torch.int8)
+            torch.testing.assert_close(out.pertoken_scale, torch.cat((w8_scale, w8_scale), dim=0))
+
+        with self.subTest(case="pre-routed-w4a8mxfp-native-dtypes-and-finalize"):
+            mock_mx_quantize.reset_mock()
+            pcp_group.all_gather.reset_mock()
+            layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+            local_w = torch.tensor([[0.6, 0.4], [0.0, 0.0]], dtype=torch.bfloat16)
+            local_ids = torch.tensor([[1, 3], [0, 0]], dtype=torch.int64)
+            h_out, w_out, ids_out, scale_out = layer.prepare_pcp_pre_routed(
+                hidden_1, local_w, local_ids, quant_type=QuantType.W4A8MXFP, pad_size=1
+            )
+            self.assertEqual(mock_mx_quantize.call_args.kwargs["scale_alg"], DynamicMXQuantScaleAlg.CEIL)
+            self.assertEqual(pcp_group.all_gather.call_count, 4)
+            self.assertEqual(h_out.dtype, torch.float8_e4m3fn)
+            self.assertEqual(w_out.dtype, torch.bfloat16)
+            self.assertEqual(ids_out.dtype, torch.int64)
+            assert scale_out is not None
+            self.assertEqual(scale_out.dtype, torch.float8_e8m0fnu)
+            torch.testing.assert_close(w_out, torch.cat((local_w, local_w), dim=0))
+            torch.testing.assert_close(ids_out, torch.cat((local_ids, local_ids), dim=0))
+            finalized = layer.finalize(torch.ones((4, 64), dtype=torch.bfloat16), reduce_results=False)
+            self.assertEqual(finalized.shape, (1, 64))
+
+        with self.subTest(case="pre-routed-none-no-pad"):
+            pcp_group.all_gather.reset_mock()
+            layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+            hidden_2 = torch.ones((2, 64), dtype=torch.bfloat16)
+            local_w = torch.tensor([[0.7, 0.3], [0.5, 0.5]], dtype=torch.float32)
+            local_ids = torch.tensor([[2, 4], [1, 0]], dtype=torch.int32)
+            h_out, w_out, ids_out, scale_out = layer.prepare_pcp_pre_routed(hidden_2, local_w, local_ids, pad_size=0)
+            self.assertEqual(pcp_group.all_gather.call_count, 3)
+            self.assertIsNone(scale_out)
+            self.assertEqual(h_out.dtype, torch.bfloat16)
+            self.assertEqual(w_out.dtype, torch.float32)
+            self.assertEqual(ids_out.dtype, torch.int32)
 
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_pcp_group")
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_dp_group")

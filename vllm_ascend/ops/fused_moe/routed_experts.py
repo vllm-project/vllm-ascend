@@ -514,18 +514,24 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
     def _select_experts(
         self,
-        hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
+        hidden_states: torch.Tensor | None,
+        router_logits: torch.Tensor | None,
         enable_force_load_balance: bool,
         input_ids: torch.Tensor | None = None,
+        *,
+        pre_routed: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self.router._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            input_ids=input_ids,
-        )
+        if pre_routed is not None:
+            topk_weights, topk_ids = pre_routed
+        else:
+            assert hidden_states is not None and router_logits is not None
+            topk_weights, topk_ids = self.router._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                input_ids=input_ids,
+            )
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:
             num_shared_experts = 0
@@ -564,6 +570,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         return topk_weights, topk_ids
 
+    def _can_pre_route_pcp(self, router: FusedMoERouter) -> bool:
+        """Return whether row-wise TopK routing can run locally before PCP all-gather."""
+        return (
+            self.moe_config.dp_size == 1
+            and _EXTRA_CTX.max_tokens_across_pcp > 0
+            and type(router) in (AscendFusedTopKRouter, AscendGroupedTopKRouter)
+            and router.eplb_state is None
+        )
+
     def forward_impl(
         self,
         *,
@@ -598,39 +613,74 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
-        prepare_quant_type = self.quant_type
-        if (
-            prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
-            and isinstance(moe_comm_method, AllGatherCommImpl)
+        router = self.router
+        if router is None:
+            raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
+        is_pcp_allgather = (
+            isinstance(moe_comm_method, AllGatherCommImpl)
             and self.moe_config.pcp_size > 1
             and not self.moe_config.is_sequence_parallel
+        )
+        prepare_quant_type = self.quant_type
+        if (
+            is_pcp_allgather
+            and prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP, QuantType.W4A8MXFP)
             and (
                 self.apply_router_weight_on_input
+                or lora_context is not None
                 # Subclasses can override expert selection and read activation values.
-                or type(self.router) not in (AscendFusedTopKRouter, AscendGroupedTopKRouter)
+                or type(router) not in (AscendFusedTopKRouter, AscendGroupedTopKRouter)
             )
         ):
             prepare_quant_type = QuantType.NONE
-        prepare_output = moe_comm_method.prepare(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            # The SP model wrapper already shards and gathers the MoE sequence.
-            replace_allreduce=self.moe_config.is_sequence_parallel,
-            quant_type=prepare_quant_type,
-        )
-        hidden_states = prepare_output.hidden_states
-        router_logits = prepare_output.router_logits
-        mc2_mask = prepare_output.mc2_mask
-        padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
-        pertoken_scale = prepare_output.pertoken_scale
-        if self.router is None:
-            raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
+        if is_pcp_allgather and self._can_pre_route_pcp(router):
+            assert isinstance(router, AscendGroupedTopKRouter)
+            pad_size = max(0, _EXTRA_CTX.max_tokens_across_pcp - num_source_tokens)
+            local_weights, local_ids = router.route_local(
+                hidden_states,
+                router_logits,
+                pad_size=pad_size,
+                input_ids=input_ids,
+            )
+            prepare_finalize = moe_comm_method.prepare_finalize
+            assert isinstance(prepare_finalize, PrepareAndFinalizeWithAllGather)
+            hidden_states, topk_weights, topk_ids, pertoken_scale = prepare_finalize.prepare_pcp_pre_routed(
+                hidden_states=hidden_states,
+                topk_weights=local_weights,
+                topk_ids=local_ids,
+                quant_type=prepare_quant_type,
+                pad_size=pad_size,
+            )
+            mc2_mask = None
+            padded_hidden_states_shape = None
+            # Match BaseRouter._select_experts by capturing gathered logical IDs
+            # before AscendRoutedExperts post-processing overrides them.
+            if router.capture_fn is not None:
+                router.capture_fn(topk_ids)
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=None,
+                router_logits=None,
+                enable_force_load_balance=enable_force_load_balance,
+                pre_routed=(topk_weights, topk_ids),
+            )
+        else:
+            prepare_output = moe_comm_method.prepare(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                # The SP model wrapper already shards and gathers the MoE sequence.
+                replace_allreduce=self.moe_config.is_sequence_parallel,
+                quant_type=prepare_quant_type,
+            )
+            hidden_states = prepare_output.hidden_states
+            mc2_mask = prepare_output.mc2_mask
+            padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
+            pertoken_scale = prepare_output.pertoken_scale
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states,
+                router_logits=prepare_output.router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
@@ -646,7 +696,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
 
-        eplb_state = self.router.eplb_state
+        eplb_state = router.eplb_state
         if eplb_state is not None:
             # eplb_state imports vllm_ascend.ops.fused_moe at module scope, so a
             # top-level import here would close an import cycle.

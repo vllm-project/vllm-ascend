@@ -76,6 +76,19 @@ class AscendGroupedTopKRouter(BaseRouter):
 
         return topk_weights
 
+    def route_local(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        *,
+        pad_size: int,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Route one local PCP shard and return logical expert IDs."""
+        if pad_size > 0:
+            router_logits = F.pad(router_logits, (0, 0, 0, pad_size))
+        return self._compute_routing(hidden_states, router_logits, None, input_ids=input_ids)
+
     def _compute_routing(
         self,
         hidden_states: torch.Tensor,

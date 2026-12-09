@@ -1,14 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import vllm_ascend.ops.fused_moe.routed_experts as routed_experts_module
+from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
+from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, FusedExpertsResult
+from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class _FakeNpuTensor:
@@ -297,3 +307,227 @@ def test_ascend_expert_map_uses_upstream_placement():
     object.__setattr__(routed_experts, "_expert_map", upstream_map)
 
     assert routed_experts.ascend_expert_map is upstream_map
+
+
+class _CustomTopKRouter(AscendFusedTopKRouter):
+    pass
+
+
+@contextmanager
+def _pcp_routed_experts(router: AscendGroupedTopKRouter | None, **cfg: Any):
+    moe_config = SimpleNamespace(
+        dp_size=cfg.get("dp", 1), pcp_size=2, ep_size=2, num_experts=8, is_sequence_parallel=False
+    )
+    applied: dict[str, torch.Tensor] = {}
+
+    def _apply(*, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, **_kw) -> FusedExpertsResult:
+        applied.update(topk_weights=topk_weights, topk_ids=topk_ids)
+        return FusedExpertsResult(routed_out=torch.zeros_like(x))
+
+    experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    q_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=cfg.get("quant", QuantType.NONE)), apply=_apply)
+    experts.moe_config = moe_config
+    # Bypass nn.Module.__setattr__ because AscendRoutedExperts.__init__ is skipped.
+    object.__setattr__(experts, "router", router)
+    experts.quant_method = q_method
+    experts.enable_npugraph_ex_static_kernel = False
+    experts.return_with_event = False
+    experts.apply_router_weight_on_input = cfg.get("weight_on_input", False)
+    experts._ascend_moe_lora_context = cfg.get("lora")
+    experts.global_redundant_expert_num = 0
+    experts.n_shared_experts = cfg.get("shared", 0)
+    experts.mix_placement = cfg.get("mix", False)
+
+    comm = AllGatherCommImpl.__new__(AllGatherCommImpl)
+    comm.moe_config = moe_config
+    comm.prepare_finalize = PrepareAndFinalizeWithAllGather.__new__(PrepareAndFinalizeWithAllGather)
+    max_tokens = cfg.get("max_tokens", 2)
+    extra_ctx = SimpleNamespace(
+        in_profile_run=cfg.get("profile", False),
+        max_tokens_across_pcp=max_tokens,
+        moe_comm_type=MoECommType.ALLGATHER,
+        moe_comm_method=comm,
+    )
+
+    def _prepare(*, hidden_states: torch.Tensor, router_logits: torch.Tensor, **_kw: object) -> MoEPrepareOutput:
+        if cfg.get("passthrough"):
+            return MoEPrepareOutput(hidden_states, router_logits, None, None, None)
+        rows = 2 * max(max_tokens, hidden_states.shape[0])
+        h_out = torch.ones((rows, hidden_states.shape[1]), dtype=hidden_states.dtype)
+        return MoEPrepareOutput(h_out, torch.cat((router_logits, router_logits), dim=0), None, None, None)
+
+    def _prepare_pcp_pre_routed(
+        *,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        **_kw: object,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        rows = 2 * max(max_tokens, hidden_states.shape[0])
+        h_out = torch.ones((rows, hidden_states.shape[1]), dtype=hidden_states.dtype)
+        return (
+            h_out,
+            torch.cat((topk_weights, topk_weights), dim=0),
+            torch.cat((topk_ids, topk_ids), dim=0),
+            None,
+        )
+
+    m = routed_experts_module
+    with ExitStack() as stack:
+        for attr, rv in (
+            ("get_forward_context", SimpleNamespace(all_moe_layers=[])),
+            ("get_moe_comm_method", comm),
+            ("get_ascend_config", SimpleNamespace(enable_force_eplb=cfg.get("force_eplb", False))),
+            ("get_moe_num_logical_experts", 8),
+            ("use_allgather_eplb", False),
+            ("sync_lora_context", None),
+        ):
+            stack.enter_context(patch.object(m, attr, return_value=rv))
+        stack.enter_context(patch.object(m, "_EXTRA_CTX", extra_ctx))
+        stack.enter_context(patch.object(comm, "finalize", side_effect=lambda hidden_states, **_kw: hidden_states))
+        force_eplb = stack.enter_context(patch.object(m, "get_force_eplb_topk", return_value=cfg.get("forced_ids")))
+        prepare_mock = stack.enter_context(patch.object(comm, "prepare", side_effect=_prepare))
+        pre_routed_mock = stack.enter_context(
+            patch.object(comm.prepare_finalize, "prepare_pcp_pre_routed", side_effect=_prepare_pcp_pre_routed)
+        )
+        yield experts, prepare_mock, pre_routed_mock, force_eplb, applied
+
+
+@pytest.mark.parametrize(
+    "kind,num_local,max_tokens,w_dtype,id_dtype,hook",
+    [
+        pytest.param("tid2eid", 2, 4, torch.float32, torch.int32, "mix", id="fused-padded-tid2eid-mix"),
+        pytest.param("bias_vl", 0, 3, torch.float32, torch.int32, "eplb", id="fused-empty-bias-vl-eplb"),
+        pytest.param("grouped", 2, 3, torch.bfloat16, torch.int64, "balance", id="grouped-bf16-i64-balance"),
+    ],
+)
+def test_pcp_pre_route_local_topk_and_postprocess(
+    kind: str, num_local: int, max_tokens: int, w_dtype: torch.dtype, id_dtype: torch.dtype, hook: str
+):
+    router: AscendGroupedTopKRouter = (
+        AscendGroupedTopKRouter(top_k=2, global_num_experts=8, num_expert_group=None, topk_group=None)
+        if kind == "grouped"
+        else AscendFusedTopKRouter(
+            top_k=2,
+            global_num_experts=8,
+            tid2eid=torch.zeros(16, 2, dtype=torch.int32) if kind == "tid2eid" else None,
+            bias_vl=torch.ones(8) if kind == "bias_vl" else None,
+        )
+    )
+    captured_ids: list[torch.Tensor] = []
+    if hook != "eplb":
+        router.set_capture_fn(lambda ids: captured_ids.append(ids.clone()))
+    input_ids = torch.arange(1, num_local + 1, dtype=torch.int32) if kind != "grouped" else None
+    local_w = torch.linspace(0.25, 0.75, max_tokens * 2, dtype=w_dtype).reshape(max_tokens, 2)
+    local_ids = torch.arange(max_tokens * 2, dtype=id_dtype).reshape(max_tokens, 2) % 8
+    forced_ids = torch.full((2 * max_tokens, 2), 7, dtype=id_dtype)
+    exp_w, exp_ids = torch.cat((local_w, local_w), dim=0), torch.cat((local_ids, local_ids), dim=0)
+    cfg = dict(
+        max_tokens=max_tokens,
+        quant=QuantType.W4A8MXFP if kind == "grouped" else QuantType.NONE,
+        profile=hook == "balance",
+        force_eplb=hook == "eplb",
+        shared=2 if hook == "mix" else None,
+        mix=hook == "mix",
+        forced_ids=forced_ids,
+    )
+    with (
+        _pcp_routed_experts(router, **cfg) as (experts, prepare_mock, pre_routed_mock, force_eplb, applied),
+        patch.object(router, "_compute_routing", return_value=(local_w, local_ids)) as compute_routing,
+        patch.object(router, "_select_experts") as router_select,
+    ):
+        experts.forward_impl(
+            hidden_states=torch.ones((num_local, 16), dtype=torch.bfloat16),
+            router_logits=torch.zeros((num_local, 8)),
+            input_ids=input_ids,
+        )
+    router_select.assert_not_called()
+    prepare_mock.assert_not_called()
+    pre_routed_mock.assert_called_once()
+    assert compute_routing.call_args.args[1].shape == (max_tokens, 8)
+    if kind != "grouped":
+        assert input_ids is not None and compute_routing.call_args.kwargs["prepare_input_ids"] is False
+        exp_in = torch.nn.functional.pad(input_ids, (0, max_tokens - num_local))
+        assert torch.equal(compute_routing.call_args.kwargs["input_ids"], exp_in)
+    assert pre_routed_mock.call_args.kwargs["topk_weights"] is local_w
+    assert pre_routed_mock.call_args.kwargs["topk_ids"] is local_ids
+    assert pre_routed_mock.call_args.kwargs["quant_type"] == cfg["quant"]
+    assert pre_routed_mock.call_args.kwargs["pad_size"] == max_tokens - num_local
+    assert applied["topk_weights"].dtype == w_dtype and applied["topk_ids"].dtype == id_dtype
+    if hook == "mix":
+        assert torch.equal(captured_ids[0], exp_ids) and torch.equal(applied["topk_weights"][:, :2], exp_w)
+        assert torch.equal(applied["topk_ids"][:, 2:], torch.tensor([[8, 9]] * (2 * max_tokens), dtype=id_dtype))
+    elif hook == "eplb":
+        force_eplb.assert_called_once()
+        assert torch.equal(force_eplb.call_args.args[0], exp_ids) and torch.equal(applied["topk_ids"], forced_ids)
+    else:
+        assert torch.equal(captured_ids[0], exp_ids) and torch.equal(applied["topk_weights"], exp_w)
+        assert applied["topk_ids"].shape == (2 * max_tokens, 2)
+
+
+@pytest.mark.parametrize(
+    "cfg,router_case",
+    [
+        pytest.param({"dp": 2}, "grouped", id="dp-gt-1"),
+        pytest.param({"max_tokens": 0}, "grouped", id="max-tokens-zero"),
+        pytest.param({}, "eplb", id="eplb-enabled"),
+        pytest.param({}, "subclass", id="router-subclass"),
+    ],
+)
+def test_pcp_pre_route_guard_fallbacks(cfg: dict[str, Any], router_case: str):
+    from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
+
+    eplb = AscendEplbLayerState() if router_case == "eplb" else None
+    router: AscendGroupedTopKRouter = (
+        _CustomTopKRouter(top_k=2, global_num_experts=8)
+        if router_case == "subclass"
+        else AscendGroupedTopKRouter(
+            top_k=2, global_num_experts=8, num_expert_group=None, topk_group=None, eplb_state=eplb
+        )
+    )
+    hidden, logits = torch.ones((2, 16)), torch.zeros((2, 8))
+    fallback = (torch.ones((2, 2)), torch.zeros((2, 2), dtype=torch.int32))
+    with (
+        _pcp_routed_experts(router, passthrough=True, **cfg) as (experts, prepare_mock, pre_routed_mock, _, _),
+        patch.object(router, "_select_experts", return_value=fallback) as router_select,
+        ExitStack() as stack,
+    ):
+        if eplb is not None:
+            stack.enter_context(patch.object(eplb, "record_load"))
+        assert not experts._can_pre_route_pcp(router)
+        experts.forward_impl(hidden_states=hidden, router_logits=logits)
+    pre_routed_mock.assert_not_called()
+    assert prepare_mock.call_args.kwargs["router_logits"] is logits
+    router_select.assert_called_once()
+
+
+def test_forward_impl_requires_router():
+    with (
+        _pcp_routed_experts(None) as (experts, prepare_mock, pre_routed_mock, _, _),
+        pytest.raises(RuntimeError, match="requires a router"),
+    ):
+        experts.forward_impl(hidden_states=torch.ones((2, 16)), router_logits=torch.zeros((2, 8)))
+    prepare_mock.assert_not_called()
+    pre_routed_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "router_cls,cfg,expected",
+    [
+        pytest.param(AscendFusedTopKRouter, {}, QuantType.W4A8MXFP, id="eligible"),
+        pytest.param(AscendFusedTopKRouter, {"weight_on_input": True}, QuantType.NONE, id="weight-on-input"),
+        pytest.param(AscendFusedTopKRouter, {"lora": object()}, QuantType.NONE, id="lora-active"),
+        pytest.param(_CustomTopKRouter, {}, QuantType.NONE, id="router-subclass"),
+    ],
+)
+def test_pcp_w4a8mxfp_prepare_quant_type_guards(
+    router_cls: type[AscendFusedTopKRouter], cfg: dict[str, Any], expected: QuantType
+):
+    router = router_cls(top_k=2, global_num_experts=8)
+    fallback = (torch.ones((2, 2)), torch.zeros((2, 2), dtype=torch.int32))
+    with (
+        _pcp_routed_experts(router, max_tokens=0, quant=QuantType.W4A8MXFP, passthrough=True, **cfg) as ctx,
+        patch.object(router, "_select_experts", return_value=fallback),
+    ):
+        ctx[0].forward_impl(hidden_states=torch.ones((2, 64), dtype=torch.bfloat16), router_logits=torch.zeros((2, 8)))
+    assert ctx[1].call_args.kwargs["quant_type"] == expected
