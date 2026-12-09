@@ -601,8 +601,9 @@ job budget:
   minutes (20h). The extra headroom covers checkout, LWS creation, NPU queue
   wait, log collection and artifact upload, so the job is not cancelled before
   its logs are uploaded.
-- PR-triggered runs keep the shorter test window (240 minutes, or 1440 minutes
-  when AOP is enabled) and get 120 minutes of job headroom on top.
+- PR-triggered runs ignore these inputs and use a fixed budget: a 240-minute test
+  window (1440 minutes when AOP is enabled) inside a 360-minute job (1560 minutes
+  with AOP), which leaves 120 minutes of headroom.
 
 ## Troubleshooting
 
@@ -611,7 +612,7 @@ job budget:
 - For most issues, the stdout pop-up logs from GitHub Actions are sufficient (this log always represents the logs from the first node).
 - If the logs from a first node are no longer sufficient to provide effective logging information, see the summary of your jobs to download log archive for the corresponding test, which includes the framework-side logs and plog information for each node, structured as follows:
 
-  ```shell
+  ```text
   .
   ├── node0
   │   ├── root

@@ -13,10 +13,9 @@ uploaded to OBS; offline CPU jobs can parse them and publish per-rank results.
 A GitHub Artifact contains manifests, confirmed download links, and a download
 script.
 
-This page describes the PR comment interface. Profiling is supported by the
-`/nightly` command for YAML-driven AISBench performance benchmarks; it does not
-add capture to arbitrary pytest tests or accuracy benchmarks. `/weekly --profile`
-is not supported.
+Profiling is supported only by the `/nightly` command, for YAML-driven AISBench
+performance benchmarks. It does not capture arbitrary pytest tests or accuracy
+benchmarks, and `/weekly --profile` is not supported.
 
 ## Important Notes
 

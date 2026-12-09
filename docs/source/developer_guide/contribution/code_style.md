@@ -16,7 +16,7 @@ These rules are specific to this repository and are the ones new contributors hi
 - Log with `from vllm.logger import logger`. `init_logger(__name__)` is forbidden in `vllm_ascend/` modules because their log records are silently dropped: vLLM registers a log handler only for the `vllm` namespace.
 - Never combine context managers with `and` or `or` in a `with` statement. Only one of them is entered, which is almost always a bug. Nest the statements instead.
 - A function longer than 100 lines needs a docstring or a comment that explains it. Splitting the function is usually the better fix.
-- Every directory that contains Python modules has an `__init__.py`.
+- Every directory with Python files under `vllm_ascend/` has an `__init__.py`.
 - File names contain no spaces.
 - Markdown files follow the repository's `.markdownlint.yaml`, and GitHub Actions workflow files are linted with `actionlint` and `shellcheck`.
 

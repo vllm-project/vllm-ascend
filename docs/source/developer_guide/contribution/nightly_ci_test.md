@@ -286,8 +286,8 @@ The workflow will:
 - For a PR-triggered run, the matrix is loaded from your PR's
    `nightly_config.yaml`, not main. If a name isn't in your PR's file, it won't
   be recognized and the dispatch will be skipped.
-- Check the `parse-trigger` job output in GitHub Actions for the resolved
-  `filter` value.
+- In the dispatched `Nightly-*` run, check the `parse-trigger` job output for the
+  resolved `filter` value.
 
 **The workflow ran with the scheduled image, not my PR code.**
 

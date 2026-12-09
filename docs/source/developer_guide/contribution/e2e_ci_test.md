@@ -5,7 +5,7 @@ comment command, without running the PR-selected test suite.
 
 ## When to use /e2e
 
-The `E2E` workflow ([`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) runs a PR-selected set of tests when a PR has one of the `ready-precise`, `ready-a5`, or `main2main` labels. `main2main` runs the full suite twice, once against the verified vLLM main commit and once against the matched vLLM release tag, which is expensive in CI resources and time. On release branches (`releases/v*`) the workflow tests only the matched vLLM release tag, because those branches are matched to a released upstream version.
+The `E2E` workflow ([`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) runs a PR-selected set of tests when a PR has the `ready-precise` or `main2main` label. `main2main` runs the full suite twice, once against the verified vLLM main commit and once against the matched vLLM release tag, which is expensive in CI resources and time. On release branches (`releases/v*`) the workflow tests only the matched vLLM release tag, because those branches are matched to a released upstream version.
 
 That full-suite cost is why the per-test trigger exists: authorized users can
 trigger only the specific test files they care about by posting a `/e2e` comment
@@ -61,7 +61,7 @@ tests/e2e/pull_request/
 ├── one_card/          # Single card tests
 ├── two_card/          # Two card tests
 ├── four_card/         # Four card tests
-└── eight_card/        # Placeholder: currently holds no test files
+└── eight_card/        # No routing rule. Do not add tests here.
 ```
 
 310P tests use a subdirectory whose name contains `_310p` under the corresponding card directory:
@@ -89,8 +89,9 @@ mapping. The canonical routing table lives in
 **Tests ran on the wrong hardware.**
 
 - Check that the path includes the expected directory segment (`one_card`, `two_card`,
-  `four_card`, or `_310p`). Paths that do not match any routing pattern fall back to
-  the one_card runner; see the routing table in
+  `four_card`, or `_310p`). A path that matches no routing rule, for example one under
+  `eight_card/`, is skipped with a warning in the job log. If nothing is left, the run
+  fails with `No valid test paths matched`. See the routing table in
   [Which runner a test runs on](./ci.md#which-runner-a-test-runs-on).
 
 **The `parse-comment` job skipped with a permission error.**

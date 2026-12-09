@@ -30,8 +30,8 @@ Which tests run is decided by the labels and by the changed paths.
 | Label or change | Selection |
 | --- | --- |
 | `main2main` | The full suite, once against the verified vLLM main commit and once against the matched release tag. |
-| A change to the test selection or execution pipeline logic, for example `select_tests.py` | The full suite, whether or not a label is set. A change to the pipeline makes the recommendation unreliable. |
-| `ready-precise`, or no label | The tests that cover the changed lines. |
+| A change to the test selection or execution pipeline logic, for example `select_tests.py` | The full suite is selected, whether or not a label is set, because a change to the pipeline makes the recommendation unreliable. The E2E tests still wait for a label. |
+| `ready-precise`, or no label | The tests that cover the changed lines, and every test file the pull request adds or changes. |
 | `ready-a5` | The curated A5 tests in addition. On its own it does not start the recommended E2E suite. |
 
 Only users with triage permission or above can add a label. The PR author cannot.
@@ -56,7 +56,7 @@ With `ready-precise` or no label, CI selects tests in two steps:
 
 The selected unit tests run in `cpu-ut`. The selected E2E tests run only when a label asks for them.
 
-Because selection depends on the coverage mapping, a new test is not recommended until the mapping knows it. Registering the test as described in [Add a test to the PR suite](./testing.md#add-a-test-to-the-pr-suite) keeps it reachable.
+Test files that the pull request adds or changes are always selected, even before any coverage mapping exists for them. The mapping matters for later pull requests: a test is recommended for a change when an earlier run has recorded that the test covers those lines.
 
 ## Which runner a test runs on
 
@@ -64,11 +64,10 @@ The rules live in the `runner_mapping` section of [`test_config.yaml`](https://g
 
 1. The most specific pattern wins. Patterns are sorted longest first.
 2. A few individual files are pinned to a partition by a pattern of their own, for example A5-only tests to the `a5-4` partition.
-3. The directory decides the default partition:
+3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `cpu-ut` job on a CPU runner.
 
 | Test path | Partition | Hardware |
 | --- | --- | --- |
-| `tests/ut/` | `cpu-0` | CPU |
 | `tests/e2e/pull_request/one_card/` | `a2-1` | A2, one card |
 | `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
 | `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
@@ -84,7 +83,7 @@ The rules live in the `runner_mapping` section of [`test_config.yaml`](https://g
 
 The `partition` section of the same file maps each partition to the exact runner label and says how many balanced groups it is split into.
 
-`tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. Do not place a test there.
+`tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 
 To see where a test is routed without opening a pull request:
 
@@ -96,7 +95,7 @@ python3 .github/workflows/scripts/select_tests.py \
 ## Reading the results
 
 - **Checks tab.** Each job of the workflow is a check. `ci-gate` is the one that decides whether the pull request can merge.
-- **Gate comment.** When `ci-gate` fails, a bot posts one comment that starts with `ci-gate failed` and lists every reason: a failed job, a missing test label, or files that wait for an owner approval. The comment is updated in place after each new run. When the gate passes, it is marked as resolved and kept for the history. Read this comment first.
+- **Gate comment.** When `ci-gate` fails, a bot posts one comment headed `ci-gate failed`. It lists every reason: a failed job, a missing test label, or files that wait for an owner approval. The comment is updated in place after each new run. When the gate passes, it is marked as resolved and kept for the history. A pull request that passed on its first run has no such comment. Read this comment first.
 - **Coverage comment.** After the tests, a bot posts the lines of your change that the tests did not cover.
 - **Job logs.** Open the failed job in the Checks tab for the log of the failing step.
 
@@ -108,7 +107,7 @@ python3 .github/workflows/scripts/select_tests.py \
 
 **An E2E test failed.**
 
-- Look at the failed step of the test in the job log. Each test is a step.
+- Look at the log group of the failed test in the job log. Each test has its own group.
 - A test that fails on the main branch fails on your pull request for the same reason. Check the recent nightly runs before you debug your change.
 - Some tests fail intermittently. The sleep-wake tests ([#19063](https://github.com/vllm-project/vllm/issues/19063), [#19686](https://github.com/vllm-project/vllm/issues/19686)) and `test_d3` ([#21410](https://github.com/vllm-project/vllm/issues/21410)) are known to be flaky. Comment `/rerun` to run only the failed jobs again.
 - When several pull requests fail in the same shared test, first suspect a recent change on the main branch that the test was rebased on.

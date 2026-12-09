@@ -20,8 +20,8 @@ everything the PR description must state — is in the
     [What your PR must include](operator_quality_bar.md#what-your-pr-must-include).
 - [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`.
 - [ ] Markdown operator document: `vllm_ascend/ops/tilelang/docs/<operator>.md`, covering functionality, algorithm, parameters, constraints, origin and test entry points per `vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`.
-- [ ] Single-card NPU operator tests: `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend the operator's existing test file for additional cases. Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture so pytest can collect the module when the package is unavailable.
-- [ ] CPU unit tests, when applicable: `tests/ut/model_executor/warmup/` for warmup and wrapper logic, named after the component they exercise; unit tests mirror the source path under `tests/ut/` (see [Testing](testing.md)).
+- [ ] Single-card NPU operator tests: `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend the operator's existing test file for additional cases. The directory is reserved for these tests: no scheduled job collects it yet. Register it as an A5-only target in `nightly_config.yaml` when the first operator test is added. Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture so pytest can collect the module when the package is unavailable.
+- [ ] CPU unit tests, when applicable: `tests/ut/model_executor/warmup/` for warmup and wrapper logic, named after the component they exercise; unit tests mirror the source path under `tests/ut/` (see [Write and run tests](testing.md)).
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
 ## CustomOp and `torch.compile` registration
@@ -124,7 +124,7 @@ Allocate persistent workspaces through `current_workspace_manager()` before memo
 
 ## Dependencies
 
-Use the pinned TileLang and TVM FFI wheels from `Dockerfile.a5`, `Dockerfile.a5.openEuler`, and the selected-test workflow; versions are listed in [Dependency Version Management](dependency_version_management.md). TileLang bundles TVM; do not install a separate `apache-tvm` package.
+Use the pinned TileLang and TVM FFI wheels from `Dockerfile.a5`, `Dockerfile.a5.openEuler`, and the selected-test workflow; the pins are listed in [Dependency version management](dependency_version_management.md). TileLang bundles TVM; do not install a separate `apache-tvm` package.
 
 Keep the CANN environment, BiSheng compiler, CCE-capable linker, headers and runtime libraries available for worker-side JIT compilation. SHMEM communication support is tracked separately in the RFC.
 
