@@ -58,7 +58,8 @@ def _wy_build_A_and_R(
     value_dim = v.shape[-1]
     num_chunks = padded_tokens // chunk_size
 
-    key = chunk_mod._expand_qk_to_v_heads(k, num_v_heads).transpose(1, 2).contiguous().to(torch.float32)
+    group_size = chunk_mod._head_group_size(k.shape[2], num_v_heads)
+    key = chunk_mod._expand_qk_to_v_heads(k, group_size).transpose(1, 2).contiguous().to(torch.float32)
     value = v.transpose(1, 2).contiguous().to(torch.float32)
     g_t = g.transpose(1, 2).contiguous().to(torch.float32)
     beta_t = beta.transpose(1, 2).contiguous().to(torch.float32)
@@ -153,13 +154,13 @@ def _make_inputs(batch=1, tokens=128, q_heads=2, v_heads=4, k_dim=64, v_dim=64, 
     return q, k, v, g, beta
 
 
-def _torch_wy_reference_cpu(q, k, v, g, beta, chunk_size):
+def _torch_wy_reference_cpu(q, k, v, g, beta, chunk_size, *, group_size=None):
     inputs_cpu = tuple(tensor.cpu() for tensor in (q, k, v, g, beta))
-    return chunk_mod._compute_kernel_inputs_from_torch_wy(*inputs_cpu, chunk_size)
+    return chunk_mod._compute_kernel_inputs_from_torch_wy(*inputs_cpu, chunk_size, group_size=group_size)
 
 
-def _torch_wy_reference_for_npu_pipeline(q, k, v, g, beta, chunk_size):
-    reference = _torch_wy_reference_cpu(q, k, v, g, beta, chunk_size)
+def _torch_wy_reference_for_npu_pipeline(q, k, v, g, beta, chunk_size, *, group_size):
+    reference = _torch_wy_reference_cpu(q, k, v, g, beta, chunk_size, group_size=group_size)
     return tuple(tensor.to(q.device) for tensor in reference)
 
 
@@ -198,13 +199,17 @@ def _run_cgdr_310(
     )
 
 
-def test_compute_wy_matches_torch_reference_grouped_heads():
+@pytest.mark.parametrize("strided", [False, True])
+def test_compute_wy_matches_torch_reference_grouped_heads(strided):
     enable_custom_op()
     q, k, v, g, beta = _make_inputs(q_heads=2, v_heads=4)
+    if strided:
+        q, k, v, g, beta = (tensor.repeat_interleave(2, dim=1)[:, 1::2] for tensor in (q, k, v, g, beta))
+        assert all(not tensor.is_contiguous() for tensor in (q, k, v, g, beta))
     assert chunk_mod._can_use_npu_compute_wy(q, v)
 
     ref = _torch_wy_reference_cpu(q, k, v, g, beta, CHUNK_SIZE)
-    out = torch.ops._C_ascend.chunk_gated_delta_rule_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
+    out = chunk_mod._compute_kernel_inputs_from_npu_wy(q, k, v, g, beta, CHUNK_SIZE)
     _assert_compute_wy_close(out, ref)
 
 
@@ -331,7 +336,7 @@ def test_compute_wy_qwen35_2b_l2norm_matches_torch():
     q, k, v, g, beta, _ = _colleague_precision_inputs()
     q = l2norm_310p(q)
     k = l2norm_310p(k)
-    q_pad, k_pad, v_pad, g_pad, beta_pad, _, _ = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
+    q_pad, k_pad, v_pad, g_pad, beta_pad = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
     assert chunk_mod._can_use_npu_compute_wy(q_pad, v_pad)
 
     inputs_cpu = tuple(tensor.cpu() for tensor in (q_pad, k_pad, v_pad, g_pad, beta_pad))
@@ -367,7 +372,7 @@ def test_compute_wy_correlated_qk_uses_stable_fp32_path():
 
     q = l2norm_310p(q)
     k = l2norm_310p(k)
-    q, k, v, g, beta, _, _ = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
+    q, k, v, g, beta = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
     inputs_cpu = tuple(tensor.cpu() for tensor in (q, k, v, g, beta))
     a_mat, _, _, _ = _wy_build_A_and_R(*inputs_cpu[1:], CHUNK_SIZE)
     max_row_sum = a_mat.abs().sum(dim=-1).amax().item()
@@ -437,7 +442,7 @@ def test_cgdr_310_colleague_shape_npu_wy_vs_torch_wy(monkeypatch):
     q, k, v, g, beta, initial_state = _colleague_precision_inputs(dim=128)
 
     # After pad_bthd, T becomes 128 and NPU compute_wy must be eligible.
-    q_pad, k_pad, v_pad, g_pad, beta_pad, _, _ = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
+    q_pad, k_pad, v_pad, g_pad, beta_pad = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
     assert q_pad.shape[1] == 128
     assert chunk_mod._can_use_npu_compute_wy(q_pad, v_pad)
 
@@ -477,7 +482,7 @@ def test_cgdr_310_colleague_shape_vs_pytorch_reference():
     """
     enable_custom_op()
     q, k, v, g, beta, initial_state = _colleague_precision_inputs(dim=128)
-    q_pad, k_pad, v_pad, g_pad, beta_pad, _, _ = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
+    q_pad, k_pad, v_pad, g_pad, beta_pad = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
     assert chunk_mod._can_use_npu_compute_wy(q_pad, v_pad)
 
     q_cpu, k_cpu, v_cpu, g_cpu, beta_cpu, initial_state_cpu = (

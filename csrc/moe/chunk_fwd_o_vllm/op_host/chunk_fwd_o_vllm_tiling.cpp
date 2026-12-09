@@ -111,9 +111,8 @@ ge::graphStatus Tiling4ChunkFwdOVllm(gert::TilingContext *context)
             chunkSize * kHeadDim * 2 > kQKSlotBytes) {
             return ge::GRAPH_FAILED;
         }
-        const int64_t kAligned = (kHeadDim + 15) / 16 * 16;
         int64_t bound = kVSlotBytes / (chunkSize * 2);
-        const int64_t hBound = kHSlotBytes / (kAligned * 2);
+        const int64_t hBound = kHSlotBytes / (kHeadDim * 2);
         const int64_t workBound = kWorkTileBytes / (chunkSize * 4);
         const int64_t outBound = kOutputTileBytes / (chunkSize * 2);
         if (hBound < bound) bound = hBound;

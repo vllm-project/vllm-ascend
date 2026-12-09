@@ -4,7 +4,7 @@
  */
 
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-#include "arch20/compat_310p.h"
+#include "kernel_utils/arch20/compat_310p.h"
 #endif
 #include "arch20/compute_wy_kernel.h"
 

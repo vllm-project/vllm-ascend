@@ -1,4 +1,6 @@
 set(CURRENT_CMAKE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(COMMON_KERNEL_UTILS_DIR "${CMAKE_SOURCE_DIR}/moe/common")
+get_filename_component(COMMON_KERNEL_UTILS_DIR_ABS ${COMMON_KERNEL_UTILS_DIR} ABSOLUTE)
 
 add_op_to_compiled_list()
 
@@ -13,6 +15,7 @@ add_ops_compile_options(
     OPTIONS
         --cce-auto-sync=off
         -Wno-deprecated-declarations
+        -I${COMMON_KERNEL_UTILS_DIR_ABS}
 )
 
 if (NOT BUILD_OPS_RTY_KERNEL)

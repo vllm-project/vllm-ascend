@@ -4,7 +4,12 @@ import pytest
 import torch
 import torch_npu
 
-from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import chunk_gated_delta_rule_pytorch
+from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import (
+    CHUNK_SIZE,
+    _pad_varlen_to_chunk,
+    _unpad_chunk_output,
+    chunk_gated_delta_rule_pytorch,
+)
 
 
 def _cpu_rms_norm(x, weight, eps):
@@ -24,11 +29,11 @@ def _mock_npu_rms_norm():
         yield
 
 
-def test_chunk_gated_delta_rule_310_output_shape_and_dtype():
+@pytest.mark.parametrize("total_tokens", [7, 64])
+def test_chunk_gated_delta_rule_310_output_shape_and_dtype(total_tokens):
     torch.manual_seed(0)
 
     bsz = 2
-    total_tokens = 7
     num_qk_heads = 2
     num_v_heads = 4
     kdim = 16
@@ -145,3 +150,21 @@ def test_chunk_gated_delta_rule_310_varlen_tnd_path():
     assert final_state_tnd is not None
     assert final_state_bthd is not None
     torch.testing.assert_close(final_state_tnd, final_state_bthd, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("column_offsets", [False, True])
+def test_packed_padding_and_chunk_indices_share_sequence_offsets(column_offsets):
+    tokens = torch.arange(129).reshape(1, 129, 1, 1)
+    gates = tokens[..., 0]
+    cu_seqlens = torch.tensor([0, 1, 1, 66, 129])
+    if column_offsets:
+        cu_seqlens = cu_seqlens.unsqueeze(-1)
+
+    _, _, padded, _, _, ranges, padded_cu, chunk_indices = _pad_varlen_to_chunk(
+        tokens, tokens, tokens, gates, gates, cu_seqlens, CHUNK_SIZE
+    )
+
+    assert padded_cu == [0, 64, 64, 192, 256]
+    assert chunk_indices == [0, 0, 1, 0, 1, 1, 2, 0]
+    torch.testing.assert_close(_unpad_chunk_output(padded, ranges, 129, False), tokens)
+    torch.testing.assert_close(_unpad_chunk_output(padded, ranges, 129, True), tokens[0])

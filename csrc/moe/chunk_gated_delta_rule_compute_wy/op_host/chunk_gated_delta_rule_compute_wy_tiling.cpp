@@ -68,7 +68,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleComputeWy(gert::TilingContext *context
     }
     const int64_t chunkSize = *chunkSizePtr;
 
-    if (chunkSize <= 0 || t <= 0 || hk <= 0 || hv <= 0 || kdim <= 0 || vdim <= 0) {
+    if (t <= 0 || hk <= 0 || hv <= 0 || kdim <= 0 || vdim <= 0) {
         return ge::GRAPH_FAILED;
     }
     if (chunkSize != FIXED_CHUNK) {

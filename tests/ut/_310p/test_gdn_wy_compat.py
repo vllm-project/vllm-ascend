@@ -7,9 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-HEADER = (
-    Path(__file__).resolve().parents[3] / "csrc/moe/chunk_gated_delta_rule_compute_wy/op_kernel/arch20/compat_310p.h"
-)
+HEADER = Path(__file__).resolve().parents[3] / "csrc/moe/common/kernel_utils/arch20/compat_310p.h"
 
 
 class WYCompatibilityTests(unittest.TestCase):

@@ -303,7 +303,7 @@ def test_gdn_prefill_shape_dispatch(monkeypatch, key_dim, value_dim, layout, use
     if uses_torch:
         monkeypatch.setattr(gdn, "_compute_kernel_inputs_from_npu_wy", unexpected_native_wy)
     else:
-        monkeypatch.setattr(gdn, "chunk_gated_delta_rule_pytorch", unexpected_torch_gdn)
+        monkeypatch.setattr(gdn, "_chunk_gated_delta_rule_pytorch_prepared", unexpected_torch_gdn)
     output, final = gdn.chunk_gated_delta_rule_310(
         *npu_inputs,
         initial_state=state.npu(),
