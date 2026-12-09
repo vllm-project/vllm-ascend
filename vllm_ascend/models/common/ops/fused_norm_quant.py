@@ -169,7 +169,8 @@ def _rms_norm_dynamic_mx_quant(
 ) -> QuantizedActivation | None:
     scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
     if (
-        getattr(scheme, "group_size", None) != 32
+        scheme is None
+        or getattr(scheme, "group_size", None) != 32
         or hidden_states.dtype not in (torch.bfloat16, torch.float16)
         or weight.dtype not in (hidden_states.dtype, torch.float32)
         or getattr(scheme, "dynamic_mx_quant_scale_alg", None) not in (0, 1)
