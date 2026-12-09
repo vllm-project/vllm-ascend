@@ -57,6 +57,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
@@ -279,6 +280,13 @@ def _hif8_quantize(x: torch.Tensor, scale_reciprocal: torch.Tensor) -> torch.Ten
     # aclnnAscendQuantV3 requires the scale dtype to match x for HIFLOAT8
     # output (bf16 x + fp32 scale is rejected with EZ0021), so cast here.
     return torch_npu.npu_quantize(x.contiguous(), scale_reciprocal.to(x.dtype), None, torch_npu.hifloat8, -1, False)
+
+
+def _prepare_kimi_nope_cache_input(kv_no_split, kv_lora_rank, rope_head_dim):
+    """Pre-interleave the BF16 key so the A5 cache writer restores checkpoint order."""
+    latent, key = kv_no_split.split([kv_lora_rank, rope_head_dim], dim=-1)
+    key = key.unflatten(-1, (2, rope_head_dim // 2)).transpose(-1, -2).flatten(-2)
+    return torch.cat((latent, key), dim=-1)
 
 
 class SparseMLAMetadataState:
@@ -1539,6 +1547,17 @@ class AscendSFAImpl(MLAAttentionImpl):
                 tile_size=self.sfa_qsfa_tile_size,
                 use_rope=self.use_rope,
             )
+
+        if (
+            getattr(self, "is_kimi_k31", False)
+            and not self.use_rope
+            and kv_no_split.dtype == torch.bfloat16
+            and is_950()
+        ):
+            # The A5 native cache writer stores even channels before odd
+            # channels, including when cos=1 and sin=0. NoPE queries retain
+            # the checkpoint order, so undo that permutation at the input.
+            kv_no_split = _prepare_kimi_nope_cache_input(kv_no_split, self.kv_lora_rank, self.qk_rope_head_dim)
 
         torch_npu.npu_kv_rmsnorm_rope_cache(
             kv_no_split,
