@@ -20,6 +20,16 @@ GATE_BOUND = -5.0
 BLOCKS = 24
 
 
+def use_recurrent_verify(lengths, pages, heads):
+    """Route sparse small H6 batches using the host's existing workload metadata."""
+    if heads != 6 or len(lengths) > 9:
+        return False
+    # Invalid pages and empty windows do not contribute work to recurrent Verify.
+    # On A3 the native kernel's fixed overhead dominates at this measured cutoff.
+    valid_tokens = sum(length for length, page in zip(lengths, pages, strict=True) if page > 0)
+    return valid_tokens <= 11
+
+
 def native_launcher(library_path):
     library = ctypes.CDLL(str(library_path.resolve()))
     launch = library.launch_paged_raw_verify
@@ -77,11 +87,13 @@ def check_commit(records, state, a, bias, starts, pages, accepted):
     return checkpoint
 
 
-def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3):
+def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3, check_dispatch=False):
     if profile == "full":
         lengths = [WINDOW] * batch
     elif profile == "short":
         lengths = [2] * batch
+    elif profile == "single-token":
+        lengths = [1] * batch
     else:
         lengths = [i % (WINDOW + 1) for i in range(batch)]
     page_list = list(range(batch, 0, -1))
@@ -128,6 +140,7 @@ def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3):
         torch.testing.assert_close(state, saved_state, rtol=0, atol=0)
 
     invocations = [recurrent]
+    names = [name for name, _ in launchers]
     recurrent()
     for (_, launch), candidate in zip(launchers, candidates, strict=True):
         pointers = tuple(
@@ -138,6 +151,14 @@ def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3):
         invoke()
         check(candidate)
         invocations.append(invoke)
+    if check_dispatch:
+        use_recurrent = use_recurrent_verify(lengths, page_list, heads)
+        selected = 0 if use_recurrent else 1
+        backend = "recurrent" if use_recurrent else names[0]
+        selected_records = baseline if use_recurrent else candidates[0]
+        invocations.append(invocations[selected])
+        candidates.append(selected_records)
+        names.append(f"dispatch:{backend}")
     print(f"B{batch} H{heads} profile={profile} eager accuracy OK", flush=True)
     graphs = tuple(capture(invoke) for invoke in invocations)
     samples = [[] for _ in graphs]
@@ -146,7 +167,7 @@ def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3):
             index = (round_index + offset) % len(graphs)
             samples[index].append(time_graph(graphs[index], replays))
     a_us = mean(samples[0])
-    for ((name, _), candidate, b_samples) in zip(launchers, candidates, samples[1:], strict=True):
+    for name, candidate, b_samples in zip(names, candidates, samples[1:], strict=True):
         check(candidate)
         b_us = mean(b_samples)
         print(f"B{batch} H{heads} profile={profile} graph accuracy OK baseline_us={a_us:.3f} native_us={b_us:.3f} "
@@ -155,7 +176,7 @@ def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3):
         counts = [min(i, 2) if page > 0 else 0 for i, page in zip(lengths, page_list, strict=True)]
         accepted = torch.tensor(counts, device="npu", dtype=torch.int32)
         expected = check_commit(baseline, state, a, bias, starts, pages, accepted)
-        for (name, _), candidate in zip(launchers, candidates, strict=True):
+        for name, candidate in zip(names, candidates, strict=True):
             actual = check_commit(candidate, state, a, bias, starts, pages, accepted)
             torch.testing.assert_close(actual, expected, atol=0.00002, rtol=0.001)
             print(f"accepted-prefix Commit accuracy OK kernel={name}", flush=True)
@@ -168,6 +189,7 @@ if __name__ == "__main__":
     parser.add_argument("--heads", type=int, default=DEFAULT_HEADS)
     parser.add_argument("--ragged", action="store_true")
     parser.add_argument("--short-window-sweep", action="store_true")
+    parser.add_argument("--check-dispatch", action="store_true", help="Also time dispatch with the first native library.")
     parser.add_argument("--replays", type=int, default=12)
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
@@ -176,7 +198,9 @@ if __name__ == "__main__":
     torch.manual_seed(123)
     torch.npu.set_device(0)
     launchers = [(path.stem, native_launcher(path)) for path in args.library]
-    run_case = partial(run, launchers, heads=args.heads, replays=args.replays, rounds=args.rounds)
+    run_case = partial(
+        run, launchers, heads=args.heads, replays=args.replays, rounds=args.rounds, check_dispatch=args.check_dispatch
+    )
     for size in args.batches:
         run_case(size)
     if args.ragged:
@@ -184,3 +208,5 @@ if __name__ == "__main__":
     if args.short_window_sweep:
         run_case(9, profile="short")
         run_case(9, profile="mixed-valid")
+        if args.check_dispatch:
+            run_case(9, profile="single-token")
