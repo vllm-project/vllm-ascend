@@ -22,6 +22,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils
@@ -1708,10 +1709,12 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
-def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture):
+@pytest.mark.parametrize("update_kind", ["writes", "finalizers", "empty"])
+def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update_kind):
     spec = _mamba_spec()
-    updater = MagicMock()
+    updater = MagicMock(wraps=GDNGraphStateUpdater())
     expected = {"gdn.0": 0, "gdn.1": 1, "gdn.2": 2, "qsa": 3}
+    follower_states = torch.full((2, 1), -1, dtype=torch.int32)
 
     def build(_prefix, common, **kwargs):
         return int(common.block_table_tensor[0, 0])
@@ -1719,7 +1722,11 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture):
     def update(leader, table, _slots, *, graph_state_updates):
         assert leader == 0
         state_id = int(table[0, 0])
-        graph_state_updates.append(state_id)
+        destination = follower_states[state_id - 1 : state_id]
+        if update_kind == "writes":
+            graph_state_updates.append((table, destination, 1, 1, -1, None))
+        elif update_kind == "finalizers":
+            graph_state_updates.append(lambda: destination.copy_(table))
         return state_id
 
     def prepare_step(metadata, layer_names, rows, prepared_metadata_ids):
@@ -1727,7 +1734,11 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture):
         assert layer_names == ["qsa"]
         assert rows == 1
         assert not prepared_metadata_ids
-        updater.apply.assert_called_once_with([1, 2])
+        if update_kind == "empty":
+            updater.apply.assert_not_called()
+        else:
+            updater.apply.assert_called_once()
+            assert follower_states[:, 0].tolist() == [1, 2]
 
     def make_group(group_id, name, builder):
         builder.build = MagicMock(side_effect=build)
