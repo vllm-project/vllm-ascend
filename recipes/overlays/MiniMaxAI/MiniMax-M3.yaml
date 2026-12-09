@@ -336,8 +336,11 @@ presets:
     strategy: single_node_tp
     variants: [ascend_w8a8]
     default: true
-    env: *ascend_aiv
+    env:
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_BUFFSIZE: '256'
     args:
+      - --disable-hybrid-kv-cache-manager
       - --speculative-config
       - &ascend_a3_dspark '{"model":"nv-community/MiniMax-M3-DSpark","method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
   ascend_mxfp8_128k:
