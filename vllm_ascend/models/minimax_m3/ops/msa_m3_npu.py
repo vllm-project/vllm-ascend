@@ -545,16 +545,17 @@ def minimax_m3_index_prefill(
     topk: int,
     init_blocks: int,
     local_blocks: int,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute AscendC prefill scores and finalize their block TopK.
 
     The CANN operator fuses the TopK into its score pass when the installed
     toolchain supports ``return_choice``; otherwise the scores feed the separate
-    TopK and sort helpers.
+    TopK and sort helpers. Preserve device counts when the fused operator
+    returns them; indices-only toolchains keep the single-tensor contract.
     """
     key = index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache
     if key.dtype != torch.int8 and _can_use_index_score_topk_fusion(topk):
-        indices, _ = _minimax_m3_index_score_topk(
+        indices, counts = _minimax_m3_index_score_topk(
             idx_q,
             index_kv_cache,
             block_table,
@@ -567,7 +568,7 @@ def minimax_m3_index_prefill(
             local_blocks=local_blocks,
             need_counts=False,
         )
-        return indices
+        return indices if counts is None else (indices, counts)
     score = _minimax_m3_index_score(
         idx_q,
         index_kv_cache,

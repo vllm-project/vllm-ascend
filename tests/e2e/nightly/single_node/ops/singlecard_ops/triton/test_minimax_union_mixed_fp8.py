@@ -29,16 +29,20 @@ class IndexerInputs:
     def __init__(self, operands, num_decode_tokens):
         self.operands = operands
         self.num_decode_tokens = num_decode_tokens
+        self.return_prefill_counts = True
         self.index_cache = SimpleNamespace(prefix="index", kv_cache=[operands[1]])
 
     def __call__(self, query):
-        indices, _ = _minimax_m3_index_score_topk(
+        indices, returned_counts = _minimax_m3_index_score_topk(
             query.view(-1, 1, HEAD_DIM), *self.operands[1:], topk=TOPK, local_blocks=1, need_counts=False
         )
         split = self.num_decode_tokens
         decode = indices[:, :split] if split else None
         counts = (decode >= 0).sum(-1, dtype=torch.int32) if split else None
-        return decode, indices[:, split:], counts
+        prefill = indices[:, split:]
+        if returned_counts is not None and self.return_prefill_counts:
+            prefill = (prefill, returned_counts[:, split:])
+        return decode, prefill, counts
 
 
 def make_dispatch_case(query_lens, seq_lens, heads):
@@ -129,6 +133,7 @@ def test_fp8_producer_and_union_dispatch_match_original_path(heads, mixed):
     native_producer = producer_module.minimax_qknorm_rope_cache
     for fast in (False, True):
         context.attn_metadata["attn"] = metadata if fast else reference_md
+        layer.indexer.return_prefill_counts = fast
 
         def prepare(*args, _fast=fast, **kwargs):
             # Production dispatch must request FP8 for both supported batch kinds.

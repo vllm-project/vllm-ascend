@@ -179,7 +179,8 @@ def test_union_graph_reads_refreshed_builder_counts(dtype):
     )
     prepared = builder.build(0, common).prefill
     assert prepared.union_topk_counts is not None and TOPK in prepared.union_topk_counts
-    counts = prepared.union_topk_counts[TOPK]
+    assert prepared.union_topk_counts_cpu == {}
+    counts = prepared.get_union_topk_counts(TOPK, torch.empty(1, query_len, TOPK, device="npu", dtype=torch.int32))
     assert prepared.union_topk_counts_cpu[TOPK].is_pinned()
     host_before = prepared.union_topk_counts_cpu[TOPK].clone()
     before = counts.clone()
@@ -224,6 +225,7 @@ def test_union_graph_reads_refreshed_builder_counts(dtype):
     common._seq_lens_cpu.fill_(query_len)
     common._num_computed_tokens_cpu.zero_()
     rebuilt = builder.build(0, common).prefill
+    rebuilt.get_union_topk_counts(TOPK, torch.empty(1, query_len, TOPK, device="npu", dtype=torch.int32))
     assert rebuilt.union_topk_counts_cpu[TOPK].is_pinned()
     torch.testing.assert_close(prepared.union_topk_counts_cpu[TOPK], host_before, rtol=0, atol=0)
     assert rebuilt.union_topk_counts[TOPK].data_ptr() == counts.data_ptr()

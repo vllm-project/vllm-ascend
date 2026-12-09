@@ -100,19 +100,24 @@ or quantization scheme. An unfused producer can still supply BF16 Q and use the
 existing conversion in the attention wrapper.
 
 For the CANN fused TopK producer, sparse indices are already contiguous int32,
-with an ascending valid prefix and -1 padding. The metadata builder prepares
-each row's count as `min(topk, ceil((context_length + query_offset + 1) / 128))`
-from existing CPU sequence metadata. It copies counts into persistent device
-buffers once per batch and reuses them across layers. When pinned memory is
+with an ascending valid prefix and -1 padding. When CANN returns device counts,
+the prefill adapter passes them directly to Union without CPU count preparation
+or a host-to-device count copy. For indices-only CANN output, batch metadata
+retains CPU sequence lengths and persistent device buffers. The first Union
+layer lazily prepares each row's count as
+`min(topk, ceil((context_length + query_offset + 1) / 128))`, copies it to the
+device buffer once per batch, and reuses it across layers. When pinned memory is
 available, each batch owns a distinct pinned host allocation retained by its
 metadata until the asynchronous copy can finish. Different TopK widths have
 separate device buffers. There is no additional device-to-host read or per-layer
-count reduction. Host count construction and its once-per-batch host-to-device
-copy must be included when benchmarking the complete path.
+count reduction. For the indices-only fallback, host count construction and its
+once-per-batch host-to-device copy must be included when benchmarking the complete
+path. Graph warmup must prepare fallback counts before capture; refresh them from
+the new batch metadata before replaying a graph that uses those buffers.
 
 Only the enabled CANN prefill producer with a supported fused TopK width and
-matching single-selector output shape uses this contract. Older CANN packages,
-unaligned TopK widths, Triton producers, and other selector shapes retain the
+matching single-selector output shape uses the CPU-count fallback. Packages
+without fused TopK, unaligned TopK widths, Triton producers, and other selector shapes retain the
 existing count/normalization fallback. The fast path does not sort or count
 indices between IndexScore and UnionSparseGen. UnionSparseGen remains necessary
 to build the union and its exact per-query causal mask before GBSA.

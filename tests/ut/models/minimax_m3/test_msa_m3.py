@@ -906,12 +906,16 @@ def test_union_counts_prepared_once_per_batch_and_reused(monkeypatch, mock_union
     batch = BatchSpec(seq_lens=[50, 257, 2057], query_lens=[1, 129, 9])
     with patch.object(msa_m3_module, "prefill_topk_counts_cpu", wraps=union_module.prefill_topk_counts_cpu) as prepare:
         md = builder.build(0, _create_common_attn_metadata(batch, 128, torch.device("cpu")))
-        assert prepare.call_count == int(fused_topk and ascendc_prefill)
+        prepare.assert_not_called()
     if not (fused_topk and ascendc_prefill):
         assert not builder.union_topk_count_buffers
         assert md.prefill.union_topk_counts == {}
         return
-    counts = md.prefill.union_topk_counts[16]
+    indices = torch.zeros((1, 138, 16), dtype=torch.int32)
+    with patch.object(msa_m3_module, "prefill_topk_counts_cpu", wraps=union_module.prefill_topk_counts_cpu) as prepare:
+        counts = md.prefill.get_union_topk_counts(16, indices)
+        assert md.prefill.get_union_topk_counts(16, indices) is counts
+        prepare.assert_called_once()
     host_counts = md.prefill.union_topk_counts_cpu[16]
     original_host_counts = host_counts.clone()
     torch.testing.assert_close(counts, torch.tensor([[2] * 128 + [3] + [16] * 9], dtype=torch.int32))
@@ -923,7 +927,6 @@ def test_union_counts_prepared_once_per_batch_and_reused(monkeypatch, mock_union
     monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
     monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_decode", MagicMock())
     query = torch.empty(sum(batch.query_lens), 16 * 128)
-    indices = torch.zeros((1, 138, 16), dtype=torch.int32)
     selection = (torch.zeros((1, 1, 16), dtype=torch.int32), indices, torch.ones((1, 1), dtype=torch.int32))
     kv = (torch.empty(1, 128, 1, 128), torch.empty(1, 128, 1, 128))
     for _ in range(2):
@@ -941,11 +944,82 @@ def test_union_counts_prepared_once_per_batch_and_reused(monkeypatch, mock_union
     assert union.call_args.kwargs["select_num_idx"] is None
     assert union.call_args.kwargs["indices_are_sorted"] is False
     rebuilt = builder.build(0, _create_common_attn_metadata(BatchSpec([129], [129]), 128, torch.device("cpu")))
-    refreshed = rebuilt.prefill.union_topk_counts[16]
+    refreshed = rebuilt.prefill.get_union_topk_counts(16, indices[:, :129])
     assert refreshed.data_ptr() == counts.data_ptr()
     assert rebuilt.prefill.union_topk_counts_cpu[16] is not host_counts
     torch.testing.assert_close(host_counts, original_host_counts)
     torch.testing.assert_close(refreshed, torch.tensor([[1] * 128 + [2]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("with_counts", [False, True])
+@pytest.mark.parametrize("use_union", [False, True])
+def test_prefill_operator_counts_reach_attention_without_cpu_preparation(
+    monkeypatch, mock_union_ops, with_counts, use_union
+):
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: True)
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    common = _create_common_attn_metadata(BatchSpec([257], [129]), 128, torch.device("cpu"))
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "auto", topk_blocks=16, sparse_block_size=128)
+    main_md = _make_sparse_builder(torch.device("cpu"), impl=impl).build(0, common)
+    index_md = _make_indexer_builder(torch.device("cpu")).build(0, common)
+    indexer = object.__new__(AscendMiniMaxM3IndexerImpl)
+    torch.nn.Module.__init__(indexer)
+    indexer.num_index_heads, indexer.index_head_dim, indexer.topk_blocks = 1, 4, 16
+    indexer.init_blocks, indexer.local_blocks = 0, 1
+    indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=torch.empty(4, 128, 4))
+    indices = torch.zeros((1, 129, 16), dtype=torch.int32)
+    device_counts = torch.full((1, 129), 2, dtype=torch.int32)
+    result = (indices, device_counts) if with_counts else indices
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_index_prefill_ascendc", MagicMock(return_value=result))
+    context = SimpleNamespace(attn_metadata={"index": index_md, "attn": main_md}, additional_kwargs={})
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: context)
+    union, fallback = MagicMock(), MagicMock()
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn", fallback)
+    impl.use_union_attention = use_union
+    prepare = MagicMock(wraps=union_module.prefill_topk_counts_cpu)
+    monkeypatch.setattr(msa_m3_module, "prefill_topk_counts_cpu", prepare)
+    # Prove that native counts do not touch the reserved fallback device buffer.
+    main_md.prefill.union_topk_counts[16].fill_(-77)
+    query = torch.empty(129, 16 * 128)
+    kv = (torch.empty(4, 128, 1, 128), torch.empty(4, 128, 1, 128))
+    for _ in range(2):
+        selection = indexer.forward(torch.empty(129, 4))
+        assert selection[1] is result
+        impl.forward(SimpleNamespace(layer_name="attn"), query, kv, selection, torch.empty_like(query))
+    assert prepare.call_count == int(use_union and not with_counts)
+    if use_union:
+        assert union.call_args.args[2] is indices
+        counts = union.call_args.kwargs["select_num_idx"]
+        if with_counts:
+            assert counts is device_counts
+            assert main_md.prefill.union_topk_counts_cpu == {}
+            assert (main_md.prefill.union_topk_counts[16] == -77).all()
+        else:
+            assert counts is main_md.prefill.union_topk_counts[16]
+        assert union.call_args.kwargs["indices_are_sorted"] is True
+        fallback.assert_not_called()
+    else:
+        assert fallback.call_args.args[2] is indices
+        union.assert_not_called()
+
+
+def test_lazy_union_count_inputs_survive_runner_cpu_buffer_reuse(monkeypatch, mock_union_ops):
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: True)
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "auto", topk_blocks=16, sparse_block_size=128)
+    common = _create_common_attn_metadata(BatchSpec([256], [129]), 128, torch.device("cpu"))
+    md = _make_sparse_builder(torch.device("cpu"), impl=impl).build(0, common)
+    common._seq_lens_cpu.fill_(129)
+    common.query_start_loc_cpu.zero_()
+    counts = md.prefill.get_union_topk_counts(16, torch.empty(1, 129, 16, dtype=torch.int32))
+    torch.testing.assert_close(counts, torch.tensor([[1] + [2] * 128], dtype=torch.int32))
 
 
 @pytest.mark.parametrize("ordered", [False, True])
@@ -2255,6 +2329,23 @@ def test_ascendc_index_prefill_uses_fused_topk(fused_index_ops: MagicMock) -> No
     mock_separate.assert_not_called()
     assert fused_index_ops.call_args.kwargs["return_choice"] == 1
     assert fused_index_ops.call_args.kwargs["topk"] == 8
+
+
+def test_ascendc_index_prefill_preserves_operator_counts(fused_index_ops: MagicMock) -> None:
+    indices = torch.zeros(2, 2, 8, dtype=torch.int32)
+    counts = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    fused_index_ops.return_value = (indices, counts)
+    with patch.object(msa_m3_npu_module, "_select_num_idx_from_topk") as derive:
+        result = minimax_m3_index_prefill(
+            **_index_score_test_operands(),
+            max_query_len=2,
+            max_seq_len=512,
+            topk=8,
+            init_blocks=0,
+            local_blocks=0,
+        )
+    assert result[0] is indices and result[1] is counts
+    derive.assert_not_called()
 
 
 def test_ascendc_index_prefill_falls_back_for_unaligned_topk(

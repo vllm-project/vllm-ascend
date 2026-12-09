@@ -565,7 +565,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         index_query: torch.Tensor,
     ) -> tuple[
         torch.Tensor | None,
-        torch.Tensor | None,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
         torch.Tensor | None,
     ]:
         forward_context = get_forward_context()
@@ -581,7 +581,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         kv = self.index_cache.kv_cache
 
         decode_topk: torch.Tensor | None = None
-        prefill_topk: torch.Tensor | None = None
+        prefill_topk: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None
         decode_select_num_idx: torch.Tensor | None = None
         if index_md.num_decodes > 0:
             d = index_md.decode
@@ -831,6 +831,24 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
     union_topk_counts: dict[int, torch.Tensor] | None = None
     union_topk_counts_cpu: dict[int, torch.Tensor] | None = None
+    union_topk_count_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
+    pin_union_topk_counts: bool = False
+
+    def get_union_topk_counts(self, topk: int, indices: torch.Tensor) -> torch.Tensor | None:
+        """Prepare a batch's fallback counts only for indices-only CANN output."""
+        counts = self.union_topk_counts.get(topk) if self.union_topk_counts is not None else None
+        if counts is None or counts.shape != indices.shape[:-1]:
+            return None
+        assert self.union_topk_counts_cpu is not None and self.union_topk_count_inputs is not None
+        if topk not in self.union_topk_counts_cpu:
+            counts_cpu = prefill_topk_counts_cpu(*self.union_topk_count_inputs, topk)
+            # Retain a distinct host allocation for each batch until its
+            # asynchronous copy completes, including during graph warmup.
+            if self.pin_union_topk_counts:
+                counts_cpu = counts_cpu.pin_memory()
+            self.union_topk_counts_cpu[topk] = counts_cpu
+            counts.copy_(counts_cpu, non_blocking=True)
+        return counts
 
 
 @dataclass
@@ -894,7 +912,8 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             config: torch.empty(_GBSA_METADATA_SIZE, dtype=torch.int32, device=device) for config in union_configs
         }
         # The CANN fused TopK has a layer-independent number of causally visible
-        # blocks per row. Prepare it once per batch, outside the layer hot path.
+        # blocks per row. Reserve stable fallback buffers; fill them only when
+        # the operator does not supply device counts.
         self.union_topk_count_buffers = {
             topk: torch.empty((1, self.context_len_buffer.numel()), dtype=torch.int32, device=device)
             for topk in {topk for _, topk in union_configs}
@@ -1076,18 +1095,14 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 cu_q_int64.copy_(cu_seqlens_q)
                 prefill_metadata.cu_seqlens_q_int64 = cu_q_int64
                 prefill_metadata.union_gbsa_metadata = self.union_gbsa_metadata_buffers
-                prefill_metadata.union_topk_counts = {}
+                prefill_metadata.union_topk_counts = {
+                    topk: buffer[:, :num_prefill_tokens] for topk, buffer in self.union_topk_count_buffers.items()
+                }
                 prefill_metadata.union_topk_counts_cpu = {}
-                for topk, counts_buffer in self.union_topk_count_buffers.items():
-                    counts_cpu = prefill_topk_counts_cpu(prefill_query_lens_cpu, prefill_kv_lens_cpu, topk)
-                    # A distinct pinned allocation per batch avoids blocking
-                    # pageable H2D and concurrent reuse of a mutable host buffer.
-                    if self.pin_union_topk_counts:
-                        counts_cpu = counts_cpu.pin_memory()
-                    prefill_metadata.union_topk_counts_cpu[topk] = counts_cpu
-                    counts = counts_buffer[:, : counts_cpu.shape[1]]
-                    counts.copy_(counts_cpu, non_blocking=True)
-                    prefill_metadata.union_topk_counts[topk] = counts
+                # The runner may reuse its CPU lengths before the first sparse
+                # layer requests fallback counts. Snapshot the batch inputs.
+                prefill_metadata.union_topk_count_inputs = (prefill_query_lens_cpu, prefill_kv_lens_cpu.clone())
+                prefill_metadata.pin_union_topk_counts = self.pin_union_topk_counts
                 for (num_heads, topk), buffer in self.union_gbsa_metadata_buffers.items():
                     buffer.copy_(
                         prepare_union_gbsa_metadata(
@@ -1179,7 +1194,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         kv_cache: torch.Tensor,
         topk_idx: tuple[
             torch.Tensor | None,
-            torch.Tensor | None,
+            torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
             torch.Tensor | None,
         ],
         output: torch.Tensor,
@@ -1245,14 +1260,15 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         if main_md.num_prefills > 0:
             p = main_md.prefill
             assert p is not None and prefill_topk is not None
+            prefill_counts = None
+            if isinstance(prefill_topk, tuple):
+                prefill_topk, prefill_counts = prefill_topk
             # Prefill priority: Union -> native GBSA.
             if self.use_union_attention:
                 assert p.union_gbsa_metadata is not None
-                counts = p.union_topk_counts.get(self.topk_blocks) if p.union_topk_counts is not None else None
-                # The reusable counts describe the supported single-selector
-                # CANN output. Preserve normalization for every other producer.
-                if counts is not None and counts.shape != prefill_topk.shape[:-1]:
-                    counts = None
+                counts = prefill_counts
+                if counts is None:
+                    counts = p.get_union_topk_counts(self.topk_blocks, prefill_topk)
                 minimax_m3_sparse_attn_union(
                     q[num_decode_tokens:],
                     kv_cache,
