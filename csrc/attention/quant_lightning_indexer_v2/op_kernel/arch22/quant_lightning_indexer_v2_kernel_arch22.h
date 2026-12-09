@@ -75,7 +75,7 @@ public:
                                 __gm__ uint8_t *candidateTopkIndex, __gm__ uint8_t *candidateBlockLength,
                                 __gm__ uint8_t *causalSeqlensKvGlobal, __gm__ uint8_t *sparseIndices,
                                 __gm__ uint8_t *sparseValues, __gm__ uint8_t *candidateTopkIndexOut,
-                                __gm__ uint8_t *workspace,
+                                __gm__ uint8_t *candidateBlockLengthOut, __gm__ uint8_t *workspace,
                                 const QLIV2TilingData *__restrict tiling, TPipe *tPipe);
     __aicore__ inline void Process();
 
@@ -516,7 +516,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
     __gm__ uint8_t *sequsedK, __gm__ uint8_t *cmpResidualK, __gm__ uint8_t *blockTable, __gm__ uint8_t *outputIdxOffset,
     __gm__ uint8_t *metadata, __gm__ uint8_t *candidateTopkIndex, __gm__ uint8_t *candidateBlockLength,
     __gm__ uint8_t *causalSeqlensKvGlobal, __gm__ uint8_t *sparseIndices, __gm__ uint8_t *sparseValues,
-    __gm__ uint8_t *candidateTopkIndexOut, __gm__ uint8_t *workspace,
+    __gm__ uint8_t *candidateTopkIndexOut, __gm__ uint8_t * /*candidateBlockLengthOut*/, __gm__ uint8_t *workspace,
     const QLIV2TilingData *__restrict tiling, TPipe *tPipe)
 {
     if ASCEND_IS_AIV {

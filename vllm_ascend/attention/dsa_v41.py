@@ -241,7 +241,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
-    qli_local_metadata: torch.Tensor | None = None
+    cann_qli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
     c2_complete_mask: torch.Tensor | None = None
@@ -943,7 +943,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
-        self._qli_local_metadata = (
+        self._cann_qli_metadata = (
             torch.zeros_like(self._qli_metadata)
             if build_query_metadata and self._cache_kind == "index_k" and not self._uses_a5_packed_cache
             else None
@@ -1781,16 +1781,18 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
-            candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
-            ratios = _config_value(text_config, "compress_ratios")
-            emits_candidates = (
-                ratios is not None
-                and 0 <= candidate_source < len(ratios)
-                and int(ratios[candidate_source]) == req.compress_ratio
-            )
-            candidate_blocks = int(_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
-            candidate_block_size = int(_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
             if self._uses_a5_packed_cache:
+                candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
+                ratios = _config_value(text_config, "compress_ratios")
+                emits_candidates = (
+                    ratios is not None
+                    and 0 <= candidate_source < len(ratios)
+                    and int(ratios[candidate_source]) == req.compress_ratio
+                )
+                candidate_blocks = int(_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
+                candidate_block_size = (
+                    int(_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
+                )
                 # Deferred tasks run after the build context restores the builder's mode.
                 metadata_in_graph = self._device_metadata_in_graph
 
@@ -1819,11 +1821,14 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                     )
                     self._qli_metadata.copy_(value)
             else:
-                num_heads = int(_config_value(text_config, "index_n_heads"))
-                args = (num_heads, 1, int(_config_value(text_config, "index_head_dim")), index_topk, 2)
 
-                def metadata_kwargs():
-                    return dict(
+                def build_qli_metadata() -> None:
+                    value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+                        int(_config_value(text_config, "index_n_heads")),
+                        1,
+                        int(_config_value(text_config, "index_head_dim")),
+                        index_topk,
+                        2,
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
                         seqused_k=req.cache_seq_lens,
                         cmp_residual_k=residual,
@@ -1835,43 +1840,6 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
-
-                # Ordinary A3 QLI keeps the local V2 metadata and kernel as a pair.
-                # A candidate source can share a cache ratio with an earlier ordinary source.
-                index_sources = _config_value(text_config, "index_source_layer_ids", ()) or ()
-                has_ordinary_source = not emits_candidates or any(
-                    layer < candidate_source and int(ratios[layer]) == req.compress_ratio for layer in index_sources
-                )
-                if has_ordinary_source:
-                    local_metadata = self._qli_local_metadata
-                    assert local_metadata is not None
-
-                    def build_local_metadata() -> None:
-                        value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(*args, **metadata_kwargs())
-                        local_metadata.copy_(value)
-
-                    req.qli_local_metadata = self._publish_task(
-                        self.common_v41_batch_metadata,
-                        f"qli_local:c{req.compress_ratio}",
-                        local_metadata,
-                        DeviceMetadataStage.INDEXER,
-                        build_local_metadata,
-                    )
-                if not emits_candidates:
-                    return
-
-                def build_qli_metadata() -> None:
-                    _, qli_metadata = get_cann_qli_ops()
-                    native_kwargs = metadata_kwargs()
-                    # The native metadata kernel derives the batch size from
-                    # the cumulative offsets' storage, which may have padding.
-                    native_kwargs["cu_seqlens_q"] = native_kwargs["cu_seqlens_q"].clone()
-                    value = qli_metadata(
-                        *args,
-                        **native_kwargs,
-                        candidate_topk_blocks=candidate_blocks,
-                        candidate_block_size=candidate_block_size,
-                    )
                     self._qli_metadata.copy_(value)
 
             req.qli_metadata = self._publish_task(
@@ -1881,6 +1849,51 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                 DeviceMetadataStage.INDEXER,
                 build_qli_metadata,
             )
+
+            if not self._uses_a5_packed_cache:
+                self._build_cann_qli_metadata(common, req, text_config, index_topk)
+
+    def _build_cann_qli_metadata(self, common, req: AscendDSAV41Metadata, text_config, index_topk: int) -> None:
+        candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
+        ratios = _config_value(text_config, "compress_ratios")
+        if ratios is None or not 0 <= candidate_source < len(ratios) or int(ratios[candidate_source]) != req.compress_ratio:
+            return
+
+        metadata = self._cann_qli_metadata
+        assert metadata is not None
+
+        def build_cann_qli_metadata() -> None:
+            _, qli_metadata = get_cann_qli_ops()
+            # CANN uses the size of the underlying storage to infer batch size.
+            cu_seqlens_q = common.query_start_loc[: req.num_reqs + 1].int().clone()
+            value = qli_metadata(
+                int(_config_value(text_config, "index_n_heads")),
+                1,
+                int(_config_value(text_config, "index_head_dim")),
+                index_topk,
+                2,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=req.cache_seq_lens,
+                cmp_residual_k=req.cmp_residual,
+                batch_size=req.num_reqs,
+                max_seqlen_q=int(getattr(common, "max_query_len", 0)),
+                max_seqlen_k=req.max_cache_seq_len,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=req.compress_ratio,
+                candidate_topk_blocks=int(_config_value(text_config, "candidate_topk_blocks")),
+                candidate_block_size=int(_config_value(text_config, "candidate_block_size")),
+            )
+            metadata.copy_(value)
+
+        req.cann_qli_metadata = self._publish_task(
+            self.common_v41_batch_metadata,
+            f"cann_qli:c{req.compress_ratio}",
+            metadata,
+            DeviceMetadataStage.INDEXER,
+            build_cann_qli_metadata,
+        )
 
 
 class AscendDSAV41FoldedIndexMetadataBuilder(AscendDSAV41MetadataBuilder):

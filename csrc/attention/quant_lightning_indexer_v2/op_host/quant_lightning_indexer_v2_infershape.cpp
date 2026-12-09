@@ -31,6 +31,7 @@ constexpr uint32_t ATTR_CANDIDATE_MODE_INDEX = 8;
 constexpr uint32_t ATTR_CANDIDATE_TOPK_BLOCKS_INDEX = 9;
 constexpr uint32_t CANDIDATE_MODE_SOURCE = 1;
 constexpr uint32_t CANDIDATE_TOPK_INDEX_OUTPUT_INDEX = 2;
+constexpr uint32_t CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX = 3;
 constexpr uint32_t CANDIDATE_TOPK_BLOCKS_FIX = 2048;
 constexpr uint32_t DIM_NUM_3 = 3;
 constexpr uint32_t DIM_NUM_4 = 4;
@@ -108,6 +109,12 @@ static ge::graphStatus InferShapeQuantLightningIndexerV2(gert::InferShapeContext
         candidateTopkIndexShape->SetDim(0, 0);
     }
 
+    // Keep the output slot in the local operator ABI.
+    gert::Shape *candidateBlockLenShape = context->GetOutputShape(CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX);
+    OP_CHECK_NULL_WITH_CONTEXT(context, candidateBlockLenShape);
+    candidateBlockLenShape->SetDimNum(1);
+    candidateBlockLenShape->SetDim(0, 0);
+
     OP_LOGD(context->GetNodeName(), "QuantLightningIndexerV2 InferShape end.");
     return ge::GRAPH_SUCCESS;
 }
@@ -123,6 +130,7 @@ static ge::graphStatus InferDataTypeQuantLightningIndexerV2(gert::InferDataTypeC
     ge::DataType outputType = ge::DT_INT32;
     context->SetOutputDataType(0, outputType);
     context->SetOutputDataType(CANDIDATE_TOPK_INDEX_OUTPUT_INDEX, outputType);
+    context->SetOutputDataType(CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX, outputType);
     OP_LOGD(context->GetNodeName(), "QuantLightningIndexerV2 InferDataType end.");
     return GRAPH_SUCCESS;
 }

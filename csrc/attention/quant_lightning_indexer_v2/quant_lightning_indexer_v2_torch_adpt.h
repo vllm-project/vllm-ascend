@@ -61,6 +61,7 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
     at::Tensor values = at::full({query.size(0), 1, topk}, -std::numeric_limits<float>::infinity(),
                                query.options().dtype(isInt8 ? at::kFloat : at::kBFloat16));
     at::Tensor candidateTopkIndexOut = at::empty({0}, query.options().dtype(at::kInt));
+    at::Tensor candidateBlockLengthOut = at::empty({0}, query.options().dtype(at::kInt));
     if (query.device().is_meta()) return {indices, values};
     char layoutQ[] = "TND";
     char layoutK[] = "PA_BBND";
@@ -83,7 +84,7 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
               metadata, none, none, none, topk, quantMode, dynamicMaxSeqLen, layoutQ, layoutK, maskMode, cmpRatio,
               QLI_LOCAL_CANDIDATES_MODE, candidateMode, candidateTopkBlocks, candidateBlockSize,
               keyStride0, keyScaleStride0, enableDcp, cpWorld, cpRank, cpInterleave, indices, values,
-              candidateTopkIndexOut);
+              candidateTopkIndexOut, candidateBlockLengthOut);
     return {indices, values};
 }
 
@@ -209,7 +210,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexer
 
     int64_t keyHeadNum = (keyLayoutStr == "TND") ? key.size(DIM_1) : key.size(DIM_2);
     at::Tensor candidateTopkIndexOut;
-    // Keep the existing Torch return signature for QSLI callers.
     const at::Tensor candidateBlockLengthOut = at::empty({0}, query.options().dtype(at::kInt));
     if (candidateMode == 1) {
         at::SmallVector<int64_t, SIZE> candSize;
@@ -242,7 +242,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexer
               metadata, candidateTopkIndexIn, candidateBlockLength, causalSeqlensKvGlobal, topk, quantMode,
               maxSeqlenQ, queryLayoutPtr, keyLayoutPtr, maskMode, cmpRatio, returnValue, candidateMode,
               candidateTopkBlocks, candidateBlockSize, keyStride0, keyScaleStride0, enableDcp, cpWorld, cpRank,
-              cpKvCacheInterleaveSize, sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut);
+              cpKvCacheInterleaveSize, sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut,
+              candidateBlockLengthOut);
 
     return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
         sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut, candidateBlockLengthOut);

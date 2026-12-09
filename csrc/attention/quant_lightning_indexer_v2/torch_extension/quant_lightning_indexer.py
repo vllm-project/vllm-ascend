@@ -794,7 +794,7 @@ def quant_lightning_indexer_candidate_consumer(
     """新规范接口2 (consumer, 内部 candidate_mode=2): 在候选块内选 topk。
 
     candidate_block_indices: (T1, N2, cb) source 侧输出的候选块索引 (块级, 相对块号);
-    candidate_block_length: source 侧产出 (T1, 1) int32（CANN QLI 第 4 个输出），**必传**——
+    candidate_block_length: source 侧产出 (T1, 1) int32（mode=1 第 4 个输出），**必传**——
         kernel 侧唯一闸门 hasCandidateBlockLength_；不传会静默回退 legacy 全量扫候选
         （结果对但无 tile 驱动收益、无 FD 分片）。必须与 candidate_block_indices
         同一次 source 调用产出（provenance）。

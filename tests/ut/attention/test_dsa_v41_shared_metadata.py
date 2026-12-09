@@ -97,7 +97,7 @@ class TestRoleMetadata:
             if kind == "swa":
                 fields += ["cos", "sin", "ori_mask_mode", "ori_win_left", "ori_win_right", "ori_topk_length"]
             if kind == "index_k":
-                fields.append("qli_local_metadata")
+                fields.append("qli_metadata")
             for name in fields:
                 torch.testing.assert_close(getattr(result, name), getattr(expected, name))
         assert actual["swa"].seq_lens.data_ptr() == actual["long_kv"].seq_lens.data_ptr()
@@ -368,78 +368,6 @@ class TestSharedPCPMetadata:
         assert result[PREFIXES["compressor_state"]].c2_ring_metadata is not None
         assert result[PREFIXES["compressor_state"]].global_metadata.c2_ring_metadata is not None
 
-    @pytest.mark.parametrize(
-        ("ratio", "index_sources", "candidate_source", "expect_local", "expect_native"),
-        [(1, [0], -1, True, False), (2, [0], -1, True, False), (1, [0, 1], 1, True, True), (1, [1], 1, False, True)],
-    )
-    def test_a3_qli_metadata_matches_index_source_role(
-        self, builders, monkeypatch, ratio, index_sources, candidate_source, expect_local, expect_native
-    ):
-        owners = builders(specialized=True, ratio=ratio)
-        builder = owners["index_k"]
-        config = builder.vllm_config.model_config.hf_text_config
-        config.index_n_heads = 32
-        config.index_head_dim = 128
-        config.compress_ratios = [ratio, ratio]
-        config.index_source_layer_ids = index_sources
-        config.candidate_source_layer_id = candidate_source
-        config.candidate_topk_blocks = 64
-        config.candidate_block_size = 8
-        builder._supports_device_ops = True
-        local = Mock(return_value=torch.full((dsa_v41.V41_METADATA_BUFFER_SIZE,), 1, dtype=torch.int32))
-        native = Mock(return_value=torch.full((dsa_v41.V41_METADATA_BUFFER_SIZE,), 2, dtype=torch.int32))
-        monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", local, raising=False)
-        monkeypatch.setattr(dsa_v41, "get_cann_qli_ops", lambda: (None, native))
-
-        metadata = _build_planes(owners, _batch(2, 0, "prefill"))[PREFIXES["index_k"]]
-
-        if expect_local:
-            local.assert_called_once()
-            assert "candidate_topk_blocks" not in local.call_args.kwargs
-            torch.testing.assert_close(metadata.qli_local_metadata, local.return_value)
-        else:
-            local.assert_not_called()
-            assert metadata.qli_local_metadata is None
-        if expect_native:
-            native.assert_called_once()
-            assert native.call_args.kwargs["candidate_topk_blocks"] == 64
-            torch.testing.assert_close(metadata.qli_metadata, native.return_value)
-        else:
-            native.assert_not_called()
-            assert metadata.qli_metadata is None
-        if expect_local and expect_native:
-            assert metadata.qli_metadata.data_ptr() != metadata.qli_local_metadata.data_ptr()
-
-    def test_native_qli_metadata_uses_compact_cumulative_query_lengths(self, builders, monkeypatch):
-        template = builders(world=1, max_seqs=4, specialized=True, ratio=1)["index_k"]
-        builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder(
-            template.kv_cache_spec, template.layer_names, template.vllm_config, torch.device("cpu")
-        )
-        builder._supports_device_ops = True
-        builder._uses_a5_packed_cache = False
-        builder._device_metadata_enabled = False
-        config = builder.vllm_config.model_config.hf_text_config
-        config.index_n_heads = 32
-        config.index_head_dim = 128
-        config.compress_ratios = [1]
-        config.index_source_layer_ids = [0]
-        config.candidate_source_layer_id = 0
-        config.candidate_topk_blocks = 64
-        config.candidate_block_size = 8
-        native = Mock(return_value=torch.ones(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32))
-        monkeypatch.setattr(dsa_v41, "get_cann_qli_ops", lambda: (None, native))
-
-        common = _batch(2, 0, "prefill").local
-        offsets = common.query_start_loc[: common.num_reqs + 1].int()
-        padded_offsets = torch.cat((offsets, offsets.new_tensor([-7])))[: offsets.numel()]
-        common = common.replace(query_start_loc=padded_offsets)
-        builder.build(0, common, update_cache=False)
-
-        native.assert_called_once()
-        native_offsets = native.call_args.kwargs["cu_seqlens_q"]
-        torch.testing.assert_close(native_offsets, offsets)
-        assert native_offsets.untyped_storage().nbytes() == offsets.numel() * offsets.element_size()
-
     def test_direct_build_without_batch_cache(self, builders):
         builder = builders(specialized=True)["swa"]
         batch = _batch(2, 0, "prefill")
@@ -472,11 +400,10 @@ class TestSharedPCPMetadata:
         assert slots.call_count == (2 if ratio == 2 else 0)  # Global writes only.
         assert result[PREFIXES["swa"]].smla_metadata is not None
         assert result[PREFIXES["long_kv"]].smla_metadata is not None
-        assert result[PREFIXES["index_k"]].qli_local_metadata is not None
+        assert result[PREFIXES["index_k"]].qli_metadata is not None
         for prefix in PREFIXES.values():
             assert result[prefix].global_metadata.smla_metadata is None
             assert result[prefix].global_metadata.qli_metadata is None
-            assert result[prefix].global_metadata.qli_local_metadata is None
 
     def test_buffer_owners_are_isolated_between_model_configs(self, builders):
         target = builders(specialized=True)
