@@ -1280,12 +1280,6 @@
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
 #
-# ** File: platform/patch_profiler_kwargs.py **
-# The upstream Executor.profile pre-dispatch check validates the worker signature.
-# Check the Ascend with_stack value there too, so rejected requests leave every
-# worker reply queue untouched. Remove the patch when supported vLLM versions
-# provide pre-dispatch validation of backend-specific session options.
-#
 # ** 34. File: worker/patch_worker_profiler.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.profiler.wrapper.validate_worker_profiler_config`

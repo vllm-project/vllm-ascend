@@ -382,24 +382,6 @@ class TestTorchNPUProfilerWrapper(TestBase):
         self.assertFalse(wrapper.is_running)
         self.assertIsNone(wrapper.profiler)
 
-    @patch("vllm.platforms.current_platform")
-    def test_executor_checks_with_stack_before_worker_dispatch(self, platform):
-        from vllm.v1.executor.abstract import Executor
-
-        platform.device_type = "npu"
-        executor = MagicMock(spec=Executor)
-        executor.vllm_config = MagicMock()
-        executor.vllm_config.parallel_config.worker_cls = "vllm_ascend.worker.worker.NPUWorker"
-        with self.assertRaisesRegex(ValueError, r"profiler_kwargs\.with_stack must be a boolean"):
-            Executor.profile(executor, profiler_kwargs={"with_stack": "false"})
-        executor.collective_rpc.assert_not_called()
-
-        kwargs = {"with_stack": False}
-        Executor.profile(executor, profiler_kwargs=kwargs)
-        executor.collective_rpc.assert_called_once_with(
-            "profile", args=(True, None), kwargs={"profiler_kwargs": kwargs}
-        )
-
     @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
     @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
     def test_delayed_session_keeps_accepted_override_and_cancels_cleanly(self, native, get_ascend_config):
