@@ -1,6 +1,6 @@
 # Additional Configuration
 
-Additional configuration is a mechanism provided by vLLM to allow plugins to control internal behavior by themselves. VLLM Ascend uses this mechanism to make the project more flexible.
+Additional configuration is a mechanism provided by vLLM to allow plugins to control internal behavior by themselves. vLLM Ascend uses this mechanism to make the project more flexible.
 
 ## Migration Guide
 
@@ -43,7 +43,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
-| `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by rlhf or UT/E2E test case. |
+| `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
 | `runtime_config_path`               | str  | `None`  | Path to Runtime Guard JSON config. Default: `<cwd>/runtime/config/runtime_config.json`. See [Runtime Guard](../feature_guide/runtime_guard.md). |
 | `runtime_config_hot_reload`         | bool | `False` | Enable hot-reload of `runtime_config.json` (startup-only; not a JSON field). |
 | `runtime_config`                    | dict | `None`  | Startup overlay merged into runtime config defaults (detectors, dump quota, report flags). |
@@ -58,10 +58,11 @@ The following table lists additional configuration options available in vLLM Asc
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
-| `mc2_comm_alg`                      | str  | `""`    | set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
+| `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
 | `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msmonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
+| `torch_npu_profiler_with_stack`     | bool | `False` | Enables operator-level call stacks by default when `torch_profiler_with_stack` is true in `--profiler-config`. For one session, set `profiler_kwargs.with_stack` in the `/start_profile` request. Call stack collection adds overhead. |
 | `enable_mlapo`                      | bool | `True`  | Whether to enable fused preprocessing on eligible dense MLA layers. Sparse Flash Attention (SFA) selects its preprocessing path independently. The legacy `VLLM_ASCEND_ENABLE_MLAPO` environment variable is no longer supported. |
 | `mlapo_keep_prefill_weights`        | bool | `False` | When True, keep MLAPO prefill weights on NPU instead of freeing them on kv_consumer (decode-only D) nodes. D nodes have normal local-prefill paths (recompute / fallback / preempt) that crash when the weights are freed (issue #11882). Enable this to trade NPU memory for stability. |
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
@@ -131,11 +132,11 @@ reuse vLLM's `EngramConfig` defaults and validation. For example,
 Choose at most one pool, with `cpu_offload=true`:
 
 - `embedded_pool`: serving workers contribute table shards directly. Its fields
-  are `store_url`, `world_size`, `contribute`, and optional `timeout_seconds`;
-  their semantics are documented below. A2/A3/A5 select their own data paths.
+  are `store_url`, `world_size`, `contribute`, and optional `timeout_seconds`.
+  Their semantics are documented below. A2/A3/A5 select their own data paths.
 - `standalone_pool`: connect to independently launched owners. Supply
-  `endpoints: ["OWNER_HOST:29500"]`, or multiple endpoints in shard-index order;
-  the installed device selects the existing owner backend. On A2/A5, consumers still require
+  `endpoints: ["OWNER_HOST:29500"]`, or multiple endpoints in shard-index order.
+  The installed device selects the existing owner backend. On A2/A5, consumers still require
   the existing node-local DP/PCP sharing topology. Advanced owner-client options
   (`capacity`, `library_path`, `listen_port`, `local_comm_res`) remain
   available. Optional `timeout_seconds` controls the owner control-socket
@@ -162,9 +163,9 @@ additional configuration keys are preserved.
 **embedded_pool: MemFabric worker pools**
 
 Set `cpu_offload=true` and configure `embedded_pool` inside
-`additional_config.engram_config`. Serving workers contribute table shards directly;
-no separate owner process is required. The hardware selects A2 AICPU RDMA,
-A5 AICPU URMA, or A3 mapped lookup with fused dequantization. The existing
+`additional_config.engram_config`. Serving workers contribute table shards directly.
+No separate owner process is required. The hardware selects A2 AI CPU RDMA,
+A5 AI CPU URMA, or A3 mapped lookup with fused dequantization. The existing
 [independent-owner configuration](../feature_guide/shared_engram.md) remains
 available through `standalone_pool`; do not mix standalone-pool fields with
 worker-pool fields. With neither pool selected, CPU offload continues to use

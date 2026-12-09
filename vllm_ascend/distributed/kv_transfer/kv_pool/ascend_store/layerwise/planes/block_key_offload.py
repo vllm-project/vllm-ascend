@@ -140,14 +140,14 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if load_spec is not None and not load_spec.layerwise_previous_step:
         start = load_spec.clamp_save_start(start, size)
     start = min(start, end)
-    view.save_key_block_offset = start
-    view.save_block_keys = [None] * (end - start)
+    view.transfer.save_key_block_offset = start
+    view.transfer.save_block_keys = [None] * (end - start)
     view.partial_block_index = partial
 
     ids = request.block_ids_by_group[group]
     if end > len(ids) or (partial is not None and (partial >= len(ids) or ids[partial] == 0)):
         raise ValueError("Mooncake offload save has no allocated checkpoint or block")
-    mask = request.store_masks[group] if request.store_masks is not None else None
+    mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
     snapshot_start = None
     transfer_size = getattr(worker, "cache_transfer_granularity", size)
     if not recurrent and size < transfer_size:
@@ -214,9 +214,9 @@ def _open_puts(worker, slots):
             # Use one request's source pages for a deduplicated public write.
             started.remove(key)
             if slot is None:
-                view.save_last_block_key = key
+                view.transfer.save_last_block_key = key
             else:
-                view.save_block_keys[slot] = key
+                view.transfer.save_block_keys[slot] = key
 
 
 def prepare_offload_sessions(
@@ -244,21 +244,21 @@ def prepare_offload_sessions(
         masks = worker._compute_reachable_load_masks(request, aligned)
         for group in worker.cacheable_group_ids:
             view = copy(request)
-            view.load_block_keys = []
-            view.load_keys = []
-            view.save_block_keys = []
+            view.transfer.load_block_keys = []
+            view.transfer.load_keys = []
+            view.transfer.save_block_keys = []
             view.partial_block_index = None
-            view.save_last_block_key = view.load_last_block_key = None
-            view.load_key_block_offset = 0
+            view.transfer.save_last_block_key = view.transfer.load_last_block_key = None
+            view.transfer.load_key_block_offset = 0
             hashes = get_block_hashes(request.block_hashes, worker.grouped_block_size[group], worker.hash_block_size)
             mask = masks[group] if masks is not None else None
             has_live_window = _num_retained_tokens(worker, group) is not None
             if cached != aligned and running and not has_live_window:
                 mask = None
             entries = _load_entries(worker, request, group, hashes, mask)
-            view.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
+            view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
             for key, index in entries:
-                view.load_block_keys[index] = key
+                view.transfer.load_block_keys[index] = key
                 get_slots.append((view, key, request.block_ids_by_group[group][index], index))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
@@ -270,8 +270,8 @@ def prepare_offload_sessions(
         _open_puts(worker, put_slots)
         for views in groups.values():
             for view in views:
-                if not any(view.save_block_keys):
-                    view.save_block_keys = []
+                if not any(view.transfer.save_block_keys):
+                    view.transfer.save_block_keys = []
     except Exception:
         worker._layer_load_aborted.set()
         worker._data_plane.finish_sessions()

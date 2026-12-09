@@ -36,6 +36,7 @@ from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
@@ -50,10 +51,11 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
-from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -70,7 +72,6 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
@@ -133,6 +134,11 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
+else:
+    from vllm.distributed.pp_transport import AsyncIntermediateTensors
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -250,6 +256,9 @@ class NPUWorker(GPUWorker):
             )
         vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
+        # Ascend's worker still owns the HCCL pipeline sends and their handles.
+        self._pp_send_work: list[Handle] = []
+
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
         else:
@@ -293,7 +302,7 @@ class NPUWorker(GPUWorker):
     def checkpoint_prepare(self) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_prepare is not validated on Ascend.")
 
-    def checkpoint_restore(self) -> None:
+    def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_restore is not validated on Ascend.")
 
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
@@ -983,10 +992,10 @@ class NPUWorker(GPUWorker):
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
 
-        if self._pp_send_work:  # type: ignore[has-type]
-            for handle in self._pp_send_work:  # type: ignore[has-type]
+        if self._pp_send_work:
+            for handle in self._pp_send_work:
                 handle.wait()
-            self._pp_send_work = []  # type: ignore[var-annotated]
+            self._pp_send_work = []
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
@@ -1192,6 +1201,8 @@ class NPUWorker(GPUWorker):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
+        # Skip startup objects in cyclic collections during inference, as GPUWorker does.
+        freeze_gc_heap()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall
@@ -1406,6 +1417,7 @@ class NPUWorker(GPUWorker):
         if is_start:
             from vllm.distributed.utils import get_worker_rank_suffix
 
+            validate_profile_prefix(profile_prefix)
             rank_suffix = get_worker_rank_suffix(global_rank=self.rank)
             trace_name = f"{profile_prefix}_{rank_suffix}" if profile_prefix else rank_suffix
 
@@ -1413,10 +1425,7 @@ class NPUWorker(GPUWorker):
                 profiler = TorchNPUProfilerWrapper(self.profiler_config, trace_name)
                 self.profiler = profiler
                 logger.debug("Starting torch profiler with trace name: %s", trace_name)
-            # Else: profiler already initialized. Restart profiling but keep the
-            # original trace name from the first initialization.
-            # vLLM main supports per-session profiler kwargs; the release
-            # wrapper has no slot for them.
+            profiler.set_output_name(trace_name)
             profiler.set_profiler_kwargs(profiler_kwargs)
             profiler.start(delay_iterations=delay_iterations, max_iterations=max_iterations)
         else:

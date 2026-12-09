@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorMetadata
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
@@ -30,6 +31,9 @@ DEFERS_FINALIZE = "defer_finalize" in inspect.signature(ActiveKVConnector.post_f
 
 def _connector(worker, *, producer):
     connector = object.__new__(SfaRemoteD2HConnector)
+    connector._kv_transfer_config = KVTransferConfig(
+        kv_connector="SfaRemoteD2HConnector", kv_role="kv_producer" if producer else "kv_consumer"
+    )
     connector.connector_worker = worker
     connector.is_producer = producer
     connector.is_consumer = not producer

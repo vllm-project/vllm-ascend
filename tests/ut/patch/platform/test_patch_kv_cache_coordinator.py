@@ -180,6 +180,10 @@ def _make_coordinator(
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 384])
 def test_coordinator_uses_resolved_retention_interval(monkeypatch, retention_interval):
+    if retention_interval == 384 and not vllm_version_is("0.34.0"):
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
+        return
     coordinator = _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
     assert coordinator.retention_interval == retention_interval
 
@@ -266,19 +270,19 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
 
 @pytest.mark.parametrize("num_pages", [1, 5])
 def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
-    register = getattr(single_type_kv_cache_manager, "register_all_kvcache_specs", None)
-    if register is not None:
-        register(None)
+    if vllm_version_is("0.34.0"):
+        single_type_kv_cache_manager.register_all_kvcache_specs(None)
     init_none_hash(sha256)
     config = _hybrid_config(retention_interval=0)
     config.num_blocks = 16
+    core_options: dict[str, Any] = {}
     if vllm_version_is("0.34.0"):
         config.kv_cache_groups = [
             KVCacheGroupSpec(["target", "draft"], FA_SPEC, is_eagle_group=True),
             KVCacheGroupSpec(["state"], replace(MAMBA_SPEC, block_size=HASH_BLOCK_SIZE)),
         ]
+        core_options = {"use_eagle": False, "pcp_world_size": 1}
     config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
-    core_options: dict[str, Any] = {"use_eagle": False} if vllm_version_is("0.34.0") else {}
     coordinator = AscendHybridKVCacheCoordinator(
         config,
         max_model_len=1024,
@@ -286,7 +290,6 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         scheduler_block_size=HASH_BLOCK_SIZE,
         hash_block_size=HASH_BLOCK_SIZE,
         num_hash_lookahead_tokens=1,

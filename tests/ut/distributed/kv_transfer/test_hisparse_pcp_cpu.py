@@ -367,7 +367,9 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     monkeypatch.setattr(
         sfa_hisparse,
         "build_hisparse_prefill_staging_plan",
-        lambda table, *args: NS(block_table=table, block_size=128),
+        lambda table, _lengths, block_size, _capacity, first_request: NS(
+            block_table=table, block_size=block_size, first_request=first_request
+        ),
     )
     built = builder._build(common, pcp_context=context)
     assert calls == [(padded, padded)]
@@ -376,6 +378,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     if padding:
         assert built.req_id_per_token[-1].item() == num_reqs - 1
     if prefill_lens:
+        assert built.prefill.host_staging_plan.first_request == num_decodes
         source = torch.zeros(1, 128, 2)
         cache = NS(
             view=None,
