@@ -314,6 +314,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
         token_to_req=pages.new_empty(rows), logical_positions=pages.new_empty(rows), seq_lens=pages.new_empty(3)
     )
     layer = SimpleNamespace(
+        kv_cache=(key, value),
         num_heads=12,
         num_kv_heads=1,
         head_dim=256,
@@ -366,7 +367,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
 
     def dispatch(meta):
         return impl._dispatch_qsa(
-            layer, query, (key, value), meta, output, raw.token_to_req, raw.logical_positions, raw.seq_lens
+            layer, query, layer.kv_cache, meta, output, raw.token_to_req, raw.logical_positions, raw.seq_lens
         )
 
     uniform = [query_width] * 3

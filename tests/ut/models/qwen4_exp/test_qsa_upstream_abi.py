@@ -818,7 +818,9 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
     assert eligible == (layout == "contiguous")
 
 
-def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
+@pytest.mark.parametrize("layout", ["PA_BBND", "PA_BNBD"])
+def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, layout):
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     starts = torch.tensor([0, 3, 5], dtype=torch.int32)
     seq_lens = torch.tensor([6, 9], dtype=torch.int32)
     pages = torch.tensor([[1], [0]], dtype=torch.int32)
@@ -850,7 +852,9 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
         topk_indices_buffer=torch.zeros((5, 515), dtype=torch.int32),
     )
     query = torch.zeros(5, 2, 128, dtype=torch.bfloat16)
-    cache = torch.zeros(2, 128, 1, 128, dtype=query.dtype)
+    shape = (2, 128, 1, 128) if layout == "PA_BBND" else (2, 1, 128, 128)
+    cache = torch.zeros(shape, dtype=query.dtype)
+    layer.kv_cache = (cache, cache)
     schedule = torch.tensor([17], dtype=torch.int32)
     generate = Mock(return_value=schedule)
     attention = Mock(return_value=(query, None))
@@ -861,7 +865,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
     adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
     impl = qsa.AscendQSAImpl(2, 128, 128**-0.5, 1, "auto")
     impl._dispatch_qsa(
-        layer, query, (cache, cache), main, torch.empty_like(query), raw.token_to_req, raw.logical_positions, seq_lens
+        layer, query, layer.kv_cache, main, torch.empty_like(query), raw.token_to_req, raw.logical_positions, seq_lens
     )
 
     generate.assert_called_once()
@@ -873,4 +877,5 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
     assert executed["cu_seqlens_q"] is prepared["cu_seqlens_q"]
     assert executed["seqused_kv"] is prepared["seqused_kv"] is seq_lens
     assert executed["block_table"] is pages
+    assert prepared["layout_kv"] == executed["layout_kv"] == layout
     assert executed["metadata"] is schedule

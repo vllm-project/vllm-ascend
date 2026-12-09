@@ -19,8 +19,7 @@ import torch
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
-from .cache_config import use_hnd_kv_cache_layout
-from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
+from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
@@ -367,7 +366,6 @@ class Qwen4ExpPreparedInputAdapter:
         token_to_req = raw.token_to_req[:rows]
         positions = raw.logical_positions[:rows]
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
-        num_kv_heads = int(layer.num_kv_heads)
         is_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
         field = "qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_gbsa_metadata"
         quant_mode = int(GBSAQuantMode.MXFP8) if is_mxfp8 else 0
@@ -407,7 +405,8 @@ class Qwen4ExpPreparedInputAdapter:
                 graph_cu_q.copy_(graph_offsets)
             return
         max_query_len = max(int(main.max_query_len), 1) if request_layout else 1
-        layout_kv = "PA_BNBD" if not is_mxfp8 and use_hnd_kv_cache_layout() else "PA_BBND"
+        # Match dispatch even when target and draft bind different cache layouts.
+        num_kv_heads, layout_kv = resolve_qsa_kv_layout(layer.kv_cache[0])
         signature = (
             field,
             layout_kv,
