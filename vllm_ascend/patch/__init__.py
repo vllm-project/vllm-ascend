@@ -1519,3 +1519,20 @@
 #       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
 #       PR #71659 natively.
 #
+# ** File: platform/patch_decode_bench_connector.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `DecodeBenchConnectorWorker` and `KVCacheManager` connector lookup.
+#    Why:
+#       Whole-pool tuple fills overwrite other requests' recurrent state;
+#       stale SWA groups can have empty tables before prefix truncation.
+#    How:
+#       Fill only allocated logical blocks, including physical page ratios,
+#       and restore synthetic SWA prefixes with null table entries. Real
+#       connectors keep upstream lookup behavior. Synthetic fills run only
+#       during request admission; no decode device synchronization is added.
+#    Related PR (if no, explain why):
+#       Extracted from Ascend #24901. No upstream PR has been opened while
+#       validating the generic DecodeBench fixes against the spec-owned API.
+#    Future Plan:
+#       Upstream per-request hybrid fills and SWA table recovery, then remove
+#       this bridge once supported vLLM releases include both fixes.
