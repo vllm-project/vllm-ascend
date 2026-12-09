@@ -630,11 +630,33 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             q_descale=preprocessed.dequant_scale_q_nope,
         )
 
-    def _prepare_dcp_flashmla_current(self, flash, q_nope, q_pe, k_nope, k_pe):
+    def _prepare_dcp_flashmla_window(self, flash, q_nope, q_pe, k_nope, k_pe, history_cache):
+        """Pack only the partial boundary page and visible current prefix."""
+        current = flash.current
+        assert current is not None and isinstance(current.cache, torch.Tensor)
+        assert current.current_sources is not None
+        assert current.boundary_slots is not None and current.boundary_sources is not None
+        current.query[..., : self.kv_lora_rank].copy_(q_nope)
+        current.query[..., self.kv_lora_rank :].copy_(q_pe)
+        scratch = current.cache.view(-1, self.kv_lora_rank + self.qk_rope_head_dim)
+        block_size = history_cache.shape[1]
+        boundary_pages = torch.div(current.boundary_sources.flatten(), block_size, rounding_mode="floor")
+        boundary_offsets = current.boundary_sources.flatten() % block_size
+        boundary_kv = history_cache[boundary_pages, boundary_offsets, 0]
+        scratch.index_copy_(0, current.boundary_slots.flatten(), boundary_kv)
+        current_kv = torch.cat((k_nope, k_pe), dim=-1)[:, 0]
+        source_tokens = current.current_sources.flatten()
+        scratch.index_copy_(0, current.slots.flatten(), current_kv.index_select(0, source_tokens))
+
+    def _prepare_dcp_flashmla_current(self, flash, q_nope, q_pe, k_nope, k_pe, history_cache=None):
         """Stage current KV and Q on the main stream before history packing."""
         current = flash.current
         assert current is not None
         assert k_nope is not None and k_pe is not None
+        if getattr(current, "boundary_sources", None) is not None:
+            assert history_cache is not None
+            self._prepare_dcp_flashmla_window(flash, q_nope, q_pe, k_nope, k_pe, history_cache)
+            return
         if self.use_quant_flashmla and (k_nope.dtype != current.cache.dtype or k_pe.dtype != current.cache.dtype):
             raise RuntimeError("QuantFlashMLA DCP current KV must use the writer's quantized FP8 rows")
         if isinstance(current.cache, tuple):
@@ -661,7 +683,10 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             assert current is not None
             query, cache = current.query, current.cache
             adapter, schedule = current.adapter, current.schedule
-            block_table, cache_lens, attn_mask = current.block_table, flash.used_q, current.attn_mask
+            block_table, attn_mask = current.block_table, current.attn_mask
+            cache_lens = getattr(current, "cache_lens", None)
+            if cache_lens is None:
+                cache_lens = flash.used_q
             output_mask = getattr(current, "output_mask", None)
         else:
             query, cache = flash.query, k_nope
@@ -681,13 +706,17 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 "q_descale": q_descale.reshape(query.shape[0], query.shape[1]).contiguous(),
                 "k_descale": self.fak_descale_float.view(1),
             }
+        if attention_kind is CPKVScope.CURRENT and getattr(current, "cu", None) is not None:
+            cu, used_q = current.cu, current.used_q
+        else:
+            cu, used_q = flash.cu, flash.used_q
         output, lse = adapter.attention(
             query,
             cache,
             block_table=block_table,
             cache_seqlens=cache_lens,
-            cu_seqlens_q=flash.cu,
-            seqused_q=flash.used_q,
+            cu_seqlens_q=cu,
+            seqused_q=used_q,
             metadata=schedule,
             attn_mask=attn_mask,
             **({"output_mask": output_mask, "normalize_output": False} if output_mask is not None else {}),
@@ -804,12 +833,23 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             history_k_nope, history_k_pe = cache_k_nope, None
 
         has_current = flash is None or flash.current is not None
+        windowed_flashmla = (
+            has_current and flash is not None and getattr(flash.current, "boundary_sources", None) is not None
+        )
         if has_current:
             assert current_k_nope is not None and current_k_pe is not None
-            current_q_nope, current_q_pe = self._local_decode_query(q_nope, q_pe, num_heads=self.num_heads)
-            current_q_descale = (
-                self._local_decode_query(q_descale, num_heads=self.num_heads)[0] if self.use_quant_flashmla else None
-            )
+            if windowed_flashmla:
+                # The scratch cache holds this rank's window boundary, not a
+                # replicated current chunk. Its gathered heads must be exchanged.
+                current_q_nope, current_q_pe = q_nope, q_pe
+                current_q_descale = q_descale
+            else:
+                current_q_nope, current_q_pe = self._local_decode_query(q_nope, q_pe, num_heads=self.num_heads)
+                current_q_descale = (
+                    self._local_decode_query(q_descale, num_heads=self.num_heads)[0]
+                    if self.use_quant_flashmla
+                    else None
+                )
             current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, self.kv_lora_rank).contiguous()
             current_k_pe = current_k_pe.view(num_tokens, self.num_kv_heads, self.qk_rope_head_dim).contiguous()
 
@@ -873,7 +913,14 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         current_output = current_lse = None
         if has_current:
             if flash is not None:
-                self._prepare_dcp_flashmla_current(flash, current_q_nope, current_q_pe, current_k_nope, current_k_pe)
+                self._prepare_dcp_flashmla_current(
+                    flash,
+                    current_q_nope,
+                    current_q_pe,
+                    current_k_nope,
+                    current_k_pe,
+                    history_cache=history_k_nope,
+                )
             attn_stream = cp_decode_comm_stream()
             current_inputs_ready = main_stream.record_event()
             current_tensors: tuple[torch.Tensor | None, ...] = (
@@ -898,6 +945,12 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                     current.slots,
                     current.attn_mask,
                     getattr(current, "output_mask", None),
+                    getattr(current, "cache_lens", None),
+                    getattr(current, "cu", None),
+                    getattr(current, "used_q", None),
+                    getattr(current, "current_sources", None),
+                    getattr(current, "boundary_slots", None),
+                    getattr(current, "boundary_sources", None),
                     flash.cu,
                     flash.used_q,
                     flash.token_live,
@@ -907,7 +960,6 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                     tensor.record_stream(attn_stream)
             with torch.npu.stream(attn_stream):
                 attn_stream.wait_event(current_inputs_ready)
-                # Replicated current KV contributes once for this rank's heads.
                 if flash is None:
                     assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
                     assert decode_meta.actual_seq_lengths_q is not None
@@ -941,16 +993,35 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             current_output.record_stream(main_stream)
             current_lse.record_stream(main_stream)
 
+        if windowed_flashmla:
+            main_stream.wait_event(current_attn_done)
+            # Fold full pages and the local boundary before the sole DCP
+            # exchange. FP32 packing preserves the LSE needed by that exchange.
+            history_dtype = history_output.dtype
+            packed_history = torch.cat((history_output.float(), history_lse), dim=-1).unsqueeze(0).contiguous()
+            combined = fused_dcp_lse_combine(
+                packed_history,
+                self.kv_lora_rank,
+                scatter_dim=1,
+                return_lse=True,
+                local_output=current_output,
+                local_lse=current_lse,
+                local_output_mask=getattr(flash.current, "output_mask", None),
+            )
+            history_output = combined[..., : self.kv_lora_rank].to(history_dtype)
+            history_lse = combined[..., self.kv_lora_rank :]
+            current_output = current_lse = None
+
         history_recv = self._merge_dcp_attention_output(
             history_output,
             history_lse,
             defer_combine=True,
             output_mask=getattr(flash, "output_mask", None),
         )
-        if has_current:
+        if has_current and not windowed_flashmla:
             main_stream.wait_event(current_attn_done)
-        # Reduce all history shards and the replicated current chunk exactly
-        # once, reading current tensors directly without packing them.
+        # Ordinary DSpark current KV is replicated and contributes only to its
+        # local heads. Windowed FlashMLA was folded into history above instead.
         attn_output = fused_dcp_lse_combine(
             history_recv,
             self.kv_lora_rank,
@@ -959,7 +1030,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             local_lse=current_lse,
             **(
                 {"local_output_mask": flash.current.output_mask}
-                if has_current and flash is not None and getattr(flash.current, "output_mask", None) is not None
+                if current_output is not None
+                and flash is not None
+                and getattr(flash.current, "output_mask", None) is not None
                 else {}
             ),
         )

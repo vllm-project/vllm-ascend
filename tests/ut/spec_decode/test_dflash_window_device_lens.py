@@ -37,7 +37,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
         (AscendMLAImpl, True, True, None),
         (AscendMLAImpl, False, False, "must be causal"),
         (AscendMlaDCPImpl, True, False, None),
-        (AscendMlaDCPImpl, True, True, "decode context parallelism"),
+        (AscendMlaDCPImpl, True, True, None),
         (AscendMlaDCPImpl, False, False, "must be causal"),
     ],
 )

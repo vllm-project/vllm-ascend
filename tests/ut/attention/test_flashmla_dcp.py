@@ -65,18 +65,37 @@ def paged_attention(query, cache, **kwargs):
         keys = cache[blocks, indices % 128, 0].double()
         for offset in range(qlen):
             token = int(cu[request]) + offset
-            visible = length - qlen + offset + 1 if kwargs["mask_mode"] == 3 else length
-            scores = query[token].double() @ keys[:visible].T * kwargs["softmax_scale"]
-            output[:, token] = (scores.softmax(-1) @ keys[:visible, :512]).to(query.dtype)
+            visible = length - qlen + offset + 1 if kwargs["mask_mode"] in (3, 4) else length
+            start = max(0, visible - kwargs["win_left"] - 1) if kwargs["mask_mode"] == 4 else 0
+            scores = query[token].double() @ keys[start:visible].T * kwargs["softmax_scale"]
+            output[:, token] = (scores.softmax(-1) @ keys[start:visible, :512]).to(query.dtype)
             lse[:, token] = scores.logsumexp(-1).float()
     return output, lse
 
 
-def combine_outputs(recv, head_dim, *, scatter_dim, local_output=None, local_lse=None):
+def combine_outputs(
+    recv,
+    head_dim,
+    *,
+    scatter_dim,
+    return_lse=False,
+    local_output=None,
+    local_lse=None,
+    local_output_mask=None,
+    **kwargs,
+):
     assert head_dim == 512 and scatter_dim == 1
-    outputs, lses = recv
+    if isinstance(recv, torch.Tensor):
+        assert recv.ndim == 4 and recv.shape[0] == 1 and recv.shape[-1] == head_dim + 1
+        result_dtype = recv.dtype
+        outputs, lses = [recv[0, ..., :head_dim]], [recv[0, ..., head_dim:]]
+    else:
+        outputs, lses = recv
+        result_dtype = recv[0][0].dtype
     if local_output is not None:
         outputs = [*outputs, local_output]
+        if local_output_mask is not None:
+            local_lse = local_lse.masked_fill(local_output_mask[:, None, None], -torch.inf)
         lses = [*lses, local_lse]
     outputs = torch.stack(outputs).double()
     stats = torch.stack(lses).double()
@@ -85,9 +104,14 @@ def combine_outputs(recv, head_dim, *, scatter_dim, local_output=None, local_lse
     maximum = stats.amax(0)
     maximum = torch.where(torch.isfinite(maximum), maximum, 0)
     weights = torch.exp(stats - maximum)
+    normalizer = weights.sum(0)
     outputs = torch.where(valid, outputs, 0)
-    result = (outputs * weights).sum(0) / weights.sum(0).clamp_min(1e-300)
-    return result.to(recv[0][0].dtype)
+    result = (outputs * weights).sum(0) / normalizer.clamp_min(1e-300)
+    result = result.to(result_dtype)
+    if return_lse:
+        merged_lse = (maximum + normalizer.log()).to(torch.float32)
+        return torch.cat((result, merged_lse), dim=-1)
+    return result
 
 
 @pytest.fixture
@@ -187,7 +211,7 @@ def runtime(monkeypatch):
     metadata_op = Mock(side_effect=schedule)
 
     def attention(query, cache, **kwargs):
-        kind = "current" if kwargs["mask_mode"] == 3 else "history"
+        kind = "current" if kwargs["mask_mode"] in (3, 4) else "history"
         events.append((kind, active_stream[0]))
         return paged_attention(query, cache, **kwargs)
 
@@ -277,6 +301,7 @@ def runtime(monkeypatch):
         name: load_method("vllm_ascend/attention/context_parallel/mla_cp.py", "AscendMlaDCPImpl", name, scope)
         for name in (
             "_forward_external_flashmla",
+            "_prepare_dcp_flashmla_window",
             "_prepare_dcp_flashmla_current",
             "_run_dcp_flashmla_attention",
             "_forward_decode_split_attention",
@@ -1329,3 +1354,254 @@ def test_split_current_and_history_masks_refresh_independently(runtime, monkeypa
     assert replay.output_mask.tolist() == [False, True, True]
     assert replay.current.output_mask.tolist() == [False, True, True]
     assert replay.current.slots.tolist() == [0, -1, -1]
+
+
+@pytest.mark.parametrize("interleave", [1, 4, 128])
+def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatch, interleave):
+    torch.manual_seed(97)
+    size, local_heads, window = 8, 8, 1024
+    queries, histories = [3, 2, 1], [1028, 129, 0]
+    lengths = [history + query for history, query in zip(histories, queries)]
+    tokens = sum(queries)
+    keys = [torch.randn(length, 576, dtype=torch.float16) * 0.2 for length in lengths]
+    query = torch.randn(tokens, size * local_heads, 576, dtype=torch.float16) * 0.2
+    positions = torch.cat([torch.arange(history, history + count) for history, count in zip(histories, queries)])
+    current_kv = torch.cat([sequence[-count:] for sequence, count in zip(keys, queries)])[:, None]
+    history_partials = []
+    scratch_partials = []
+    states = []
+    for rank in range(size):
+        builder = runtime.builder(
+            size=size,
+            rank=rank,
+            interleave=interleave,
+            heads=local_heads,
+            dtype=torch.float16,
+            sliding_window=window,
+            query_capacity=4,
+        )
+        inputs = common(lengths, queries, tokens=tokens)
+        inputs.positions = positions
+        inputs.block_table_tensor = torch.tensor([[1, 3, 5], [2, 4, 6], [7, 8, 9]], dtype=torch.int32)
+        flash = builder.build(inputs, 3, tokens, False)
+        stride = 128 * 576 + 32
+        backing = torch.full((10 * stride + 64,), 17.0, dtype=torch.float16)
+        cache = backing.as_strided((10, 128, 1, 576), (stride, 576, 576, 1), 32)
+        for request, sequence in enumerate(keys):
+            owners = torch.arange(sequence.shape[0]) // interleave % size
+            local = sequence[owners == rank]
+            for index, row in enumerate(local):
+                block = int(inputs.block_table_tensor[request, index // 128])
+                cache[block, index % 128, 0].copy_(row)
+        impl = runtime.bind(
+            SimpleNamespace(
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                num_kv_heads=1,
+                num_heads=local_heads,
+                use_quant_flashmla=False,
+                dcp_size=size,
+                dcp_rank=rank,
+                dcp_group=SimpleNamespace(unique_name="cpu-dcp"),
+                _v_up_proj_batch_major=lambda latent: latent,
+            )
+        )
+        owned = slice(rank * local_heads, (rank + 1) * local_heads)
+        impl._prepare_dcp_flashmla_window(
+            flash,
+            query[..., :512],
+            query[..., 512:],
+            current_kv[..., :512],
+            current_kv[..., 512:],
+            cache,
+        )
+        for request, (sequence, history, count) in enumerate(zip(keys, histories, queries)):
+            for offset in range(count):
+                token = sum(queries[:request]) + offset
+                position = history + offset
+                start = max(0, position - window + 1)
+                local_start = int(
+                    local_lengths(
+                        torch.tensor(start),
+                        dcp_size=size,
+                        dcp_rank=rank,
+                        cp_kv_cache_interleave_size=interleave,
+                    )
+                )
+                first_full = (local_start + 127) // 128 * 128
+                global_history = torch.arange(start, history)
+                owners = global_history // interleave % size
+                local_indices = (
+                    local_lengths(
+                        global_history + 1,
+                        dcp_size=size,
+                        dcp_rank=rank,
+                        cp_kv_cache_interleave_size=interleave,
+                    )
+                    - 1
+                )
+                boundary = sequence[global_history[(owners == rank) & (local_indices < first_full)]]
+                scratch_parts = [boundary]
+                if rank == 0:
+                    scratch_parts.append(sequence[history : position + 1])
+                scratch_expected = torch.cat(scratch_parts)
+                scratch_length = int(flash.current.cache_lens[token])
+                rows = torch.arange(scratch_length)
+                scratch_actual = flash.current.cache[
+                    flash.current.block_table[token, rows // 128], rows % 128, 0
+                ]
+                torch.testing.assert_close(scratch_actual, scratch_expected)
+                full_expected = sequence[global_history[(owners == rank) & (local_indices >= first_full)]]
+                full_rows = torch.arange(int(flash.cache_lens[token]))
+                full_actual = cache[flash.block_table[token, full_rows // 128], full_rows % 128, 0]
+                torch.testing.assert_close(full_actual, full_expected)
+        flash.query.copy_(query)
+        history_partials.append(
+            flash.adapter.attention(
+                flash.query,
+                cache,
+                block_table=flash.block_table,
+                cache_seqlens=flash.cache_lens,
+                cu_seqlens_q=flash.cu,
+                seqused_q=flash.used_q,
+                metadata=flash.schedule,
+                attn_mask=None,
+            )
+        )
+        scratch_partials.append(
+            flash.current.adapter.attention(
+                flash.current.query,
+                flash.current.cache,
+                block_table=flash.current.block_table,
+                cache_seqlens=flash.current.cache_lens,
+                cu_seqlens_q=flash.current.cu,
+                seqused_q=flash.current.used_q,
+                metadata=flash.current.schedule,
+                attn_mask=flash.current.attn_mask,
+            )
+        )
+        states.append((builder, inputs, flash, cache, backing, backing.clone(), impl, owned))
+
+    combined_partials = []
+    for (history_output, history_lse), (scratch_output, scratch_lse) in zip(history_partials, scratch_partials):
+        combined = combine_outputs(
+            (
+                [history_output.transpose(0, 1).float()],
+                [history_lse.transpose(0, 1).unsqueeze(-1)],
+            ),
+            512,
+            scatter_dim=1,
+            return_lse=True,
+            local_output=scratch_output.transpose(0, 1),
+            local_lse=scratch_lse.transpose(0, 1).unsqueeze(-1),
+        )
+        combined[..., :512] = combined[..., :512].to(history_output.dtype)
+        combined_partials.append(combined)
+
+    expected = torch.zeros(tokens, size * local_heads, 512, dtype=torch.float64)
+    for request, (sequence, history, count) in enumerate(zip(keys, histories, queries)):
+        request_start = sum(queries[:request])
+        for offset in range(count):
+            token = request_start + offset
+            position = history + offset
+            start = max(0, position - window + 1)
+            visible = sequence[start : position + 1].double()
+            scores = query[token].double() @ visible.T * 0.125
+            expected[token] = scores.softmax(-1) @ visible[:, :512]
+
+    for rank, (builder, inputs, flash, cache, backing, snapshot, impl, owned) in enumerate(states):
+
+        def exchange(output, lse, world_size, scatter_dim, group, *, defer_combine, rank=rank, owned=owned, **kwargs):
+            assert (world_size, scatter_dim, group, defer_combine) == (size, 1, "cpu-dcp", True)
+            expected_partial = combined_partials[rank]
+            torch.testing.assert_close(output, expected_partial[..., :512].to(output.dtype))
+            torch.testing.assert_close(lse, expected_partial[..., 512:])
+            return (
+                [partial[:, owned, :512].to(output.dtype) for partial in combined_partials],
+                [partial[:, owned, 512:] for partial in combined_partials],
+            )
+
+        monkeypatch.setattr(torch.ops.vllm, "dcp_a2a_fused", exchange, raising=False)
+
+        def combine(
+            recv,
+            head_dim,
+            *,
+            scatter_dim,
+            return_lse=False,
+            local_output=None,
+            local_lse=None,
+            rank=rank,
+            **kwargs,
+        ):
+            if return_lse:
+                history_output, history_lse = history_partials[rank]
+                scratch_output, scratch_lse = scratch_partials[rank]
+                assert recv.shape == (1, tokens, size * local_heads, 513)
+                assert recv.dtype == torch.float32 and recv.is_contiguous()
+                torch.testing.assert_close(recv[0, ..., :512], history_output.transpose(0, 1).float())
+                torch.testing.assert_close(recv[0, ..., 512:], history_lse.transpose(0, 1).unsqueeze(-1))
+                torch.testing.assert_close(local_output, scratch_output.transpose(0, 1))
+                torch.testing.assert_close(local_lse, scratch_lse.transpose(0, 1).unsqueeze(-1))
+            else:
+                assert local_output is None and local_lse is None
+            return combine_outputs(
+                recv,
+                head_dim,
+                scatter_dim=scatter_dim,
+                return_lse=return_lse,
+                local_output=local_output,
+                local_lse=local_lse,
+                **kwargs,
+            )
+
+        runtime.scope["fused_dcp_lse_combine"] = combine
+        preprocessed = SimpleNamespace(
+            ql_nope=query[..., :512],
+            q_pe=query[..., 512:],
+            dequant_scale_q_nope=None,
+            current_k_nope=current_kv[..., :512],
+            current_k_pe=current_kv[..., 512:],
+        )
+        result = runtime.forward(impl, preprocessed, cache, SimpleNamespace(external_flashmla=flash, decode=None))
+        torch.testing.assert_close(result[:tokens].double(), expected[:, owned], atol=8e-4, rtol=0.02)
+        assert torch.equal(backing, snapshot)
+        assert flash.current.adapter.config.mask_mode == 4
+        assert flash.adapter.config.mask_mode == 0
+        assert runtime.attention_op.call_count >= 2
+
+
+def test_windowed_dcp_replay_refreshes_lengths_without_host_reads(runtime, monkeypatch):
+    builder = runtime.builder(size=8, rank=3, interleave=4, heads=8, sliding_window=1024, query_capacity=4)
+    inputs = common([1034], [4], tokens=8)
+    inputs.positions = torch.arange(1030, 1034)
+    flash = builder.build(inputs, 1, 4, False, retain_for_graph=True)
+    pointers = addresses(flash)
+    assert flash.cache_lens.shape[0] == 8
+    assert flash.current.cache_lens.shape[0] == 8
+    assert flash.token_live.tolist() == [True] * 4 + [False] * 4
+    assert not flash.token_live[4:].any() and not flash.cache_lens[4:].any()
+    assert not flash.current.cache_lens[4:].any()
+
+    replay_inputs = common([1032], [2], tokens=8)
+    replay_inputs.positions = torch.arange(1030, 1032)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("window metadata refresh must stay on device")
+
+    with monkeypatch.context() as patch:
+        for method in ("item", "tolist", "cpu", "numpy", "__bool__"):
+            patch.setattr(torch.Tensor, method, forbidden)
+        replay = builder.build(replay_inputs, 1, 2, False)
+    assert replay is flash and addresses(replay) == pointers
+    assert replay.token_live.tolist() == [True, True] + [False] * 6
+    assert replay.used_q.tolist() == [1, 1] + [0] * 6
+    assert replay.current.used_q.tolist() == replay.used_q.tolist()
+    assert replay.slots.tolist() == [-1] * 8
+
+    with builder.limit_query_positions(torch.tensor([1030]), 1031):
+        clipped = builder.build(inputs, 1, 4, False)
+    assert clipped.token_live.tolist() == [True] + [False] * 7
+    assert clipped.current.cache_lens[1:].sum() == 0
+    recovered = builder.build(inputs, 1, 4, False)
+    assert recovered.token_live.tolist() == [True] * 4 + [False] * 4

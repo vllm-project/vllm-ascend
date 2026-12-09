@@ -293,7 +293,9 @@ def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
     assert not impl._can_use_flashmla(dflash_draft_window=True)
     ops_available = True
     config.parallel_config.decode_context_parallel_size = 2
-    assert not impl._can_use_flashmla(dflash_draft_window=True)
+    assert not impl._can_use_flashmla(dflash_draft_window=True)  # 24 gathered heads are unsupported.
+    config.parallel_config.decode_context_parallel_size = 8
+    assert impl._can_use_flashmla(dflash_draft_window=True)  # DCP8 gathers all 96 K3.1 heads.
     config.parallel_config.decode_context_parallel_size = 1
     impl.use_pcp = True
     assert not impl._can_use_flashmla(dflash_draft_window=True)
