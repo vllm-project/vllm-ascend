@@ -103,6 +103,7 @@ from vllm_ascend.ops.kimi_kda import (
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
+from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -1004,6 +1005,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The fused O-projection also returns a token shard on its fallback
         # path. Reducing it again would shrink the prefix relative to the bank.
         if self.use_sequence_parallel and not self.fuse_o_proj_mm_reduce_scatter:
+            if isinstance(self.self_attn, AscendKimiK3DeltaAttention):
+                tp_size = get_tensor_model_parallel_world_size()
+                num_pad_rows = (-hidden_states.shape[0]) % tp_size
+                if num_pad_rows > 0:
+                    hidden_states = pad_rows(hidden_states, num_pad_rows)
             hidden_states = sp_reduce_scatter(hidden_states)
 
         if prefix_sum is None:

@@ -18,6 +18,7 @@
 #
 import atexit
 import gc
+import mmap
 import os
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
@@ -53,6 +54,10 @@ def create_and_map(allocation_handle: HandleType) -> None:
 
 def unmap_and_release(allocation_handle: HandleType) -> None:
     python_unmap_and_release(*allocation_handle)
+
+
+# Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
+_PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
 
 
 # TODO: Use the upstream implementation once torch_npu provides the
@@ -150,13 +155,27 @@ class CaMemAllocator(CuMemAllocator):
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+        backup = torch.frombuffer(mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE), dtype=torch.uint8)
+        try:
+            torch.ops._C_ascend.register_pinned_host_mmap(backup)
+        except Exception as exc:
+            logger.warning_once(
+                "aclrtHostRegisterV2 failed for a CaMem CPU backup; sleep mode host "
+                "backups fall back to pageable memory: %s",
+                str(exc),
+            )
+        else:
+            setattr(backup, _PINNED_HOST_BACKUP_ATTR, True)
+        return backup
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:
-        # Pin-memory backups are owned by PyTorch's host allocator. Dropping
-        # the tensor releases the block; no ACL/CUDA unregister is needed.
-        return None
+        if getattr(backup, _PINNED_HOST_BACKUP_ATTR, False):
+            setattr(backup, _PINNED_HOST_BACKUP_ATTR, False)
+            try:
+                torch.ops._C_ascend.unregister_pinned_host_mmap(backup)
+            except Exception as exc:
+                logger.warning_once("aclrtHostUnregister failed for a CaMem CPU backup: %s", str(exc))
 
     def _python_free_callback(self, ptr: int) -> HandleType:
         """Internal method to look up the allocation data
@@ -164,6 +183,7 @@ class CaMemAllocator(CuMemAllocator):
         """
         data = self.pointer_to_data.pop(ptr)
         if data.cpu_backup_tensor is not None:
+            self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
         # Drain pending kernels before the C extension's aclrtUnmapMem.
         # The pluggable allocator path doesn't defer reclaim like the

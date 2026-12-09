@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticTensorSym
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
@@ -238,3 +239,19 @@ class TestAscendW8A8LinearMethod(TestBase):
         torch.testing.assert_close(layer.aclnn_input_scale.data, torch.full((4,), 0.5, dtype=torch.float32))
         torch.testing.assert_close(layer.aclnn_input_scale_reciprocal, torch.full((4,), 2.0, dtype=torch.float32))
         torch.testing.assert_close(layer.aclnn_input_offset, torch.full((4,), 5.0, dtype=torch.float32))
+
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_static.maybe_trans_nz", side_effect=identity)
+    def test_static_key_implies_fused_scale_attrs(self, _mock_trans_nz):
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(torch.ones(3, 4, dtype=torch.int8), requires_grad=False)
+        layer.input_scale = torch.nn.Parameter(torch.tensor([0.125]), requires_grad=False)
+        layer.input_offset = torch.nn.Parameter(torch.tensor([7], dtype=torch.int8), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(torch.ones(3, 1), requires_grad=False)
+        layer.weight_offset = torch.nn.Parameter(torch.ones(3, 1), requires_grad=False)
+        layer.deq_scale = torch.nn.Parameter(torch.ones(3), requires_grad=False)
+
+        self.method.process_weights_after_loading(layer)
+
+        self.assertIs(self.method.input_quant_key(), kInt8StaticTensorSym)
+        self.assertIsNotNone(getattr(layer, "aclnn_input_scale", None))
+        self.assertIsNotNone(getattr(layer, "aclnn_input_offset", None))
