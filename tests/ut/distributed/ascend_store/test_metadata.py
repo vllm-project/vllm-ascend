@@ -347,23 +347,33 @@ class TestChunkedTokenDatabase(unittest.TestCase):
         layer_key = pool_key_result[0][2].split_layers(2)[1]
         self.assertIn("@group:1@cache_role:kv@cache_family:c2@layer_id:1", layer_key.to_string())
 
-    def test_key_strings_pre_shard_after_filtering(self):
+    def test_key_strings_shard_by_absolute_block_index(self):
+        # Ownership keys on the absolute chunk index, so a chunk_filter that
+        # differs across ranks (divergent save frontiers) cannot reassign a
+        # block to a different shard.
         hashes = ["a", "b", "c", "d"]
         store_mask = [True, False, True, True]
-        predicate = MagicMock(return_value=True)
-        result = list(
-            self.db.process_token_key_strings_with_block_ids(
-                64,
-                hashes,
-                [10, 11, 12, 13],
-                chunk_mask=store_mask,
-                chunk_filter=predicate,
-                shard_rank=1,
-                shard_size=2,
-            )
+        predicates = (
+            MagicMock(return_value=True),
+            MagicMock(side_effect=lambda start: start != 0),
         )
-        self.assertEqual([(start, end, block_id) for start, end, _, _, block_id in result], [(32, 48, 12)])
-        self.assertEqual(predicate.call_count, 3)
+        for predicate in predicates:
+            with self.subTest(predicate=predicate):
+                result = list(
+                    self.db.process_token_key_strings_with_block_ids(
+                        64,
+                        hashes,
+                        [10, 11, 12, 13],
+                        chunk_mask=store_mask,
+                        chunk_filter=predicate,
+                        shard_rank=1,
+                        shard_size=2,
+                    )
+                )
+                # chunk 3 owns shard 1 regardless of whether chunk 0 passed
+                # the filter.
+                self.assertEqual([(start, end, block_id) for start, end, _, _, block_id in result], [(48, 64, 13)])
+                self.assertEqual(predicate.call_count, 3)
 
     def test_lookup_mask_start_and_short_mask_bounds(self):
         for mask, expected in ((None, [32, 48]), ([], []), ([True, True, True], [32])):
