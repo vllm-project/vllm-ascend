@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 
 from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import create_mock_ascend_config, create_mock_vllm_config
+from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.quantization.methods.wna16.w8a16_fp8 import AscendW8A16FP8FusedMoEMethod, AscendW8A16FP8LinearMethod
 
 
@@ -12,10 +12,18 @@ class TestAscendW8A16FP8LinearMethod(TestBase):
     input_size = 128
     output_size = 256
 
+    @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.get_current_hardware_profile")
     @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.get_current_vllm_config")
-    def setUp(self, mock_vllm):
+    def setUp(self, mock_vllm, mock_hardware):
         mock_vllm.return_value = create_mock_vllm_config()
+        self.hardware = mock_hardware.return_value
+        self.hardware.supports_weight_format.return_value = True
         self.scheme = AscendW8A16FP8LinearMethod()
+
+    def test_rejects_unsupported_fp8_hardware(self):
+        self.hardware.supports_weight_format.return_value = False
+        with self.assertRaisesRegex(NotImplementedError, "FP8 weight matmul"):
+            AscendW8A16FP8LinearMethod()
 
     def test_get_weight(self):
         result = self.scheme.get_weight(self.input_size, self.output_size, torch.bfloat16)
@@ -74,12 +82,24 @@ class TestAscendW8A16FP8MoEMethod(TestBase):
     hidden_size = 128
     intermediate_size = 256
 
+    @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.use_cann_megamoe", return_value=False)
+    @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.get_current_hardware_profile")
     @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.get_ascend_config")
-    def setUp(self, mock_ascend, mock_vllm):
+    def setUp(self, mock_vllm, mock_hardware, mock_megamoe):
         mock_vllm.return_value = create_mock_vllm_config()
-        mock_ascend.return_value = create_mock_ascend_config()
+        self.hardware = mock_hardware.return_value
+        self.hardware.supports_weight_format.return_value = True
         self.scheme = AscendW8A16FP8FusedMoEMethod()
+
+    def test_rejects_unsupported_fp8_hardware(self):
+        self.hardware.supports_weight_format.return_value = False
+        with self.assertRaisesRegex(NotImplementedError, "FP8 weight matmul"):
+            AscendW8A16FP8FusedMoEMethod()
+
+    @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.use_cann_megamoe", return_value=True)
+    def test_rejects_cann_megamoe(self, mock_megamoe):
+        with self.assertRaisesRegex(NotImplementedError, "CANN MegaMoe"):
+            AscendW8A16FP8FusedMoEMethod()
 
     def test_get_weight(self):
         result = self.scheme.get_weight(self.num_experts, self.intermediate_size, self.hidden_size, torch.bfloat16)
@@ -146,6 +166,8 @@ class TestAscendW8A16FP8MoEMethod(TestBase):
         self.assertEqual(layer.w2_weight_scale.shape, (self.num_experts, self.hidden_size))
         self.assertEqual(layer.w13_weight_scale.dtype, torch.bfloat16)
         self.assertEqual(layer.w2_weight_scale.dtype, torch.bfloat16)
+        self.assertTrue(layer.w13_weight.is_contiguous())
+        self.assertTrue(layer.w2_weight.is_contiguous())
         self.assertTrue(layer.w13_weight_scale.is_contiguous())
         self.assertTrue(layer.w2_weight_scale.is_contiguous())
 

@@ -120,7 +120,6 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
     ascend_config = SimpleNamespace(
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
-        enable_mlapo=False,
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
     )
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.get_ascend_config", lambda: ascend_config)
@@ -175,6 +174,10 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
         # An instance field must not impersonate the dedicated config class.
         inner_hf.is_kimi_k31 = True
     elif inner_kind == "llama":
+        from vllm.model_executor.models import llama
+
+        # Main can select native Llama directly, before registry resolution.
+        monkeypatch.setattr(llama, "LlamaForCausalLM", CaptureInnerModel)
         inner_hf = LlamaConfig(architectures=["LlamaForCausalLM"])
         architectures = ["LlamaForCausalLM"]
 
@@ -193,7 +196,7 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
     expected_k31 = inner_kind.startswith("k31_")
     assert inner.impl.is_kimi_k31 is expected_k31
     assert inner.impl.use_rope is (inner_kind != "k31_nope")
-    with patch.object(inner.impl, "_try_enable_type", return_value=True):
+    with patch.object(inner.impl, "_try_enable_prolog_v3", return_value=True):
         # Quantized SFA selects PROLOG_V3 independently of the model family.
         assert inner.impl._resolve_preprocess_type(torch.bfloat16) == PreprocessType.PROLOG_V3
     if inner_kind == "k31_nope":

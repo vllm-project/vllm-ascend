@@ -5,7 +5,7 @@ import torch.nn as nn
 from vllm.model_executor.layers.linear import RowParallelLinear
 
 from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import create_mock_ascend_config, create_mock_vllm_config
+from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.quantization.methods.wna16.w4a16_mxfp4 import (
     AscendW4A16MXFP4FusedMoEMethod,
     AscendW4A16MXFP4LinearMethod,
@@ -17,10 +17,18 @@ class TestAscendW4A16MXFP4LinearMethod(TestBase):
     input_size = 128
     output_size = 256
 
+    @patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile")
     @patch("vllm_ascend.quantization.methods.wna16.w4a16_mxfp4.get_current_vllm_config")
-    def setUp(self, mock_vllm):
+    def setUp(self, mock_vllm, mock_hardware):
         mock_vllm.return_value = create_mock_vllm_config()
+        self.hardware = mock_hardware.return_value
+        self.hardware.supports_weight_format.return_value = True
         self.scheme = AscendW4A16MXFP4LinearMethod()
+
+    def test_rejects_unsupported_mxfp4_hardware(self):
+        self.hardware.supports_weight_format.return_value = False
+        with self.assertRaisesRegex(NotImplementedError, "MXFP4"):
+            AscendW4A16MXFP4LinearMethod()
 
     def test_get_weight(self):
         result = self.scheme.get_weight(self.input_size, self.output_size, torch.bfloat16)
@@ -90,6 +98,32 @@ class TestAscendW4A16MXFP4LinearMethod(TestBase):
         torch.testing.assert_close(padded_x[:, :16], torch.zeros(2, 16))
         torch.testing.assert_close(padded_x[:, 16:], x)
 
+    @patch("vllm_ascend.quantization.methods.wna16.w4a16_mxfp4.torch_npu")
+    def test_prepare_input_for_overlap_pads_activation(self, mock_npu):
+        mock_npu.npu_weight_quant_batchmatmul.return_value = torch.empty(2, 4)
+        layer = MagicMock()
+        layer.mxfp4_tp_padding = (16, 0)
+        x = torch.randn(2, 528)
+
+        prepared = self.scheme.prepare_input_for_overlap(layer, x)
+
+        self.assertIsNotNone(prepared)
+        self.assertEqual(prepared.quantized.shape, (2, 544))
+        self.assertIsNone(prepared.scale)
+        self.assertEqual(prepared.output_dtype, x.dtype)
+        torch.testing.assert_close(prepared.quantized[:, :16], torch.zeros(2, 16))
+        torch.testing.assert_close(prepared.quantized[:, 16:], x)
+
+        self.scheme.apply(layer, prepared)
+        applied_x = mock_npu.npu_weight_quant_batchmatmul.call_args.kwargs["x"]
+        self.assertIs(applied_x, prepared.quantized)
+
+    def test_prepare_input_for_overlap_skips_non_2d_input(self):
+        layer = MagicMock()
+        layer.mxfp4_tp_padding = (16, 0)
+
+        self.assertIsNone(self.scheme.prepare_input_for_overlap(layer, torch.randn(2, 3, 528)))
+
 
 class TestAscendW4A16MXFP4MoEMethod(TestBase):
     num_experts = 8
@@ -97,10 +131,8 @@ class TestAscendW4A16MXFP4MoEMethod(TestBase):
     intermediate_size = 256
 
     @patch("vllm_ascend.quantization.methods.wna16.w4a16_mxfp4.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.wna16.w4a16_mxfp4.get_ascend_config")
-    def setUp(self, mock_ascend, mock_vllm):
+    def setUp(self, mock_vllm):
         mock_vllm.return_value = create_mock_vllm_config()
-        mock_ascend.return_value = create_mock_ascend_config()
         mx_profile = patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile")
         mx_profile.start().return_value.supports_weight_format.return_value = True
         self.addCleanup(mx_profile.stop)
@@ -168,7 +200,6 @@ class TestAscendW4A16MXFP4MoEMethod(TestBase):
         layer.apply_router_weight_on_input = True
         layer.ascend_expert_map = None
         layer.global_redundant_expert_num = 0
-        layer.log2phy = None
         layer.ascend_mc2_mask = None
         layer.swiglu_alpha = 1.0
         layer.swiglu_beta = 0.0

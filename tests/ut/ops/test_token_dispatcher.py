@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from tests.ut.base import TestBase
+from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
@@ -90,7 +91,6 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.mock_get_config = self.config_patcher.start()
 
         mock_config = MagicMock()
-        mock_config.use_v2_model_runner = False
 
         mock_config.scheduler_config.max_num_seqs = 256
 
@@ -99,14 +99,14 @@ class TestTokenDispatcherWithMC2(TestBase):
         mock_config.speculative_config = None
 
         mock_config.parallel_config.tensor_parallel_size = 1
+        mock_config.parallel_config.enable_fault_tolerance = False
 
         self.mock_get_config.return_value = mock_config
-        self.mc2_tokens_capacity = 128
-        self.mc2_capacity_patch = patch(
-            "vllm_ascend.ops.fused_moe.token_dispatcher.get_mc2_tokens_capacity",
-            return_value=self.mc2_tokens_capacity,
+        self.standard_mc2_capacity_patch = patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.get_standard_mc2_capacity",
+            return_value=128,
         )
-        self.mock_get_mc2_tokens_capacity = self.mc2_capacity_patch.start()
+        self.mock_get_standard_mc2_capacity = self.standard_mc2_capacity_patch.start()
 
         self.mc2_group = MagicMock()
         self.mc2_group.device_group.return_value._get_backend.return_value.get_hccl_comm_name.return_value = "hccl_123"
@@ -139,7 +139,6 @@ class TestTokenDispatcherWithMC2(TestBase):
         mock_ascend_config = MagicMock()
         mock_ascend_config.mc2_comm_alg = ""
         mock_ascend_config.eplb_config = MagicMock()
-        mock_ascend_config.eplb_config.dynamic_eplb = False
         mock_ascend_config.combine_quant_mode = 0
         self.ascend_config_patch = patch(
             "vllm_ascend.ops.fused_moe.token_dispatcher.get_ascend_config", return_value=mock_ascend_config
@@ -159,7 +158,7 @@ class TestTokenDispatcherWithMC2(TestBase):
 
     def tearDown(self):
         self.config_patcher.stop()
-        self.mc2_capacity_patch.stop()
+        self.standard_mc2_capacity_patch.stop()
         self.mc2_group_patch.stop()
         self.rank_group_patch.stop()
         self.forward_context_patch.stop()
@@ -175,45 +174,43 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertEqual(self.dispatcher.global_bs, 0)
 
     def test_lmhead_sync_keeps_dispatch_and_combine_masks_paired(self):
-        for v2 in (False, True):
-            for lmhead in (False, True):
-                for dcp in (1, 2):
-                    for base_skip in (False, True):
-                        with self.subTest(v2=v2, lmhead=lmhead, dcp=dcp, base_skip=base_skip):
-                            config = self.mock_get_config.return_value
-                            config.use_v2_model_runner = v2
-                            config.parallel_config.decode_context_parallel_size = dcp
-                            self.mock_skip_allreduce.return_value = base_skip
-                            with patch("vllm_ascend.utils.lmhead_tp_enable", return_value=lmhead):
-                                dispatcher = TokenDispatcherWithMC2(with_quant=False, top_k=1, num_experts=8)
-                            uniform = not base_skip or (v2 and lmhead and dcp == 1)
-                            self.assertEqual(dispatcher.global_bs, 0 if uniform else 1024)
-                            mask = torch.tensor([True, True, False, False])
-                            dispatch_input = build_token_dispatch_input_fixture(
-                                hidden_states=torch.randn(4, 8),
-                                topk_weights=torch.ones(4, 1),
-                                topk_ids=torch.zeros(4, 1, dtype=torch.int32),
-                                expert_map=torch.arange(8),
-                                mc2_mask=mask,
-                            )
-                            with patch(
-                                "torch_npu.npu_moe_distribute_dispatch_v2",
-                                return_value=(torch.randn(4, 8),) * 5 + (None, None),
-                                create=True,
-                            ) as dispatch:
-                                output = dispatcher.token_dispatch(dispatch_input)
-                            dispatch_kwargs = dispatch.call_args.kwargs
-                            metadata = output.combine_metadata
-                            combine_kwargs = dispatcher.get_combine_mc_kwargs(output.hidden_states, metadata)
-                            if uniform:
-                                self.assertIs(dispatch_kwargs["x_active_mask"], mask)
-                                self.assertIs(metadata.mc2_mask, mask)
-                                self.assertIs(combine_kwargs["x_active_mask"], mask)
-                            else:
-                                self.assertNotIn("x_active_mask", dispatch_kwargs)
-                                self.assertIsNone(metadata.mc2_mask)
-                                self.assertNotIn("x_active_mask", combine_kwargs)
-                            self.assertEqual(dispatch_kwargs["global_bs"], combine_kwargs["global_bs"])
+        for lmhead in (False, True):
+            for dcp in (1, 2):
+                for base_skip in (False, True):
+                    with self.subTest(lmhead=lmhead, dcp=dcp, base_skip=base_skip):
+                        config = self.mock_get_config.return_value
+                        config.parallel_config.decode_context_parallel_size = dcp
+                        self.mock_skip_allreduce.return_value = base_skip
+                        with patch("vllm_ascend.utils.lmhead_tp_enable", return_value=lmhead):
+                            dispatcher = TokenDispatcherWithMC2(with_quant=False, top_k=1, num_experts=8)
+                        uniform = not base_skip or (lmhead and dcp == 1)
+                        self.assertEqual(dispatcher.global_bs, 0 if uniform else 1024)
+                        mask = torch.tensor([True, True, False, False])
+                        dispatch_input = build_token_dispatch_input_fixture(
+                            hidden_states=torch.randn(4, 8),
+                            topk_weights=torch.ones(4, 1),
+                            topk_ids=torch.zeros(4, 1, dtype=torch.int32),
+                            expert_map=torch.arange(8),
+                            mc2_mask=mask,
+                        )
+                        with patch(
+                            "torch_npu.npu_moe_distribute_dispatch_v2",
+                            return_value=(torch.randn(4, 8),) * 5 + (None, None),
+                            create=True,
+                        ) as dispatch:
+                            output = dispatcher.token_dispatch(dispatch_input)
+                        dispatch_kwargs = dispatch.call_args.kwargs
+                        metadata = output.combine_metadata
+                        combine_kwargs = dispatcher.get_combine_mc_kwargs(output.hidden_states, metadata)
+                        if uniform:
+                            self.assertIs(dispatch_kwargs["x_active_mask"], mask)
+                            self.assertIs(metadata.mc2_mask, mask)
+                            self.assertIs(combine_kwargs["x_active_mask"], mask)
+                        else:
+                            self.assertNotIn("x_active_mask", dispatch_kwargs)
+                            self.assertIsNone(metadata.mc2_mask)
+                            self.assertNotIn("x_active_mask", combine_kwargs)
+                        self.assertEqual(dispatch_kwargs["global_bs"], combine_kwargs["global_bs"])
 
     def test_init_uses_mc2_capacity_for_non_uniform_global_bs(self):
         self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4
@@ -221,7 +218,19 @@ class TestTokenDispatcherWithMC2(TestBase):
 
         dispatcher = TokenDispatcherWithMC2(with_quant=False, top_k=8, num_experts=128)
 
+        self.mock_get_standard_mc2_capacity.assert_called_with(4)
         self.assertEqual(dispatcher.global_bs, 256)
+
+    def test_mc2_and_fused_mc2_keep_separate_dispatch_capacities(self):
+        self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4
+        self.mock_skip_allreduce.return_value = True
+        self.mock_get_standard_mc2_capacity.side_effect = afc.get_standard_mc2_capacity
+        with patch.object(afc, "_mc2_tokens_capacity", 4096):
+            ordinary = TokenDispatcherWithMC2()
+            fused = TokenDispatcherWithMC2(fused_mc2=True)
+
+        self.assertEqual((ordinary.max_num_tokens_per_rank, ordinary.global_bs), (512, 4096))
+        self.assertEqual((fused.max_num_tokens_per_rank, fused.global_bs), (1024, 8192))
 
     def test_get_dispatch_mc2_kwargs_with_skip_allreduce_omits_mc2_mask(self):
         self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4

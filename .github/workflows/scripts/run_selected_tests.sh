@@ -62,7 +62,9 @@ setup_coverage() {
   local covdata_dir="${project_root}/tests/outputs/${test_basename}/covdata"
   mkdir -p "${covdata_dir}"
   export COVERAGE_FILE="${covdata_dir}/coverage"
+  export COVERAGE_CORE=sysmon
   echo -e "  \033[33mCOVERAGE_FILE:\033[0m ${COVERAGE_FILE}"
+  echo -e "  \033[33mCOVERAGE_CORE:\033[0m ${COVERAGE_CORE}"
 }
 
 setup_vllm_cache_root() {
@@ -210,6 +212,9 @@ run_pytest_target() {
   echo "::endgroup::"
   if [ "${status}" -eq 0 ]; then
     test_results+=("${target}|PASSED|${log_file}")
+  elif [ "${status}" -eq 5 ] && grep -Eq 'collected 0 items / [1-9][0-9]* skipped[[:space:]]*$' "${log_file}"; then
+    # A collection skip can yield exit 5 even when the target is valid.
+    test_results+=("${target}|SKIPPED|${log_file}")
   else
     test_results+=("${target}|FAILED|${log_file}")
     failed_logs+=("${target}|${log_file}")

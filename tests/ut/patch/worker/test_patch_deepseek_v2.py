@@ -37,12 +37,12 @@ def test_native_causal_lm_factory_uses_registered_decoder():
     from vllm.model_executor.models.interfaces import EagleModelMixin
 
     assert native.DeepseekV2ForCausalLM.model_cls is native.DeepseekV2Model
-    if not vllm_version_is("0.33.0"):
+    if not vllm_version_is("0.34.0"):
         assert issubclass(native.DeepseekV2ForCausalLM.model_cls, EagleModelMixin)
 
 
 def _aux_handler_fixture(model, last_rank):
-    if vllm_version_is("0.33.0"):
+    if vllm_version_is("0.34.0"):
         return SimpleNamespace(
             aux_hidden_state_relay_keys=[f"aux_hidden_states_{i}" for i in range(model._aux_slot_base_cached)]
         )
@@ -119,6 +119,7 @@ def test_forward_compilation_does_not_trigger_buffer_mutation_guard(monkeypatch,
         layers=[lambda positions, hidden, residual, scaling: (hidden + 1, hidden)],
         start_layer=0,
         end_layer=1,
+        use_sequence_parallel_moe=False,
         aux_hidden_state_layers=(0,),
         send_pp_topk_indices=send_topk,
         topk_indices_buffer=torch.arange(8, dtype=torch.int32).reshape(4, 2),
@@ -177,6 +178,7 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
             model.hidden_size = 2
             model.start_layer, model.end_layer = start, end
             model.layers = [layer] * 78
+            model.use_sequence_parallel_moe = False
             model.send_pp_topk_indices = with_topk
             if with_topk:
                 # Receive buffers alias the model's shared indexer buffer.
@@ -210,10 +212,13 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
                     torch.testing.assert_close(transported[0], expected_topk)
                     assert transported[0].data_ptr() == model.topk_indices_buffer.data_ptr()
                 assert set(output.tensors) == expected_keys
-            elif not vllm_version_is("0.33.0"):
+            elif not vllm_version_is("0.34.0"):
                 output = PPHandler.add_upstream_aux_hidden_states(handler, incoming, output)
+            elif not isinstance(output, tuple):
+                # v0.34.0 returns a bare tensor when no aux slots were captured.
+                output = (output, [])
             incoming = output
-        return output if aux_layers or not vllm_version_is("0.33.0") else (output, [])
+        return output
 
     expected_hidden, expected_aux = run((0, 78))
     actual_hidden, actual_aux = run(boundaries)
@@ -241,6 +246,46 @@ def test_aux_capture_gathers_and_trims_sequence_parallel_states(monkeypatch, wit
     gather.assert_called_once()
     torch.testing.assert_close(gather.call_args.args[0], combined)
     assert gather.call_args.args[1] == 0
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM main tracks the intermediate tensor layout explicitly")
+def test_forward_tracks_sequence_parallel_layout_for_a_single_token(monkeypatch):
+    group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
+    monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: group)
+    gather = Mock(side_effect=lambda states, dim: torch.cat([states, states], dim=dim))
+    monkeypatch.setattr(patch_deepseek_v2, "tensor_model_parallel_all_gather", gather)
+    chunk = Mock(side_effect=lambda states: states)
+    monkeypatch.setattr(patch_deepseek_v2, "sequence_parallel_chunk", chunk)
+
+    def echo(positions, hidden, residual, scaling, *, input_is_sequence_parallel):
+        return hidden, residual
+
+    moe_layer = Mock(side_effect=echo, use_sequence_parallel_moe=True)
+    dense_layer = Mock(side_effect=echo, use_sequence_parallel_moe=False)
+    model = SimpleNamespace(
+        config=SimpleNamespace(llama_4_scaling=None),
+        layers=[moe_layer, dense_layer],
+        start_layer=0,
+        end_layer=2,
+        hidden_size=2,
+        use_sequence_parallel_moe=True,
+        aux_hidden_state_layers=(1,),
+        send_pp_topk_indices=False,
+        collect_remote_aux_hidden_states=lambda intermediate: [],
+        pack_local_aux_hidden_states=lambda states: {"aux_hidden_states_0": states[0]},
+    )
+    hidden, residual = torch.ones((1, 2)), torch.full((1, 2), 2.0)
+    incoming = IntermediateTensors({"hidden_states": hidden, "residual": residual})
+
+    outgoing = _patched_forward(model, None, torch.arange(1), incoming)
+
+    assert moe_layer.call_args.kwargs["input_is_sequence_parallel"] is True
+    assert dense_layer.call_args.kwargs["input_is_sequence_parallel"] is False
+    assert gather.call_count == 2  # Aux capture and the transition to the dense layer.
+    assert chunk.call_count == 2  # Hidden and residual for the next PP stage.
+    torch.testing.assert_close(outgoing["aux_hidden_states_0"], hidden + residual)
+    torch.testing.assert_close(outgoing["hidden_states"], hidden)
+    torch.testing.assert_close(outgoing["residual"], residual)
 
 
 def test_aux_buffer_factory_uses_upstream_slots(monkeypatch):
@@ -288,7 +333,7 @@ def test_model_init_adds_pp_topk_receive_buffer(monkeypatch):
 
     _patched_deepseek_v2_model_init(
         model,
-        vllm_config=SimpleNamespace(use_v2_model_runner=True),
+        vllm_config=SimpleNamespace(),
         prefix="",
     )
     intermediate_tensors = model.make_empty_intermediate_tensors(
@@ -323,6 +368,7 @@ def test_pp_forward_propagates_aliased_topk_indices(monkeypatch):
         layers=[lambda positions, hidden_states, residual, scaling: (hidden_states, residual)],
         start_layer=0,
         end_layer=1,
+        use_sequence_parallel_moe=False,
         aux_hidden_state_layers=(),
     )
     intermediate_tensors = add_pp_transport_tensors(

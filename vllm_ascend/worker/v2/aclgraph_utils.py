@@ -16,12 +16,13 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
@@ -33,6 +34,7 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -81,7 +83,16 @@ def _get_graph_update_backend(
     raise RuntimeError("No executable attention backend is available for full-graph parameter updates.")
 
 
-class ModelAclGraphManager(ModelCudaGraphManager):
+class AscendGraphManagerMixin:
+    vllm_config: VllmConfig
+    breakable_cg_runner: BreakableACLGraphWrapper | None
+
+    def init_breakable_cg_runner(self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None) -> None:
+        if self.breakable_cg_runner is None:
+            self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config, key_fn=key_fn)
+
+
+class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
     def __init__(
@@ -89,7 +100,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         vllm_config: VllmConfig,
         device: torch.device,
         cudagraph_mode: CUDAGraphMode,
-        decode_query_len: int | Mapping[int, int],
+        decode_query_lens: Mapping[int, int],
         model_runner: Any,
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
@@ -101,7 +112,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             vllm_config,
             device,
             cudagraph_mode,
-            decode_query_len,
+            decode_query_lens,
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
@@ -114,9 +125,14 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
 
-    def init_breakable_cg_runner(self, model: nn.Module) -> None:
-        if self.breakable_cg_runner is None:
-            self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config)
+    def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
+        try:
+            return super().run_pw_graph(model, model_inputs)
+        finally:
+            if self.use_breakable_cg:
+                metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+                if metadata is not None:
+                    metadata.finish()
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -207,17 +223,18 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         block_tables: BlockTables,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-        has_lora: bool = False,
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         # vLLM #53869 supplies PCP slot mappings during graph capture.
         pcp_manager: Any = None,
+        pp_handler: PPHandler | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
-        legacy_kwargs = {"has_lora": has_lora} if vllm_version_is("0.33.0") else {}
+        # vLLM main supplies a handler for layout-aware PP capture.
+        capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
                 return super().capture(
@@ -229,10 +246,10 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     attn_groups,
                     kv_cache_config,
                     pcp_manager=pcp_manager,
-                    **legacy_kwargs,
                     use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
+                    **capture_kwargs,
                 )
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
@@ -270,10 +287,12 @@ class ModelWithContext(nn.Module):
                 self.device_metadata.begin_forward()
             return self.original_model(*args, **kwargs)
         finally:
-            # Warmup and actual capture receive separate prepare_attn calls.
-            # Retire each submission, including unused producers, after its
-            # consumers; do not wait for metadata at graph entry.
-            if self.device_metadata is not None:
+            # Breakable PIECEWISE records metadata events before capture.
+            # run_pw_graph retires unused producers after the last segment closes.
+            if self.device_metadata is not None and (
+                forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+                or not BreakableCUDAGraphCapture.is_active()
+            ):
                 self.device_metadata.finish()
 
     def get_original_model(self):

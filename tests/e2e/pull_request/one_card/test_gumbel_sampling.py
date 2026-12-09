@@ -9,10 +9,10 @@
 
 import pytest
 import torch
+from vllm.triton_utils.dispatcher import KernelOverride
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
@@ -595,8 +595,12 @@ class TestGumbelSampling:
 
     def test_dspark_uses_ascend_gumbel(self):
         """Exercise the inherited DSpark entry point with real NPU sampling."""
-        # Check the installed implementation, not this test module's API wrapper.
-        assert DSparkSpeculator._sample_logits.__globals__["gumbel_sample"] is categorical_sample
+        # Check the installed implementation, not this test module's API
+        # wrapper: the dispatcher rebinds the from-import copy to a
+        # KernelOverride, so compare the impl the wrapper holds.
+        wrapper = DSparkSpeculator._sample_logits.__globals__["gumbel_sample"]
+        assert isinstance(wrapper, KernelOverride)
+        assert wrapper.func is categorical_sample
         speculator = DSparkSpeculator.__new__(DSparkSpeculator)
         speculator._d2t_scatter_index = None
         speculator.acceptance_estimator = None
@@ -604,18 +608,13 @@ class TestGumbelSampling:
         speculator.temperature = torch.tensor([0.5, 1.5], device=DEVICE)
         speculator.seeds = torch.tensor([3, 7], dtype=torch.int64, device=DEVICE)
         speculator._step_cols = torch.arange(2, dtype=torch.int32, device=DEVICE)
-        if vllm_version_is("0.33.0"):
-            # The release tree keeps the raw per-step draft-logits tensor.
-            speculator.draft_logits = torch.zeros(2, 2, 1031, device=DEVICE)
-            draft_logits = speculator.draft_logits
-        else:
-            # Main caches the drafts in a DraftLogitsCache instead of a tensor.
-            from vllm.v1.worker.gpu.spec_decode.draft_logits import (  # type: ignore[import-not-found]
-                DraftLogitsCache,
-            )
+        # Main caches the drafts in a DraftLogitsCache instead of a tensor.
+        from vllm.v1.worker.gpu.spec_decode.draft_logits import (  # type: ignore[import-not-found]
+            DraftLogitsCache,
+        )
 
-            speculator.draft_logits = DraftLogitsCache(2, 2, 1031, dtype=torch.float32, fill=0.0, device=DEVICE)
-            draft_logits = speculator.draft_logits.values
+        speculator.draft_logits = DraftLogitsCache(2, 2, 1031, dtype=torch.float32, fill=0.0, device=DEVICE)
+        draft_logits = speculator.draft_logits.values
         speculator.use_fp64_gumbel = False
         logits = torch.randn(2, 1031, device=DEVICE)
         idx_mapping = torch.tensor([1, 0], dtype=torch.int32, device=DEVICE)
@@ -664,9 +663,9 @@ class TestGumbelSampling:
             num_speculative_steps=num_steps,
             use_entropy_verify=False,
         )
-        sampled, counts = rejection_sample(**inputs, draft_logits=cache, temperature=temperature)
+        sampled, counts = rejection_sample(**inputs, draft_logits_cache=cache, temperature=temperature)
         expected, expected_counts = rejection_sample(
-            **inputs, draft_logits=cache / temp, temperature=torch.ones_like(temperature)
+            **inputs, draft_logits_cache=cache / temp, temperature=torch.ones_like(temperature)
         )
         assert torch.equal(counts, expected_counts)
         # Output slots after the first rejection are unspecified.

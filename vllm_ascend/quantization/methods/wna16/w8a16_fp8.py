@@ -22,8 +22,8 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 
-from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
@@ -48,6 +48,8 @@ class AscendW8A16FP8LinearMethod(AscendLinearScheme):
     """
 
     def __init__(self) -> None:
+        if not get_current_hardware_profile().supports_weight_format(WeightFormat.FP8):
+            raise NotImplementedError("W8A16_FP8 requires hardware with FP8 weight matmul support.")
         vllm_config = get_current_vllm_config()
         self.params_dtype = vllm_config.model_config.dtype
 
@@ -126,9 +128,15 @@ class AscendW8A16FP8FusedMoEMethod(AscendMoEScheme):
     fused_activations = frozenset()
 
     def __init__(self) -> None:
+        if not get_current_hardware_profile().supports_weight_format(WeightFormat.FP8):
+            raise NotImplementedError("W8A16_FP8 requires hardware with FP8 weight matmul support.")
         vllm_config = get_current_vllm_config()
+        if use_cann_megamoe(vllm_config):
+            raise NotImplementedError(
+                "W8A16_FP8 fused MoE does not support CANN MegaMoe. "
+                "Set additional_config.enable_fused_mc2 to 0 to use the standard communication paths."
+            )
         self.params_dtype = vllm_config.model_config.dtype
-        self.dynamic_eplb = False if vllm_config.use_v2_model_runner else get_ascend_config().eplb_config.dynamic_eplb
 
     def get_weight(
         self,
@@ -204,7 +212,6 @@ class AscendW8A16FP8FusedMoEMethod(AscendMoEScheme):
                 topk_ids=topk_ids,
                 layer=layer,
                 quant_type=self.quant_type,
-                dynamic_eplb=self.dynamic_eplb,
                 expert_map=layer.ascend_expert_map,
                 global_redundant_expert_num=layer.global_redundant_expert_num,
                 mc2_mask=layer.ascend_mc2_mask,
@@ -223,9 +230,9 @@ class AscendW8A16FP8FusedMoEMethod(AscendMoEScheme):
         dtype with shape ``[E, N]``.
         """
         # w13_weight: [E, 2N, K] -> [E, K, 2N] (transpose for per-channel dequant)
-        layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
+        layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2).contiguous()
         # w2_weight: [E, K, N] -> [E, N, K]
-        layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
+        layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2).contiguous()
 
         layer.w13_weight_scale.data = layer.w13_weight_scale.data.squeeze(-1).to(self.params_dtype).contiguous()
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.squeeze(-1).to(self.params_dtype).contiguous()

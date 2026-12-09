@@ -1,5 +1,6 @@
 [run]
-branch = True
+branch = False
+core = sysmon
 # The file path in the specified overwritten data is an absolute path, which facilitates path matching during subsequent analysis.
 relative_files = False
 # Specifies the base name of the generated coverage data file. The absolute path can be used.
