@@ -1041,6 +1041,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._pack_keypool_indices = fused.pack_keypool_indices
             self._prepare_keypool_state = adapters.prepare_keypool_state
             self._write_keypool_caches = fused.write_keypool_caches
+            self._descale_fixup = fused.descale_fixup
             self._key_pool = torch.ops.cann_ops_transformer.key_pool
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
             self._cann_pool_key_indexer = torch.ops.cann_ops_transformer.pool_key_indexer
@@ -1056,7 +1057,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     def _pool_key_indexer_fp8(self, query: torch.Tensor, *args, k_descale: torch.Tensor, **kwargs):
         query, q_descale = torch_npu.npu_dynamic_quant(query, dst_type=torch.float8_e4m3fn)
         # Zero rows, including the sentinel, use a unit descale.
-        q_descale.masked_fill_(q_descale == 0, 1.0)
+        q_descale = self._descale_fixup(q_descale)
         return self._cann_pool_key_indexer(
             query, *args, q_descale=q_descale, k_descale=k_descale, quant_mode=0, **kwargs
         )

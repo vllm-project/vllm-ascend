@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import torch
 
 from vllm_ascend.ops import cann_keypool
+from vllm_ascend.ops.triton import glm5_next_cann_keypool as adapters
 
 
 def _op_with_schema(*argument_names: str) -> SimpleNamespace:
@@ -84,3 +85,30 @@ def test_pool_key_indexer_nonempty_omits_mode_without_support(monkeypatch):
     )
 
     assert "sparse_indices_mode" not in op.call_args.kwargs
+
+
+def test_descale_fixup_launches_a_single_kernel(monkeypatch):
+    launch = MagicMock()
+    monkeypatch.setattr(adapters, "_descale_fixup_kernel", launch)
+    value = torch.zeros(3, 5)
+
+    result = adapters.descale_fixup(value)
+
+    assert result.shape == value.shape
+    assert result.data_ptr() != value.data_ptr()
+    assert launch.__getitem__.call_args.args == ((1,),)
+    call = launch.__getitem__.return_value.call_args
+    assert call.args[0] is value
+    assert call.args[1] is result
+    assert call.args[2] == 15
+    assert call.kwargs["BLOCK"] == 1024
+
+
+def test_descale_fixup_handles_empty_input(monkeypatch):
+    launch = MagicMock()
+    monkeypatch.setattr(adapters, "_descale_fixup_kernel", launch)
+
+    result = adapters.descale_fixup(torch.empty(0))
+
+    assert result.numel() == 0
+    launch.__getitem__.assert_not_called()

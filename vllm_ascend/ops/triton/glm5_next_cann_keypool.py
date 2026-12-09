@@ -10,6 +10,32 @@ from vllm.triton_utils import tl, triton
 FP8_E4M3_MAX = tl.constexpr(448.0)
 
 
+@triton.jit(do_not_specialize=["n"])
+def _descale_fixup_kernel(src, dst, n, BLOCK: tl.constexpr):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n
+    value = tl.load(src + off, mask, other=1.0)
+    value = tl.where(value == 0.0, 1.0, value)
+    tl.store(dst + off, value, mask)
+
+
+def descale_fixup(value):
+    """Replace ``value.masked_fill_(value == 0, 1.0)`` with one vector kernel.
+
+    The native zero-row fixup is two kernels (Equal and MaskedFill). Dynamic
+    quantization emits one descale per query row, so a single pass over the
+    tensor removes a launch-bound pair from every layer.
+    """
+    if not value.is_contiguous():
+        value = value.contiguous()
+    out = torch.empty_like(value)
+    n = value.numel()
+    if n == 0:
+        return out
+    _descale_fixup_kernel[(triton.cdiv(n, 1024),)](value, out, n, BLOCK=1024)
+    return out
+
+
 @triton.jit(do_not_specialize=["tail_rows", "tail_blocks", "cache_blocks", "INPUT_STRIDE", "INPUT_WIDTH"])
 def _write_keypool_caches_kernel(
     tail,
