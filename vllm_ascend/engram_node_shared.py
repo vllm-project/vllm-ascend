@@ -13,6 +13,7 @@ import hashlib
 import json
 import mmap
 import os
+import posixpath
 import select
 import socket
 import struct
@@ -30,6 +31,7 @@ RPC_TIMEOUT = 30
 # Linux UAPI value on Ascend host architectures, including older Python builds.
 SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)
 COPY_BYTES = 16 * 1024 * 1024
+MEMORY_BUDGET_FRACTION = 0.9
 MAX_MESSAGE_BYTES = 1024 * 1024
 INDEX_FILES = (
     "quant_model_weights.safetensors.index.json",
@@ -321,6 +323,44 @@ def _load_sealed_memfd(part):
         raise
 
 
+def _available_memory_bytes() -> int:
+    available = next(
+        int(line.split()[1]) * 1024
+        for line in Path("/proc/meminfo").read_text().splitlines()
+        if line.startswith("MemAvailable:")
+    )
+    try:
+        groups = Path("/proc/self/cgroup").read_text().splitlines()
+    except FileNotFoundError:
+        return available
+
+    # The owner's cgroup may be unlimited while its parent (e.g. the pod) is not.
+    # Keep the CPU-only owner independent of the model and device runtimes.
+    for group in groups:
+        _, controllers, path = group.split(":", 2)
+        if not controllers:
+            root = Path("/sys/fs/cgroup")
+            limit_file, usage_file = "memory.max", "memory.current"
+        elif "memory" in controllers.split(","):
+            root = Path("/sys/fs/cgroup/memory")
+            limit_file, usage_file = "memory.limit_in_bytes", "memory.usage_in_bytes"
+        else:
+            continue
+        directory = root / posixpath.normpath("/" + path).lstrip("/")
+        while True:
+            try:
+                limit = (directory / limit_file).read_text().strip()
+            except FileNotFoundError:
+                limit = "max"
+            if limit != "max":
+                usage = int((directory / usage_file).read_text())
+                available = min(available, max(0, int(limit) - usage))
+            if directory == root:
+                break
+            directory = directory.parent
+    return available
+
+
 class NodeTableOwner:
     """Own immutable backing across independent engine lifetimes."""
 
@@ -338,13 +378,13 @@ class NodeTableOwner:
     def load(self):
         loaded: dict[str, list[int]] = {}
         try:
-            available = next(
-                int(line.split()[1]) * 1024
-                for line in Path("/proc/meminfo").read_text().splitlines()
-                if line.startswith("MemAvailable:")
-            )
-            if self.layout["allocation_bytes"] > available * 0.9:
-                raise MemoryError("Not enough host memory for one Engram table")
+            available = _available_memory_bytes()
+            required = self.layout["allocation_bytes"]
+            if required > available * MEMORY_BUDGET_FRACTION:
+                raise MemoryError(
+                    f"Engram tables require {required} bytes, {available} bytes available "
+                    f"after host and cgroup limits (budget {MEMORY_BUDGET_FRACTION:.0%})"
+                )
             for key, parts in self.layout["tables"].items():
                 handles: list[int] = []
                 loaded[key] = handles
@@ -557,6 +597,10 @@ def run_cli(argv=None):
     while True:
         try:
             result = request(args.endpoint, message)
+        except (TimeoutError, FileNotFoundError, ConnectionRefusedError):
+            if args.operation != "wait":
+                raise
+        else:
             if "state" not in result:
                 raise RuntimeError(result["error"])
             if args.generation and result["generation"] != args.generation:
@@ -578,8 +622,6 @@ def run_cli(argv=None):
                 return
             if result["state"] not in ("loading", "ready"):
                 raise RuntimeError(f"Engram owner unavailable: {result}")
-        except (TimeoutError, FileNotFoundError, ConnectionRefusedError):
-            pass
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out waiting for Engram owner")
         time.sleep(0.5)

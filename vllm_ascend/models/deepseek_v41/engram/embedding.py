@@ -34,6 +34,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
 from vllm_ascend.engram_node_shared import NodeTableLease
+from vllm_ascend.models.host_offload import register_host_offload_owner
 
 from .local_shared_vmm import (
     EngramSharedInitError,
@@ -267,8 +268,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                     self._shared_pool_client = None
             raise
 
-        # Only mutable tables can be destinations for layerwise weight updates.
-        if node_shared is None:
+        if node_shared is not None:
+            # Track cleanup until the runner publishes the model, without
+            # exposing immutable host mappings to layerwise weight updates.
+            register_host_offload_owner(self)
+        else:
             register_host_offload_storage(self)
 
     def process_weights_after_loading(self) -> None:

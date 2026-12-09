@@ -42,6 +42,7 @@ def embedding_runtime(monkeypatch):
     for name in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.deepseek_v41", prefix):
         _stub(monkeypatch, name, __path__=[])
     _stub(monkeypatch, "vllm_ascend.engram_node_shared", NodeTableLease=Mock)
+    _load_module(monkeypatch, "vllm_ascend.models.host_offload", str(RFORK_ROOT.parents[1] / "models/host_offload.py"))
     _stub(
         monkeypatch,
         f"{prefix}.npu",

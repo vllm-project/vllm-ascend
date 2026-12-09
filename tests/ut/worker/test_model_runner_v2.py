@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from vllm_ascend.ascend_config import FinegrainedTPConfig
+from vllm_ascend.ascend_config import FinegrainedTPConfig, SharedEngramConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -3258,6 +3258,74 @@ def test_sample_tokens_refreshes_lmhead_padding_each_step(monkeypatch, lmhead_tp
             assert runner._lmhead_pad_size is None
 
     assert observed == ([4, 8, None] if lmhead_tp else [None, None, None])
+
+
+@pytest.mark.parametrize("checkpoint_format", [True, False])
+def test_local_engram_rejects_reload_before_loading(checkpoint_format):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.ascend_config = SimpleNamespace(
+        shared_engram=SharedEngramConfig(backend="a5", endpoints=["/run/owner.sock"])
+    )
+    with patch.object(GPUModelRunner, "reload_weights") as reload:
+        with pytest.raises(RuntimeError, match="Node-shared Engram"):
+            runner.reload_weights(weights_iterator=iter(()), is_checkpoint_format=checkpoint_format)
+        with pytest.raises(RuntimeError, match="Node-shared Engram"):
+            runner.reload_weights(weights_path="/replacement")
+        reload.assert_not_called()
+        runner.ascend_config.shared_engram = SharedEngramConfig(backend="a5", endpoints=["host:29500"])
+        runner.reload_weights(weights_path="/replacement")
+        reload.assert_called_once_with(weights_path="/replacement")
+
+
+def test_later_shard_failure_releases_node_engram_before_retry(monkeypatch, tmp_path):
+    from vllm_ascend.model_executor.warmup import nz_warmup
+    from vllm_ascend.models.deepseek_v41.engram import embedding
+
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.vllm_config = MagicMock()
+    config = dict(endpoint="owner", generation="g", fingerprint="fp", timeout=1, rpc_timeout=1)
+    events = []
+    monkeypatch.setattr(embedding, "get_tp_group", lambda: SimpleNamespace(cpu_group=None))
+    monkeypatch.setattr(embedding, "in_the_same_node_as", lambda _: [True])
+    monkeypatch.setattr(embedding, "get_engram_dp_group", lambda: None)
+    monkeypatch.setattr(embedding, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(embedding, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    def attach(table):
+        events.append("attach")
+        table._node_lease = SimpleNamespace(release=lambda: events.append("release"))
+        table._codes_uva = SimpleNamespace(close=lambda: events.append("codes"))
+        table._scales_uva = SimpleNamespace(close=lambda: events.append("scales"))
+        return torch.empty((2, 32), dtype=torch.float8_e4m3fn), torch.empty((2, 1), dtype=torch.uint8)
+
+    monkeypatch.setattr(embedding.AscendParallelEngramEmbedding, "_allocate_weights", attach)
+
+    def fail_load(*args, **kwargs):
+        table = embedding.AscendParallelEngramEmbedding(
+            2,
+            32,
+            (2,),
+            0,
+            cpu_offload=True,
+            dp_shared_memory=True,
+            storage_dtype=torch.float8_e4m3fn,
+            checkpoint_layer_id=0,
+            node_shared=config,
+        )
+        assert all(not hasattr(param, embedding.HOST_OFFLOAD_STORAGE_ATTR) for param in table.parameters())
+        (tmp_path / "non-engram.safetensors").read_bytes()
+
+    with (
+        patch.object(nz_warmup, "start_nz_warm_thread"),
+        patch.object(nz_warmup, "join_nz_warm_thread"),
+        patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids"),
+        patch.object(GPUModelRunner, "load_model", side_effect=fail_load),
+    ):
+        for attempt in (1, 2):
+            with pytest.raises(FileNotFoundError, match="non-engram.safetensors"):
+                runner.load_model()
+            assert events == ["attach", "codes", "scales", "release"] * attempt
+            assert not runner._shared_engram_shutdown_pending
 
 
 def test_shutdown_releases_uva_owner_without_shared_pool_client():

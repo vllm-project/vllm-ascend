@@ -487,6 +487,8 @@ Independent DeepSeek-V4.1-Flash services on the same A5 host can share native
 MXFP8 codes and E8M0 scales through one CPU-only owner. Each worker registers
 the same host pages for UVA lookup. Use TP1/PP1, local DP or PCP sharing,
 lazy safetensors, and disable sleep mode and elastic expert parallelism.
+The tables are immutable. To change checkpoints, stop the consumers, drain the
+owner and start a new deployment. In-place weight reloads are unsupported.
 
 Start the owner once with a fresh, private directory (mode 0700). Use the same
 UID, checkpoint files and absolute paths in every container. The directory
@@ -515,7 +517,10 @@ sets the control socket timeout, independently of the attach wait.
 Do not copy, delete or replace the ready record while the deployment exists.
 Use a fresh directory for every restart.
 
-Use `wait` or `status` with the owner CLI to check readiness or lease counts.
+Before copying the tables, the owner checks that they fit within 90% of
+available host memory and any visible cgroup memory headroom.
+Use `wait` to retry during owner startup and `status` to inspect lease counts.
+The `status` and `drain` commands do not retry connection failures.
 Stop all consumers before draining. The drain command uses the original ready
 record and verifies the specified checkpoint.
 

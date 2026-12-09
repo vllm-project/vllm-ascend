@@ -2319,6 +2319,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.requires_uncompiled_fallback = DeviceOperator.get_dsv41_packed_cache_ops() is not None
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
+        self._node_shared_load_started = False
         with ExitStack() as rollback:
             for module in self.model.modules():
                 if (
@@ -2457,6 +2458,12 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if not self.model.has_engram:
             return self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
+        # Direct loader calls can bypass the runner's reload entry point.
+        # An immutable lease belongs to exactly one initial checkpoint load.
+        if self.model.engram_node_shared is not None:
+            if self._node_shared_load_started:
+                raise RuntimeError("Node-shared Engram cannot reload weights. Restart the owner and consumers.")
+            self._node_shared_load_started = True
         try:
             loaded = self._load_model_weights(
                 (name, tensor) for name, tensor in weights if self._is_milestone_weight(name)

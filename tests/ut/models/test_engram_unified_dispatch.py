@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
 
 from vllm_ascend import shared_engram
 from vllm_ascend.ascend_config import EngramOffloadConfig, SharedEngramConfig
@@ -198,6 +200,40 @@ def test_checkpoint_loading_routes_by_backend(backend):
     if backend == "a3":
         with pytest.raises(ValueError, match="checkpoint key mismatch"):
             ns["load_checkpoint"](embedding, "model", "layers.2.engram.embed.weight")
+
+
+def test_node_shared_load_is_single_use(tmp_path):
+    module = ast.parse((ROOT / "model.py").read_text())
+    cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41LLMForCausalLM")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "load_weights")
+    tree = ast.Module(body=[ast.parse("from __future__ import annotations").body[0], method], type_ignores=[])
+    ns: dict[str, Any] = {"AscendParallelEngramEmbedding": types.SimpleNamespace, "EngramSharedLoadError": RuntimeError}
+    exec(compile(tree, str(ROOT / "model.py"), "exec"), ns)
+    shard = tmp_path / "model.safetensors"
+    table_key = "layers.0.engram.embed.weight"
+    save_file({table_key: torch.zeros(1), "other.weight": torch.ones(1)}, shard)
+    consumed = []
+
+    def weights():
+        # The lazy loader omits the owner-backed tensor in both checkpoints.
+        with safe_open(shard, framework="pt") as f:
+            tensor = f.get_tensor("other.weight")
+            consumed.append(tensor.item())
+            yield "other.weight", tensor
+
+    table = types.SimpleNamespace(_node_lease=object())
+    model = types.SimpleNamespace(
+        model=types.SimpleNamespace(has_engram=True, engram_node_shared={"generation": "old"}),
+        _node_shared_load_started=False,
+        _is_milestone_weight=lambda _: True,
+        _load_model_weights=lambda pairs: {name for name, _ in pairs},
+        named_modules=lambda: [("table", table)],
+    )
+    assert ns["load_weights"](model, weights()) == {"other.weight", "table.weight", "table.weight_scale_inv"}
+    save_file({table_key: torch.ones(1), "other.weight": torch.zeros(1)}, shard)
+    with pytest.raises(RuntimeError, match="Node-shared Engram"):
+        ns["load_weights"](model, weights())
+    assert consumed == [1]
 
 
 @pytest.mark.parametrize("backend", [None, "a2", "a3", "a5"])

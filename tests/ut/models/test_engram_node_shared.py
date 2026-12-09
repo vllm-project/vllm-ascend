@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -113,6 +114,91 @@ def test_owner_help(capsys):
     assert "serve,status,wait,drain" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("operation", ["status", "drain"])
+@pytest.mark.parametrize("error", [FileNotFoundError, ConnectionRefusedError, TimeoutError])
+def test_cli_does_not_retry_stopped_owner(monkeypatch, operation, error):
+    monkeypatch.setattr(shared, "_read_ready", lambda _: {"generation": GENERATION, "fingerprint": "fp"})
+    send = Mock(side_effect=error("owner unavailable"))
+    monkeypatch.setattr(shared, "request", send)
+    monkeypatch.setattr(shared.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(error, match="owner unavailable"):
+        run_cli(operation, "--endpoint", "/run/owner.sock")
+    assert send.call_count == 1
+
+
+@pytest.mark.parametrize("operation", ["status", "wait", "drain"])
+def test_cli_reports_missing_checkpoint(tmp_path, monkeypatch, operation):
+    record = {"generation": GENERATION, "fingerprint": "fp"}
+    monkeypatch.setattr(shared, "_read_ready", lambda _: record)
+    monkeypatch.setattr(shared, "request", Mock(return_value=dict(record, ok=True, state="ready")))
+    monkeypatch.setattr(shared.time, "sleep", lambda _: pytest.fail("retried a local file error"))
+    with pytest.raises(FileNotFoundError, match="config.json"):
+        run_cli(operation, "--endpoint", "/run/owner.sock", "--model", str(tmp_path))
+
+
+def test_wait_retries_connection_and_loading(monkeypatch, capsys):
+    record = {"generation": GENERATION, "fingerprint": "fp"}
+    replies = [FileNotFoundError(), ConnectionRefusedError(), TimeoutError()]
+    send = Mock(side_effect=[*replies, dict(record, ok=True, state="loading"), dict(record, ok=True, state="ready")])
+    monkeypatch.setattr(shared, "_read_ready", lambda _: record)
+    monkeypatch.setattr(shared, "request", send)
+    monkeypatch.setattr(shared.time, "sleep", lambda _: None)
+    run_cli("wait", "--endpoint", "/run/owner.sock")
+    assert send.call_count == 5
+    assert json.loads(capsys.readouterr().out)["state"] == "ready"
+
+
+def test_wait_does_not_retry_missing_ready_record(monkeypatch):
+    monkeypatch.setattr(shared, "request", Mock(return_value={"ok": True, "state": "ready"}))
+    monkeypatch.setattr(shared, "_read_ready", Mock(side_effect=FileNotFoundError("owner.sock.ready")))
+    monkeypatch.setattr(shared.time, "sleep", lambda _: pytest.fail("retried a missing ready record"))
+    with pytest.raises(FileNotFoundError, match="owner.sock.ready"):
+        run_cli("wait", "--endpoint", "/run/owner.sock")
+
+
+@pytest.mark.parametrize(
+    "membership,folder,limit,usage",
+    [
+        ("0::/", "", "memory.max", "memory.current"),
+        ("0::/pod/worker", "pod/", "memory.max", "memory.current"),
+        ("5:memory:/job", "memory/job/", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+    ],
+)
+def test_owner_checks_cgroup_before_copy(checkpoint, monkeypatch, membership, folder, limit, usage):
+    owner = shared.NodeTableOwner(str(checkpoint / "owner.sock"), GENERATION, checkpoint)
+    files = {
+        "/proc/meminfo": "MemAvailable: 1048576 kB",
+        "/proc/self/cgroup": membership,
+        f"/sys/fs/cgroup/{folder}{limit}": "1000",
+        f"/sys/fs/cgroup/{folder}{usage}": "980",
+    }
+
+    def read_text(path):
+        if path.as_posix() not in files:
+            raise FileNotFoundError(path)
+        return files[path.as_posix()]
+
+    copy = Mock(side_effect=AssertionError("allocated before preflight"))
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(shared, "_load_sealed_memfd", copy)
+    owner.load()
+    copy.assert_not_called()
+    assert owner.state == "failed"
+    assert "MemoryError" in owner.error and "33 bytes" in owner.error and "20 bytes" in owner.error
+
+
+@pytest.mark.parametrize("limit", ["max", "4096"])
+def test_owner_respects_smaller_host_budget(monkeypatch, limit):
+    files = {
+        "/proc/meminfo": "MemAvailable: 1 kB",
+        "/proc/self/cgroup": "0::/",
+        "/sys/fs/cgroup/memory.max": limit,
+        "/sys/fs/cgroup/memory.current": "512",
+    }
+    monkeypatch.setattr(Path, "read_text", lambda path: files[path.as_posix()])
+    assert shared._available_memory_bytes() == 1024
+
+
 @linux_only
 def test_retired_owner_cli_rejects_drain():
     result = subprocess.run(
@@ -176,6 +262,12 @@ def test_guarded_drain(checkpoint, ready_owner, capsys):
     drain("--generation", generation, "--model", str(checkpoint))
     assert json.loads(capsys.readouterr().out)["state"] == "draining"
     assert owner.wait(timeout=PROCESS_TIMEOUT) == 0
+    for operation in ("status", "drain"):
+        with (
+            patch.object(shared.time, "sleep", side_effect=AssertionError("unexpected retry")),
+            pytest.raises(FileNotFoundError),
+        ):
+            run_cli(operation, "--endpoint", endpoint)
 
 
 @pytest.mark.parametrize("fail_load", [False, True])
