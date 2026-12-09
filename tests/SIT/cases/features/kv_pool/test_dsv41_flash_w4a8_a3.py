@@ -269,7 +269,7 @@ def _pd_kv_pool(backend: str) -> dict[str, Any]:
             "config": {
                 "metadata_server": "P2PHANDSHAKE",
                 "protocol": "ascend",
-                "global_segment_size": "16GB",
+                "global_segment_size": "8GB",
             },
         }
     return {
@@ -365,6 +365,9 @@ def _run_pd_case(backend: str, case_name: str) -> None:
         perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
         perf_shared_tokens=PD_PERF_SHARED_TOKENS,
         perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
+        # Diagnostic order: start the no-pool control leg first so an engine
+        # that cannot come up without the pool is isolated from pool failures.
+        pool_first=False,
     )
     run_pool_ab_case(config, case)
 
