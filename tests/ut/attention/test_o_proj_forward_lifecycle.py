@@ -71,7 +71,7 @@ def sfa_impl(request, monkeypatch):
     return impl
 
 
-def _metadata(attn_state, *, global_prefill=False, fresh_prompt=False):
+def _metadata(attn_state, *, global_prefill=False, fresh_prompt=False, pcp_layout=True):
     lengths = torch.tensor([1])
     slots = torch.tensor([0])
     metadata = object.__new__(AscendSFADCPMetadata)
@@ -79,6 +79,7 @@ def _metadata(attn_state, *, global_prefill=False, fresh_prompt=False):
         attn_state=attn_state,
         pcp_has_global_prefill=global_prefill,
         pcp_has_initial_prefill=fresh_prompt,
+        uses_pcp_sharded_layout=pcp_layout,
         num_prefills=int(global_prefill),
         num_input_tokens=1,
         cum_query_lens=lengths,
@@ -118,7 +119,8 @@ def test_sfa_prefill_decode_and_profile_share_one_mode(sfa_impl, monkeypatch):
         AscendAttentionState.DecodeOnly,
         AscendAttentionState.SpecDecoding,
     ):
-        assert sfa_impl.forward("layer", hidden, (), _metadata(state), output) is output
+        metadata = _metadata(state, global_prefill=state is AscendAttentionState.ChunkedPrefill)
+        assert sfa_impl.forward("layer", hidden, (), metadata, output) is output
         assert not sfa_impl._parallel_o_proj.uses_full_weight
         assert not weight_state.handles
         assert sfa_impl.o_proj.weight.data_ptr() == local_address
@@ -136,8 +138,8 @@ def test_sfa_prefill_decode_and_profile_share_one_mode(sfa_impl, monkeypatch):
         (AscendAttentionState.DecodeOnly, False, False, True, OProjectionMode.LOCAL_WEIGHT),
         (AscendAttentionState.DecodeOnly, False, True, True, OProjectionMode.EXCHANGE_TOKENS),
         (AscendAttentionState.SpecDecoding, False, True, True, OProjectionMode.EXCHANGE_TOKENS),
-        (AscendAttentionState.ChunkedPrefill, False, False, True, OProjectionMode.FULL_WEIGHT),
-        (AscendAttentionState.ChunkedPrefill, False, True, True, OProjectionMode.FULL_WEIGHT),
+        (AscendAttentionState.ChunkedPrefill, False, False, True, OProjectionMode.LOCAL_WEIGHT),
+        (AscendAttentionState.ChunkedPrefill, False, True, True, OProjectionMode.EXCHANGE_TOKENS),
         (AscendAttentionState.DecodeOnly, True, True, True, OProjectionMode.FULL_WEIGHT),
         (None, False, True, True, OProjectionMode.LOCAL_WEIGHT),
         (AscendAttentionState.ChunkedPrefill, False, True, False, OProjectionMode.LOCAL_WEIGHT),
@@ -146,8 +148,8 @@ def test_sfa_prefill_decode_and_profile_share_one_mode(sfa_impl, monkeypatch):
         "replicated_decode",
         "sharded_decode",
         "sharded_spec_decode",
-        "prefill",
-        "prefill_with_sharded_decode",
+        "replicated_causal_spec_decode",
+        "sharded_causal_spec_decode",
         "short_global_prefill",
         "profile",
         "switch_disabled",
@@ -186,7 +188,46 @@ def test_sfa_pcp_forward_selects_batch_mode_before_attention(
 
 
 @pytest.mark.parametrize("decode_sharded", [False, True])
-@pytest.mark.parametrize("state", [AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding])
+@pytest.mark.parametrize(
+    "state,is_prefill",
+    [
+        (AscendAttentionState.ChunkedPrefill, True),
+        (AscendAttentionState.PrefillNoCache, True),
+        (AscendAttentionState.DecodeOnly, False),
+        (AscendAttentionState.SpecDecoding, False),
+    ],
+)
+def test_sfa_projection_without_pcp_context_retains_prefill_and_capture_modes(
+    sfa_impl, monkeypatch, decode_sharded, state, is_prefill
+):
+    projection = sfa_impl._parallel_o_proj
+    projection.decode_sharded = sfa_impl.is_pcp_decode_sharded = decode_sharded
+    expected = (
+        OProjectionMode.FULL_WEIGHT
+        if is_prefill
+        else OProjectionMode.EXCHANGE_TOKENS
+        if decode_sharded
+        else OProjectionMode.LOCAL_WEIGHT
+    )
+
+    def forward(impl, name, hidden, cache, metadata, output):
+        assert projection.mode is expected
+        impl._start_o_proj_weight_gather()
+        return output
+
+    monkeypatch.setattr(AscendSFAImpl, "_forward_impl", forward)
+    hidden = torch.empty(1, 4)
+    output = torch.empty(1, 3)
+    sfa_impl.forward("layer", hidden, (), _metadata(state, pcp_layout=False), output)
+    assert projection.mode is OProjectionMode.LOCAL_WEIGHT
+    assert sfa_impl.waits.call_count == int(is_prefill)
+
+
+@pytest.mark.parametrize("decode_sharded", [False, True])
+@pytest.mark.parametrize(
+    "state",
+    [AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding, AscendAttentionState.ChunkedPrefill],
+)
 def test_fresh_prompt_uses_full_projection_then_restores_decode(sfa_impl, monkeypatch, decode_sharded, state):
     projection = sfa_impl._parallel_o_proj
     projection.decode_sharded = sfa_impl.is_pcp_decode_sharded = decode_sharded
@@ -246,7 +287,9 @@ def test_failed_sfa_prefill_restores_local_weights_and_next_decode(sfa_impl, mon
     hidden = torch.empty(1, 4)
     output = torch.empty_like(hidden)
     with pytest.raises(RuntimeError) as caught:
-        sfa_impl.forward("layer", hidden, (), _metadata(AscendAttentionState.ChunkedPrefill), output)
+        sfa_impl.forward(
+            "layer", hidden, (), _metadata(AscendAttentionState.ChunkedPrefill, global_prefill=True), output
+        )
     assert caught.value is failure
     assert not sfa_impl._parallel_o_proj.uses_full_weight
     assert not weight_state.handles

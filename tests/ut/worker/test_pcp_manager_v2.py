@@ -36,6 +36,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, split_decodes_and_prefills
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
@@ -821,6 +822,49 @@ def test_partition_batch_assigns_short_prefill_decode_ownership(dcp_size, full_g
             [(computed + 2) // 2, 0] if full_graph else [(computed + 2) // 2]
         )
         assert manager._gathered_kv_write_mask.tolist() == [True] + [False] * (2 * padded_reqs - 1)
+
+
+def test_mixed_batch_keeps_fresh_prompt_decode_state_after_pcp_partition():
+    input_buffers = AscendInputBuffers(max_num_reqs=4, max_num_tokens=8, device=torch.device("cpu"))
+    base_batch = InputBatch.make_dummy(num_reqs=3, num_tokens=3, input_buffers=input_buffers)
+    base_batch.req_ids = ["decode", "fresh", "first-chunk"]
+    base_batch.idx_mapping = torch.arange(3, dtype=torch.int32)
+    base_batch.idx_mapping_np = np.arange(3, dtype=np.int32)
+    base_batch.num_computed_tokens_np = np.array([128, 0, 0], dtype=np.int32)
+    base_batch.prefill_len_np = np.array([128, 1, 32], dtype=np.int32)
+    base_batch.num_computed_prefill_tokens_np = np.array([128, 0, 0], dtype=np.int32)
+    base_batch.is_prefilling_np = np.array([False, True, True])
+    base_batch.has_prefill = True
+    base_batch.prefill_runs_as_decode_np = np.array([False, True, False])
+    base_batch.decode_graph_eligible = False
+    base_batch.positions.copy_(torch.tensor([128, 0, 0], dtype=base_batch.positions.dtype))
+    base_batch.seq_lens.copy_(torch.tensor([129, 1, 1], dtype=base_batch.seq_lens.dtype))
+    base_batch.seq_lens_cpu_upper_bound = torch.tensor([129, 1, 1], dtype=torch.int32)
+    global_batch = AscendInputBatch(
+        **_input_batch_fields(base_batch),
+        seq_lens_np=np.array([129, 1, 1], dtype=np.int32),
+        attn_state=AscendAttentionState.DecodeOnly,
+    )
+    manager = AscendPCPManager(
+        pcp_world_size=2,
+        pcp_rank=1,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=8,
+    )
+    manager.vllm_config = _make_pcp_config(CUDAGraphMode.NONE)
+
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        local_batch = _partition_batch(manager, global_batch)
+
+    # Rank 0 owns the ordinary decode and the real prefill chunk. Rank 1
+    # only owns the fresh prompt, which must retain its explicit decode path.
+    assert local_batch.req_ids == ["fresh"]
+    assert local_batch.is_prefilling_np.tolist() == [True]
+    assert local_batch.prefill_runs_as_decode_np.tolist() == [True]
+    assert local_batch.attn_state is AscendAttentionState.DecodeOnly
+    assert global_batch.is_prefilling_np.tolist() == [False, True, True]
 
 
 def test_full_decode_request_layout_is_token_sized_only_without_drafts():

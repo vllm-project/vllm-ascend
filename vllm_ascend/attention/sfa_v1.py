@@ -2105,17 +2105,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert output is not None, "Output tensor must be provided."
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        # A short prefill shard can look like decode locally. Preserve the
-        # global prefill decision so every PCP rank selects the same mode.
-        has_prefill = attn_metadata is not None and (
-            attn_metadata.pcp_has_global_prefill
-            or getattr(attn_metadata, "pcp_has_initial_prefill", False)
-            or attn_metadata.attn_state
-            not in {
-                AscendAttentionState.DecodeOnly,
-                AscendAttentionState.SpecDecoding,
-            }
-        )
+        has_prefill = False
+        if attn_metadata is not None:
+            # Global phases select the same projection on idle and query ranks.
+            # A causal speculative decode can use ChunkedPrefill kernels while
+            # retaining decode projection and its captured collectives.
+            if attn_metadata.uses_pcp_sharded_layout:
+                has_prefill = attn_metadata.pcp_has_global_prefill or attn_metadata.pcp_has_initial_prefill
+            else:
+                # Replicated draft and capture batches have no global PCP view.
+                has_prefill = attn_metadata.attn_state not in {
+                    AscendAttentionState.DecodeOnly,
+                    AscendAttentionState.SpecDecoding,
+                }
         needs_global_metadata = attn_metadata is not None and (has_prefill or self.is_pcp_decode_sharded)
         with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)

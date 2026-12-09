@@ -40,9 +40,11 @@ from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_reques
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, prepare_cp_batch_req_state
+from vllm_ascend.worker.v2.batch_utils import prepare_cp_batch_req_state
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -238,7 +240,7 @@ class AscendPCPManager(PCPManager):
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
     # once all supported vLLM versions provide equivalent behavior.
-    def prepare_pcp_batch_req_state(self, batch_state):
+    def prepare_pcp_batch_req_state(self, batch_state: "BatchReqState | None") -> "BatchReqState | None":
         """Use the global execution phase for PCP ownership and dispatch.
 
         Fresh one-token prompts and cached one-token extensions keep their
@@ -256,7 +258,7 @@ class AscendPCPManager(PCPManager):
     # by every PCP attention backend.
     prepare_mla_batch_req_state = prepare_pcp_batch_req_state
 
-    def set_dispatch_batch_req_state(self, batch_state) -> None:
+    def set_dispatch_batch_req_state(self, batch_state: "BatchReqState | None") -> None:
         """Keep dispatch classification in the runner's final request order.
 
         FlashMLA can reorder requests after PCP classification. Dispatch must
@@ -501,6 +503,8 @@ class AscendPCPManager(PCPManager):
             local_batch.num_scheduled_tokens,
             local_batch.num_scheduled_tokens,
             kv_cache_config=self.kv_cache_config,
+            is_prefilling=local_batch.is_prefilling_np,
+            prefill_runs_as_decode=local_batch.prefill_runs_as_decode_np,
         )
         return local_batch
 

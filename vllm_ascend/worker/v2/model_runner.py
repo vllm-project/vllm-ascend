@@ -76,7 +76,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.flashmla import target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.utils import has_initial_prefill
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -148,12 +148,12 @@ if not vllm_version_is("0.34.0"):
     from vllm.distributed.pp_transport import NcclBroadcast
 
     from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
+from vllm_ascend.worker.v2.batch_utils import prepare_attention_batch_req_state, prepare_cp_batch_req_state
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import (
     AscendInputBatch,
     AscendInputBuffers,
     mamba_prefill_checkpoint_fields,
-    prepare_cp_batch_req_state,
 )
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
@@ -1053,14 +1053,12 @@ class NPUModelRunner(GPUModelRunner):
                     max_query_len,
                     batch_state.decode_graph_eligible,
                 )
-        if batch_state is not None:
-            # Standalone DCP builders also need effective decodes before real
-            # prefills when equal-length requests tie in upstream's ordering.
-            # PCP establishes this order while partitioning the batch.
-            if self._target_uses_flashmla or (
-                self.dcp_size > 1 and self.pcp_manager is None and batch_state.has_prefill
-            ):
-                batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+        # Phase-based metadata builders need effective decodes first, including
+        # equal-length prompt/decode rows. PCP establishes this order locally.
+        if batch_state is not None and (
+            self._target_uses_flashmla or (self.dcp_size > 1 and self.pcp_manager is None and batch_state.has_prefill)
+        ):
+            batch_state, uniform_token_count = prepare_attention_batch_req_state(batch_state, uniform_token_count)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)

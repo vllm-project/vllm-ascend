@@ -12,9 +12,10 @@ import torch
 import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention import utils as flashmla
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, split_flashmla_requests
+from vllm_ascend.attention.flashmla import split_flashmla_requests
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.worker.v2.batch_utils import prepare_attention_batch_req_state
 
 
 def _selector_impl(**attrs):
@@ -332,7 +333,7 @@ def test_request_order_preserves_fields_and_real_prefill_graph_gate(prefilling, 
             graph_eligible,
         ]
     state = cast(Any, namedtuple("BatchReqState", fields))(*values)
-    result, uniform = prepare_flashmla_batch_req_state(state, 1)
+    result, uniform = prepare_attention_batch_req_state(state, 1)
     has_prefill = state.has_prefill and not (override and graph_eligible is not None)
     order = [1, 0, 2] if has_prefill else [0, 1, 2]
     assert result.req_ids == [state.req_ids[index] for index in order]

@@ -514,7 +514,7 @@ def test_gather_dummy_batch_bypasses_flashmla(uses_flashmla):
     scheduler_output = SimpleNamespace()
     with (
         patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(None, 4)) as parent,
-        patch("vllm_ascend.worker.v2.model_runner.prepare_flashmla_batch_req_state") as prepare,
+        patch("vllm_ascend.worker.v2.model_runner.prepare_attention_batch_req_state") as prepare,
     ):
         assert runner.gather_batch_req_state(scheduler_output, True) == (None, 4)
 

@@ -1492,7 +1492,7 @@ def test_sfa_pcp_ordinary_bias_is_added_once_when_tp_reduction_is_deferred(
     "attn_state,global_has_prefill,weight_switch_enabled,expected_gather",
     [
         (AscendAttentionState.ChunkedPrefill, True, True, True),
-        (AscendAttentionState.ChunkedPrefill, False, True, True),
+        (AscendAttentionState.ChunkedPrefill, False, True, False),
         (AscendAttentionState.DecodeOnly, False, True, False),
         (AscendAttentionState.SpecDecoding, False, True, False),
         (AscendAttentionState.DecodeOnly, True, True, True),
@@ -1532,7 +1532,9 @@ def test_sfa_pcp_forward_selects_mode_and_gathers_weight_for_global_prefill(
     output = torch.empty(1, 3)
     metadata = SimpleNamespace(
         attn_state=attn_state,
+        uses_pcp_sharded_layout=True,
         pcp_has_global_prefill=global_has_prefill,
+        pcp_has_initial_prefill=False,
     )
     with (
         patch.object(AscendSFAImpl, "_forward_impl", forward),
@@ -2001,7 +2003,7 @@ def test_sfa_metadata_tracks_fresh_prompt_projection_independently_of_attention(
     builder = _make_sfa_split_builder(use_pcp=True, threshold=query_len)
     local_reqs = 0 if empty_local else num_reqs
     common = _make_sfa_split_common([query_len] * local_reqs, [False] * local_reqs, query_len * local_reqs, query_len)
-    common.attn_state = AscendAttentionState.DecodeOnly
+    common.attn_state = AscendAttentionState.ChunkedPrefill if draft_tokens else AscendAttentionState.DecodeOnly
     common.pcp_context = SimpleNamespace(
         global_batch=SimpleNamespace(
             is_prefilling_np=torch.tensor([is_prefilling] + [False] * int(mixed_decode)),
@@ -2014,15 +2016,40 @@ def test_sfa_metadata_tracks_fresh_prompt_projection_independently_of_attention(
     )
     with patch(
         "vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla",
-        return_value=(torch.ones(common.num_input_tokens, 64), torch.zeros(common.num_input_tokens, 64)),
+        return_value=(
+            torch.ones(max(common.num_input_tokens, query_len), 64),
+            torch.zeros(max(common.num_input_tokens, query_len), 64),
+        ),
     ):
         metadata = builder._build(common, pcp_context=common.pcp_context)
         draft_metadata = builder.build_for_drafting(common, draft_index=0)
+        capture_common = _make_sfa_split_common([query_len], [False], query_len, query_len, capture=True)
+        capture_metadata = builder.build_for_cudagraph_capture(capture_common)
     assert metadata.pcp_has_initial_prefill is (is_prefilling and prompt_len == 1)
     assert not metadata.pcp_has_global_prefill
     assert metadata.num_prefills == 0
     assert metadata.num_decode_tokens == local_reqs * query_len
     assert not draft_metadata.pcp_has_initial_prefill
+    assert metadata.uses_pcp_sharded_layout
+    assert not capture_metadata.uses_pcp_sharded_layout
+
+    for decode_sharded in (False, True):
+        impl = _make_pcp_o_proj_impl(sharded_decode=decode_sharded, num_speculative_tokens=draft_tokens)
+        modes = []
+
+        def forward(owner, name, hidden, cache, current_metadata, output, *, modes=modes):
+            modes.append(owner._parallel_o_proj.mode)
+            return output
+
+        hidden, output = torch.empty(1, 4), torch.empty(1, 3)
+        with patch.object(AscendSFAImpl, "_forward_impl", forward):
+            impl.forward("layer", hidden, (), metadata, output)
+            impl.forward("layer", hidden, (), capture_metadata, output)
+        decode_mode = OProjectionMode.EXCHANGE_TOKENS if decode_sharded else OProjectionMode.LOCAL_WEIGHT
+        # Fresh prompts are excluded from decode replay; cached tails and
+        # ordinary decode must use the same projection as their captured graph.
+        expected = OProjectionMode.FULL_WEIGHT if is_prefilling and prompt_len == 1 else decode_mode
+        assert modes == [expected, decode_mode]
 
 
 def test_sfa_pcp_builder_prepares_local_prolog_slots():

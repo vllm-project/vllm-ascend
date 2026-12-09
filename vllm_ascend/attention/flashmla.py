@@ -15,13 +15,11 @@ from dataclasses import dataclass, replace
 from math import ceil
 from typing import TYPE_CHECKING, Any, ClassVar
 
-import numpy as np
 import torch
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
 from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
-    apply_prefill_as_decode_mask,
     get_flashmla_ops,
     get_quant_flashmla_ops,
 )
@@ -30,7 +28,6 @@ from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from .a3_mla_sink import A3MLAAdapter
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.utils import AttentionGroup
 
 FLASHMLA_QK_DIM = 576
@@ -69,45 +66,6 @@ def target_attn_groups_without_draft_flashmla(
                 target_groups = attn_groups.copy()
             target_groups[index] = kept
     return target_groups
-
-
-def prepare_flashmla_batch_req_state(
-    batch_state: "BatchReqState", uniform_token_count: int | None
-) -> tuple["BatchReqState", int | None]:
-    """Order effective decodes first for FlashMLA and standalone DCP builders.
-
-    Reorder the release request-state fields together so positions, KV slots
-    and sampling indices inherit the same order. One-token prompt work uses
-    the runner's explicit decode classification, including fresh one-token
-    prompts with CP. Apply the order before preparing inputs and dispatching
-    graphs.
-    """
-    effective_is_prefilling = apply_prefill_as_decode_mask(
-        batch_state.is_prefilling_np, getattr(batch_state, "prefill_runs_as_decode_np", None)
-    )
-    order = np.argsort(effective_is_prefilling, kind="stable")
-    reordered_fields: dict[str, Any] = dict(
-        req_ids=[batch_state.req_ids[index] for index in order],
-        num_scheduled_tokens=batch_state.num_scheduled_tokens[order],
-        idx_mapping_np=batch_state.idx_mapping_np[order],
-        prefill_len_np=batch_state.prefill_len_np[order],
-        num_computed_prefill_tokens_np=batch_state.num_computed_prefill_tokens_np[order],
-        is_prefilling_np=batch_state.is_prefilling_np[order],
-    )
-    # Main carries additional per-request arrays; release lanes may omit them.
-    for field in ("num_draft_tokens_np", "prefill_runs_as_decode_np", "max_seq_len_np"):
-        if field in batch_state._fields:
-            values = getattr(batch_state, field)
-            reordered_fields[field] = values[order] if values is not None else None
-    batch_state = batch_state._replace(**reordered_fields)
-    if effective_is_prefilling.any():
-        if "decode_graph_eligible" in batch_state._fields:
-            batch_state = batch_state._replace(decode_graph_eligible=False)
-        uniform_token_count = None
-    elif "decode_graph_eligible" in batch_state._fields and not batch_state.decode_graph_eligible:
-        # Retain upstream's restrictive graph gate after PD reclassification.
-        uniform_token_count = None
-    return batch_state, uniform_token_count
 
 
 def split_flashmla_requests(common) -> tuple[int, int, int, int]:

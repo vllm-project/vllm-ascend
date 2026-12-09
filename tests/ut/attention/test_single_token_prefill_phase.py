@@ -9,14 +9,14 @@ import torch
 from vllm.v1.worker.gpu.model_runner import BatchReqState
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, split_flashmla_requests
+from vllm_ascend.attention.flashmla import split_flashmla_requests
 from vllm_ascend.attention.utils import (
     apply_prefill_as_decode_mask,
     has_initial_prefill,
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
 )
-from vllm_ascend.worker.v2.input_batch import prepare_cp_batch_req_state
+from vllm_ascend.worker.v2.batch_utils import prepare_attention_batch_req_state, prepare_cp_batch_req_state
 
 
 def _batch(prompt_lens, computed, prompt_tokens, draft_tokens, override=None):
@@ -102,7 +102,7 @@ def test_shared_prompt_phase_reaches_metadata_consumers(
 def test_shared_phase_keeps_fresh_and_cached_decode_rows_before_real_prefill(consumer, draft_tokens):
     original = _batch([32, 1, 4097, 128], [0, 0, 4096, 128], [1] * 4, draft_tokens)
     classified = prepare_cp_batch_req_state(original)
-    ordered, uniform = prepare_flashmla_batch_req_state(classified, None)
+    ordered, uniform = prepare_attention_batch_req_state(classified, None)
 
     assert ordered.req_ids == ["req-1", "req-2", "req-3", "req-0"]
     assert ordered.num_computed_prefill_tokens_np.tolist() == [0, 4096, 128, 0]
