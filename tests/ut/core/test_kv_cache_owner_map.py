@@ -49,6 +49,20 @@ class TestKVCacheOwnerMap(unittest.TestCase):
         parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=1, prefill_context_parallel_size=1)
         self.assertEqual(collect_group_owner_stages(configs, parallel), {0: (0, 1), 1: (1,)})
 
+    def test_dcp_does_not_expand_pp_stage_stride(self):
+        # DCP reuses TP/PCP ranks; it does not add a process dimension.
+        configs = []
+        for stage in range(2):
+            for _ in range(4):
+                configs.append(_config([["a"], ["b"] if stage else []]))
+        parallel = SimpleNamespace(
+            pipeline_parallel_size=2,
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=2,
+        )
+        self.assertEqual(collect_group_owner_stages(configs, parallel), {0: (0, 1), 1: (1,)})
+
     def test_rejects_incomplete_worker_list(self):
         configs = [_config([["a"]]) for _ in range(2)]
         parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=2, prefill_context_parallel_size=1)
