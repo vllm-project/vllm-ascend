@@ -190,8 +190,13 @@ private:
         SetFlag<HardEvent::V_S>(eventVS);
         WaitFlag<HardEvent::V_S>(eventVS);
         float maxTemp = tmpTensor.GetValue(0);
-        float scaleTemp = this->quantMaxVal / maxTemp;
-        scaleTensor.SetValue(idx, 1 / scaleTemp);
+        float scaleTemp = 0.0f;
+        if (maxTemp > 0.0f) {
+            scaleTemp = this->quantMaxVal / maxTemp;
+            scaleTensor.SetValue(idx, maxTemp / this->quantMaxVal);
+        } else {
+            scaleTensor.SetValue(idx, 0.0f);
+        }
         event_t eventSV = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
         SetFlag<HardEvent::S_V>(eventSV);
         WaitFlag<HardEvent::S_V>(eventSV);

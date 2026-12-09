@@ -89,11 +89,25 @@ public:
             {
                 ComputeRmsNormAndSmoothMax(rowGmOffset, this->lastDimSliceLenTail, rstdLocalTemp);
             }
+            float outScale1 = 0.0f;
+            float outScale2 = 0.0f;
             if (this->isOld || (this->outQuant1Flag == 1)) {
-                this->localMax1 = this->quantMaxVal / this->localMax1;
+                float maxVal1 = this->localMax1;
+                if (maxVal1 > 0.0f) {
+                    outScale1 = maxVal1 / this->quantMaxVal;
+                    this->localMax1 = this->quantMaxVal / maxVal1;
+                } else {
+                    this->localMax1 = 0.0f;
+                }
             }
             if (this->outQuant2Flag == 1 || this->oldDouble) {
-                this->localMax2 = this->quantMaxVal / this->localMax2;
+                float maxVal2 = this->localMax2;
+                if (maxVal2 > 0.0f) {
+                    outScale2 = maxVal2 / this->quantMaxVal;
+                    this->localMax2 = this->quantMaxVal / maxVal2;
+                } else {
+                    this->localMax2 = 0.0f;
+                }
             }
             PIPE_S_V();
             PIPE_MTE3_MTE2();
@@ -110,10 +124,10 @@ public:
             }
             LocalTensor<float> scalesTensor = scalesQue.template AllocTensor<float>();
             if (this->isOld || this->outQuant1Flag == 1) {
-                scalesTensor.SetValue(0, 1 / this->localMax1);
+                scalesTensor.SetValue(0, outScale1);
             }
             if (this->oldDouble || (this->outQuant2Flag == 1)) {
-                scalesTensor.SetValue(ELEM_PER_BLK_FP32, 1 / this->localMax2);
+                scalesTensor.SetValue(ELEM_PER_BLK_FP32, outScale2);
             }
             scalesQue.EnQue(scalesTensor);
             CopyOutScale(rowIdx);
