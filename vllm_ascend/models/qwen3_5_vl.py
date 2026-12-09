@@ -189,7 +189,6 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
-
     def _get_prompt_updates(
         self,
         mm_items,
@@ -208,8 +207,7 @@ class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
         evs_enabled = pruning_spec is not None
 
         # Delegate to upstream but fix video targets for EVS.
-        updates = list(super()._get_prompt_updates(
-            mm_items, hf_processor_mm_kwargs, out_mm_kwargs))
+        updates = list(super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs))
 
         if evs_enabled:
             # Filter to only the wrapper video target (3-element list).
