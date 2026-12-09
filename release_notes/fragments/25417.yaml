@@ -25,3 +25,8 @@ entries:
       and point --preprocessor-config to the encoder model directory or its
       preprocessor_config.json. Requests with unsupported items fall back to
       round-robin fanout. The default remains single.
+  - category: performance
+    text: >-
+      Qwen4 encoder-only workers in EPD deployments no longer reserve host
+      memory for unused PLE weights and quantization scales. This takes
+      effect automatically without changing prefill or decode workers.
