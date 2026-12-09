@@ -31,7 +31,7 @@ from vllm_ascend.observability.runtime_guard.dump import (
     write_kv_dump_request_info,
     write_kv_dump_skipped,
 )
-from vllm_ascend.observability.runtime_guard.paths import kv_dump_wave_dir
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_wave_dir, kv_dump_wave_dirname
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     dump_rank_tag,
     runner_tp_rank,
@@ -476,7 +476,7 @@ class RuntimeGuardDumpMixin:
                     "[runtime_guard dump_kv] dumped req_id=%s wave=%s rank=%s tensors=%d "
                     "dir=%s request_finished_at_dump=%s",
                     req_id,
-                    out_dir.parent.name,
+                    kv_dump_wave_dirname(wave_i),
                     rank_tag,
                     produced,
                     out_dir,
