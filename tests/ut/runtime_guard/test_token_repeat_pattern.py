@@ -254,7 +254,9 @@ class ProductionPatternTests(_PatternFixture):
         queue = ActionQueue(maxsize=1)
         processor.action_executor.action_queue = queue
         store = RequestGuardStore.get()
-        store.mark_finished(["tail"], wave=0)
+        snap = self.snapshot(["tail"], [[1, 2, 3]])
+        owner = store.get_state("tail")
+        assert owner is not None
         entered, release = Event(), Event()
         reset = processor._reap_discarded
 
@@ -265,17 +267,48 @@ class ProductionPatternTests(_PatternFixture):
         try:
             self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5))))
             self.assertTrue(entered.wait(2))
+            processor._enqueue_after_sample_cpu(snap, {})
+            self.assertEqual(owner.cpu_jobs, 1)
+            store.mark_finished(["tail"], wave=0)
             with patch.object(processor, "_reap_discarded", side_effect=discarded) as callback:
                 processor._reap_finished_requests()
                 queue.stop()
                 callback.assert_called_once()
-            self.assertIsNotNone(store.get_state("tail"))
+            self.assertEqual(owner.cpu_jobs, 0)
+            self.assertEqual(self.backend.calls, [])
             processor._reap_finished_requests()
             queue._queue.join()
+            processor._handle_alert.assert_called_once()
+            alert = processor._handle_alert.call_args.args[0]
+            self.assertEqual((alert.req_id, alert.detail["fired_at"], alert.detail["finish_only"]), ("tail", 3, True))
             self.assertIsNone(store.get_state("tail"))
         finally:
             release.set()
             queue.stop()
+
+    def test_cpu_submit_error_releases_only_its_pin(self):
+        processor = self.processor()
+        processor.action_executor.action_queue.submit.side_effect = RuntimeError("worker unavailable")
+        snap = self.snapshot(["live"], [[1]])
+        store = RequestGuardStore.get()
+        store.add_cpu_jobs(["live"])
+        owner = store.get_state("live")
+        assert owner is not None
+        with self.assertRaisesRegex(RuntimeError, "worker unavailable"):
+            processor._enqueue_after_sample_cpu(snap, {})
+        self.assertEqual(owner.cpu_jobs, 1)
+
+    def test_start_retry_preserves_monitored_suffix(self):
+        self.section["enabled"] = False
+        self.det.refresh_from_config()
+        RequestIoSnapshotManager.get().append_batch(["live"], [[4, 5]])
+        self.section["enabled"] = True
+        self.det.refresh_from_config()
+        with patch.object(self.backend, "start", side_effect=MemoryError):
+            self.assertEqual(self.sampled(["live"], [[7]]), [])
+        alerts = self.sampled(["live"], [[9]])
+        self.assertEqual(self.backend.calls, [[[7, 9]]])
+        self.assertEqual([(alert.req_id, alert.detail["fired_at"]) for alert in alerts], [("live", 4)])
 
     def test_batch_sparse_alerts_and_cumulative_dedup(self):
         alerts = self.sampled(["a", "b"], [[1, 9], [2]])
@@ -939,6 +972,34 @@ class NativePatternTests(_PatternFixture):
             self.assertEqual(backend.finish.call_count, 1 if committed else 2)
             self.assertEqual(backend.feed_events.call_count, 1 if committed else 2)
             self.assertIsNone(store.get_state(rid))
+
+    def test_failed_tail_restart_preserves_other_native_alert(self):
+        detector = self.native(self.tables)
+        backend = MagicMock(wraps=detector)
+        self.det._backend = backend
+        tokens = list(range(32)) * 3
+        self.assertEqual(self.sampled(["healthy", "broken"], [tokens, tokens]), [])
+        broken = self.det._states["broken"]
+
+        def finish(state):
+            if state is broken:
+                raise ValueError("interrupted finish")
+            return detector.finish(state)
+
+        backend.finish.side_effect = finish
+        backend.start.side_effect = MemoryError
+        store = RequestGuardStore.get()
+        store.mark_finished(["healthy", "broken"], wave=0)
+        processor = self.processor()
+        processor._run_reap_locked()
+        processor._handle_alert.assert_called_once()
+        alert = processor._handle_alert.call_args.args[0]
+        self.assertEqual(alert.req_id, "healthy")
+        self.assertEqual(alert.detail, dict(fired_at=96, reason="exact_x3", rule="vllm[32,2000]x3", finish_only=True))
+        self.assertEqual(backend.start.call_count, 3)
+        self.assertEqual(backend.feed_events.call_count, 1)
+        self.assertIsNone(store.get_state("healthy"))
+        self.assertIsNone(store.get_state("broken"))
 
     def test_native_bad_slot_preserves_other_requests(self):
         self.det._backend = self.native(self.tables)

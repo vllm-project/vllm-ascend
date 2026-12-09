@@ -734,11 +734,10 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         store = RequestGuardStore.get()
         store.add_cpu_jobs(req_ids_job, expected_states=snap.request_states)
 
-        def _cpu_job(
-            snap: Any = snap,
-            wave_by_req: dict[str, int] = wave_by_req,
-            req_ids_job: list[str] = req_ids_job,
-        ) -> None:
+        def release_cpu_jobs() -> None:
+            store.finish_cpu_jobs(req_ids_job, expected_states=snap.request_states)
+
+        def _cpu_job() -> None:
             try:
                 for alert in self.detectors.run_after_sample_cpu(snap):
                     # Native work runs outside the reap lock. Recheck ownership
@@ -763,18 +762,22 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             except Exception:
                 logger.exception("[runtime_guard] after-sample CPU detect failed")
             finally:
-                RequestGuardStore.get().finish_cpu_jobs(req_ids_job, expected_states=snap.request_states)
+                release_cpu_jobs()
                 self._reap_finished_requests()
 
         queue = self.action_executor.action_queue
-        ok = bool(queue.submit(_cpu_job, heavy=True))
+        try:
+            ok = queue.submit(_cpu_job, heavy=True, on_discard=release_cpu_jobs)
+        except Exception:
+            release_cpu_jobs()
+            raise
         if not ok:
             logger.warning(
                 "[runtime_guard] after-sample CPU detect dropped (queue full or stopping); "
                 "token_repeat may miss this step req_ids=%s",
                 req_ids_job,
             )
-            store.finish_cpu_jobs(req_ids_job, expected_states=snap.request_states)
+            release_cpu_jobs()
 
 
 # ---- sampling meta debug ----

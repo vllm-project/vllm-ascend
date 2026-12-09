@@ -367,8 +367,13 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 continue
             state = self._states.get(rid)
             if state is None:
-                state = self._states[rid] = backend.start()
                 self._start_offset[rid] = self._consumed_len.get(rid, 0)
+                try:
+                    state = backend.start()
+                except Exception:
+                    self._note_pattern_failure(rid)
+                    continue
+                self._states[rid] = state
             keys.append(rid)
             states.append(state)
             inputs.append(ids)
