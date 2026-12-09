@@ -22,6 +22,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import select_common_block_size
 
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -902,6 +903,18 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.enable_mlapo = bool(get_ascend_config().enable_mlapo)
 
         self.enable_sp = enable_sp()
+        if (
+            self.enable_sparse_sfa_c8
+            and not self.enable_sparse_sfa_turboquant
+            and self.qk_rope_head_dim == 0
+            and ascend_envs.VLLM_ASCEND_SFA_NOPE512
+        ):
+            from vllm_ascend.attention.sfa_nope512_a3 import bind_sfa_nope512_a3
+
+            bind_sfa_nope512_a3(self)
+
+    # Select a single callable so the stock path still performs one dispatch lookup.
+    _call_sfa_kernel = staticmethod(DeviceOperator.execute_sparse_flash_attention_process)
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
@@ -1670,7 +1683,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
-        output = DeviceOperator.execute_sparse_flash_attention_process(
+        output = self._call_sfa_kernel(
             self,
             ql_nope,
             q_pe,
