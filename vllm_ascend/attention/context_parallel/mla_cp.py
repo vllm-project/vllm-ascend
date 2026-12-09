@@ -850,7 +850,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 return_lse=True,
                 local_output=current_output,
                 local_lse=current_lse,
-                local_output_mask=getattr(flash.current, "output_mask", None),
+                local_output_mask=getattr(getattr(flash, "current", None), "output_mask", None),
             )
             history_output = combined[..., : self.kv_lora_rank].to(history_dtype)
             history_lse = combined[..., self.kv_lora_rank :]
