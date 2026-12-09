@@ -960,6 +960,7 @@ def test_deferred_draft_publication_propagates_pin_failure(monkeypatch, fail_pin
     metadata = PoolPDMetadata(step(), tails=[PoolPDRequest("r", 3, "ok", [[1]], [], handoff_ttl_s=60)])
     worker.prepare(metadata)
     connector = object.__new__(LayerwisePoolConnector)
+    connector._kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
     connector.worker = worker
     connector._connector_metadata = metadata
     monkeypatch.setattr("vllm.v1.worker.gpu.kv_connector.get_kv_transfer_group", lambda: connector)
