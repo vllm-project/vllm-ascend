@@ -1,0 +1,12 @@
+pr: 25327
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next can retain complete token replicas across consecutive GDN
+      decoder layers with recurrent_config.enable_pcp_block_layout=true in
+      --additional-config, gathering and restoring tokens once at block entry and
+      selecting local tokens once at exit while retaining per-layer reductions.
+      This disabled-by-default experiment requires PCP greater than one, TP=1,
+      eager execution and enable_fused_mc2=0.
+      Replicated HC activations can increase memory use; no measured performance
+      improvement is claimed.

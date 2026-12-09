@@ -71,6 +71,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
+| `recurrent_config` | dict | `{}` | Experimental recurrent-block execution options. See [Recurrent block layout](#recurrent-block-layout). |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
@@ -80,6 +81,53 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
+
+<span id="recurrent-block-layout"></span>**Recurrent block layout**
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `recurrent_config.enable_pcp_block_layout` | bool | `False` | Keep consecutive Qwen3.8-Flash-Next GDN decoder layers, including their HC and MoE computations, on complete, logically ordered token replicas until block exit. Requires PCP > 1, TP = 1, `--enforce-eager`, `enable_fused_mc2=0`, and no ubatching, sequence-parallel MoE, DeepStack inputs, LoRA, or EPLB. |
+
+Enable this experimental path with
+`--additional-config '{"recurrent_config":{"enable_pcp_block_layout":true}}'`.
+Existing PCP projection-sharding and sequence-parallel options do not control
+the token layout across decoder layers, so they cannot select this experiment.
+
+Each eligible run of at least two GDN layers gathers the HC residual and
+restores logical token order once at block entry. All ranks retain the complete
+live token axis through every GDN, HC and MoE operation in that run. Padding is
+removed after entry, so intermediate layers need no PCP token index/mask,
+all-gather or scatter. Exit selects the original local PCP rows once, restoring
+zero padding without another all-gather.
+
+GDN heads and recurrent cache remain sharded: every layer still reduces head
+contributions with all-reduce. Within the run, MoE uses its AllGather backend,
+reuses the complete PCP input and keeps the PCP-reduced output replicated.
+Fused MC2/MegaMoE is rejected because its weight layout or weight disposal can
+prevent the AllGather fallback. Expert contributions are still reduced; DP
+communication is preserved, with
+padding budgets adjusted to the complete token axis. MC2/All-to-All routing is
+restored outside the run. Token-ID-based MoE routing is not supported.
+
+Block entry participates in the collective before checking metadata. Missing
+recurrent metadata raises an inference error; explicit memory profile runs may
+use a shape-only placeholder. PLE, full attention and PP stage boundaries
+terminate runs. Single GDN layers and layers containing PLE retain the original
+path. DeepStack input is rejected before execution. A trailing run on the last
+PP stage retains the original path so the final HC mixer receives its pending
+output and injection. Cache and request ownership do not change.
+
+Eager execution is a qualification limit. Graph capture/replay, collective
+ordering and metadata reuse are not qualified. Compare off/on in eager mode;
+this does not establish a benefit over a graph-enabled baseline.
+
+The full HC residual and intermediate activations now reside on every PCP rank.
+HC, routing and shared-expert work may increase; all-reduce can transfer a
+similar volume to reduce-scatter followed by all-gather. Fewer token-layout
+operations therefore do not guarantee lower latency or memory use. This option
+is disabled by default pending real-weight numerical, latency, throughput and
+peak-memory comparisons. CPU references verify layout and collective counts,
+not NPU kernels, HCCL correctness or model accuracy.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
