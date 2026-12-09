@@ -27,7 +27,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
+from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -202,7 +202,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         if self.use_pcp:
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.device = device
-        self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        self.max_num_reqs = get_cp_max_num_reqs(vllm_config)
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
         self.capture_query_len = None
         if vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:

@@ -313,6 +313,7 @@ def fa3(monkeypatch):
         "AscendFlashAttentionMetadataBuilder",
         "AscendFlashAttentionImpl",
     }
+    execute_nodes(ROOT / "vllm_ascend/attention/context_parallel/common_cp.py", {"get_cp_max_num_reqs"}, namespace)
     execute_nodes(ROOT / "vllm_ascend/attention/flash_attention_v3.py", names, namespace)
 
     # A module proxy keeps patched operator callables in the production globals.
