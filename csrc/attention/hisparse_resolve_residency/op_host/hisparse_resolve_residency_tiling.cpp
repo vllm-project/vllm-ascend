@@ -272,7 +272,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                               p1ColsAligned <= static_cast<int64_t>(hashSize) &&
                               p1ColsAligned <= static_cast<int64_t>(valsBytes / 4) &&
                               *sourceBlockSize == 128 && *residentBlockSize == 128 &&
-                              *hotBlockSize == 128 && resNullBlk < 16777216 &&
+                              *hotBlockSize == 128 && resNullBlk >= 0 && resNullBlk < 16777216 &&
                               hasPhysical && hasResolved && hasErrors && hasAttention && hasSwapHost && !hasMissMask &&
                               *attentionStride >= topk &&
                               *attentionBlockStride >= 128 && *attentionBlockStride <= (1LL << 24) &&

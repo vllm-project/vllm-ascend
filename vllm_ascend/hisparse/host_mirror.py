@@ -261,7 +261,7 @@ class HostMirrorConnector:
 
 
 def overlap_target_host_mirror(runner):
-    """Enable overlap for standalone private Host or the HiSparse PD writer."""
+    """Enable overlap for standalone private Host or the shared HiSparse PD writer."""
     from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
     from vllm.logger import logger
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
@@ -309,7 +309,7 @@ def overlap_target_host_mirror(runner):
     ):
         return connector
     shared = worker.shared_host_region is not None
-    if shared and pd_connector is None:
+    if shared != (pd_connector is not None):
         return connector
     device = worker.cache_handles[0].runtime.device
     if device.type != "npu":
