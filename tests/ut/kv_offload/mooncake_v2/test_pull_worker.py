@@ -64,7 +64,10 @@ def _flatten_chunks(
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None
-    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    thread.remote_metadata_lock = threading.Lock()
+    thread.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16, enable_fault_tolerance=False)
+    )
     thread.pull_transfer_mode = "batch"
     thread.tp_rank = 0
     thread.tp_size = 1
@@ -1377,7 +1380,7 @@ def test_handle_requests_attributes_failed_tp_to_affected_requests(
     completed_future.result = completed_result  # type: ignore[method-assign]
 
     def submit(_func: object, _pp: int, _pcp: int, tp_rank: int, *_args: object, **kwargs: object) -> Future[None]:
-        assert kwargs == {}
+        assert kwargs == {"metadata_snapshot": remote_groups}
         if tp_rank == 0:
             return completed_future
         if submission_error:
@@ -2788,10 +2791,10 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     thread.engine.batch_transfer_sync_read.return_value = 0
     thread.executor = MagicMock()
 
-    def submit(fn, *args):
+    def submit(fn, *args, **kwargs):
         future: Future[None] = Future()
         try:
-            future.set_result(fn(*args))
+            future.set_result(fn(*args, **kwargs))
         except Exception as exc:
             future.set_exception(exc)
         return future
@@ -2825,7 +2828,8 @@ def test_request_completion_drains_reads(failure, monkeypatch):
     thread.remote_layer_index_pairs = {"engine-p": {pp: [(0, 0)] for pp in range(2)}}
     futures: dict[tuple[str, int], Future[None]] = {}
 
-    def submit(fn, pp, pcp, tp, *args):
+    def submit(fn, pp, pcp, tp, *args, metadata_snapshot=None):
+        assert metadata_snapshot is remote
         name = args[-1][0][(0, 0)][0][0]
         if failure == "submit" and (name, pp) == ("a", 1):
             raise RuntimeError("submit failed")
