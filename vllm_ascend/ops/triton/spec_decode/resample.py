@@ -31,6 +31,7 @@ def _get_vectorcore_num() -> int:
         "expanded_idx_mapping_ptr",
         "draft_sampled_ptr",
         "temp_ptr",
+        "draft_temp_ptr",
     ],
 )
 def _resample_kernel(
@@ -52,6 +53,7 @@ def _resample_kernel(
     expanded_idx_mapping_ptr,
     draft_sampled_ptr,
     temp_ptr,
+    draft_temp_ptr,
     cumulative_log_p_ptr,
     num_reqs,
     num_blocks,
@@ -125,7 +127,8 @@ def _resample_kernel(
                         mask=vocab_mask & (vocab_offsets < draft_vocab_size),
                         other=float("-inf"),
                     ).to(tl.float32)
-                    draft_block_logits = draft_block_logits / temperature
+                    draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+                    draft_block_logits = draft_block_logits / draft_temperature
                     draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
                     draft_prob = tl.exp(draft_block_logits - draft_lse)
                     # NPU: upstream #46665 computes this residual in log space
@@ -154,6 +157,7 @@ def _resample_kernel(
         "expanded_idx_mapping_ptr",
         "draft_sampled_ptr",
         "temp_ptr",
+        "draft_temp_ptr",
         "seed_ptr",
         "pos_ptr",
     ],
@@ -180,6 +184,7 @@ def _categorical_finalize_kernel(
     expanded_idx_mapping_ptr,
     draft_sampled_ptr,
     temp_ptr,
+    draft_temp_ptr,
     seed_ptr,
     pos_ptr,
     cumulative_log_p_ptr,
@@ -314,7 +319,8 @@ def _categorical_finalize_kernel(
             mask=valid_token_mask & (token_ids < draft_vocab_size) & is_random_residual & has_total_mass,
             other=float("-inf"),
         ).to(tl.float32)
-        draft_block_logits = draft_block_logits / tl.where(temperature != 0.0, temperature, 1.0)
+        draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+        draft_block_logits = draft_block_logits / tl.where(draft_temperature != 0.0, draft_temperature, 1.0)
         draft_lse = tl.load(
             draft_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
         ).to(tl.float32)
@@ -364,6 +370,7 @@ def resample(
     has_draft_logits: bool | None = None,
     cumulative_log_p: torch.Tensor | None = None,
     use_block_verification: bool = False,
+    draft_temperature: torch.Tensor | None = None,
 ) -> None:
     """Resample the first rejected token or the bonus token in place.
 
@@ -386,6 +393,8 @@ def resample(
     joint ratio from ``cumulative_log_p``. For one-hot drafts that factor
     cancels under normalization, as in upstream.
     """
+    if draft_temperature is None:
+        draft_temperature = temperature
     if use_block_verification:
         assert cumulative_log_p is not None
     num_reqs = cu_num_logits.shape[0] - 1
@@ -440,6 +449,7 @@ def resample(
         expanded_idx_mapping,
         draft_sampled,
         temperature,
+        draft_temperature,
         cumulative_log_p,
         num_reqs,
         num_blocks,
@@ -473,6 +483,7 @@ def resample(
         expanded_idx_mapping,
         draft_sampled,
         temperature,
+        draft_temperature,
         seed,
         pos,
         cumulative_log_p,

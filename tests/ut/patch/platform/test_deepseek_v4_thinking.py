@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from unittest.mock import MagicMock
+
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tokenizers import deepseek_v4
+
+from vllm_ascend.utils import vllm_version_is
 
 
 class FakeTokenizer:
@@ -25,12 +29,21 @@ def test_deepseek_v4_reasoning_effort_accepts_latest_values():
 
 
 def test_reasoning_effort_enables_thinking_unless_user_overrides():
+    def resolve(request: ChatCompletionRequest):
+        if vllm_version_is("0.34.0"):
+            return request.build_chat_params(None, "auto")
+
+        from vllm.renderers.base import BaseRenderer
+
+        renderer = MagicMock(chat_template_config=None)
+        return BaseRenderer.resolve_chat_params(renderer, request.build_chat_params())
+
     request = ChatCompletionRequest(
         model="deepseek-v4",
         messages=[{"role": "user", "content": "hi"}],
         reasoning_effort="high",
     )
-    params = request.build_chat_params(None, "auto")
+    params = resolve(request)
     assert params.chat_template_kwargs["enable_thinking"] is True
 
     request = ChatCompletionRequest(
@@ -38,7 +51,7 @@ def test_reasoning_effort_enables_thinking_unless_user_overrides():
         messages=[{"role": "user", "content": "hi"}],
         reasoning_effort="none",
     )
-    params = request.build_chat_params(None, "auto")
+    params = resolve(request)
     assert params.chat_template_kwargs["enable_thinking"] is False
 
     request = ChatCompletionRequest(
@@ -47,7 +60,7 @@ def test_reasoning_effort_enables_thinking_unless_user_overrides():
         reasoning_effort="high",
         chat_template_kwargs={"enable_thinking": False},
     )
-    params = request.build_chat_params(None, "auto")
+    params = resolve(request)
     assert params.chat_template_kwargs["enable_thinking"] is False
 
 

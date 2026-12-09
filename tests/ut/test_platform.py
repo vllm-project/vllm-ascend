@@ -1388,7 +1388,9 @@ class TestNPUPlatform(TestBase):
                     sp_min_token_num=None,
                 )
                 setattr(pass_config, enabled_option, True)
-                vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(pass_config=pass_config))
+                vllm_config = SimpleNamespace(
+                    compilation_config=SimpleNamespace(pass_config=pass_config, custom_ops=[]),
+                )
 
                 with patch("vllm_ascend.platform._get_reduced_cg_cap", return_value=None):
                     self.platform.apply_config_platform_defaults(vllm_config)
