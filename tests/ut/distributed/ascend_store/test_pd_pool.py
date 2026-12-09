@@ -964,6 +964,7 @@ def test_deferred_draft_publication_propagates_pin_failure(monkeypatch, fail_pin
     connector._connector_metadata = metadata
     monkeypatch.setattr("vllm.v1.worker.gpu.kv_connector.get_kv_transfer_group", lambda: connector)
     monkeypatch.setattr(connector, "register_kv_caches", MagicMock())
+    monkeypatch.setattr(connector, "_kv_transfer_config", SimpleNamespace(is_kv_producer=True), raising=False)
     runtime = ActiveKVConnector(MagicMock(), {})
     if fail_pin:
         monkeypatch.setattr(backend, "soft_pin_add", lambda keys, ttl: [-3102] * len(keys))
