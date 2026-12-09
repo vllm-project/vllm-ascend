@@ -408,6 +408,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.attn_architecture = "QSA"
         elif issubclass(self.attn_backend, AscendAttentionBackend):
             self.attn_architecture = "GQA"
+        elif self.attn_backend.full_cls_name() == (
+            "vllm_ascend.attention.flash_attention_v3",
+            "AscendFlashAttentionBackend",
+        ):
+            self.attn_architecture = "FA3"
         else:
             raise ValueError(f"Unsupported attention backend: {self.attn_backend}")
 
@@ -676,9 +681,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if attn_metadata is None:
             return
 
-        # DSA and SFA own their per-step sparse-attention state in their
-        # metadata builders and do not use draft graph metadata updates.
-        if self.attn_architecture in ("DSA", "SFA"):
+        # These backends build their own per-step metadata during draft decode.
+        if self.attn_architecture in ("DSA", "SFA", "FA3"):
             return []
 
         # TODO: _build_attn_metadata pulls data (seq_lens, block_table,
@@ -730,9 +734,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if attn_metadata is None:
             return
 
-        # DSA/SFA manage draft state in their metadata builders; QSA has no
-        # host-side FIA fields to patch here.
-        if self.attn_architecture in ("DSA", "SFA", "QSA"):
+        # These backends have no host-side FIA lengths to patch.
+        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3"):
             return
 
         attn_meta = next(iter(attn_metadata.values()))

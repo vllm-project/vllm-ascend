@@ -702,12 +702,13 @@ def test_build_draft_attn_metadatas_decode_updates_each_step():
     assert speculator._update_decode_attn_metadata.call_count == 2
 
 
-def test_init_decode_draft_attn_metadatas_sparse_attention():
-    """Test draft decode metadata initialization for sparse attention."""
+def test_draft_decode_skips_host_metadata_updates():
+    """Device-managed metadata does not expose host FIA lengths."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    for architecture in ("DSA", "SFA"):
+    for architecture in ("DSA", "SFA", "FA3"):
         speculator.attn_architecture = architecture
         assert speculator._init_decode_draft_attn_metadatas({"draft": object()}, 4) == []
+        speculator._update_decode_attn_metadata({"draft": object()}, 1)
 
 
 def test_init_decode_draft_attn_metadatas_gqa():
@@ -846,11 +847,18 @@ def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
 
 def test_set_attn_detects_architecture():
     """Test detection of the attention architecture."""
+
+    class FA3Backend:
+        @staticmethod
+        def full_cls_name():
+            return "vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"
+
     cases = [
         (AscendDSABackend, "DSA"),
         (AscendMLABackend, "MLA"),
         (AscendSFABackend, "SFA"),
         (AscendAttentionBackend, "GQA"),
+        (FA3Backend, "FA3"),
     ]
     for backend, expected in cases:
         speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)

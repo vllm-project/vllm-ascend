@@ -2260,7 +2260,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
             getattr(selector, flag, False)
             for flag in (
                 "has_sink",
-                "use_pcp",
                 "use_dcp",
                 "use_mm_prefix",
                 "use_per_head_quant_scales",
@@ -2282,7 +2281,6 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     parallel = config.parallel_config
     return (
         parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )
@@ -2351,10 +2349,10 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     from vllm.compilation import backends
 
     architectures = config.model_config.hf_config.architectures or ()
-    if (
-        FlashAttentionNpu3Model.QWEN not in get_current_hardware_profile().flash_attn_npu_3_models
-        or QWEN_FA3_TARGETS.isdisjoint(architectures)
-    ):
+    models = get_current_hardware_profile().flash_attn_npu_3_models
+    if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
+        return True
+    if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
     # DFlash keeps the target model config while loading the draft.
     spec = config.speculative_config
