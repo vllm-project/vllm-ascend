@@ -957,6 +957,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
         impl.fa_quant_layer = False
         impl.use_flashmla = False
         impl.use_pcp = False
+        impl.is_pcp_decode_sharded = False
         impl.use_dcp = False
         impl.dcp_q_replicate_enabled = False
         impl.supports_prolog_v3_writer = lambda: True  # type: ignore[method-assign]
