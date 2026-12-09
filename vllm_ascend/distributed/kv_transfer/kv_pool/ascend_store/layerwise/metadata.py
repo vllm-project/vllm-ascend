@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -147,6 +148,13 @@ class LayerBlockRange:
     partial_block_index: int | None = None
 
 
+class OmittedColumns(NamedTuple):
+    """2D load omission over a task's ``block_ids_arr`` rows and group-local layer columns."""
+
+    block_mask: np.ndarray
+    column_mask_by_group_layer: dict[int, np.ndarray]
+
+
 @dataclass
 class SharedBlockData:
     """Pre-computed block data shared across all layers for the same request."""
@@ -158,6 +166,9 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+    # Populated before queuing to kv_recv_thread: Indexer appends in-place during
+    # on_after_prepare_step; Main copies via replace() after plan validation.
+    omitted_entries: list[OmittedColumns] = field(default_factory=list)
 
 
 @dataclass

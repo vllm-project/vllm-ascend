@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import threading
+import time
+from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 import torch
@@ -22,6 +24,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
+    record_attention_load_kv,
     reset_attention_load_gate,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
@@ -81,7 +84,45 @@ if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
 
 
+_MAX_DEFERRED_LEASE_STEPS = 2
+_THREAD_JOIN_TIMEOUT_S = 5.0
+
+
+def stop_layerwise_transfer_threads(worker: Any, timeout: float, err_msg: str) -> list[Any]:
+    """Stop send/recv threads with a bounded monotonic deadline before device sync."""
+    threads = [t for n in ("kv_send_thread", "kv_recv_thread") if (t := getattr(worker, n, None)) is not None]
+    for t in threads:
+        t.stop()
+    deadline = time.monotonic() + timeout
+    for t in threads:
+        if t.is_alive():
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
+    if any(t.is_alive() for t in threads):
+        raise RuntimeError(err_msg)
+    return threads
+
+
+class DirectStepHook(Protocol):
+    """Lifecycle and fence-handoff contract between ``LayerwiseKVPoolWorker`` and direct GVA hooks."""
+
+    @property
+    def is_unsynced(self) -> bool: ...
+
+    def on_before_prepare_step(self, metadata: AscendConnectorMetadata) -> None: ...
+    def on_after_prepare_step(self, metadata: AscendConnectorMetadata) -> Any: ...
+    def fence_before_initial_recv_submit(self) -> None: ...
+    def on_layer_load_ready(self, local_layer: int) -> None: ...
+    def on_layer_compute_done(self, local_layer: int) -> None: ...
+    def take_step_fence(self) -> tuple[bool, Any]: ...
+    def fence_aborted_step(self) -> None: ...
+    def fail_handoff(self) -> None: ...
+    def close(self) -> None: ...
+
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
+    _direct_hook_unsynced: bool = False
+    selected_kv_runtime: Any = None
+    ddr_indexer_loader: Any = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -89,6 +130,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self.async_scheduling = bool(getattr(vllm_config.scheduler_config, "async_scheduling", False))
+        self._direct_step_hooks: list[DirectStepHook] = []
+        self._direct_hook_unsynced = False
+        self.selected_kv_runtime = None
+        self.ddr_indexer_loader = None
+        self._deferred_leases: deque[tuple[tuple[Any, ...], list[str]]] = deque()
+        self._lease_refs: Counter[str] = Counter()
+        self._held_removes: Counter[str] = Counter()
         self.external_slot_release_waiter: Callable[[int], None] | None = None
         self._put_started_keys: set[str] = set()
         self._put_started_keys_lock = threading.Lock()
@@ -122,6 +171,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             and vllm_config.model_config.enforce_eager
         )
         self._step_load_keys: set[str] = set()
+        self._step_leased_gva_meta: dict[int, int] = {}
         # Request ID -> cache group ID -> request block index -> private pool key.
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
@@ -470,23 +520,158 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         self._init_layerwise_config()
 
-    def shutdown(self) -> None:
+    def _hooks(self) -> tuple[DirectStepHook, ...]:
+        return tuple(getattr(self, "_direct_step_hooks", ()))
+
+    def attach_direct_step_hook(self, hook: DirectStepHook) -> None:
+        if not self.use_layerwise_transfer:
+            raise RuntimeError("Direct layerwise step hooks require GVA layerwise transfer mode")
+        if hook not in self._direct_step_hooks:
+            self._direct_step_hooks.append(hook)
+
+    def detach_direct_step_hook(self, hook: DirectStepHook) -> None:
+        if getattr(hook, "is_unsynced", False):
+            self._direct_hook_unsynced = True
+        if hook in self._direct_step_hooks:
+            self._direct_step_hooks.remove(hook)
+
+    def _drain_transfer_queues(self) -> None:
+        for thread in (self.kv_recv_thread, self.kv_send_thread):
+            if thread is None:
+                continue
+            queue = thread.request_queue
+            with queue.all_tasks_done:
+                while queue.unfinished_tasks > 0:
+                    thread.raise_if_failed()
+                    queue.all_tasks_done.wait(timeout=0.1)
+            thread.raise_if_failed()
+
+    def _any_hook_unsynced(self, hooks: Sequence[DirectStepHook] | None = None) -> bool:
+        return bool(self._direct_hook_unsynced) or any(
+            h.is_unsynced for h in (self._hooks() if hooks is None else hooks)
+        )
+
+    def _unblock_and_drain_aborted_recv(self) -> None:
+        recv = self.kv_recv_thread
+        if recv is None:
+            return
+        send = self.kv_send_thread
+        if not recv.is_alive() and (send is None or not send.is_alive()):
+            return
+        abort_ev = getattr(recv, "_step_drain_abort", None)
+        if abort_ev is not None:
+            abort_ev.set()
+        record_attention_load_kv()
+        try:
+            self._drain_transfer_queues()
+        finally:
+            if abort_ev is not None:
+                abort_ev.clear()
+            if self.layer_load_finished_events is not None:
+                for ev in self.layer_load_finished_events:
+                    ev.clear()
+            self.next_layer_to_submit = 0
+
+    def _flush_ready_removes(self) -> None:
+        if self._any_hook_unsynced():
+            return
+        refs, held = self._lease_refs, self._held_removes
+        ready = Counter({k: held.pop(k) for k in list(held) if k not in refs and k not in self._step_load_keys})
+        while ready:
+            ready -= Counter(batch := list(ready))
+            try:
+                if (rc := self.m_store.batch_remove_lease(batch)) != 0:
+                    logger.error("AscendStore deferred lease cleanup returned %s; TTL will reclaim leases", rc)
+            except Exception:
+                logger.warning("AscendStore deferred lease cleanup raised; TTL will reclaim leases", exc_info=True)
+
+    def _reap_deferred_leases(self, *, drain_all: bool = False, cap_inflight: bool = False) -> None:
+        if self._any_hook_unsynced():
+            return
+        if not self._deferred_leases:
+            self._flush_ready_removes()
+            return
+        while self._deferred_leases:
+            fences, keys = self._deferred_leases[0]
+            try:
+                if any(not ev.query() for ev in fences):
+                    if not drain_all and not (cap_inflight and len(self._deferred_leases) >= _MAX_DEFERRED_LEASE_STEPS):
+                        break
+                    for ev in fences:
+                        ev.synchronize()
+            except BaseException:
+                for h in self._hooks():
+                    h.fail_handoff()
+                raise
+            self._lease_refs -= Counter(self._deferred_leases.popleft()[1])
+            self._held_removes.update(keys)
+        self._flush_ready_removes()
+
+    def reclaim_aborted_step_leases(self) -> None:
+        hooks = self._hooks()
+        for h in hooks:
+            h.fence_aborted_step()
+        if not self._step_load_keys or self._any_hook_unsynced(hooks):
+            return
+        try:
+            recv, send = self.kv_recv_thread, self.kv_send_thread
+            has_unfinished = recv is not None and recv.request_queue.unfinished_tasks > 0
+            if self._layer_load_aborted.is_set() or (has_unfinished and self.next_layer_to_submit > 0):
+                self._unblock_and_drain_aborted_recv()
+            elif (recv is not None and recv.is_alive()) or (send is not None and send.is_alive()):
+                self._drain_transfer_queues()
+        except BaseException:
+            for h in hooks:
+                h.fail_handoff()
+            raise
+        self._held_removes.update(self._step_load_keys)
+        self._step_load_keys.clear()
+        self._step_leased_gva_meta.clear()
+        self._flush_ready_removes()
+
+    def shutdown(self, *, join_timeout: float = _THREAD_JOIN_TIMEOUT_S) -> None:
         if self._closed:
             return
-        threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
-        for thread in threads:
-            thread.stop()
-        for thread in threads:
-            if thread.is_alive():
-                thread.join()
+        hooks = self._hooks()
         try:
-            if self._step_load_keys:
-                result = self.m_store.batch_remove_lease(list(self._step_load_keys))
-                if result != 0:
-                    logger.error("AscendStore shutdown lease cleanup returned %s", result)
-                self._step_load_keys.clear()
+            if hooks:
+                try:
+                    stop_layerwise_transfer_threads(
+                        self, join_timeout, "KV transfer thread did not exit during LayerwiseKVPoolWorker shutdown"
+                    )
+                except BaseException:
+                    self._direct_hook_unsynced = True
+                    raise
+                finally:
+                    for h in hooks:
+                        try:
+                            h.close()
+                        finally:
+                            if getattr(h, "is_unsynced", False):
+                                self._direct_hook_unsynced = True
+                    self._direct_step_hooks.clear()
+            else:
+                threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
+                for thread in threads:
+                    thread.stop()
+                for thread in threads:
+                    if thread.is_alive():
+                        thread.join()
+            if not self._any_hook_unsynced():
+                if getattr(self, "_deferred_leases", None) or getattr(self, "_held_removes", None):
+                    self._held_removes.update(self._step_load_keys)
+                    self._step_load_keys.clear()
+                    self._reap_deferred_leases(drain_all=True)
+                elif self._step_load_keys:
+                    result = self.m_store.batch_remove_lease(list(self._step_load_keys))
+                    if result != 0:
+                        logger.error("AscendStore shutdown lease cleanup returned %s", result)
+                    self._step_load_keys.clear()
+            if (lm := getattr(self, "_step_leased_gva_meta", None)) is not None:
+                lm.clear()
         finally:
-            self.m_store.close()
+            if not self._any_hook_unsynced():
+                self.m_store.close()
         self._closed = True
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
@@ -515,6 +700,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_load_tasks = [[] for _ in range(self.num_layers)]
             self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         if self._transfer_threads_started:
+            if self.use_layerwise_transfer:
+                self._drain_transfer_queues()
+                for t in (self.kv_send_thread, self.kv_recv_thread):
+                    if t is not None and hasattr(t, "group_builders"):
+                        blds = self._build_group_layer_builders()
+                        t.group_builders = blds
+                        if blds and hasattr(t, "layer_batch_builder"):
+                            t.layer_batch_builder = blds[0]
             return
         self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.layer_save_finished_events = [threading.Event() for i in range(self.num_layers)]
@@ -571,6 +764,32 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         ready_event.wait()
         self._transfer_threads_started = True
 
+    def _validate_selected_kv_reregistration(self, target_caches: dict[str, torch.Tensor]) -> None:
+        rt = self.selected_kv_runtime
+        if rt is None or getattr(rt, "_closed", False):
+            return
+        # Transfer registration may replace C8 compute views with one raw byte
+        # alias. Compare incoming compute views with their original identities,
+        # rather than comparing two component views with that transfer alias.
+        old_caches = getattr(self, "_registered_compute_caches", None)
+        if old_caches is None:
+            old_caches = getattr(self, "kv_caches", None) or {}
+        if set(target_caches) != set(old_caches):
+            raise RuntimeError(
+                "selected_kv_config binds KV cache tensors once and does not support changing registered cache layers"
+            )
+        for name, new_entry in target_caches.items():
+            old_tensors = self._as_cache_tuple(old_caches[name])
+            new_tensors = self._as_cache_tuple(new_entry)
+            if len(old_tensors) != len(new_tensors) or any(
+                (a.data_ptr(), a.shape, a.stride(), a.dtype) != (b.data_ptr(), b.shape, b.stride(), b.dtype)
+                for a, b in zip(old_tensors, new_tensors)
+            ):
+                raise RuntimeError(
+                    f"selected_kv_config binds KV cache tensors once and does not support replacing cache {name!r}; "
+                    "call stop_selected_kv() before re-registering new KV caches"
+                )
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.use_recoverssm:
             kv_caches = self._recoverssm_store_caches(kv_caches)
@@ -579,10 +798,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         target_caches = (
             {name: cache for name, cache in kv_caches.items() if name not in draft_names} if draft_names else kv_caches
         )
+        self._validate_selected_kv_reregistration(target_caches)
         self._set_num_blocks(target_caches)
         self._register_dspark_prefix_cache(draft_caches)
         auxiliary_caches = draft_caches if getattr(self, "dspark_prefix_cache", None) is not None else None
         self._register_kv_caches(target_caches, auxiliary_caches, draft_names)
+        # Retain a separate mapping so caller dictionary mutations and the
+        # transfer-only normalization cannot replace the bound compute views.
+        self._registered_compute_caches = dict(target_caches)
 
     def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
         prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)
@@ -613,21 +836,89 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # A deferred call must not reset state between target and MTP.
         return
 
+    def _collect_hook_fences_and_reap_leases(self, hooks: tuple[DirectStepHook, ...]) -> None:
+        held = getattr(self, "_held_removes", None)
+        if not (hooks or getattr(self, "_deferred_leases", None) or held):
+            return
+        refs = self._lease_refs
+        assert held is not None
+        cap_needed, all_committed = False, True
+        fences: list[Any] = []
+        for h in hooks:
+            step_committed, ddr_done_fence = h.take_step_fence()
+            all_committed = all_committed and bool(step_committed)
+            if ddr_done_fence is not None:
+                fences.append(ddr_done_fence)
+        if not all_committed:
+            if not self._any_hook_unsynced(hooks):
+                try:
+                    for ev in fences:
+                        if not ev.query():
+                            ev.synchronize()
+                    if self._step_load_keys and self.kv_recv_thread is not None:
+                        self._drain_transfer_queues()
+                except BaseException:
+                    for h in hooks:
+                        h.fail_handoff()
+                    raise
+                held.update(self._step_load_keys)
+                self._step_load_keys.clear()
+        elif fences:
+            try:
+                pending = [ev for ev in fences if not ev.query()]
+                if pending:
+                    if not self.async_scheduling:
+                        for ev in pending:
+                            ev.synchronize()
+                    elif self._step_load_keys:
+                        if self.kv_recv_thread is not None:
+                            self._drain_transfer_queues()
+                        refs.update(keys := list(self._step_load_keys))
+                        self._deferred_leases.append((tuple(pending), keys))
+                        self._step_load_keys.clear()
+                        cap_needed = True
+            except BaseException:
+                for h in hooks:
+                    h.fail_handoff()
+                raise
+        if not self._any_hook_unsynced(hooks):
+            self._reap_deferred_leases(cap_inflight=cap_needed)
+            if refs and self._step_load_keys and (shared := self._step_load_keys & refs.keys()):
+                try:
+                    if self.kv_recv_thread is not None:
+                        self._drain_transfer_queues()
+                except BaseException:
+                    for h in hooks:
+                        h.fail_handoff()
+                    raise
+                self._step_load_keys.difference_update(shared)
+                held.update(shared)
+
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
-        if self._snapshot_keys or self._block_key_snapshots:
+        hooks = self._hooks()
+        self._collect_hook_fences_and_reap_leases(hooks)
+        held = getattr(self, "_held_removes", None)
+        bks = getattr(self, "_block_key_snapshots", None)
+        if self._snapshot_keys or bks:
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
-                self._block_key_snapshots.pop(req_id, None)
-        if self._step_load_keys:
+                if bks is not None:
+                    bks.pop(req_id, None)
+        if self._step_load_keys and not self._any_hook_unsynced(hooks):
             if self.kv_recv_thread is not None:
                 self._drain_attention_transfers(full=True)
             keys, self._step_load_keys = list(self._step_load_keys), set()
             result = self.m_store.batch_remove_lease(keys)
             if result != 0:
                 logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
+        if (lm := getattr(self, "_step_leased_gva_meta", None)) is not None:
+            lm.clear()
         if self.use_block_key_layerwise:
             self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
-        return super().get_finished(finished_req_ids, meta)
+        res = super().get_finished(finished_req_ids, meta)
+        if held and not self._any_hook_unsynced(hooks):
+            self._flush_ready_removes()
+        return res
 
     def _build_lookup_keys(
         self,
@@ -655,6 +946,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def prepare_layerwise_step(self, metadata: AscendConnectorMetadata) -> None:
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
+        hooks = self._hooks()
+        for h in hooks:
+            h.on_before_prepare_step(metadata)
+        if hooks and self.kv_recv_thread is not None and not self.use_kvpp:
+            evs = self.layer_load_finished_events
+            has_unfinished = self.kv_recv_thread.request_queue.unfinished_tasks > 0
+            if self._layer_load_aborted.is_set() or has_unfinished:
+                self._unblock_and_drain_aborted_recv()
+            elif evs and any(ev.is_set() for ev in evs):
+                self._drain_transfer_queues()
+                for ev in evs:
+                    ev.clear()
+            self._layer_load_aborted.clear()
         self.wait_for_previous_save()
         try:
             store_masks = [self._compute_reachable_store_masks(request) for request in metadata.requests]
@@ -678,8 +982,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._save_disabled.clear()
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
-        self._snapshot_batch_id = metadata.snapshot_batch_id
+        self._snapshot_batch_id = getattr(metadata, "snapshot_batch_id", None)
         self.process_layer_data(metadata.requests, store_masks=store_masks)
+        for h in hooks:
+            h.on_after_prepare_step(metadata)
 
     def _is_layerwise_save_leader(self) -> bool:
         """Exactly one rank per (pcp, dcp, head_or_tp) group saves/allocates.
@@ -1531,7 +1837,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def wait_for_previous_save(self) -> None:
         """Complete pending saves before reusing KV buffers."""
-        if not self._attention_saved_layers:
+        hooks = self._hooks()
+        if hooks or getattr(self, "_deferred_leases", None) or getattr(self, "_held_removes", None):
+            for h in hooks:
+                h.fence_aborted_step()
+            if hooks:
+                self.reclaim_aborted_step_leases()
+            self._reap_deferred_leases()
+        if not getattr(self, "_attention_saved_layers", None):
             return
         assert self.kv_send_thread is not None
         self._wait_for_final_layer_save(self._get_num_local_layers())
@@ -1545,6 +1858,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Worker threads may still own the lists from the preceding step.
         self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         self.layer_load_tasks = [[] for _ in range(self.num_layers)]
+        if (lm := getattr(self, "_step_leased_gva_meta", None)) is not None:
+            lm.clear()
         if not requests:
             return
         # Mooncake uses the projected stage-local cache layout, including any
@@ -1660,6 +1975,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self._check_hybrid_load_errors()
 
     def _submit_ready_layer_loads(self, compute_boundary: torch.npu.Event | None = None) -> None:
+        if self.next_layer_to_submit == 0:
+            for h in self._hooks():
+                h.fence_before_initial_recv_submit()
         assert self.kv_recv_thread is not None
         recv_thread = self.kv_recv_thread
 
@@ -1811,8 +2129,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         except Exception:
             if hasattr(self, "_layer_load_aborted"):
                 self._layer_load_aborted.set()
+            load_gate.cancel()
             if getattr(self, "block_key_hybrid", False):
-                load_gate.cancel()
                 # Range calls must finish before releasing their get sessions.
                 with suppress(Exception):
                     self._drain_attention_transfers(full=True)
@@ -1842,6 +2160,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self._layer_load_aborted.is_set() or self.current_layer == self.num_layers - 1
         ):
             self._data_plane.finish_sessions()
+        hooks = tuple(getattr(self, "_direct_step_hooks", ()))
+        if hooks:
+            lid = self.current_layer
+            try:
+                for h in hooks:
+                    h.on_layer_load_ready(lid)
+            except Exception:
+                if hasattr(self, "_layer_load_aborted"):
+                    self._layer_load_aborted.set()
+                load_gate.cancel()
+                raise
         if hasattr(self, "kv_role") and not is_kv_save_role(self.kv_role, getattr(self, "save_decode_cache", False)):
             self.current_layer += 1
 
@@ -1854,6 +2183,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.block_key_hybrid:
             # Apply the send backlog policy after this layer's put is enqueued.
             self._finish_attention_window()
+        hooks = tuple(getattr(self, "_direct_step_hooks", ()))
+        if hooks:
+            try:
+                for h in hooks:
+                    h.on_layer_compute_done(layer_id)
+            except Exception:
+                if hasattr(self, "_layer_load_aborted"):
+                    self._layer_load_aborted.set()
+                raise
         if layer_id == num_local - 1 and self.use_block_key_layerwise and self.layerwise_offload:
             self._wait_for_final_layer_save(num_local)
         self.current_layer += 1

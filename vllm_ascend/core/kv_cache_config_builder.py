@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, fields, replace
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
+    _pool_bytes_per_block_from_builder,
     unify_hybrid_kv_cache_specs,
 )
 from vllm.v1.core.kv_cache_planning import (
@@ -25,6 +26,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
 )
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
@@ -40,7 +42,10 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     legacy_group_view,
 )
-from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
+from vllm_ascend.core.kv_cache_interface import (
+    AscendSFAIndexerCacheSpec,
+    may_override_num_blocks,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
@@ -101,7 +106,17 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import kv_cache_spec_uses_packed_sfa_main_cache, vllm_version_is
+
+
+@dataclass(frozen=True)
+class KVCacheBackingGeometry:
+    """Device backing-allocation cost for a 1-block probe KVCacheConfig."""
+
+    bytes_per_block: int
+    fixed_bytes: int
+    alignment_slots: int
+
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
@@ -329,6 +344,85 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 return deepseek_v4_pool_bytes_per_block(kv_cache_groups)
             return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
+
+    def describe_backing_geometry(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_groups,
+        kv_cache_config: KVCacheConfig,
+    ) -> KVCacheBackingGeometry:
+        """Describe per-block bytes, fixed tail bytes, and aligned backing count."""
+        legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
+        non_host_specs = [
+            spec
+            for group in kv_cache_groups
+            for spec in get_group_layer_layouts(group).values()
+            if not getattr(spec, "store_on_host", False)
+        ]
+        uses_unified_pool = (
+            is_deepseek_v41_cache(legacy_groups)
+            or _has_deepseek_v4_layout(legacy_groups)
+            or any(is_glm5_next_cache_spec(spec) for spec in non_host_specs)
+        )
+        return _describe_backing_geometry_impl(
+            self,
+            vllm_config,
+            kv_cache_groups,
+            kv_cache_config,
+            uses_unified_pool=uses_unified_pool,
+        )
+
+
+def _describe_backing_geometry_impl(
+    builder: DefaultKVCacheConfigBuilder,
+    vllm_config: VllmConfig,
+    kv_cache_groups,
+    kv_cache_config: KVCacheConfig,
+    *,
+    uses_unified_pool: bool,
+) -> KVCacheBackingGeometry:
+    planner_bpb = int(_pool_bytes_per_block_from_builder(builder, vllm_config, kv_cache_groups))
+    non_host_descs = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]
+    non_host_specs = [
+        spec
+        for group in kv_cache_groups
+        for spec in get_group_layer_layouts(group).values()
+        if not getattr(spec, "store_on_host", False)
+    ]
+    uses_shared_backing = bool(getattr(kv_cache_config, "uses_shared_backing", False)) or (
+        any(isinstance(s, MambaSpec) for s in non_host_specs)
+        and any(isinstance(s, AttentionSpec) for s in non_host_specs)
+    )
+    if any(t.layer_stride == 0 for t in non_host_descs) or uses_unified_pool:
+        per_block = max(1, planner_bpb)
+        fixed_extra = 0 if uses_unified_pool else max(0, sum(t.size for t in non_host_descs) - per_block)
+        return KVCacheBackingGeometry(per_block, fixed_extra, len(non_host_descs) + 1)
+    if uses_shared_backing:
+        return KVCacheBackingGeometry(max(1, planner_bpb), 0, len(non_host_descs) + 2)
+    sum_pages = sum(int(s.page_size_bytes) for s in non_host_specs)
+    raw_allocs = sum(
+        1 if isinstance(s, (AscendSFAIndexerCacheSpec, MambaSpec)) or kv_cache_spec_uses_packed_sfa_main_cache(s) else 2
+        for s in non_host_specs
+    )
+    return KVCacheBackingGeometry(max(1, planner_bpb, sum_pages), 0, max(2, raw_allocs + 2))
+
+
+def describe_kv_cache_backing_geometry(
+    builder: DefaultKVCacheConfigBuilder,
+    vllm_config: VllmConfig,
+    kv_cache_groups,
+    kv_cache_config: KVCacheConfig,
+) -> KVCacheBackingGeometry:
+    """Return backing-allocation geometry for an Ascend or generic KV planner."""
+    if hasattr(builder, "describe_backing_geometry"):
+        return builder.describe_backing_geometry(vllm_config, kv_cache_groups, kv_cache_config)
+    return _describe_backing_geometry_impl(
+        builder,
+        vllm_config,
+        kv_cache_groups,
+        kv_cache_config,
+        uses_unified_pool=False,
+    )
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):

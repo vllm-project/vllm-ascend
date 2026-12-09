@@ -901,6 +901,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the flag is
     # flipped on in process_weights_after_loading once the weights are loaded.
     enable_sparse_sfa_hif8: bool = False
+    selected_kv_cache_hook: Any = None
 
     supports_pcp: ClassVar[bool] = True
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
@@ -951,6 +952,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Optional platform service injected by the model runner. Attention
         # stays independent of KVPP scheduling and the concrete transport.
         self.layerwise_kv_cache_hook: Any = None
+        self.selected_kv_cache_hook: Any = None
 
         ascend_config = get_ascend_config()
         self.vllm_config = get_current_vllm_config()
@@ -1108,6 +1110,22 @@ class AscendSFAImpl(MLAAttentionImpl):
     @property
     def runtime_has_indexer(self) -> bool:
         return self.has_indexer and not getattr(self, "skip_indexer_pre_process", False)
+
+    def sparse_kv_spec(self) -> Any:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.sparse_column_layout import (
+            SparseImplSpec,
+        )
+
+        if self.enable_sparse_sfa_turboquant or self.enable_sparse_sfa_hif8 or self._is_mtp_layer:
+            return None
+        buf = self.topk_indices_buffer
+        w = getattr(getattr(self, "indexer", None), "topk_output_width", None) if not self.skip_topk else None
+        return SparseImplSpec(
+            reuses_prev_topk=bool(self.skip_topk),
+            topk_buffer_ptr=int(buf.data_ptr()) if buf is not None else None,
+            use_index_cache=bool(self.use_index_cache),
+            topk_width=w if type(w) is int and w > 0 else None,
+        )
 
     @staticmethod
     def update_graph_params(
@@ -2314,6 +2332,17 @@ class AscendSFAImpl(MLAAttentionImpl):
         # forward cannot provide the save event or fallback load gate for them.
         with attention_transfer_window():
             if has_local_query:
+                hook = self.selected_kv_cache_hook
+                if hook is not None:
+                    main_n = 1 if (self.uses_packed_sfa_main_cache or self.qk_rope_head_dim == 0) else 2
+                    hook.before_attention(
+                        layer_name,
+                        topk_indices,
+                        kv_cache[:main_n],
+                        block_table=attn_metadata.block_table,
+                        num_actual_tokens=attn_metadata.num_actual_tokens,
+                        page_rows=attn_metadata.block_size,
+                    )
                 attn_output = self._execute_sparse_flash_attention_process(
                     ql_nope,
                     q_pe,
@@ -2323,6 +2352,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                     actual_seq_lengths_query,
                     actual_seq_lengths_key,
                 )
+                if hook is not None:
+                    hook.after_attention(layer_name)
 
         if has_local_query:
             attn_output = self._v_up_proj(attn_output)

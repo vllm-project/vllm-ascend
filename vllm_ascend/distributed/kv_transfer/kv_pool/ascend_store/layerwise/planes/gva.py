@@ -336,6 +336,9 @@ class GvaDataPlane(LayerwiseDataPlane):
     def _prepare_load_gvas(self, requests: list[ReqMeta]) -> None:
         if not self._worker.use_layerwise_transfer:
             return
+        leased_meta = getattr(self._worker, "_step_leased_gva_meta", None)
+        if leased_meta is not None:
+            leased_meta.clear()
 
         plans: list[_LoadPlan] = []
         for request in requests:
@@ -449,6 +452,10 @@ class GvaDataPlane(LayerwiseDataPlane):
                 missing_keys.update(keys)
             return None
 
+        hooks_fn = getattr(worker, "_hooks", None)
+        leased_meta = (
+            None if callable(hooks_fn) and not hooks_fn() else getattr(worker, "_step_leased_gva_meta", None)
+        )
         gvas = [0] * len(keys)
         pending: list[tuple[int, str]] = []
         for index, (key, info) in enumerate(zip(keys, infos, strict=True)):
@@ -460,7 +467,9 @@ class GvaDataPlane(LayerwiseDataPlane):
 
             gva = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
             if key in step_load_keys:
-                gvas[index] = gva
+                gvas[index] = int(gva)
+                if leased_meta is not None and gva > 0:
+                    leased_meta[int(gva)] = int(size)
             elif gva and key in not_ready:
                 pending.append((index, key))
 
@@ -484,8 +493,12 @@ class GvaDataPlane(LayerwiseDataPlane):
             infos = store.batch_get_key_info([key for _, key in acquired])
             if infos is not None and len(infos) == len(acquired):
                 for (index, _), info in zip(acquired, infos, strict=True):
-                    if info is not None and info.size() > 0:
-                        gvas[index] = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+                    size = info.size() if info is not None else 0
+                    if info is not None and size > 0:
+                        gva = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+                        gvas[index] = int(gva)
+                        if leased_meta is not None and gva > 0:
+                            leased_meta[int(gva)] = int(size)
         return gvas
 
     def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
