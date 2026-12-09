@@ -189,6 +189,8 @@ def _map_buffer_cast_specs(
 class _LayoutReceiveBuffers:
     """Receive buffers selected by the expert layout of the layer being moved."""
 
+    _expert_buffers_by_layer: list[Sequence[Any]]
+
     def _init_receive_buffers(
         self,
         expert_buffer: Sequence[Any],
