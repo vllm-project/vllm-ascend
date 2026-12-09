@@ -241,6 +241,42 @@ def test_host_close_retries_failed_unregister():
     assert table.close.call_count == 2
 
 
+@pytest.mark.parametrize("mxfp8", [None, False, True])
+def test_encoder_only_ple_keeps_weights_on_meta(monkeypatch, mxfp8):
+    from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding
+
+    from vllm_ascend.models.qwen4_exp import ple_embedding
+
+    method = None if mxfp8 is None else AscendPLEQuantizedEmbeddingMethod(mxfp8=mxfp8)
+    weight_dtype = torch.bfloat16 if method is None else method.weight_dtype
+    config = SimpleNamespace(is_mm_encoder_only=True, engram_config=SimpleNamespace(dp_shared_memory=True))
+    host_allocate = Mock(side_effect=AssertionError("Encoder-only PLE must not allocate storage"))
+    monkeypatch.setattr(ple_embedding, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(ple_embedding, "get_etp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(ple_embedding, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    for operation in ("HostUvaBuffer", "SharedUvaBuffer", "shared_ple_config", "register_host_offload_owner"):
+        monkeypatch.setattr(ple_embedding, operation, host_allocate)
+    monkeypatch.setattr(torch.npu, "current_device", host_allocate)
+
+    def initialize(self, *args, **kwargs):
+        nn.Module.__init__(self)
+        self.weight = self.allocate_embedding_weight(320_001_536, 160, weight_dtype)
+        if method is not None:
+            self.weight_scale = self.allocate_embedding_weight(320_001_536, 5, method.scale_dtype)
+
+    monkeypatch.setattr(Qwen4ExpPLEEmbedding, "__init__", initialize)
+    layer = ple_embedding.AscendPLEHostEmbedding(embedding_method=method, params_dtype=torch.bfloat16)
+    assert layer.weight.is_meta
+    assert layer.weight.shape == (320_001_536, 160)
+    assert layer.weight.dtype == weight_dtype
+    if method is not None:
+        assert layer.weight_scale.is_meta
+        assert layer.weight_scale.shape == (320_001_536, 5)
+        assert layer.weight_scale.dtype == method.scale_dtype
+    assert layer._host_table is None
+    host_allocate.assert_not_called()
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("is_scale", [False, True])
 def test_quantized_loader_respects_storage_ownership(monkeypatch, rank, is_scale):
@@ -326,6 +362,7 @@ def test_quantized_host_registers_only_code_pointers(monkeypatch, mxfp8, shared)
     method = AscendPLEQuantizedEmbeddingMethod(mxfp8=mxfp8)
     layer = object.__new__(ple_embedding.AscendPLEHostEmbedding)
     nn.Module.__init__(layer)
+    layer._encoder_only = False
     layer._shared = None
     layer._quantized = True
     layer._weight_dtype = method.weight_dtype
