@@ -87,6 +87,27 @@ def test_step5_gbsa_refreshes_metadata_at_the_rounded_graph_size(monkeypatch, _m
     assert len(builder.gbsa_meta_buffers) == 1
 
 
+def test_step5_gbsa_refreshes_the_padded_row_of_a_graph_shape(monkeypatch, _metadata_op):
+    """A padded row must not keep the KV length of the step that captured it.
+
+    A captured shape is replayed with fewer real requests: the batch is
+    padded to the captured token count, and the padded row has to be
+    refreshed with the current step's lengths - otherwise the graph replays
+    the metadata of the capture step, padded row included.
+    """
+    monkeypatch.setattr(step5, "get_graph_params", lambda: NS(events={16: []}))
+    builder = _builder({10, 24})
+
+    # Two real requests, then the same captured shape with one real request
+    # and one padded row (a dummy request with a zero KV length).
+    first = builder.build(0, _common([137, 73]))
+    second = builder.build(0, _common([145, 0]))
+
+    assert first.decode.gbsa_metadata is second.decode.gbsa_metadata
+    torch.testing.assert_close(second.decode.gbsa_metadata, torch.tensor([145, 0], dtype=torch.int32))
+    assert len(builder.gbsa_meta_buffers) == 1
+
+
 def test_step5_gbsa_uses_the_configured_sizes_without_captured_graphs(monkeypatch, _metadata_op):
     """Without captured graphs the configured capture sizes decide."""
     monkeypatch.setattr(step5, "get_graph_params", lambda: None)
