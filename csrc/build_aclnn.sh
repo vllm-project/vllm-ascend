@@ -193,6 +193,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "device_all_to_all_v"
         "sparse_flash_attention_vllm"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"

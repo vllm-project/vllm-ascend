@@ -33,6 +33,7 @@ class DeviceAllToAllV : public OpDef {
         .ExtendCfgInfo("aclnnSupport.value", "support_aclnn")
         .ExtendCfgInfo("jitCompile.flag", "static_false");
     this->AICore().AddConfig("ascend910_93", config);
+    this->AICore().AddConfig("ascend950", config);
     this->MC2().HcclGroup("group");
   }
 };

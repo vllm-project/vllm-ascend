@@ -40,7 +40,11 @@ extern "C" __global__ __aicore__ void device_all_to_all_v(GM_ADDR sendData, GM_A
     recvOffsets[rank] = local.GetValue(3 * tiling.rankSize + rank) * tiling.rowWidth;
   }
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+  AscendC::Hccl<AscendC::HCCL_SERVER_TYPE_CCU> hccl;
+#else
   AscendC::Hccl hccl;
+#endif
   hccl.InitV2(AscendC::GetHcclContext<0>(), &tiling);
   hccl.SetCcTilingV2(offsetof(DeviceAllToAllVTilingData, mc2CcTiling));
   auto dtype = static_cast<AscendC::HcclDataType>(tiling.dataType);

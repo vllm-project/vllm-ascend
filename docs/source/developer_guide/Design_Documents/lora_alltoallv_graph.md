@@ -3,16 +3,22 @@
 The host-split AlltoAllV dispatcher copies routing counts to the CPU and waits
 for an event before allocating its receive tensor. FULL decode capture cannot
 execute that wait. The device-count dispatcher uses the CANN 9.3 AscendC HCCL
-AlltoAllV API on A3 to keep routing-dependent counts and offsets on device.
+AlltoAllV API on A3 and A5 to keep routing-dependent counts and offsets on device.
 
 ## Scope and selection
 
 The existing full-graph configuration selects this path for LoRA with AlltoAll
-expert communication on A3. Selection is shared by eager prefill and captured
+expert communication on A3 and A5. Selection is shared by eager prefill and captured
 decode, so all participating ranks use the same wire protocol. The initial path
 supports unquantized MoE weights; quantized execution is rejected until its
 capacity-sized GMM contract is validated separately. The Torch extension and
 custom OPP must be rebuilt together. No new serving flag is introduced.
+
+The communication server is architecture-specific: A3 uses AICPU; A5 uses CCU.
+The kernel server type and host MC2 resource engine must agree. A5 tiling also
+supplies the payload datatype when preparing CCU resources. Adding the A5
+hardware capability alone is insufficient: the `ascend950` operator registration
+and the A5 custom-OPP build list must include `DeviceAllToAllV` as well.
 
 ## Counts and capacity
 
@@ -68,4 +74,6 @@ not standalone acceptance of this isolated patch.
 Capacity buffers reserve additional memory; sorting and masks visit their full
 capacity while communication and expert matmuls use valid counts. Production
 performance and peak memory still require measurement. A3/BF16 evidence does
-not establish A5 or quantized FULL support.
+not establish A5 or quantized FULL acceptance. A5 validation must use the CCU
+operator and real two-device capture/replay; compiling the A3 AICPU kernel for
+an A5 target does not establish that its communication resources can run.

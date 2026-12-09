@@ -9,6 +9,8 @@
 namespace optiling {
 constexpr uint32_t MAX_EP_SIZE = 128;
 constexpr uint32_t COUNT_VECTORS = 4;
+constexpr uint8_t COMM_ENGINE_AICPU = 0;
+constexpr uint8_t COMM_ENGINE_CCU = 5;
 
 static ge::graphStatus TilingDeviceAllToAllV(gert::TilingContext* context) {
   auto attrs = context->GetAttrs();
@@ -43,14 +45,19 @@ static ge::graphStatus TilingDeviceAllToAllV(gert::TilingContext* context) {
     default:
       return ge::GRAPH_FAILED;
   }
-  AscendC::Mc2CcTilingConfig config(group, HCCL_CMD_ALLTOALLV, "AlltoAll=level0:fullmesh;level1:pairwise");
+  platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+  const bool useCcu = platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
+  // Match the kernel's server type. A5 requires CCU resources, while A3 retains AICPU.
+  const uint8_t commEngine = useCcu ? COMM_ENGINE_CCU : COMM_ENGINE_AICPU;
+  const uint8_t dataType = useCcu ? static_cast<uint8_t>(tiling->dataType) : 0;
+  AscendC::Mc2CcTilingConfig config(group, HCCL_CMD_ALLTOALLV, "AlltoAll=level0:fullmesh;level1:pairwise", 0,
+                                 dataType, dataType, commEngine);
   if (config.GetTiling(tiling->mc2InitTiling) != 0 || config.GetTiling(tiling->mc2CcTiling) != 0) {
     return ge::GRAPH_FAILED;
   }
   context->SetBlockDim(1);
   context->SetTilingKey(0);
   context->GetRawTilingData()->SetDataSize(sizeof(DeviceAllToAllVTilingData));
-  platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
   context->GetWorkspaceSizes(1)[0] = platform.GetLibApiWorkSpaceSize();
   return ge::GRAPH_SUCCESS;
 }

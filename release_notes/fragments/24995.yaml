@@ -6,4 +6,10 @@ entries:
       and AlltoAll communication on Ascend A3 when FULL decode is enabled.
       Rebuild the native extension and custom OPP together when building from source.
       Cross-DP LoRA deployments also require synchronized adapter residency.
+  - category: feature
+    text: >-
+      Added an Ascend A5 native CCU AlltoAllV path for unquantized MoE LoRA
+      with FULL decode. Rebuild the native extension and custom OPP together
+      when building from source. Cross-DP use requires synchronized adapter residency.
+    hardware: [A5]
     hardware: [A3]
