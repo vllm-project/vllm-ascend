@@ -59,6 +59,36 @@ def test_triton_q_rms_correctness(dtype, shape, eps):
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
+@torch.inference_mode()
+def test_triton_q_rms_fp16_no_overflow():
+    # Sum of squares (512 * 16^2 = 131072) and outlier squares (300^2 = 90000)
+    # exceed FP16 max (65504) and must accumulate in FP32 without zeroing out.
+    q_const = torch.full((4, 64, 512), 16.0, dtype=torch.float16, device=DEVICE)
+    actual_const = triton_q_rms(q_const, 1e-6)
+    expected_const = rms_norm_ref(q_const, 1e-6)
+    torch.testing.assert_close(
+        actual_const.float().cpu(),
+        expected_const.float().cpu(),
+        rtol=TOLERANCES[torch.float16][0],
+        atol=TOLERANCES[torch.float16][1],
+    )
+
+    torch.manual_seed(0)
+    q_outlier = torch.randn((4, 64, 512), dtype=torch.float16, device=DEVICE)
+    q_outlier[:, :, 0] = 300.0
+    actual_outlier = triton_q_rms(q_outlier, 1e-6)
+    expected_outlier = rms_norm_ref(q_outlier, 1e-6)
+    torch.testing.assert_close(
+        actual_outlier.float().cpu(),
+        expected_outlier.float().cpu(),
+        rtol=TOLERANCES[torch.float16][0],
+        atol=TOLERANCES[torch.float16][1],
+    )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 def test_triton_q_rms_rejects_unsupported_dim():
     q = torch.empty((1, 1, 2049), dtype=torch.float16, device=DEVICE)
 
