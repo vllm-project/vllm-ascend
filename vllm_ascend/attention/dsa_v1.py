@@ -92,11 +92,13 @@ if HAS_TRITON:
     from vllm_ascend.ops.triton.spec_decode.dspark_swa_indices import (
         build_dspark_swa_indices_triton,
     )
+    from vllm_ascend.ops.triton.vision_swa_indices import expand_vision_swa_indices
 else:
     build_dspark_swa_slot_indices_triton = None  # type: ignore
     triton_q_rms = None  # type: ignore
     build_dspark_swa_indices_triton = None  # type: ignore
     dspark_swa_indices_supported = None  # type: ignore
+    expand_vision_swa_indices = None  # type: ignore
 
 
 SAS_METADATA_BUFFER_SIZE = 1024
@@ -758,6 +760,20 @@ def build_vision_bidirectional_swa_indices(
 
     visible_lens = end_positions - start_positions + 1
     index_width = int(window_size) + int(max_image_tokens)
+    if (
+        expand_vision_swa_indices is not None
+        and block_table.device.type == "npu"
+        and block_table.dtype == torch.int32
+        and block_table.stride(1) == 1
+        and block_table.shape[1] > 0
+        and block_size in (32, 64, 128)
+        and num_tokens > 0
+    ):
+        indices = expand_vision_swa_indices(
+            block_table, req_ids, start_positions, visible_lens, block_size, index_width
+        )
+        return indices, visible_lens.to(torch.int32)
+
     columns = torch.arange(index_width, device=block_table.device)
     visible = columns.unsqueeze(0) < visible_lens.unsqueeze(1)
     visible_positions = start_positions.unsqueeze(1) + columns.unsqueeze(0)
