@@ -599,6 +599,27 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                     raise ValueError("Missing global request rows for V4.1 PCP+DCP")
                 rows = (0,) * local_metadata.num_reqs
             local_metadata.dcp_read_layout = layout.for_query_rows(rows, local_metadata.num_reqs)
+        # A5 packed sparse kernels can round differently when only physical page
+        # order changes. Build a transient logical read view for eager producers.
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        if (
+            self._uses_a5_packed_cache
+            and transfer is not None
+            and transfer.is_kv_producer
+            and self.vllm_config.model_config.enforce_eager
+            and not pcp_context.global_batch.is_dummy
+            and local_metadata.num_actual_tokens
+            and self._cache_kind in {"swa", "long_kv", "index_k"}
+        ):
+            table = local_metadata.dcp_read_layout.block_table if layout is not None else local_metadata.block_table
+            local_metadata.packed_read_layout = v41.PackedPageReadLayout.build(
+                table,
+                local_metadata.seq_lens,
+                local_metadata.query_start_loc,
+                local_metadata.max_seq_len,
+                local_metadata.logical_block_size,
+                self._window_size if self._cache_kind == "swa" else None,
+            )
         c2_metadata = shared.get("c2_metadata")
         if c2_metadata is None:
             batch = pcp_context.global_batch

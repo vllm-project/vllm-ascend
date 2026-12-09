@@ -54,3 +54,30 @@ class DCPReadLayout:
         if not local.size(0):
             return local
         return group.all_gather(local, dim=0)
+
+
+@dataclass(frozen=True)
+class PackedPageReadLayout:
+    """A5 read view in logical token order, independent of pool allocation and DCP rank."""
+
+    page_ids: torch.Tensor
+    block_table: torch.Tensor
+
+    @classmethod
+    def build(cls, table, seq_lens, query_start_loc, max_seq_len, block_size, window_size=None):
+        width = min(table.shape[1], (max_seq_len + block_size - 1) // block_size)
+        columns = torch.arange(width, device=table.device)
+        qlens = query_start_loc[1:] - query_start_loc[:-1]
+        active = (columns * block_size < seq_lens[:, None]) & (qlens[:, None] > 0)
+        if window_size is not None:
+            # The first query also needs the preceding window across a chunk boundary.
+            first = (seq_lens - qlens - window_size + 1).clamp_min(0) // block_size
+            active &= columns >= first[:, None]
+        pages = table[:, :width][active].long()
+        dense = active.flatten().cumsum(0, dtype=torch.int32).reshape_as(active) - 1
+        return cls(pages, dense.masked_fill(~active, 0))
+
+    def gather(self, cache):
+        from vllm_ascend.ops.triton.gather_packed_pages import gather_packed_pages
+
+        return gather_packed_pages(cache, self.page_ids)

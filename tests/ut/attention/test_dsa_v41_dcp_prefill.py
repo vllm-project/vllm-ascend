@@ -105,3 +105,19 @@ def test_empty_query_rank_supplies_all_dcp_planes(monkeypatch):
     )
     impl.forward(attn, torch.empty(0), torch.empty(0, 1))
     assert calls == [10, 11, 12, 13]
+
+
+@pytest.mark.parametrize("window,expected", [(None, [9, 3, 8, 2, 7, 5, 1]), (3, [3, 8, 2, 5, 1])])
+def test_packed_read_layout_preserves_logical_page_order_and_chunk_history(window, expected):
+    from vllm_ascend.models.deepseek_v41.dcp_prefill import PackedPageReadLayout
+
+    table = torch.tensor([[9, 3, 8, 2], [7, 5, 1, 0], [0, 0, 0, 0]])
+    lengths = torch.tensor([13, 9, 12])
+    # Two live fragments and one padded row. Their visible windows cross pages.
+    offsets = torch.tensor([0, 5, 6, 6])
+    plan = PackedPageReadLayout.build(table, lengths, offsets, 13, 4, window)
+    assert plan.page_ids.tolist() == expected
+    for row, cols in enumerate([range(4), range(3)] if window is None else [range(1, 4), range(1, 3)]):
+        for col in cols:
+            assert plan.page_ids[plan.block_table[row, col]] == table[row, col]
+    assert plan.block_table[2].count_nonzero() == 0
