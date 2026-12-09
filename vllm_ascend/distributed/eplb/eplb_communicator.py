@@ -79,21 +79,23 @@ def _npu_storage_format(tensor: Any) -> Any:
     CPU-only runs (unit tests) and non-NPU tensors have no format identity;
     ``None`` then keeps the layout key purely structural.
     """
+    device = getattr(tensor, "device", None)
+    if device is None or device.type != "npu":
+        return None
     try:
         return torch_npu.get_npu_format(tensor)
-    except Exception:
+    except (RuntimeError, TypeError) as error:
+        logger.debug("Cannot query the NPU storage format of %s: %s", tensor, error)
         return None
 
 
-def _view_layout(view: Any) -> tuple:
+def _view_layout(view: Any) -> tuple[Any, ...]:
     """Describe the schema one weight view transfers each expert in.
 
-    Strides and the NPU storage format are part of the identity: upstream may
-    reinterpret 1-byte dtypes (so ``nbytes`` is logical), unparameterized
-    FRACTAL_NZ casts keep ``nz_cast_spec=None``, and layers whose views differ
-    only in strides or ACL format must not share a receive buffer — HIXL reads
-    and ``copy_`` into the raw storage, so a cross-format or cross-stride
-    buffer would silently corrupt the moved weights.
+    Strides and the NPU storage format are part of the identity: layers whose
+    views differ only in strides or ACL format must not share a receive buffer.
+    HIXL reads and ``copy_`` into the raw storage, so a cross-format or
+    cross-stride buffer would silently corrupt the moved weights.
     """
     tensors = (view,) if hasattr(view, "data_ptr") else tuple(view)
     if not tensors:
@@ -121,29 +123,34 @@ def _group_receive_buffers(
     """Return the receive buffer of every layer, and every distinct buffer.
 
     ``expert_buffer`` is allocated from the first layer, so the layers sharing
-    its expert layout reuse it. A model mixing quantization formats across MoE
-    layers exports views of other shapes, and each further layout gets a buffer
-    allocated from its first layer so that NZ casts and formats carry over.
+    its expert layout reuse it when its layout matches that layer. A model
+    mixing quantization formats across MoE layers exports views of other
+    shapes, and each further layout gets a buffer allocated from its first
+    layer so that NZ casts and formats carry over.
     """
     buffers_by_layer: list[Sequence[Any]] = []
-    group_buffers: list[Sequence[Any]] = [expert_buffer]
-    layouts: dict[tuple, Sequence[Any]] = {}
-    if all_expert_weights:
-        # The caller hands over the layer-0 buffer, so its layout must describe
-        # what layer 0 actually transfers. Binding it blindly would send every
-        # layer sharing the first layout into a buffer with a different schema
-        # (including an empty one, which flattening can then hide from the
-        # communicator's empty-buffer checks until layer 0 migrates).
-        if not expert_buffer:
-            raise ValueError("EPLB expert receive buffer must be non-empty to receive layer 0 experts")
+    group_buffers: list[Sequence[Any]] = []
+    layouts: dict[tuple[Any, ...], Sequence[Any]] = {}
+    if expert_buffer and not all_expert_weights:
+        # No layer views describe the expected layout; the caller owns it.
+        group_buffers.append(expert_buffer)
+    elif expert_buffer:
+        # The upstream buffer is allocated with a per-tensor ``empty_like``,
+        # which on ACLNN-only devices can turn an internal format into ND while
+        # the buffers allocated below keep the format of their layer. Reuse it
+        # only when it really describes layer 0, and otherwise leave it unused.
         buffer_layout = tuple(_view_layout(view) for view in expert_buffer)
         first_layout = tuple(_view_layout(view) for view in all_expert_weights[0])
-        if buffer_layout != first_layout:
-            raise ValueError(
-                "EPLB expert receive buffer layout must match the first MoE layer: "
-                f"buffer {buffer_layout} vs layer 0 {first_layout}"
+        if buffer_layout == first_layout:
+            layouts[first_layout] = expert_buffer
+            group_buffers.append(expert_buffer)
+        else:
+            logger.warning(
+                "EPLB expert receive buffer does not match the expert layout of the first MoE layer "
+                "(buffer %s vs layer 0 %s); allocating a separate buffer for it",
+                buffer_layout,
+                first_layout,
             )
-        layouts[first_layout] = expert_buffer
     for layer_views in all_expert_weights:
         layout = tuple(_view_layout(view) for view in layer_views)
         if layout not in layouts:

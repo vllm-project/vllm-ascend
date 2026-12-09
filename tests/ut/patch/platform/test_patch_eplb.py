@@ -11,6 +11,7 @@ import pytest
 import torch
 from vllm.config import EPLBConfig, ParallelConfig, VllmConfig
 from vllm.config import parallel as parallel_module
+from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import WorkerProc
@@ -537,7 +538,7 @@ def test_async_worker_only_publishes_changed_layers(monkeypatch, changed_layer):
         new_mapping[changed_layer] = torch.tensor([1, 0])
     published: list[SimpleNamespace] = []
     model_state = SimpleNamespace(
-        communicator=MagicMock(),
+        communicator=MagicMock(spec=EplbCommunicator),
         physical_to_logical_map=old_mapping,
         logical_to_physical_map=torch.empty((3, 2, 1), dtype=torch.int32),
         model=SimpleNamespace(expert_weights=[[object()] for _ in range(3)]),
@@ -958,6 +959,46 @@ def test_async_workspace_moves_a_layer_out_of_the_buffer_of_its_layout(monkeypat
 
     assert move_from_buffer.call_args.kwargs["expert_weights"] is layers[1]
     assert move_from_buffer.call_args.kwargs["expert_weights_buffers"] is communicator.expert_buffer_for_layer(1)
+
+
+def test_async_workspace_keeps_the_shared_buffer_for_upstream_communicators(monkeypatch):
+    """A communicator without per-layout buffers keeps using the shared one, as upstream does."""
+    shared = [object()]
+    layers = [[object()] for _ in range(3)]
+    model_state = SimpleNamespace(
+        pending_result=patch_eplb._AscendAsyncLayerResult(
+            layer_idx=1,
+            new_physical_to_logical_map=torch.tensor([1, 0]),
+            new_logical_to_physical_map=torch.tensor([[1], [0]]),
+            new_logical_replica_count=torch.tensor([1, 1]),
+            transfer_metadata=object(),
+            consumed_event=MagicMock(),
+            is_last_result=True,
+        ),
+        rebalanced=True,
+        communicator=MagicMock(spec=EplbCommunicator),
+        model=SimpleNamespace(expert_weights=layers),
+        expert_buffer=shared,
+        physical_to_logical_map=torch.zeros((3, 2), dtype=torch.int32),
+        logical_to_physical_map=torch.zeros((3, 2, 1), dtype=torch.int32),
+        logical_replica_count=torch.zeros((3, 2), dtype=torch.int32),
+    )
+    move_from_buffer = MagicMock()
+    monkeypatch.setattr(patch_eplb._eplb_state, "move_from_buffer", move_from_buffer)
+
+    patch_eplb._move_changed_layer_to_workspace(model_state, 0)
+
+    assert move_from_buffer.call_args.kwargs["expert_weights_buffers"] is shared
+
+
+def test_receive_buffer_for_layer_falls_back_to_the_shared_buffer():
+    shared = [object()]
+    upstream_state = SimpleNamespace(communicator=MagicMock(spec=EplbCommunicator), expert_buffer=shared)
+    assert patch_eplb._receive_buffer_for_layer(upstream_state, 0) is shared
+
+    per_layer = [object()]
+    ascend_state = SimpleNamespace(communicator=SimpleNamespace(expert_buffer_for_layer=lambda _layer_idx: per_layer))
+    assert patch_eplb._receive_buffer_for_layer(ascend_state, 0) is per_layer
 
 
 @pytest.mark.parametrize(("layer_idx", "is_last_layer"), [(2, False), (3, True)])
