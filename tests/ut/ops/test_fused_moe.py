@@ -262,7 +262,7 @@ def test_latent_moe_preserves_topk_event_through_route_selection(monkeypatch, ha
     routes = {layer.layer_name: MoECommType.MC2} if has_draft_route else {}
     context = SimpleNamespace(additional_kwargs={"moe_comm_type": default_comm, "draft_moe_comm_types": routes})
     monkeypatch.setattr(afc, "get_forward_context", lambda: context)
-    forward = MagicMock(side_effect=lambda *_: afc._EXTRA_CTX.moe_comm_type)
+    forward = MagicMock(side_effect=lambda *_, **__: afc._EXTRA_CTX.moe_comm_type)
     monkeypatch.setattr(layer, "_forward_with_preselected_comm", forward)
     hidden_states, router_logits = torch.empty(3, 8), torch.empty(3, 16)
     quant_done = object()
@@ -270,7 +270,9 @@ def test_latent_moe_preserves_topk_event_through_route_selection(monkeypatch, ha
     result = layer.forward_impl(hidden_states=hidden_states, router_logits=router_logits, topk_after=quant_done)
 
     assert result is MoECommType.MC2
-    forward.assert_called_once_with(hidden_states, router_logits, None, quant_done)
+    forward.assert_called_once_with(
+        hidden_states, router_logits, None, quant_done, mega_gate=None, prequantized_mx=None, image_token_mask=None
+    )
     assert afc._EXTRA_CTX.moe_comm_type is default_comm
 
 
@@ -2931,6 +2933,7 @@ def test_forward_impl_gathers_sp_input_before_routed_collectives(monkeypatch):
 def test_shared_expert_exclusion_stays_in_superkernel_capture(capture):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
+    runner.routed_experts = SimpleNamespace()
     runner.routed_input_transform = None
     runner.ascend_shared_experts = SimpleNamespace(multistream_overlap=True)
     runner._sequence_parallel_context = MagicMock(return_value=nullcontext())

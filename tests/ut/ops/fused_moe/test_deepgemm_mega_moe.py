@@ -824,6 +824,7 @@ def test_moe_runner_consumes_one_indexed_layer(use_direct_write, monkeypatch):
         _maybe_reduce_final_output=lambda y, *_: y,
         _maybe_add_zero_expert_output=lambda y: y,
     )
+    runner._maybe_fused_muls_add = fused_moe.AscendMoERunner._maybe_fused_muls_add.__get__(runner)
     lookup = MagicMock(return_value=runner)
 
     def ordinary_entry(*args):
@@ -909,6 +910,7 @@ def test_routed_experts_delivers_mhc_buffers_to_megamoe(draft_route, rows_change
 
 @pytest.mark.parametrize("use_direct_write", [False, True])
 def test_mega_mhc_and_moe_share_one_graph_op(use_direct_write, monkeypatch):
+    from torch.fx.experimental.proxy_tensor import make_fx
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
 
     from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
@@ -952,9 +954,12 @@ def test_mega_mhc_and_moe_share_one_graph_op(use_direct_write, monkeypatch):
         )
 
     image_mask = torch.tensor([False, True])
-    outputs = torch.compile(forward, backend="eager", fullgraph=True)(
-        x, residual, pre, post, comb, input_ids, image_mask
-    )
+    args = (x, residual, pre, post, comb, input_ids, image_mask)
+    graph = make_fx(forward, tracing_mode="fake")(*args)
+    assert [node.target for node in graph.graph.nodes if node.op == "call_function"].count(
+        torch.ops.vllm_ascend.dsv41_mega_mhc_moe.default
+    ) == 1
+    outputs = graph(*args)
     runner.mega_mhc_mx_output.assert_called_once()
     torch.testing.assert_close(runner.mega_mhc_mx_output.call_args.args[1], image_mask)
     assert calls == ["mhc", "moe"]
