@@ -49,7 +49,7 @@ def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch, release, 
     assert {key: options[key] for key in ("launch_pdl", "PDL_SUPPORTED") if key in options} == {pdl_keyword: False}
 
 
-@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec"])
+@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "spec_recover"])
 @pytest.mark.parametrize("backend", ["a5", "a2", "a3", "missing_fla", "other_device", "fp16"])
 def test_chunk32_raw_beta_routing(batch_kind, backend):
     """A5 FLA uses raw beta; other paths keep processed beta, including mixed/spec tokens."""
@@ -57,7 +57,12 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     layer.dt_bias.fill_(1.75)
     layer.A_log.fill_(0.5)
     metadata = _make_mixed_metadata()
-    total = 5 if batch_kind == "spec" else 3
+    use_recovery = batch_kind == "spec_recover"
+    if use_recovery:
+        layer.use_gdn_recoverssm = True
+        layer.num_spec = 1
+        layer.kv_cache = (*layer.kv_cache, torch.empty(1))
+    total = 5 if batch_kind in ("spec", "spec_recover") else 3
     if batch_kind == "mixed" and backend == "fp16":
         total = 4097
         metadata.prefill_query_start_loc[-1] = total - 1
@@ -68,13 +73,15 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     decode_tokens = torch.tensor([0]) if batch_kind == "mixed" else None
     if batch_kind != "mixed":
         metadata.num_decodes = metadata.num_decode_tokens = 0
-        if batch_kind == "spec":
+        if batch_kind in ("spec", "spec_recover"):
             decode_tokens = torch.tensor([0, 2])
             prefill_tokens = torch.tensor([1, 3, 4])
             metadata.spec_sequence_masks = torch.tensor([True, False])
             metadata.spec_token_indx = decode_tokens
             metadata.non_spec_token_indx = prefill_tokens
             metadata.spec_state_indices_tensor = torch.tensor([0, 0], dtype=torch.int32)
+            if use_recovery:
+                metadata.spec_state_indices_tensor = metadata.spec_state_indices_tensor.unsqueeze(0)
             metadata.num_spec_decodes = 1
             metadata.num_spec_decode_tokens = 2
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
@@ -149,6 +156,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             "DeviceOperator.fused_gdn_gating": {"side_effect": gating},
             "DeviceOperator.fla_gdn_prefill": {"side_effect": prefill},
             "chunk_gated_delta_rule": {"side_effect": prefill},
+            "gdn_recoverssm_verify": {"side_effect": lambda *args, **kwargs: args[6].clone()},
             "recurrent_gated_delta_rule": {"side_effect": lambda q, k, v, state, **kw: v.clone()},
             "causal_conv1d_fn": {"side_effect": lambda x, *args, **kw: x.clone()},
             "causal_conv1d_update": {"side_effect": lambda x, *args, **kw: x.clone()},
@@ -173,6 +181,14 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         assert [call.args[1].size(0) for call in gating_calls] == (
             [total, len(prefill_tokens)] if backend == "a5" else [total]
         )
+    if use_recovery:
+        gating_calls = mocks["DeviceOperator.fused_gdn_gating"].call_args_list
+        assert [call.kwargs.get("output_raw_beta", False) for call in gating_calls] == (
+            [False, True] if backend == "a5" else [False]
+        )
+        for gate_call in gating_calls:
+            torch.testing.assert_close(gate_call.args[1], a[prefill_tokens])
+            torch.testing.assert_close(gate_call.args[2], b[prefill_tokens])
     call = mocks[selected].call_args.kwargs
     if backend == "a5":
         torch.testing.assert_close(call["beta"], b[prefill_tokens].unsqueeze(0))
@@ -180,7 +196,13 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     else:
         torch.testing.assert_close(call["beta"], expected_beta[prefill_tokens].unsqueeze(0))
         torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
-    if decode_tokens is None:
+    if use_recovery:
+        mocks["recurrent_gated_delta_rule"].assert_not_called()
+        mocks["gdn_recoverssm_verify"].assert_called_once()
+        verify = mocks["gdn_recoverssm_verify"].call_args.args
+        torch.testing.assert_close(verify[1], a[decode_tokens])
+        torch.testing.assert_close(verify[2], b[decode_tokens])
+    elif decode_tokens is None:
         mocks["recurrent_gated_delta_rule"].assert_not_called()
     else:
         mocks["recurrent_gated_delta_rule"].assert_called_once()
