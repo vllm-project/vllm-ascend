@@ -1903,6 +1903,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.model_config = MagicMock()
             worker.model_config.enforce_eager = False  # Enable graph capture
+            worker._static_kernel_runtime_initialized = False
             worker.model_config.seed = 67890
             worker.cache_config = MagicMock()
             worker.cache_config.kv_cache_memory_bytes = 1024
@@ -1962,6 +1963,7 @@ class TestNPUWorker(TestBase):
             worker.model_runner = MagicMock()
             worker.model_runner.model_memory_usage = model_memory
             worker.model_runner.capture_model.return_value = npugraph_memory
+            worker._static_kernel_runtime_initialized = False
             worker.vllm_config = MagicMock(attention_config=SimpleNamespace(hisparse_config=object()))
             worker.vllm_config.compilation_config.compile_sizes = []
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []

@@ -1,0 +1,10 @@
+pr: 25373
+entries:
+  - category: feature
+    text: >-
+      Users can now reduce repeated static kernel compilation across graph capture shapes
+      and supported single-node TP/DP workers by setting
+      `ascend_compilation_config.enable_static_kernel_batch=true` in `additional_config`.
+      Multi-worker deployments must also set the same unused
+      `ascend_compilation_config.static_kernel_compile_port` on every worker and share
+      a working directory; batching remains disabled by default.

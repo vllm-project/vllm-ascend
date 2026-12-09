@@ -209,19 +209,25 @@ vllm serve Qwen/Qwen2-7B-Instruct \
   --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true, "enable_static_kernel":true}}'
 ```
 
-#### Static kernels with Breakable ACLGraph
+#### Static kernels during graph warmup
 
-With Model Runner V2, enable static kernel compilation during graph warmup:
+With Model Runner V2, enable batched static kernel compilation during graph warmup:
 
 ```bash
 VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve /path/to/model \
   --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
-  --additional-config '{"ascend_compilation_config":{"enable_static_kernel":true,"enable_super_kernel":true}}'
+  --additional-config '{"ascend_compilation_config":{"enable_static_kernel":true,"enable_static_kernel_batch":true,"enable_super_kernel":true}}'
 ```
 
-Breakable selects `CompilationMode.NONE` and disables npugraph_ex. For each capture descriptor, the torch_npu helper collects operators during eager warmup, then compiles or reuses cached kernels before graph capture. Graph-enabled target and draft models follow their own capture schedules. Eager-only execution has no separate collection step.
+Breakable selects `CompilationMode.NONE` and disables npugraph_ex. Static kernels are prepared during graph warmup rather than model compilation.
 
-This path requires CANN 9.1 or newer and a torch_npu version with isolated static-kernel installation support. Use PP=1 and matching target/draft TP sizes when the draft uses graphs.
+Static kernels use per-shape preparation by default. Set `ascend_compilation_config.enable_static_kernel_batch` to `true` to enable batching. On a single node (PP=1), with model compilation disabled, Model Runner V2 collects and deduplicates operator descriptions across target capture shapes and graph modes, then compiles the batch or reuses cached kernels before capture. For multi-card execution, it also deduplicates across TP/DP ranks and compiles and installs once for all workers. Workers must participate in startup capture and share access to the temporary JSON and installation directories.
+
+For multi-card batching, set `ascend_compilation_config.static_kernel_compile_port` to an unused TCP port. All workers in the instance use the same loopback rendezvous port to join a dedicated CPU group. They need the same working directory and UID so the compiler rank can read the collected JSON and share its installation with peers. Use a different port for each independent instance on the same host. If the port is omitted, multi-card execution uses per-shape preparation.
+
+With prefill/decode disaggregation, configure batching on each instance independently. For an eager prefill instance and a `FULL_DECODE_ONLY` decode instance, enable capture-time batching on the decode side. Speculative decoding is currently outside the batch path.
+
+This path requires CANN 9.1 or newer and a torch_npu version with isolated static-kernel installation support. Target and draft TP sizes must match when the draft uses graphs.
 
 When using static kernel compilation during graph warmup, keep graph memory profiling disabled. Profiling uses the same warmup path for temporary graphs and can trigger kernel compilation and installation.
 

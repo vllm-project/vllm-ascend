@@ -274,7 +274,9 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enable_npugraph_ex`               | bool | `True` | Whether to enable npugraph_ex backend.                                                 |
-| `enable_static_kernel` | bool | `False` | Whether to enable static kernel. Suitable for scenarios where shape changes are minimal and some time is available for static kernel compilation. Works under both full-graph and piecewise cudagraph modes. |
+| `enable_static_kernel` | bool | `False` | Whether to enable static kernel. Works under both full-graph and piecewise cudagraph modes; see [static kernel compilation](../feature_guide/graph_mode.md#static-kernel-compilation). |
+| `enable_static_kernel_batch` | bool | `False` | Batch static kernel compilation across warmup shapes and TP/DP ranks in supported Model Runner V2 deployments. Requires static kernel compilation during graph warmup. When disabled or unsupported, use per-shape preparation. |
+| `static_kernel_compile_port` | int or null | `null` | Dedicated loopback TCP port (1–65535) for single-node multi-worker static kernel batching. Set the same unused port for all workers in one instance and use distinct ports for independent instances. Without it, multi-worker runs use per-shape preparation. Single-worker batching does not need a port. |
 | `enable_super_kernel` | bool | Inherits `enable_static_kernel` | Whether to enable Super Kernel optimization. When omitted, it follows `enable_static_kernel`; set it explicitly to override that behavior. Super Kernel requires static kernel. |
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |

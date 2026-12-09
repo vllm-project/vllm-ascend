@@ -36,6 +36,7 @@ from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config.compilation import CompilationMode
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
@@ -83,6 +84,7 @@ import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
+from vllm_ascend.compilation.static_kernel_batch import create_static_kernel_batch_group
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
@@ -142,7 +144,8 @@ if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
 
 
-_STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
+# Full-model graph teardown can finish at different times across DP workers.
+_STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=60)
 _NPU_SMI_TIMEOUT_SECONDS = timedelta(seconds=10).total_seconds()
 
 
@@ -277,6 +280,7 @@ class NPUWorker(GPUWorker):
         self.worker_sentinel: WorkerSentinel | None = None
 
         self._static_kernel_runtime_initialized = False
+        self._static_kernel_compile_group: torch.distributed.ProcessGroup | None = None
         self._kvpp_cache_allocation_plan: KVPPPhysicalCachePlan | None = None
 
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
@@ -530,23 +534,29 @@ class NPUWorker(GPUWorker):
             raise engram_error
 
     def _release_static_kernel_runtime(self) -> None:
-        world_group = get_world_group()
+        compile_group = self._static_kernel_compile_group
+        cleanup_group = get_world_group().cpu_group if compile_group is None else compile_group
         try:
             # Bound the collective itself so group teardown can finish after the local wait times out.
-            work = world_group.cpu_group.barrier(timeout=_STATIC_KERNEL_SHUTDOWN_TIMEOUT)
+            work = cleanup_group.barrier(timeout=_STATIC_KERNEL_SHUTDOWN_TIMEOUT)
             work.wait(timeout=_STATIC_KERNEL_SHUTDOWN_TIMEOUT)
         except RuntimeError as exc:
             logger.warning(
                 "Rank %d could not confirm graph release. Static kernel packages may remain under "
                 "static_kernel_install/ in the worker's working directory. After all workers in this instance "
                 "have exited, remove only its <timestamp>_<pid> subdirectory. Gloo reported: %s",
-                world_group.rank,
+                cleanup_group.rank(),
                 exc,
             )
             return
-
-        release_static_kernels()
-        self._static_kernel_runtime_initialized = False
+        else:
+            release_static_kernels()
+            self._static_kernel_runtime_initialized = False
+        finally:
+            if compile_group is not None:
+                self._static_kernel_compile_group = None
+                # Stateless groups are not registered for destroy_process_group().
+                compile_group.shutdown()
 
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
         self.cache_config.num_gpu_blocks = num_gpu_blocks
@@ -722,10 +732,41 @@ class NPUWorker(GPUWorker):
 
         model_runner = NPUModelRunner(self.vllm_config, self.device)
         compilation = get_ascend_config().ascend_compilation_config
-        if compilation.enable_static_kernel and not compilation.enable_npugraph_ex:
+        if (
+            compilation.enable_static_kernel
+            and not compilation.enable_npugraph_ex
+            and not self.model_config.enforce_eager
+            and self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        ):
             initialize_static_kernel_runtime(self.vllm_config, capture=True)
             self._static_kernel_runtime_initialized = True
         return model_runner
+
+    def _capture_model(self) -> int:
+        if (
+            not self._static_kernel_runtime_initialized
+            or self.vllm_config.compilation_config.mode != CompilationMode.NONE
+        ):
+            return self.model_runner.capture_model()
+        config = get_ascend_config().ascend_compilation_config
+        group = create_static_kernel_batch_group(self.vllm_config, config)
+        if group is None:
+            return self.model_runner.capture_model()
+        self._static_kernel_compile_group = group
+        manager = self.model_runner.cudagraph_manager
+        # A rank whose runner skips capture would not enter the patched loop.
+        capture: list[bool | None] = [None] * group.size()
+        torch.distributed.all_gather_object(capture, manager is not None and manager.needs_capture(), group=group)
+        if not any(capture):
+            return self.model_runner.capture_model()
+        if not all(capture):
+            raise RuntimeError("Static kernel batching requires every worker in the compile group to capture graphs")
+        assert manager is not None
+        manager.static_kernel_compile_group = group
+        try:
+            return self.model_runner.capture_model()
+        finally:
+            manager.static_kernel_compile_group = None
 
     def _apply_kv_offload_decode_memory_constraints(
         self,
@@ -1128,7 +1169,7 @@ class NPUWorker(GPUWorker):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            npugraph_memory_bytes = self.model_runner.capture_model()
+            npugraph_memory_bytes = self._capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
