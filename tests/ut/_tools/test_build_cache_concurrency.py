@@ -230,10 +230,11 @@ def test_many_parallel_hits_complete_without_hang(tmp_path: Path):
     shutil.rmtree(state, ignore_errors=True)
     shutil.rmtree(tmp_path / "seed-stages", ignore_errors=True)
 
-    # All 32 hits serialize publication. Allow contention on shared CI
-    # runners; the dedicated lock-timeout tests above cover fail-fast behavior.
-    lock_timeout_seconds = 30
-    batch_timeout_seconds = 60
+    # All 32 hits serialize publication. Use the production lock timeout so the
+    # test tolerates slow/shared CI runners; the dedicated lock-timeout tests
+    # above cover fail-fast behavior with explicitly short timeouts.
+    lock_timeout_seconds = 120
+    batch_timeout_seconds = 180
     env = os.environ.copy()
     env.update(
         {
