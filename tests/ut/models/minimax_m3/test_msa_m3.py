@@ -685,6 +685,50 @@ def test_unsupported_fp8_cache_rejected_before_union_loading(monkeypatch, mock_u
         builder.load.assert_not_called()
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("cache_dtype", ["int8", torch.int8])
+def test_unsupported_union_dtype_does_not_load_extensions(monkeypatch, mock_union_ops, device_type, cache_dtype):
+    monkeypatch.setattr(msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    assert not msa_m3_module._can_use_union_attention(cache_dtype, 16, 1, 128, 128)
+    for builder in mock_union_ops[-1]:
+        builder.load.assert_not_called()
+
+
+def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    counts = MagicMock(side_effect=AssertionError("INT8 must not prepare Union counts"))
+    monkeypatch.setattr(msa_m3_module, "prefill_topk_counts_cpu", counts)
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "int8", topk_blocks=16, sparse_block_size=128)
+    builder = _make_sparse_builder(torch.device("cpu"), torch.int8, impl=impl)
+    common = _create_common_attn_metadata(BatchSpec([257], [17]), 128, torch.device("cpu"))
+    md = builder.build(0, common)
+    assert not impl.use_union_attention and not builder.union_topk_count_buffers
+    assert md.prefill.union_gbsa_metadata is None and md.prefill.union_topk_counts is None
+    native, union = MagicMock(), MagicMock()
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn", native)
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
+    query = torch.empty(17, 16 * 128, dtype=torch.bfloat16)
+    cache = (
+        torch.empty(3, 128, 1, 128, dtype=torch.int8),
+        torch.empty(3, 128, 1, 128, dtype=torch.int8),
+        torch.ones(3, 1, 128, 1),
+    )
+    indices = torch.zeros(1, 17, 16, dtype=torch.int32)
+    layer = SimpleNamespace(layer_name="attn", int8_v_scale=torch.ones(1, 128), int8_p_scale=torch.full((1,), 127.0))
+    output = torch.empty_like(query)
+    assert impl.forward(layer, query, cache, (None, indices, None), output) is output
+    native.assert_called_once()
+    assert native.call_args.args[0].dtype == torch.bfloat16
+    assert native.call_args.args[1] is cache and native.call_args.args[2] is indices
+    union.assert_not_called()
+    counts.assert_not_called()
+    for extension in mock_union_ops[-1]:
+        extension.load.assert_not_called()
+
+
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("query_lens", [[1, 9, 17], [8]], ids=["mixed", "decode_only"])
 def test_union_prefill_keeps_native_decode(monkeypatch, mock_union_ops, kv_dtype, query_lens):

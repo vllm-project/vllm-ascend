@@ -32,7 +32,7 @@ def make_layer():
 
 @pytest.mark.parametrize(
     "unsupported",
-    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype"],
+    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype", "int8_cache"],
 )
 @pytest.mark.parametrize("use_dspark", [False, True])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -58,6 +58,8 @@ def test_fusion_guard(unsupported, use_dspark, cache_dtype):
         hidden.shape = (262145, 128)
     elif unsupported == "cache_dtype":
         layer.kv_cache_torch_dtype = torch.float8_e5m2
+    elif unsupported == "int8_cache":
+        layer.kv_cache_torch_dtype = torch.int8
     with patch("vllm_ascend.models.minimax_m3.minimax_m3.HAS_TRITON", unsupported != "triton"):
         assert MiniMaxM3SparseAttention._can_fuse_sparse_prepare(layer, positions, hidden) == (unsupported is None)
 
