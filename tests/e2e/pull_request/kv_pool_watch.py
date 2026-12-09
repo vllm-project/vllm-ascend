@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from statistics import fmean
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 import regex as re
@@ -85,7 +85,7 @@ def _gate_error_tail(output: str, limit: int = GATE_ERROR_LINE_LIMIT) -> str:
     return " / ".join(output.strip().splitlines()[-limit:])
 
 
-def _skip_gate(gate: str, reason: str) -> None:
+def _skip_gate(gate: str, reason: str) -> NoReturn:
     print(f"[{gate}] {reason}", flush=True)
     pytest.skip(reason)
 
