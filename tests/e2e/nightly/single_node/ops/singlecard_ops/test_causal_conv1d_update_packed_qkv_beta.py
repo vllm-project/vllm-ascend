@@ -19,10 +19,13 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("tp", [8, 16] if DEVICE_TYPE == AscendDeviceType.A3 else [8])
 @pytest.mark.parametrize("width", [4, 8])
 @pytest.mark.parametrize("use_graph", [False, True])
-def test_packed_kda_conv_matches_restore_then_conv(tp, width, use_graph):
+@pytest.mark.parametrize("strided_state", [False, True])
+def test_packed_kda_conv_matches_restore_then_conv(tp, width, use_graph, strided_state):
     enable_custom_op()
     packed_conv = torch.ops._C_ascend.causal_conv1d_update_packed_qkv_beta
-    capacity = 2 * width
+    # A single request uses 48 tiles. A3 caps multiple requests at 48
+    # AIVs, while A5 can use 64.
+    capacity = width if strided_state else 2 * width
     rank_heads = 96 // tp
     rank_width = rank_heads * 128
     rank_qkv = 3 * rank_width
@@ -32,13 +35,22 @@ def test_packed_kda_conv_matches_restore_then_conv(tp, width, use_graph):
     received = torch.randn((tp, capacity, rank_qkv + rank_heads), device="npu", dtype=dtype) * 0.25
     weight = torch.randn((4, channels), device="npu", dtype=dtype) * 0.25
     initial_state = torch.randn((6, width + 2, channels), device="npu", dtype=dtype) * 0.25
-    state = initial_state.clone()
+    if strided_state:
+        state_storage = torch.full((6, width + 2, channels + 16), -1, device="npu", dtype=dtype)
+        state = state_storage[..., :channels]
+        state.copy_(initial_state)
+        offsets, block_ids, acceptance = [0, width], [1], [2]
+        index_dtype, accepted_dtype = torch.int64, torch.int32
+    else:
+        state = initial_state.clone()
+        offsets, block_ids, acceptance = [0, width, capacity - 1, capacity - 1], [1, 3, 0], [2, 1, 1]
+        index_dtype, accepted_dtype = torch.int32, torch.int64
 
-    starts = torch.tensor([0, width, capacity - 1, capacity - 1], device="npu", dtype=torch.int32)
-    # The column view has the same stride as Kimi's RecoverSSM metadata.
-    index_table = torch.tensor([[1, 5], [3, 5], [0, 5]], device="npu", dtype=torch.int32)
-    indices = index_table[:, 0]
-    accepted = torch.tensor([2, 1, 1], device="npu", dtype=torch.int64)
+    starts = torch.tensor(offsets, device="npu", dtype=index_dtype)
+    # Use a nonzero storage offset and the column stride of RecoverSSM metadata.
+    index_table = torch.tensor([[5, block_id] for block_id in block_ids], device="npu", dtype=index_dtype)
+    indices = index_table[:, 1]
+    accepted = torch.tensor(acceptance, device="npu", dtype=accepted_dtype)
 
     if use_graph:
         packed_conv(received, state, weight, starts, indices, accepted, width)
@@ -65,9 +77,9 @@ def test_packed_kda_conv_matches_restore_then_conv(tp, width, use_graph):
             weight,
             bias=None,
             activation="silu",
-            conv_state_indices=indices.contiguous(),
+            conv_state_indices=indices.to(torch.int32).contiguous(),
             num_accepted_tokens=accepted.to(torch.int32),
-            query_start_loc=starts,
+            query_start_loc=starts.to(torch.int32),
             max_query_len=width,
             null_block_id=0,
             out=torch.empty_like(qkv_ref[:tokens]),
@@ -80,7 +92,13 @@ def test_packed_kda_conv_matches_restore_then_conv(tp, width, use_graph):
         torch.testing.assert_close(actual[:tokens], reference, rtol=0.02, atol=0.02)
         torch.testing.assert_close(state, reference_state, rtol=0, atol=0)
         torch.testing.assert_close(beta_actual[:, :tokens], beta_ref[:, :tokens], rtol=0, atol=0)
+        if strided_state:
+            padding = state_storage[..., channels:]
+            torch.testing.assert_close(padding, torch.full_like(padding, -1), rtol=0, atol=0)
 
-    check([0, width, capacity - 1, capacity - 1], [1, 3, 0], [2, 1, 1])
+    check(offsets, block_ids, acceptance)
     if use_graph:
-        check([0, width - 1, capacity - 2, capacity - 2], [2, 4, 0], [1, 2, 1])
+        if strided_state:
+            check([0, width - 1], [2], [1])
+        else:
+            check([0, width - 1, capacity - 2, capacity - 2], [2, 4, 0], [1, 2, 1])

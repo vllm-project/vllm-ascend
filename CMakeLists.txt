@@ -99,6 +99,9 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(SOC_VERSION MATCHES "ascend910_93.*|ascend950")
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_KDA_PACKED_CONV)
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
@@ -207,10 +210,6 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   dl
   opapi
 )
-
-if(SOC_VERSION MATCHES "ascend950|ascend910_93.*")
-  include(csrc/attention/kda_packed_conv/kernels.cmake)
-endif()
 
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
   target_link_libraries(
