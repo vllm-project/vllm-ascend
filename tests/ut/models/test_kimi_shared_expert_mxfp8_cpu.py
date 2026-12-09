@@ -65,6 +65,9 @@ def runtime():
         WeightSwitchGatherSpec=lambda *a, **kw: None,
         register_scheme=lambda *a: lambda cls: cls,
         require_mx_weight_format=lambda _: None,
+        # PreparedLinearInput is not a vLLM fused QuantizedActivation.
+        as_quantized_activation=Mock(return_value=None),
+        kMxfp8Dynamic=object(),
         get_current_vllm_config=lambda: SimpleNamespace(quant_config=SimpleNamespace(quant_description={})),
         get_dynamic_mx_quant_scale_alg=lambda _: 7,
         get_current_hardware_profile=lambda: profile,
