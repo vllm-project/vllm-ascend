@@ -210,6 +210,29 @@ def test_quant_flashmla_keeps_one_storage_dtype(monkeypatch):
     shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
     assert shapes == ((2, 1, 128, 576),)
     assert dtypes == (torch.float8_e4m3fn,)
+    assert spec.page_size_bytes == 128 * 576
+
+    name = "layer.mla"
+    raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.uint8)
+    config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(size=raw.nbytes, layers=[name], layer_stride=raw.nbytes, block_stride=spec.page_size_bytes)
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    group = AttentionGroup(AscendMLABackend, [name], spec, 0)
+    cache = create_kv_cache_runtime_views(config, raw, [group], [128], {})[name]
+    cache_bytes = cache.view(torch.uint8)
+    cache_bytes[0, -1].fill_(1)
+    cache_bytes[1, 0].fill_(2)
+    boundary = 128 * 576
+    assert raw[: boundary - 576].count_nonzero() == 0
+    assert raw[boundary - 576 : boundary].eq(1).all()
+    assert raw[boundary : boundary + 576].eq(2).all()
+    assert raw[boundary + 576 :].count_nonzero() == 0
+    raw[boundary + 512] = 3
+    assert cache_bytes[1, 0, 0, 512].item() == 3
 
 
 @pytest.mark.parametrize("cache_dtype", [torch.int8, torch.float8_e4m3fn])

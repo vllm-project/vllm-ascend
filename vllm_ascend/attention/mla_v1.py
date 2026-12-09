@@ -298,7 +298,6 @@ class AscendMLAAttention(MLAAttention):
             if (is_draft or self.is_draft_layer) and draft_config is not None:
                 model_config = draft_config
             rope_dtype = model_config.dtype
-            head_size = self.kv_lora_rank + self.qk_rope_head_dim
             values["state_content_bytes"] = (
                 self.kv_lora_rank * get_dtype_size(dtype) + self.qk_rope_head_dim * get_dtype_size(rope_dtype)
             )
@@ -357,7 +356,7 @@ class AscendMLAAttention(MLAAttention):
         elif use_fa_quant:
             # FA quantization is selected per layer. The backend class hook
             # must not reselect it from global configuration.
-            head_size = self.impl.head_size + self.qk_rope_head_dim
+            head_size = self.kv_lora_rank + self.qk_rope_head_dim
             dtype = self.impl.dtype
             cache_dtype_str = None
         elif use_sfa_hif8:
