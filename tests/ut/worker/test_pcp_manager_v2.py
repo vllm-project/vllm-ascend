@@ -248,29 +248,56 @@ def test_dcp_prefill_matches_upstream_pcp_partition(length):
             assert not local.input_ids.any()
 
 
+@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
+@pytest.mark.parametrize(
+    "length,expected_chunks,expected_charge,expected_peak",
+    [(16, 2, 2, 2), (17, 1, 17, 17), (23, 1, 23, 23), (24, 2, 4, 3), (225, 2, 30, 29), (226, 2, 30, 30)],
+)
+def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(
+    length, expected_chunks, expected_charge, expected_peak, balance_policy
+):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
+    batch = _make_policy_batch([length], [True])
+    for rank in range(8):
+        manager = _make_factory_pcp_manager(config, rank, batch_capacity=length)
+        manager.decode_balance_policy = balance_policy
+        assert not manager.decode_balance_enabled
+        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == expected_peak
+        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+            local = _partition_batch(manager, batch)
+        assert local.num_tokens_after_padding == expected_peak
+        lengths = local.num_scheduled_tokens.tolist()
+        assert len(lengths) == expected_chunks
+        assert min(lengths) > 0
+        assert lengths[0] == max(lengths)
+        assert len(lengths) * max(lengths) == expected_charge
+
+
 def test_dcp_short_prefill_partition_restores_mixed_batch_and_writes_kv_once():
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
-    # Replicate only decode, regardless of how upstream splits the prefill tails.
+    # Both decode and the 23-token prefill are replicated. The 225-token
+    # prefill is split into eight 15-token heads, one 14-token tail and seven 13-token tails.
     batch = _make_policy_batch([1, 23, 225], [False, True, True])
     local_ids = []
-    prefill_ids = []
     for rank in range(8):
         manager = _make_factory_pcp_manager(
             config, rank, batch_capacity=batch.num_tokens, block_tables=_cpu_block_tables(capacity=batch.num_tokens)
         )
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             local = _partition_batch(manager, batch)
-        assert local.input_ids[0] == batch.input_ids[0]
-        assert local.num_tokens_after_padding == manager.get_num_tokens_for_dispatch(
-            batch.num_scheduled_tokens, batch.is_prefilling_np
-        )
-        rows = manager.build_attention_context().local_token_indices
+        tail_number = 7 - rank
+        tail_start = 120 + 13 * tail_number + min(tail_number, 1)
+        tail_length = 14 if tail_number == 0 else 13
+        rows = [*range(24), *range(24 + 15 * rank, 24 + 15 * (rank + 1))]
+        rows.extend(range(24 + tail_start, 24 + tail_start + tail_length))
+        assert local.num_tokens == len(rows)
+        assert local.num_tokens_after_padding == 53
+        torch.testing.assert_close(local.input_ids[: local.num_tokens], batch.input_ids[rows])
         torch.testing.assert_close(local.positions[: local.num_tokens], batch.positions[rows])
         local_ids.append(local.input_ids.clone())
-        prefill_ids.append(local.input_ids[1 : local.num_tokens])
 
-    torch.testing.assert_close(torch.cat(prefill_ids).sort().values, batch.input_ids[1:])
     gathered = torch.cat(local_ids)
     context = manager.build_attention_context()
     torch.testing.assert_close(gathered[context.gathered_kv_write_mask].sort().values, batch.input_ids)
@@ -579,6 +606,78 @@ def test_partition_batch_assigns_mla_short_prefill_as_sharded_decode(pcp_rank, e
     assert local_batch.attn_state == "global-decode-state"
 
 
+@pytest.mark.parametrize("query_len", [1, 4])
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_len, graph_mode):
+    """Exercise upstream tensor partitioning with rebalanced owners and graph rows."""
+    buffers = AscendInputBuffers(4, 4 * query_len, device=torch.device("cpu"))
+    base = InputBatch.make_dummy(num_reqs=4, num_tokens=4 * query_len, input_buffers=buffers)
+    base.req_ids = [f"r{i}" for i in range(4)]
+    base.has_prefill = False
+    base.num_draft_tokens = 4 * (query_len - 1)
+    base.idx_mapping = torch.arange(4, dtype=torch.int32)
+    base.idx_mapping_np = np.arange(4, dtype=np.int32)
+    base.expanded_idx_mapping = base.idx_mapping
+    base.num_scheduled_tokens = np.full(4, query_len, dtype=np.int32)
+    base.query_start_loc_np = np.arange(5, dtype=np.int32) * query_len
+    base.query_start_loc.copy_(torch.from_numpy(base.query_start_loc_np))
+    base.is_prefilling_np = np.zeros(4, dtype=np.bool_)
+    scheduler_context = np.array([1000, 10, 1000, 10], dtype=np.int32)
+    # Execution lengths are corrected after planning; only these lengths may
+    # reach the actual positions and attention sequence-length metadata.
+    base.num_computed_tokens_np = scheduler_context - 1
+    base.prefill_len_np = base.num_computed_tokens_np.copy()
+    base.num_computed_prefill_tokens_np = base.prefill_len_np.copy()
+    seq_lens = base.num_computed_tokens_np + query_len
+    base.seq_lens.copy_(torch.from_numpy(seq_lens))
+    base.seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens.copy())
+    base.input_ids.copy_(torch.arange(4 * query_len, dtype=torch.int32))
+    base.positions.copy_(torch.from_numpy((base.num_computed_tokens_np[:, None] + np.arange(query_len)).ravel()))
+    base.is_padding.fill_(False)
+    base.is_dummy = False
+    batch = AscendInputBatch(**_input_batch_fields(base), seq_lens_np=seq_lens.copy(), attn_state="decode")
+    padded_rows = 4 if graph_mode == CUDAGraphMode.FULL else 3
+    desc = BatchExecutionDescriptor(graph_mode, padded_rows * query_len, padded_rows, query_len)
+    locals_by_rank = []
+    for rank in range(2):
+        config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY)
+        manager = _make_factory_pcp_manager(config, rank, batch_capacity=4 * query_len)
+        manager.global_input_buffers = buffers
+        manager.decode_balance_policy = "load_balance"
+        manager.prepare_decode_partition(
+            batch.req_ids, batch.num_scheduled_tokens, batch.is_prefilling_np, scheduler_context
+        )
+        plan = manager._decode_partition_plan
+        assert plan is not None
+        np.testing.assert_array_equal(plan.owner_ranks, [0, 0, 1, 1])
+        assert plan.max_num_local_rows == 2
+        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 2 * query_len
+        with (
+            patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
+            patch("vllm_ascend.worker.v2.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
+        ):
+            local = manager.partition_batch(batch, desc)
+        expected = np.flatnonzero(plan.owner_ranks == rank)
+        assert local.req_ids == [batch.req_ids[i] for i in expected]
+        assert local.num_tokens == len(expected) * query_len
+        # Both ranks keep two real rows. FULL also pads to the graph row count.
+        assert local.num_tokens_after_padding == (
+            padded_rows * query_len if graph_mode == CUDAGraphMode.FULL else len(expected) * query_len
+        )
+        assert local.num_reqs_after_padding == (padded_rows if graph_mode == CUDAGraphMode.FULL else len(expected))
+        np.testing.assert_array_equal(local.seq_lens_np[: len(expected)], seq_lens[expected])
+        assert torch.equal(local.seq_lens[: len(expected)], torch.from_numpy(seq_lens[expected]))
+        assert manager._local_batch is local
+        assert manager._decode_partition_plan is None
+        assert manager._decode_owner_ranks is None
+        context = manager.build_attention_context()
+        assert int(context.gathered_kv_write_mask.sum()) == batch.num_tokens
+        locals_by_rank.append(local.input_ids.clone())
+    with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group") as group:
+        group.return_value.all_gather.return_value = torch.cat(locals_by_rank)
+        torch.testing.assert_close(manager.restore_hidden_states(locals_by_rank[-1]), batch.input_ids)
+
+
 class TestReplicatedDecodeGraph(TestCase):
     def test_padded_tokens_and_request_metadata(self):
         # Both a token-only descriptor and an already request-padded FULL
@@ -652,14 +751,14 @@ def _make_slot_mapping_case(dcp_size, batch_kind, mode, slot_dtype):
     config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY if mode == CUDAGraphMode.FULL else mode)
     config.parallel_config.decode_context_parallel_size = dcp_size
     # Fixed global token IDs make the expected rank order independent of
-    # upstream's PCP partition algorithm. DCP replicates only the two decode rows.
+    # upstream's PCP partition algorithm. DCP replicates short prefills.
     query_len = 1
     if batch_kind == "mixed":
         batch = _make_policy_batch([1, 32, 3, 1], [False, True, True, False])
         outer = [*range(1, 9), *range(25, 33)]
         inner = list(range(9, 25))
         if dcp_size > 1:
-            tokens_by_rank = [[0, 36, *outer, 33], [0, 36, *inner, 34, 35]]
+            tokens_by_rank = [[0, 36, *chunk, 33, 34, 35] for chunk in (outer, inner)]
         else:
             tokens_by_rank = [[0, *outer, 33], [36, *inner, 34, 35]]
     elif batch_kind == "empty-owner":
@@ -764,8 +863,8 @@ def test_partition_slot_mappings_and_refresh(dcp_size, mode, batch_kind, slot_dt
         for table, source in zip(context.global_block_tables, tables.input_block_tables, strict=True):
             torch.testing.assert_close(table, source[: batch.num_reqs_after_padding])
         if dcp_size > 1 and batch.has_prefill:
-            # Decode rows precede both chunks of the long prefill and the short prefill.
-            assert context.local_to_global_req_indices == (0, 3, 1, 1, 2) + (2,) * rank
+            # Decode rows precede both chunks of the long prefill and the replicated tail.
+            assert context.local_to_global_req_indices == (0, 3, 1, 1, 2)
             snapshot = context.global_block_table_num_blocks
             tables.num_blocks.np.fill(0)
             assert snapshot.tolist() == [[7, 3, 5, 1], [15, 11, 13, 9]]
@@ -1051,11 +1150,12 @@ class TestReplicatedSpeculativeDecode(TestCase):
                     self.assertFalse(local.is_prefilling_np.any())
                     self.assertEqual(batch.num_draft_tokens, 3)
                     np.testing.assert_array_equal(batch.num_draft_tokens_per_req, drafts)
-                    # Ascend restores the target verification width on every PCP
-                    # rank; v0.36.0's upstream partition resets it, so the
-                    # manager copies it back from the global batch.
-                    self.assertEqual(local.num_draft_tokens, batch.num_draft_tokens)
-                    np.testing.assert_array_equal(local.num_draft_tokens_per_req, drafts)
+                    if vllm_version_is("0.35.0"):
+                        self.assertEqual(local.num_draft_tokens, 0)
+                        self.assertIsNone(local.num_draft_tokens_per_req)
+                    else:
+                        self.assertEqual(local.num_draft_tokens, batch.num_draft_tokens)
+                        np.testing.assert_array_equal(local.num_draft_tokens_per_req, drafts)
                     self.assertEqual(local.attn_state, batch.attn_state)
                     self.assertEqual(local.attn_state, AscendAttentionState.ChunkedPrefill)
                     self.assertEqual(
