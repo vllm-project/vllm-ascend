@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+import torch
 import yaml
 
 _REPOSITORY_ROOT = Path(__file__).parents[3]
@@ -1183,3 +1184,107 @@ def test_moe_comm_selection_handler_labels_comm_type(monkeypatch):
     metrics.reset_mock()
     handlers.moe_comm_selection_handler(lambda *args, **kwargs: {"moe_comm_type": None})
     metrics.record_metric.assert_not_called()
+
+
+def _install_fake_npu_events(monkeypatch):
+    """Inject a fake ``torch.npu`` whose timing events complete on demand."""
+    created = []
+
+    class FakeEvent:
+        def __init__(self, enable_timing=False):
+            assert enable_timing
+            self.records = 0
+            self.completed = False
+            created.append(self)
+
+        def record(self):
+            self.records += 1
+            self.completed = False
+
+        def query(self):
+            return self.completed
+
+        def elapsed_time(self, end):
+            assert self.completed and end.completed
+            return 1.25
+
+    fake_npu = ModuleType("torch.npu")
+    fake_npu.Event = FakeEvent  # type: ignore[attr-defined]
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    return created
+
+
+def test_graph_replay_handler_records_host_cpu_and_sampled_device_ms(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_acl_graph_replay", "acl_graph")
+    sys.modules[_COMMON_MODULE].set_metric_level("detail")
+    created = _install_fake_npu_events(monkeypatch)
+    graph = object()
+
+    def original(obj, model, *, tag=None):
+        return obj, model, tag
+
+    for _ in range(10):
+        assert handlers.graph_replay_handler(original, graph, None, tag="t") == (graph, None, "t")
+
+    def samples(name):
+        return [call for call in metrics.record_metric.call_args_list if call.args[0] == name]
+
+    host_samples = samples("graph:replay:duration_ms")
+    assert len(host_samples) == 10
+    assert all(call.kwargs["labels"] == {} for call in host_samples)
+    assert all(call.kwargs["value"] >= 0.0 for call in host_samples)
+    # The 10th call armed one event pair; it is still in flight, so no device
+    # sample has been recorded yet.
+    assert len(created) == 2
+    assert samples("graph:replay:device_ms") == []
+    metrics.get_or_create_metric.assert_any_call(
+        metric_name="graph:replay:duration_ms", metric_type="histogram", label_names=[]
+    )
+    metrics.get_or_create_metric.assert_any_call(
+        metric_name="graph:replay:device_ms", metric_type="histogram", label_names=[]
+    )
+
+    # The device finishes the sampled replay; the next call drains it without
+    # blocking and records the device span.
+    for event in created:
+        event.completed = True
+    handlers.graph_replay_handler(original, graph, None, tag="t")
+    device_samples = samples("graph:replay:device_ms")
+    assert len(device_samples) == 1
+    assert device_samples[0].kwargs["value"] == 1.25
+    assert device_samples[0].kwargs["labels"] == {}
+
+    # Calls 12..20: the 20th call samples again and reuses the recycled pair
+    # instead of creating new events.
+    for _ in range(9):
+        handlers.graph_replay_handler(original, graph, None, tag="t")
+    assert len(created) == 2
+    assert created[0].records == 2
+    assert created[1].records == 2
+
+
+def test_graph_replay_handler_stays_dark_at_basic_level(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(
+        monkeypatch,
+        MetricType=metric_type,
+        get_metric_recorder=lambda: metrics,
+    )
+    handlers = _load_feature_handlers(monkeypatch, "test_acl_graph_basic", "acl_graph")
+    sys.modules[_COMMON_MODULE].set_metric_level("basic")
+    created = _install_fake_npu_events(monkeypatch)
+
+    for _ in range(25):
+        assert handlers.graph_replay_handler(lambda graph: "replayed", object()) == "replayed"
+
+    metrics.get_or_create_metric.assert_not_called()
+    metrics.record_metric.assert_not_called()
+    assert created == []
