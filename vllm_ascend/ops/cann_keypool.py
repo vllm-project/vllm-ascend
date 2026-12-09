@@ -31,6 +31,21 @@ def gather_retained_hidden(hidden, indices):
     return torch.index_select(hidden, 0, indices.flatten())
 
 
+def pool_key_indexer_supports_sparse_indices_mode(op) -> bool:
+    """Return whether the installed PKI operator exposes the compact layout.
+
+    ops-transformer 9.3.0 adds the optional ``sparse_indices_mode`` attribute
+    (``0`` legacy, ``1`` compact) to the pool-key-indexer schema. Detect the
+    argument instead of pinning a package version so vendor builds and older
+    CANN releases keep the legacy layout and the Triton index pack.
+    """
+    try:
+        schema = getattr(op, "default", op)._schema
+    except (AttributeError, RuntimeError):
+        return False
+    return any(argument.name == "sparse_indices_mode" for argument in schema.arguments)
+
+
 def pool_key_indexer_nonempty(
     op,
     query,
@@ -46,6 +61,7 @@ def pool_key_indexer_nonempty(
     layout_q="TND",
     layout_k="PA_BBND",
     mask_mode=3,
+    sparse_indices_mode: int | None = None,
 ):
     """Keep CANN's TND indexer out of its unsafe zero-work paths.
 
@@ -55,6 +71,11 @@ def pool_key_indexer_nonempty(
     Empty real histories use one physical pool; index packing discards these
     candidates using the original positions, so they cannot enter attention.
     All metadata stays on device and the shapes remain graph-capturable.
+
+    ``sparse_indices_mode=1`` asks the operator for its compact layout, which
+    already follows the pack rules and lets the caller skip the Triton index
+    pack. It stays ``None`` on operator builds without the attribute so the
+    legacy layout and the pack path remain the default.
     """
     if layout_q != "TND" or layout_k != "PA_BBND" or mask_mode != 3:
         raise ValueError("The KPool empty-work adapter requires causal TND/PA_BBND inputs.")
@@ -62,6 +83,9 @@ def pool_key_indexer_nonempty(
     query_padded, weights_padded, query_ends, key_lengths, tails, tables = prepare_nonempty_keypool_inputs(
         query, weights, actual_seq_q, actual_seq_k, pool_tail_k, block_table
     )
+    op_kwargs = {}
+    if sparse_indices_mode is not None:
+        op_kwargs["sparse_indices_mode"] = sparse_indices_mode
     indices, values = op(
         query_padded,
         pool_key,
@@ -75,5 +99,6 @@ def pool_key_indexer_nonempty(
         topk=topk,
         pool_size=pool_size,
         mask_mode=mask_mode,
+        **op_kwargs,
     )
     return indices[:tokens], values
