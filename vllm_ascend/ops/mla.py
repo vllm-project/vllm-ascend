@@ -35,7 +35,7 @@ from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
-from vllm_ascend.utils import supports_bailing_v3_kda
+from vllm_ascend.models import gated_attention_output_width
 
 
 class IndexerWrapper(nn.Module):
@@ -200,14 +200,12 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         nn.Module.__init__(self)
         self.hidden_size = hidden_size
         self.output_width = hidden_size
-        passthrough = False
-        if supports_bailing_v3_kda(get_current_vllm_config()):
-            # The model gates rank-local attention heads before its dense projection.
-            from vllm.model_executor.models.bailing_moe_v3 import _IdentityProjection
-
-            passthrough = isinstance(mla_modules.o_proj, _IdentityProjection)
-            if passthrough:
-                self.output_width = num_heads * v_head_dim
+        # A model may gate rank-local attention heads before its dense output
+        # projection; its adapter reports the width that gate produces.
+        gated_width = gated_attention_output_width(get_current_vllm_config(), mla_modules.o_proj, num_heads, v_head_dim)
+        passthrough = gated_width is not None
+        if passthrough:
+            self.output_width = gated_width
         self.output_token_shard_size = 1
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim

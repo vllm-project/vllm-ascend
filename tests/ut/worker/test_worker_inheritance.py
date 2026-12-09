@@ -485,11 +485,12 @@ def test_init_device_selects_runner_and_orders_registration(
         runner_module.NPUModelRunner = factory  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, runner_module.__name__, runner_module)
     init_device = Mock(return_value=device)
-    fla, workspace, usage = Mock(), Mock(), Mock()
+    fla, model_ops, workspace, usage = Mock(), Mock(), Mock(), Mock()
     ordered = Mock()
     for name, mock in (
         ("init_device", init_device),
         ("register_fla", fla),
+        ("register_model_ops", model_ops),
         ("init_workspace", workspace),
         ("make_runner", factory),
         ("report_usage", usage),
@@ -497,12 +498,14 @@ def test_init_device_selects_runner_and_orders_registration(
         ordered.attach_mock(mock, name)
     monkeypatch.setattr(worker, "_init_device", init_device)
     monkeypatch.setattr(worker_constructor.module, "register_ascend_fla_customop", fla)
+    monkeypatch.setattr(worker_constructor.module, "register_lazy_model_ops", model_ops)
     monkeypatch.setattr(worker_constructor.module, "init_workspace_manager", workspace)
     monkeypatch.setattr(worker_constructor.module, "report_usage_stats", usage)
     worker.init_device()
     assert ordered.mock_calls == [
         call.init_device(),
         call.register_fla(),
+        call.register_model_ops(worker.vllm_config),
         call.init_workspace(device, 1),
         call.make_runner(worker.vllm_config, device),
         call.report_usage(worker.vllm_config),
