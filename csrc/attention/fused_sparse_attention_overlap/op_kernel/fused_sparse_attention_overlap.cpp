@@ -1,4 +1,5 @@
 #include "kernel_operator.h"
+#include "fused_sparse_attention_overlap_tiling_data.h"
 #include "fused_sparse_attention_overlap_template_tiling_key.h"
 #if (__CCE_AICORE__ == 310)
 #include "arch35/fused_sparse_attention_overlap_kernel_mla.h"
@@ -73,6 +74,7 @@ __global__ __aicore__ void fused_sparse_attention_overlap(
     __gm__ uint8_t *workspace, __gm__ uint8_t *tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    REGISTER_TILING_DEFAULT(FusedSparseAttentionOverlapTilingDataMla);
 
     TPipe tPipe;
     __gm__ uint8_t *user = GetUserWorkspace(workspace);
