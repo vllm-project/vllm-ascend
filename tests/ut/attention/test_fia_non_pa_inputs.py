@@ -353,20 +353,24 @@ def test_graph_provider_tolerates_missing_max_query_len():
 
 
 @pytest.mark.parametrize(
-    "num_decode_tokens,expected_mask,expected_sparse_mode",
-    [(2, None, 0), (3, "captured", 3)],
+    "actual_seq_lengths_q,expected_mask,expected_sparse_mode",
+    [
+        ([1, 2], None, 0),  # two single-token decodes
+        ([2, 3], "captured", 3),  # one decode still needs the causal mask
+        ([2, 2], "captured", 3),  # [2, 0]: total == request count, not uniform
+    ],
 )
-def test_chunked_prefill_split_decode_mask_selection(num_decode_tokens, expected_mask, expected_sparse_mode):
+def test_chunked_prefill_split_decode_mask_selection(actual_seq_lengths_q, expected_mask, expected_sparse_mode):
     impl = _make_impl()
     metadata = _make_metadata(AscendAttentionState.ChunkedPrefill)
     metadata.num_decodes = 2
-    metadata.num_decode_tokens = num_decode_tokens
+    metadata.num_decode_tokens = actual_seq_lengths_q[-1]
     metadata.num_prefills = 0
-    metadata.actual_seq_lengths_q = [1, 2] if num_decode_tokens == 2 else [2, 3]
+    metadata.actual_seq_lengths_q = actual_seq_lengths_q
     metadata.seq_lens_list = [10, 20]
     metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
-    query = torch.zeros(num_decode_tokens, 2, 4)
-    key, value = _strided_kv(num_decode_tokens), _strided_kv(num_decode_tokens, offset=100)
+    query = torch.zeros(metadata.num_decode_tokens, 2, 4)
+    key, value = _strided_kv(metadata.num_decode_tokens), _strided_kv(metadata.num_decode_tokens, offset=100)
     output = torch.empty_like(query)
 
     def fake_fia(**kwargs):
