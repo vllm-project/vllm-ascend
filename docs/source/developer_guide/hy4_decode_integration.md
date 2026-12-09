@@ -35,6 +35,12 @@ For native CPU Engram lookup, compile `engram_row_lookup_cpu.cpp` with
 An absent library retains host gather. CPU offload and DP shared tables
 remain controlled by `--engram-config`.
 
+With CPU-offloaded BF16 Engram tables, set `enable_decode_engram_uva: true`
+in the Decode service's existing `--additional-config` JSON to use read-only
+NPU mapping on supported 950 configurations. The four-layer fused lookup
+consumes the prepared hashes directly and writes the existing graph inputs.
+Native CPU lookup remains available when running without UVA.
+
 ### ModelSlim checkpoints
 
 For `W4A8_MXFP` checkpoints with group size 32, pass `--quantization ascend`
@@ -79,6 +85,12 @@ to enable the checkpoint's embedded draft. The Ascend speculator uses
 upstream query preparation and draft sampling for accepted rows, positions
 and padding. Ascend supplies the packed C8 KV and IndexPool bindings and
 keeps the draft's temporary query KV separate from the target cache.
+
+On the native 950 C8 path, the draft compacts the recalled history and
+temporary causal block once per request. Each query retains its own visible
+length and sparse mask. CANN `PA_BSND` shares the staged pages between the
+queries. Target cache rows retain their IndexPool sidecars and Mooncake
+layout.
 
 Under fine-grained LM head TP, draft logits pass through the shared Ascend
 sampling mixin. The group uses the DP request bound to select a common graph

@@ -194,3 +194,30 @@ def test_compact_draft_c8_rows_preserves_request_order(queries):
         expected_indices = torch.arange(candidates, dtype=torch.int32)
         expected_indices[max(count, 1) :] = -1
         assert torch.equal(indices[query, 0, 0], expected_indices)
+
+@pytest.mark.parametrize("queries", [1, 6])
+def test_compact_draft_c8_rows_shares_causal_history(queries):
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.models.hy_v4_flash.dfly import compact_draft_c8_rows
+
+    batch, history = 3, 9
+    candidates = history + queries
+    generator = torch.Generator().manual_seed(1024)
+    rows = torch.randint(256, (batch, candidates, C8_ROW_BYTES), dtype=torch.uint8, generator=generator)
+    selected = torch.arange(candidates).expand(batch, queries, -1).clone()
+    selected[0, :, :history] = -1
+    selected[1, :, :history:2] = -1
+    selected[2].fill_(-1)
+    offsets = torch.arange(queries)
+    selected[..., -queries:].masked_fill_(offsets[None, :] > offsets[:, None], -1)
+
+    expected, expected_indices, expected_lengths, expected_active = compact_draft_c8_rows(rows, selected)
+    packed, indices, lengths, active = compact_draft_c8_rows(rows, selected, share_history=True)
+    assert packed.shape == rows.shape
+    torch.testing.assert_close(indices, expected_indices, rtol=0, atol=0)
+    torch.testing.assert_close(lengths, expected_lengths, rtol=0, atol=0)
+    torch.testing.assert_close(active, expected_active, rtol=0, atol=0)
+    for query, is_active in enumerate(active):
+        if is_active:
+            count = int(lengths[query])
+            assert torch.equal(packed[query // queries, :count], expected[query, :count])

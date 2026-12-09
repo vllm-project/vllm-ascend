@@ -7,6 +7,7 @@ from weakref import ref
 import torch
 import torch_npu
 from torch import nn
+from torch.nn import functional as F
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -39,39 +40,63 @@ RESIDUAL_BLOCK = 1024
 
 @triton.jit
 def _compact_c8_indices_kernel(
-    selected, order, indices, lengths, active, queries: tl.constexpr, candidates: tl.constexpr, block: tl.constexpr
+    selected,
+    order,
+    indices,
+    lengths,
+    active,
+    queries: tl.constexpr,
+    candidates: tl.constexpr,
+    block: tl.constexpr,
+    share_history: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.arange(0, block)
     live = col < candidates
-    valid = live & (tl.load(selected + row * candidates + col, live, -1) >= 0)
+    selected_row = row * queries + queries - 1 if share_history else row
+    valid = live & (tl.load(selected + selected_row * candidates + col, live, -1) >= 0)
     rank = tl.cumsum(valid.to(tl.int32), 0) - 1
     count = tl.sum(valid.to(tl.int32), 0)
     # Select complete C8 rows from flattened [batch, candidates, row_bytes].
-    base = (row // queries) * candidates
+    base = (row if share_history else row // queries) * candidates
     tl.store(order + row * candidates + rank, base + col, valid)
     tl.store(order + row * candidates + col, base, live & (col >= count))
-    native_index = tl.where(col < count, col, -1)
-    # A fully padded row uses one safe physical KV row and is zeroed below.
-    native_index = tl.where((count == 0) & (col == 0), 0, native_index)
-    tl.store(indices + row * candidates + col, native_index, live)
-    tl.store(lengths + row, tl.maximum(count, 1))
-    tl.store(active + row, count > 0)
+    # The final query contains the history followed by the entire causal block.
+    # Earlier queries use shorter prefixes of that same packed row.
+    first = row * queries if share_history else row
+    num_queries: tl.constexpr = queries if share_history else 1
+    history_count = tl.maximum(count - queries, 0) if share_history else count
+    for query in tl.static_range(num_queries):
+        query_count = tl.minimum(history_count + query + 1, count)
+        output = first + query
+        native_index = tl.where(col < tl.maximum(query_count, 1), col, -1)
+        tl.store(indices + output * candidates + col, native_index, live)
+        tl.store(lengths + output, tl.maximum(query_count, 1))
+        tl.store(active + output, query_count > 0)
 
 
-def compact_draft_c8_rows(rows, selected):
+def compact_draft_c8_rows(rows, selected, *, share_history=False):
     """Pack valid candidate rows before calling the native sparse attention API."""
     batch, candidates, row_bytes = rows.shape
     queries = selected.shape[1] if selected.ndim == 3 else 1
     count = batch * queries
-    order = torch.empty(count * candidates, device=rows.device, dtype=torch.int32)
+    packed_rows = batch if share_history else count
+    order = torch.empty(packed_rows * candidates, device=rows.device, dtype=torch.int32)
     indices = torch.empty((count, candidates), device=rows.device, dtype=torch.int32)
     lengths = torch.empty(count, device=rows.device, dtype=torch.int32)
     active = torch.empty(count, device=rows.device, dtype=torch.bool)
-    _compact_c8_indices_kernel[(count,)](
-        selected.contiguous(), order, indices, lengths, active, queries, candidates, triton.next_power_of_2(candidates)
+    _compact_c8_indices_kernel[(packed_rows,)](
+        selected.contiguous(),
+        order,
+        indices,
+        lengths,
+        active,
+        queries,
+        candidates,
+        triton.next_power_of_2(candidates),
+        share_history,
     )
-    packed = rows.flatten(0, 1).index_select(0, order).view(count, candidates, row_bytes)
+    packed = rows.flatten(0, 1).index_select(0, order).view(packed_rows, candidates, row_bytes)
     return packed, indices[:, None, None, :], lengths, active
 
 
@@ -234,21 +259,34 @@ def draft_swiglu_quant(gate_up, scale_alg):
     )
 
 
-def draft_c8_attention(query, rows, selected, sink, scale):
+def draft_c8_attention(query, rows, selected, sink, scale, *, block_size=None):
     """Fuse packed C8 dequantization and attention on gathered draft candidates."""
-    rows, indices, lengths, active = compact_draft_c8_rows(rows, selected)
+    rows, indices, lengths, active = compact_draft_c8_rows(rows, selected, share_history=block_size is not None)
     batch, width = rows.shape[:2]
-    packed = rows.view(batch, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+    if block_size is None:
+        packed = rows.view(batch, width, 1, C8_ROW_BYTES)
+        block_table = None
+        layout_kv = "BSND"
+    else:
+        # The original KV pages include sidecars. Page the compacted staging
+        # buffer so every query in the request reads the same physical rows.
+        pages_per_req = triton.cdiv(width, block_size)
+        rows = F.pad(rows, (0, 0, 0, pages_per_req * block_size - width))
+        packed = rows.view(-1, block_size, 1, C8_ROW_BYTES)
+        block_table = torch.arange(batch * pages_per_req, dtype=torch.int32, device=rows.device)
+        block_table = block_table.view(batch, pages_per_req).repeat_interleave(selected.shape[1], dim=0)
+        layout_kv = "PA_BSND"
     result = c8_sparse_attention(
         query[:, None].contiguous(),
-        packed,
+        packed.view(torch.float8_e4m3fn),
         indices,
         sink.contiguous(),
         scale,
         actual_seq_lengths_kv=lengths,
         sparse_block_size=1,
         layout_query="BSND",
-        layout_kv="BSND",
+        layout_kv=layout_kv,
+        block_table=block_table,
     )
     return result[:, 0].masked_fill(~active[:, None, None], 0)
 
@@ -315,7 +353,9 @@ class DFlyAttention(AscendHYV4FlashAttention):
                 history = selected[:, 0, :-width].clamp_min(0)
                 history_rows = self._gather(cache, block_table[first:last], block_size, history, slice(C8_ROW_BYTES))
                 rows = torch.cat((history_rows, query_kv[first:last]), dim=1)
-                context = draft_c8_attention(query[tokens], rows, selected, self.learnable_sink_param, self.scale)
+                context = draft_c8_attention(
+                    query[tokens], rows, selected, self.learnable_sink_param, self.scale, block_size=block_size
+                )
                 out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
                 continue
             start = query_positions[first:last, :1, None]
