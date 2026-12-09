@@ -123,12 +123,19 @@ def _dense_sp_all_gather_mm_impl(
     world_size: int,
 ) -> torch.Tensor:
     if _dense_sp_can_fuse(x, weight, world_size, is_shard=True):
+        # comm_mode is explicit because the default routing of
+        # npu_all_gather_base_mm in a vLLM context selects the
+        # AllGatherMatmulV2 kernel, which faults with EZ9999 (MTE out of
+        # range) on A3; "ai_cpu" was verified stable across all benchmark
+        # rounds on A3 (Qwen3.8-27B bf16 TP2, zero EZ9999 over the full
+        # SLO / prefill-ladder sweeps).
         return DeviceOperator.npu_all_gather_base_mm(
             x.contiguous(),
             weight.t(),
             _get_hcom(),
             world_size,
             bias=bias,
+            comm_mode="ai_cpu",
         )
     input_parallel = sp_all_gather(x)
     return F.linear(input_parallel, weight, bias)
