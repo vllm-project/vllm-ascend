@@ -33,6 +33,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
@@ -143,6 +144,32 @@ def _get_kda_parallel_rank(tp_group, pcp_group) -> int:
     return tp_group.rank_in_group * pcp_group.world_size + pcp_group.rank_in_group
 
 
+_PCP_MMRS_MIN_TOKENS = 3840
+_PCP_MMRS_MAX_TOKENS = 20560
+
+
+def _supports_bf16_pcp_projection(layer, activation):
+    import torch_npu
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
+
+    return (
+        layer.bias is None
+        and isinstance(layer.quant_method, UnquantizedLinearMethod)
+        and activation.dtype == torch.bfloat16
+        and activation.is_contiguous()
+        and layer.weight.ndim == 2
+        and layer.weight.dtype == torch.bfloat16
+        and layer.weight.is_contiguous()
+        and torch_npu.get_npu_format(layer.weight) == ACL_FORMAT_FRACTAL_ND
+    )
+
+
+def _pcp_hcom(group, device):
+    backend = group.device_group._get_backend(device)
+    return backend.get_hccl_comm_name(group.rank_in_group)
+
+
 class PCPColumnParallelLinear(ColumnParallelLinear):
     """Column-parallel projection using combined TP and PCP head shards."""
 
@@ -196,18 +223,38 @@ class PCPRowParallelLinear(RowParallelLinear):
         self.tp_rank = rank
         self.update_param_tp_status()
 
-    def forward(self, input_, pcp_output_indices=None):
+    def forward(self, input_, pcp_output_indices=None, *, pcp_output_packed=False):
         if self.input_is_parallel:
             input_parallel = input_
         else:
             input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
+        if (
+            pcp_output_packed
+            and self.pcp_group.world_size == 8
+            and self.tp_group.world_size == 1
+            and _PCP_MMRS_MIN_TOKENS <= input_parallel.size(0) <= _PCP_MMRS_MAX_TOKENS
+            and _supports_bf16_pcp_projection(self, input_parallel)
+        ):
+            import torch_npu
+
+            output, _ = torch_npu.npu_quant_mm_reduce_scatter(
+                input_parallel,
+                self.weight.t(),
+                _pcp_hcom(self.pcp_group, input_parallel.device),
+                self.pcp_group.world_size,
+                reduce_op="sum",
+                comm_mode="aiv",
+            )
+            logger.info_once("KDA BF16 output projection uses fused GEMM+ReduceScatter.")
+            return (output, None) if self.return_bias else output
         output = self.quant_method.apply(self, input_parallel, bias)
         # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
         # It does not reduce over PCP, so always combine those shards here.
         if self.pcp_group is not None and self.pcp_group.world_size > 1:
             if pcp_output_indices is not None:
-                output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+                packed = output if pcp_output_packed else output[pcp_output_indices]
+                output = self.pcp_group.reduce_scatter(packed, dim=0)
             else:
                 output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
@@ -663,8 +710,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             beta=beta,
             core_attn_out=core_attn_out,
         )
-        core_attn_out = self.o_norm(core_attn_out, g2)
-        core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:
             assert pcp_context is not None
@@ -675,10 +720,44 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             use_pcp_reduce_scatter = isinstance(self.o_proj, PCPRowParallelLinear) and (
                 self.is_pcp_decode_sharded or bool(pcp_context.global_batch.is_prefilling_np.all())
             )
+        pack_before_projection = (
+            use_pcp_reduce_scatter
+            and pcp_context.global_batch.is_prefilling_np.all()
+            and _PCP_MMRS_MIN_TOKENS <= pcp_context.padded_gather_idx.numel() <= _PCP_MMRS_MAX_TOKENS
+            and self.pcp_size == 8
+            and self.o_proj.tp_group.world_size == 1
+            and get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16)
+            and self.local_num_heads in (4, 8)
+            and self.head_dim == 128
+            and g2.dtype == torch.bfloat16
+            and g2.is_contiguous()
+            and _supports_bf16_pcp_projection(self.o_proj, core_attn_out)
+            and pcp_context.padded_gather_idx.is_contiguous()
+            and self.o_norm.weight is not None
+            and self.o_norm.weight.is_contiguous()
+            and self.o_norm.bias is None
+        )
+        if pack_before_projection:
+            from vllm_ascend.ops.triton.kda.kda_output_pack import packed_gated_rms_norm
+
+            core_attn_out = packed_gated_rms_norm(
+                core_attn_out,
+                g2,
+                self.o_norm.weight,
+                pcp_context.padded_gather_idx,
+                self.o_norm.eps,
+            )
+        else:
+            core_attn_out = self.o_norm(core_attn_out, g2)
+            core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         if use_pcp_reduce_scatter:
             assert pcp_context is not None
             logger.info_once("KDA PCP sharded output uses packed ReduceScatter.")
-            output = self.o_proj(core_attn_out, pcp_output_indices=pcp_context.padded_gather_idx)[0]
+            output = self.o_proj(
+                core_attn_out,
+                pcp_output_indices=pcp_context.padded_gather_idx,
+                pcp_output_packed=pack_before_projection,
+            )[0]
         else:
             output = self.o_proj(core_attn_out)[0]
             if gather_pcp_tokens:
