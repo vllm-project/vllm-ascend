@@ -39,7 +39,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones, RoutedMoEStageCallbacks
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
@@ -592,6 +592,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        stage_callbacks: RoutedMoEStageCallbacks | None = None,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
         if routes and self.layer_name in routes:
@@ -676,6 +677,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
+        # Quant methods have a fixed upstream apply signature and already
+        # carry this layer into MoEFusedExpertsInput. Scope callbacks to that
+        # apply invocation, including its exceptional exit.
+        previous_stage_callbacks = getattr(self, "ascend_moe_stage_callbacks", None)
+        self.ascend_moe_stage_callbacks = stage_callbacks
         try:
             fused_experts_results: FusedExpertsResult = self.quant_method.apply(
                 layer=self,
@@ -686,6 +692,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 shared_experts_input=None,
             )
         finally:
+            self.ascend_moe_stage_callbacks = previous_stage_callbacks
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
 

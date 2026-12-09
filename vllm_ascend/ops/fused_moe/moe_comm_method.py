@@ -161,14 +161,18 @@ class MoECommMethod(ABC):
             token_dispatch_output=token_dispatch_output,
             moe_config=self.moe_config,
         )
+        stage_callbacks = getattr(fused_experts_input.layer, "ascend_moe_stage_callbacks", None)
         if quant_method is None:
             # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
             # its own MLP implementation.
             mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
         else:
-            mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
+            before_gmm2_cb = getattr(stage_callbacks, "before_gmm2", None)
+            mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method, before_gmm2=before_gmm2_cb)
 
         before_combine_evt = maybe_record_event()
+        if stage_callbacks is not None:
+            stage_callbacks.before_combine(before_combine_evt)
         routed_out = self.token_dispatcher.token_combine(
             hidden_states=mlp_output,
             combine_metadata=token_dispatch_output.combine_metadata,
