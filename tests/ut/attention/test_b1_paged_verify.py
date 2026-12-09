@@ -277,15 +277,55 @@ def test_want_b1_paged_verify_accepts_gemma4_mtp_geometry(b1_enabled):
         assert platform._want_b1_paged_verify(_gemma4_selector()) is True
 
 
-def test_want_b1_paged_verify_accepts_kv_connector(b1_enabled):
+def _with_kv_connector(connector="MooncakeConnectorV2", role="kv_consumer"):
+    config = _speculative_config()
+    config.kv_transfer_config = SimpleNamespace(kv_connector=connector, kv_role=role)
+    return config
+
+
+def test_want_b1_paged_verify_accepts_mooncake_decode_instance(b1_enabled):
     # P/D decode instances (kv_consumer) run MTP and always carry a KV connector.
     from vllm_ascend import platform
 
     with (
-        patch("vllm.config.get_current_vllm_config_or_none", return_value=_speculative_config()),
+        patch("vllm.config.get_current_vllm_config_or_none", return_value=_with_kv_connector()),
         patch("vllm_ascend.utils.is_950", return_value=False),
     ):
         assert platform._want_b1_paged_verify(_gemma4_selector(use_kv_connector=True)) is True
+
+
+@pytest.mark.parametrize(
+    "vllm_config",
+    [
+        _with_kv_connector(role="kv_producer"),
+        _with_kv_connector(role="kv_both"),
+        _with_kv_connector(connector="NixlConnector"),
+        _speculative_config(),  # the selector reports a connector, but no kv_transfer_config is set
+    ],
+    ids=["producer", "kv_both", "other_connector", "no_transfer_config"],
+)
+def test_want_b1_paged_verify_rejects_other_kv_connector_setups(b1_enabled, vllm_config):
+    from vllm_ascend import platform
+
+    with (
+        patch("vllm.config.get_current_vllm_config_or_none", return_value=vllm_config),
+        patch("vllm_ascend.utils.is_950", return_value=False),
+    ):
+        assert platform._want_b1_paged_verify(_gemma4_selector(use_kv_connector=True)) is False
+
+
+def test_b1_kv_connector_head_check():
+    from vllm_ascend.attention.attention_v2_b1 import check_b1_kv_connector_heads
+
+    with_connector = _with_kv_connector()
+    # One KV head per TP rank: token-major and head-major hold the same bytes.
+    check_b1_kv_connector_heads(with_connector, head_size=512, num_kv_heads=1)
+    # Other head sizes, and any head count without a connector, are not affected.
+    check_b1_kv_connector_heads(with_connector, head_size=256, num_kv_heads=4)
+    check_b1_kv_connector_heads(_speculative_config(), head_size=512, num_kv_heads=2)
+    check_b1_kv_connector_heads(None, head_size=512, num_kv_heads=2)
+    with pytest.raises(ValueError, match="one KV head per TP rank"):
+        check_b1_kv_connector_heads(with_connector, head_size=512, num_kv_heads=2)
 
 
 def test_want_b1_paged_verify_requires_explicit_opt_in():

@@ -14,7 +14,8 @@ specialized there, so this module provides a dedicated backend that
 * only on Model Runner V2 with speculative decoding (MTP),
 * only for decoder self-attention with ``head_dim == 512`` and
   ``sliding_window is None``, and with no MLA/sparse/compress/PCP/DCP/
-  sinks (a KV connector is allowed, e.g. P/D decode instances),
+  sinks, and with a KV connector only on a MooncakeConnectorV2 decode
+  instance whose head_dim=512 layers have one KV head per TP rank,
 * never on A5, where the stock PagedAttention capture already works.
 
 The head_dim=512 layers then allocate an Hkv-major K/V cache
@@ -382,11 +383,31 @@ class AscendB1AttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         return metadata
 
 
+def check_b1_kv_connector_heads(vllm_config, head_size: int, num_kv_heads: int) -> None:
+    """Fail at startup when B1 with a KV connector could transfer mismatched KV.
+
+    With a KV connector, B1 allocates its head_dim=512 layers head-major on the
+    decode instance, while the prefill instance keeps them token-major for
+    PagedAttention. The two layouts hold the same bytes only with one KV head
+    per TP rank.
+    """
+    if getattr(vllm_config, "kv_transfer_config", None) is None:
+        return
+    if head_size == FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE and num_kv_heads != 1:
+        raise ValueError(
+            "b1_paged_verify_config with a KV connector needs exactly one KV head per TP rank on "
+            f"head_dim={head_size} layers, got {num_kv_heads}: the decode instance stores these "
+            "layers head-major and the prefill instance token-major, which match only for one KV "
+            "head. Increase the tensor parallel size or disable b1_paged_verify_config."
+        )
+
+
 class AscendB1AttentionBackendImpl(AscendAttentionBackendImpl):
     """Base GQA implementation plus the B1 FIA-v2 BNSD paged verify capture."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        check_b1_kv_connector_heads(getattr(self, "vllm_config", None), self.head_size, self.num_kv_heads)
         # FULL graphs capture the 512-dim group through the stock
         # PagedAttention path, which needs the natural cache layout; BNSD is
         # only for the own B1 FIA-v2 verify capture.

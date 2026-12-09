@@ -1908,6 +1908,27 @@ def _reset_b1_attn_backend_cache(ascend_config) -> None:
         cache_clear()
 
 
+# KV connectors B1 paged verify is validated with, on the decode (consumer) side only.
+_B1_KV_CONNECTORS = ("MooncakeConnectorV2",)
+
+
+def _b1_kv_connector_supported(vllm_config) -> bool:
+    """Whether B1 may run with this instance's KV connector.
+
+    Only a P/D decode instance (``kv_consumer``) with MooncakeConnectorV2. B1
+    allocates its 512-dim layers head-major while a prefill instance (no MTP,
+    so no B1) keeps them token-major for PagedAttention. That is safe only
+    with one KV head per TP rank, where both layouts hold the same bytes;
+    ``AscendB1AttentionBackendImpl`` checks the head count at startup.
+    """
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    return (
+        kv_transfer_config is not None
+        and kv_transfer_config.kv_connector in _B1_KV_CONNECTORS
+        and kv_transfer_config.kv_role == "kv_consumer"
+    )
+
+
 def _want_b1_paged_verify(attn_selector_config) -> bool:
     """Select the B1 paged-verify backend for the exact geometry it serves.
 
@@ -1915,7 +1936,8 @@ def _want_b1_paged_verify(attn_selector_config) -> bool:
     backend, but the Gemma4-style head_dim=512 MTP verify step cannot be
     captured by its TND/PA paths. Keep this narrowly scoped: static MTP,
     decoder self-attention, head_dim=512, no sliding window, no
-    MLA/sparse/compress/PCP/DCP/KV-connector/sinks, and not A5 (where the stock
+    MLA/sparse/compress/PCP/DCP/sinks, a KV connector only on a MooncakeConnectorV2
+    decode instance, and not A5 (where the stock
     PagedAttention capture works). Dynamic speculative decoding is excluded
     because it captures verify widths below k+1. Otherwise keep the default
     backend.
@@ -1963,12 +1985,15 @@ def _want_b1_paged_verify(attn_selector_config) -> bool:
     # forward (plain causal masking), and the B1 op only ever captures uniform
     # k+1 decode verify steps. Adaptive verification, in contrast, makes the
     # decode graphs varlen, which the uniform k+1 capture contract cannot serve.
-    # use_kv_connector is deliberately allowed: P/D decode instances (where MTP
-    # runs) always have a connector. B1 allocates its 512-dim layers head-major
-    # while a prefill instance (no MTP, so no B1) keeps them token-major for
-    # PagedAttention. With one KV head per TP rank both hold the same bytes; with
-    # more, MooncakeConnectorV2 rejects the token-major cache at registration, so
-    # a mismatch fails at startup instead of corrupting transferred KV.
+    # A KV connector is allowed only on a MooncakeConnectorV2 decode instance
+    # (where MTP runs in P/D); see _b1_kv_connector_supported.
+    if attn_selector_config.use_kv_connector and not _b1_kv_connector_supported(vllm_config):
+        logger.warning_once(
+            "b1_paged_verify_config.enabled is ignored with this KV connector: B1 supports a KV "
+            "connector only on a MooncakeConnectorV2 decode instance (kv_role=kv_consumer), so the "
+            "default attention backend is used."
+        )
+        return False
     if (
         attn_selector_config.use_mla
         or attn_selector_config.use_sparse

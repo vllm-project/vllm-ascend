@@ -5,6 +5,6 @@ entries:
     model: Gemma4
     hardware: [A2, A3]
   - category: feature
-    text: B1 paged verify (b1_paged_verify_config) is now also selected when a KV connector is configured, so P/D decode instances can run Gemma 4 MTP in FULL_DECODE_ONLY graphs.
+    text: B1 paged verify (b1_paged_verify_config) is now also selected on P/D decode instances with MooncakeConnectorV2 (kv_consumer) when the 512-dim layers have one KV head per TP rank, so they can run Gemma 4 MTP in FULL_DECODE_ONLY graphs; other KV connector setups keep the default backend, and more KV heads per rank fail at startup with a clear error.
     model: Gemma4
     hardware: [A2, A3]
