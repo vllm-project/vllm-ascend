@@ -233,16 +233,13 @@ class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
                 else:
                     filtered.append(u)
             # If wrapper wasn't found (upstream didn't create it), add it.
-            if not any(
-                getattr(u, "modality", None) == "video" for u in filtered
-            ):
+            if not any(getattr(u, "modality", None) == "video" for u in filtered):
                 # Re-invoke with wrapper forced by temporarily patching.
                 # This branch is a safety net; normally upstream creates it.
                 orig = self.__dict__.get("_expands_only_video_token", None)
                 try:
                     self._expands_only_video_token = False
-                    updates = list(super()._get_prompt_updates(
-                        mm_items, hf_processor_mm_kwargs, out_mm_kwargs))
+                    updates = list(super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs))
                     for u in updates:
                         if getattr(u, "modality", None) == "video":
                             if getattr(u, "target", None) == wrapper:
