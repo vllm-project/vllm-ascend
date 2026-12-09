@@ -8,7 +8,7 @@ indices are different coordinate systems; callers must not interchange them.
 
 | Source / entry point | Inputs and outputs | Operation |
 | --- | --- | --- |
-| `packed_cache_slot_mapping.py`: `build_packed_cache_slot_mapping`, `build_packed_cache_slot_mapping_batched` | INT64 physical slots and positions, INT32 query boundaries (plus INT32 group indices when batched); coordinate `[T,2]` / `[K,T,2]` and flat `[T]` / `[K,T]` output buffers | Convert physical slots to page/row coordinates in single-group or batched 2D launches. Ratio 2 writes only completed pairs. Mask negative slots, graph padding and skipped state updates to `-1`. |
+| `packed_cache_slot_mapping.py`: `build_packed_cache_slot_mapping`, `build_packed_cache_slot_mapping_batched` | INT64 physical slots and positions, INT32 query boundaries (plus INT32/INT64 group indices when batched); coordinate `[T,2]` / `[K,T,2]` and flat `[T]` / `[K,T]` output buffers | Convert physical slots to page/row coordinates in single-group or batched 2D launches. Ratio 2 writes only completed pairs. Mask negative slots, out-of-range group IDs (validated in 64-bit integer width), graph padding and skipped state updates to `-1`. |
 | `build_window_indices.py`: `build_window_indices_triton` | Positions `[T]`; INT32 indices `[T,1,W]` and lengths `[T,1]` | Enumerate visible positions within each query's sliding window; unused entries are `-1`. Optional output buffers retain their addresses for graph replay. |
 | `c2_ring_metadata.py`: `build_c2_ring_metadata` | Request boundaries, positions, block tables and ring controls | Derive compressor state addresses and request controls on device, avoiding per-request host synchronization. |
 | `compressor/compressor_triton.py`: [compressor_from_projected](#c2-pooling) | FP32 KV/gate projections and ring controls; token-aligned BF16 output | Pool C2 pairs, reading leading predecessors from gathered rows or the persistent ring. |
@@ -49,6 +49,9 @@ input/output storage and update its contents before replay. Output padding is
 part of the contract, because stale rows can otherwise overwrite a live cache.
 
 The physical byte strides in cache writers and folding use 64-bit arithmetic.
+Batched slot mapping validates `row_src_group_ids` in full 64-bit signed width
+before indexing source rows (single-card NPU regression:
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_packed_cache_slot_mapping.py`).
 Compression ratio and page size are compile-time layout parameters; token counts
 and request lengths may change between steps.
 

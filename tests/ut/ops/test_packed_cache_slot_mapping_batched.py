@@ -883,3 +883,201 @@ def test_engram_model_state_post_kv_init_owns_pcp_and_batched_slot_setup(monkeyp
         for b in builders[:2]:
             name = b.layer_names[0]
             assert (meta[name].slot_mapping.data_ptr(), meta[name].flat_slot_mapping.data_ptr()) == bound_ptrs[name]
+
+
+class _FakeTritonPtr:
+    def __init__(self, buf: torch.Tensor, off: torch.Tensor | int = 0) -> None:
+        self.buf = buf
+        self.off = off
+
+    def __add__(self, delta: torch.Tensor | int) -> _FakeTritonPtr:
+        return _FakeTritonPtr(self.buf, self.off + delta)
+
+
+def _install_real_kernel_cpu_runner(monkeypatch) -> None:
+    """Run the actual Python body of ``_build_packed_cache_slot_mapping_kernel`` with real dtype casts."""
+    kernel_fn = getattr(
+        slot_ops._build_packed_cache_slot_mapping_kernel,
+        "fn",
+        slot_ops._build_packed_cache_slot_mapping_kernel,
+    )
+    pids = [0, 0]
+
+    def _where(cond: Any, x: Any, y: Any) -> torch.Tensor:
+        c = torch.as_tensor(cond, dtype=torch.bool)
+        if isinstance(x, torch.Tensor) and not isinstance(y, torch.Tensor):
+            y = torch.tensor(y, dtype=x.dtype)
+        elif isinstance(y, torch.Tensor) and not isinstance(x, torch.Tensor):
+            x = torch.tensor(x, dtype=y.dtype)
+        else:
+            x, y = torch.as_tensor(x), torch.as_tensor(y)
+        return torch.where(c, x, y)
+
+    def _load(ptr: _FakeTritonPtr, mask: Any = None, other: Any = 0) -> torch.Tensor:
+        off = torch.as_tensor(ptr.off, dtype=torch.int64)
+        if mask is None:
+            assert int(off.min().item()) >= 0 and int(off.max().item()) < ptr.buf.numel()
+            return ptr.buf[off]
+        m = torch.as_tensor(mask, dtype=torch.bool)
+        if bool(m.any().item()):
+            active = off[m]
+            assert int(active.min().item()) >= 0 and int(active.max().item()) < ptr.buf.numel()
+        vals = ptr.buf[torch.where(m, off, 0)]
+        return torch.where(m, vals, torch.tensor(other, dtype=vals.dtype))
+
+    def _store(ptr: _FakeTritonPtr, value: Any, mask: Any = None) -> None:
+        off = torch.as_tensor(ptr.off, dtype=torch.int64)
+        val = torch.as_tensor(value, dtype=ptr.buf.dtype)
+        if mask is None:
+            ptr.buf[off] = val
+            return
+        m = torch.as_tensor(mask, dtype=torch.bool)
+        if bool(m.any().item()):
+            ptr.buf[off[m]] = val[m]
+
+    fake_tl = SimpleNamespace(
+        int32=torch.int32,
+        int64=torch.int64,
+        program_id=lambda axis: torch.tensor(pids[axis], dtype=torch.int32),
+        arange=lambda start, end: torch.arange(start, end, dtype=torch.int32),
+        cast=lambda x, dtype: torch.as_tensor(x).to(dtype),
+        load=_load,
+        store=_store,
+        where=_where,
+        minimum=lambda a, b: torch.minimum(torch.as_tensor(a), torch.as_tensor(b)),
+        maximum=lambda a, b: torch.maximum(torch.as_tensor(a), torch.as_tensor(b)),
+    )
+
+    def _wrap_arg(arg: Any) -> Any:
+        if isinstance(arg, torch.Tensor):
+            return _FakeTritonPtr(_flat_view(arg))
+        if isinstance(arg, int):
+            dtype = torch.int32 if -(1 << 31) <= arg < (1 << 31) else torch.int64
+            return torch.tensor(arg, dtype=dtype)
+        return arg
+
+    class _Runner:
+        def __getitem__(self, grid: tuple[int, int]):
+            def _launch(*args: Any, **kwargs: Any) -> None:
+                wrapped = [_wrap_arg(a) for a in args]
+                for pid0 in range(grid[0]):
+                    for pid1 in range(grid[1]):
+                        pids[0], pids[1] = pid0, pid1
+                        kernel_fn(*wrapped, **kwargs)
+
+            return _launch
+
+    monkeypatch.setattr(slot_ops, "tl", fake_tl)
+    monkeypatch.setattr(slot_ops, "_build_packed_cache_slot_mapping_kernel", _Runner())
+
+
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+def test_kernel_validates_int64_row_src_group_ids_in_full_width(monkeypatch, compress_ratio):
+    """Wide int64 out-of-range group IDs must not truncate to valid int32 indices."""
+    _install_real_kernel_cpu_runner(monkeypatch)
+    slots = torch.tensor(
+        [
+            [1, 3, 5, 7],
+            [17, 19, 21, 23],
+            [33, 35, 37, 39],
+        ],
+        dtype=torch.int64,
+    )
+    num_src_groups, num_tokens, max_tokens, page_size = slots.shape[0], 4, 6, 16
+    positions = torch.tensor([1, 3, 5, 7], dtype=torch.int64)
+    qsl = torch.tensor([0, num_tokens], dtype=torch.int32)
+
+    # Includes values whose lower 32 bits alias valid group IDs 0 or 1.
+    wide_group_ids = [
+        0,
+        1 << 32,
+        -(1 << 32),
+        (1 << 32) + 1,
+        1,
+        -1,
+        num_src_groups,
+        -(1 << 31),
+        1 << 31,
+        (1 << 63) - 1,
+        -(1 << 63),
+        2,
+    ]
+    src_i64 = torch.tensor(wide_group_ids, dtype=torch.int64)
+    coords_pool = torch.full((len(wide_group_ids), max_tokens, 2), -2, dtype=torch.int32)
+    flat_pool = torch.full((len(wide_group_ids), max_tokens), -2, dtype=torch.int64)
+    coords_pool[:, :num_tokens].fill_(99)
+    flat_pool[:, :num_tokens].fill_(99)
+
+    slot_ops.build_packed_cache_slot_mapping_batched(
+        slots,
+        src_i64,
+        positions,
+        qsl,
+        num_tokens,
+        1,
+        num_tokens,
+        page_size,
+        compress_ratio,
+        coordinates_output=coords_pool[:, :num_tokens],
+        flat_output=flat_pool[:, :num_tokens],
+    )
+
+    for row_idx, gid in enumerate(wide_group_ids):
+        # Single-group CPU path preserves the full Python integer width.
+        single_c = torch.full((1, num_tokens, 2), 99, dtype=torch.int32)
+        single_f = torch.full((1, num_tokens), 99, dtype=torch.int64)
+        slot_ops.build_packed_cache_slot_mapping_batched(
+            slots,
+            torch.tensor([gid], dtype=torch.int64),
+            positions,
+            qsl,
+            num_tokens,
+            1,
+            num_tokens,
+            page_size,
+            compress_ratio,
+            coordinates_output=single_c,
+            flat_output=single_f,
+        )
+        assert torch.equal(coords_pool[row_idx, :num_tokens], single_c[0])
+        assert torch.equal(flat_pool[row_idx, :num_tokens], single_f[0])
+        if 0 <= gid < num_src_groups:
+            ref_c, ref_f = _ref_packed_slot_1d(
+                slots[gid], positions, qsl, num_tokens, 1, num_tokens, page_size, compress_ratio
+            )
+            assert torch.equal(coords_pool[row_idx, :num_tokens], ref_c)
+            assert torch.equal(flat_pool[row_idx, :num_tokens], ref_f)
+        else:
+            assert torch.all(coords_pool[row_idx, :num_tokens] == -1)
+            assert torch.all(flat_pool[row_idx, :num_tokens] == -1)
+        assert torch.all(coords_pool[row_idx, num_tokens:] == -2)
+        assert torch.all(flat_pool[row_idx, num_tokens:] == -2)
+
+    # int32 group IDs must also preserve signed bounds when widened to int64.
+    i32_group_ids = [0, -1, num_src_groups, -(1 << 31), (1 << 31) - 1, 2]
+    src_i32 = torch.tensor(i32_group_ids, dtype=torch.int32)
+    c32 = torch.full((len(i32_group_ids), num_tokens, 2), 99, dtype=torch.int32)
+    f32 = torch.full((len(i32_group_ids), num_tokens), 99, dtype=torch.int64)
+    slot_ops.build_packed_cache_slot_mapping_batched(
+        slots,
+        src_i32,
+        positions,
+        qsl,
+        num_tokens,
+        1,
+        num_tokens,
+        page_size,
+        compress_ratio,
+        coordinates_output=c32,
+        flat_output=f32,
+    )
+    for row_idx, gid in enumerate(i32_group_ids):
+        if 0 <= gid < num_src_groups:
+            ref_c, ref_f = _ref_packed_slot_1d(
+                slots[gid], positions, qsl, num_tokens, 1, num_tokens, page_size, compress_ratio
+            )
+            assert torch.equal(c32[row_idx], ref_c)
+            assert torch.equal(f32[row_idx], ref_f)
+        else:
+            assert torch.all(c32[row_idx] == -1)
+            assert torch.all(f32[row_idx] == -1)

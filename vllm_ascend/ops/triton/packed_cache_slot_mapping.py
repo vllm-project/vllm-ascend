@@ -53,11 +53,11 @@ def _build_packed_cache_slot_mapping_kernel(
     row = tl.program_id(1)
     mask = tokens < num_tokens
     if IS_BATCHED:
-        src_group = tl.load(row_src_group_ids_ptr + row).to(tl.int32)
-        valid_row = (src_group >= 0) & (src_group < num_src_groups)
-        safe_src_group = tl.where(valid_row, src_group, 0)
+        src_group = tl.load(row_src_group_ids_ptr + row).to(tl.int64)
+        valid_row = (src_group >= 0) & (src_group < tl.cast(num_src_groups, tl.int64))
+        safe_src_group = tl.where(valid_row, src_group, 0).to(tl.int64)
         slots = tl.load(
-            slots_ptr + safe_src_group * slots_row_stride + tokens * slot_stride,
+            slots_ptr + safe_src_group * tl.cast(slots_row_stride, tl.int64) + tokens * slot_stride,
             mask=mask & valid_row,
             other=-1,
         ).to(tl.int64)
