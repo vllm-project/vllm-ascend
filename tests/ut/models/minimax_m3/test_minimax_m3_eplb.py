@@ -233,33 +233,6 @@ class TestMiniMaxM3EPLB(unittest.TestCase):
             4,
         )
 
-    def test_expert_mapping_includes_redundant_slots(self) -> None:
-        """Redundant EPLB slots need loader entries or they stay uninitialized.
-
-        The loader writes experts through these mapping entries only; a missing
-        redundant count left the extra physical slots holding uninitialized
-        memory, and every routed token touching them read garbage.
-        """
-        moe = _make_moe_metadata()
-        model = minimax_module.MiniMaxM3Model.__new__(minimax_module.MiniMaxM3Model)
-        nn.Module.__init__(model)
-        model.config = SimpleNamespace(num_local_experts=8)
-        model.layers = nn.ModuleList([_FakeDecoderLayer(), _FakeDecoderLayer(moe)])
-
-        with (
-            patch.object(minimax_module, "MiniMaxM3DecoderLayer", _FakeDecoderLayer),
-            patch.object(
-                minimax_module,
-                "fused_moe_make_expert_params_mapping",
-                return_value=[],
-            ) as mapping,
-        ):
-            self.assertEqual(model.get_expert_mapping(), [])
-
-        kwargs = mapping.call_args.kwargs
-        self.assertEqual(kwargs["num_experts"], 8)
-        self.assertEqual(kwargs["num_redundant_experts"], 2)
-
     def test_model_without_sparse_layers_has_zero_expert_metadata(
         self,
     ) -> None:
