@@ -411,9 +411,6 @@ def fia_v2_boundary(monkeypatch):
         block_size=0,
         workspace=None,
         out=None,
-        pre_tokens=None,
-        next_tokens=None,
-        inner_precise=None,
     ):
         assert return_softmax_lse is True
         assert value is key
@@ -441,9 +438,6 @@ def fia_v2_boundary(monkeypatch):
                 block_size=block_size,
                 workspace=workspace,
                 out=out,
-                pre_tokens=pre_tokens,
-                next_tokens=next_tokens,
-                inner_precise=inner_precise,
             )
         )
         if out is not None:

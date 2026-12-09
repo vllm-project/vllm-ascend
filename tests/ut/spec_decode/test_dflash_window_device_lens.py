@@ -37,9 +37,9 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
         (AscendMLAImpl, True, "flashmla", None),
         (AscendMLAImpl, True, "a3", None),
         (AscendMLAImpl, False, "fia", "must be causal"),
-        (AscendMlaDCPImpl, True, "fia", "require FlashMLA or A3 MLA"),
-        (AscendMlaDCPImpl, True, "flashmla", None),
-        (AscendMlaDCPImpl, True, "a3", None),
+        (AscendMlaDCPImpl, True, "fia", "cannot use decode context parallelism"),
+        (AscendMlaDCPImpl, True, "flashmla", "cannot use decode context parallelism"),
+        (AscendMlaDCPImpl, True, "a3", "cannot use decode context parallelism"),
         (AscendMlaDCPImpl, False, "fia", "must be causal"),
     ],
 )

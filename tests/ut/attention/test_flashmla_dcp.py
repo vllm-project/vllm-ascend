@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -65,37 +65,18 @@ def paged_attention(query, cache, **kwargs):
         keys = cache[blocks, indices % 128, 0].double()
         for offset in range(qlen):
             token = int(cu[request]) + offset
-            visible = length - qlen + offset + 1 if kwargs["mask_mode"] in (3, 4) else length
-            start = max(0, visible - kwargs["win_left"] - 1) if kwargs["mask_mode"] == 4 else 0
-            scores = query[token].double() @ keys[start:visible].T * kwargs["softmax_scale"]
-            output[:, token] = (scores.softmax(-1) @ keys[start:visible, :512]).to(query.dtype)
+            visible = length - qlen + offset + 1 if kwargs["mask_mode"] == 3 else length
+            scores = query[token].double() @ keys[:visible].T * kwargs["softmax_scale"]
+            output[:, token] = (scores.softmax(-1) @ keys[:visible, :512]).to(query.dtype)
             lse[:, token] = scores.logsumexp(-1).float()
     return output, lse
 
 
-def combine_outputs(
-    recv,
-    head_dim,
-    *,
-    scatter_dim,
-    return_lse=False,
-    local_output=None,
-    local_lse=None,
-    local_output_mask=None,
-    **kwargs,
-):
+def combine_outputs(recv, head_dim, *, scatter_dim, local_output=None, local_lse=None):
     assert head_dim == 512 and scatter_dim == 1
-    if isinstance(recv, torch.Tensor):
-        assert recv.ndim == 4 and recv.shape[0] == 1 and recv.shape[-1] == head_dim + 1
-        result_dtype = recv.dtype
-        outputs, lses = [recv[0, ..., :head_dim]], [recv[0, ..., head_dim:]]
-    else:
-        outputs, lses = recv
-        result_dtype = recv[0][0].dtype
+    outputs, lses = recv
     if local_output is not None:
         outputs = [*outputs, local_output]
-        if local_output_mask is not None:
-            local_lse = local_lse.masked_fill(local_output_mask[:, None, None], -torch.inf)
         lses = [*lses, local_lse]
     outputs = torch.stack(outputs).double()
     stats = torch.stack(lses).double()
@@ -104,14 +85,9 @@ def combine_outputs(
     maximum = stats.amax(0)
     maximum = torch.where(torch.isfinite(maximum), maximum, 0)
     weights = torch.exp(stats - maximum)
-    normalizer = weights.sum(0)
     outputs = torch.where(valid, outputs, 0)
-    result = (outputs * weights).sum(0) / normalizer.clamp_min(1e-300)
-    result = result.to(result_dtype)
-    if return_lse:
-        merged_lse = (maximum + normalizer.log()).to(torch.float32)
-        return torch.cat((result, merged_lse), dim=-1)
-    return result
+    result = (outputs * weights).sum(0) / weights.sum(0).clamp_min(1e-300)
+    return result.to(recv[0][0].dtype)
 
 
 @pytest.fixture
@@ -122,14 +98,6 @@ def runtime(monkeypatch):
     active_stream = ["main"]
     current_query_storages: set[int] = set()
     original_copy = torch.Tensor.copy_
-    original_float = torch.Tensor.float
-
-    def float_tensor(tensor, *args, **kwargs):
-        if tensor.ndim == 3 and tensor.shape[-1] == 512:
-            events.append(("history_pack", active_stream[0]))
-        return original_float(tensor, *args, **kwargs)
-
-    monkeypatch.setattr(torch.Tensor, "float", float_tensor)
 
     def copy_tensor(destination, *args, **kwargs):
         if destination.untyped_storage().data_ptr() in current_query_storages:
@@ -219,7 +187,7 @@ def runtime(monkeypatch):
     metadata_op = Mock(side_effect=schedule)
 
     def attention(query, cache, **kwargs):
-        kind = "current" if kwargs["mask_mode"] in (3, 4) else "history"
+        kind = "current" if kwargs["mask_mode"] == 3 else "history"
         events.append((kind, active_stream[0]))
         return paged_attention(query, cache, **kwargs)
 
@@ -309,7 +277,6 @@ def runtime(monkeypatch):
         name: load_method("vllm_ascend/attention/context_parallel/mla_cp.py", "AscendMlaDCPImpl", name, scope)
         for name in (
             "_forward_external_flashmla",
-            "_prepare_dcp_flashmla_window",
             "_prepare_dcp_flashmla_current",
             "_run_dcp_flashmla_attention",
             "_forward_decode_split_attention",
@@ -349,9 +316,8 @@ def runtime(monkeypatch):
 def draft_metadata_scope():
     """Execute the production draft-metadata helpers without importing the NPU runtime."""
     path = ROOT / "vllm_ascend/worker/v2/spec_decode/draft_metadata.py"
-    scope: dict[str, Any] = {}
-    exec(compile(ast.parse(path.read_text(encoding="utf-8")), str(path), "exec"), scope)
-    return scope
+    with patch.dict(sys.modules, {"vllm_ascend.attention.attention_v1": Mock()}):
+        return runpy.run_path(str(path))
 
 
 def dspark_metadata_class(parent):
@@ -363,18 +329,15 @@ def dspark_metadata_class(parent):
     cls.body = [
         n
         for n in cls.body
-        if isinstance(n, ast.FunctionDef)
-        and n.name
-        in {
-            "_build_uniform_attn_metadata",
-            "_build_attn_metadata",
-            "build_draft_attn_metadatas",
-            "_update_draft_attn_metadata",
-        }
+        if isinstance(n, ast.Assign)
+        or (
+            isinstance(n, ast.FunctionDef)
+            and n.name in {"_build_uniform_attn_metadata", "_build_attn_metadata", "build_draft_attn_metadatas"}
+        )
     ]
+    helpers = draft_metadata_scope()
     scope = dict(
         Parent=parent,
-        AscendAttentionBackend=type("AscendAttentionBackend", (), {}),
         torch=torch,
         np=np,
         Any=Any,
@@ -384,7 +347,8 @@ def dspark_metadata_class(parent):
         AscendAttentionState=SimpleNamespace(ChunkedPrefill="chunked"),
         build_attn_metadata_wrapper=nullcontext,
         build_attn_metadata_factory=lambda *args, **kwargs: nullcontext(),
-        active_draft_request_count=draft_metadata_scope()["active_draft_request_count"],
+        active_draft_request_count=helpers["active_draft_request_count"],
+        update_draft_attn_metadata=helpers["update_draft_attn_metadata"],
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), scope)
     return scope[cls.name]
@@ -1362,339 +1326,3 @@ def test_split_current_and_history_masks_refresh_independently(runtime, monkeypa
     assert replay.output_mask.tolist() == [False, True, True]
     assert replay.current.output_mask.tolist() == [False, True, True]
     assert replay.current.slots.tolist() == [0, -1, -1]
-
-
-@pytest.mark.parametrize("provider", ["a5", "a3"])
-@pytest.mark.parametrize("interleave", [1, 4, 128])
-def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatch, interleave, provider):
-    torch.manual_seed(97)
-    size, local_heads, window = 8, 8, 1024
-    queries, histories = [3, 2, 1], [1028, 129, 0]
-    lengths = [history + query for history, query in zip(histories, queries)]
-    tokens = sum(queries)
-    keys = [torch.randn(length, 576, dtype=torch.float16) * 0.2 for length in lengths]
-    query = torch.randn(tokens, size * local_heads, 576, dtype=torch.float16) * 0.2
-    positions = torch.cat([torch.arange(history, history + count) for history, count in zip(histories, queries)])
-    current_kv = torch.cat([sequence[-count:] for sequence, count in zip(keys, queries)])[:, None]
-    if provider == "a3":
-        a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
-        monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
-
-        def a3_metadata(*args, **kwargs):
-            return torch.cat((args[6], kwargs["cu_seqlens_q"])).to(torch.uint8)
-
-        def a3_attention(q_rope, rope_cache, content_cache, **kwargs):
-            cu = kwargs["cu_seqlens_q"]
-            mask_mode = 4 if "window_size" in kwargs else 3 if kwargs["causal"] else 0
-            kind = "current" if mask_mode in (3, 4) else "history"
-            runtime.events.append((kind, runtime.active_stream[0]))
-            output, lse = paged_attention(
-                torch.cat((kwargs["qv"], q_rope), dim=-1),
-                torch.cat((content_cache, rope_cache), dim=-1),
-                block_table=kwargs["page_table"],
-                cache_seqlens=kwargs["cache_seqlens"],
-                cu_seqlens_q=cu,
-                seqused_q=cu.diff(),
-                mask_mode=mask_mode,
-                win_left=kwargs.get("window_size", (0, 0))[0],
-                softmax_scale=kwargs["softmax_scale"],
-            )
-            return output.transpose(0, 1).contiguous(), lse, None, None
-
-    history_partials = []
-    scratch_partials = []
-    states = []
-    for rank in range(size):
-        provider_op = Mock(side_effect=a3_attention) if provider == "a3" else None
-        a3_adapter = (
-            a3.A3MLAAdapter(
-                a3.A3MLAConfig(local_heads, 0.125, mask_mode=4, sliding_window=window, dtype=torch.float16),
-                provider_op,
-                a3_metadata,
-            )
-            if provider == "a3"
-            else None
-        )
-        builder = runtime.builder(
-            size=size,
-            rank=rank,
-            interleave=interleave,
-            heads=local_heads,
-            dtype=torch.float16,
-            sliding_window=window,
-            query_capacity=4,
-            a3_adapter=a3_adapter,
-        )
-        inputs = common(lengths, queries, tokens=tokens)
-        inputs.positions = positions
-        inputs.block_table_tensor = torch.tensor([[1, 3, 5], [2, 4, 6], [7, 8, 9]], dtype=torch.int32)
-        flash = builder.build(inputs, 3, tokens, False)
-        if provider == "a3":
-            cache = a3_adapter.allocate_cache(10, device="cpu")
-            backing = cache
-        else:
-            stride = 128 * 576 + 32
-            backing = torch.full((10 * stride + 64,), 17.0, dtype=torch.float16)
-            cache = backing.as_strided((10, 128, 1, 576), (stride, 576, 576, 1), 32)
-        for request, sequence in enumerate(keys):
-            owners = torch.arange(sequence.shape[0]) // interleave % size
-            local = sequence[owners == rank]
-            for index, row in enumerate(local):
-                block = int(inputs.block_table_tensor[request, index // 128])
-                if provider == "a3":
-                    cache[0][block, index % 128, 0].copy_(row[:512])
-                    cache[1][block, index % 128, 0].copy_(row[512:])
-                else:
-                    cache[block, index % 128, 0].copy_(row)
-        impl = runtime.bind(
-            SimpleNamespace(
-                kv_lora_rank=512,
-                qk_rope_head_dim=64,
-                num_kv_heads=1,
-                num_heads=local_heads,
-                use_quant_flashmla=False,
-                use_a3_mla_sink=provider == "a3",
-                dcp_size=size,
-                dcp_rank=rank,
-                dcp_group=SimpleNamespace(unique_name="cpu-dcp"),
-                _v_up_proj_batch_major=lambda latent: latent,
-            )
-        )
-        owned = slice(rank * local_heads, (rank + 1) * local_heads)
-        impl._prepare_dcp_flashmla_window(
-            flash,
-            query[..., :512],
-            query[..., 512:],
-            current_kv[..., :512],
-            current_kv[..., 512:],
-            cache,
-        )
-        snapshot = tuple(component.clone() for component in backing) if provider == "a3" else backing.clone()
-        for request, (sequence, history, count) in enumerate(zip(keys, histories, queries)):
-            for offset in range(count):
-                token = sum(queries[:request]) + offset
-                position = history + offset
-                start = max(0, position - window + 1)
-                local_start = int(
-                    local_lengths(
-                        torch.tensor(start),
-                        dcp_size=size,
-                        dcp_rank=rank,
-                        cp_kv_cache_interleave_size=interleave,
-                    )
-                )
-                first_full = (local_start + 127) // 128 * 128
-                global_history = torch.arange(start, history)
-                owners = global_history // interleave % size
-                local_indices = (
-                    local_lengths(
-                        global_history + 1,
-                        dcp_size=size,
-                        dcp_rank=rank,
-                        cp_kv_cache_interleave_size=interleave,
-                    )
-                    - 1
-                )
-                boundary = sequence[global_history[(owners == rank) & (local_indices < first_full)]]
-                scratch_parts = [boundary]
-                if rank == 0:
-                    scratch_parts.append(sequence[history : position + 1])
-                scratch_expected = torch.cat(scratch_parts)
-                scratch_length = int(flash.current.cache_lens[token])
-                rows = torch.arange(scratch_length)
-                scratch_cache = torch.cat(flash.current.cache, dim=-1) if provider == "a3" else flash.current.cache
-                scratch_actual = scratch_cache[flash.current.block_table[token, rows // 128], rows % 128, 0]
-                torch.testing.assert_close(scratch_actual, scratch_expected)
-                full_expected = sequence[global_history[(owners == rank) & (local_indices >= first_full)]]
-                full_rows = torch.arange(int(flash.cache_lens[token]))
-                history_cache = torch.cat(cache, dim=-1) if provider == "a3" else cache
-                full_actual = history_cache[flash.block_table[token, full_rows // 128], full_rows % 128, 0]
-                torch.testing.assert_close(full_actual, full_expected)
-        attention_query = query
-        history_kwargs = {}
-        current_kwargs = {}
-        if provider == "a3":
-            attention_query = (query[..., :512], query[..., 512:])
-            history_kwargs = {"output_mask": flash.output_mask, "normalize_output": False}
-            current_kwargs = {"output_mask": flash.current.output_mask, "normalize_output": False}
-        else:
-            flash.query.copy_(query)
-        history_partials.append(
-            flash.adapter.attention(
-                attention_query,
-                cache,
-                block_table=flash.block_table,
-                cache_seqlens=flash.cache_lens,
-                cu_seqlens_q=flash.cu,
-                seqused_q=flash.used_q,
-                metadata=flash.schedule,
-                attn_mask=None,
-                **history_kwargs,
-            )
-        )
-        scratch_partials.append(
-            flash.current.adapter.attention(
-                attention_query if provider == "a3" else flash.current.query,
-                flash.current.cache,
-                block_table=flash.current.block_table,
-                cache_seqlens=flash.current.cache_lens,
-                cu_seqlens_q=flash.current.cu,
-                seqused_q=flash.current.used_q,
-                metadata=flash.current.schedule,
-                attn_mask=flash.current.attn_mask,
-                **current_kwargs,
-            )
-        )
-        states.append((builder, inputs, flash, cache, backing, snapshot, impl, owned, provider_op))
-
-    combined_partials = []
-    for (history_output, history_lse), (scratch_output, scratch_lse) in zip(history_partials, scratch_partials):
-        combined = combine_outputs(
-            (
-                [history_output.transpose(0, 1).float()],
-                [history_lse.transpose(0, 1).unsqueeze(-1)],
-            ),
-            512,
-            scatter_dim=1,
-            return_lse=True,
-            local_output=scratch_output.transpose(0, 1),
-            local_lse=scratch_lse.transpose(0, 1).unsqueeze(-1),
-        )
-        combined[..., :512] = combined[..., :512].to(history_output.dtype)
-        combined_partials.append(combined)
-
-    expected = torch.zeros(tokens, size * local_heads, 512, dtype=torch.float64)
-    for request, (sequence, history, count) in enumerate(zip(keys, histories, queries)):
-        request_start = sum(queries[:request])
-        for offset in range(count):
-            token = request_start + offset
-            position = history + offset
-            start = max(0, position - window + 1)
-            visible = sequence[start : position + 1].double()
-            scores = query[token].double() @ visible.T * 0.125
-            expected[token] = scores.softmax(-1) @ visible[:, :512]
-
-    for rank, (builder, inputs, flash, cache, backing, snapshot, impl, owned, provider_op) in enumerate(states):
-
-        def exchange(output, lse, world_size, scatter_dim, group, *, defer_combine, rank=rank, owned=owned, **kwargs):
-            assert (world_size, scatter_dim, group, defer_combine) == (size, 1, "cpu-dcp", True)
-            expected_partial = combined_partials[rank]
-            torch.testing.assert_close(output, expected_partial[..., :512].to(output.dtype))
-            torch.testing.assert_close(lse, expected_partial[..., 512:])
-            return (
-                [partial[:, owned, :512].to(output.dtype) for partial in combined_partials],
-                [partial[:, owned, 512:] for partial in combined_partials],
-            )
-
-        monkeypatch.setattr(torch.ops.vllm, "dcp_a2a_fused", exchange, raising=False)
-
-        def combine(
-            recv,
-            head_dim,
-            *,
-            scatter_dim,
-            return_lse=False,
-            local_output=None,
-            local_lse=None,
-            rank=rank,
-            **kwargs,
-        ):
-            if return_lse:
-                history_output, history_lse = history_partials[rank]
-                scratch_output, scratch_lse = scratch_partials[rank]
-                assert recv.shape == (1, tokens, size * local_heads, 513)
-                assert recv.dtype == torch.float32 and recv.is_contiguous()
-                torch.testing.assert_close(recv[0, ..., :512], history_output.transpose(0, 1).float())
-                torch.testing.assert_close(recv[0, ..., 512:], history_lse.transpose(0, 1).unsqueeze(-1))
-                torch.testing.assert_close(local_output, scratch_output.transpose(0, 1))
-                torch.testing.assert_close(local_lse, scratch_lse.transpose(0, 1).unsqueeze(-1))
-            else:
-                assert local_output is None and local_lse is None
-            return combine_outputs(
-                recv,
-                head_dim,
-                scatter_dim=scatter_dim,
-                return_lse=return_lse,
-                local_output=local_output,
-                local_lse=local_lse,
-                **kwargs,
-            )
-
-        runtime.scope["fused_dcp_lse_combine"] = combine
-        preprocessed = SimpleNamespace(
-            ql_nope=query[..., :512],
-            q_pe=query[..., 512:],
-            dequant_scale_q_nope=None,
-            current_k_nope=current_kv[..., :512],
-            current_k_pe=current_kv[..., 512:],
-        )
-        runtime.events.clear()
-        result = runtime.forward(impl, preprocessed, cache, SimpleNamespace(external_flashmla=flash, decode=None))
-        torch.testing.assert_close(result[:tokens].double(), expected[:, owned], atol=8e-4, rtol=0.02)
-        if provider == "a3":
-            for component, original in zip(backing, snapshot):
-                torch.testing.assert_close(component, original, rtol=0, atol=0, equal_nan=True)
-            assert provider_op.call_count == 4
-        else:
-            assert torch.equal(backing, snapshot)
-            assert runtime.attention_op.call_count >= 2
-        assert flash.current.adapter.config.mask_mode == 4
-        assert flash.adapter.config.mask_mode == 0
-        events = runtime.events
-        pack = events.index(("history_pack", "main"))
-        wait = events.index(("wait", "main", "attn"))
-        current = events.index(("current", "attn"))
-        assert current < pack < wait
-
-
-@pytest.mark.parametrize("provider", ["a5", "a3"])
-def test_windowed_dcp_replay_refreshes_lengths_without_host_reads(runtime, monkeypatch, provider):
-    a3_adapter = None
-    if provider == "a3":
-        a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
-        monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
-
-        def metadata(*args, **kwargs):
-            return torch.cat((args[6], kwargs["cu_seqlens_q"])).to(torch.uint8)
-
-        a3_adapter = a3.A3MLAAdapter(
-            a3.A3MLAConfig(8, 0.125, mask_mode=4, sliding_window=1024, dtype=torch.float16), None, metadata
-        )
-    builder = runtime.builder(
-        size=8, rank=3, interleave=4, heads=8, sliding_window=1024, query_capacity=4, a3_adapter=a3_adapter
-    )
-    inputs = common([1034], [4], tokens=8)
-    inputs.positions = torch.arange(1030, 1034)
-    flash = builder.build(inputs, 1, 4, False, retain_for_graph=True)
-    pointers = addresses(flash)
-    assert flash.cache_lens.shape[0] == 8
-    assert flash.current.cache_lens.shape[0] == 8
-    assert flash.token_live.tolist() == [True] * 4 + [False] * 4
-    assert not flash.token_live[4:].any() and not flash.cache_lens[4:].any()
-    assert not flash.current.cache_lens[4:].any()
-
-    replay_inputs = common([1032], [2], tokens=8)
-    replay_inputs.positions = torch.arange(1030, 1032)
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("window metadata refresh must stay on device")
-
-    with monkeypatch.context() as patch:
-        for method in ("item", "tolist", "cpu", "numpy", "__bool__"):
-            patch.setattr(torch.Tensor, method, forbidden)
-        replay = builder.build(replay_inputs, 1, 2, False)
-    assert replay is flash and addresses(replay) == pointers
-    assert replay.token_live.tolist() == [True, True] + [False] * 6
-    assert replay.used_q.tolist() == [1, 1] + [0] * 6
-    assert replay.current.used_q.tolist() == replay.used_q.tolist()
-    assert replay.slots.tolist() == [-1] * 8
-    if provider == "a3":
-        assert replay.output_mask.tolist() == (replay.cache_lens <= 0).tolist()
-        assert replay.current.output_mask.tolist() == (replay.current.cache_lens <= 0).tolist()
-
-    with builder.limit_query_positions(torch.tensor([1030]), 1031):
-        clipped = builder.build(inputs, 1, 4, False)
-    assert clipped.token_live.tolist() == [True] + [False] * 7
-    assert clipped.current.cache_lens[1:].sum() == 0
-    recovered = builder.build(inputs, 1, 4, False)
-    assert recovered.token_live.tolist() == [True] * 4 + [False] * 4

@@ -1,5 +1,5 @@
 pr: 24943
 entries:
   - category: performance
-    text: Kimi K3.1 DFlash2 inference now supports decode context parallelism for both the target and sliding-window draft on A3 MLA and FlashMLA, including MooncakeConnectorV2 decode consumers, while avoiding unnecessary CPU synchronization and redundant draft metadata construction before FULL-graph replay. Sliding-window drafts preserve exact global-window attention across DCP ranks and overlap history packing with current attention, following the DSpark execution pattern. PCP draft combinations remain unsupported.
+    text: Kimi K3.1 DFlash2 can avoid a CPU sequence-length synchronization when the target uses decode context parallelism and the sliding-window draft runs with draft DCP set to 1. Supported configurations include MooncakeConnectorV2 decode consumers.
     model: Kimi-K3.1

@@ -18,10 +18,6 @@ from typing import Any
 import torch
 from packaging.version import Version
 
-from vllm_ascend.logger import init_logger_ascend
-
-logger = init_logger_ascend(__name__)
-
 ROPE_DIM = 64
 LATENT_DIM = 512
 QK_DIM = ROPE_DIM + LATENT_DIM
@@ -46,7 +42,9 @@ def get_a3_mla_ops():
             return None
         raise
     except ImportError as exc:
-        logger.warning_once(
+        from vllm_ascend.logger import init_logger_ascend
+
+        init_logger_ascend(__name__).warning_once(
             "flash-attn-npu is installed but its native module failed to "
             "import (%s); falling back to the default MLA attention path. "
             "Rebuild flash-attn-npu against the installed torch-npu to "
@@ -106,7 +104,7 @@ def supports_a3_mla(
     if spec is None:
         return False
     if spec.method == "dflash":
-        if not dflash_draft_window or not supports_a3_mla_window():
+        if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
             return False
     elif spec.method != "dspark":
         return False

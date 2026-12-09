@@ -476,13 +476,6 @@ class FlashMLACurrent:
     slots: torch.Tensor
     attn_mask: torch.Tensor | None
     output_mask: torch.Tensor | None = None
-    cache_lens: torch.Tensor | None = None
-    cu: torch.Tensor | None = None
-    used_q: torch.Tensor | None = None
-    current_sources: torch.Tensor | None = None
-    boundary_slots: torch.Tensor | None = None
-    boundary_sources: torch.Tensor | None = None
-    trash_slot: int = 0
 
     @classmethod
     def allocate_split(cls, adapter, tokens, rows, columns, device):
@@ -558,34 +551,12 @@ class FlashMLAMetadataBuilder:
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
         self.current_adapter = adapter
         self.adapters = {True: adapter}
-        self.sliding_window = getattr(impl, "sliding_window", None)
-        self.max_query_len = max_query_len
         self._split_window_queries = (
             isinstance(adapter, A3MLAAdapter) and adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE
         )
-        self._split_dcp_window = False
         if adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE:
             if self.dcp_size > 1:
-                # A BAND kernel cannot express global positions in a rank-sharded
-                # page. Full local pages use mask 0; the boundary page and current
-                # prefix are compacted per query and retain exact BAND semantics.
-                pcp_size = impl.pcp_group.world_size
-                query_gather_size = max(1, self.dcp_size // pcp_size)
-                history_adapter = replace(
-                    adapter,
-                    config=replace(
-                        adapter.config,
-                        num_heads=impl.num_heads * query_gather_size,
-                        mask_mode=FLASHMLA_NON_CAUSAL_MASK_MODE,
-                        sliding_window=None,
-                    ),
-                )
-                self.current_adapter = replace(
-                    adapter, config=replace(adapter.config, num_heads=history_adapter.config.num_heads)
-                )
-                self.adapters[False] = history_adapter
-                self.adapters[True] = history_adapter
-                self._split_dcp_window = True
+                raise ValueError("FlashMLA BAND requires the full unsharded KV sequence")
         else:
             # Match DCPImplMixin's query gather. PCP ranks replicate Q heads even
             # when DSpark exposes a PCP=1 config for its global query batch.
@@ -657,57 +628,6 @@ class FlashMLAMetadataBuilder:
         else:
             batch.schedule.copy_(schedule)
 
-    def _dcp_window_capacities(self, table_columns: int) -> tuple[int, int, int]:
-        assert self.sliding_window is not None
-        if not isinstance(self.max_query_len, int) or isinstance(self.max_query_len, bool) or self.max_query_len < 1:
-            raise ValueError("DCP FlashMLA sliding windows require a positive per-request query capacity")
-        virtual_block = self.dcp_size * self.cp_interleave
-        cycles, remainder = divmod(self.sliding_window, virtual_block)
-        local_bound = cycles * self.cp_interleave + min(remainder, self.cp_interleave)
-        history_columns = min(table_columns, max(1, ceil(local_bound / FLASHMLA_BLOCK_SIZE)))
-        boundary_capacity = min(self.sliding_window, FLASHMLA_BLOCK_SIZE - 1)
-        scratch_columns = ceil((boundary_capacity + self.max_query_len) / FLASHMLA_BLOCK_SIZE)
-        return history_columns, boundary_capacity, scratch_columns
-
-    def _allocate_dcp_window_current(self, tokens: int, boundary_capacity: int, columns: int) -> FlashMLACurrent:
-        assert self.max_query_len is not None
-        ints = {"dtype": torch.int32, "device": self.device}
-        cu = torch.arange(tokens + 1, **ints)
-        used = torch.zeros(tokens, **ints)
-        lengths = torch.zeros(tokens, **ints)
-        adapter, schedule = self._allocate_schedule(self.current_adapter, tokens, columns, lengths, cu, used)
-        pages = torch.arange(tokens, **ints)[:, None] * columns + torch.arange(columns, **ints)
-        trash_slot = tokens * columns * FLASHMLA_BLOCK_SIZE
-        a3 = isinstance(adapter, A3MLAAdapter)
-        cache = (
-            adapter.allocate_cache(tokens * columns + 1, device=self.device)
-            if a3
-            else torch.empty(
-                (tokens * columns + 1, FLASHMLA_BLOCK_SIZE, 1, FLASHMLA_QK_DIM),
-                dtype=self.dtype,
-                device=self.device,
-            )
-        )
-        return FlashMLACurrent(
-            adapter=adapter,
-            query=None
-            if a3
-            else torch.empty((tokens, adapter.config.num_heads, FLASHMLA_QK_DIM), dtype=self.dtype, device=self.device),
-            schedule=schedule,
-            cache=cache,
-            block_table=pages,
-            slots=torch.full((tokens, self.max_query_len), trash_slot, dtype=torch.int64, device=self.device),
-            attn_mask=self.attn_mask,
-            cache_lens=lengths,
-            cu=cu,
-            used_q=used,
-            current_sources=torch.zeros((tokens, self.max_query_len), dtype=torch.int64, device=self.device),
-            boundary_slots=torch.full((tokens, boundary_capacity), trash_slot, dtype=torch.int64, device=self.device),
-            boundary_sources=torch.zeros((tokens, boundary_capacity), dtype=torch.int64, device=self.device),
-            trash_slot=trash_slot,
-            output_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if a3 else None,
-        )
-
     def _allocate(self, tokens: int, rows: int, columns: int, causal: bool) -> FlashMLADecode:
         ints = {"dtype": torch.int32, "device": self.device}
         cu = torch.zeros(rows + 1, **ints)
@@ -719,7 +639,7 @@ class FlashMLAMetadataBuilder:
         rope_shape = (tokens, 1, 1, FLASHMLA_QK_DIM - FLASHMLA_V_DIM)
         split_current = self.dcp_size > 1 and causal and self.use_spec_decode
         a3 = isinstance(adapter, A3MLAAdapter)
-        use_boundaries = self._split_dcp_window or not (a3 and split_current)
+        use_boundaries = not (a3 and split_current)
         flash = FlashMLADecode(
             adapter=adapter,
             query=torch.empty((tokens, adapter.config.num_heads, FLASHMLA_QK_DIM), dtype=self.dtype, device=self.device)
@@ -739,12 +659,6 @@ class FlashMLAMetadataBuilder:
             sin=torch.empty(rope_shape, dtype=self.rope_dtype, device=self.device) if self.use_rope else None,
             output_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if a3 else None,
         )
-        if self._split_dcp_window:
-            _, boundary_capacity, scratch_columns = self._dcp_window_capacities(columns)
-            flash.cu.copy_(torch.arange(tokens + 1, device=self.device, dtype=torch.int32))
-            flash.live_boundaries = None
-            flash.current = self._allocate_dcp_window_current(tokens, boundary_capacity, scratch_columns)
-            return flash
         if self.dcp_size > 1 and causal and self.use_spec_decode:
             # As in split DCP attention, each rank retains every current row.
             # Only persistent history writes use the runner's rank-owned slots.
@@ -779,109 +693,6 @@ class FlashMLAMetadataBuilder:
             )
         return flash
 
-    def _refresh_dcp_window(self, flash, common, num_decodes, num_decode_tokens, tokens):
-        """Split global windows into full local pages and compacted boundaries."""
-        assert self.sliding_window is not None and self.max_query_len is not None
-        current = flash.current
-        assert current is not None
-        assert current.cache_lens is not None and current.cu is not None and current.used_q is not None
-        assert current.current_sources is not None
-        assert current.boundary_slots is not None and current.boundary_sources is not None
-        device = self.device
-        indices = torch.arange(tokens, device=device, dtype=torch.int32)
-        query_starts = common.query_start_loc[: num_decodes + 1].clamp_max(num_decode_tokens)
-        requests = torch.searchsorted(query_starts[1:], indices, right=True).clamp_max(num_decodes - 1)
-        offsets = indices - query_starts[requests]
-        used_q = query_starts[1:] - query_starts[:-1]
-        if self._query_position_limit is not None:
-            first_positions, limit = self._query_position_limit
-            available = (limit - first_positions[:num_decodes]).clamp_min(0)
-            used_q = torch.minimum(used_q, available)
-        used_q = used_q.masked_fill(common.seq_lens[:num_decodes] <= 0, 0)
-        live = (indices < num_decode_tokens) & (offsets < used_q[requests])
-        flash.token_live.copy_(live)
-        flash.used_q.copy_(live)
-        current.used_q.copy_(live)
-
-        flash.positions.zero_()
-        positions = common.positions[:num_decode_tokens]
-        flash.positions[: positions.numel()].copy_(positions)
-        history_ends = (common.seq_lens[:num_decodes] - used_q).clamp_min(0)[requests]
-        query_positions = flash.positions.to(torch.int32)
-        window_starts = (query_positions - self.sliding_window + 1).clamp_min(0)
-        local_starts = get_dcp_local_seq_lens(
-            window_starts,
-            dcp_size=self.dcp_size,
-            dcp_rank=self.dcp_rank_tensor,
-            cp_kv_cache_interleave_size=self.cp_interleave,
-        )
-        local_ends = get_dcp_local_seq_lens(
-            history_ends,
-            dcp_size=self.dcp_size,
-            dcp_rank=self.dcp_rank_tensor,
-            cp_kv_cache_interleave_size=self.cp_interleave,
-        )
-        first_full_blocks = (local_starts + FLASHMLA_BLOCK_SIZE - 1) // FLASHMLA_BLOCK_SIZE
-        full_starts = first_full_blocks * FLASHMLA_BLOCK_SIZE
-        full_lengths = (local_ends - full_starts).clamp_min(0).masked_fill(~live, 0)
-        boundary_lengths = (torch.minimum(local_ends, full_starts) - local_starts).clamp_min(0)
-        boundary_lengths = boundary_lengths.masked_fill(~live, 0)
-        flash.cache_lens.copy_(full_lengths)
-        prefix_lengths = offsets + 1 if self.dcp_rank == 0 else torch.zeros_like(offsets)
-        current.cache_lens.copy_((boundary_lengths + prefix_lengths).masked_fill(~live, 0))
-
-        source_table = common.block_table_tensor
-        table_columns = source_table.shape[1]
-        history_columns = torch.arange(flash.block_table.shape[1], device=device, dtype=torch.int32)
-        history_blocks = first_full_blocks[:, None] + history_columns
-        flat_blocks = (requests[:, None] * table_columns + history_blocks.clamp_max(table_columns - 1)).flatten()
-        flash.block_table.copy_(source_table.reshape(-1).index_select(0, flat_blocks.long()).view_as(flash.block_table))
-        flash.block_table.masked_fill_(full_lengths[:, None] <= 0, 0)
-
-        scratch_stride = current.block_table.shape[1] * FLASHMLA_BLOCK_SIZE
-        row_starts = torch.arange(tokens, device=device, dtype=torch.int64) * scratch_stride
-        prefix = torch.arange(self.max_query_len, device=device, dtype=torch.int32)
-        prefix_valid = (prefix.view(1, -1) < prefix_lengths[:, None]) & live[:, None]
-        current.slots.copy_(row_starts[:, None] + boundary_lengths[:, None] + prefix)
-        current.slots.masked_fill_(~prefix_valid, current.trash_slot)
-        current.current_sources.copy_(query_starts[requests, None] + prefix)
-        current.current_sources.masked_fill_(~prefix_valid, 0)
-
-        boundary_columns = torch.arange(current.boundary_slots.shape[1], device=device, dtype=torch.int32)
-        local_indices = local_starts[:, None] + boundary_columns
-        boundary_valid = (boundary_columns.view(1, -1) < boundary_lengths[:, None]) & live[:, None]
-        boundary_blocks = local_indices // FLASHMLA_BLOCK_SIZE
-        flat_blocks = (requests[:, None] * table_columns + boundary_blocks.clamp_max(table_columns - 1)).flatten()
-        physical_blocks = source_table.reshape(-1).index_select(0, flat_blocks.long()).view_as(local_indices)
-        current.boundary_sources.copy_(
-            physical_blocks.to(torch.int64) * FLASHMLA_BLOCK_SIZE + local_indices % FLASHMLA_BLOCK_SIZE
-        )
-        current.boundary_sources.masked_fill_(~boundary_valid, 0)
-        current.boundary_slots.copy_(row_starts[:, None] + boundary_columns)
-        current.boundary_slots.masked_fill_(~boundary_valid, current.trash_slot)
-
-        flash.slots.fill_(-1)
-        slots = common.slot_mapping[:num_decode_tokens]
-        flash.slots[: slots.numel()].copy_(slots)
-        flash.slots.masked_fill_(~live, -1)
-        if self.use_rope:
-            assert flash.cos is not None and flash.sin is not None
-            cos, sin = get_cos_and_sin_mla(flash.positions)
-            flash.cos.copy_(cos)
-            flash.sin.copy_(sin)
-        if flash.output_mask is not None:
-            torch.le(flash.cache_lens, 0, out=flash.output_mask)
-        if current.output_mask is not None:
-            torch.le(current.cache_lens, 0, out=current.output_mask)
-        self._refresh_schedule(flash, flash.cache_lens, flash.cu, flash.used_q)
-        schedule = current.adapter.build_metadata(
-            current.cache_lens, current.cu, current.used_q, **self._metadata_bounds(current=True)
-        )
-        if current.schedule is None:
-            current.schedule = schedule
-        else:
-            current.schedule.copy_(schedule)
-
     def build(
         self, common, num_decodes: int, num_decode_tokens: int, has_prefill: bool, *, retain_for_graph: bool = False
     ) -> FlashMLADecode:
@@ -911,11 +722,6 @@ class FlashMLAMetadataBuilder:
         stride = 2 if self._split_window_queries else 1
         rows = (rows - 1) * stride + 1
         columns = common.block_table_tensor.shape[1]
-        if self._split_dcp_window:
-            if not common.causal:
-                raise ValueError("DCP FlashMLA sliding-window drafts require causal attention")
-            rows = tokens
-            columns, _, _ = self._dcp_window_capacities(columns)
         key = tokens, rows, columns, common.causal
         if has_prefill and retain_for_graph:
             raise ValueError("FlashMLA graph buffers require a decode-only batch")
@@ -929,9 +735,6 @@ class FlashMLAMetadataBuilder:
             flash = self._allocate(tokens, rows, columns, common.causal)
 
         def refresh():
-            if self._split_dcp_window:
-                self._refresh_dcp_window(flash, common, num_decodes, num_decode_tokens, tokens)
-                return
             flash.cu.fill_(tokens)
             real_rows = slice(0, num_decodes * stride, stride)
             query_starts = flash.cu[::stride][: num_decodes + 1]

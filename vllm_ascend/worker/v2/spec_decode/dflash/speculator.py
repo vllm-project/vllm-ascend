@@ -351,19 +351,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 if not draft_causal[layer_name]:
                     raise ValueError(f"Windowed MLA draft layers must be causal (layer {layer_name}).")
                 if isinstance(impl, AscendMlaDCPImpl):
-                    if getattr(impl, "use_pcp", False):
-                        raise ValueError(
-                            f"Windowed MLA draft layer {layer_name} cannot use this attention backend "
-                            "with decode context parallelism."
-                        )
-                    if impl.use_flashmla or getattr(impl, "use_a3_mla_sink", False):
-                        windowed_flashmla_layers.add(layer_name)
-                    else:
-                        raise ValueError(
-                            f"Windowed MLA draft layer {layer_name} with decode context parallelism "
-                            "requires FlashMLA or A3 MLA."
-                        )
-                    continue
+                    raise ValueError(f"Windowed MLA draft layer {layer_name} cannot use decode context parallelism.")
                 if impl.use_flashmla or getattr(impl, "use_a3_mla_sink", False):
                     windowed_flashmla_layers.add(layer_name)
                 else:

@@ -1297,20 +1297,15 @@ class AscendMLAImpl(MLAAttentionImpl):
         if self.fa_quant_layer or self.dtype not in (torch.bfloat16, torch.float16):
             return False
         dcp_size = config.parallel_config.decode_context_parallel_size
+        if self.sliding_window is not None:
+            # Only DFlash supplies the valid per-request Q prefix for BAND.
+            # DCP's history pass uses a different, non-causal mask.
+            return dflash_draft_window and self.sliding_window > 0 and dcp_size == 1 and get_flashmla_ops() is not None
         # Replicated DSpark queries keep PCP=1 in their config, but reuse the
         # physical PCP group. Its ranks carry the same Q heads, so history
         # gathers only distinct TP heads, as _dcp_all_gather_fragments does.
         pcp_size = get_pcp_group().world_size if dcp_size > 1 else 1
         query_gather_size = max(1, dcp_size // pcp_size)
-        if self.sliding_window is not None:
-            # DCP compacts each query's boundary page and current prefix for
-            # BAND, while complete local history pages use the gathered-Q mask-0 path.
-            return (
-                dflash_draft_window
-                and self.sliding_window > 0
-                and self.num_heads * query_gather_size in MLA_FLASH_SUPPORTED_Q_HEADS
-                and get_flashmla_ops() is not None
-            )
         return self.num_heads * query_gather_size in MLA_FLASH_SUPPORTED_Q_HEADS and get_flashmla_ops() is not None
 
     def _v_up_proj(self, x):
