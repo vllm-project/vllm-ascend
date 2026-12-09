@@ -304,6 +304,8 @@ Text requests do not require `--limit-mm-per-prompt`, but omitting this flag doe
 
 Deploying the BF16 model on Ascend A2 servers requires at least two nodes. Multi-node deployment on A3 servers without prefill–decode disaggregation is not recommended. Update `WEIGHT_PATH`, `DSPARK_WEIGHT_PATH`, and `LOG_PATH` as described in Section 3.1.
 
+Both examples use a 1024 MiB HCCL buffer as a starting point for expert parallelism and non-hybrid KV cache allocation for the 133,000-token context. See [Section 9.2.2](#922-workload-specific-tuning) for buffer tuning.
+
 Before running either node's deployment command, define the following variables in its container shell. Use the same `NODE0_IP` and `NODE1_IP` values on both nodes, set to their reachable communication IPs. Set `NETWORK_INTERFACE` to the current node's communication NIC name (for example, `eth0`); HCCL and Gloo use it directly. The commands below derive `local_ip` and `node0_ip` from these variables.
 
 ```bash
@@ -323,6 +325,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -334,6 +337,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --served-model-name minimax-m3 \
       --trust-remote-code \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -360,6 +364,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -372,6 +377,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --trust-remote-code \
       --headless \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -400,6 +406,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -412,6 +419,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --trust-remote-code \
       --quantization ascend \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -438,6 +446,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -451,6 +460,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --quantization ascend \
       --headless \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
