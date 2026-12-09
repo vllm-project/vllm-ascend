@@ -28,6 +28,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
     get_backend_class,
+    require_standalone_pool,
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import base as backend_base
@@ -82,6 +83,21 @@ class _FakeTextFile:
 
     def __iter__(self):
         return iter(self._lines)
+
+
+class TestStandalonePoolGuard(unittest.TestCase):
+    def test_requires_explicit_true_for_memcache_and_mooncake(self):
+        for backend in ("memcache", "mooncake"):
+            for options in ({}, {"standalone": False}, {"standalone": 1}, {"standalone": "true"}):
+                with (
+                    self.subTest(backend=backend, options=options),
+                    self.assertRaisesRegex(AssertionError, "standalone=true"),
+                ):
+                    require_standalone_pool(backend, options)
+            require_standalone_pool(backend, {"standalone": True})
+
+    def test_unrelated_backends_do_not_require_standalone(self):
+        require_standalone_pool("yuanrong", {})
 
 
 # =========================================================================

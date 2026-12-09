@@ -39,6 +39,15 @@ def get_backend_class(backend_name: str) -> type[Any] | None:
     return _load_backend_class(backend_name.strip().lower())
 
 
+def require_standalone_pool(backend_name: str, extra_config: Mapping[str, Any]) -> None:
+    """Require an explicit standalone declaration for external KV pools."""
+    if backend_name in {"memcache", "mooncake"} and extra_config.get("standalone") is not True:
+        raise AssertionError(
+            f"{backend_name} KV pooling requires kv_connector_extra_config.standalone=true. "
+            "Start the external pool process before vLLM."
+        )
+
+
 def resolve_backend(extra_config: Mapping[str, Any]) -> tuple[str, type[Any] | None]:
     """Resolve the configured name and class, preserving strict whitespace validation."""
     backend_name = str(extra_config.get("backend", "mooncake")).lower()
