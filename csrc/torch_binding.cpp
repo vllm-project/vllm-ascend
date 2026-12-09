@@ -1365,7 +1365,6 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
     constexpr int64_t candidate_block_size = 8;
     const c10::optional<at::Tensor> no_candidate_input = c10::nullopt;
     at::Tensor candidate_topk_index_out = at::empty({0}, query.options().dtype(at::kInt));
-    at::Tensor candidate_block_length_out = at::empty({0}, query.options().dtype(at::kInt));
     char *query_layout_ptr = query_layout_str.data();
     char *key_layout_ptr = key_layout_str.data();
     int64_t key_stride0 = key.stride(0);
@@ -1376,7 +1375,7 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
         metadata, no_candidate_input, no_candidate_input, causal_seqlens_kv_global, topk, quant_mode,
         max_seqlen_q, query_layout_ptr, key_layout_ptr, mask_mode, cmp_ratio, return_value, candidate_mode,
         candidate_topk_blocks, candidate_block_size, key_stride0, key_scale_stride0, enable_dcp, cp_world, cp_rank,
-        cp_interleave, sparse_indices_out, sparse_values_out, candidate_topk_index_out, candidate_block_length_out);
+        cp_interleave, sparse_indices_out, sparse_values_out, candidate_topk_index_out);
 
     return {sparse_indices_out, sparse_values_out};
 }

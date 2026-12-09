@@ -61,7 +61,6 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
     at::Tensor values = at::full({query.size(0), 1, topk}, -std::numeric_limits<float>::infinity(),
                                query.options().dtype(isInt8 ? at::kFloat : at::kBFloat16));
     at::Tensor candidateTopkIndexOut = at::empty({0}, query.options().dtype(at::kInt));
-    at::Tensor candidateBlockLengthOut = at::empty({0}, query.options().dtype(at::kInt));
     if (query.device().is_meta()) return {indices, values};
     char layoutQ[] = "TND";
     char layoutK[] = "PA_BBND";
@@ -84,7 +83,7 @@ std::tuple<at::Tensor, at::Tensor> QuantLightningIndexerLocalCandidates(
               metadata, none, none, none, topk, quantMode, dynamicMaxSeqLen, layoutQ, layoutK, maskMode, cmpRatio,
               QLI_LOCAL_CANDIDATES_MODE, candidateMode, candidateTopkBlocks, candidateBlockSize,
               keyStride0, keyScaleStride0, enableDcp, cpWorld, cpRank, cpInterleave, indices, values,
-              candidateTopkIndexOut, candidateBlockLengthOut);
+              candidateTopkIndexOut);
     return {indices, values};
 }
 
@@ -210,24 +209,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexer
 
     int64_t keyHeadNum = (keyLayoutStr == "TND") ? key.size(DIM_1) : key.size(DIM_2);
     at::Tensor candidateTopkIndexOut;
-    at::Tensor candidateBlockLengthOut;
+    // Keep the existing Torch return signature for QSLI callers.
+    const at::Tensor candidateBlockLengthOut = at::empty({0}, query.options().dtype(at::kInt));
     if (candidateMode == 1) {
         at::SmallVector<int64_t, SIZE> candSize;
-        at::SmallVector<int64_t, SIZE> candLenSize;
         if (queryLayoutStr == "BSND") {
             candSize = {query.size(DIM_0), query.size(DIM_1), keyHeadNum, candidateTopkBlocks};
-            candLenSize = {query.size(DIM_0) * query.size(DIM_1), keyHeadNum};
         } else {
             candSize = {query.size(DIM_0), keyHeadNum, candidateTopkBlocks};
-            candLenSize = {query.size(DIM_0), keyHeadNum};
         }
         candidateTopkIndexOut = at::empty(candSize, query.options().dtype(at::kInt));
-        // 每行有效候选块数（DSL candidate_length 语义）。用 zeros 保证 kernel 未覆盖的行（如
-        // coreZeroEnable==0 全空闲）为 0 而不是未初始化值；仅 source 模式分配，代价 ~T1*N2*4B 一次 memset。
-        candidateBlockLengthOut = at::zeros(candLenSize, query.options().dtype(at::kInt));
     } else {
         candidateTopkIndexOut = at::empty({0}, query.options().dtype(at::kInt));
-        candidateBlockLengthOut = at::empty({0}, query.options().dtype(at::kInt));
     }
 
     char *queryLayoutPtr = const_cast<char *>(queryLayoutStr.c_str());
@@ -249,8 +242,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexer
               metadata, candidateTopkIndexIn, candidateBlockLength, causalSeqlensKvGlobal, topk, quantMode,
               maxSeqlenQ, queryLayoutPtr, keyLayoutPtr, maskMode, cmpRatio, returnValue, candidateMode,
               candidateTopkBlocks, candidateBlockSize, keyStride0, keyScaleStride0, enableDcp, cpWorld, cpRank,
-              cpKvCacheInterleaveSize, sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut,
-              candidateBlockLengthOut);
+              cpKvCacheInterleaveSize, sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut);
 
     return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
         sparseIndicesOut, sparseValuesOut, candidateTopkIndexOut, candidateBlockLengthOut);

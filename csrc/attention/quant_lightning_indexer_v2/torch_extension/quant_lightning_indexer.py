@@ -490,20 +490,7 @@ def quant_lightning_indexer(
     )
 
 
-# =============================================================================================
-# 新接口规范适配层 (2026-09-09): py 分发封装, 按新芯片接口规范收参, 内部映射到已注册的
-# quant_lightning_indexer_candidate (分别固定 candidate_mode=1/2); 不改 csrc / 算子校验 / 数据类型。
-# 调用侧按芯片选择接口 (本后端走本适配层, 新芯片走其自带实现)。
-#
-# 与内部接口的映射约定:
-#   q_descale / k_descale     <-> query_dequant_scale / key_dequant_scale (仅改名)
-#   candidate_block_indices   <-> candidate_topk_index (仅改名; 块级索引, 相对块号)
-#   seqused_q (新名, 每 batch key 有效长度, 即内部 seqused_k)  <-> seqused_k
-#   candidate_block_length    mode=1 输出: py 按行级有效长度公式生成 (mask 规则与 key 长度取小);
-#                             mode=2 输入: 本后端忽略 (算子内部已按 mask 规则与 key 长度取小截断, 语义冗余)
-#   candidate_topk_blocks=-1  (规范默认, "无 candidate 机制") 在 source/consumer 场景下无意义, 取 2048
-#   layout 参数消失           q 恒 3 维 (T1, N1, D): 有 cu_seqlens_q 视为 TND 变长拼接, 否则 B=1 BSND
-# =============================================================================================
+# Candidate generation uses CANN QLI. Candidate consumption uses the local QSLI implementation.
 
 
 def _qli_newapi_check(cond, msg):
@@ -517,8 +504,22 @@ def _qli_newapi_layout(cu_seqlens_q):
 
 
 def _qli_newapi_build_metadata(
-    q, k, layout_q, layout_k, cu_seqlens_q, seqused_k, cmp_residual_k, topk, quant_mode, mask_mode, cmp_ratio
+    q,
+    k,
+    layout_q,
+    layout_k,
+    cu_seqlens_q,
+    seqused_k,
+    cmp_residual_k,
+    topk,
+    quant_mode,
+    mask_mode,
+    cmp_ratio,
+    candidate_topk_blocks,
+    candidate_block_size,
 ):
+    from cann_ops_transformer.ops import quant_lightning_indexer_metadata as cann_qli_metadata
+
     # 本后端主算子 metadata 必传; 新规范调用方不传时按 shape 自动推导。
     # 注: max_seqlen_q/k 需要标量, 此处 .item() 触发一次主机同步 (调用方可自行预生成 metadata 传入绕过)。
     num_heads_q = int(q.shape[1])  # N1 (q 恒 3 维)
@@ -531,13 +532,13 @@ def _qli_newapi_build_metadata(
         batch_size = 1
         max_seqlen_q = int(q.shape[0])
     max_seqlen_k = int(seqused_k.max().item())
-    return quant_lightning_indexer_metadata(
+    return cann_qli_metadata(
         num_heads_q,
         num_heads_k,
         head_dim,
         topk,
         quant_mode,
-        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_q=None if cu_seqlens_q is None else cu_seqlens_q.clone(),
         cu_seqlens_k=None,
         seqused_q=None,
         seqused_k=seqused_k,
@@ -549,6 +550,8 @@ def _qli_newapi_build_metadata(
         layout_k=layout_k,
         mask_mode=mask_mode,
         cmp_ratio=cmp_ratio,
+        candidate_topk_blocks=candidate_topk_blocks,
+        candidate_block_size=candidate_block_size,
     )
 
 
@@ -685,7 +688,7 @@ def quant_lightning_indexer_candidate_source(
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
 ):
-    """新规范接口1 (source, 内部 candidate_mode=1): 输出候选块索引, 照常输出 sparse topk。
+    """新规范接口1 (source, CANN QLI): 输出候选块索引, 照常输出 sparse topk。
 
     q: (T1, N1, D); k: PA 物理池 (block_num, block_size, N2, D), 经 block_table 寻址;
     seqused_q: (B,) 每 batch key 有效长度 (按新规范注释, 语义为 key 截断, 即内部 seqused_k);
@@ -694,6 +697,8 @@ def quant_lightning_indexer_candidate_source(
     本后端限制: block_table 必传 (key 仅支持 PA_BBND 分页布局); return_value=True 不支持
     (内部入口恒 False); candidate_topk_blocks / candidate_block_size 传 -1 (默认) 时取 2048 / 8。
     """
+    from cann_ops_transformer.ops import quant_lightning_indexer as cann_qli
+
     _qli_newapi_check(
         block_table is not None, "block_table is required on this backend (key only supports PA_BBND paged layout)."
     )
@@ -718,38 +723,48 @@ def quant_lightning_indexer_candidate_source(
         q_in, w_in, q_descale_in = q.unsqueeze(0), w.unsqueeze(0), q_descale.unsqueeze(0)
     if metadata is None:  # 本后端主算子 metadata 必传, 自动推导
         metadata = _qli_newapi_build_metadata(
-            q, k, layout_q, "PA_BBND", cu_seqlens_q, seqused_q, cmp_residual_k, topk, quant_mode, mask_mode, cmp_ratio
+            q,
+            k,
+            layout_q,
+            "PA_BBND",
+            cu_seqlens_q,
+            seqused_q,
+            cmp_residual_k,
+            topk,
+            quant_mode,
+            mask_mode,
+            cmp_ratio,
+            topk_blocks,
+            block_size,
         )
-    idx, vals, cand, block_length = quant_lightning_indexer_candidate(
+    idx, vals, cand, block_length = cann_qli(
         q_in,
         k,
         w_in,
         q_descale_in,
         k_descale,
-        topk,
-        quant_mode,
-        candidate_topk_index=None,
+        topk=topk,
+        quant_mode=quant_mode,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=None,
         seqused_q=None,
         seqused_k=seqused_q,
         cmp_residual_k=cmp_residual_k,
         block_table=block_table,
-        output_idx_offset=None,
         metadata=metadata,
         max_seqlen_q=max_seqlen_q,
         layout_q=layout_q,
         layout_k="PA_BBND",
         mask_mode=mask_mode,
         cmp_ratio=cmp_ratio,
-        candidate_mode=1,
+        return_value=return_value,
         candidate_topk_blocks=topk_blocks,
         candidate_block_size=block_size,
     )
     if not is_tnd:
         idx, cand = idx.squeeze(0), cand.squeeze(0)  # (1,T1,N2,*) -> (T1,N2,*)
-    # block_length 由主算子 mode=1 直接输出（DSL candidate_length 语义：块数 = min(ceil(可见key/8), 2048)），
-    # 不再在 host 侧按 token 数计算
+        if block_length.dim() == 3:
+            block_length = block_length.squeeze(0)
     return idx, vals, cand, block_length
 
 
@@ -779,7 +794,7 @@ def quant_lightning_indexer_candidate_consumer(
     """新规范接口2 (consumer, 内部 candidate_mode=2): 在候选块内选 topk。
 
     candidate_block_indices: (T1, N2, cb) source 侧输出的候选块索引 (块级, 相对块号);
-    candidate_block_length: source 侧产出 (T1, 1) int32（mode=1 第 4 个输出），**必传**——
+    candidate_block_length: source 侧产出 (T1, 1) int32（CANN QLI 第 4 个输出），**必传**——
         kernel 侧唯一闸门 hasCandidateBlockLength_；不传会静默回退 legacy 全量扫候选
         （结果对但无 tile 驱动收益、无 FD 分片）。必须与 candidate_block_indices
         同一次 source 调用产出（provenance）。

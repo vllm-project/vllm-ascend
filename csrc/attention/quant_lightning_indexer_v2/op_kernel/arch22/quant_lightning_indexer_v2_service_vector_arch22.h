@@ -50,15 +50,10 @@ public:
                                       const struct QLIV2Common::LdSplitCoreInfo &ldInfo,
                                       const QLIV2TilingData *__restrict tilingData);
     __aicore__ inline void ProcessLD();
-    // mode=1 + LD：块级 topk 分段结果的归并与输出（与位置级归并链完全同构，宽度换成块级口径）
-    __aicore__ inline void ReduceBlockTopkRow(uint32_t rowInBlock);
     __aicore__ inline void InitVecWorkspaceTensor(GlobalTensor<half> vec0OutGm, GlobalTensor<MM1_OUT_T> mm1ResGm,
-                                                  GlobalTensor<float> vec1ResGm,
-                                                  GlobalTensor<float> blockVec1ResGm);
+                                                  GlobalTensor<float> vec1ResGm);
     __aicore__ inline void InitVecCandidateTensor(GlobalTensor<int32_t> candidateTopkIndexInGm,
                                                   GlobalTensor<int32_t> candidateTopkIndexOutGm,
-                                                  GlobalTensor<int32_t> candidateBlockLengthOutGm,
-                                                  bool candidateBlockLengthOutValid,
                                                   GlobalTensor<int32_t> outputIdxOffsetGm,
                                                   bool outputIdxOffsetValid);
     // D3a: 候选 gather —— 每个 AIV 搬 16 个候选块（8 token × 128B）到 UB，再写 GM staging ring。
@@ -96,8 +91,6 @@ public:
 protected:
     GlobalTensor<MM1_OUT_T> mm1ResGm;
     GlobalTensor<float> vec1ResGm;
-    // mode=1 + LD：块级 topk 分段结果备份区（布局与 vec1ResGm 相同，行槽位宽 = 2 × candidateTopkBlocks）
-    GlobalTensor<float> blockVec1ResGm_;
     GlobalTensor<half> weightsGm;
     GlobalTensor<half> qScaleGm;
     GlobalTensor<half> kScaleGm;
@@ -107,9 +100,6 @@ protected:
     GlobalTensor<float> valueOutFp32Gm;       // return_value=2 (A3 local candidates): FP32 输出
     GlobalTensor<int32_t> candidateTopkIndexInGm;
     GlobalTensor<int32_t> candidateTopkIndexOutGm;
-    // mode=1（source）每行有效候选块数输出（int32 [T1, N2]，DSL candidate_length = 块数）
-    GlobalTensor<int32_t> candidateBlockLengthOutGm_;
-    bool candLenOutValid_ = false;   // mode=1 且调用方传了 candidate_block_length_out 时为真
     GlobalTensor<int32_t> blockTableGm;
     // D3a 候选 gather：K 源、GM staging（K/scale）与使能标志
     GlobalTensor<typename QLIV2T::keyType> keyGmCand_;
@@ -162,15 +152,6 @@ private:
     __aicore__ inline void ProcessCandBlockTopk(const QLIV2Common::RunInfo &info, int32_t cuS1Idx, int32_t cuS2Len,
                                                 int32_t cuS2LenVecAlign, int32_t cuRealAcSeq, int32_t innerS1Idx);
     __aicore__ inline void CopyOutCandTopkIndex(const QLIV2Common::RunInfo &info, int32_t cuS1Idx, int32_t innerS1Idx);
-    // mode=1: 每行有效候选块数 = min(ceil(V / candidateBlockSize), candidateTopkBlocks)，
-    // V 为该行 mask 调整后的可见 key 长度（与 ConsumeCandScoreToken / ProcessVec1 同一公式）
-    __aicore__ inline int32_t CalcCandBlockLen(int32_t actS1Size, int32_t actS2Size, int32_t actS2SizeOrig,
-                                               int32_t rowInBatch) const;
-    // mode=1: 把长度写到 candidate_block_length_out（lenOffset = 行号 × N2 + n2）
-    __aicore__ inline void WriteCandBlockLen(uint64_t lenOffset, int32_t len);
-    // mode=1 + LD：把本行块级累积器溢写到 GM，供跨核归约侧（ProcessLD）读取
-    __aicore__ inline void SpillBlockTopkToGm(const QLIV2Common::RunInfo &info, int32_t blockRowIdx,
-                                              int32_t innerS1Idx);
     // v4 候选驱动：单 token 的 gather / 分数消费（由 RunCandTask 按 token 交错调用）
     __aicore__ inline void GatherTokenCandidates(uint32_t bIdx, uint32_t n2Idx, uint32_t rowBase, uint32_t tokenIdx,
                                                  uint32_t maxTiles, uint64_t auxSlotBase, uint32_t tileBegin,
@@ -371,20 +352,10 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitLDBuffers(TPipe *pipe)
 {
     pipe->Reset();
     // P3: LD 归并缓冲按 topk 实际宽度收缩 (mrgListNum_ 列表 × 每列表 value+idx 对)
-    // mode=1（candidate source，候选块来源）下同一组缓冲在位置级归并之后还要复用给块级归并：
-    // 块级每行对宽 = 2 × candidateTopkBlocks，故按两者较大值分配，不再单开一组块级缓冲
-    // （UB 预算 192KB：位置级 16KB×2 + 块级 64KB×2 若各开一组会吃掉 160KB，复用后只占 128KB）。
-    uint32_t mrgPairWidth = topkPairWidth_;
-    uint32_t mrgOutWidth = topkWidth_;
-    if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
-        uint32_t candPairWidth = 2U * constInfo_.candidateTopkBlocks;
-        mrgPairWidth = (candPairWidth > mrgPairWidth) ? candPairWidth : mrgPairWidth;
-        mrgOutWidth = (constInfo_.candidateTopkBlocks > mrgOutWidth) ? constInfo_.candidateTopkBlocks : mrgOutWidth;
-    }
-    pipe->InitBuffer(ldToBeMrgBuf_, mrgPairWidth * mrgListNum_ * sizeof(float));
-    pipe->InitBuffer(ldTmpBuf_, mrgPairWidth * mrgListNum_ * sizeof(float));
-    pipe->InitBuffer(ldOutValueBuf_, mrgOutWidth * sizeof(float));
-    pipe->InitBuffer(ldOutIdxBuf_, mrgOutWidth * sizeof(int32_t));
+    pipe->InitBuffer(ldToBeMrgBuf_, topkPairWidth_ * mrgListNum_ * sizeof(float));
+    pipe->InitBuffer(ldTmpBuf_, topkPairWidth_ * mrgListNum_ * sizeof(float));
+    pipe->InitBuffer(ldOutValueBuf_, topkWidth_ * sizeof(float));
+    pipe->InitBuffer(ldOutIdxBuf_, topkWidth_ * sizeof(int32_t));
 
 }
 
@@ -433,27 +404,21 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitVecInputTensor(GlobalTensor<half
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Vector<QLIV2T>::InitVecWorkspaceTensor(GlobalTensor<half> vec0OutGm,
                                                                    GlobalTensor<MM1_OUT_T> mm1ResGm,
-                                                                   GlobalTensor<float> vec1ResGm,
-                                                                   GlobalTensor<float> blockVec1ResGm)
+                                                                   GlobalTensor<float> vec1ResGm)
 {
     this->mm1ResGm = mm1ResGm;
     this->vec1ResGm = vec1ResGm;
     this->vec0OutGm = vec0OutGm;
-    this->blockVec1ResGm_ = blockVec1ResGm;
 }
 
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Vector<QLIV2T>::InitVecCandidateTensor(GlobalTensor<int32_t> candidateTopkIndexInGm,
                                                                    GlobalTensor<int32_t> candidateTopkIndexOutGm,
-                                                                   GlobalTensor<int32_t> candidateBlockLengthOutGm,
-                                                                   bool candidateBlockLengthOutValid,
                                                                    GlobalTensor<int32_t> outputIdxOffsetGm,
                                                                    bool outputIdxOffsetValid)
 {
     this->candidateTopkIndexInGm = candidateTopkIndexInGm;
     this->candidateTopkIndexOutGm = candidateTopkIndexOutGm;
-    this->candidateBlockLengthOutGm_ = candidateBlockLengthOutGm;
-    this->candLenOutValid_ = candidateBlockLengthOutValid;
     this->outputIdxOffsetGm_ = outputIdxOffsetGm;  // A15
     this->isOutputIdxOffsetValid_ = outputIdxOffsetValid;
 }
@@ -495,10 +460,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::CleanInvalidOutput(int64_t invalidS1
         SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
     }
     outQueue_.FreeTensor(valueULocal);
-    // mode=1: candidate_block_length 同步填 0（空行/无效行），行偏移 = sparse 偏移 / sparseCount
-    if (candLenOutValid_) {
-        WriteCandBlockLen(static_cast<uint64_t>(invalidS1offset) / constInfo_.sparseCount, 0);
-    }
     // mode=1: candidate_topk_index 同步填 -1 (行偏移 = sparse 偏移 / sparseCount * candidateTopkBlocks)
     if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
         uint64_t candOffset = static_cast<uint64_t>(invalidS1offset) / constInfo_.sparseCount *
@@ -1088,78 +1049,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::CopyOutCandTopkIndex(const QLIV2Comm
                                                      cuS1Idx * constInfo_.candidateTopkBlocks],
                              candIdxULocal.template ReinterpretCast<int32_t>(), constInfo_.candidateTopkBlocks);
     outQueue_.FreeTensor(candIdxULocal);
-    // mode=1: 同步写该行的有效候选块数（行偏移 = 块级偏移 / candidateTopkBlocks，即 (行, n2) 布局）
-    const uint64_t candLenRow = info.candidateOutOffset /
-                                static_cast<uint64_t>(constInfo_.candidateTopkBlocks) +
-                                static_cast<uint64_t>(cuS1Idx) * constInfo_.kHeadNum;
-    WriteCandBlockLen(candLenRow, CalcCandBlockLen(static_cast<int32_t>(info.actS1Size),
-                                                   static_cast<int32_t>(info.actS2Size),
-                                                   static_cast<int32_t>(info.actS2SizeOrig), cuS1Idx));
-}
-
-template <typename QLIV2T>
-__aicore__ inline int32_t QLIV2Vector<QLIV2T>::CalcCandBlockLen(int32_t actS1Size, int32_t actS2Size,
-                                                               int32_t actS2SizeOrig, int32_t rowInBatch) const
-{
-    // 可见 key 长度：mask_mode=3（causal）按右下对齐，其余模式取整段 key 长度
-    int32_t visible = actS2Size;
-    if (constInfo_.attenMaskFlag) {
-        visible = (actS2SizeOrig - actS1Size + rowInBatch + 1) / static_cast<int32_t>(constInfo_.cmpRatio);
-    }
-    if (visible <= 0) {
-        return 0; // 空行 / 全无效行：候选块数 0（DSL store_empty_candidate_lengths 同语义）
-    }
-    if (visible > actS2Size) {
-        visible = actS2Size; // 与 seqused_k 取小（cmp_residual 造成的越界保护）
-    }
-    int32_t blkSize = static_cast<int32_t>(constInfo_.candidateBlockSize);
-    if (blkSize <= 0) {
-        blkSize = 8;
-    }
-    int32_t len = (visible + blkSize - 1) / blkSize; // ceil
-    const int32_t cap = static_cast<int32_t>(constInfo_.candidateTopkBlocks);
-    return (len > cap) ? cap : len;
-}
-
-template <typename QLIV2T>
-__aicore__ inline void QLIV2Vector<QLIV2T>::WriteCandBlockLen(uint64_t lenOffset, int32_t len)
-{
-    if (!candLenOutValid_) {
-        return; // 调用方未提供该输出
-    }
-    // 走 DMA（UB → GM）而不是 GM 标量 SetValue：标量写在本架构上未见落地（实测全 0），
-    // 且 DMA 与其它输出共用同一条 MTE3 通路，时序语义与 CopyOut 一致。
-    LocalTensor<int32_t> lenUb = outQueue_.AllocTensor<int32_t>();
-    Duplicate(lenUb, len, B32_VEC_ELM_NUM);
-    PipeBarrier<PIPE_V>();
-    outQueue_.EnQue<int32_t>(lenUb);
-    lenUb = outQueue_.DeQue<int32_t>();
-    QLIV2ServiceVec::CopyOut(candidateBlockLengthOutGm_[lenOffset], lenUb, 1);
-    outQueue_.FreeTensor(lenUb);
-}
-
-// mode=1 + LD：块级 topk 累积器溢写到 GM（与位置级 globalTopkUb_ → vec1ResGm 完全对称）。
-// GM 布局 [核][S2 段][S1 行][value+index 对]，行槽位宽 = 2 × candidateTopkBlocks；
-// 段内行号用 **gS1 块内相对行号** blockRowIdx，与 ProcessLD 侧 ldInfo_.mStart + j 同一坐标。
-template <typename QLIV2T>
-__aicore__ inline void QLIV2Vector<QLIV2T>::SpillBlockTopkToGm(const QLIV2Common::RunInfo &info, int32_t blockRowIdx,
-                                                               int32_t innerS1Idx)
-{
-    uint32_t candPairWidth = 2U * constInfo_.candidateTopkBlocks;
-    uint64_t blockWsOffset = static_cast<uint64_t>(info.saveWorkSpaceIdx) * s1BaseSize_ * candPairWidth +
-                             static_cast<uint64_t>(blockRowIdx) * candPairWidth;
-    AscendC::DataCopyExtParams blockWsParams;
-    blockWsParams.blockLen = candPairWidth * sizeof(float);
-    blockWsParams.srcStride = 0;
-    blockWsParams.dstStride = 0;
-    blockWsParams.blockCount = 1;
-    SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-    AscendC::DataCopyPad(blockVec1ResGm_[blockWsOffset], globalBlockTopkUb_[innerS1Idx * BASE_TOPK_VALUE_IDX_SIZE],
-                         blockWsParams);
-    SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
-    // 溢写后复位本行块级累积器（下一 S2 段/下一行重新累积），与位置级同语义
-    InitSortOutBuf(globalBlockTopkUb_[innerS1Idx * BASE_TOPK_VALUE_IDX_SIZE], BASE_TOPK_VALUE_IDX_SIZE);
-    PipeBarrier<PIPE_V>();
 }
 
 template <typename QLIV2T>
@@ -2028,12 +1917,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
                 SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
                 InitSortOutBuf(globalTopkUb_[innerS1Idx * topkPairWidth_], topkPairWidth_);
                 PipeBarrier<PIPE_V>();
-                // mode=1：块级累积器也必须同样溢写。原实现只在非 LD 分支里直出
-                // candidate_topk_index，跨核切分（LD）后块级累积器没有溢写也没有归约，
-                // 归约侧拿到的是空/旧数据，块级输出整行错误（实测 0/24）。
-                if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
-                    SpillBlockTopkToGm(info, blockRowIdx, innerS1Idx);
-                }
             }
         } else if (cuRealAcSeq <= 0) {
             // 无效长度处理
@@ -2044,9 +1927,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
                 QLIV2ServiceVec::CopyOut(vec1ResGm[wsOffset], globalTopkUb_[innerS1Idx * topkPairWidth_],
                                          topkPairWidth_);
                 SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
-                if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
-                    SpillBlockTopkToGm(info, blockRowIdx, innerS1Idx); // 与位置级成对溢写
-                }
             } else if (!info.suppressOut) {
                 CleanInvalidOutput(info.indiceOutOffset + cuS1Idx * constInfo_.sparseCount);
             }
@@ -2059,9 +1939,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
                 SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
                 InitSortOutBuf(globalTopkUb_[innerS1Idx * topkPairWidth_], topkPairWidth_);
                 PipeBarrier<PIPE_V>();
-                if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
-                    SpillBlockTopkToGm(info, blockRowIdx, innerS1Idx); // 与位置级成对溢写
-                }
             }
         }
     }
@@ -2095,120 +1972,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
         // S2最后一个Loop后, 下一个基本块初始从0开始
         blockS2StartIdx_ = 0;
     }
-}
-
-// mode=1 + LD：块级 topk 的分段归并。
-// 与位置级（ProcessLD）的 MrgSort 链完全同构，只有三个口径不同：
-//   ① 元素宽度：每段 candidateTopkBlocks 对（value+index），即 2×candidateTopkBlocks 个 float；
-//   ② 槽位步长：块级 GM 区每行 slot = 2×candidateTopkBlocks 个 float；
-//   ③ 输出宽度：candidateTopkIndexOutGm 每行 candidateTopkBlocks 个块号。
-// 归并缓冲与位置级**共用**（InitLDBuffers 已按两者较大宽度分配），故必须在位置级
-// Extract/CopyOut 之后再执行（本函数在 ProcessLD 每行的位置级输出之后调用）。
-template <typename QLIV2T>
-__aicore__ inline void QLIV2Vector<QLIV2T>::ReduceBlockTopkRow(uint32_t rowInBlock)
-{
-    uint32_t candBlocks = constInfo_.candidateTopkBlocks;
-    uint32_t candPairWidth = 2U * candBlocks;
-    LocalTensor<float> curCand = ldToBeMrgBuf_.Get<float>();
-    LocalTensor<float> tmpCand = ldTmpBuf_.Get<float>();
-    LocalTensor<uint32_t> outIdxCand = ldOutIdxBuf_.Get<uint32_t>();
-
-    AscendC::DataCopyPadExtParams<float> candPadParams{true, 0, 0, 0};
-    AscendC::DataCopyExtParams candParams;
-    candParams.blockLen = candPairWidth * sizeof(float);
-    candParams.srcStride = 0;
-    candParams.dstStride = 0;
-    candParams.blockCount = 1;
-
-    uint32_t ldProWorkspaceNum = ldInfo_.workspaceNum;
-    uint32_t ldProcessLen = 4; // 4: 4 段归约任务做一次 MrgSort
-    uint32_t ldProcessNum = (ldProWorkspaceNum - 1) / (ldProcessLen - 1);
-    uint32_t ldTailLen = ldProWorkspaceNum - (ldProcessNum * (ldProcessLen - 1) + 1); // 尾段数
-
-    // 本行在 GM 中的起点：与写侧 SpillBlockTopkToGm 同一公式
-    // （workspaceIdx × s1Base × pairW + 段内相对行号 × pairW）
-    uint64_t rowBase = static_cast<uint64_t>(ldInfo_.workspaceIdx) * s1BaseSize_ * candPairWidth +
-                       static_cast<uint64_t>(rowInBlock) * candPairWidth;
-    uint64_t segGap = static_cast<uint64_t>(s1BaseSize_) * candPairWidth; // 相邻 S2 段起点间隔
-
-    SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-    AscendC::DataCopyPad(curCand, blockVec1ResGm_[rowBase], candParams, candPadParams);
-    uint32_t nextOffset = candPairWidth;
-    SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-
-    AscendC::MrgSort4Info prm;
-    prm.elementLengths[0] = candBlocks;
-    prm.elementLengths[1] = candBlocks;
-    prm.elementLengths[2] = candBlocks;
-    prm.elementLengths[3] = candBlocks;
-    prm.ifExhaustedSuspension = true;
-    prm.validBit = 0b1111;
-    prm.repeatTimes = 1;
-
-    for (uint32_t i = 0; i < ldProcessNum; i++) {
-        uint64_t segBase = rowBase + static_cast<uint64_t>(i * (ldProcessLen - 1) + 1) * segGap;
-        SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-        for (uint32_t k = 0; k < ldProcessLen - 1U; k++) {
-            AscendC::DataCopyPad(curCand[nextOffset + k * candPairWidth], blockVec1ResGm_[segBase + k * segGap],
-                                 candParams, candPadParams);
-        }
-        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-        AscendC::MrgSortSrcList<float> srcList;
-        srcList.src1 = curCand[0];
-        srcList.src2 = curCand[candPairWidth];
-        srcList.src3 = curCand[2 * candPairWidth];
-        srcList.src4 = curCand[3 * candPairWidth];
-        MrgSort(tmpCand, srcList, prm);
-        PipeBarrier<PIPE_V>();
-        // 回拷走纯 V（bit-exact）：DataCopy 走 MTE，PipeBarrier<PIPE_V> 不构成 fence，
-        // 多段归并下一轮 MrgSort 会读到 stale 累加器（输出 -1 空槽/丢项，非确定）。
-        QLIV2ServiceVec::VecCopyExact(curCand, tmpCand, candPairWidth);
-        PipeBarrier<PIPE_V>();
-    }
-
-    if (ldTailLen != 0) {
-        uint64_t tailBase = rowBase + static_cast<uint64_t>(ldProcessNum * (ldProcessLen - 1) + 1) * segGap;
-        AscendC::DataCopyExtParams tailParams = candParams;
-        tailParams.blockCount = ldTailLen;
-        // srcStride 单位是**字节**，填"段间空隙"（段起点间隔 − 一段长度），与位置级同一修法
-        tailParams.srcStride = (s1BaseSize_ * candPairWidth - candPairWidth) * sizeof(float);
-        SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-        AscendC::DataCopyPad(curCand[nextOffset], blockVec1ResGm_[tailBase], tailParams, candPadParams);
-        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-        AscendC::MrgSort4Info tailPrm;
-        tailPrm.elementLengths[0] = candBlocks;
-        tailPrm.elementLengths[1] = candBlocks;
-        tailPrm.elementLengths[2] = candBlocks;
-        tailPrm.elementLengths[3] = candBlocks;
-        tailPrm.ifExhaustedSuspension = true;
-        tailPrm.validBit = (ldTailLen == 1) ? 0b0011 : ((ldTailLen == 2) ? 0b0111 : 0b1111);
-        tailPrm.repeatTimes = 1;
-        AscendC::MrgSortSrcList<float> srcList;
-        srcList.src1 = curCand[0];
-        srcList.src2 = curCand[candPairWidth];
-        srcList.src3 = curCand[2 * candPairWidth];
-        srcList.src4 = curCand[3 * candPairWidth];
-        MrgSort(tmpCand, srcList, tailPrm);
-        PipeBarrier<PIPE_V>();
-        QLIV2ServiceVec::VecCopyExact(curCand, tmpCand, candPairWidth);
-        PipeBarrier<PIPE_V>();
-    }
-
-    // 抽出块号并写到 candidate_topk_index（行偏移 = 行内相对行号 × kHeadNum × candBlocks）
-    ExtractIndex(outIdxCand, curCand.template ReinterpretCast<uint32_t>(), candBlocks);
-    SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-    uint64_t outOffset = ldInfo_.candidateOutCoreOffset +
-                         static_cast<uint64_t>(rowInBlock) * constInfo_.kHeadNum * candBlocks;
-    QLIV2ServiceVec::CopyOut(candidateTopkIndexOutGm[outOffset], outIdxCand.template ReinterpretCast<int32_t>(),
-                             static_cast<int64_t>(candBlocks));
-    // mode=1: LD 归约核是该行块级输出的唯一写者，长度也在这里写
-    int32_t globalRow = static_cast<int32_t>(ldInfo_.mIdx * s1BaseSize_ + rowInBlock);
-    const uint64_t candLenRow = ldInfo_.candidateOutCoreOffset / static_cast<uint64_t>(candBlocks) +
-                                static_cast<uint64_t>(rowInBlock) * constInfo_.kHeadNum;
-    WriteCandBlockLen(candLenRow, CalcCandBlockLen(static_cast<int32_t>(ldInfo_.actS1Size),
-                                                   static_cast<int32_t>(ldInfo_.actS2Size),
-                                                   static_cast<int32_t>(ldInfo_.actS2SizeOrig), globalRow));
-    SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
 }
 
 template <typename QLIV2T>
@@ -2395,11 +2158,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
             valueCopyParams.dstStride = 0;
             AscendC::DataCopyPad(valueOutGm[outOffset], valueBf16, valueCopyParams);
             SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
-        }
-        // mode=1：同一行再做一遍块级归约，输出 candidate_topk_index（块级输出无 LD 时由
-        // CopyOutCandTopkIndex 直出；有 LD 时每段只有部分结果，必须在这里归并）
-        if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
-            ReduceBlockTopkRow(ldInfo_.mStart + j);
         }
     }
     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
