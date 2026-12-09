@@ -171,12 +171,42 @@ def test_single_tensor_whole_padded_pages(monkeypatch: pytest.MonkeyPatch, repre
     worker, captured = _prepare_worker(monkeypatch, _config([_group("full", spec=spec), _group("split")]))
     worker.register_kv_caches({"full": cache, "split": _split_attention_cache()})
     (canonical,) = captured
-    (ref,) = canonical.group_data_refs[0]
-    view = canonical.tensors[ref.tensor_idx].tensor
-    assert view.data_ptr() == raw.data_ptr()
-    assert view.stride(0) == spec.page_size_bytes
-    assert ref.page_size_bytes == spec.unpadded_page_size_bytes == 8
-    torch.testing.assert_close(view[:, : ref.page_size_bytes], rows[:, :8])
+    refs = canonical.group_data_refs[0]
+    views = [canonical.tensors[ref.tensor_idx].tensor[:, : ref.page_size_bytes] for ref in refs]
+    assert all(view.stride(0) == spec.page_size_bytes for view in views)
+    assert views[0].data_ptr() == raw.data_ptr()
+    assert sum(ref.page_size_bytes for ref in refs) == spec.unpadded_page_size_bytes == 8
+    expected = (
+        cache.contiguous().view(NUM_BLOCKS, -1).view(torch.int8)
+        if representation == "permuted_payload"
+        else rows[:, :8]
+    )
+    torch.testing.assert_close(torch.cat(views, dim=1), expected)
+
+
+def test_single_strided_payload_registers_only_logical_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = _attention_spec()
+    width = spec.unpadded_page_size_bytes
+    raw = torch.full((NUM_BLOCKS, 2 * width + 4), -1, dtype=torch.int8)
+    payload = raw[:, 2 : 2 + 2 * width : 2]
+    payload.copy_(torch.arange(payload.numel(), dtype=torch.int8).view_as(payload))
+    worker, captured = _prepare_worker(monkeypatch, _config([_group("full", spec=spec)]))
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker.derive_canonical_mappings", lambda *args: {}
+    )
+    worker.register_kv_caches({"full": payload})
+    (canonical,) = captured
+    (refs,) = canonical.group_data_refs
+    assert sum(ref.page_size_bytes for ref in refs) == width
+    pointers = resolve_device_pointers(GPULoadStoreSpec([2], (1,), (0,)), canonical)
+    assert pointers.ptrs.tolist() == [payload[2, i].data_ptr() for i in range(width)]
+    assert pointers.sizes.tolist() == [1] * width
+    expected = raw.clone()
+    expected[0, 2 : 2 + 2 * width : 2].copy_(payload[2])
+    for ref in refs:
+        view = canonical.tensors[ref.tensor_idx].tensor
+        view[0].copy_(view[2])
+    torch.testing.assert_close(raw, expected)
 
 
 def test_only_prefix_cacheable_groups_are_registered(

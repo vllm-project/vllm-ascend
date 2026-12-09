@@ -175,7 +175,7 @@ def test_split_kv_cache_is_canonicalized_without_copy() -> None:
     assert views[1][0].data_ptr() == value.data_ptr()
 
 
-def test_split_kv_cache_coalesces_kernel_blocks() -> None:
+def test_split_kv_cache_preserves_logical_kernel_order() -> None:
     key = torch.empty((8, 2), dtype=torch.int8)
     value = torch.empty((8, 2), dtype=torch.int8)
 
@@ -185,8 +185,10 @@ def test_split_kv_cache_coalesces_kernel_blocks() -> None:
         unpadded_page_size_bytes=8,
     )
 
-    assert [view.shape for view, _ in views] == [(4, 4), (4, 4)]
-    assert [copy_size for _, copy_size in views] == [4, 4]
+    assert [view.data_ptr() for view, _ in views] == [
+        part[index].data_ptr() for index in range(2) for part in (key, value)
+    ]
+    assert [copy_size for _, copy_size in views] == [2] * 4
 
 
 def test_split_cache_decomposes_gapped_components() -> None:
@@ -236,25 +238,48 @@ def test_split_kv_cache_prefers_complete_overlapping_view() -> None:
     assert views[0][1] == 8
 
 
-def test_split_kv_cache_rejects_noncontiguous_block_payload() -> None:
-    key = torch.empty((4, 2, 3), dtype=torch.int8).transpose(1, 2)
-    value = torch.empty((4, 3, 2), dtype=torch.int8)
+@pytest.mark.parametrize("separate_storage", [False, True])
+def test_logical_page_roundtrip_across_layouts(separate_storage: bool) -> None:
+    # Same logical page in two encodings. The destination reverses the physical
+    # component order and puts holes inside a component and between kernel rows.
+    num_blocks, kernels = 3, 2
+    source = torch.arange(num_blocks * kernels * 6, dtype=torch.int16).view(-1, 6)
+    source_parts = (source[:, :4].view(-1, 2, 2), source[:, 4:])
+    first = torch.full((num_blocks * kernels, 15), -1, dtype=source.dtype)
+    second = torch.full_like(first, -1) if separate_storage else first
+    left = first[:, 4:12:2].view(-1, 2, 2).transpose(1, 2)
+    right = second[:, 1:3]
+    size = kernels * 6 * source.element_size()
+    src = _canonicalize_cache_components(source_parts, num_blocks, size)
+    dst = _canonicalize_cache_components((left, right), num_blocks, size)
+    assert len(src) == 1
+    packed = torch.cat([view[2, :length] for view, length in src])
+    torch.testing.assert_close(packed, source[4:6].reshape(-1).view(torch.int8))
+    offset = 0
+    for view, length in dst:
+        view[1, :length].copy_(packed[offset : offset + length])
+        offset += length
+    assert offset == size
+    expected_first = torch.full_like(first, -1)
+    expected_second = torch.full_like(second, -1) if separate_storage else expected_first
+    expected_first[2:4, 4:12:2] = source[4:6, :4].view(-1, 2, 2).transpose(1, 2).reshape(2, 4)
+    expected_second[2:4, 1:3] = source[4:6, 4:]
+    torch.testing.assert_close(first, expected_first)
+    torch.testing.assert_close(second, expected_second)
 
-    with pytest.raises(ValueError, match="block payload is non-contiguous"):
-        _canonicalize_cache_components(
-            (key, value),
-            num_blocks=4,
-            unpadded_page_size_bytes=12,
-        )
+
+def test_rejects_overlap_in_later_manager_pages() -> None:
+    raw = torch.zeros(32, dtype=torch.int8)
+    left = raw.as_strided((3, 2), (8, 1), 0)
+    right = raw.as_strided((3, 2), (5, 1), 3)
+    with pytest.raises(ValueError, match="Overlapping KV cache payload"):
+        _canonicalize_cache_components((left, right), num_blocks=3, unpadded_page_size_bytes=4)
 
 
-def test_interleaved_kv_cache_rejects_gaps_within_component_payload() -> None:
+def test_rejects_overlap_inside_a_strided_component() -> None:
     rows = torch.empty((4, 4), dtype=torch.int8)
-    key = rows[:, ::2]
-    value = rows[:, 2:]
-
-    with pytest.raises(ValueError, match="block payload is non-contiguous"):
-        _canonicalize_cache_components((key, value), num_blocks=2, unpadded_page_size_bytes=8)
+    with pytest.raises(ValueError, match="Overlapping KV cache payload"):
+        _canonicalize_cache_components((rows[:, ::2], rows[:, 2:]), num_blocks=2, unpadded_page_size_bytes=8)
 
 
 def test_ascend_connector_worker_accepts_separate_kv_tensors(
@@ -344,7 +369,7 @@ def test_ascend_connector_worker_registers_interleaved_kv_components(
     value = rows[:, value_bytes].view(spec.dtype).view_as(key)
     caches = {layer_name: (key, value)}
     if gap_before_value < 0:
-        with pytest.raises(ValueError, match="Cannot coalesce a non-contiguous Ascend KV cache layout"):
+        with pytest.raises(ValueError, match="Overlapping KV cache payload"):
             worker.register_kv_caches(caches)
         assert not captured
         return
@@ -358,7 +383,9 @@ def test_ascend_connector_worker_registers_interleaved_kv_components(
     restored_page = pages[1].clone()
     restored_page[:, :component_bytes].copy_(pages[0, :, :component_bytes])
     restored_page[:, value_bytes].copy_(pages[0, :, value_bytes])
-    if kernel_padding:
+    if kernel_padding and gap_before_value == 0:
+        expected_regions = [(key.data_ptr() + i * kernel_stride, 2 * component_bytes) for i in range(blocks_per_page)]
+    elif kernel_padding:
         expected_regions = [
             (component.data_ptr() + kernel_index * kernel_stride, component_bytes)
             for kernel_index in range(blocks_per_page)
