@@ -173,3 +173,27 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
     with pytest.raises(RuntimeError, match="D2H failed"):
         runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_next_ple_and_recovery_keep_cpu_length_policy(runner, recover):
+    from vllm_ascend.attention.gdn_recoverssm_metadata import (
+        AscendGDNRecoverSSMAttentionBackend,
+        AscendGDNRecoverSSMMetadataBuilder,
+    )
+    from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
+
+    runner.attn_groups[0].append(
+        NS(
+            backend=AscendPLEBackend,
+            get_metadata_builder=lambda _: object.__new__(AscendPLEMetadataBuilder),
+        )
+    )
+    if recover:
+        runner.attn_groups[0].append(
+            NS(
+                backend=AscendGDNRecoverSSMAttentionBackend,
+                get_metadata_builder=lambda _: object.__new__(AscendGDNRecoverSSMMetadataBuilder),
+            )
+        )
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is True
