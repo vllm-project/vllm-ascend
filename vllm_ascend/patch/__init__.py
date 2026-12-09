@@ -1528,3 +1528,18 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** File: worker/patch_linear.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.layers.linear.apply_flattened`
+#    Why:
+#       vLLM #66547 inspects tensor shape before calling the quantization
+#       method. Ascend's PreparedLinearInput carries data and scales with a
+#       layout selected by that method.
+#    How:
+#       Pass PreparedLinearInput directly to the original quantization call.
+#       Other inputs use the upstream flattening path.
+#    Related PR: https://github.com/vllm-project/vllm/pull/66547
+#    Future Plan:
+#       Remove this wrapper when the upstream linear API supports opaque,
+#       backend-prepared activations.
