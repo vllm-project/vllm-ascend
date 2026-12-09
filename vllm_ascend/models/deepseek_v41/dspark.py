@@ -152,6 +152,7 @@ class DeepseekV41DSparkDecoderLayer(DeepseekV41DecoderLayer):
     """V4.1 delayed-mHC block with a draft-only SWA attention backend."""
 
     attention_cls = DeepseekV41DSparkAttention
+    _supports_draft_hc_post_pre_norm = True
 
 
 class DeepseekV41DSparkModel(torch.nn.Module):

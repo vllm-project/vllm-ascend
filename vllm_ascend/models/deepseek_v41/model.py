@@ -95,6 +95,7 @@ from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
+    enable_custom_op,
     get_rotation_path,
     normalize_deepseek_v41_config,
     oproj_tp_enable,
@@ -353,18 +354,28 @@ class DeepseekV41MoE(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
+        *,
+        hidden_states_fp32: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        # GateLinear uses the BF16 activation for BF16 weights.
+        if hidden_states_fp32 is not None and self.gate.weight.dtype == torch.float32:
+            hidden_states_fp32 = hidden_states_fp32.view(-1, hidden_dim)
+        else:
+            hidden_states_fp32 = None
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
         # TODO: We can replace the all_reduce at the end of attn with a
         # reduce_scatter instead of chunking here.
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
+            if hidden_states_fp32 is not None:
+                hidden_states_fp32 = sp_shard(hidden_states_fp32)
 
         # An internal router applies the gate inside the MoE runner.
-        router_logits = hidden_states if self.experts.is_internal_router else self.gate(hidden_states)
+        router_input = hidden_states if hidden_states_fp32 is None else hidden_states_fp32
+        router_logits = router_input if self.experts.is_internal_router else self.gate(router_input)
         fused_moe_out = self.experts(
             hidden_states=hidden_states,
             router_logits=router_logits,
@@ -1023,7 +1034,11 @@ class DecoderMHCState:
 class DeepseekV41DecoderLayer(nn.Module):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
+    _HC_POST_PRE_NORM_HC_MULT = 4
+    _HC_POST_PRE_NORM_HIDDEN_SIZE = 5120
+    _DSPARK_CROSS_LAYER_MAX_ROWS = 36
     attention_cls = DeepseekV41Attention
+    _supports_draft_hc_post_pre_norm = False
 
     def __init__(
         self,
@@ -1083,6 +1098,20 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
+        hardware_profile = get_current_hardware_profile()
+        self.use_rms_norm_cast = hardware_profile.supports(HardwareCapability.RMS_NORM_CAST)
+        self.use_hc_post_pre_norm = (
+            (not is_draft_layer or self._supports_draft_hc_post_pre_norm)
+            and config.hc_mult == self._HC_POST_PRE_NORM_HC_MULT
+            and config.hidden_size == self._HC_POST_PRE_NORM_HIDDEN_SIZE
+            and config.hc_sinkhorn_iters >= 1
+            and get_ascend_config().ascend_compilation_config.fuse_mhc
+            and hardware_profile.supports(HardwareCapability.HC_POST_PRE_NORM)
+            and enable_custom_op()
+            and hasattr(torch.ops._C_ascend, "npu_hc_post_pre_norm")
+        )
+        speculative_config = vllm_config.speculative_config
+        self._uses_dspark = speculative_config is not None and speculative_config.use_dspark()
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
@@ -1146,6 +1175,40 @@ class DeepseekV41DecoderLayer(nn.Module):
             comb.unsqueeze(0),
         ).squeeze(0)
 
+    def rms_norm_cast(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Normalize once and provide the exact FP32 routing input."""
+        norm = self.post_attention_layernorm
+        if not getattr(norm, "bias_loaded", False):
+            outputs = DeviceOperator.rms_norm_cast(hidden_states, norm.weight, norm.variance_epsilon)
+            if outputs is not None:
+                return outputs
+        normalized = norm(hidden_states)
+        return normalized, normalized.float()
+
+    def _supports_hc_post_pre_norm(self, x, residual, norm):
+        return (
+            self.use_hc_post_pre_norm
+            and x.shape[0] > 0
+            and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
+        )
+
+    def _dspark_cross_layer_exceeds_row_limit(self, x):
+        if x.shape[0] <= self._DSPARK_CROSS_LAYER_MAX_ROWS:
+            return False
+        if self._supports_draft_hc_post_pre_norm:
+            return True
+        if not self._uses_dspark or not is_forward_context_available():
+            return False
+
+        context = get_forward_context()
+        # A captured graph can serve different requests at the same padded shape.
+        if context.cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            return True
+        if isinstance(context.attn_metadata, dict):
+            swa = context.attn_metadata.get(self.self_attn.v41_impl.swa_prefix)
+            return swa is not None and swa.num_decode_tokens > swa.num_decodes
+        return False
+
     def _supports_deepgemm_mega_mhc(self, x, residual, norm):
         return self.use_deepgemm_mega_mhc and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
 
@@ -1168,6 +1231,7 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids):
         norm = self.post_attention_layernorm
+        x_fp32 = None
         if self._supports_deepgemm_mega_mhc(x, residual, norm):
             args = self._mega_mhc_args(
                 x,
@@ -1192,13 +1256,43 @@ class DeepseekV41DecoderLayer(nn.Module):
                     residual, x, post, comb, pre = outputs
                     return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
             residual, x, post, comb, pre = mega_mhc(*args)
+        elif self._supports_hc_post_pre_norm(x, residual, norm):
+            bias_loaded = getattr(norm, "bias_loaded", False)
+            x, x_fp32, residual, post, comb, pre = torch.ops._C_ascend.npu_hc_post_pre_norm(
+                x,
+                residual,
+                attn_mixes.post,
+                attn_mixes.comb,
+                attn_mixes.pre,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                norm.weight,
+                hc_sinkhorn_iters=self.hc_sinkhorn_iters,
+                hc_eps=self.hc_eps,
+                hc_norm_eps=self.norm_eps,
+                ffn_norm_eps=norm.variance_epsilon,
+                return_fp32=not bias_loaded,
+            )
+            if bias_loaded:
+                # Match AscendRMSNorm's BF16 bias addition before widening for routing.
+                x.add_(norm.bias)
+                x_fp32 = x.float()
         else:
             residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
             x, post, comb, pre = self.hc_pre(
                 residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre
             )
-            x = norm(x)
-        x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
+            if self.use_rms_norm_cast:
+                x, x_fp32 = self.rms_norm_cast(x)
+            else:
+                x = norm(x)
+        x = self.mlp(
+            x,
+            input_ids=input_ids,
+            already_sequence_parallel=self.use_sequence_parallel,
+            hidden_states_fp32=x_fp32,
+        )
         return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_attention_input(self, hidden_states, pre_mix):
@@ -1208,18 +1302,40 @@ class DeepseekV41DecoderLayer(nn.Module):
     def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes):
         norm = self.input_layernorm
         # Engram must update the materialized residual before attention.
-        if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
+        if self.engram is not None:
             return None
-        args = self._mega_mhc_args(
-            x,
-            residual,
-            ffn_mixes,
-            projection=self.hc_attn_fn,
-            scale=self.hc_attn_scale,
-            base=self.hc_attn_base,
-            norm=norm,
-        )
-        residual, x, post, comb, pre = mega_mhc(*args)
+        if self._supports_deepgemm_mega_mhc(x, residual, norm):
+            args = self._mega_mhc_args(
+                x,
+                residual,
+                ffn_mixes,
+                projection=self.hc_attn_fn,
+                scale=self.hc_attn_scale,
+                base=self.hc_attn_base,
+                norm=norm,
+            )
+            residual, x, post, comb, pre = mega_mhc(*args)
+        elif self._supports_hc_post_pre_norm(x, residual, norm) and not self._dspark_cross_layer_exceeds_row_limit(x):
+            x, _, residual, post, comb, pre = torch.ops._C_ascend.npu_hc_post_pre_norm(
+                x,
+                residual,
+                ffn_mixes.post,
+                ffn_mixes.comb,
+                ffn_mixes.pre,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                norm.weight,
+                hc_sinkhorn_iters=self.hc_sinkhorn_iters,
+                hc_eps=self.hc_eps,
+                hc_norm_eps=self.norm_eps,
+                ffn_norm_eps=norm.variance_epsilon,
+                return_fp32=False,
+            )
+            if getattr(norm, "bias_loaded", False):
+                x.add_(norm.bias)
+        else:
+            return None
         return residual, (x, MHCMixes(pre=pre, post=post, comb=comb))
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
@@ -1589,6 +1705,19 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     self.register_buffer(f"routing_input_ids_{start}", buffer, persistent=False)
                     router.is_routing_input_ids_producer = True
                 router.routing_input_ids_buffer = buffer
+
+    def _next_mhc_layer(self, next_layer_idx: int, fusion_end: int) -> DeepseekV41DecoderLayer | None:
+        if not self.start_layer <= next_layer_idx < fusion_end:
+            return None
+
+        # make_layers uses PPMissingLayer placeholders to preserve global indices.
+        layer = self.layers[next_layer_idx]
+        # Keep the A2/A3 split path at auxiliary-state collection points.
+        if layer.engram is not None or (
+            next_layer_idx in self.aux_hidden_state_layers and getattr(layer, "use_hc_post_pre_norm", False)
+        ):
+            return None
+        return layer
 
     def _make_empty_intermediate_tensors(self, batch_size, dtype, device):
         # Profiling executes receiving stages before real PP activations exist.
@@ -2176,7 +2305,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     self.engram_rotation if self.engram_rotated else None,
                 )
             next_idx = layer.layer_idx + 1
-            next_layer = self.layers[next_idx] if next_idx < fusion_end else None
+            next_layer = self._next_mhc_layer(next_idx, fusion_end)
             hidden_states, pre_mix = layer(
                 positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
@@ -2220,7 +2349,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     residual = sp_all_gather(residual)[: positions.shape[0]]
                 aux.append(residual)
             next_idx = layer_idx + 1
-            next_layer = self.layers[next_idx] if next_idx < self.end_layer else None
+            next_layer = self._next_mhc_layer(next_idx, self.end_layer)
             hidden_states, pre_mix = layer(
                 positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
