@@ -51,7 +51,7 @@ def test_pcp_decode_and_prompt_rows_share_one_history_publication(
     spare_pages = active_pages if reuse_scratch else active_pages - 1
     dims = (NOPE_DIM, ROPE_DIM)
     scratch = tuple(torch.empty(active_pages + spare_pages, BLOCK_SIZE, 1, dim) for dim in dims)
-    impl._pcp_decode_workspace = (*scratch, torch.arange(rows))
+    workspace = scratch[0], scratch[1], torch.arange(rows)
     history = tuple(torch.empty(2 * active_pages, BLOCK_SIZE, 1, dim) for dim in dims)
     slots = torch.arange(2 * rows)
     slots[1::4] = -1
@@ -91,7 +91,7 @@ def test_pcp_decode_and_prompt_rows_share_one_history_publication(
     scatter = MagicMock()
     monkeypatch.setattr(mla_v1.DeviceOperator, "reshape_and_cache", scatter)
 
-    decoded, prefilled = impl._pcp_preprocess_decode_prolog(impl.layer_name, hidden, history, metadata)
+    decoded, prefilled = impl._pcp_preprocess_decode_prolog(impl.layer_name, hidden, history, metadata, workspace)
     assert impl._run_prolog_v3.call_count == int(prolog_rows > 0)
     assert impl.exec_kv_decode.call_count == int(prolog_rows < rows)
     assert (decoded is not None) == (decode > 0)

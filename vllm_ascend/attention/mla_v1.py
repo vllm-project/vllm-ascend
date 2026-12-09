@@ -1202,7 +1202,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
         # NoPE/RoPE staging pages and local slot indices for sharded PCP decode.
         # Layers reuse this scratch in execution order and keep separate history KV caches.
-        self._pcp_decode_workspace = None
+        self._pcp_decode_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.kv_a_proj_with_mqa = kwargs.get("kv_a_proj_with_mqa")
         self.kv_a_layernorm = kwargs.get("kv_a_layernorm")
         self.q_a_layernorm = kwargs.get("q_a_layernorm")
@@ -1581,7 +1581,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if supports_strided_mla_cache(config, attn_module, cache_spec):
             self._prepare_prolog_v3_weights()
 
-    def _get_pcp_decode_workspace(self):
+    def _get_pcp_decode_workspace(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         config = self.vllm_config
         capacity = max(
             config.scheduler_config.max_num_batched_tokens,
@@ -1591,7 +1591,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         device = self.W_UV.device
         key = ("ascend_mla_pcp_decode", device, self.dtype, capacity, page, self.kv_lora_rank, self.qk_rope_head_dim)
 
-        def allocate():
+        def allocate() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             shape = (cdiv(capacity, page), page, 1)
             return (
                 torch.empty((*shape, self.kv_lora_rank), dtype=self.dtype, device=device),
@@ -3716,9 +3716,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         notify_kv_cache_written(layer_name)
         return decode_preprocess_res, prefill_preprocess_res, gate
 
-    def _pcp_preprocess_decode_prolog(self, layer_name, hidden_states, kv_cache, metadata):
+    def _pcp_preprocess_decode_prolog(
+        self, layer_name, hidden_states, kv_cache, metadata, workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
         """Only decode rows use Prolog. All ranks publish current KV exactly once."""
-        nope, rope, indices = self._pcp_decode_workspace
+        nope, rope, indices = workspace
         group = get_pcp_group()
         rows = metadata.slot_mapping.numel() // group.world_size
         decode_rows = metadata.pcp_prolog_decode_rows
@@ -3748,7 +3750,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         if decode_rows < rows:
             # Native projections operate on the prefill suffix and its padding.
             # Keep the two writers' slots disjoint, including on empty ranks.
-            qkv = self.fused_qkv_a_proj(hidden_states[decode_rows:rows])[0]
+            # Workspace preparation requires both fused_qkv_a_proj and q_a_layernorm.
+            qkv = self.fused_qkv_a_proj(hidden_states[decode_rows:rows])[0]  # type: ignore[misc]
             q_c, kv, _ = self._split_fused_qkv_lora(qkv)
             kv = kv.contiguous()
             self.exec_kv_decode(kv, cos[decode_rows:rows], sin[decode_rows:rows], scratch, indices[decode_rows:rows])
@@ -3778,7 +3781,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if actual > decode:
             assert decode_rows == decode and q_c is not None and kv is not None
             prefill_result = self.mla_preprocess_prefill(
-                self.q_a_layernorm(q_c),
+                self.q_a_layernorm(q_c),  # type: ignore[misc]
                 kv,
                 kv_cache,
                 metadata,
@@ -3905,12 +3908,11 @@ class AscendMLAImpl(MLAAttentionImpl):
                 hidden_states, kv_cache, attn_metadata, quant_prolog_workspace
             )
             prefill_preprocess_res = None
-        elif (
-            getattr(self, "_pcp_decode_workspace", None) is not None
-            and getattr(attn_metadata, "pcp_prolog_decode_rows", None) is not None
-        ):
+        elif (pcp_workspace := getattr(self, "_pcp_decode_workspace", None)) is not None and getattr(
+            attn_metadata, "pcp_prolog_decode_rows", None
+        ) is not None:
             decode_preprocess_res, prefill_preprocess_res = self._pcp_preprocess_decode_prolog(
-                layer_name, hidden_states, kv_cache, attn_metadata
+                layer_name, hidden_states, kv_cache, attn_metadata, pcp_workspace
             )
         elif use_prolog_v3_strided_cache:
             decode_preprocess_res, prefill_preprocess_res = self.mla_preprocess_prolog_v3(
