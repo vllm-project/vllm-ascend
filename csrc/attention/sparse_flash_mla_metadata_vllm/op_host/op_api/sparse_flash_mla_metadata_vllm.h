@@ -8,13 +8,13 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef L0_SPARSE_FLASH_MLA_METADATA_H
-#define L0_SPARSE_FLASH_MLA_METADATA_H
+#ifndef L0_SPARSE_FLASH_MLA_METADATA_VLLM_H
+#define L0_SPARSE_FLASH_MLA_METADATA_VLLM_H
 
 #include "opdev/op_executor.h"
 
 namespace l0op {
-const aclTensor *SparseFlashMlaMetadata(const aclTensor *cuSeqlensQOptional, const aclTensor *cuSeqlensOriKvOptional,
+const aclTensor *SparseFlashMlaMetadataVllm(const aclTensor *cuSeqlensQOptional, const aclTensor *cuSeqlensOriKvOptional,
                                         const aclTensor *cuSeqlensCmpKvOptional, const aclTensor *sequsedQOptional,
                                         const aclTensor *sequsedOriKvOptional, const aclTensor *sequsedCmpKvOptional,
                                         const aclTensor *cmpResidualKvOptional, const aclTensor *oriTopkLengthOptional,

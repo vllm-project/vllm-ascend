@@ -24,6 +24,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch_npu
+from cann_ops_nn import situ_mx_quant
 
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
@@ -183,9 +184,7 @@ def main():
             output_dtype=torch.bfloat16,
         )[0]
         if a.activation == "situ":
-            activated, act_scale = torch.ops._C_ascend.situ_mx_quant(
-                x=mm1, beta=4.0, linear_beta=25.0, activate_left=True, dst_type=36
-            )
+            activated, act_scale = situ_mx_quant(x=mm1, beta=4.0, linear_beta=25.0, activate_left=True, dst_type=36)
         else:
             activated, act_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
                 mm1, topk_weight=None, group_index=counts, dst_type=torch.float8_e4m3fn, quant_mode=2, clamp_value=0.0
