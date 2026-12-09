@@ -3080,8 +3080,55 @@ class TestKVPoolWorkerGetFinishedAsync(unittest.TestCase):
         recv_thread.reset_mock()
         recv_thread.get_and_clear_receive_results.return_value = (set(), set())
         meta = AscendConnectorMetadata({"r_preempted"}, loading_req_ids=set())
+        worker.discard_preempted_requests(meta.preempted_req_ids)
         worker.get_finished(set(), meta)
-        recv_thread.get_and_clear_receive_results.assert_called_once_with(set(), {"r_preempted"})
+        self.assertEqual(
+            recv_thread.get_and_clear_receive_results.call_args_list, [call(set(), {"r_preempted"}), call(set(), set())]
+        )
+
+    def test_reset_does_not_discard_completion_from_readmission(self):
+        worker = self._make_worker(kv_role="kv_consumer")
+        worker.kv_send_thread = None
+        worker.load_async = True
+        recv = KVCacheStoreRecvingThread(MagicMock(), SimpleNamespace(group_block_len={0: [16]}), 16, tp_rank=0)
+        recv._finish_failed_receives([ReqMeta(req_id="r1", block_ids_by_group=[[2], [3]])])
+        recv.set_finished_request("other")
+        worker.kv_recv_thread = recv
+        connector = AscendStoreConnector.__new__(AscendStoreConnector)
+        connector.connector_worker = worker
+        metadata = AscendConnectorMetadata({"r1"}, loading_req_ids={"r1"})
+
+        connector.handle_preemptions(metadata)
+        self.assertEqual(recv.finished_requests, {"other"})
+        self.assertEqual(recv.failed_requests, set())
+        # The replacement allocation completes before the end-of-step poll.
+        recv.set_finished_request("r1")
+        self.assertEqual(worker.get_finished(set(), metadata), (set(), {"r1"}))
+        self.assertEqual(worker.get_failed_requests(), set())
+        self.assertEqual(worker.get_finished(set(), metadata), (set(), set()))
+        self.assertEqual(recv.finished_requests, {"other"})
+
+    def test_reset_preserves_replacement_layerwise_snapshot_and_session(self):
+        worker = make_worker(self, use_layerwise=True, extra_config={"backend": "memcache"})
+        worker.use_block_key_layerwise = True
+        worker.kv_recv_thread = worker.kv_send_thread = None
+        worker._snapshot_keys = {"r1": {"old"}, "other": {"keep"}}
+        worker._block_key_snapshots = {"r1": {"old-blocks"}, "other": {"keep-blocks"}}
+        open_sessions = {"r1", "other"}
+        worker._release_layerwise_requests_terminal = MagicMock(side_effect=open_sessions.difference_update)
+        metadata = AscendConnectorMetadata({"r1"})
+
+        worker.discard_preempted_requests(metadata.preempted_req_ids)
+        self.assertEqual(worker._snapshot_keys, {"other": {"keep"}})
+        self.assertEqual(worker._block_key_snapshots, {"other": {"keep-blocks"}})
+        self.assertEqual(open_sessions, {"other"})
+        worker._snapshot_keys["r1"] = {"new"}
+        worker._block_key_snapshots["r1"] = {"new-blocks"}
+        open_sessions.add("r1")
+        worker.get_finished({"other"}, metadata)
+        self.assertEqual(worker._snapshot_keys, {"r1": {"new"}})
+        self.assertEqual(worker._block_key_snapshots, {"r1": {"new-blocks"}})
+        self.assertEqual(open_sessions, {"r1"})
 
     def test_get_finished_layerwise_send_thread(self):
         worker = self._make_worker(kv_role="kv_producer")
