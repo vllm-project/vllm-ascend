@@ -387,18 +387,35 @@ def test_schedule_waits_for_encoder_cache_on_running_and_resumed_requests(resume
         assert request.status == RequestStatus.RUNNING
 
 
-def test_first_request_preserves_ascend_speculative_padding_without_cached_tokens():
+def test_speculative_padding_requires_running_or_cached_tokens():
     scheduler = _make_schedule_test_scheduler()
     scheduler.num_spec_tokens = 2
     scheduler.num_lookahead_tokens = 2
     scheduler.dynamic_sd_lookup = None
-    request = create_request(request_id=1, num_tokens=1)
-    scheduler.add_request(request)
 
-    output = scheduler.schedule()
+    # A 1-token fresh prefill without running requests or cached KV is not padded.
+    fresh_req = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(fresh_req)
+    fresh_output = scheduler.schedule()
+    assert fresh_output.num_scheduled_tokens[fresh_req.request_id] == 1
+    assert fresh_req.request_id not in fresh_output.scheduled_spec_decode_tokens
 
-    assert output.num_scheduled_tokens[request.request_id] == 3
-    assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+    # A resumed / disaggregated decode request (num_computed_tokens > 0, 1 token left)
+    # is padded even when scheduled_running_reqs is empty.
+    scheduler2 = _make_schedule_test_scheduler()
+    scheduler2.num_spec_tokens = 2
+    scheduler2.num_lookahead_tokens = 2
+    scheduler2.dynamic_sd_lookup = None
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (16, False)
+    connector.update_state_after_alloc.return_value = None
+    connector.build_connector_meta.return_value = None
+    scheduler2.connector = connector
+    resumed_req = create_request(request_id=2, num_tokens=17)
+    scheduler2.add_request(resumed_req)
+    resumed_output = scheduler2.schedule()
+    assert resumed_output.num_scheduled_tokens[resumed_req.request_id] == 3
+    assert resumed_output.scheduled_spec_decode_tokens[resumed_req.request_id] == [-1, -1]
 
 
 def _make_mm_recompute_scheduler():

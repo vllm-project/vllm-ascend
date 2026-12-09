@@ -119,6 +119,7 @@ def test_dyntra_lb_recompute_prefetch_restores_ready_cpu_kv():
     assert request not in scheduler.waiting
     assert scheduler._parked_reservations[request] == scheduler._request_remaining_blocks(request)
     assert request not in scheduler._inflight_prefills
+    assert scheduler._inflight_prefill_reserved_blocks() == scheduler._request_remaining_blocks(request)
     scheduler.connector.update_state_after_alloc.assert_called_once()
     update_request, allocated_blocks, external_tokens = scheduler.connector.update_state_after_alloc.call_args.args
     assert update_request is request
