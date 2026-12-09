@@ -1,0 +1,4 @@
+pr: 25377
+entries:
+  - category: performance
+    text: Kimi KDA on A3 and A5 avoids one equal-split all-to-all per eligible LocalTP8 or LocalTP16 layer by applying gated RMS normalization on the output projection rank.

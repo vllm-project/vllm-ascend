@@ -409,6 +409,11 @@ class OProjRowParallelOp(CustomRowParallelOp):
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
         input_parallel = recv_buf.view(total_batch_size, chunk_size)
 
+        return self.apply_received_input(input_parallel, local_batch_size)
+
+    def apply_received_input(
+        self, input_parallel: torch.Tensor, local_batch_size: int
+    ) -> tuple[torch.Tensor, Parameter | None]:
         # Only fuse bias add for rank 0 to avoid duplicate bias addition in TP>1
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
         assert self.quant_method is not None
@@ -416,7 +421,7 @@ class OProjRowParallelOp(CustomRowParallelOp):
 
         # otp-specific: Combine partial results across devices
         output = self.comm_group.reduce_scatter(output_parallel, dim=0)
-        output = output.view(input_.shape[0], self.layer.output_size)
+        output = output.view(local_batch_size, self.layer.output_size)
 
         # Handle bias return based on configuration
         output_bias = self.bias if self.skip_bias_add else None

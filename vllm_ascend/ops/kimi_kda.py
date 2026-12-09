@@ -47,6 +47,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
@@ -540,6 +541,22 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta = beta.unsqueeze(0)
         forget = forget.view(1, capacity, self.num_heads, self.head_dim)
 
+        o_proj = getattr(self.o_proj, "custom_op", None)
+        gate_at_output = (
+            gate_layout.size in (8, 16)
+            and layout.group is gate_layout.group
+            and self.num_spec in (3, 7)
+            and isinstance(o_proj, OProjRowParallelOp)
+            and gate_layout.group is o_proj.comm_group
+            and o_proj.input_is_parallel
+            and o_proj.input_size_per_partition == gate_layout.width
+            and o_proj.bias is None
+            and hidden.dtype == torch.bfloat16
+            and self.use_recoverssm
+            and self.num_heads == 96
+            and self.head_dim == 128
+            and get_current_hardware_profile().supports(HardwareCapability.KDA_GATE_AT_OUTPUT)
+        )
         received_gate = gate if gate_layout.group is None else None
 
         def launch_gate_exchange():
@@ -551,8 +568,34 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 received_gate = gate_layout.all_to_all(gate)
 
         norm_input = self._forward_core(
-            qkv, forget, beta, core_out, launch_gate=launch_gate_exchange if gate_layout.group is not None else None
+            qkv,
+            forget,
+            beta,
+            core_out,
+            launch_gate=launch_gate_exchange if gate_layout.group is not None and not gate_at_output else None,
         )
+        if gate_at_output:
+            # Each O rank already owns these gate heads for every source row.
+            # Exchange the recurrent output once and normalize there.
+            valid = norm_input.shape[1] if norm_input is not None else 0
+            if norm_input is not None and valid == capacity:
+                owner = norm_input
+            else:
+                owner = torch.zeros_like(core_out)
+                if norm_input is not None:
+                    owner[:, :valid].copy_(norm_input)
+            send = owner.reshape(capacity, gate_layout.size, gate_layout.width).transpose(0, 1).contiguous()
+            rows = capacity * gate_layout.size
+            local = gate_layout.all_to_all(send).view(1, rows, gate_layout.heads, self.head_dim)
+            gated = torch.empty_like(local)
+            self.o_norm.forward_oot(local, gate.view_as(local), out=gated)
+            if norm_input is not None:
+                maybe_save_kv_layer_to_connector("", [])
+            output = o_proj.apply_received_input(gated.view(rows, gate_layout.width), capacity)[0]
+            if valid < capacity:
+                output[valid:].zero_()
+            return output[: hidden.shape[0]]
+
         if gate_layout.group is not None:
             if received_gate is None:
                 # An idle owner still owes its peers their gate shards.
