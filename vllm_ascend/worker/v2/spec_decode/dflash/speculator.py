@@ -124,7 +124,6 @@ def _prepare_dflash_inputs_with_block_stride(
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
-    _windowed_dcp_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
 
     if not vllm_version_is("0.33.0"):
@@ -213,21 +212,12 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         use_band = self.attn_architecture == "MLA" and bool(self._windowed_flashmla_builders)
         valid_queries = None
         seq_lens_cpu = None
-        history_lens_cpu = None
         with build_attn_metadata_wrapper(), ExitStack() as stack:
             if use_fia:
-                windowed_fia = self._windowed_fia_layers or self._windowed_dcp_fia_layers
-                capped_fia = windowed_fia and self.draft_max_seq_len == self.max_model_len
+                capped_fia = self._windowed_fia_layers and self.draft_max_seq_len == self.max_model_len
                 seq_lens_cpu, valid_queries = prepare_draft_fia_lengths(
                     self, num_reqs, num_reqs_padded, window_step=step if capped_fia else None
                 )
-                if self._windowed_dcp_fia_layers:
-                    history_lens_cpu = (seq_lens_cpu - step).clamp(min=0)
-                    if valid_queries is not None:
-                        history_lens_cpu[:num_reqs] = seq_lens_cpu[:num_reqs] - torch.tensor(
-                            valid_queries, dtype=torch.int32
-                        )
-                        history_lens_cpu.clamp_(min=0)
             if use_band and self.draft_max_seq_len == self.max_model_len:
                 # Both DFlash sampling layouts store first Q position + 1 in the first sample slot.
                 stride = self.num_speculative_steps
@@ -243,7 +233,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                         seq_lens_cpu=seq_lens_cpu,
                         attn_state=AscendAttentionState.ChunkedPrefill,
                         parallel_config=self.attn_vllm_config.parallel_config,
-                        num_computed_tokens_cpu=history_lens_cpu,
                     )
                 )
             attn_metadata = super()._build_attn_metadata(
@@ -343,7 +332,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # Causality belongs to the model layer even when several layers share a KV group.
         draft_causal = dict(zip(get_layer_names(), get_causal())) if get_layer_names and get_causal else {}
         windowed_fia_layers: list[str] = []
-        windowed_dcp_fia_layers: list[str] = []
         windowed_flashmla_layers: set[str] = set()
         active_layer_names = self.draft_attn_layer_names
         for kv_cache_group_spec in kv_cache_config.kv_cache_groups:
@@ -371,7 +359,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                     if impl.use_flashmla or getattr(impl, "use_a3_mla_sink", False):
                         windowed_flashmla_layers.add(layer_name)
                     else:
-                        windowed_dcp_fia_layers.append(layer_name)
+                        raise ValueError(
+                            f"Windowed MLA draft layer {layer_name} with decode context parallelism "
+                            "requires FlashMLA or A3 MLA."
+                        )
                     continue
                 if impl.use_flashmla or getattr(impl, "use_a3_mla_sink", False):
                     windowed_flashmla_layers.add(layer_name)
@@ -380,7 +371,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
-        self._windowed_dcp_fia_layers = tuple(windowed_dcp_fia_layers)
         # vLLM main skips draft metadata builders on context-KV-only prefill.
         inspect_mla_builders = vllm_version_is("0.34.0") or not self.context_kv_only
         self._windowed_flashmla_builders = ()

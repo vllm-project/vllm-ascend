@@ -122,6 +122,14 @@ def runtime(monkeypatch):
     active_stream = ["main"]
     current_query_storages: set[int] = set()
     original_copy = torch.Tensor.copy_
+    original_float = torch.Tensor.float
+
+    def float_tensor(tensor, *args, **kwargs):
+        if tensor.ndim == 3 and tensor.shape[-1] == 512:
+            events.append(("history_pack", active_stream[0]))
+        return original_float(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "float", float_tensor)
 
     def copy_tensor(destination, *args, **kwargs):
         if destination.untyped_storage().data_ptr() in current_query_storages:
@@ -1378,6 +1386,8 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
         def a3_attention(q_rope, rope_cache, content_cache, **kwargs):
             cu = kwargs["cu_seqlens_q"]
             mask_mode = 4 if "window_size" in kwargs else 3 if kwargs["causal"] else 0
+            kind = "current" if mask_mode in (3, 4) else "history"
+            runtime.events.append((kind, runtime.active_stream[0]))
             output, lse = paged_attention(
                 torch.cat((kwargs["qv"], q_rope), dim=-1),
                 torch.cat((content_cache, rope_cache), dim=-1),
@@ -1618,6 +1628,7 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
             current_k_nope=current_kv[..., :512],
             current_k_pe=current_kv[..., 512:],
         )
+        runtime.events.clear()
         result = runtime.forward(impl, preprocessed, cache, SimpleNamespace(external_flashmla=flash, decode=None))
         torch.testing.assert_close(result[:tokens].double(), expected[:, owned], atol=8e-4, rtol=0.02)
         if provider == "a3":
@@ -1629,6 +1640,11 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
             assert runtime.attention_op.call_count >= 2
         assert flash.current.adapter.config.mask_mode == 4
         assert flash.adapter.config.mask_mode == 0
+        events = runtime.events
+        pack = events.index(("history_pack", "main"))
+        wait = events.index(("wait", "main", "attn"))
+        current = events.index(("current", "attn"))
+        assert current < pack < wait
 
 
 @pytest.mark.parametrize("provider", ["a5", "a3"])

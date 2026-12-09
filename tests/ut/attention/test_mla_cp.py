@@ -19,7 +19,6 @@ from vllm_ascend.attention.context_parallel.mla_cp import (
     AscendMlaDCPImpl,
     AscendMlaDCPMetadataBuilder,
     DCPChunkedContextMetadata,
-    build_dcp_window_attention_mask,
 )
 from vllm_ascend.attention.mla_v1 import (
     AscendMLADecodeMetadata,
@@ -140,70 +139,6 @@ def test_mla_dcp_v2_mixed_batch_survives_base_decode_length_slice(num_prefills, 
     assert result.actual_seq_lengths_q == [1]
     assert builder.seq_lens.tolist() == [11]
     assert builder.query_lens.tolist() == [1] + [5] * num_prefills
-
-
-def test_dcp_window_capacity_covers_nonzero_rank_alignment() -> None:
-    assert AscendMlaDCPMetadataBuilder._get_dcp_window_max_blocks(2, 1, 1, 8, 16) == 1
-
-
-@pytest.mark.parametrize("dcp_rank", [0, 1])
-@pytest.mark.parametrize("interleave", [1, 2])
-def test_dcp_window_metadata_and_mask_match_global_reference(dcp_rank, interleave) -> None:
-    window, block_size, query_width = 5, 4, 3
-    history = torch.tensor([13, 6, 0], dtype=torch.int32)
-    positions = torch.cat([torch.arange(end, end + query_width) for end in history.tolist()])
-    table = torch.arange(24, dtype=torch.int32).view(3, 8)
-    decode = AscendMLADCPDecodeMetadata(
-        input_positions=positions,
-        block_table=table,
-        seq_lens=history + query_width,
-        max_seq_lens=16,
-        seq_lens_list=(history + query_width).tolist(),
-        actual_seq_lengths_q=[3, 6, 9],
-    )
-
-    decode.update_dcp_window(
-        history,
-        sliding_window=window,
-        block_size=block_size,
-        max_window_blocks=4,
-        dcp_size=2,
-        dcp_rank=dcp_rank,
-        cp_kv_cache_interleave_size=interleave,
-    )
-    mask, has_history = build_dcp_window_attention_mask(
-        positions,
-        positions.numel(),
-        decode.cp_window_block_table,
-        sliding_window=window,
-        block_size=block_size,
-        dcp_size=2,
-        dcp_rank=dcp_rank,
-        cp_kv_cache_interleave_size=interleave,
-    )
-
-    assert mask.shape == (3, 1, query_width, 16)
-    for req, history_end in enumerate(history.tolist()):
-        window_start = max(0, history_end - window + 1)
-        local_prefix = [p for p in range(window_start) if (p // interleave) % 2 == dcp_rank]
-        local_tokens = [p for p in range(history_end) if (p // interleave) % 2 == dcp_rank]
-        base_block = len(local_prefix) // block_size
-        expected_len = max(0, len(local_tokens) - base_block * block_size)
-        assert decode.cp_window_history_seq_len[req] == expected_len
-        expected_columns = [min(base_block + column, 7) for column in range(4)]
-        torch.testing.assert_close(decode.cp_window_block_table[req], table[req, expected_columns])
-        for query in range(query_width):
-            query_position = history_end + query
-            for column in range(16):
-                local_index = base_block * block_size + column
-                position = local_tokens[local_index] if local_index < len(local_tokens) else None
-                expected_visible = (
-                    position is not None
-                    and window_start <= position < history_end
-                    and position >= query_position - window + 1
-                )
-                assert (~mask[req, 0, query, column]).item() is expected_visible
-        assert has_history[req * query_width].item() is (expected_len > 0)
 
 
 def test_mla_dcp_reorg_decode_query_gathers_fused_query() -> None:
@@ -679,84 +614,6 @@ def test_mla_dcp_split_fia_v2_returns_lse(monkeypatch, fia_v2_boundary, mla_fia_
     else:
         assert call.out is None
         assert not mla_fia_graph.tasks
-
-
-def test_dcp_window_split_attention_uses_mask_and_sanitizes_empty_history(monkeypatch) -> None:
-    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
-    impl.use_quant_flashmla = False
-    impl.num_heads = 1
-    impl.num_kv_heads = 1
-    impl.kv_lora_rank = 4
-    impl.qk_rope_head_dim = 2
-    impl.dcp_size = 2
-    impl.dcp_rank = 0
-    impl.sliding_window = 4
-    impl.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
-    impl._v_up_proj_batch_major = lambda output: output
-    table = torch.zeros(1, 3, dtype=torch.int32)
-    window_table = torch.zeros(1, 2, dtype=torch.int32)
-    decode = AscendMLADCPDecodeMetadata(
-        input_positions=torch.zeros(2, dtype=torch.int64),
-        block_table=table,
-        seq_lens=torch.tensor([2]),
-        max_seq_lens=2,
-        seq_lens_list=[2],
-        actual_seq_lengths_q=[2],
-        cp_history_seq_len=[0],
-        cp_window_history_seq_len=[0],
-        cp_window_block_table=window_table,
-        attn_mask=torch.zeros(2, 2, dtype=torch.bool),
-    )
-    calls = {}
-
-    def attention(_q, _q_rope, _k, _k_rope, **kwargs):
-        scope = kwargs["attention_kind"]
-        calls[scope] = kwargs
-        if scope is CPKVScope.HISTORY:
-            return torch.full((2, 1, 4), float("nan")), torch.full((2, 1, 1), float("nan"))
-        return torch.ones(2, 1, 4), torch.zeros(2, 1, 1)
-
-    impl._run_dcp_mtp_split_attention_op = attention
-    impl._merge_dcp_attention_output = lambda output, lse, **_kwargs: (output, lse)
-    main, side = Mock(), Mock()
-
-    @contextmanager
-    def stream_context(_stream):
-        yield
-
-    def combine(partials, _head_dim, scatter_dim, local_output, local_lse):
-        history_output, history_lse = partials
-        assert torch.count_nonzero(history_output) == 0
-        assert torch.isneginf(history_lse).all()
-        assert local_output is not None and local_lse is not None
-        return local_output
-
-    monkeypatch.setattr(mla_cp, "fused_dcp_lse_combine", combine)
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
-    monkeypatch.setattr(torch.npu, "stream", stream_context)
-    monkeypatch.setattr(mla_cp, "cp_decode_comm_stream", lambda: side)
-    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_args: None)
-    output = impl._forward_decode_split_attention(
-        torch.randn(2, 1, 4),
-        torch.randn(2, 1, 2),
-        torch.randn(1, 1, 4, 4),
-        torch.randn(1, 1, 4, 2),
-        torch.randn(2, 1, 4),
-        torch.randn(2, 1, 2),
-        4,
-        SimpleNamespace(external_flashmla=None, decode=decode),
-    )
-
-    assert torch.count_nonzero(output - 1) == 0
-    history = calls[CPKVScope.HISTORY]
-    assert history["block_table"] is window_table
-    assert history["actual_seq_lengths_kv"] == [0]
-    assert history["sparse_mode"] == 0 and history["inner_precise"] == 2
-    assert history["attn_mask"].shape == (1, 1, 2, 8)
-    assert history["attn_mask"].all()
-    current = calls[CPKVScope.CURRENT]
-    assert current["sparse_mode"] == 4
-    assert current["pre_tokens"] == 3 and current["next_tokens"] == 0
 
 
 @pytest.mark.parametrize(

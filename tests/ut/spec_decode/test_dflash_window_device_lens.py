@@ -37,7 +37,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
         (AscendMLAImpl, True, "flashmla", None),
         (AscendMLAImpl, True, "a3", None),
         (AscendMLAImpl, False, "fia", "must be causal"),
-        (AscendMlaDCPImpl, True, "fia", None),
+        (AscendMlaDCPImpl, True, "fia", "require FlashMLA or A3 MLA"),
         (AscendMlaDCPImpl, True, "flashmla", None),
         (AscendMlaDCPImpl, True, "a3", None),
         (AscendMlaDCPImpl, False, "fia", "must be causal"),
@@ -87,9 +87,7 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, erro
     else:
         spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
         band = provider != "fia"
-        is_dcp_fia = impl_cls is AscendMlaDCPImpl and not band
-        assert spec._windowed_fia_layers == (() if band or is_dcp_fia else ("window",))
-        assert spec._windowed_dcp_fia_layers == (("window",) if is_dcp_fia else ())
+        assert spec._windowed_fia_layers == (() if band else ("window",))
         assert spec._windowed_flashmla_builders == ((states["window"],) if band else ())
 
 
@@ -203,32 +201,6 @@ def test_full_proposal_skips_only_metadata_rebuilt_on_replay(monkeypatch):
         spec.use_a3_mla_sink = True
         assert build(full_desc) is None
         assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL]
-
-
-def test_dcp_window_uses_first_query_history_at_model_limit(monkeypatch):
-    spec = _spec([4096, 2048])
-    spec._windowed_dcp_fia_layers = ("window",)
-    spec.draft_max_seq_len = 4096
-    spec.num_speculative_steps = 7
-    spec.sample_pos = torch.tensor([4093, 0, 0, 0, 0, 0, 0, 2041, 0, 0, 0, 0, 0, 0])
-    supplied = []
-    monkeypatch.setattr(AscendDFlashSpeculator, "max_model_len", 4096, raising=False)
-    monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
-    _capture_factory(monkeypatch, supplied)
-    monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", lambda *args, **kwargs: {})
-
-    with draft_metadata_request_count(spec, 2):
-        spec._build_uniform_attn_metadata(
-            num_reqs=2,
-            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=16, num_reqs=2),
-            num_query_per_req=8,
-            seq_lens_cpu_upper_bound=spec.input_buffers.seq_lens,
-            step=8,
-            causal=True,
-        )
-
-    assert supplied[0]["seq_lens_cpu"].tolist() == [4096, 2048]
-    assert supplied[0]["num_computed_tokens_cpu"].tolist() == [4092, 2040]
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])

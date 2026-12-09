@@ -1113,27 +1113,6 @@ def test_mla_dcp_split_provider_binds_current_metadata(scope):
     assert task.kwargs["actual_seq_kvlen"] == [0, 0]
 
 
-def test_mla_dcp_history_provider_prefers_window_metadata():
-    full_table = torch.tensor([[0, 1, 2]], dtype=torch.int32)
-    window_table = torch.tensor([[1, 2]], dtype=torch.int32)
-    decode = SimpleNamespace(
-        actual_seq_lengths_q=[2],
-        cp_history_seq_len=[3],
-        block_table=full_table,
-        cp_window_history_seq_len=[1],
-        cp_window_block_table=window_table,
-    )
-    provider = MLADCPParamProvider("layer", CPKVScope.HISTORY, 2)
-
-    resolved = provider.resolve({"layer": SimpleNamespace(decode=decode)})
-
-    assert resolved == {
-        "actual_seq_qlen": [2],
-        "actual_seq_kvlen": [1],
-        "block_table": window_table,
-    }
-
-
 @pytest.mark.parametrize("scope", [CPKVScope.FULL, CPKVScope.HISTORY, CPKVScope.CURRENT])
 def test_mla_dcp_provider_rejects_missing_decode_metadata(scope):
     provider = MLADCPParamProvider("layer", scope, 2)
