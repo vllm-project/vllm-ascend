@@ -86,7 +86,7 @@ def _qli(
         qs,
         ks,
         topk,
-        1,
+        5,  # CANN MXFP4 mode
         candidate_topk_blocks=(candidate_topk_blocks if is_candidate_source else -1),
         candidate_block_size=(candidate_block_size if is_candidate_source else -1),
         **common,

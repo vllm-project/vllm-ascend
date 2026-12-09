@@ -158,7 +158,6 @@ def test_quant_flashmla_external_forward_passes_descales(monkeypatch):
     cache = torch.empty((2, 128, 1, 576), dtype=torch.float8_e4m3fn)
     metadata = SimpleNamespace(external_flashmla=flash)
     preprocessed = SimpleNamespace(ql_nope=q_nope, q_pe=q_pe, dequant_scale_q_nope=q_descale)
-    monkeypatch.setattr(mla_v1, "record_attention_compute_start", lambda: None)
 
     assert AscendMLAImpl._forward_external_flashmla(impl, preprocessed, cache, metadata) is latent
     passed_q_descale = adapter.attention.call_args.kwargs["q_descale"]

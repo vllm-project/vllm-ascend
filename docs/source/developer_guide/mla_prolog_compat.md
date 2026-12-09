@@ -9,12 +9,11 @@ reports and evidence limitations are recorded below.
 
 ## Diagnostic branch: native prefill, CANNBot decode
 
-`glm-cannbot-decode-only` is based on `5af1f31`. No new environment variable or
-serve argument is needed: retain the existing launch command, including
+No new environment variable or serve argument is needed: retain the existing launch command, including
 `FULL_DECODE_ONLY`. For selected CANNBot NoPE layers, only metadata classified
 as `DecodeOnly` with `num_prefills == 0` uses Prolog. Prefill, cache-hit prefill,
 chunked/mixed and other non-decode states use the existing native chain for the
-whole batch. Other backends and the legacy MLAPO token limit are unchanged.
+whole batch. The standard torch_npu provider retains its upstream routing.
 
 This is a pre-execution route choice, not an exception fallback. Original
 projection/norm parameters and prepared CANNBot weights remain loaded, and both
@@ -179,7 +178,7 @@ dependencies; they do not import the full vLLM runtime. CPU tests are not actual
 vendor execution, aarch64/cp312 validation or NPU numerical evidence. Run normal
 repository UT/CI in the supported environment before merge as well.
 
-Local validation on Windows x86_64 / Python 3.14.7 / Torch 2.14.0+cpu:
+Historical PR results (before the current main integration), on Windows x86_64 / Python 3.14.7 / Torch 2.14.0+cpu:
 78 operator/dispatcher tests and 286 SFA/KPool/opaque-boundary tests passed,
 including native-prefill/mixed routing, BF16 query recomputation, unchanged
 MXFP8 tuples, source-weight preservation and skipped/empty/padded queries. This

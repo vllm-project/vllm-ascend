@@ -108,8 +108,28 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
+
+`-v /root/.cache:/root/.cache` mounts the host's model cache. For weights elsewhere,
+add `-v <HOST_MODEL_PATH>:/models` to `docker run`, replacing `<HOST_MODEL_PATH>`
+with the actual absolute checkpoint directory, such as `/data/models/GLM-5.3-Flash`.
+Inside the container, set `MODEL_PATH=/models` in the serving scripts.
+
+`IMAGE` selects the software build; `NAME` identifies the container on its host.
+
+`--rm` removes the container when its main process exits. For a container that
+you want to reuse, omit `--rm`; resume it with `docker start -ai "$NAME"`.
+To leave an attached session without stopping it, use Ctrl-P followed by Ctrl-Q.
+With a detached container, enter it with `docker exec -it "$NAME" bash`.
+
+Run `npu-smi info` inside each container before starting vLLM. If it reports
+that the device is already used, check for other containers assigned the same
+NPUs using the [Ascend device-occupancy troubleshooting procedure](https://www.hiascend.com/document/detail/en/ModelZoo/releasedmodel/rmtes/rmtes_00014.html).
+Coordinate with their owners before stopping them; an empty compute-process
+list alone does not establish that a container has released its devices.
 
 === "950DT products"
 
@@ -470,7 +490,24 @@ Before starting any role script, verify [Multi-node Communication Environment](.
 
 The 950DT products, A3 series and A2 series deployments use the same `launch_online_dp.py` script to
 start one vLLM process per local DP rank. Save it on every Prefill and Decode
-node before following the platform-specific instructions below.
+node before following the platform-specific instructions below. Save the
+code block below as `launch_online_dp.py` in the same working directory as the
+role scripts on each node. Use this tutorial's launcher, rather than a different
+copy found in an older image; its arguments and DP1 handling are part of these
+examples. Use `python3` in the same environment as `vllm`.
+
+With `--net=host`, `LOCAL_IP` is this host's peer-reachable communication IP,
+and `NIC_NAME` is the interface that owns it. Inspect them inside the container:
+
+```shell
+ip -br -4 addr
+ip route get "<PEER_HOST_IP>"
+```
+
+The route's `src` and `dev` identify the selected source IP and interface.
+Confirm they are the intended communication network on both hosts. Use that
+interface for the socket variables and its IP for `HCCL_IF_IP` and
+`VLLM_HOST_IP`.
 
 ```python
 import argparse
@@ -717,7 +754,7 @@ For DP>1, the launcher executes the role script without filtering.
 
         ```shell
         P0_IP="<P0_IP>"
-        python launch_online_dp.py --template ./run_dp_template.sh \
+        python3 launch_online_dp.py --template ./run_dp_template.sh \
             --dp-size 1 --tp-size 1 --pcp-size 8 --dp-size-local 1 \
             --dp-rank-start 0 --dp-address "$P0_IP" --dp-rpc-port 12325 \
             --vllm-start-port 8000
@@ -727,7 +764,7 @@ For DP>1, the launcher executes the role script without filtering.
 
         ```shell
         D0_IP="<D0_IP>"
-        python launch_online_dp.py --template ./run_dp_template.sh \
+        python3 launch_online_dp.py --template ./run_dp_template.sh \
             --dp-size 8 --tp-size 1 --dp-size-local 8 \
             --dp-rank-start 0 --dp-address "$D0_IP" --dp-rpc-port 12325 \
             --vllm-start-port 8000
@@ -741,7 +778,7 @@ For DP>1, the launcher executes the role script without filtering.
     P0_IP="<P0_IP>"
     D0_IP="<D0_IP>"
 
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
         --host 0.0.0.0 --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
@@ -809,7 +846,7 @@ For DP>1, the launcher executes the role script without filtering.
     version of `fastokens` required by your vLLM build is installed in
     each container.
 
-    Start Decode first, then Prefill. In another terminal, check `<DECODE_NODE_IP>:9900/health` through port `9915` and `<PREFILL_NODE_IP>:9081/health` with `curl --fail`. Start the proxy only after all 17 endpoints respond successfully; inspect each launcher terminal if a rank fails to initialize.
+    In another terminal, check `<DECODE_NODE_IP>:9900/health` through port `9915` and `<PREFILL_NODE_IP>:9081/health` with `curl --fail`. Start the proxy only after all 17 endpoints respond successfully; inspect each launcher terminal if a rank fails to initialize.
 
     ##### A3 series Serving Scripts and Startup Commands
 
@@ -891,7 +928,7 @@ For DP>1, the launcher executes the role script without filtering.
     for DP1.
 
     ```shell
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p.sh \
       --dp-size 1 \
       --tp-size 1 \
@@ -978,7 +1015,7 @@ For DP>1, the launcher executes the role script without filtering.
     IP. The launcher assigns API ports `9900-9915`.
 
     ```shell
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d.sh \
       --dp-size 16 \
       --tp-size 1 \
@@ -1008,7 +1045,7 @@ For DP>1, the launcher executes the role script without filtering.
     D_PORT0=${D_PORT0:-9900}
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
       --host 0.0.0.0 \
       --port 8081 \
       --prefiller-hosts $(printf "$P_IP %.0s" $(seq 1 "$P_N")) \
@@ -1202,7 +1239,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     ```shell
     # P0
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p0.sh \
       --dp-size 2 \
       --tp-size 1 \
@@ -1214,7 +1251,7 @@ For DP>1, the launcher executes the role script without filtering.
       --vllm-start-port 9081
 
     # P1
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p1.sh \
       --dp-size 2 \
       --tp-size 1 \
@@ -1349,7 +1386,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     ```shell
     # D0
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d0.sh \
       --dp-size 8 \
       --tp-size 2 \
@@ -1359,7 +1396,7 @@ For DP>1, the launcher executes the role script without filtering.
       --vllm-start-port 9900
 
     # D1
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d1.sh \
       --dp-size 8 \
       --tp-size 2 \
@@ -1369,24 +1406,9 @@ For DP>1, the launcher executes the role script without filtering.
       --vllm-start-port 9900
     ```
 
-    ##### Startup order
-
-    Start the services in this order: the first node of each group, the
-    remaining nodes, then the proxy.
-
-    1. Complete the container and multi-node communication checks on all
-       four nodes.
-    2. Start P0 with the launcher command above (`--dp-rank-start 0`). P0
-       hosts the Prefill API endpoint and the Prefill DP master.
-    3. Start D0 with its launcher command (`--dp-rank-start 0`). D0 hosts
-       the Decode DP master and four API endpoints.
-    4. Immediately after launching P0 and D0, start P1 and D1 with their
-       commands (`--dp-rank-start 1` and `--dp-rank-start 4`). Each DP group
-       completes initialization after all its ranks have started.
-    5. After all ten engines are ready, verify the API endpoints on P0, D0,
-       and D1 with `curl http://127.0.0.1:<port>/v1/models` and check the
-       headless P1 initialization logs. Start the proxy, then send requests
-       to `<PREFILL_NODE0_IP>:8081`.
+    After all ten engines are ready, verify the API endpoints on P0, D0,
+    and D1 with `curl http://127.0.0.1:<port>/v1/models` and check the
+    headless P1 initialization logs.
 
     <a id="glm53-flash-a2-proxy"></a>
 
@@ -1405,7 +1427,7 @@ For DP>1, the launcher executes the role script without filtering.
     D1_IP="${D1_IP:-<DECODE_NODE1_IP>}"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
       --host 0.0.0.0 \
       --port 8081 \
       --prefiller-hosts "$P0_IP" \
@@ -1493,6 +1515,10 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     Keep `--use-replayssm` and `--enable-prefix-caching` on both roles,
     as in ordinary PD. Set `use_layerwise=true` for the Prefill
     `AscendStoreConnector` and `use_layerwise=false` for Decode.
+
+    For cold traffic with a long shared prefix and different suffixes, try adding
+    [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the Prefill command.
+    Check HBM and pool usage, since retaining more checkpoints can increase cache use.
 
     1. On the Prefill node, replace the final `--kv-transfer-config`
        argument in `run_dp_template.sh` with the following fragment.
@@ -1769,7 +1795,6 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     ##### Start the Services
 
-    Start the services in this order: Memcache MetaService → Decode → Prefill → Proxy.
     Each vLLM worker initializes its Memcache LocalService during startup.
 
     1. In a separate terminal in the Prefill container, start MetaService.
@@ -1789,7 +1814,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        the configured DRAM pool memory.
 
        ```shell
-       python launch_online_dp.py --template ./run_d.sh \
+       python3 launch_online_dp.py --template ./run_d.sh \
          --dp-size 16 --tp-size 1 --dp-address "<DECODE_NODE_IP>" \
          --vllm-start-port 9900
        ```
@@ -1799,7 +1824,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        the configured DRAM pool memory.
 
        ```shell
-       python launch_online_dp.py --template ./run_p.sh \
+       python3 launch_online_dp.py --template ./run_p.sh \
          --dp-size 1 --tp-size 1 --pcp-size 16 --dp-address "<PREFILL_NODE_IP>" \
          --vllm-start-port 9081
        ```
@@ -2033,14 +2058,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     ##### Start and verify the pool
 
-    Start the services in this order: MetaService, Decode, Prefill, then the
-    pool proxy. Start MetaService using Step 4 in the
+    Start MetaService using Step 4 in the
     [MemCache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend),
     with `MMC_META_CONFIG_PATH` pointing to `mmc-meta.conf`. Ensure the configured
     MetaService ports 5000/6000 and metrics port 8009 are reachable from all
     engine nodes.
 
-    Use the Section 5.3 launcher commands for D0/D1, then P0/P1 with the pool
+    Use the Section 5.3 launcher commands for the Prefill and Decode nodes with the pool
     role settings above. Wait for all eight Decode APIs on ports 8000-8003 and
     both Prefill APIs on port 8000 to become ready, and confirm the MemCache
     LocalServices initialize before starting the existing proxy on port 28000.
@@ -2130,7 +2154,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Follow the [vLLM-Ascend performance benchmark guide](../../developer_guide/performance_and_debug/performance_benchmark.md) for setup and workload examples. The [upstream vLLM benchmark reference](https://docs.vllm.ai/en/latest/benchmarking/) documents the shared benchmark CLI.
 
 ## 9 Performance Tuning
 
@@ -2154,6 +2178,12 @@ and role-specific settings when reproducing the deployment.
 
 The settings below refer to the [A3 series PD example](#glm53-flash-5-3-a3).
 Use the role-specific values in the 950DT products example when deploying on that hardware.
+
+A3 W8A8/INT8 and 950DT MXFP8/FP8 use different execution and memory
+layouts, so do not copy all optimization switches between them. For supported
+options and constraints, see [Additional Configuration](../../user_guide/configuration/additional_config.md),
+[Context Parallelism](../../user_guide/feature_guide/context_parallel.md) and
+[Graph Mode](../../user_guide/feature_guide/graph_mode.md).
 
 - Tune `--max-num-seqs` and `--max-num-batched-tokens` independently on each
   role. The reference uses 64 sequences and 16384 batched tokens on Prefill,
@@ -2184,7 +2214,7 @@ refer to [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blo
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: How to enable function calling for GLM-5.3-Flash?**
 
@@ -2199,3 +2229,7 @@ For common environment, installation, and general parameter issues, please refer
 - **Q: Does GLM-5.3-Flash support `enable_thinking: false`?**
 
   A: No, GLM-5.3-Flash does not support `enable_thinking`.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

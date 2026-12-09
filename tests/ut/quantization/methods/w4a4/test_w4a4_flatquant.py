@@ -215,6 +215,40 @@ class TestW4A4FlatQuantDynamic(unittest.TestCase):
         self.assertEqual(layer.left_trans.shape, (24, 24))
         self.assertTrue(layer.left_trans.is_contiguous())
 
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_flatquant.pack_int4_weights")
+    def test_process_weights_preserves_transform_parameter_objects(self, mock_pack_weights):
+        layer = nn.Module()
+        layer.weight = nn.Parameter(
+            torch.randint(-8, 7, (self.output_size, self.input_size), dtype=torch.int8),
+            requires_grad=False,
+        )
+        layer.weight_scale = nn.Parameter(torch.randn(self.output_size, 1, dtype=torch.bfloat16), requires_grad=False)
+        layer.weight_offset = nn.Parameter(torch.randn(self.output_size, 1, dtype=torch.bfloat16), requires_grad=False)
+        layer.left_trans = nn.Parameter(torch.randn(24, 24), requires_grad=False)
+        layer.right_trans = nn.Parameter(torch.randn(32, 32), requires_grad=False)
+        layer.clip_ratio = nn.Parameter(torch.tensor([0.9], dtype=torch.bfloat16), requires_grad=False)
+
+        loader = object()
+        for param in (layer.left_trans, layer.right_trans, layer.clip_ratio):
+            param.weight_loader = loader
+        orig_left, orig_right, orig_clip = layer.left_trans, layer.right_trans, layer.clip_ratio
+        orig_left_ptr = orig_left.data_ptr()
+        expected_left = orig_left.data.t().contiguous().clone()
+        mock_pack_weights.return_value = torch.randint(
+            0, 100, (self.output_size, self.input_size // 8), dtype=torch.int32
+        )
+
+        self.method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.left_trans, orig_left)
+        self.assertIs(layer.right_trans, orig_right)
+        self.assertIs(layer.clip_ratio, orig_clip)
+        self.assertEqual(layer.left_trans.data_ptr(), orig_left_ptr)
+        self.assertTrue(torch.equal(layer.left_trans.data, expected_left))
+        for param in (layer.left_trans, layer.right_trans, layer.clip_ratio):
+            self.assertIs(param.weight_loader, loader)
+            self.assertFalse(param.requires_grad)
+
 
 if __name__ == "__main__":
     unittest.main(argv=["first-arg-is-ignored"], exit=False)

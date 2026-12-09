@@ -326,7 +326,7 @@ For more details about Npugraph_ex, see the [Npugraph_ex guide](https://www.hias
 
 ## Using XliteGraph {: #using-xlitegraph }
 
-XliteGraph is an optional graph path for the Llama and Qwen dense series, the Qwen MoE series, Qwen3-VL, and DeepSeek-V3 / V3.2-class MoE models (including GLM-4 / GLM-5 / GLM-5.1 and MiniMax-M2). It requires the `xlite` package to be installed and is configured through the `xlite_graph_config` additional-config key (see the `xlite_graph_config` table under [Configuration options](../configuration/additional_config.md#configuration-options)).
+XliteGraph is an optional graph path for a subset of model families. It requires the `xlite` package to be installed and is configured through the `xlite_graph_config` additional-config key (see the `xlite_graph_config` table under [Configuration options](../configuration/additional_config.md#configuration-options)).
 
 Install Xlite first:
 
@@ -353,17 +353,9 @@ In **full mode**, the budget is `max-num-batched-tokens`, so the xlite runtime d
 
 ### Supported models
 
-The xlite adapter registers architectures by their `config.json` `architectures` field. The currently supported set:
-
-| Architecture | Attention | Adapter |
-|---|---|---|
-| `LlamaForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM` | MHA | `StandardXliteModel` |
-| `Qwen3VLForConditionalGeneration` | MHA (multimodal) | `StandardXliteModel` |
-| `Qwen3MoeForCausalLM`, `Qwen3VLMoeForConditionalGeneration` | MHA + MoE | `QwenMoeXliteModel` |
-| `Glm4MoeForCausalLM` | MHA + MoE | `Glm4MoeXliteModel` |
-| `DeepseekV3ForCausalLM` | MLA + MoE | `DeepseekV3XliteModel` |
-| `DeepseekV32ForCausalLM`, `GlmMoeDsaForCausalLM` | DSA + MoE | `DeepseekV32XliteModel` |
-| `MiniMaxM2ForCausalLM` | MHA + MoE | `MiniMaxM2XliteModel` |
+The xlite adapter registers architectures by their `config.json` `architectures` field. See the
+[Xlite model guide](https://atomgit.com/openeuler/GVirt/blob/master/xlite/doc/user_guide/models.md)
+for the supported model list.
 
 ### Example
 

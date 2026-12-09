@@ -22,4 +22,20 @@ enum struct AscendType {
     BF16 = 1,
     FP32 = 2,
 };
+
+// Scalar and vector pipelines are independent. On arch 200 (Atlas 310P) they
+// are not ordered automatically, so an explicit flag is required before a
+// vector op consumes data written by SetValue and before GetValue reads a
+// vector op result. On arch 220 this is a no-op in practice but still legal.
+// This header is also included from host-only translation units, which have no
+// AscendC kernel API, so the helper is device-only.
+#if defined(__CCE_AICORE__)
+template <AscendC::HardEvent event>
+__aicore__ inline void SetWaitFlag()
+{
+    event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(event));
+    AscendC::SetFlag<event>(eventId);
+    AscendC::WaitFlag<event>(eventId);
+}
+#endif
 }

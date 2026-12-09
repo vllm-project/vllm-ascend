@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
@@ -32,16 +33,38 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
-from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+
+
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class EngramOffloadConfig:
+    """A shared MemFabric pool spanning independent prefill/decode engines.
+
+    MemFabric discovers ranks and contributors and synchronizes table readiness
+    through the native ConfigStore at ``store_url``.
+    """
+
+    store_url: str
+    world_size: int
+    contribute: bool
+    timeout_seconds: int = 1800
+
+    @model_validator(mode="after")
+    def validate_layout(self):
+        endpoint = urlparse(self.store_url)
+        if endpoint.scheme != "tcp" or not endpoint.hostname or not endpoint.port:
+            raise ValueError("shared_engram.store_url must be tcp://host:port, with port in [1, 65535]")
+        if self.world_size <= 0 or self.timeout_seconds <= 0:
+            raise ValueError("shared_engram world size and timeout must be positive")
+        return self
 
 
 def is_mega_moe_supported() -> bool:
@@ -458,35 +481,102 @@ class SharedEngramConfig:
 
     model_config = ConfigDict(extra="forbid")
     backend: Literal["a2", "a3", "a5"]
-    endpoint: str
+    endpoints: list[str]
     capacity: int = 65536
     library_path: str | None = None
     listen_port: int | None = None
     local_comm_res: str | None = None
+    timeout_seconds: int | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _validate_backend_options(cls, data: Any) -> Any:
         options = data.kwargs if isinstance(data, ArgsKwargs) else data
-        if isinstance(options, dict) and options.get("backend") == "a3":
-            # Serialized dataclasses include the other backend's default fields.
-            defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
-            if any(name in options and options[name] != default for name, default in defaults.items()):
-                raise ValueError("A3 does not accept A2/A5 shared Engram options")
+        if isinstance(options, dict):
+            options = dict(options)
+            if "endpoint" in options:
+                if "endpoints" in options:
+                    raise ValueError("set only one of shared Engram endpoint or endpoints")
+                endpoint = options.pop("endpoint")
+                if not isinstance(endpoint, str):
+                    raise ValueError("legacy shared Engram endpoint must be a single host:port string")
+                options["endpoints"] = [endpoint]
+            if options.get("backend") == "a3":
+                # Serialized dataclasses include the other backend's default fields.
+                defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
+                if any(name in options and options[name] != default for name, default in defaults.items()):
+                    raise ValueError("A3 does not accept A2/A5 shared Engram options")
+            if isinstance(data, ArgsKwargs):
+                return ArgsKwargs(data.args, options)
+            return options
         return data
 
     @model_validator(mode="after")
     def _validate(self):
-        host, separator, port = self.endpoint.rpartition(":")
-        if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
-            raise ValueError("shared Engram endpoint must be host:port")
+        if not self.endpoints:
+            raise ValueError("shared Engram endpoints must not be empty")
+        if len(set(self.endpoints)) != len(self.endpoints):
+            raise ValueError("shared Engram endpoints must be distinct")
+        for endpoint in self.endpoints:
+            host, separator, port = endpoint.rpartition(":")
+            if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
+                raise ValueError("shared Engram endpoint must be host:port")
         if not 0 < self.capacity <= 262144:
             raise ValueError("shared Engram capacity must be in [1, 262144]")
         if self.listen_port is not None and not 0 < self.listen_port < 65536:
             raise ValueError("shared Engram listen_port must be in [1, 65535]")
         if self.listen_port is not None and self.local_comm_res:
             raise ValueError("listen_port and local_comm_res are mutually exclusive")
+        if self.timeout_seconds is not None and self.timeout_seconds <= 0:
+            raise ValueError("shared Engram timeout_seconds must be positive")
         return self
+
+
+def has_deepseek_v41_engram(vllm_config: VllmConfig) -> bool:
+    model = vllm_config.model_config
+    spec = vllm_config.speculative_config
+    if spec is not None and model is spec.draft_model_config:
+        model = spec.target_model_config
+    return (
+        model is not None
+        and getattr(model, "architecture", None) == "DeepseekV41ForCausalLM"
+        and bool(getattr(model.hf_text_config, "engram_layer_ids", None))
+    )
+
+
+def normalize_engram_config(vllm_config: VllmConfig) -> None:
+    """Resolve the unified input before upstream Engram validation and hashing."""
+    additional = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional, dict) or "engram_config" not in additional:
+        return
+
+    from vllm.config.engram import EngramConfig
+
+    options = TypeAdapter(dict[str, Any]).validate_python(additional["engram_config"])
+    embedded = options.pop("embedded_pool", None)
+    standalone = options.pop("standalone_pool", None)
+    if sum(pool is not None for pool in (embedded, standalone, additional.get("shared_engram"))) > 1:
+        raise ValueError("Configure only one shared pool")
+
+    upstream = vllm_config.engram_config
+    values = dataclasses.asdict(upstream) if upstream is not None else {}
+    engram = EngramConfig(**(values | options))
+
+    pool = None
+    if embedded is not None:
+        pool = TypeAdapter(EngramOffloadConfig).validate_python(embedded)
+    elif standalone is not None:
+        owner = TypeAdapter(dict[str, Any]).validate_python(standalone)
+        backend = get_ascend_device_type().name.lower()
+        if owner.setdefault("backend", backend) != backend:
+            raise ValueError("standalone_pool backend must match the detected device")
+        pool = TypeAdapter(SharedEngramConfig).validate_python(owner)
+
+    resolved = {name: value for name, value in additional.items() if name != "engram_config"}
+    if pool is not None:
+        resolved["shared_engram"] = dataclasses.asdict(pool)
+    vllm_config.engram_config = engram
+    vllm_config.additional_config = resolved
 
 
 @config(config=ConfigDict(frozen=True))
@@ -543,7 +633,6 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
-            "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
@@ -665,7 +754,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
-    shared_engram: SharedEngramConfig | None = None
+    shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -678,7 +767,6 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
@@ -728,6 +816,10 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
+    # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
+    operator_timeout_ms: int = 0
+    # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
+    npu_op_timeout_seconds: int = 60
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -807,24 +899,53 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
-        if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
+        shared_config = self.shared_engram
+        offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
+        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
-        if self.shared_engram is not None and self.shared_engram.backend == "a3":
+        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")
             if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:
                 raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
+        if offload_config is not None:
+            if engram_config is None or not engram_config.cpu_offload:
+                raise ValueError("shared_engram requires Engram cpu_offload to be enabled")
+            if vc.model_config.enable_sleep_mode:
+                raise ValueError("shared_engram does not support sleep mode")
+            if vc.load_config.load_format != "dummy" and (
+                vc.load_config.load_format not in ("auto", "safetensors")
+                or vc.load_config.safetensors_load_strategy not in (None, "lazy")
+            ):
+                raise ValueError("shared_engram requires auto/safetensors loading with the lazy safetensors strategy")
+            if vc.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError("shared_engram worker pools currently require pipeline_parallel_size=1")
+            workers = (
+                vc.parallel_config.tensor_parallel_size
+                * vc.parallel_config.pipeline_parallel_size
+                * vc.parallel_config.prefill_context_parallel_size
+                * vc.parallel_config.data_parallel_size
+            )
+            if workers > offload_config.world_size:
+                raise ValueError("shared_engram engine worker count exceeds the pool world size")
         if (
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)
             and not engram_config.dp_shared_memory
             and (vc.parallel_config.data_parallel_size > 1 or vc.parallel_config.prefill_context_parallel_size > 1)
         ):
-            # DP-dummy ranks have no hash work in MRV2. Share host tables
-            # across DP and PCP peers to avoid per-step lookup collectives.
+            if has_deepseek_v41_engram(vc):
+                dp = vc.parallel_config.data_parallel_size
+                pcp = vc.parallel_config.prefill_context_parallel_size
+                message = (
+                    "DeepSeek V4.1 Engram CPU offload requires dp_shared_memory=true "
+                    f"when DP or PCP is greater than 1 (DP={dp}, PCP={pcp})."
+                )
+                logger.error(message)
+                raise ValueError(message)
             engram_config.dp_shared_memory = True
         if self.enable_force_eplb:
             logger.warning(
@@ -1074,6 +1195,14 @@ class AscendConfig:
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
+
+        # Reject 0 because HCCL treats it as no timeout.
+        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout_seconds < 1:
+            raise ValueError(
+                f"npu_op_timeout_seconds must be an integer of at least 1 second, got {self.npu_op_timeout_seconds}"
+            )
+        if vc.parallel_config.enable_fault_tolerance and is_950():
+            logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
 
     @property

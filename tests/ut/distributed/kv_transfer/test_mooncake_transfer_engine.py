@@ -196,74 +196,6 @@ class TestGlobalTE(unittest.TestCase):
         self.assertEqual(global_te._unregistered_ptrs, set())
         self.assertEqual(global_te.transfer_engine.register_memory.call_count, 4)
 
-    def test_late_registration_is_preserved_across_sleep_and_wake(self):
-        global_te = self.global_te_cls()
-        engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
-        engine.register_memory.return_value = 0
-        engine.unregister_memory.return_value = 0
-        global_te.transfer_engine = engine
-
-        global_te.register_buffer([0x1000], [128])
-        global_te.register_buffer([0x1000, 0x2000, 0x2000], [128, 256, 256])
-        global_te.unregister_buffer()
-        global_te.unregister_buffer()
-        global_te.reregister_buffer()
-        global_te.reregister_buffer()
-
-        self.assertEqual(engine.unregister_memory.call_args_list, [call(0x1000), call(0x2000)])
-        self.assertEqual(
-            engine.register_memory.call_args_list,
-            [call(0x1000, 128), call(0x2000, 256), call(0x1000, 128), call(0x2000, 256)],
-        )
-        self.assertEqual(global_te._unregistered_ptrs, set())
-
-    def test_register_after_sleep_leaves_known_buffers_for_wake(self):
-        global_te = self.global_te_cls()
-        engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
-        engine.register_memory.return_value = 0
-        engine.unregister_memory.return_value = 0
-        global_te.transfer_engine = engine
-        global_te.register_buffer([0x1000], [128])
-        global_te.unregister_buffer()
-        global_te.register_buffer([0x1000, 0x2000], [128, 256])
-        self.assertEqual(global_te._unregistered_ptrs, {0x1000})
-        global_te.reregister_buffer()
-
-        self.assertEqual(
-            engine.register_memory.call_args_list, [call(0x1000, 128), call(0x2000, 256), call(0x1000, 128)]
-        )
-
-    def test_late_registration_after_partial_unregister_preserves_recovery(self):
-        global_te = self.global_te_cls()
-        engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
-        engine.register_memory.return_value = 0
-        engine.unregister_memory.side_effect = [0, -1]
-        global_te.transfer_engine = engine
-        global_te.register_buffer([0x1000, 0x2000], [128, 256])
-        with self.assertRaisesRegex(RuntimeError, "ptr=0x2000"):
-            global_te.unregister_buffer()
-        global_te.register_buffer([0x1000, 0x2000, 0x3000], [128, 256, 512])
-        self.assertEqual(global_te._unregistered_ptrs, {0x1000})
-        global_te.reregister_buffer()
-        self.assertEqual(
-            engine.register_memory.call_args_list,
-            [call(0x1000, 128), call(0x2000, 256), call(0x3000, 512), call(0x1000, 128)],
-        )
-        self.assertEqual(global_te._unregistered_ptrs, set())
-
-    def test_partial_initial_registration_retries_only_unregistered_regions(self):
-        global_te = self.global_te_cls()
-        engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
-        engine.register_memory.side_effect = [0, -1, 0]
-        global_te.transfer_engine = engine
-        with self.assertRaisesRegex(RuntimeError, "ptr=0x2000"):
-            global_te.register_buffer([0x1000, 0x2000], [128, 256])
-        self.assertEqual(global_te.registered_buffers, [(0x1000, 128)])
-        global_te.register_buffer([0x1000, 0x2000], [128, 256])
-        self.assertEqual(
-            engine.register_memory.call_args_list, [call(0x1000, 128), call(0x2000, 256), call(0x2000, 256)]
-        )
-
     def test_unregister_failure_leaves_completed_buffers_unregistered(self):
         global_te = self.global_te_cls()
         global_te.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
@@ -369,24 +301,25 @@ class TestGlobalTE(unittest.TestCase):
         )
         self.assertEqual(global_te._unregistered_ptrs, set())
 
-    def test_same_ptr_size_pair_is_registered_once(self):
-        backend = self.global_te_cls()
-        backend.transfer_engine = MagicMock()
-        backend.transfer_engine.register_memory.return_value = 0
+    def test_later_connector_views_preserve_the_first_registration_batch(self):
+        global_te = self.global_te_cls()
+        regions: list[tuple[int, int]] = []
 
-        backend.register_buffer([0x1000, 0x2000], [64, 128])
-        backend.register_buffer([0x1000, 0x2000, 0x3000], [64, 128, 256])
+        def reject_overlap(ptr, size):
+            if any(ptr < start + length and start < ptr + size for start, length in regions):
+                return -7
+            regions.append((ptr, size))
+            return 0
 
-        self.assertEqual(
-            backend.transfer_engine.register_memory.call_args_list,
-            [
-                unittest.mock.call(0x1000, 64),
-                unittest.mock.call(0x2000, 128),
-                unittest.mock.call(0x3000, 256),
-            ],
-        )
-        self.assertEqual(backend.registered_buffers, [(0x1000, 64), (0x2000, 128), (0x3000, 256)])
-        self.assertEqual(backend._unregistered_ptrs, set())
+        engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+        engine.register_memory.side_effect = reject_overlap
+        global_te.transfer_engine = engine
+        global_te.register_buffer([0x1000], [512])
+        for ptr, size in ((0x1000, 512), (0x1000, 256), (0x1000, 1024), (0x1100, 512), (0x3000, 256)):
+            global_te.register_buffer([ptr], [size])
+
+        engine.register_memory.assert_called_once_with(0x1000, 512)
+        self.assertEqual(global_te.registered_buffers, [(0x1000, 512)])
 
     def test_failed_registration_is_not_cached(self):
         backend = self.global_te_cls()

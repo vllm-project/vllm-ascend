@@ -26,7 +26,8 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
+from vllm.v1.kv_cache_interface import MambaSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     AscendStoreKVEvents,
@@ -194,6 +195,15 @@ class TestLookupKeyServer(unittest.TestCase):
                 socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = response
                 self.assertEqual(client.lookup(48, [b"hash"], [0, 1]), result)
+                # Feed the actual client-generated multipart frame back through the server.
+                self.assertEqual(client.lookup(48, [b"hash"], [0, 1], draft_suffixes=[17]), result)
+                frames = socket.send_multipart.call_args.args[0]
+                socket.recv_multipart.side_effect = [frames, ZMQError("receive failed")]
+                thread.call_args.kwargs["target"]()
+                worker.lookup_scheduler.assert_called_with(
+                    48, [b"hash".hex()], [0, 1], use_layerwise=False, hbm_hit_tokens=0, draft_suffixes=[17]
+                )
+                socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = [b"\x00"]
                 with self.assertRaises(ValidationError):
                     client.lookup(48, [b"hash"])
@@ -268,6 +278,17 @@ class TestLookupKeyServer(unittest.TestCase):
 
 
 class TestAscendStoreConnector(unittest.TestCase):
+    def test_sleep_wake_reaches_worker_store(self):
+        connector = AscendStoreConnector.__new__(AscendStoreConnector)
+        connector.connector_worker = MagicMock()
+        store = connector.connector_worker.m_store
+
+        connector.unregister_kv_caches()
+        store.unregister_kv_caches.assert_called_once_with()
+        store.restore_kv_caches.assert_not_called()
+        connector.restore_kv_caches()
+        store.restore_kv_caches.assert_called_once_with()
+
     def test_hybrid_failures_use_request_results(self):
         for layerwise in (False, True):
             with self.subTest(layerwise=layerwise):
@@ -842,9 +863,7 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
     def test_requires_piecewise_for_cudagraph(self):
         cases = [
             ({"use_layerwise": True}, True),
-            ({"use_layerwise": True, "backend": "memcache"}, False),
             ({"use_layerwise": False}, False),
-            ({"use_layerwise": False, "backend": "memcache"}, False),
             ({}, False),
         ]
         for config, expected in cases:
@@ -907,9 +926,6 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
                 role=KVConnectorRole.WORKER,
                 kv_cache_config=None,
             )
-            metadata = AscendConnectorMetadata(set())
-            metadata.requests = [types.SimpleNamespace(load_spec=types.SimpleNamespace(can_load=True))]
-            connector.bind_connector_metadata(metadata)
             mamba_state = MagicMock()
             mamba_state.do_mamba_copy_for_layer.side_effect = lambda layer: call_order.append("copy:" + layer)
             self.assertTrue(connector.prepare_mamba_state_copy(mamba_state))
@@ -925,62 +941,7 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
         connector.requires_mamba_state_copy_after_layer_load = True
 
         with self.assertRaisesRegex(TypeError, "expects a mamba hybrid model state"):
-            connector.has_pending_layerwise_load = MagicMock(return_value=True)
             connector.prepare_mamba_state_copy(object())
-
-    def test_memcache_mamba_state_copy_stays_bulk_without_layerwise_load(self):
-        from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-
-        with (
-            patch.object(self.connector_mod, "create_kv_pool_worker"),
-            patch.object(self.connector_mod, "LookupKeyServer"),
-        ):
-            config = MagicMock()
-            config.kv_transfer_config.kv_role = "kv_consumer"
-            config.kv_transfer_config.kv_connector = "AscendStoreConnector"
-            config.kv_transfer_config.kv_connector_extra_config = {
-                "backend": "memcache",
-                "use_layerwise": True,
-            }
-            config.parallel_config.rank = 0
-            connector = self.connector_mod.AscendStoreConnector(
-                vllm_config=config,
-                role=KVConnectorRole.WORKER,
-                kv_cache_config=None,
-            )
-            metadata = AscendConnectorMetadata(set())
-            metadata.requests = [types.SimpleNamespace(load_spec=None)]
-            connector.bind_connector_metadata(metadata)
-
-            self.assertFalse(connector.has_pending_layerwise_load())
-            self.assertFalse(connector.prepare_mamba_state_copy(MagicMock()))
-
-    def test_mooncake_mamba_state_copy_keeps_legacy_deferral(self):
-        from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-
-        with (
-            patch.object(self.connector_mod, "create_kv_pool_worker"),
-            patch.object(self.connector_mod, "LookupKeyServer"),
-        ):
-            config = MagicMock()
-            config.kv_transfer_config.kv_role = "kv_consumer"
-            config.kv_transfer_config.kv_connector = "AscendStoreConnector"
-            config.kv_transfer_config.kv_connector_extra_config = {
-                "backend": "mooncake",
-                "use_layerwise": True,
-            }
-            config.parallel_config.rank = 0
-            connector = self.connector_mod.AscendStoreConnector(
-                vllm_config=config,
-                role=KVConnectorRole.WORKER,
-                kv_cache_config=None,
-            )
-            metadata = AscendConnectorMetadata(set())
-            metadata.requests = [types.SimpleNamespace(load_spec=None)]
-            connector.bind_connector_metadata(metadata)
-
-            self.assertTrue(connector.has_pending_layerwise_load())
-            self.assertTrue(connector.prepare_mamba_state_copy(MagicMock()))
 
     def _make_shared_layer_connector(self, mamba_state=True):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -1049,9 +1010,6 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
                 role=KVConnectorRole.WORKER,
                 kv_cache_config=None,
             )
-            metadata = AscendConnectorMetadata(set())
-            metadata.requests = [types.SimpleNamespace(load_spec=types.SimpleNamespace(can_load=True))]
-            connector.bind_connector_metadata(metadata)
             self.assertTrue(connector.prepare_mamba_state_copy(MagicMock()))
             connector.finish_mamba_state_copy()
 

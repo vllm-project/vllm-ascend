@@ -93,7 +93,6 @@ def _quant_globals():
         MX_GROUP_SIZE=32,
         AscendW8A8MXFP8DynamicLinearMethod=Mxfp8Method,
         AscendW8A8DynamicLinearMethod=DynamicMethod,
-        AscendW8A8LinearMethod=StaticMethod,
         AscendUnquantizedLinearMethod=UnquantizedMethod,
     )
 
@@ -256,7 +255,7 @@ def indexer_wrapper_cls():
 
 @pytest.fixture
 def routing(sfa_helpers, indexer, indexer_wrapper_cls):
-    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
+    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object())
     family = SimpleNamespace(FP8_OPTIMIZED=object())
     capability = SimpleNamespace(SFA_NOPE_PROLOG_V3=object())
     profile = SimpleNamespace(device_adaptor_family=family.FP8_OPTIMIZED, supports=lambda cap: False)
@@ -269,10 +268,10 @@ def routing(sfa_helpers, indexer, indexer_wrapper_cls):
         "_get_layer_quant_method",
         "_resolve_preprocess_type",
         "_fused_preprocess_type",
-        "_get_fused_type_unsupported_reasons",
+        "_get_prolog_v3_unsupported_reasons",
         "_get_nope_prolog_unsupported_reasons",
         "_uses_native_indexer_query",
-        "_try_enable_type",
+        "_try_enable_prolog_v3",
     ]
     cls = _extract_class(
         SFA_PATH,
@@ -317,16 +316,13 @@ def routing(sfa_helpers, indexer, indexer_wrapper_cls):
     impl.q_a_layernorm = object()
     impl.kv_a_layernorm = object()
     impl.is_kv_consumer = False
-    impl.enable_mlapo = False
     impl._process_weights_for_fused_prolog_v3 = Mock()
-    impl._process_weights_for_fused_mlapo = Mock()
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
     return SimpleNamespace(
         impl=impl, pp=pp, profile=profile, capability=capability, ascend=ascend, device_operator=device_operator
     )
 
 
-@pytest.mark.parametrize("tokens", [1, 128, 8192])
 @pytest.mark.parametrize(
     "backend,rope,preprocess,state,prefills,expected",
     [
@@ -342,14 +338,14 @@ def routing(sfa_helpers, indexer, indexer_wrapper_cls):
         ("cannbot", 64, "PROLOG_V3", "PrefillNoCache", 1, "PROLOG_V3"),
     ],
 )
-def test_cannbot_runtime_decode_only_policy(tokens, backend, rope, preprocess, state, prefills, expected):
-    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
+def test_cannbot_runtime_decode_only_policy(backend, rope, preprocess, state, prefills, expected):
+    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object())
     states = SimpleNamespace(DecodeOnly="DecodeOnly")
     cls = _extract_class(
         SFA_PATH,
         "AscendSFAImpl",
         ["_runtime_preprocess_type", "_uses_cannbot_prolog"],
-        dict(PreprocessType=pp, AscendAttentionState=states, MLAPO_MAX_SUPPORTED_TOKENS=1024),
+        dict(PreprocessType=pp, AscendAttentionState=states),
     )
     impl = cls()
     impl.preprocess_type = getattr(pp, preprocess)
@@ -357,48 +353,65 @@ def test_cannbot_runtime_decode_only_policy(tokens, backend, rope, preprocess, s
     impl.qk_rope_head_dim = rope
     prepared = impl._mla_prolog_prepared = object()
     metadata = SimpleNamespace(attn_state=state, num_prefills=prefills)
-    assert impl._runtime_preprocess_type(metadata, tokens) is getattr(pp, expected)
+    assert impl._runtime_preprocess_type(metadata) is getattr(pp, expected)
     # Routing must not invalidate prepared decode weights or persist a prefill fallback.
     assert impl.preprocess_type is getattr(pp, preprocess)
     assert impl._mla_prolog_prepared is prepared
     if backend == "cannbot" and rope == 0 and preprocess == "PROLOG_V3":
         metadata.attn_state, metadata.num_prefills = "DecodeOnly", 0
-        assert impl._runtime_preprocess_type(metadata, 128) is pp.PROLOG_V3
+        assert impl._runtime_preprocess_type(metadata) is pp.PROLOG_V3
 
 
-@pytest.mark.parametrize("tokens", [1024, 1025])
-def test_decode_only_policy_preserves_legacy_mlapo_limit(tokens):
-    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
+def test_forward_does_not_use_load_time_route_for_gate_or_preprocessing():
+    tree = ast.parse(SFA_PATH.read_text(encoding="utf-8"))
+    impl = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendSFAImpl")
+    forward = next(node for node in impl.body if isinstance(node, ast.FunctionDef) and node.name == "_forward_impl")
+    assert not any(isinstance(node, ast.Attribute) and node.attr == "preprocess_type" for node in ast.walk(forward))
+
+
+def test_forward_selects_batch_route_before_cache_write(sfa_helpers):
+    # Exercise dispatch in the real forward body, not just the policy helper:
+    # using the load-time route by mistake would dispatch Prolog in prefill.
+    class RouteReached(Exception):
+        pass
+
+    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object())
     cls = _extract_class(
         SFA_PATH,
         "AscendSFAImpl",
-        ["_runtime_preprocess_type"],
-        dict(PreprocessType=pp, MLAPO_MAX_SUPPORTED_TOKENS=1024),
+        ["_forward_impl", "_runtime_preprocess_type", "_uses_cannbot_prolog"],
+        dict(
+            **sfa_helpers,
+            PreprocessType=pp,
+            AscendAttentionState=SimpleNamespace(DecodeOnly="decode"),
+            OProjRowParallelOp=type("OProjRowParallelOp", (), {}),
+            get_forward_context=lambda: SimpleNamespace(cudagraph_runtime_mode="full"),
+            CUDAGraphMode=SimpleNamespace(FULL="full"),
+            wait_for_kv_layer_from_connector=Mock(),
+        ),
     )
     impl = cls()
-    impl.preprocess_type = pp.MLAPO
-    assert impl._runtime_preprocess_type(None, tokens) is (pp.MLAPO if tokens <= 1024 else pp.NATIVE)
-
-
-def test_forward_selects_runtime_policy_before_prolog_dispatch():
-    tree = ast.parse(SFA_PATH.read_text(encoding="utf-8"))
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendSFAImpl")
-    forward = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_forward_impl")
-    choices = [
-        node
-        for node in ast.walk(forward)
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "fused_type" for t in node.targets)
-    ]
-    assert len(choices) == 1
-    assert ast.unparse(choices[0].value) == "self._runtime_preprocess_type(attn_metadata, num_input_tokens)"
-    prolog_calls = [
-        node
-        for node in ast.walk(forward)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_sfa_preprocess_prolog_v3"
-    ]
-    assert prolog_calls and all(choices[0].lineno < call.lineno for call in prolog_calls)
+    impl.preprocess_type = pp.PROLOG_V3
+    impl._mla_prolog_backend = "cannbot"
+    impl.qk_rope_head_dim = 0
+    impl.enable_sparse_sfa_turboquant = impl.pcp_enabled = impl.runtime_has_indexer = False
+    impl.o_proj = impl.g_proj = impl.layerwise_kv_cache_hook = None
+    impl._compose_sfa_kv_cache = lambda cache: cache
+    impl._get_sfa_kv_slot_mapping = lambda metadata: metadata.slot_mapping
+    impl._get_indexer_attn_metadata = Mock(return_value=None)
+    impl._start_o_proj_weight_gather = Mock()
+    impl.fused_qkv_a_proj = Mock(side_effect=RouteReached("native"))
+    impl._sfa_preprocess_prolog_v3 = Mock(side_effect=RouteReached("prolog"))
+    hidden = torch.ones(2, 4)
+    cache = (torch.empty(2, 4),)
+    metadata = SimpleNamespace(slot_mapping=torch.arange(2), cos=None, sin=None, cum_query_lens=None, seq_lens=None)
+    for state, prefills, expected in (("mixed", 1, "native"), ("decode", 0, "prolog"), ("decode", 1, "native")):
+        metadata.attn_state, metadata.num_prefills = state, prefills
+        with pytest.raises(RouteReached, match=expected):
+            impl._forward_impl("layer", hidden, cache, metadata, torch.empty_like(hidden))
+    assert impl.fused_qkv_a_proj.call_count == 2
+    impl._sfa_preprocess_prolog_v3.assert_called_once()
+    assert impl._sfa_preprocess_prolog_v3.call_args.kwargs["kv_cache"] is cache
 
 
 @pytest.mark.parametrize("method", [None, DynamicMethod(), StaticMethod()])
@@ -439,7 +452,6 @@ def test_default_nope_a5_mxfp8_selects_prolog(routing, enforce_eager):
     assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.PROLOG_V3
     assert not impl._nope_native_indexer_query
     impl._process_weights_for_fused_prolog_v3.assert_called_once_with()
-    impl._process_weights_for_fused_mlapo.assert_not_called()
 
 
 @pytest.mark.parametrize("method", [None, DynamicMethod(), Mxfp8Method()])
@@ -884,7 +896,7 @@ def test_non_cannbot_prolog_still_rejects_bf16_indexer(routing):
     impl._mla_prolog_backend = "torch_npu"
     impl.qk_rope_head_dim = 64
     impl.indexer.wq_b = impl.indexer.impl.wq_b = _bf16_projection()
-    reasons = impl._get_fused_type_unsupported_reasons(routing.pp.PROLOG_V3)
+    reasons = impl._get_prolog_v3_unsupported_reasons()
     assert "PROLOG_V3 requires a quantized indexer query projection." in reasons
 
 
@@ -1053,11 +1065,10 @@ def test_indexer_forward_preserves_query_shards_and_full_cache_inputs(
 
 @pytest.mark.parametrize("method_type", [None, DynamicMethod, StaticMethod, Mxfp8Method])
 @pytest.mark.parametrize("rope_dim", [0, 64])
-@pytest.mark.parametrize("enable_mlapo", [False, True])
 @pytest.mark.parametrize("cache_dtype", [None, torch.int8, torch.float8_e4m3fn])
 @pytest.mark.parametrize("kv_consumer", [False, True])
 def test_a2_a3_standard_provider_keeps_upstream_routing(
-    routing, monkeypatch, method_type, rope_dim, enable_mlapo, cache_dtype, kv_consumer
+    routing, monkeypatch, method_type, rope_dim, cache_dtype, kv_consumer
 ):
     # A2/A3 use BaseDeviceAdaptor, not the A5-only packaged backend override.
     base = _extract_class(DEVICE_PATH, "BaseDeviceAdaptor", ["get_mla_prolog_backend"], {})
@@ -1077,7 +1088,6 @@ def test_a2_a3_standard_provider_keeps_upstream_routing(
         impl.q_proj.quant_method = UnquantizedMethod()
         assert impl._get_layer_quant_method(impl.fused_qkv_a_proj) is None
     impl._quant_type = method_type
-    impl.enable_mlapo = enable_mlapo
     cache_quant = cache_dtype is not None
     impl.enable_sparse_sfa_c8 = cache_quant
     impl.c8_cache_dtype = cache_dtype
@@ -1091,40 +1101,30 @@ def test_a2_a3_standard_provider_keeps_upstream_routing(
     if rope_dim:
         if method_type in (DynamicMethod, Mxfp8Method) or (method_type is None and kv_consumer and not cache_quant):
             expected = routing.pp.PROLOG_V3
-        elif method_type is StaticMethod and enable_mlapo and not cache_quant:
-            expected = routing.pp.MLAPO
     assert impl._resolve_preprocess_type(torch.bfloat16) is expected
     if expected is routing.pp.PROLOG_V3:
         impl._process_weights_for_fused_prolog_v3.assert_called_once()
-        impl._process_weights_for_fused_mlapo.assert_not_called()
-    elif expected is routing.pp.MLAPO:
-        impl._process_weights_for_fused_mlapo.assert_called_once_with(torch.bfloat16)
-        impl._process_weights_for_fused_prolog_v3.assert_not_called()
     else:
         impl._process_weights_for_fused_prolog_v3.assert_not_called()
-        impl._process_weights_for_fused_mlapo.assert_not_called()
 
 
 @pytest.mark.parametrize("rope_dim", [0, 64])
-@pytest.mark.parametrize("tokens", [1, 1024, 1025, 8192])
 @pytest.mark.parametrize("state", ["DecodeOnly", "PrefillNoCache", "PrefillCacheHit", "ChunkedPrefill", "SpecDecoding"])
 @pytest.mark.parametrize("prefills", [0, 2])
-def test_torch_npu_prolog_has_no_cannbot_decode_only_restriction(tokens, state, prefills, rope_dim):
-    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
+def test_torch_npu_prolog_has_no_cannbot_decode_only_restriction(state, prefills, rope_dim):
+    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object())
     states = SimpleNamespace(DecodeOnly="DecodeOnly")
     cls = _extract_class(
         SFA_PATH,
         "AscendSFAImpl",
         ["_uses_cannbot_prolog", "_runtime_preprocess_type"],
-        dict(PreprocessType=pp, AscendAttentionState=states, MLAPO_MAX_SUPPORTED_TOKENS=1024),
+        dict(PreprocessType=pp, AscendAttentionState=states),
     )
     impl = cls()
     impl.preprocess_type = pp.PROLOG_V3
     impl._mla_prolog_backend = "torch_npu"
     impl.qk_rope_head_dim = rope_dim
     assert (
-        impl._runtime_preprocess_type(
-            SimpleNamespace(attn_state=getattr(states, state, state), num_prefills=prefills), tokens
-        )
+        impl._runtime_preprocess_type(SimpleNamespace(attn_state=getattr(states, state, state), num_prefills=prefills))
         is pp.PROLOG_V3
     )

@@ -2022,6 +2022,8 @@ e2e-upstream_singlecard:
     estimated_time: 20
   - name: tests/entrypoints/launchers/test_grpc_shutdown.py
     estimated_time: 20
+  - name: tests/config/test_bailing_mtp_config.py
+    estimated_time: 20
 e2e-upstream_online_1:
   - name: tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_s3.py
     estimated_time: 20
@@ -2083,6 +2085,8 @@ e2e-upstream_a2_2:
   - name: tests/models/language/pooling_mteb_test/test_qwen3_reranker.py
     estimated_time: 20
   - name: tests/v1/e2e/spec_decode/draft_model/test_structured_output_pp.py
+    estimated_time: 20
+  - name: tests/models/multimodal/generation/test_moss_audio.py
     estimated_time: 20
 e2e-upstream_a2_4:
   - name: tests/v1/distributed/test_hybrid_lb_dp.py

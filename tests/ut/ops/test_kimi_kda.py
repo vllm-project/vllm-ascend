@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch import nn
+from vllm.model_executor.layers.attention import is_deferred_attention_layer
 
 import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
@@ -46,10 +47,9 @@ def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
         )
     assert tuple(linear.weight.shape) == (10, 6)
     if not vllm_version_is("0.34.0"):
-        # The inherited loader queries this property even on the custom
-        # head-parallel path that bypasses the merged-layer constructor.
+        # The head-parallel path bypasses the merged-layer constructor.
         assert linear._checkpoint_output_sizes == [4, 8, 8]
-        assert linear.padding_fill_params() == []
+        assert not getattr(linear.weight, "fill_on_reload", False)
         linear.weight.data.fill_(3)
         linear._zero_output_padding(linear.weight)
         torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
@@ -570,6 +570,38 @@ def test_kda_conv_weight_is_packed_once_in_kernel_layout():
     )
 
 
+def test_kda_conv_weight_is_repacked_by_post_load_hook():
+    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention.conv_size = 4
+    attention.local_projection_size = 6
+    attention.conv1d = nn.Module()
+    source = torch.arange(18 * 4, dtype=torch.float32).reshape(18, 1, 4)
+    attention.conv1d.weight = nn.Parameter(source)
+    attention.register_parameter(
+        _PACKED_CONV_WEIGHT_NAME,
+        nn.Parameter(torch.empty(4, 18, dtype=torch.bfloat16), requires_grad=False),
+    )
+    original_ptr = attention.get_parameter(_PACKED_CONV_WEIGHT_NAME).data_ptr()
+
+    assert is_deferred_attention_layer(attention)
+
+    # vLLM v0.33.0 and the vLLM main commit tested by this repo call the hook
+    # with the model dtype; newer vLLM main calls it without arguments.
+    attention.process_weights_after_loading(torch.bfloat16)
+    packed = attention.get_parameter(_PACKED_CONV_WEIGHT_NAME)
+    torch.testing.assert_close(packed, source[:, 0, :].transpose(0, 1).to(torch.bfloat16))
+    assert packed.data_ptr() == original_ptr
+
+    # Simulate a layerwise reload: conv1d is restored, then the hook repacks.
+    reloaded = source + 1
+    attention.conv1d.weight.data.copy_(reloaded)
+    attention.process_weights_after_loading()
+    packed = attention.get_parameter(_PACKED_CONV_WEIGHT_NAME)
+    torch.testing.assert_close(packed, reloaded[:, 0, :].transpose(0, 1).to(torch.bfloat16))
+    assert packed.data_ptr() == original_ptr
+
+
 @pytest.mark.parametrize(
     "mode,source_layout",
     [(mode, layout) for mode in ("spec", "decode", "mixed", "mixed_sparse") for layout in ("contiguous", "strided")]
@@ -954,7 +986,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     for name in (
         "maybe_save_kv_layer_to_connector",
         "wait_for_kv_layer_from_connector",
-        "record_attention_compute_start",
     ):
         monkeypatch.setattr(projection_module, name, MagicMock())
     layer = SimpleNamespace(
