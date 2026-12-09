@@ -1578,7 +1578,8 @@ class TestNPUPlatform(TestBase):
                 if mode == CompilationMode.VLLM_COMPILE:
                     mock_warning_once.assert_called_once_with(
                         "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
-                        "are deprecated and planned for removal in the next vLLM Ascend release."
+                        "are deprecated and planned for removal in the next vLLM Ascend release. "
+                        "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
                     )
                 else:
                     mock_warning_once.assert_not_called()
