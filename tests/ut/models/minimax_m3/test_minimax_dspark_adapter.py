@@ -444,6 +444,12 @@ def test_native_architecture_is_registered_by_the_standard_plugin(adapter_module
         def _try_inspect_model_cls(self, architecture):
             raise AssertionError("Registration must not import a model")
 
+        def resolve_model_cls(self, architectures, model_config):
+            raise AssertionError("Registration must not resolve a model")
+
+        def _try_load_model_cls(self, architecture):
+            raise AssertionError("Registration must not load a model")
+
     registry = Registry()
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(ModelRegistry=registry))
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/models/__init__.py"

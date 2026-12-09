@@ -93,6 +93,7 @@ MODEL_REGISTRATIONS = MappingProxyType(
         ),
         "DSparkMiniMaxDraftModel": LazyModelRegistration(
             "vllm_ascend.models.minimax_m3.minimax_m3_dspark:MiniMaxFlashDSparkForCausalLM",
+            requires_triton=True,
         ),
         "Glm5DSparkForCausalLM": LazyModelRegistration(
             "vllm_ascend.models.glm5_dspark:Glm5DSparkForCausalLM",

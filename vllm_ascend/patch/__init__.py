@@ -36,13 +36,13 @@
 #   Related PR: https://github.com/vllm-project/vllm/pull/69664
 #   Future plan: Remove once both the release and verified-main pins include the fix.
 # * device/triton_gate.py (platform/model pre-registration):
-#   Target: vllm.model_executor.models.registry._ModelRegistry inspection methods.
+#   Target: vllm.model_executor.models.registry._ModelRegistry inspection/loading.
 #   Why: ModelConfig inspects lazy model modules before the platform config hook;
 #        those modules may import Triton implementations at module scope on 310P.
-#   How: Skip unsupported candidates before module inspection, preserve ordered
-#        selection, and report an error only if the full lookup fails.
-#   Future plan: Remove when upstream inspection invokes verify_model_arch before
-#                importing a model, as its model-loading path already does.
+#   How: Check active targets before inspection/loading, preserve ordered selection,
+#        and report an error only if the full lookup fails. Native overrides remain valid.
+#   Future plan: Remove when both upstream paths provide an eligibility hook that
+#                can skip a candidate before importing its model module.
 # --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.

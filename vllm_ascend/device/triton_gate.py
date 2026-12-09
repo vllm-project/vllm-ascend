@@ -18,29 +18,39 @@ from vllm_ascend.device.hardware_profile import (
 )
 
 
-def _unsupported_architectures(architectures: Iterable[str] | str) -> tuple[str, ...]:
+def _unsupported_architectures(architectures: Iterable[str] | str, registry=None) -> tuple[str, ...]:
     if get_current_hardware_profile().supports(HardwareCapability.TRITON_KERNELS):
         return ()
-    # Platform discovery can import this module before vLLM's registry is ready.
-    # Read lazy registration metadata only when validating a model candidate.
-    from vllm_ascend.models import MODEL_REGISTRATIONS
+    # Read the active target without importing its module. Architecture names
+    # alone are insufficient: model_class_overrides can replace an OOT target.
+    from vllm_ascend.models import MODEL_REGISTRATIONS, ModelRegistry
 
+    if registry is None:
+        registry = ModelRegistry
+    triton_targets = {entry.model_path for entry in MODEL_REGISTRATIONS.values() if entry.requires_triton}
     if isinstance(architectures, str):
         architectures = (architectures,)
-    return tuple(
-        dict.fromkeys(
-            architecture
-            for architecture in architectures
-            if isinstance(architecture, str)
-            and (registration := MODEL_REGISTRATIONS.get(architecture)) is not None
-            and registration.requires_triton
-        )
-    )
+    unsupported = []
+    for architecture in architectures:
+        if not isinstance(architecture, str):
+            continue
+        entry = registry.models.get(architecture)
+        if entry is None:
+            continue
+        module_name = getattr(entry, "module_name", None)
+        class_name = getattr(entry, "class_name", None)
+        if module_name is None or class_name is None:
+            model_cls = getattr(entry, "model_cls", None)
+            module_name = getattr(model_cls, "__module__", None)
+            class_name = getattr(model_cls, "__name__", None)
+        if f"{module_name}:{class_name}" in triton_targets:
+            unsupported.append(architecture)
+    return tuple(dict.fromkeys(unsupported))
 
 
-def validate_architectures_triton_compatibility(architectures: Iterable[str] | str) -> None:
+def validate_architectures_triton_compatibility(architectures: Iterable[str] | str, registry=None) -> None:
     """Reject Triton-only architectures before the lazy registry imports them."""
-    unsupported = _unsupported_architectures(architectures)
+    unsupported = _unsupported_architectures(architectures, registry)
     if not unsupported:
         return
 
@@ -58,40 +68,50 @@ def install_model_registry_gate(registry) -> None:
 
     ``ModelConfig`` may inspect the registry while it is being constructed,
     before ``NPUPlatform.check_and_update_config`` runs.  Wrap the registry's
-    per-candidate inspection method at platform registration time so Triton-only
+    per-candidate inspection and loading methods at registration time so blocked
     modules cannot reach their module-level imports on unsupported hardware.
     The outer lookup retains upstream's ordered selection, normalization and
     backend fallbacks; it only translates an exhausted lookup's error.
     Model registration also installs this gate for callers constructing a
     ``ModelConfig`` directly without going through ``EngineArgs``.
-    Remove this wrapper when vLLM's inspection path invokes the platform's
-    ``verify_model_arch`` hook before importing a lazy model.
+    Remove these wrappers when both upstream paths invoke a platform eligibility
+    hook before importing a lazy model.
     """
     registry_type: Any = registry if isinstance(registry, type) else type(registry)
-    original = registry_type.inspect_model_cls
-    if getattr(original, "_ascend_triton_gate", False) is True:
-        return
 
-    original_try_inspect = registry_type._try_inspect_model_cls
+    def wrap_candidate(original):
+        @wraps(original)
+        def candidate(self, architecture):
+            if _unsupported_architectures((architecture,), self):
+                return None
+            return original(self, architecture)
 
-    @wraps(original_try_inspect)
-    def try_inspect_model_cls(self, architecture):
-        if _unsupported_architectures((architecture,)):
-            return None
-        return original_try_inspect(self, architecture)
+        candidate._ascend_triton_gate = True  # type: ignore[attr-defined]
+        return candidate
 
-    @wraps(original)
-    def inspect_model_cls(self, architectures, model_config):
-        try:
-            return original(self, architectures, model_config)
-        except ValueError:
-            values = (architectures,) if isinstance(architectures, str) else architectures
-            validate_architectures_triton_compatibility(values)
-            raise
+    def wrap_lookup(original):
+        @wraps(original)
+        def lookup(self, architectures, model_config):
+            try:
+                return original(self, architectures, model_config)
+            except ValueError:
+                validate_architectures_triton_compatibility(architectures, self)
+                raise
 
-    inspect_model_cls._ascend_triton_gate = True  # type: ignore[attr-defined]
-    registry_type._try_inspect_model_cls = try_inspect_model_cls
-    registry_type.inspect_model_cls = inspect_model_cls
+        lookup._ascend_triton_gate = True  # type: ignore[attr-defined]
+        return lookup
+
+    # Inspection runs in the front end; resolution runs again in each worker
+    # from the original HF list. Both must gate before the entry's import hook.
+    for name, wrapper in (
+        ("_try_inspect_model_cls", wrap_candidate),
+        ("_try_load_model_cls", wrap_candidate),
+        ("inspect_model_cls", wrap_lookup),
+        ("resolve_model_cls", wrap_lookup),
+    ):
+        original = getattr(registry_type, name)
+        if getattr(original, "_ascend_triton_gate", False) is not True:
+            setattr(registry_type, name, wrapper(original))
 
 
 def validate_model_triton_compatibility(model_config) -> None:
@@ -101,4 +121,4 @@ def validate_model_triton_compatibility(model_config) -> None:
     availability. An installed ``triton`` wheel cannot enable Triton-Ascend
     on 310P, and the error points users at a model path that can run there.
     """
-    validate_architectures_triton_compatibility((model_config.architecture,))
+    validate_architectures_triton_compatibility((model_config.architecture,), model_config.registry)

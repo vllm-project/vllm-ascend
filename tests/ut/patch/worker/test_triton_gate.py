@@ -28,9 +28,38 @@ def load_model_registrations():
     return namespace
 
 
+def registry_entries(registrations=None):
+    if registrations is None:
+        registrations = load_model_registrations()["MODEL_REGISTRATIONS"]
+    return {
+        architecture: SimpleNamespace(
+            module_name=entry.model_path.split(":")[0], class_name=entry.model_path.split(":")[1]
+        )
+        for architecture, entry in registrations.items()
+    }
+
+
+class RegistryLoadPath:
+    models = registry_entries()
+
+    def _try_inspect_model_cls(self, architecture):
+        raise NotImplementedError
+
+    def _try_load_model_cls(self, architecture):
+        return self._try_inspect_model_cls(architecture)
+
+    def resolve_model_cls(self, architectures, model_config):
+        for architecture in architectures:
+            cls = self._try_load_model_cls(architecture)
+            if cls is not None:
+                return cls, architecture
+        raise ValueError("No model could be loaded")
+
+
 def load_gate(triton_supported, registrations=None):
     if registrations is None:
         registrations = load_model_registrations()["MODEL_REGISTRATIONS"]
+    registry = SimpleNamespace(models=registry_entries(registrations))
     profile = SimpleNamespace(supports=lambda capability: triton_supported)
     hardware = SimpleNamespace(
         HardwareCapability=SimpleNamespace(TRITON_KERNELS=object()),
@@ -42,11 +71,12 @@ def load_gate(triton_supported, registrations=None):
         if name == "vllm_ascend.device.hardware_profile":
             return hardware
         if name == "vllm_ascend.models":
-            return SimpleNamespace(MODEL_REGISTRATIONS=registrations)
+            return SimpleNamespace(MODEL_REGISTRATIONS=registrations, ModelRegistry=registry)
         return builtins.__import__(name, *args, **kwargs)
 
     namespace: dict[str, Any] = {"__builtins__": {**vars(builtins), "__import__": capture_import}}
     exec(compile(source.read_text(), str(source), "exec"), namespace)
+    namespace["test_registry"] = registry
     return namespace
 
 
@@ -93,12 +123,17 @@ def test_worker_patch_selection_and_order(standard_patches, triton_supported):
         "Glm5NextForCausalLM",
         "DeepseekV41ForCausalLM",
         "MiniMaxM3SparseForCausalLM",
+        "DSparkMiniMaxDraftModel",
     ],
 )
 @pytest.mark.parametrize("argument_type", [str, list, tuple])
 def test_model_level_gate_rejects_triton_only_architecture(monkeypatch, architecture, argument_type):
     namespace = load_gate(False)
-    config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture]))
+    config = SimpleNamespace(
+        registry=namespace["test_registry"],
+        architecture=architecture,
+        hf_config=SimpleNamespace(architectures=[architecture]),
+    )
 
     with pytest.raises(ValueError, match="requires Triton-Ascend"):
         namespace["validate_model_triton_compatibility"](config)
@@ -111,7 +146,11 @@ def test_model_level_gate_rejects_triton_only_architecture(monkeypatch, architec
 @pytest.mark.parametrize("triton_supported", [False, True])
 def test_model_level_gate_allows_native_or_supported_architecture(monkeypatch, architecture, triton_supported):
     namespace = load_gate(triton_supported)
-    config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture]))
+    config = SimpleNamespace(
+        registry=namespace["test_registry"],
+        architecture=architecture,
+        hf_config=SimpleNamespace(architectures=[architecture]),
+    )
 
     namespace["validate_model_triton_compatibility"](config)
 
@@ -122,7 +161,7 @@ def test_cold_registry_gate_runs_before_lazy_model_import(triton_supported, regi
     """A cold ModelConfig registry lookup must gate before loading the model class."""
     imported = []
 
-    class FakeRegistry:
+    class FakeRegistry(RegistryLoadPath):
         def _try_inspect_model_cls(self, architecture):
             imported.append(architecture)
             return "model-info"
@@ -172,7 +211,7 @@ def test_ordered_registry_gate_keeps_first_success(monkeypatch, architectures, s
     inspected = []
     namespace = load_gate(triton_supported)
 
-    class Registry:
+    class Registry(RegistryLoadPath):
         def _try_inspect_model_cls(self, architecture):
             inspected.append(architecture)
             if architecture == "MissingModel":
@@ -194,7 +233,9 @@ def test_ordered_registry_gate_keeps_first_success(monkeypatch, architectures, s
     assert inspected[-1] == selected
     if not triton_supported:
         assert "Qwen4ExpForCausalLM" not in inspected
-    config = SimpleNamespace(architecture=selected, hf_config=SimpleNamespace(architectures=architectures))
+    config = SimpleNamespace(
+        registry=registry, architecture=selected, hf_config=SimpleNamespace(architectures=architectures)
+    )
     namespace["validate_model_triton_compatibility"](config)
     with pytest.raises(ValueError, match="Upstream inspection failed"):
         registry.inspect_model_cls(["MissingModel"], config)
@@ -319,3 +360,67 @@ def test_platform_dispatcher_gate_runs_before_override_table_import(compatibilit
     namespace["register_triton_kernel_overrides"](object())
     assert registered == (["native"] if compatibility else ["triton"] if triton_supported else [])
     assert ("vllm_ascend.triton_kernel_overrides" in imported) is (triton_supported and not compatibility)
+
+
+@pytest.mark.parametrize("triton_supported", [False, True])
+@pytest.mark.parametrize("target_kind", ["default", "native-lazy", "native-eager", "blocked-alias"])
+def test_active_target_gates_inspection_and_worker_loading(triton_supported, target_kind):
+    """Overrides and aliases are decided by the active entry, in both processes."""
+    namespace = load_gate(triton_supported)
+    inspected, loaded = [], []
+    architecture = "Qwen4ExpForCausalLM"
+    entries = registry_entries()
+    if target_kind == "native-lazy":
+        entries[architecture] = SimpleNamespace(module_name="native.model", class_name="NativeModel")
+    elif target_kind == "native-eager":
+        entries[architecture] = SimpleNamespace(model_cls=type("NativeModel", (), {"__module__": "native.model"}))
+    elif target_kind == "blocked-alias":
+        entries["NativeAlias"] = entries[architecture]
+        architecture = "NativeAlias"
+
+    class Registry(RegistryLoadPath):
+        models = entries
+
+        def _try_inspect_model_cls(self, architecture):
+            inspected.append(architecture)
+            return "info"
+
+        def _try_load_model_cls(self, architecture):
+            loaded.append(architecture)
+            return "model-class"
+
+        def inspect_model_cls(self, architectures, model_config):
+            for architecture in architectures:
+                info = self._try_inspect_model_cls(architecture)
+                if info is not None:
+                    return info, architecture
+            raise ValueError("Upstream inspection failed")
+
+    registry = Registry()
+    namespace["install_model_registry_gate"](registry)
+    names = ("inspect_model_cls", "_try_inspect_model_cls", "resolve_model_cls", "_try_load_model_cls")
+    methods = [getattr(Registry, name) for name in names]
+    namespace["install_model_registry_gate"](registry)
+    assert methods == [getattr(Registry, name) for name in names]
+    config = SimpleNamespace(registry=registry, architecture=architecture)
+    blocked = not triton_supported and target_kind in ("default", "blocked-alias")
+    for lookup in (registry.inspect_model_cls, registry.resolve_model_cls):
+        if blocked:
+            with pytest.raises(ValueError, match="requires Triton-Ascend"):
+                lookup([architecture], config)
+        else:
+            assert lookup([architecture], config)[1] == architecture
+    if blocked:
+        with pytest.raises(ValueError, match="requires Triton-Ascend"):
+            namespace["validate_model_triton_compatibility"](config)
+        assert inspected == loaded == []
+    else:
+        namespace["validate_model_triton_compatibility"](config)
+        assert inspected == loaded == [architecture]
+
+    candidates = [architecture, "Qwen2ForCausalLM"]
+    selected = "Qwen2ForCausalLM" if blocked else architecture
+    assert registry.inspect_model_cls(candidates, config)[1] == selected
+    assert registry.resolve_model_cls(candidates, config)[1] == selected
+    if blocked:
+        assert architecture not in inspected + loaded

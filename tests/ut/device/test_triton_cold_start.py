@@ -20,10 +20,11 @@ def cold_registry(monkeypatch, tmp_path):
 
     registry = registry_module.ModelRegistry
     registry_type = type(registry)
-    for name in ("inspect_model_cls", "_try_inspect_model_cls"):
+    for name in ("inspect_model_cls", "_try_inspect_model_cls", "resolve_model_cls", "_try_load_model_cls"):
         monkeypatch.setattr(registry_type, name, inspect.unwrap(getattr(registry_type, name)))
     monkeypatch.setattr(registry, "models", dict(registry.models))
     registry_module._try_inspect_model_cls.cache_clear()
+    registry_module._try_load_model_cls.cache_clear()
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "cache"))
     monkeypatch.setattr(
         triton_gate,
@@ -34,9 +35,10 @@ def cold_registry(monkeypatch, tmp_path):
     register_model()
     yield registry_module
     registry_module._try_inspect_model_cls.cache_clear()
+    registry_module._try_load_model_cls.cache_clear()
 
 
-def make_model_config(tmp_path, architectures):
+def make_model_config(tmp_path, architectures, **kwargs):
     from vllm.config import ModelConfig
 
     (tmp_path / "config.json").write_text(
@@ -54,7 +56,7 @@ def make_model_config(tmp_path, architectures):
             }
         )
     )
-    return ModelConfig(model=str(tmp_path), tokenizer=str(tmp_path), dtype="float16", max_model_len=64)
+    return ModelConfig(model=str(tmp_path), tokenizer=str(tmp_path), dtype="float16", max_model_len=64, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -65,6 +67,7 @@ def make_model_config(tmp_path, architectures):
         "Glm5NextForCausalLM",
         "DeepseekV41ForCausalLM",
         "MiniMaxM3SparseForCausalLM",
+        "DSparkMiniMaxDraftModel",
     ],
 )
 def test_cold_model_config_rejects_before_lazy_registry_import(monkeypatch, tmp_path, cold_registry, architecture):
@@ -78,16 +81,18 @@ def test_cold_model_config_rejects_before_lazy_registry_import(monkeypatch, tmp_
     with pytest.raises(ValueError, match=rf"requires Triton-Ascend.*{architecture}.*native 310P implementation"):
         make_model_config(tmp_path, [architecture])
 
+    lazy_load = Mock(side_effect=AssertionError("Cold worker reached a model-module import"))
+    monkeypatch.setattr(cold_registry._LazyRegisteredModel, "load_model_cls", lazy_load)
+    with pytest.raises(ValueError, match="requires Triton-Ascend"):
+        cold_registry.ModelRegistry.resolve_model_cls([architecture], SimpleNamespace(model_impl="vllm"))
     lazy_inspect.assert_not_called()
+    lazy_load.assert_not_called()
     later_hook.assert_not_called()
     assert not (tmp_path / "cache" / "modelinfos").exists()
 
 
-@pytest.mark.parametrize("blocked_first", [False, True])
-def test_cold_model_config_keeps_native_choice_in_mixed_list(monkeypatch, tmp_path, cold_registry, blocked_first):
+def make_native_model():
     import torch
-
-    from vllm_ascend.device.triton_gate import validate_model_triton_compatibility
 
     class NativeModel(torch.nn.Module):
         def __init__(self, *, vllm_config, prefix=""):
@@ -101,6 +106,17 @@ def test_cold_model_config_keeps_native_choice_in_mixed_list(monkeypatch, tmp_pa
 
         def compute_logits(self, *args, **kwargs):
             raise AssertionError("Model execution is not part of config inspection")
+
+    return NativeModel
+
+
+@pytest.mark.parametrize("blocked_first", [False, True])
+def test_cold_model_config_keeps_native_choice_in_mixed_list(monkeypatch, tmp_path, cold_registry, blocked_first):
+    from vllm.model_executor.model_loader.utils import _get_model_architecture
+
+    from vllm_ascend.device.triton_gate import validate_model_triton_compatibility
+
+    NativeModel = make_native_model()
 
     # Real vLLM metadata, with a CPU-only model standing in for the native module.
     info = cold_registry._ModelInfo.from_model_cls(NativeModel)
@@ -124,3 +140,48 @@ def test_cold_model_config_keeps_native_choice_in_mixed_list(monkeypatch, tmp_pa
     # The late platform check must validate the selected architecture, even
     # though both candidates remain in the HF configuration.
     validate_model_triton_compatibility(config)
+
+    loaded = []
+
+    def load_native(entry):
+        assert entry is native_entry, "Triton-only candidate reached its module loader"
+        loaded.append(entry)
+        return NativeModel
+
+    monkeypatch.setattr(cold_registry._LazyRegisteredModel, "load_model_cls", load_native)
+    assert _get_model_architecture(config) == (NativeModel, "Qwen2ForCausalLM")
+    assert loaded == [native_entry]
+
+
+def test_cold_native_override_through_worker_loading(monkeypatch, tmp_path, cold_registry):
+    from vllm.model_executor.model_loader.utils import _get_model_architecture
+
+    from vllm_ascend.device.triton_gate import validate_model_triton_compatibility
+
+    NativeModel = make_native_model()
+    info = cold_registry._ModelInfo.from_model_cls(NativeModel)
+    inspected, loaded = [], []
+    target_module = "test_native_override_" + tmp_path.name.replace("-", "_")
+
+    def inspect_native(entry):
+        assert (entry.module_name, entry.class_name) == (target_module, "NativeModel")
+        inspected.append(entry)
+        return info
+
+    def load_native(entry):
+        assert (entry.module_name, entry.class_name) == (target_module, "NativeModel")
+        loaded.append(entry)
+        return NativeModel
+
+    monkeypatch.setattr(cold_registry._LazyRegisteredModel, "inspect_model_cls", inspect_native)
+    monkeypatch.setattr(cold_registry._LazyRegisteredModel, "load_model_cls", load_native)
+    config = make_model_config(
+        tmp_path,
+        ["Qwen4ExpForCausalLM"],
+        model_class_overrides={"Qwen4ExpForCausalLM": f"{target_module}:NativeModel"},
+    )
+    assert config.architecture == "Qwen4ExpForCausalLM"
+    validate_model_triton_compatibility(config)
+    assert _get_model_architecture(config) == (NativeModel, "Qwen4ExpForCausalLM")
+    assert inspected
+    assert loaded == [config.registry.models["Qwen4ExpForCausalLM"]]

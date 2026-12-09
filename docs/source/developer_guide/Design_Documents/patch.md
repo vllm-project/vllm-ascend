@@ -92,13 +92,17 @@ Declare `requires_triton=True` beside the lazy target in
 `vllm_ascend.models.MODEL_REGISTRATIONS` for a model whose implementation
 requires Triton. Registration and the shared device gate read these import-free
 requirements from the same metadata; do not maintain a separate architecture list.
-Model registration also installs a gate on vLLM's per-candidate registry
-inspection. Unsupported Triton-only candidates are skipped before their model
-modules can be imported. The upstream registry still selects the first candidate
+The gate matches these requirements to the active registry target, so a native
+`model_class_overrides` replacement is allowed while aliases to known Triton
+targets remain gated. Model registration installs the same per-candidate check
+for registry inspection and worker class loading. Unsupported Triton-only
+candidates are skipped before their model modules can be imported. The upstream registry still selects the first candidate
 that succeeds, with its usual architecture normalization and backend fallback.
 If no candidate succeeds and the list contains Triton-only architectures, report
 an actionable error. The later platform config hook checks only
-`ModelConfig.architecture`, the architecture actually selected by the registry.
+`ModelConfig.architecture` against its active registry entry. MiniMax M3 draft
+registration requires Triton too: its parent package imports the sparse kernels
+before draft code executes.
 
 This first migration covers worker initialization, worker patch registration,
 JIT warmup, PCP cache packing, and MLA/SFA output gating. Other call sites and a
