@@ -148,6 +148,14 @@ def test_shared_metadata_does_not_require_layer_name(harness):
     assert kernel.should_run(x, harness.context)
 
 
+def test_factory_resolves_o_proj_attention_metadata(harness):
+    harness.config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="test"))
+    kernel = mmrs.MMRSFactory.create(harness.layer, harness.config)
+    assert isinstance(kernel, fused_gemm_comm.AscendMMReduceScatterMMRSKernel)
+    assert kernel.attention_layer_name == ATTENTION_LAYER_NAME
+    assert kernel.should_run(torch.ones(256, 256, dtype=torch.bfloat16), harness.context)
+
+
 @pytest.mark.parametrize("bad_case", ["input_dtype", "input_rank", "small_k", "weight_dtype", "weight_shape", "format"])
 def test_runtime_layout_gates(harness, bad_case):
     x = torch.ones(2, 256, dtype=torch.bfloat16)
@@ -183,6 +191,8 @@ def test_fused_call_pads_and_matches_gemm_plus_reduce_scatter(harness):
     expected = scatter(x.float().matmul(h.layer.weight.t().float()).to(x.dtype))
     actual = h.kernel(x, h.layer)
 
+    # Three tokens on TP=2 produce the same two-row padded shard as the fallback.
+    assert actual.shape == (2, h.layer.output_size)
     torch.testing.assert_close(actual, expected)
     args, kwargs = h.fused.call_args
     assert args[0].shape == (4, 256)

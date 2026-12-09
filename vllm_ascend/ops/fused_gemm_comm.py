@@ -78,6 +78,8 @@ class AscendMMReduceScatterMMRSKernel(MMRSKernel):
         # Weight loading and format conversion finish after layer construction,
         # so should_run reads the live weight rather than caching its layout.
         self._layer = layer
+        if self.attention_layer_name is None and layer.prefix.endswith(".o_proj"):
+            self.attention_layer_name = layer.prefix.removesuffix("o_proj") + "attn"
         return True
 
     def should_run(self, x: torch.Tensor, forward_context: "ForwardContext | None") -> bool:
@@ -115,10 +117,13 @@ class AscendMMReduceScatterMMRSKernel(MMRSKernel):
     def __call__(self, x: torch.Tensor, layer: "RowParallelLinear") -> torch.Tensor:
         logger.info_once("Layer MMRS fused path active")
         # Padding bias-free input rows produces the same shard as padding the
-        # GEMM result before a regular sequence-parallel reduce-scatter.
+        # GEMM result before a regular sequence-parallel reduce-scatter. Keep
+        # that padded shard; SP callers track its tail rows until unsharding.
         padding = (-x.shape[0]) % layer.tp_size
         if padding:
             x = F.pad(x, (0, 0, 0, padding))
+        # The native op accepts a transposed x2 view. initialize precedes weight
+        # loading and format conversion, so recreate it from the live weight.
         return DeviceOperator.npu_mm_reduce_scatter_base(
             x.contiguous(),
             layer.weight.t(),
