@@ -36,6 +36,7 @@ from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
@@ -55,6 +56,7 @@ from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -1207,6 +1209,8 @@ class NPUWorker(GPUWorker):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
+        # Skip startup objects in cyclic collections during inference, as GPUWorker does.
+        freeze_gc_heap()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall
@@ -1441,6 +1445,7 @@ class NPUWorker(GPUWorker):
         if is_start:
             from vllm.distributed.utils import get_worker_rank_suffix
 
+            validate_profile_prefix(profile_prefix)
             rank_suffix = get_worker_rank_suffix(global_rank=self.rank)
             trace_name = f"{profile_prefix}_{rank_suffix}" if profile_prefix else rank_suffix
 
@@ -1448,10 +1453,7 @@ class NPUWorker(GPUWorker):
                 profiler = TorchNPUProfilerWrapper(self.profiler_config, trace_name)
                 self.profiler = profiler
                 logger.debug("Starting torch profiler with trace name: %s", trace_name)
-            # Else: profiler already initialized. Restart profiling but keep the
-            # original trace name from the first initialization.
-            # vLLM main supports per-session profiler kwargs; the release
-            # wrapper has no slot for them.
+            profiler.set_output_name(trace_name)
             profiler.set_profiler_kwargs(profiler_kwargs)
             profiler.start(delay_iterations=delay_iterations, max_iterations=max_iterations)
         else:

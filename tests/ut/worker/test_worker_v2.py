@@ -44,13 +44,15 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         ),
         patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
         patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
-        patch("vllm_ascend.worker.worker.set_random_seed"),
+        patch("vllm_ascend.worker.worker.set_random_seed", side_effect=lambda seed: events.append(("seed", seed))),
+        patch("vllm_ascend.worker.worker.freeze_gc_heap", side_effect=lambda: events.append(("freeze_gc",))),
     ):
         profile.return_value.supports.return_value = False
         NPUWorker.compile_or_warm_up_model(worker)
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
     if not enforce_eager:
         expected.append(("capture",))
+    expected.extend([("seed", 0), ("freeze_gc",)])
     assert events == expected
 
 
@@ -73,11 +75,13 @@ def test_triton_warmup_failure_prevents_capture():
             "vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup",
             side_effect=RuntimeError("KDA compilation failed"),
         ),
+        patch("vllm_ascend.worker.worker.freeze_gc_heap") as freeze_gc_heap,
         pytest.raises(RuntimeError, match="KDA compilation failed"),
     ):
         NPUWorker.compile_or_warm_up_model(worker)
     assert worker.model_runner._dummy_run.call_args_list == [call(4), call(2)]
     worker.model_runner.capture_model.assert_not_called()
+    freeze_gc_heap.assert_not_called()
 
 
 class TestNPUWorkerV2(TestBase):

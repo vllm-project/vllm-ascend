@@ -313,12 +313,13 @@ class NPUModelRunner(GPUModelRunner):
             vocab_size=self.vocab_size,
             device=self.device,
             use_dense_all_token_ids=(
-                self.speculative_config is not None and self.speculative_config.method in ("ngram", "ngram_gpu")
+                self.speculative_config is not None
+                and self.speculative_config.method in ("ngram", "ngram_gpu", "suffix")
             ),
         )
         # The upstream speculator was constructed with the discarded upstream
         # request state. This construction does not use that speculator: it
-        # binds n-gram to the new state and selects Ascend implementations for
+        # binds n-gram/suffix to the new state and selects Ascend implementations for
         # model-based methods through the Ascend factory.
         self.speculator: Any = None
         if self.speculative_config is not None and self.is_last_pp_rank:
@@ -355,7 +356,10 @@ class NPUModelRunner(GPUModelRunner):
             from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
 
             bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
-        self.decode_query_len = self.num_speculative_steps + bonus_tokens
+        verification_width = (
+            self.num_speculative_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
+        )
+        self.decode_query_len = verification_width + bonus_tokens
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
