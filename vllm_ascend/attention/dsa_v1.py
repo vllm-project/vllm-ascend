@@ -22,6 +22,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -56,7 +57,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     record_attention_compute_start,
 )
 from vllm_ascend.distributed.parallel_state import get_otp_group
-from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -2343,7 +2343,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             (exchange_num_tokens, self.wo_b.output_size), dtype, device
         )
 
-    def _forward_o_proj(self, o_proj_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    def _forward_o_proj(
+        self, o_proj_input: torch.Tensor, output: torch.Tensor, *, defer_tp_reduce: bool = False
+    ) -> torch.Tensor:
         num_tokens = o_proj_input.shape[0]
         group_hidden_dim = o_proj_input.shape[1] * o_proj_input.shape[2] // self.n_local_groups
         o_proj_input = o_proj_input.view(num_tokens, self.n_local_groups, group_hidden_dim)
@@ -2411,7 +2413,10 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         else:
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(num_tokens, -1)
-            output[...] = self.wo_b(o_proj_input)
+            if defer_tp_reduce:
+                output[...] = self.wo_b(o_proj_input, defer_tp_reduce=True)
+            else:
+                output[...] = self.wo_b(o_proj_input)
         return output
 
     def _prepare_caches_and_query(self, layer_name, hidden_states, kv_cache, attn_metadata, layer_metadata):

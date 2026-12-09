@@ -30,7 +30,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -83,6 +82,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
@@ -974,9 +974,12 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         )
         context[self.v41_layer_name] = self
 
-    def forward(self, positions, hidden_states, llama_4_scaling=None):
+    def forward(self, positions, hidden_states, llama_4_scaling=None, *, defer_tp_reduce=False):
         output = torch.empty_like(hidden_states)
-        torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
+        if defer_tp_reduce:
+            torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name, True)
+        else:
+            torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
         return output
 
     def write_kv(self, hidden_states):
@@ -984,7 +987,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         torch.ops.vllm.dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
 
 
-_MIN_TP_MHC_OVERLAP_ROWS = 8192
+_MIN_TP_MHC_OVERLAP_ROWS = 4096
 _TP_MHC_OVERLAP_HIDDEN_SIZE = 5120
 
 
@@ -1066,8 +1069,6 @@ class DeepseekV41DecoderLayer(nn.Module):
             and not is_draft_layer
             and attn_cls is DeepseekV41Attention
             and self.hidden_size == _TP_MHC_OVERLAP_HIDDEN_SIZE
-            and vllm_config.model_config.enforce_eager
-            and vllm_config.model_config.dtype == torch.bfloat16
             and not envs.VLLM_BATCH_INVARIANT
             and get_current_hardware_profile().supports(HardwareCapability.TP_MHC_OVERLAP)
             and parallel_config.tensor_parallel_size == 8
@@ -1076,10 +1077,15 @@ class DeepseekV41DecoderLayer(nn.Module):
             and not self.use_sequence_parallel
             and not ascend_config.quantized_all_reduce_config.enable
             and not oproj_tp_enable()
-            and getattr(self.self_attn.wo_b, "custom_op", None) is None
+            and type(self.self_attn.wo_b) is AscendRowParallelLinear
+            and self.self_attn.wo_b.custom_op is None
+            and self.self_attn.wo_b.input_is_parallel
+            and self.self_attn.wo_b.reduce_results
+            and self.self_attn.wo_b.bias is None
+            and not self.self_attn.wo_b.return_bias
+            and self.self_attn.wo_b.out_dtype is None
         ):
             self.tp_mhc_group = get_tp_group().device_group
-            self.self_attn.wo_b.reduce_results = False
         has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.engram: AscendEngram | None
         if has_engram and not is_draft_layer and self.layer_idx in config.engram_layer_ids:
@@ -1111,6 +1117,20 @@ class DeepseekV41DecoderLayer(nn.Module):
             post.unsqueeze(0),
             comb.unsqueeze(0),
         ).squeeze(0)
+
+    def _is_eager_prefill(self) -> bool:
+        if not is_forward_context_available():
+            return False
+        context = get_forward_context()
+        if getattr(context, "cudagraph_runtime_mode", None) != CUDAGraphMode.NONE:
+            return False
+        if getattr(context, "in_profile_run", False) or torch.npu.is_current_stream_capturing():
+            return False
+        metadata = context.attn_metadata
+        if not isinstance(metadata, dict):
+            return False
+        swa = metadata.get(self.self_attn.v41_impl.swa_prefix)
+        return swa is not None and swa.num_prefills > 0 and swa.num_decodes == 0 and swa.num_decode_tokens == 0
 
     def _overlap_tp_reduce_with_mhc(self, x, residual, attn_post, attn_comb, attn_pre):
         rows = x.shape[0]
@@ -1188,22 +1208,28 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.input_layernorm(x)
         if use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        x = self.self_attn(positions, x, llama_4_scaling)
-        if use_sequence_parallel:
-            x = sp_reduce_scatter(x)
+        # The attention output is empty_like(x): its rows, dtype and layout
+        # are known before projection. Share this decision with the producer.
         tp_mhc_group = getattr(self, "tp_mhc_group", None)
-        if (
+        use_tp_mhc_overlap = (
             tp_mhc_group is not None
+            and not torch.compiler.is_compiling()
+            and x.shape[0] >= _MIN_TP_MHC_OVERLAP_ROWS
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
-            and x.shape[0] >= _MIN_TP_MHC_OVERLAP_ROWS
-        ):
+            and self._is_eager_prefill()
+        )
+        if use_tp_mhc_overlap:
+            x = self.self_attn(positions, x, llama_4_scaling, defer_tp_reduce=True)
+        else:
+            x = self.self_attn(positions, x, llama_4_scaling)
+        if use_sequence_parallel:
+            x = sp_reduce_scatter(x)
+        if use_tp_mhc_overlap:
             residual, x, ffn_post, ffn_comb, ffn_pre = self._overlap_tp_reduce_with_mhc(
                 x, residual, attn_post, attn_comb, attn_pre
             )
         else:
-            if tp_mhc_group is not None:
-                x = tensor_model_parallel_all_reduce(x)
             residual = self.hc_post(x, residual, attn_post, attn_comb)
             x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
                 residual,

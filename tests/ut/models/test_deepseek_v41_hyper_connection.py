@@ -16,6 +16,7 @@ import torch
 from tests.deepseek_v41_utils import hc_mixes_reference, hc_post_reference
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
+from vllm_ascend.ops.linear import AscendRowParallelLinear
 
 
 def _layer() -> DeepseekV41DecoderLayer:
@@ -64,13 +65,13 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
     )
 
 
-@pytest.mark.parametrize("tp_mode", ["baseline", "fallback", "overlap"])
+@pytest.mark.parametrize("tp_mode", ["baseline", "fallback", "overlap", "graph", "decode", "mixed", "compile"])
 def test_v41_forward_threads_pre_mix_through_fused_hc_pre(monkeypatch, tp_mode):
     layer = _layer()
     if tp_mode != "baseline":
         layer.tp_mhc_group = object()
     reduce = MagicMock(side_effect=lambda value: value)
-    monkeypatch.setattr(deepseek_v41_module, "tensor_model_parallel_all_reduce", reduce)
+    monkeypatch.setattr(deepseek_v41_module, "tensor_model_parallel_all_reduce", reduce, raising=False)
     monkeypatch.setattr(
         deepseek_v41_module.dist, "all_reduce", MagicMock(side_effect=AssertionError("unexpected chunked reduce"))
     )
@@ -96,23 +97,37 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre(monkeypatch, tp_mode):
     layer.input_layernorm = MagicMock(side_effect=lambda value: value)
     normalized = torch.randn_like(collapsed)
     layer.post_attention_layernorm = MagicMock(return_value=normalized)
-    layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: value)
+    layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling, **_kwargs: value)
     layer.mlp = MagicMock(side_effect=lambda value, **_kwargs: value)
     layer.hc_post = MagicMock(side_effect=lambda _x, residual, _post, _comb: residual)
     overlap = MagicMock(return_value=(hidden_states, collapsed, post, comb, ffn_pre))
     layer._overlap_tp_reduce_with_mhc = overlap
-    if tp_mode == "overlap":
+    if tp_mode not in ("baseline", "fallback"):
         monkeypatch.setattr(deepseek_v41_module, "_MIN_TP_MHC_OVERLAP_ROWS", 2)
+    swa = SimpleNamespace(
+        num_prefills=int(tp_mode != "decode"),
+        num_decodes=int(tp_mode in ("decode", "mixed")),
+        num_decode_tokens=int(tp_mode in ("decode", "mixed")),
+    )
+    layer.self_attn.v41_impl.swa_prefix = "swa"
+    context = SimpleNamespace(
+        cudagraph_runtime_mode=(
+            deepseek_v41_module.CUDAGraphMode.FULL if tp_mode == "graph" else deepseek_v41_module.CUDAGraphMode.NONE
+        ),
+        attn_metadata={"swa": swa},
+    )
+    monkeypatch.setattr(deepseek_v41_module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(deepseek_v41_module, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: tp_mode == "compile")
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
 
     input_ids = torch.tensor([11, 22])
     output, next_pre = layer.forward(torch.arange(2), hidden_states, incoming_pre, input_ids=input_ids)
 
     assert output is hidden_states
     assert next_pre is ffn_pre
-    if tp_mode == "fallback":
-        reduce.assert_called_once_with(collapsed)
-    else:
-        reduce.assert_not_called()
+    reduce.assert_not_called()
+    assert layer.self_attn.call_args.kwargs == ({"defer_tp_reduce": True} if tp_mode == "overlap" else {})
     assert layer.hc_pre.call_args_list[0].args[-1] is incoming_pre
     if tp_mode == "overlap":
         overlap.assert_called_once_with(collapsed, hidden_states, post, comb, attn_pre)
@@ -421,3 +436,89 @@ def test_v41_dspark_decoder_uses_draft_experts_instead_of_target_config():
         assert call.kwargs["config"].n_routed_experts == 128
         assert call.kwargs["is_draft_layer"]
     assert config.model_config.hf_config.n_routed_experts == 384
+
+
+def test_deferred_row_projection_preserves_default_forward_and_hooks(monkeypatch):
+    layer = AscendRowParallelLinear.__new__(AscendRowParallelLinear)
+    torch.nn.Module.__init__(layer)
+    layer.custom_op = None
+    layer.input_is_parallel = True
+    layer.reduce_results = True
+    layer.tp_size = 8
+    layer.bias = None
+    layer.return_bias = False
+    layer.out_dtype = None
+    events = []
+
+    def project(_layer, value, bias):
+        assert _layer is layer and bias is None
+        events.append("gemm")
+        return value * 2
+
+    def original_forward(_layer, value):
+        result = project(_layer, value, None)
+        events.append("internal_reduce")
+        return result * layer.tp_size
+
+    layer.quant_method = SimpleNamespace(apply=project)
+    monkeypatch.setattr(AscendRowParallelLinear.__bases__[0], "forward", original_forward)
+    hook = layer.register_forward_hook(lambda *_args: events.append("hook"))
+    x = torch.ones(3, 8, dtype=torch.bfloat16)
+    try:
+        torch.testing.assert_close(layer(x), x * 16)
+        assert events == ["gemm", "internal_reduce", "hook"]
+        events.clear()
+        torch.testing.assert_close(layer(x, defer_tp_reduce=True), x * 2)
+        assert events == ["gemm", "hook"]
+        assert layer.reduce_results is True
+        events.clear()
+        torch.testing.assert_close(layer(x), x * 16)
+        assert events == ["gemm", "internal_reduce", "hook"]
+    finally:
+        hook.remove()
+
+
+def test_v41_attention_schema_accepts_call_local_reduction_flag():
+    schema = str(torch.ops.vllm.dsa_v41_forward.default._schema)
+    assert "bool defer_tp_reduce=False" in schema
+
+
+@pytest.mark.parametrize(
+    "mode,metadata,prefills,decodes,decode_tokens,capturing,profile,expected",
+    [
+        ("NONE", "present", 1, 0, 0, False, False, True),
+        ("NONE", "present", 2, 0, 0, False, False, True),
+        ("FULL", "present", 1, 0, 0, False, False, False),
+        ("PIECEWISE", "present", 1, 0, 0, False, False, False),
+        (None, "present", 1, 0, 0, False, False, False),
+        ("NONE", "present", 0, 1, 1, False, False, False),
+        ("NONE", "present", 1, 1, 1, False, False, False),
+        ("NONE", "present", 1, 0, 1, False, False, False),
+        ("NONE", "missing", 1, 0, 0, False, False, False),
+        ("NONE", None, 1, 0, 0, False, False, False),
+        ("NONE", "present", 1, 0, 0, True, False, False),
+        ("NONE", "present", 1, 0, 0, False, True, False),
+    ],
+)
+def test_v41_tp_mhc_requires_actual_eager_pure_prefill(
+    monkeypatch, mode, metadata, prefills, decodes, decode_tokens, capturing, profile, expected
+):
+    layer = _layer()
+    layer.self_attn = SimpleNamespace(v41_impl=SimpleNamespace(swa_prefix="swa"))
+    swa = SimpleNamespace(num_prefills=prefills, num_decodes=decodes, num_decode_tokens=decode_tokens)
+    context = SimpleNamespace(
+        cudagraph_runtime_mode=getattr(deepseek_v41_module.CUDAGraphMode, mode) if mode is not None else None,
+        attn_metadata={"swa": swa} if metadata == "present" else {} if metadata == "missing" else None,
+        in_profile_run=profile,
+    )
+    monkeypatch.setattr(deepseek_v41_module, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(deepseek_v41_module, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: capturing), raising=False)
+    assert layer._is_eager_prefill() is expected
+
+
+def test_v41_tp_mhc_without_context_falls_back(monkeypatch):
+    layer = _layer()
+    monkeypatch.setattr(deepseek_v41_module, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(deepseek_v41_module, "get_forward_context", MagicMock(side_effect=AssertionError))
+    assert layer._is_eager_prefill() is False

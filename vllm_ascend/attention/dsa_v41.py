@@ -73,17 +73,22 @@ def dsa_v41_forward(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    defer_tp_reduce: bool = False,
 ) -> None:
     """Execute V4.1 attention behind an explicit graph side-effect boundary."""
     forward_context = get_forward_context()
     attn = forward_context.no_compile_layers[layer_name]
-    attn.v41_impl.forward(attn, None, hidden_states, output)
+    if defer_tp_reduce:
+        attn.v41_impl.forward(attn, None, hidden_states, output, defer_tp_reduce=True)
+    else:
+        attn.v41_impl.forward(attn, None, hidden_states, output)
 
 
 def dsa_v41_forward_fake(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    defer_tp_reduce: bool = False,
 ) -> None:
     return None
 
@@ -544,12 +549,16 @@ class AscendDSAV41Impl:
             prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
             prepared.quantize_done = aux_stream.record_event()
 
-    def _project_output(self, attn, output, hidden_states, *, projected):
+    def _project_output(self, attn, output, hidden_states, *, projected, defer_tp_reduce=False):
         padded = output
         if output.shape[0] != hidden_states.shape[0]:
             padded = output.new_zeros((hidden_states.shape[0], output.shape[1], output.shape[2]))
             padded[: output.shape[0]] = output
-        attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
+        projector = attn.dsa_attn.dsa_attn.impl
+        if defer_tp_reduce:
+            projector._forward_o_proj(padded, projected, defer_tp_reduce=True)
+        else:
+            projector._forward_o_proj(padded, projected)
         return projected
 
     def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
@@ -808,7 +817,7 @@ class AscendDSAV41Impl:
         """V4.1 owns stable metadata buffers; no backend pointer patch is needed."""
         return None
 
-    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None):
+    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None, *, defer_tp_reduce=False):
         # The custom-op caller provides a graph-stable output buffer.  Write
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
@@ -850,7 +859,10 @@ class AscendDSAV41Impl:
         else:
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
-        self._project_output(attn, attention_output, hidden_states, projected=output)
+        if defer_tp_reduce:
+            self._project_output(attn, attention_output, hidden_states, projected=output, defer_tp_reduce=True)
+        else:
+            self._project_output(attn, attention_output, hidden_states, projected=output)
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
         return output
 

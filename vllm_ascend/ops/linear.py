@@ -406,8 +406,26 @@ class AscendRowParallelLinear(RowParallelLinear):
     def forward(
         self,
         input_,
+        *,
+        defer_tp_reduce: bool = False,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if defer_tp_reduce:
+            # A call-local output for the eager TP/mHC consumer. Keep the
+            # default forward and shared reduce_results flag unchanged.
+            if not (
+                self.custom_op is None
+                and self.input_is_parallel
+                and self.reduce_results
+                and self.tp_size > 1
+                and self.bias is None
+                and not self.return_bias
+                and self.out_dtype is None
+            ):
+                raise ValueError("Deferred TP reduction requires a bias-free standard row-parallel output")
+            assert self.quant_method is not None
+            return self.quant_method.apply(self, input_, bias=None)
+
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
 

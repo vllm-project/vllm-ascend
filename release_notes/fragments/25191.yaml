@@ -1,0 +1,12 @@
+pr: 25191
+entries:
+  - category: performance
+    text: >-
+      Added opt-in attention TP AllReduce and mHC overlap for DeepSeek-V4.1-Flash
+      on Ascend 910B with TP8 using additional_config.enable_tp_mhc_overlap=true.
+      Eligible eager pure-prefill batches of at least 4096 token rows overlap
+      communication with mHC and avoid explicit chunk-output assembly copies;
+      decode and mixed batches retain native reduction, including when using
+      FULL_DECODE_ONLY graphs for decode.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2]
