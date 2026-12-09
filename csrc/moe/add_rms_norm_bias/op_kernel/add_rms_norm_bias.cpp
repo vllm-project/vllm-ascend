@@ -12,8 +12,8 @@
  * \file add_rms_norm_bias.cpp
  * \brief
  */
-#include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
+#include "kernel_operator.h"
 #include "add_rms_norm_bias_tiling_data.h"
 #include "add_rms_norm_bias.h"
 #include "add_rms_norm_bias_split_d.h"
@@ -34,6 +34,7 @@ extern "C" __global__ __aicore__ void add_rms_norm_bias(
     GM_ADDR x1, GM_ADDR x2, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y, GM_ADDR rstd, GM_ADDR x, GM_ADDR workspace, GM_ADDR tiling)
 {
     TPipe pipe;
+    REGISTER_TILING_DEFAULT(AddRMSNormBiasTilingData);
     GET_TILING_DATA_WITH_STRUCT(AddRMSNormBiasTilingData, tilingData, tiling);
     if (TILING_KEY_IS(10)) {
         GENERAL_OP_IMPL(KernelAddRmsNormBias, half);
