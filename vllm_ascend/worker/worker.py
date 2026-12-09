@@ -1159,10 +1159,16 @@ class NPUWorker(GPUWorker):
         # Must run before capture_model(): warmup can grow the workspace.
         kernel_config = getattr(self.vllm_config, "kernel_config", None)
         if getattr(kernel_config, "enable_jit_warmup", True):
-            from vllm.v1.worker.gpu.warmup import warmup_kernels
+            from vllm.triton_utils import HAS_TRITON
 
-            logger.info("Warming up V2 prefill/decode Triton kernels.")
-            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            # Guard with HAS_TRITON: on platforms without Triton (such as
+            # Ascend 310P) importing or running warmup_kernels crashes at
+            # runtime, so the warmup must stay behind the capability gate.
+            if HAS_TRITON:
+                from vllm.v1.worker.gpu.warmup import warmup_kernels
+
+                logger.info("Warming up V2 prefill/decode Triton kernels.")
+                warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
