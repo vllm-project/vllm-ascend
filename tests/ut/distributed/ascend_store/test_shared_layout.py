@@ -12,8 +12,12 @@ from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
+from vllm_ascend.utils import vllm_version_is
 
 from .test_shared_io import MemoryBackend
+
+if not vllm_version_is("0.34.0"):
+    from vllm.model_executor.layers.mamba.mamba_utils import create_conv_temporal_state_spec
 
 
 def attention(tp, rank, *, source, block=4, chunk=2, num_blocks=3):
@@ -98,6 +102,8 @@ def state(tp, rank, source, orientation, store_tp=4):
         dtypes=(torch.bfloat16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
+    if not vllm_version_is("0.34.0"):
+        spec = create_conv_temporal_state_spec(spec, {"q": qk, "k": qk, "v": v})
     size = spec.state_content_size_bytes
     stride = size + 16
     backing = torch.full((3 * stride,), 0xA5, dtype=torch.uint8)
@@ -247,6 +253,8 @@ def test_flash_kda_allocated_page_layout(monkeypatch, layerwise):
                 dtypes=(torch.bfloat16, torch.float32),
                 mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
             )
+            if not vllm_version_is("0.34.0"):
+                spec = create_conv_temporal_state_spec(spec, {"q": 1024, "k": 1024, "v": 1024})
             layout = SharedPoolLayout(
                 KeyMetadata("flash", 0, 0, 0),
                 {"model.layers.0.self_attn": spec},
