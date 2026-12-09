@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm_ascend.hisparse.avsg import runner
 from vllm_ascend.hisparse.avsg.runner import prepare_query_inputs
 from vllm_ascend.hisparse.avsg.kv import AVSGPlanGroup
 
@@ -43,3 +44,38 @@ def test_plan_consumes_private_topk_and_masks_padding(strided):
     assert selected[:12, 0].tolist() == [[7, -1]] * 12
     assert selected[12:].eq(-1).all()
     assert count[:12].eq(1).all() and count[12:].eq(0).all()
+
+
+def test_decode_passes_per_request_hot_lengths_to_attention():
+    group = AVSGPlanGroup(torch.ones(4, 64, dtype=torch.int32), 128)
+    binding = SimpleNamespace(group=group, marker=None, empty_dst=None, hot=None, empty_src=None, source=None)
+    handle = SimpleNamespace(
+        binding=binding, is_group_leader=True, source_block_table=group.table,
+        request_state_indices=torch.tensor([0, 1, -1, 3]), runtime=SimpleNamespace(row_epochs=torch.zeros(4)),
+        avsg_epoch=torch.tensor(0),
+    )
+    def read_lengths(q, rope, hot, indices, meta, ends, plan):
+        return plan.hot_lengths[:ends.numel()].tolist()
+
+    impl = SimpleNamespace(avsg_layer=handle, _attention_hot_pages=read_lengths)
+    meta = SimpleNamespace(
+        num_prefills=0, num_actual_tokens=12, req_id_per_token=torch.tensor([0, 1, 3]).repeat_interleave(4)
+    )
+    ends = torch.tensor([4, 8, 8, 12], dtype=torch.int32)
+    lengths = torch.tensor([1224, 33, 0, 9550], dtype=torch.int32)
+    q = torch.empty(16, 1)
+    topk = torch.zeros(12, 1, 2, dtype=torch.int32)
+
+    def match(table, status, slots, *args, **kwargs):
+        slots.fill_(-1)
+        slots[2, 0, 1] = last_slot
+        return None, None, slots.new_zeros(12, 1)
+
+    with (
+        patch.object(torch.ops.custom, "npu_avsg_match", match, create=True),
+        patch.object(torch.ops.custom, "npu_avsg_copy", create=True),
+        patch.object(runner, "update_plan_rows"),
+    ):
+        for last_slot, first_length in [(1500, 1501), (1223, 1224), (8191, 8192)]:
+            observed = runner.run(impl, q, None, topk, meta, ends, lengths)
+            assert observed == [first_length, 33, 8192, 8192]

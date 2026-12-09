@@ -441,10 +441,19 @@ index a00ee67..c8048ef 100644
          block_size = self.resident_managers[0].block_size
          num_pages = num_computed_tokens // block_size
 diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
-index b1153bb..cdfade1 100644
+index b1153bb..b5f8199 100644
 --- a/vllm/v1/hisparse/layout.py
 +++ b/vllm/v1/hisparse/layout.py
-@@ -242,19 +242,20 @@ def _fill_hisparse_groups(
+@@ -5,6 +5,8 @@ from collections import defaultdict
+ from dataclasses import dataclass, replace
+ from typing import cast
+
++import torch
++
+ from vllm.config import VllmConfig
+ from vllm.config.kv_transfer import hisparse_host_pool_gib
+ from vllm.logger import init_logger
+@@ -242,19 +244,20 @@ def _fill_hisparse_groups(
                  f"got {alignments}."
              )
          names = [name for name, _ in layers]
@@ -477,7 +486,7 @@ index b1153bb..cdfade1 100644
          hot_groups.append(
              KVCacheGroupSpec(
                  names,
-@@ -342,6 +343,76 @@ def create_hisparse_layout(
+@@ -342,6 +345,98 @@ def create_hisparse_layout(
      )
  
  
@@ -491,11 +500,14 @@ index b1153bb..cdfade1 100644
 +    used: int
 +    tail_bytes: int
 +    bytes_per_block: int
++    dense_index_layers: tuple[str, ...] = ()
++    dense_index_page_bytes: int = 0
 +
 +    def tensors(self, num_blocks: int) -> list[KVCacheTensor]:
 +        size = num_blocks * self.bytes_per_block
 +        # Keep the indexer-only segment first so each Hot suffix spans whole pages.
-+        start = num_blocks * self.tail_bytes
++        dense_bytes = num_blocks * len(self.dense_index_layers) * self.dense_index_page_bytes
++        start = dense_bytes + num_blocks * self.tail_bytes
 +        lane_stride = num_blocks * self.hot_page_bytes
 +        tensors = [
 +            KVCacheTensor(size=size, layers=group.layer_names, offset=start,
@@ -509,8 +521,12 @@ index b1153bb..cdfade1 100644
 +                layer_stride=self.index_page_bytes, block_stride=self.hot_page_bytes,
 +            ))
 +        if self.tail_bytes:
-+            tensors.append(KVCacheTensor(size=size, layers=self.index_layers[self.used:], offset=0,
++            tensors.append(KVCacheTensor(size=size, layers=self.index_layers[self.used:], offset=dense_bytes,
 +                                         layer_stride=self.index_page_bytes, block_stride=self.tail_bytes))
++        if self.dense_index_layers:
++            tensors.append(KVCacheTensor(size=size, layers=list(self.dense_index_layers), offset=0,
++                                         layer_stride=num_blocks * self.dense_index_page_bytes,
++                                         block_stride=self.dense_index_page_bytes))
 +        return tensors
 +
 +
@@ -530,7 +546,10 @@ index b1153bb..cdfade1 100644
 +    index_group = index[0]
 +    if not isinstance(index_group.kv_cache_spec, UniformTypeKVCacheSpecs):
 +        return None
-+    index_specs = set(index_group.kv_cache_spec.kv_cache_specs.values())
++    layer_specs = index_group.kv_cache_spec.kv_cache_specs
++    names = [n for n in index_group.layer_names if getattr(layer_specs[n], "cache_sparse_li_c8", False)]
++    dense_names = tuple(n for n in index_group.layer_names if not getattr(layer_specs[n], "cache_sparse_li_c8", False))
++    index_specs = {layer_specs[n] for n in names}
 +    hot_specs = {g.kv_cache_spec for g in hot}
 +    if len(index_specs) != 1 or len(hot_specs) != 1:
 +        return None
@@ -545,16 +564,28 @@ index b1153bb..cdfade1 100644
 +
 +    lanes = max(len(g.layer_names) for g in hot)
 +    per_lane = h // i
-+    names = index_group.layer_names
 +    used = min(len(names), lanes * per_lane)
 +    tail = (len(names) - used) * i
-+    return _CompactAVSGLayout(hot, names, h, i, per_lane, used, tail, lanes * h + tail)
++    dense_page = 0
++    if dense_names:
++        dense_specs = {layer_specs[n] for n in dense_names}
++        if len(dense_specs) != 1:
++            return None
++        dense = dense_specs.pop()
++        if (dense.dtype != torch.bfloat16 or dense.block_size != spec.block_size
++                or getattr(dense, "scale_dim", None) != 0
++                or dense.page_size_bytes % dense.get_block_stride_alignment()
++                or dense.page_size_bytes % align):
++            return None
++        dense_page = dense.page_size_bytes
++    size = lanes * h + tail + len(dense_names) * dense_page
++    return _CompactAVSGLayout(hot, names, h, i, per_lane, used, tail, size, dense_names, dense_page)
 +
 +
  def _build_hisparse_kv_cache_tensors(
      kv_cache_groups: list[KVCacheGroupSpec],
      num_blocks: int,
-@@ -412,13 +483,19 @@ def get_hisparse_kv_cache_config(
+@@ -412,13 +507,19 @@ def get_hisparse_kv_cache_config(
      device_groups = hisparse_layout.device_groups
      layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
      validate_kv_cache_layout(layout, device_groups)
@@ -577,7 +608,7 @@ index b1153bb..cdfade1 100644
      )
  
      host_groups = [hisparse_layout.source_group]
-@@ -436,7 +513,7 @@ def get_hisparse_kv_cache_config(
+@@ -436,7 +537,7 @@ def get_hisparse_kv_cache_config(
      )
      logger.info_once(
          "HiSparse HMA: %.1f GiB host source (%d blocks), %.1f GiB shared "

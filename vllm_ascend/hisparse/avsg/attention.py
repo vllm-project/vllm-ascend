@@ -2,7 +2,7 @@ from vllm.forward_context import get_forward_context
 from vllm.v1.hisparse.runtime import ResolvedHiSparseConfig
 import torch
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, needs_pcp_kv_gather
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.host_pool import install as install_host_pool
 
@@ -20,14 +20,12 @@ class AVSGImpl(AscendHiSparseImpl):
         cfg = ResolvedHiSparseConfig.from_vllm_config(self.vllm_config, indices.shape[-1], page)
         self.avsg_layer = DirectLayer(self.index_group, self.index_group_index == 0,
             self.vllm_config.scheduler_config.max_num_seqs, cfg.device_buffer_size,
-            row_width, self.c8_cache_dtype, indices.device, page)
+            row_width, self.c8_cache_dtype)
 
     def _sfa_preprocess_prolog_v3(self, hidden_states, kv_cache, cos, sin, slot_mapping, *, attn_metadata=None):
         if attn_metadata is None:
             raise ValueError("HiSparse Prolog requires current row-validity metadata")
         rows = hidden_states.shape[0]
-        if self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
-            raise ValueError("AVSG direct Host writes do not support PCP")
         destination, mapping = write_target(self, attn_metadata, rows, layout_cache=self._avsg_layout_cache())
         return AscendSFAImpl._sfa_preprocess_prolog_v3(self,
             hidden_states,

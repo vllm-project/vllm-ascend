@@ -90,7 +90,6 @@ class MemFabricSharedHostRegion:
         from vllm.utils.network_utils import get_open_port
         from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
-        self.has_local_cpu_mapping = a2_pd
         self._size = sum(tensor_sizes)
         if self._size <= 0 or any(size <= 0 for size in tensor_sizes):
             raise ValueError("Shared HiSparse Host tensors must be nonempty")

@@ -416,6 +416,45 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
     assert result == [(3, [10, 11], [21, 22])]
 
 
+@pytest.mark.parametrize("make_spec", [make_full_spec, make_sfa_indexer_spec])
+@pytest.mark.parametrize(
+    ("missing", "producer", "local_scale", "remote_scale", "prompt", "expected_dst", "expected_src"),
+    [
+        pytest.param([92, 14], [33, 31, 15, 47], 1, 1, 64, [92, 14], [15, 47], id="group-prefix-hit"),
+        pytest.param([38, 14], [33, 31, 15, 47], 1, 1, 64, [38, 14], [31, 47], id="interior-hit"),
+        pytest.param([92], [10, 11], 2, 4, 96, [184, 185], [44, 45], id="different-page-scales"),
+        pytest.param([92, 14], [100, 101, 102], 1, 1, 48, [92], [102], id="lookahead-page"),
+        pytest.param([38, 92, 14], [10], 1, 4, 40, [38, 92], [41, 42], id="lookahead-in-producer-page"),
+        pytest.param([], [33, 31, 15, 47], 1, 1, 64, [], [], id="fully-cached-group"),
+    ],
+)
+def test_compute_full_attention_blocks_pairs_each_missing_group_page(
+    make_spec, missing, producer, local_scale, remote_scale, prompt, expected_dst, expected_src
+) -> None:
+    kernel_size = 16
+    result = make_thread()._compute_group_block_ids(
+        request_id="group-pages",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        spec_index=0,
+        local_block_size=kernel_size * local_scale,
+        remote_block_size=kernel_size * remote_scale,
+        local_group_block_ids=missing,
+        local_full_group_block_ids=[71, 38, 92, 14],
+        remote_group_block_ids=producer,
+        local_num_prompt_tokens=prompt + 1,
+        remote_num_prompt_tokens=prompt,
+        num_computed_tokens=kernel_size * local_scale,
+        local_block_size_scale=local_scale,
+        remote_block_size_scale=remote_scale,
+        spec=make_spec(block_size=kernel_size * local_scale),
+        selection_index=0,
+        remote_interleave_size=kernel_size,
+    )
+
+    assert result == [(0, expected_dst, expected_src)]
+
+
 @pytest.mark.parametrize(
     ("remote_block_size", "remote_scale", "expected_remote_blocks"),
     [

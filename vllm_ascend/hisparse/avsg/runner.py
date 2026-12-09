@@ -31,8 +31,6 @@ class DirectLayer:
     region_stride: int
     row_width: int
     kv_dtype: torch.dtype
-    device: torch.device
-    page_size: int
     hot: torch.Tensor | None = None
     hot_block_table: torch.Tensor | None = None
     host_pool: object = None
@@ -80,15 +78,14 @@ def configure_direct(handles, impls, config):
         raise ValueError("AVSG requires separate eager recompute and decode graphs")
     geometry = {}
     for h, impl in zip(handles, impls, strict=True):
-        rt = h
         hot = h.hot
         page = hot.size(1)
         if (not impl.enable_sparse_sfa_c8 or impl.preprocess_type != PreprocessType.PROLOG_V3
-                or impl.pcp_enabled or rt.kv_dtype != torch.int8
-                or (config.parallel_config.tensor_parallel_size > 1 and rt.host_pool.shared_region is None)
+                or impl.pcp_enabled or h.kv_dtype != torch.int8
+                or (config.parallel_config.tensor_parallel_size > 1 and h.host_pool.shared_region is None)
                 or not 0 < impl.topk <= MAX_MATCH_TOPK
-                or rt.region_stride < max_queries * impl.topk or rt.region_stride % page
-                or rt.region_stride & (rt.region_stride - 1)
+                or h.region_stride < max_queries * impl.topk or h.region_stride % page
+                or h.region_stride & (h.region_stride - 1)
                 or h.source_block_table.size(1) * page > MAX_PACKED_TOKENS):
             raise ValueError("Unsupported AVSG Host/TopK layout")
         if not hot.is_contiguous():
@@ -102,12 +99,11 @@ def configure_direct(handles, impls, config):
         if geometry.setdefault(id(h.index_group), layout) != layout:
             raise ValueError("Layers sharing an AVSG Plan require the same native Hot table and page geometry")
     for h in handles:
-        rt = h
         h.runtime = runtime
         h.binding = None
         h.avsg_max_queries = max_queries
-        if rt.is_group_leader:
-            rt.avsg_epoch = h.source_block_table.new_zeros(())
+        if h.is_group_leader:
+            h.avsg_epoch = h.source_block_table.new_zeros(())
     return runtime
 
 
@@ -218,6 +214,15 @@ def write_target(impl, meta, rows, *, layout_cache=None):
     return destination, mapping
 
 
+def attention_hot_lengths(selected, length, ends, capacity):
+    last_slot = selected.flatten(1).amax(dim=1)
+    positions = torch.arange(last_slot.numel(), device=ends.device)
+    starts = torch.cat((ends.new_zeros(1), ends[:-1]))
+    inside = (positions >= starts[:, None]) & (positions < ends[:, None])
+    required = torch.where(inside, last_slot, -1).amax(dim=1) + 1
+    effective = torch.maximum(length.clamp_max(capacity), required)
+    return torch.where((ends > starts) & (length > 0), effective.clamp_min(1), capacity)
+
 def run(impl, q, rope, topk, meta, qends, lengths, *, layout_cache=None):
     rt = impl.avsg_layer
     b = bind(rt)
@@ -244,6 +249,8 @@ def run(impl, q, rope, topk, meta, qends, lengths, *, layout_cache=None):
             torch.where(valid, logical, -1).unsqueeze(1), source, length, ends, padded)
         if tokens < q.shape[0]:
             selected = torch.nn.functional.pad(selected, (0, 0, 0, 0, 0, q.shape[0] - tokens), value=-1)
+        capacity = group.table.size(1) * group.page_size
+        group.hot_lengths[:n].copy_(attention_hot_lengths(selected, length, ends, capacity))
         group.copy_args = pairs, count
         group.attention_args = selected, ends
     pairs, count = group.copy_args

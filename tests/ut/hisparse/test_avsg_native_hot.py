@@ -10,7 +10,7 @@ from vllm_ascend.hisparse.avsg import kv, runner
 
 def layer(group, leader, table, backing, stride, offset):
     width, page = 656, 128
-    handle = runner.DirectLayer(group, leader, 2, 512, width, torch.int8, backing.device, page)
+    handle = runner.DirectLayer(group, leader, 2, 512, width, torch.int8)
     handle.bind_hot_cache(backing, byte_offset=offset * width, block_stride=stride * width,
                           num_blocks=4, block_size=page, block_table=table)
     handle.source_block_table = torch.zeros((2, 8), dtype=torch.int32)

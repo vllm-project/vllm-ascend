@@ -51,11 +51,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
 
     def _restore_pages(self, transfers):
         mapping = None
-        if (
-            self.shared_host_region is not None
-            and not self.is_host_writer
-            and not self.shared_host_region.has_local_cpu_mapping
-        ):
+        if self.shared_host_region is not None and not self.is_host_writer:
             mapping = self.shared_host_region.base_tensor._hisparse_registration
         with self.backend.host_to_device_dma(mapping):
             super()._restore_pages(transfers)

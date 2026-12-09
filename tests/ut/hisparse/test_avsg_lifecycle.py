@@ -81,7 +81,7 @@ class TestLifecycle(unittest.TestCase):
         cfg.compilation_config = NS(static_forward_context={})
         impl = NS(enable_sparse_sfa_c8=True, preprocess_type=runner.PreprocessType.PROLOG_V3,
                   pcp_enabled=False, topk=4)
-        h = runner.DirectLayer(object(), True, 1, 8, 4, torch.int8, torch.device("cpu"), 2)
+        h = runner.DirectLayer(object(), True, 1, 8, 4, torch.int8)
         layer = NS(impl=impl)
         impl.avsg_layer = h
         cfg.compilation_config.static_forward_context["x"] = layer
