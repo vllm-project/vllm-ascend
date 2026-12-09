@@ -704,24 +704,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.process_layer_data(metadata.requests, store_masks=store_masks)
 
     def _is_layerwise_save_leader(self) -> bool:
-        """Exactly one rank per (pcp, dcp, head_or_tp) group saves/allocates.
-
-        Without DCP the plain ``tp_rank % put_step == 0`` dedup is correct
-        because all TP ranks hold identical KV. With DCP the context is
-        sharded: ranks sharing (dcp_rank, head_or_tp_rank) hold the same
-        shard, while the put_step groups span DIFFERENT shards -- the plain
-        dedup would drop every non-zero DCP shard from the pool. The leader
-        is the smallest tp_rank inside the rank's own (dcp, head) group.
-        """
-        if self.dcp_size <= 1:
-            return self.tp_rank % self.put_step == 0
-        head = self.tp_rank // self.put_step
-        peers = [
-            t for t in range(head * self.put_step, (head + 1) * self.put_step) if t % self.dcp_size == self.dcp_rank
-        ]
-        if not peers:
+        """Elect one TP replica per KV head and DCP shard."""
+        if self.dcp_size > 1 and self.pcp_size > 1:
+            if self.dcp_size == self.pcp_size:
+                return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
             return True
-        return self.tp_rank == min(peers)
+        return self.tp_rank % self.put_step < self.dcp_size
 
     def _is_layerwise_save_owner(self, group_id: int = 0) -> bool:
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
