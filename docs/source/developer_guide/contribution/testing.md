@@ -267,15 +267,27 @@ The PR CI workflow ([pr_test.yaml](https://github.com/vllm-project/vllm-ascend/b
 How tests are selected:
 
 1. `test_selector.py` builds a mapping of test cases to the source lines they cover from historical CI coverage data, then recommends the tests affected by the PR's changed lines (line → function → file granularity fallback).
-2. `select_tests.py` routes each recommended test path to a runner by directory convention (`tests/ut/<module>/` → CPU, `tests/ut/<module>/a2/` → A2, `tests/e2e/pull_request/{one,two,four,eight}_card/` → A3, `_310p` → 310P), balances the load via estimated times, and emits the CI matrix.
+2. `select_tests.py` routes each recommended test path to a runner by directory convention (`tests/ut/<module>/` → CPU, `tests/ut/<module>/a2/` → A2, `tests/e2e/pull_request/<card>/` → the partition configured for that directory in `test_config.yaml`, `_310p` → 310P), balances the load via estimated times, and emits the CI matrix.
 
-Adding a new test requires no configuration change: place the unit test file under the
-matching `tests/ut/<module>[/<npu>]` directory or the E2E file under the matching
-`tests/e2e/pull_request/<card>` directory, and CI picks it up automatically from
-the test tree. Routing metadata (runner mapping, partitions) lives in
+Place the unit test file under the matching `tests/ut/<module>[/<npu>]` directory or the
+E2E file under the matching `tests/e2e/pull_request/<card>` directory; CI picks it up
+automatically from the test tree. Routing metadata (runner mapping, partitions) lives in
 [`.github/workflows/scripts/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml).
-Estimated times used for load balancing live in
-`.github/workflows/scripts/estimated_times.yaml`.
+
+New test files still need their CI metadata updated in the same PR:
+
+- A new file under `tests/e2e/pull_request/` needs its own line under `estimated_times:` in
+  [`.github/workflows/scripts/estimated_times.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/estimated_times.yaml).
+  The value is the estimated run time in seconds and does not need to be accurate: CI
+  partitions the test groups by it, a daily workflow replaces it with the measured time, and
+  an unlisted file silently falls back to 600s and unbalances the partitions. Do not add
+  entries for `tests/ut/` files; they run on CPU and are not partitioned by time.
+- A test that only runs on A5 (Ascend 950) needs two entries in
+  [`.github/workflows/scripts/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml),
+  because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3: a
+  `runner_mapping` rule for the file with `default: a5-4` (with a comment stating why it
+  needs A5 — without it the test is scheduled on the wrong hardware), and the file path
+  appended to `curated_tests.a5`.
 
 You can preview locally which runners a set of tests would be routed to:
 
@@ -523,7 +535,7 @@ CPU tests, NPU execution, and end-to-end validation when reporting results.
 
 ### PR submission checklist
 
-- [ ] The title contains a change-type tag accepted by the [CI title check](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml#L59), such as `[BugFix]`, `[Feature]`, or `[Doc]`.
+- [ ] The title contains a change-type tag accepted by the [CI title check](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml). The accepted set is listed under [PR Title and Classification](./index.md#pr-title-and-classification).
 - [ ] The applicable test coverage and validation results are recorded in the PR.
 - [ ] Required CI checks pass before merge.
 - [ ] Outstanding NPU hardware or performance validation is completed before merge.

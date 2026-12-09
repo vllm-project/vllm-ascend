@@ -8,8 +8,7 @@ This document describes the CI workflows for `vllm-ascend`, how to add tests, an
 |----------|---------|---------------|
 | `pr_test.yaml` | PR opened/reopened, a label is added, or a `/run` comment | Lint + selective tests (UT + E2E) |
 | `_selected_tests.yaml` | Called by `pr_test.yaml` | Runs tests selected by `select_tests.py` |
-| `_parse_trigger.yaml` | PR comment `/e2e` | Parses comment to run specific E2E tests |
-| `_pre_commit.yml` | Called by `pr_test.yaml` | Lint and format checks |
+| `pr_e2e_command.yml` | PR comment `/e2e` | Runs specific E2E tests |
 | `schedule_nightly_test_a2.yaml` | Cron | Nightly E2E on A2 runners |
 | `schedule_nightly_test_a3.yaml` | Cron | Nightly E2E on A3 runners |
 | `schedule_weekly_test_a3.yaml` | Cron | Weekly E2E on A3 runners |

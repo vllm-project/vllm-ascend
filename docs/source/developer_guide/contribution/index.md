@@ -108,24 +108,22 @@ Put detailed accuracy and performance results under **How was this patch tested?
 
 ## PR Title and Classification
 
-Only specific types of PRs will be reviewed. The PR title is prefixed appropriately to indicate the type of change. Please use one of the following:
+Only specific types of PRs will be reviewed. Include one change-type tag in the PR title. The [CI title check](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) accepts exactly these tags, case-insensitively; a title without one of them fails the check:
 
-- `[Attention]` for new features or optimization in attention.
-- `[Communicator]` for new features or optimization in communicators.
-- `[ModelRunner]` for new features or optimization in model runner.
-- `[Platform]` for new features or optimization in platform.
-- `[Worker]` for new features or optimization in worker.
-- `[Core]` for new features or optimization in the core vllm-ascend logic (such as platform, attention, communicators, model runner).
-- `[Kernel]` for changes affecting compute kernels and ops.
+- `[Feature]` for new capabilities, including new model, hardware, and operator support.
+- `[Performance]` for performance optimizations.
 - `[BugFix]` for bug fixes.
-- `[Doc]` for documentation fixes and improvements.
+- `[Refactor]` for refactors that do not change behavior.
 - `[Test]` for tests (such as unit tests).
 - `[CI]` for build or continuous integration improvements.
+- `[Doc]` for documentation fixes and improvements.
+- `[Community]` for community processes such as committer and code-owner nominations.
 - `[Misc]` for PRs that do not fit the above categories. Please use this sparingly.
+- `[Revert]` for revert PRs.
 
 !!! note
 
-    If the PR spans more than one category, please include all relevant prefixes.
+    If the PR spans more than one category, a second bracketed tag naming the module may follow the change-type tag, as in `[BugFix][KV Pool] ...`.
 
 ## Release Notes
 
@@ -136,10 +134,11 @@ or default changes, dependency and toolchain updates, performance improvements, 
 important bug fixes. Internal changes, such as refactors, tests, CI, tooling, and
 documentation edits, do not need a fragment.
 
-The fragment is reviewed together with the code. When unsure whether a fragment is needed,
-add one: extra entries can be dropped by the release manager at release time, while a missing
-entry is hard to recover later. See `release_notes/README.md` in the repository root for the
-principles, the format, and the template.
+The fragment is reviewed together with the code. Decide by writing the user sentence
+("Users can now ...", "Users no longer ..."); if you cannot write it, the PR needs no
+fragment and the PR body should say so. Being unsure is not a reason to add one. See
+`release_notes/README.md` in the repository root for the principles, the format, and the
+template.
 
 ## Others
 
