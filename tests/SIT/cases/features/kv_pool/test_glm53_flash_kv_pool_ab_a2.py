@@ -1133,7 +1133,8 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str, reset_local:
     hit1 = _round(prompt_a)
     mid = snapshot_metrics(runner)
     r2_seconds = time.perf_counter() - began
-    if mid.delta_hits(before) <= 0:
+    # delta_*(later) is later - self, so the earlier snapshot must be the receiver.
+    if before.delta_hits(mid) <= 0:
         # The 2026-12-04 11:33 nightly failed here with hits=0 over 16393 queries
         # while the 03:08 run of the same commit hit the full 16000 tokens, and
         # nothing in the pytest output said which tier the readback came from.
@@ -1141,7 +1142,7 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str, reset_local:
         # diagnosable without the (uncollected) memcache service log.
         print(
             f"[kv_pool_a2] {tag} R2 MISS: pool served no external hit over "
-            f"{mid.delta_queries(before):.0f} queries; tier={_SSD_TIER_MB}MB/rank "
+            f"{before.delta_queries(mid):.0f} queries; tier={_SSD_TIER_MB}MB/rank "
             f"sizing={MEMCACHE_EVICT_THRESHOLD_HIGH}/{MEMCACHE_EVICT_THRESHOLD_LOW} "
             f"pressure={SSD_PRESSURE_PROMPTS} settle={SSD_SETTLE_SECONDS}s "
             f"disk={MEMCACHE_UBSIO_DISK}",
