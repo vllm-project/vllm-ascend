@@ -132,16 +132,10 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
     [([0, 2, 3], 3), ([0, 2, 3], 8), ([0, 0, 0], 8)],
     ids=["full", "padded", "all-padding"],
 )
-def test_build_dspark_swa_indices_preserves_graph_padding(
-    output_arg, query_start_loc, num_decode_tokens
-):
+def test_build_dspark_swa_indices_preserves_graph_padding(output_arg, query_start_loc, num_decode_tokens):
     output_rows = num_decode_tokens + 2 if output_arg == "buffer" else num_decode_tokens
     output = torch.full((output_rows, 1, 5), 99, dtype=torch.int32)
-    indices_output = (
-        torch.empty((num_decode_tokens, 1, 5), dtype=torch.int32)
-        if output_arg == "buffer"
-        else output
-    )
+    indices_output = torch.empty((num_decode_tokens, 1, 5), dtype=torch.int32) if output_arg == "buffer" else output
     lengths_output = torch.empty(num_decode_tokens, dtype=torch.int32)
     indices, lengths = build_dspark_swa_indices(
         block_table=torch.tensor([[3, 5], [7, 8]], dtype=torch.int32),
@@ -3136,9 +3130,19 @@ def test_dspark_output_reuse_overwrites_sliding_window_and_padding(logical_indic
     lengths_owner = torch.full((9, 1) if logical_indices else (9,), -999, dtype=torch.int32)
     indices_output = indices_owner[1:6]
     lengths_output = lengths_owner[1:6]
+    indices_ptr = indices_output.data_ptr()
+    lengths_ptr = lengths_output.data_ptr()
     block_table = torch.tensor([[5, 2, 9], [8, 3, 1], [0, 0, 0]], dtype=torch.int32)
-    query_start_loc = torch.tensor([0, 2, 5, 5], dtype=torch.int32)
-    for seq_values in ([10, 7, 0], [7, 5, 0]):
+    # Reuse the same views as active rows shrink, disappear, and grow again.
+    layouts = (
+        ([0, 2, 5, 5], [10, 7, 0]),
+        ([0, 2, 5, 5], [7, 5, 0]),
+        ([0, 1, 2, 2], [10, 5, 0]),
+        ([0, 0, 0, 0], [0, 0, 0]),
+        ([0, 2, 5, 5], [10, 7, 0]),
+    )
+    for query_starts, seq_values in layouts:
+        query_start_loc = torch.tensor(query_starts, dtype=torch.int32)
         indices, lengths = build_dspark_swa_indices(
             block_table,
             3,
@@ -3153,14 +3157,20 @@ def test_dspark_output_reuse_overwrites_sliding_window_and_padding(logical_indic
             use_logical_indices=logical_indices,
         )
         expected_rows, expected_lengths = [], []
-        for req, query_len in enumerate((2, 3, 0)):
+        for req, (query_start, query_end) in enumerate(zip(query_starts, query_starts[1:])):
+            query_len = query_end - query_start
             start = max(seq_values[req] - query_len - 4, 0)
             positions = list(range(start, seq_values[req]))
             slots = positions if logical_indices else [int(block_table[req, p // 4]) * 4 + p % 4 for p in positions]
             expected_rows.extend([slots + [-1] * (8 - len(slots))] * query_len)
             expected_lengths.extend([len(slots)] * query_len)
+        padding = 5 - query_starts[-1]
+        expected_rows.extend([[-1] * 8] * padding)
+        expected_lengths.extend([0] * padding)
         assert indices is indices_output
         assert lengths is lengths_output
+        assert indices.data_ptr() == indices_ptr
+        assert lengths.data_ptr() == lengths_ptr
         assert indices[:, 0].tolist() == expected_rows
         assert lengths.flatten().tolist() == expected_lengths
         assert torch.all(indices_owner[:1] == -999)

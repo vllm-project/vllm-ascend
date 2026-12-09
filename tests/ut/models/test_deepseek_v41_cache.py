@@ -1504,6 +1504,8 @@ def _cp_common():
 
 def test_dspark_v41_indices_keep_capture_addresses(runtime):
     runtime.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=3)
+    runtime.scheduler_config.max_num_batched_tokens = 8
+    runtime.scheduler_config.max_num_seqs = 2
     spec = AscendSlidingWindowMLASpec(
         block_size=128,
         num_kv_heads=1,
@@ -1514,10 +1516,21 @@ def test_dspark_v41_indices_keep_capture_addresses(runtime):
         model_version="deepseek_v41",
     )
     builder = AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu"))
+    # Capture-visible storage must exist before the first metadata build.
+    indices_owner = builder._dspark_swa_indices
+    lengths_owner = builder._dspark_swa_lengths
+    assert indices_owner is not None
+    assert lengths_owner is not None
+    assert indices_owner.shape == (8, 1, 256)
+    assert lengths_owner.shape == (8, 1)
+    indices_ptr = indices_owner.data_ptr()
+    lengths_ptr = lengths_owner.data_ptr()
+
     common = _cp_common().replace(causal=False)
     first = builder.build_for_drafting(common, 1)
-    indices_ptr = first.ori_sparse_indices.data_ptr()
-    lengths_ptr = first.ori_topk_length.data_ptr()
+    assert first.ori_sparse_indices.data_ptr() == indices_ptr
+    assert first.ori_topk_length.data_ptr() == lengths_ptr
+    assert first.ori_topk_length.shape == (4, 1)
     old_indices = first.ori_sparse_indices.clone()
     common = common.replace(
         seq_lens=torch.tensor([260, 5], dtype=torch.int32),
@@ -1530,6 +1543,35 @@ def test_dspark_v41_indices_keep_capture_addresses(runtime):
     assert not torch.equal(old_indices, second.ori_sparse_indices)
     assert second.ori_sparse_indices[0, 0, 0] == 129
     assert first.ori_topk_length.tolist() == [[131], [131], [131], [5]]
+
+    expected_indices = second.ori_sparse_indices.clone()
+    expected_lengths = second.ori_topk_length.clone()
+    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+    smaller = common.replace(
+        slot_mapping=torch.tensor([0, 68]),
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        num_actual_tokens=2,
+        num_input_tokens=2,
+        max_query_len=1,
+        positions=torch.tensor([259, 4]),
+    )
+    shrunk = builder.build_for_drafting(smaller, 1)
+    assert shrunk.ori_sparse_indices.data_ptr() == indices_ptr
+    assert shrunk.ori_topk_length.data_ptr() == lengths_ptr
+    assert shrunk.ori_sparse_indices.shape == (2, 1, 256)
+    assert shrunk.ori_topk_length.tolist() == [[129], [5]]
+    torch.testing.assert_close(shrunk.ori_sparse_indices[0, 0, :129], torch.arange(131, 260, dtype=torch.int32))
+    assert torch.all(shrunk.ori_sparse_indices[0, 0, 129:] == -1)
+
+    # Growing the active view again must overwrite the shorter batch's values.
+    restored = builder.build_for_drafting(common, 1)
+    assert builder._dspark_swa_indices is indices_owner
+    assert builder._dspark_swa_lengths is lengths_owner
+    assert restored.ori_sparse_indices.data_ptr() == indices_ptr
+    assert restored.ori_topk_length.data_ptr() == lengths_ptr
+    torch.testing.assert_close(restored.ori_sparse_indices, expected_indices)
+    torch.testing.assert_close(restored.ori_topk_length, expected_lengths)
 
 
 # --- SWA bounded replay: the read side's floor (vLLM #56227) ------------------
