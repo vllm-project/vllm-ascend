@@ -21,7 +21,7 @@ Run `pytest tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.p
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -407,9 +407,15 @@ DSV3_2_SFA_PCP_PP_MTP_CASE = InferenceCase(
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv3_2_sfa_pcp_model_runner_v2_graph() -> None:
+@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
+def test_dsv3_2_sfa_pcp_model_runner_v2_graph(balance_policy: str) -> None:
     """Guard MRV2 SFA PCP full-decode-only graph execution."""
-    _run_inference_case(DSV3_2_SFA_PCP_CASE)
+    kwargs = dict(DSV3_2_SFA_PCP_CASE.runner_kwargs)
+    kwargs["additional_config"] = {
+        **kwargs.get("additional_config", {}),
+        "pcp_decode_balance_policy": balance_policy,
+    }
+    _run_inference_case(replace(DSV3_2_SFA_PCP_CASE, runner_kwargs=kwargs))
 
 
 @pytest.mark.e2e_model(DSV3_2_MODEL)
@@ -571,9 +577,15 @@ EAGLE3_PCP_CASE = AccuracyCase(
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_mtp_mla_spec_decode_with_pcp() -> None:
+@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
+def test_mtp_mla_spec_decode_with_pcp(balance_policy: str) -> None:
     """Verify MRV2 MTP MLA PCP output consistency against its reference golden."""
-    _run_accuracy_case(MTP_PCP_CASE)
+    kwargs = dict(MTP_PCP_CASE.runner_kwargs)
+    kwargs["additional_config"] = {
+        **kwargs.get("additional_config", {}),
+        "pcp_decode_balance_policy": balance_policy,
+    }
+    _run_accuracy_case(replace(MTP_PCP_CASE, runner_kwargs=kwargs))
 
 
 @pytest.mark.e2e_model(EAGLE3_PCP_TARGET_MODEL, EAGLE3_PCP_DRAFT_MODEL)
