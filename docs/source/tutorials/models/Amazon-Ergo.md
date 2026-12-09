@@ -26,7 +26,7 @@ vllm serve Amazon-FMR/Ergo \
     --max-model-len 524288 \
     --max-num-seqs 4 \
     --max-num-batched-tokens 2048 \
-    --gpu-memory-utilization 0.92 \
+    --gpu-memory-utilization 0.95 \
     --enable-chunked-prefill \
     --enable-prefix-caching \
     --no-disable-hybrid-kv-cache-manager \
@@ -43,16 +43,17 @@ For EP8, append `--enable-expert-parallel` to the TP8 command. Attention and
 the draft continue to use TP8 while the target's experts are sharded across
 all eight devices. This recipe uses one data-parallel replica on a single node.
 
-With CANN 9.3.0.P257 and its `cann_ops_transformer` package, set
-`--gpu-memory-utilization 0.95` to use MC2 for the single-request decode graph
-with fixed DSpark K=8. This setting was validated at the 524,288-token limit.
-The default memory setting and larger decode graphs use fixed-size HCCL
-all-to-all. Larger prefill batches use variable-size all-to-all.
+With CANN 9.3.0.P257 and its `cann_ops_transformer` package, the configuration
+above uses MC2 for the single-request EP8 decode graph with fixed DSpark K=8.
+The 0.95 memory budget was validated at the 524,288-token limit. A run with a
+0.92 budget had insufficient KV cache capacity for that limit. Larger decode
+graphs use fixed-size HCCL all-to-all, and larger prefill batches use
+variable-size all-to-all.
 
 ## Functional verification
 
 ```bash
-curl -sS http://127.0.0.1:8000/v1/chat/completions \
+curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
     -H 'Content-Type: application/json' \
     -d '{"model":"ergo-mxfp4","messages":[{"role":"user","content":"What is 17 times 19?"}],"reasoning_effort":"high","max_tokens":256}'
 ```
