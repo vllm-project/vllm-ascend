@@ -9,13 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
-from vllm.config import (
-    CacheConfig,
-    CompilationConfig,
-    KVTransferConfig,
-    VllmConfig,
-    set_current_vllm_config,
-)
+from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms.interface import Platform
