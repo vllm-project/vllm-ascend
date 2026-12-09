@@ -5640,15 +5640,16 @@ class TestLazyInitGate(unittest.TestCase):
         self.assertFalse(backend_cls.call_args.kwargs["lazy_init"])
 
     def test_qwen_flash_next_requests_lazy_init_without_compression(self):
-        for use_sparse, cache_dtype in ((False, "auto"), (True, "auto"), (True, "bfloat16")):
-            with self.subTest(use_sparse=use_sparse, cache_dtype=cache_dtype):
-                backend_cls = self._run_init_backend(
-                    use_compress=False,
-                    use_sparse=use_sparse,
-                    cache_dtype=cache_dtype,
-                    architectures=["Qwen4ExpForConditionalGeneration"],
-                )
-                self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+        for architecture in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"):
+            for use_sparse, cache_dtype in ((False, "auto"), (True, "auto"), (True, "bfloat16")):
+                with self.subTest(architecture=architecture, use_sparse=use_sparse, cache_dtype=cache_dtype):
+                    backend_cls = self._run_init_backend(
+                        use_compress=False,
+                        use_sparse=use_sparse,
+                        cache_dtype=cache_dtype,
+                        architectures=[architecture],
+                    )
+                    self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
 
     def test_architecture_match_is_exact(self):
         for architectures in (
@@ -5656,6 +5657,8 @@ class TestLazyInitGate(unittest.TestCase):
             [],
             ["Qwen4ExpForCausalLM"],
             ["Qwen4ExpForConditionalGenerationExtra"],
+            ["Qwen4MoeForCausalLM"],
+            ["Qwen4MoeForConditionalGenerationExtra"],
             ["LlamaForCausalLM"],
         ):
             with self.subTest(architectures=architectures):
@@ -5663,10 +5666,10 @@ class TestLazyInitGate(unittest.TestCase):
                 self.assertFalse(backend_cls.call_args.kwargs["lazy_init"])
 
     def test_matching_architecture_in_list_requests_lazy_init(self):
-        backend_cls = self._run_init_backend(
-            False, False, "auto", ["OtherArchitecture", "Qwen4ExpForConditionalGeneration"]
-        )
-        self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+        for architecture in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"):
+            with self.subTest(architecture=architecture):
+                backend_cls = self._run_init_backend(False, False, "auto", ["OtherArchitecture", architecture])
+                self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
 
 
 if __name__ == "__main__":
