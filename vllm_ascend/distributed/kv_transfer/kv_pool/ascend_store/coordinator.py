@@ -305,7 +305,12 @@ class AscendStoreCoordinator:
         hbm_hit_tokens: int,
     ) -> int:
         """Find a partial hit given the original prompt length."""
-        core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
+        num_hbm_hashes = min(
+            hbm_hit_tokens // self.hash_block_size,
+            token_len // self.hash_block_size,
+            len(block_hashes),
+        )
+        core_hashes = _HBMPrefixBlockHashes(block_hashes, num_hbm_hashes)
         lookahead_tokens = self.num_hash_lookahead_tokens
         lookup_length = max(0, token_len - lookahead_tokens) if lookahead_tokens else token_len
         _, hit = self.find_longest_cache_hit(core_hashes, self.align_lookup_length(lookup_length), cached_block_pool)
@@ -462,7 +467,11 @@ class AscendStoreCoordinator:
             return 0
         hit_hashes: Sequence[BlockHash] = block_hashes
         if hbm_hit_tokens > 0:
-            num_hbm_hashes = min(hbm_hit_tokens // self.hash_block_size, token_len // self.hash_block_size)
+            num_hbm_hashes = min(
+                hbm_hit_tokens // self.hash_block_size,
+                token_len // self.hash_block_size,
+                len(block_hashes),
+            )
             hit_hashes = _HBMPrefixBlockHashes(block_hashes, num_hbm_hashes)
         _, hit_length = self.find_longest_cache_hit(
             hit_hashes,

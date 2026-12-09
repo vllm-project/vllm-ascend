@@ -218,14 +218,24 @@ def raw_req(config):
         ctx.term()
 
 
-def v2_frames(token_len, hashes, hbm_hit_tokens, hash_block_size=4, group_ids=(0,)):
+def v2_frames(
+    token_len,
+    hashes,
+    hbm_hit_tokens,
+    hash_block_size=4,
+    group_ids=(0,),
+    logical_hash_count=None,
+):
     encoder = MsgpackEncoder()
+    if logical_hash_count is None:
+        logical_hash_count = token_len // hash_block_size
     return [
         LOOKUP_MSG_V2,
         token_len.to_bytes(4, "big"),
         *encoder.encode(list(group_ids)),
         hbm_hit_tokens.to_bytes(4, "big"),
         hash_block_size.to_bytes(4, "big"),
+        logical_hash_count.to_bytes(4, "big"),
         *encoder.encode([h.hex() for h in hashes]),
     ]
 
@@ -280,7 +290,7 @@ def test_full_hbm_direct_v2_sends_empty_suffix_and_restores_logical_view(tmp_pat
     with running_rpc(worker, config) as (client, recorder):
         result = client.lookup(96, hashes, [0], hbm_hit_tokens=96, hash_block_size=4)
         assert recorder.frames[0] == LOOKUP_MSG_V2
-        assert len(recorder.frames) == 6
+        assert len(recorder.frames) == 7
         assert decode_hash_frames(recorder.frames) == []
         assert result.hit_length == 96
         assert result.tail_key_boundaries == ()
@@ -299,7 +309,7 @@ def test_partial_prefix_payload_and_result_are_identical(tmp_path, monkeypatch, 
 
         trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=4)
         assert recorder.frames[0] == LOOKUP_MSG_V2
-        assert len(recorder.frames) == 6
+        assert len(recorder.frames) == 7
         expected_suffix = token_len // 4 - hbm_hit_tokens // 4
         sent_hashes = decode_hash_frames(recorder.frames)
         assert len(sent_hashes) == expected_suffix
@@ -370,7 +380,8 @@ def test_empty_group_list_retains_single_group_default(tmp_path, monkeypatch):
         (64, 65, 4, make_hashes(16), ValueError),
         (64, True, 4, make_hashes(16), TypeError),
         (64, 1 << 32, 4, make_hashes(16), ValueError),
-        (64, 32, 4, make_hashes(7), ValueError),
+        (64, 32, -4, make_hashes(16), ValueError),
+        (-1, 0, 4, make_hashes(16), ValueError),
         (64, 32, True, make_hashes(16), TypeError),
     ],
 )
@@ -385,12 +396,26 @@ def test_client_rejects_invalid_lookup_before_sending(token_len, hbm, hash_size,
     client.socket.send_multipart.assert_not_called()
 
 
-@pytest.mark.parametrize("kind", ["missing", "integer", "zero", "hbm", "few", "many", "msgpack"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "missing",
+        "integer",
+        "zero",
+        "hbm",
+        "few",
+        "many",
+        "short_suffix",
+        "msgpack",
+        "logical_count_overflow",
+        "logical_count_width",
+    ],
+)
 def test_server_rejects_malformed_v2_without_crashing(tmp_path, monkeypatch, kind):
     config = make_config(tmp_path, monkeypatch)
     hashes = make_hashes(24)
     worker = make_worker([attention_group()], hashes, 96, use_coordinator=False)
-    frames = v2_frames(96, hashes[4:6], 64)
+    frames = v2_frames(96, hashes[16:], 64)
     if kind == "missing":
         frames = frames[:4]
     elif kind == "integer":
@@ -400,9 +425,15 @@ def test_server_rejects_malformed_v2_without_crashing(tmp_path, monkeypatch, kin
     elif kind == "hbm":
         frames[3] = (97).to_bytes(4, "big")
     elif kind == "few":
-        frames = frames[:5] + frames[5:6]
+        frames = frames[:6]
     elif kind == "many":
-        frames = frames + frames[5:6]
+        frames = frames + [b"extra"]
+    elif kind == "short_suffix":
+        frames = v2_frames(96, hashes[16:18], 64)
+    elif kind == "logical_count_overflow":
+        frames[5] = (25).to_bytes(4, "big")
+    elif kind == "logical_count_width":
+        frames[5] = b"\x00\x00\x01"
     else:
         frames[2] = b"\xc1"
 
@@ -483,7 +514,7 @@ def test_long_prompt_real_zmq_payload_shrinks_with_identical_result(tmp_path, mo
         trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens, hash_block_size=4)
         assert trimmed == full
         assert trimmed.hit_length == token_len - worker.hash_block_size
-        assert len(recorder.frames) == 6
+        assert len(recorder.frames) == 7
         expected_suffix = token_len // 4 - hbm_hit_tokens // 4
         trimmed_hashes = decode_hash_frames(recorder.frames)
         assert len(trimmed_hashes) == expected_suffix
@@ -690,7 +721,7 @@ def test_full_hbm_direct_v2_coordinator_and_fallback_match_full_payload(
         full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=token_len, hash_block_size=0)
         trimmed = client.lookup(token_len, hashes, [0], hbm_hit_tokens=token_len, hash_block_size=4)
         assert recorder.frames[0] == LOOKUP_MSG_V2
-        assert len(recorder.frames) == 6
+        assert len(recorder.frames) == 7
         assert decode_hash_frames(recorder.frames) == []
         assert trimmed == full
         if use_coordinator and partial:
@@ -970,9 +1001,16 @@ def test_full_hbm_partial_coordinator_without_hashes_returns_zero(tmp_path, monk
         [b""],
         [LOOKUP_MSG_V2],
         [LOOKUP_MSG_V2, b"\x00\x00\x00\x00", b"\x00", b"\x00"],
+        v2_frames(96, make_hashes(8), 64)[:6],
         [LOOKUP_MSG, b"\x00\x00\x00\x00"],
     ],
-    ids=["empty_frame", "v2_header_only", "v2_below_minimum", "legacy_below_minimum"],
+    ids=[
+        "empty_frame",
+        "v2_header_only",
+        "v2_below_minimum",
+        "v2_missing_hash_payload",
+        "legacy_below_minimum",
+    ],
 )
 def test_server_rejects_truncated_frames_without_crashing(tmp_path, monkeypatch, frames):
     # B4: empty or below-minimum frames must yield RESP_ERR and keep serving.
@@ -1011,7 +1049,7 @@ def test_server_rejects_invalid_v2_field_types(tmp_path, monkeypatch, caplog, fi
     frames = v2_frames(96, hashes[16:], 64)
     encoder = MsgpackEncoder()
     if field == "hashes":
-        frames[5:] = encoder.encode(value)
+        frames[6:] = encoder.encode(value)
     else:
         frames[2:3] = encoder.encode(value)
     with running_rpc(worker, config), raw_req(config) as socket:
@@ -1303,3 +1341,391 @@ def test_server_rejects_negative_group_id(tmp_path, monkeypatch, msg_kind, bad_g
         assert worker.lookup_scheduler.call_count == 0
         result = client.lookup(96, hashes, [0], hbm_hit_tokens=64, hash_block_size=4)
         assert result.hit_length > 0
+
+
+def _load_spec_fields(spec):
+    if hasattr(spec, "__dict__"):
+        return dict(vars(spec))
+    fields = {}
+    for cls in type(spec).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for name in slots:
+            if name not in {"__dict__", "__weakref__"} and hasattr(spec, name):
+                fields[name] = getattr(spec, name)
+    if not fields:
+        fields = {
+            name: getattr(spec, name)
+            for name in dir(spec)
+            if not name.startswith("_") and not callable(getattr(spec, name))
+        }
+    return fields
+
+
+def _lookahead_round_trip(
+    config,
+    token_len,
+    lookahead,
+    hbm_hit_tokens,
+    hash_block_size,
+    use_coordinator,
+    partial,
+    *,
+    want_spec=False,
+):
+    hash_count = max(0, (token_len - lookahead) // 16)
+    hashes = make_hashes(hash_count)
+    worker = make_worker(
+        [attention_group()],
+        hashes,
+        token_len,
+        hash_block_size=16,
+        use_coordinator=use_coordinator,
+        partial=partial,
+    )
+    with running_rpc(worker, config) as (client, recorder):
+        spec = None
+        if want_spec:
+            scheduler = make_scheduler(worker, config, client, partial=partial)
+            scheduler.num_hash_lookahead_tokens = lookahead
+            scheduler.hash_block_size = hash_block_size
+            scheduler.load_specs.clear()
+            request = SimpleNamespace(
+                request_id="lookahead-spec",
+                num_tokens=token_len,
+                prompt_token_ids=list(range(token_len)),
+                block_hashes=hashes,
+            )
+            trimmed_plan = scheduler.get_num_new_matched_tokens(request, hbm_hit_tokens)
+            assert recorder.frames[0] == (LOOKUP_MSG_V2 if hbm_hit_tokens > 0 and hash_block_size > 0 else LOOKUP_MSG)
+            trimmed_spec = scheduler.load_specs.get(request.request_id)
+            scheduler.load_specs.clear()
+            scheduler.hash_block_size = 0
+            full_plan = scheduler.get_num_new_matched_tokens(request, hbm_hit_tokens)
+            full_spec = scheduler.load_specs.get(request.request_id)
+            full_plan = scheduler.get_num_new_matched_tokens(request, hbm_hit_tokens)
+            assert recorder.frames[0] == LOOKUP_MSG
+            assert trimmed_plan == full_plan
+            assert _load_spec_fields(trimmed_spec) == _load_spec_fields(full_spec)
+            if trimmed_plan[0] > 0:
+                assert trimmed_spec is not None
+                assert full_spec is not None
+            spec = trimmed_spec
+        result = client.lookup(
+            token_len,
+            hashes,
+            [0],
+            hbm_hit_tokens=hbm_hit_tokens,
+            hash_block_size=hash_block_size,
+        )
+        return result, list(recorder.frames), recorder.wire_bytes, spec
+
+
+@pytest.mark.parametrize("lookahead", [1, 17], ids=["huangxinV587_L15", "huangxinV587_L14"])
+@pytest.mark.parametrize("hbm_hit_tokens", [0, 64, 100, 240, 248])
+@pytest.mark.parametrize("use_coordinator", [True, False])
+@pytest.mark.parametrize("partial", [True, False])
+def test_lookahead_fewer_hashes_v2_matches_legacy_and_load_spec(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    lookahead,
+    hbm_hit_tokens,
+    use_coordinator,
+    partial,
+):
+    caplog.set_level(logging.ERROR)
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 256
+    hash_block_size = 16
+    logical_count = max(0, (token_len - lookahead) // hash_block_size)
+    assert logical_count == (15 if lookahead == 1 else 14)
+    hashes = make_hashes(logical_count)
+
+    want_spec = use_coordinator and partial
+    trimmed, frames, _, trimmed_spec = _lookahead_round_trip(
+        config,
+        token_len,
+        lookahead,
+        hbm_hit_tokens,
+        hash_block_size,
+        use_coordinator,
+        partial,
+        want_spec=want_spec,
+    )
+    full, full_frames, _, _ = _lookahead_round_trip(
+        config, token_len, lookahead, hbm_hit_tokens, 0, use_coordinator, partial
+    )
+    assert full_frames[0] == LOOKUP_MSG
+    assert trimmed == full
+    assert trimmed.hit_length > 0
+    assert "Remote connection failed in lookup" not in caplog.text
+
+    if hbm_hit_tokens > 0:
+        assert frames[0] == LOOKUP_MSG_V2
+        assert len(frames) == 7
+        expected_suffix = logical_count - min(hbm_hit_tokens // hash_block_size, logical_count)
+        sent_hashes = decode_hash_frames(frames)
+        assert len(sent_hashes) == expected_suffix
+        assert sent_hashes == [h.hex() for h in hashes[logical_count - expected_suffix :]]
+
+    if want_spec:
+        if trimmed.hit_length > hbm_hit_tokens:
+            assert trimmed_spec is not None
+            assert trimmed_spec.kvpool_cached_tokens <= token_len - lookahead
+            trimmed_fields = _load_spec_fields(trimmed_spec)
+            for field_name in ("hit_length", "num_tokens", "num_computed_tokens", "load_length"):
+                if field_name in trimmed_fields:
+                    assert trimmed_fields[field_name] <= token_len - lookahead
+        else:
+            assert trimmed_spec is None
+
+
+@pytest.mark.parametrize("lookahead", [0, 1, 15, 16, 17], ids=["A0", "A1", "B-1", "B", "B+1"])
+@pytest.mark.parametrize("hbm_hit_tokens", [64, 240])
+def test_lookahead_sweep_short_hash_counts_match_legacy(
+    tmp_path,
+    monkeypatch,
+    lookahead,
+    hbm_hit_tokens,
+):
+    config = make_config(tmp_path, monkeypatch)
+    trimmed, frames, _, _ = _lookahead_round_trip(config, 256, lookahead, hbm_hit_tokens, 16, True, True)
+    full, _, _, _ = _lookahead_round_trip(config, 256, lookahead, hbm_hit_tokens, 0, True, True)
+    logical_count = max(0, (256 - lookahead) // 16)
+    expected_suffix = logical_count - min(hbm_hit_tokens // 16, logical_count)
+    assert frames[0] == LOOKUP_MSG_V2
+    assert len(frames) == 7
+    assert len(decode_hash_frames(frames)) == expected_suffix
+    assert trimmed == full
+    assert trimmed.hit_length == full.hit_length
+    assert trimmed.tail_key_boundaries == full.tail_key_boundaries
+
+
+def test_long_prompt_16k_lookahead_retains_payload_trimming(tmp_path, monkeypatch):
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 16384
+    lookahead = 1
+    hash_block_size = 16
+    hbm_hit_tokens = 15552
+    logical_count = max(0, (token_len - lookahead) // hash_block_size)
+    assert logical_count == 1023
+    omitted = min(hbm_hit_tokens // hash_block_size, logical_count)
+    assert omitted == 972
+    expected_suffix = logical_count - omitted
+    assert expected_suffix == 51
+    hashes = make_hashes(logical_count)
+    worker = make_worker(
+        [attention_group()],
+        hashes,
+        token_len,
+        hash_block_size=hash_block_size,
+        use_coordinator=True,
+        partial=True,
+    )
+    with running_rpc(worker, config) as (client, recorder):
+        full = client.lookup(token_len, hashes, [0], hbm_hit_tokens=0, hash_block_size=0)
+        full_bytes = recorder.wire_bytes
+        assert len(decode_hash_frames(recorder.frames)) == 1023
+
+        trimmed = client.lookup(
+            token_len,
+            hashes,
+            [0],
+            hbm_hit_tokens=hbm_hit_tokens,
+            hash_block_size=hash_block_size,
+        )
+        assert trimmed == full
+        assert recorder.frames[0] == LOOKUP_MSG_V2
+        assert len(recorder.frames) == 7
+        assert len(decode_hash_frames(recorder.frames)) == 51
+        assert recorder.wire_bytes < full_bytes * 0.10
+
+
+@pytest.mark.parametrize(
+    ("logical_count", "hbm_hit_tokens"),
+    [(15, 64), (15, 240), (14, 240)],
+    ids=["L15_hbm64", "L15_hbm240", "L14_hbm240"],
+)
+def test_direct_worker_suffix_with_explicit_logical_hash_count(logical_count, hbm_hit_tokens, caplog):
+    token_len = 256
+    hash_block_size = 16
+    hashes = make_hashes(logical_count)
+    worker = make_worker(
+        [attention_group()],
+        hashes,
+        token_len,
+        hash_block_size=hash_block_size,
+        use_coordinator=True,
+        partial=True,
+    )
+    omitted = min(hbm_hit_tokens // hash_block_size, logical_count)
+    full = worker.lookup_scheduler(token_len, hashes, [0], hbm_hit_tokens=hbm_hit_tokens)
+    suffix = worker.lookup_scheduler(
+        token_len,
+        hashes[omitted:],
+        [0],
+        hbm_hit_tokens=hbm_hit_tokens,
+        omitted_hashes=omitted,
+        logical_hash_count=len(hashes),
+    )
+    assert suffix == full
+
+    invalid_calls = [
+        (logical_count + 1, omitted),
+        (True, omitted),
+        (-1, omitted),
+        (logical_count, -1),
+        (logical_count, logical_count + 1),
+    ]
+    if logical_count == 14:
+        invalid_calls.append((logical_count, 4))
+    for bad_count, bad_omitted in invalid_calls:
+        caplog.clear()
+        result = worker.lookup_scheduler(
+            token_len,
+            hashes[bad_omitted:],
+            [0],
+            hbm_hit_tokens=hbm_hit_tokens,
+            omitted_hashes=bad_omitted,
+            logical_hash_count=bad_count,
+        )
+        assert result == metadata.StoreLookupResult(0)
+        assert any(record.levelno == logging.ERROR for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["count_overflow", "count_zero_width", "count_short_width", "count_long_width", "suffix_mismatch"],
+)
+def test_v2_lookahead_malformed_logical_count_redacts_logs(tmp_path, monkeypatch, caplog, kind):
+    config = make_config(tmp_path, monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    token_len = 96
+    hash_block_size = 4
+    hashes = make_hashes(24)
+    sentinel = BlockHash(bytes.fromhex("feedface" * 8))
+    hashes[20] = sentinel
+    worker = make_worker([attention_group()], hashes, token_len, use_coordinator=False)
+    frames = v2_frames(token_len, hashes[16:], 64, hash_block_size=hash_block_size)
+    encoder = MsgpackEncoder()
+    if kind == "count_overflow":
+        frames[5] = (25).to_bytes(4, "big")
+    elif kind == "count_zero_width":
+        frames[5] = b""
+    elif kind == "count_short_width":
+        frames[5] = b"\x00\x00\x01"
+    elif kind == "count_long_width":
+        frames[5] = b"\x00\x00\x00\x18\x00"
+    else:
+        frames[6:7] = encoder.encode([sentinel.hex()])
+
+    with running_rpc(worker, config), raw_req(config) as socket:
+        socket.send_multipart(frames)
+        assert socket.recv_multipart() == [RESP_ERR]
+        socket.send_multipart(v2_frames(token_len, hashes, 0, hash_block_size=hash_block_size))
+        assert socket.recv_multipart() != [RESP_ERR]
+    assert sentinel.hex() not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "logical_count,token_len,lookahead,hbm_hit_tokens,expected_hit",
+    [
+        (14, 256, 17, 240, 224),
+        (14, 256, 17, 248, 224),
+        (1, 64, 33, 32, 16),
+    ],
+)
+def test_find_partial_hit_tokens_clamps_hbm_prefix_to_available_hashes(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    logical_count,
+    token_len,
+    lookahead,
+    hbm_hit_tokens,
+    expected_hit,
+):
+    caplog.set_level(logging.ERROR)
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(logical_count)
+    hash_block_size = 16
+    worker = make_worker(
+        [attention_group()],
+        hashes,
+        token_len,
+        hash_block_size=hash_block_size,
+        use_coordinator=True,
+        partial=True,
+    )
+    cache_coord = worker.cache_coordinator
+    cache_coord.hash_block_size = hash_block_size
+    cache_coord.num_hash_lookahead_tokens = lookahead
+
+    with running_rpc(worker, config) as (client, _):
+        hit = cache_coord.find_partial_hit_tokens(
+            hashes,
+            token_len,
+            coordinator.ExternalCachedBlockPool(hash_block_size, set(), num_hash_lookahead_tokens=lookahead),
+            hbm_hit_tokens=hbm_hit_tokens,
+        )
+        full = client.lookup(
+            token_len,
+            hashes,
+            [0],
+            hbm_hit_tokens=hbm_hit_tokens,
+            hash_block_size=0,
+        )
+        trimmed = client.lookup(
+            token_len,
+            hashes,
+            [0],
+            hbm_hit_tokens=hbm_hit_tokens,
+            hash_block_size=hash_block_size,
+        )
+
+    assert "Remote connection failed in lookup" not in caplog.text
+    assert hit == expected_hit
+    assert full.hit_length == expected_hit
+    assert trimmed == full
+
+
+def test_client_clamps_logical_hash_count_when_hashes_exceed_token_len(tmp_path, monkeypatch):
+    config = make_config(tmp_path, monkeypatch)
+    token_len = 256
+    hash_block_size = 16
+    hashes = make_hashes(20)
+    assert len(hashes) > token_len // hash_block_size
+    worker = make_worker(
+        [attention_group()],
+        hashes,
+        token_len,
+        hash_block_size=hash_block_size,
+        use_coordinator=False,
+    )
+
+    with running_rpc(worker, config) as (client, recorder):
+        trimmed = client.lookup(
+            token_len,
+            hashes,
+            [0],
+            hbm_hit_tokens=64,
+            hash_block_size=hash_block_size,
+        )
+        trimmed_frames = list(recorder.frames)
+        full = client.lookup(
+            token_len,
+            hashes,
+            [0],
+            hbm_hit_tokens=64,
+            hash_block_size=0,
+        )
+
+    assert trimmed_frames[0] == LOOKUP_MSG_V2
+    assert len(trimmed_frames) == 7
+    assert int.from_bytes(trimmed_frames[5], "big") == 16
+    sent_suffix = decode_hash_frames(trimmed_frames)
+    assert len(sent_suffix) == 12
+    assert sent_suffix == [h.hex() for h in hashes[4:16]]
+    assert trimmed == full

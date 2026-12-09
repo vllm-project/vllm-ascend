@@ -112,11 +112,10 @@ class LookupKeyClient:
 
         kv_cache_group_ids = kv_cache_group_ids or [0]
         if hbm_hit_tokens > 0 and hash_block_size > 0:
-            num_hashes = token_len // hash_block_size
-            omitted_hashes = hbm_hit_tokens // hash_block_size
-            if len(block_hashes) < num_hashes:
-                raise ValueError("block_hashes does not cover token_len at hash_block_size granularity")
-            lookup_hashes = block_hashes[omitted_hashes:num_hashes]
+            max_hashes = token_len // hash_block_size
+            logical_hash_count = min(len(block_hashes), max_hashes)
+            omitted_hashes = min(hbm_hit_tokens // hash_block_size, logical_hash_count)
+            lookup_hashes = block_hashes[omitted_hashes:logical_hash_count]
             msg_type = LOOKUP_MSG_V2
         else:
             lookup_hashes = block_hashes
@@ -133,6 +132,7 @@ class LookupKeyClient:
         ]
         if msg_type == LOOKUP_MSG_V2:
             all_frames.append(hash_block_size.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"))
+            all_frames.append(logical_hash_count.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"))
         all_frames.extend(hash_frames)
 
         try:
@@ -234,8 +234,10 @@ class LookupKeyServer:
                             raise ValueError("Lookup request is empty")
                         msg_type = bytes(all_frames[0])
                         if msg_type in (LOOKUP_MSG, LOOKUP_MSG_V2):
-                            min_frames = 6 if msg_type == LOOKUP_MSG_V2 else 5
-                            if len(all_frames) < min_frames:
+                            if msg_type == LOOKUP_MSG_V2:
+                                if len(all_frames) != 7:
+                                    raise ValueError("Lookup V2 request must contain exactly 7 frames")
+                            elif len(all_frames) < 5:
                                 raise ValueError("Lookup request contains too few frames")
                             if (
                                 len(all_frames[1]) != _LOOKUP_INT_BYTES_LEN
@@ -251,9 +253,13 @@ class LookupKeyServer:
                                 raise ValueError("Lookup request kv_group_ids must be a list of nonnegative integers")
                             hbm_hit_tokens = int.from_bytes(all_frames[3], byteorder="big")
                             if msg_type == LOOKUP_MSG_V2:
-                                if len(all_frames[4]) != _LOOKUP_INT_BYTES_LEN:
+                                if (
+                                    len(all_frames[4]) != _LOOKUP_INT_BYTES_LEN
+                                    or len(all_frames[5]) != _LOOKUP_INT_BYTES_LEN
+                                ):
                                     raise ValueError("V2 lookup request contains a malformed integer field")
                                 hash_block_size = int.from_bytes(all_frames[4], byteorder="big")
+                                logical_hash_count = int.from_bytes(all_frames[5], byteorder="big")
                                 if hash_block_size <= 0:
                                     raise ValueError("V2 lookup hash_block_size must be positive")
                                 worker_hash_block_size = getattr(self.pool_worker, "hash_block_size", None)
@@ -266,26 +272,28 @@ class LookupKeyServer:
                                     raise ValueError("V2 lookup hash_block_size does not match the pool worker")
                                 if hbm_hit_tokens > token_len:
                                     raise ValueError("V2 lookup hbm_hit_tokens exceeds token_len")
-                                num_hashes = token_len // hash_block_size
-                                omitted_hashes = hbm_hit_tokens // hash_block_size
-                                hashes_str = self.decoder.decode(all_frames[5:])
+                                if logical_hash_count > token_len // hash_block_size:
+                                    raise ValueError("V2 lookup logical_hash_count exceeds token_len")
+                                omitted_hashes = min(hbm_hit_tokens // hash_block_size, logical_hash_count)
+                                hashes_str = self.decoder.decode(all_frames[6:])
                                 if not isinstance(hashes_str, list) or any(
                                     not isinstance(hash_str, str) for hash_str in hashes_str
                                 ):
                                     raise ValueError("Lookup request hashes must be a list of strings")
-                                if len(hashes_str) != num_hashes - omitted_hashes:
+                                if len(hashes_str) != logical_hash_count - omitted_hashes:
                                     raise ValueError("V2 lookup suffix length does not match its logical coordinates")
                                 logical_hashes = restore_lookup_hashes(
                                     hashes_str,
                                     omitted_hashes=omitted_hashes,
-                                    num_hashes=num_hashes,
+                                    num_hashes=logical_hash_count,
                                 )
                                 logger.debug(
                                     "KV pool lookup V2 token_len=%d hbm_tokens=%d hash_block_size=%d "
-                                    "omitted_hashes=%d suffix_hashes=%d",
+                                    "logical_hashes=%d omitted_hashes=%d suffix_hashes=%d",
                                     token_len,
                                     hbm_hit_tokens,
                                     hash_block_size,
+                                    logical_hash_count,
                                     omitted_hashes,
                                     len(hashes_str),
                                 )

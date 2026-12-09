@@ -1282,7 +1282,7 @@ class BaseKVPoolWorker(ABC):
             hashes = block_hashes[: token_len // self.hash_block_size]
             if not hashes:
                 return StoreLookupResult(0)
-            first_external_hash = hbm_hit_tokens // self.hash_block_size
+            first_external_hash = min(hbm_hit_tokens // self.hash_block_size, len(hashes))
             for group in coordinator.cacheable_group_ids:
                 prefix = self.token_database._get_key_prefix(group)
                 for index in range(first_external_hash, len(hashes)):
@@ -1357,6 +1357,7 @@ class BaseKVPoolWorker(ABC):
         use_layerwise: bool = False,
         hbm_hit_tokens: int = 0,
         omitted_hashes: int = 0,
+        logical_hash_count: int | None = None,
     ) -> StoreLookupResult:
         """Look up a full or suffix-only request hash sequence.
 
@@ -1370,14 +1371,22 @@ class BaseKVPoolWorker(ABC):
             if omitted_hashes < 0:
                 raise ValueError("omitted_hashes must be nonnegative")
             num_hashes = token_len // self.hash_block_size
+            if logical_hash_count is not None:
+                if not isinstance(logical_hash_count, int) or isinstance(logical_hash_count, bool):
+                    raise ValueError("logical_hash_count must be an integer")
+                if not 0 <= logical_hash_count <= num_hashes:
+                    raise ValueError("logical_hash_count must be between zero and token_len // hash_block_size")
+                if len(block_hashes) != logical_hash_count - omitted_hashes:
+                    raise ValueError("block_hashes length does not match its logical coordinates")
             if omitted_hashes:
-                expected_hbm_hashes = hbm_hit_tokens // self.hash_block_size
+                target_hashes = logical_hash_count if logical_hash_count is not None else num_hashes
+                expected_hbm_hashes = min(hbm_hit_tokens // self.hash_block_size, target_hashes)
                 if omitted_hashes != expected_hbm_hashes:
                     raise ValueError("omitted_hashes does not match hbm_hit_tokens")
                 block_hashes = restore_lookup_hashes(
                     block_hashes,
                     omitted_hashes=omitted_hashes,
-                    num_hashes=num_hashes,
+                    num_hashes=target_hashes,
                 )
             hits: list[list[int]] = []
             max_hit_position = self.max_model_len
