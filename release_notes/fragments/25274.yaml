@@ -1,0 +1,7 @@
+pr: 25274
+entries:
+  - category: feature
+    text: >-
+      MooncakeHybridConnector now supports Decode-only health probes.
+      Send a request directly to Decode with do_virtual and do_remote_prefill
+      enabled to check request completion without a running Prefill service.
