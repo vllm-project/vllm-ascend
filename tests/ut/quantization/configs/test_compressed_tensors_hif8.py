@@ -21,6 +21,7 @@ from unittest.mock import patch
 from tests.ut.base import TestBase
 
 _CT_MODULE = "vllm_ascend.quantization.configs.compressed_tensors_config"
+_HIF8_MODULE = "vllm_ascend.quantization.methods.kv_cache.hif8_c8"
 
 
 def _make_config():
@@ -136,3 +137,60 @@ class TestCompressedTensorsReadHif8ScaleLayers(TestBase):
             ):
                 flags = _make_config()._read_hif8_scale_layers()
         self.assertEqual(flags, {})
+
+    def test_warns_when_checkpoint_is_not_safetensors(self):
+        # Only safetensors exposes its key list without loading tensors. A .bin
+        # checkpoint therefore disables HiF8 detection, which must be reported
+        # instead of silently serving every layer at the model dtype.
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch(f"{_CT_MODULE}.get_current_vllm_config_or_none", return_value=self._vllm_config(tmp)),
+                patch(f"{_CT_MODULE}.logger") as mock_logger,
+            ):
+                flags = _make_config()._read_hif8_scale_layers()
+        self.assertEqual(flags, {})
+        warned = " ".join(str(call.args[0]) for call in mock_logger.warning.call_args_list)
+        self.assertIn("--kv-cache-dtype hif8", warned)
+        self.assertIn("safetensors", warned)
+
+    def test_warns_when_no_hif8_recipe_is_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_index({"model.layers.0.self_attn.o_proj.weight": "shard0.safetensors"}, tmp)
+            with (
+                patch(f"{_CT_MODULE}.get_current_vllm_config_or_none", return_value=self._vllm_config(tmp)),
+                patch(f"{_CT_MODULE}.logger") as mock_logger,
+            ):
+                flags = _make_config()._read_hif8_scale_layers()
+        self.assertEqual(flags, {})
+        warned = " ".join(str(call.args[0]) for call in mock_logger.warning.call_args_list)
+        self.assertIn("fa_q.scale/fa_k.scale", warned)
+
+
+class TestCompressedTensorsHif8Validation(TestBase):
+    """The HiF8 startup guards run once per config, not once per layer."""
+
+    @staticmethod
+    def _vllm_config() -> SimpleNamespace:
+        return SimpleNamespace(
+            model_config=SimpleNamespace(model="dummy", revision=None),
+            cache_config=SimpleNamespace(cache_dtype="hif8"),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        )
+
+    def test_validation_runs_once_across_attention_layers(self):
+        config = _make_config()
+        # Pre-seed the checkpoint scan so the guard sees exactly one HiF8 layer.
+        config._hif8_scale_layers_cache = {"0": {"fa_q": True, "fa_k": True}}
+        vllm_config = self._vllm_config()
+        with (
+            patch(f"{_CT_MODULE}.get_current_vllm_config_or_none", return_value=vllm_config),
+            patch(f"{_CT_MODULE}.is_hif8_c8_kv_quant", return_value=True),
+            patch(f"{_HIF8_MODULE}.validate_sparse_sfa_hif8") as validate,
+        ):
+            # Layers 1..3 carry no HiF8 recipe, so each call resolves to None;
+            # the guard must still have run exactly once, with the full list.
+            for layer_idx in (1, 2, 3):
+                self.assertIsNone(
+                    config._get_attention_quant_method(None, f"model.layers.{layer_idx}.self_attn")
+                )
+        validate.assert_called_once_with(vllm_config, [0])

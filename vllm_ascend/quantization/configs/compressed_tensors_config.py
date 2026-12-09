@@ -87,6 +87,10 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         # safetensors key list is the authoritative source (see
         # ``_hif8_scale_layer_flags``).
         self._hif8_scale_layers_cache: dict[str, dict[str, bool]] | None = None
+        # Set once the HiF8 hardware/parallel guard has run. The guard inputs are
+        # global (hardware profile, PCP/DCP sizes, the cached layer scan), so it
+        # must not be re-evaluated for every attention layer.
+        self._hif8_validated = False
 
     def get_name(self) -> str:
         return COMPRESSED_TENSORS_METHOD
@@ -222,26 +226,40 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         if vllm_config is None:
             return None
 
-        if (
-            is_hif8_c8_kv_quant(vllm_config)
-            and self._is_hif8_quant_layer(prefix)
-        ):
-            from ..method_adapters import AscendKVCacheMethod
-            from ..methods.kv_cache.hif8_c8 import (
-                AscendHIF8KVCacheAttentionMethod,
-                validate_sparse_sfa_hif8,
-            )
+        if not is_hif8_c8_kv_quant(vllm_config):
+            return None
 
-            hif8_layers = [
-                int(layer_idx)
-                for layer_idx, flags in self._hif8_scale_layer_flags().items()
-                if flags["fa_q"] and flags["fa_k"]
-            ]
-            validate_sparse_sfa_hif8(vllm_config, hif8_layers)
-            logger.debug("Select AscendKVCacheMethod(HIF8) for %s", prefix)
-            return AscendKVCacheMethod(AscendHIF8KVCacheAttentionMethod())
+        self._validate_hif8_support(vllm_config)
+        if not self._is_hif8_quant_layer(prefix):
+            return None
 
-        return None
+        from ..method_adapters import AscendKVCacheMethod
+        from ..methods.kv_cache.hif8_c8 import AscendHIF8KVCacheAttentionMethod
+
+        logger.debug("Select AscendKVCacheMethod(HIF8) for %s", prefix)
+        return AscendKVCacheMethod(AscendHIF8KVCacheAttentionMethod())
+
+    def _validate_hif8_support(self, vllm_config) -> None:
+        """Run the HiF8 hardware/parallel guards once per config.
+
+        ``validate_sparse_sfa_hif8`` depends only on global state (hardware
+        profile, PCP/DCP sizes, and the cached checkpoint scan), so calling it
+        from every attention layer would rebuild the same layer list and redo
+        the same checks N times. It is also run before the per-layer membership
+        test, so ``--kv-cache-dtype hif8`` on a checkpoint without any HiF8
+        recipe fails loudly instead of silently quantizing nothing.
+        """
+        if self._hif8_validated:
+            return
+        from ..methods.kv_cache.hif8_c8 import validate_sparse_sfa_hif8
+
+        hif8_layers = [
+            int(layer_idx)
+            for layer_idx, flags in self._hif8_scale_layer_flags().items()
+            if flags["fa_q"] and flags["fa_k"]
+        ]
+        validate_sparse_sfa_hif8(vllm_config, hif8_layers)
+        self._hif8_validated = True
 
     def _is_hif8_quant_layer(self, prefix: str) -> bool:
         """Whether ``prefix`` is a decoder layer whose checkpoint carries both
@@ -285,6 +303,7 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         revision = getattr(model_config, "revision", None)
 
         keys: list[str] = []
+        source: str | None = None
         # Sharded checkpoints carry a small index mapping every weight name to
         # its shard; prefer it (no tensor I/O).
         index_path = get_model_file(model, "model.safetensors.index.json", revision=revision)
@@ -295,22 +314,33 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 weight_map = index.get("weight_map") if isinstance(index, dict) else None
                 if isinstance(weight_map, dict):
                     keys = list(weight_map)
+                    source = str(index_path)
             except (json.JSONDecodeError, OSError) as exc:
                 logger.warning("Could not read safetensors index from %s: %s", index_path, exc)
 
         if not keys:
             # Single-file checkpoint: read only the safetensors header keys.
-            for candidate in ("model.safetensors",):
-                path = get_model_file(model, candidate, revision=revision)
-                if path is None:
-                    continue
+            path = get_model_file(model, "model.safetensors", revision=revision)
+            if path is not None:
                 try:
                     with safe_open(path, framework="pt", device="cpu") as checkpoint:
                         keys = list(checkpoint.keys())
+                        source = str(path)
                 except SafetensorError as exc:
                     logger.warning("Could not read HiF8 scale metadata from %s: %s", path, exc)
-                    continue
-                break
+
+        if not keys:
+            # Only safetensors exposes its key list without loading tensors, so a
+            # ``.bin``/``.pt`` checkpoint cannot be inspected here. Say so: the
+            # alternative is silently serving every layer at the model dtype
+            # even though --kv-cache-dtype hif8 was requested.
+            logger.warning(
+                "--kv-cache-dtype hif8 is set, but no safetensors index or header was found under "
+                "%s, so HiF8 layers cannot be detected and every layer falls back to the model "
+                "dtype. HiF8 detection requires a safetensors checkpoint.",
+                model,
+            )
+            return {}
 
         flags: dict[str, dict[str, bool]] = {}
         for key in keys:
@@ -319,6 +349,12 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 continue
             layer_flags = flags.setdefault(match.group(1), {"fa_q": False, "fa_k": False})
             layer_flags[match.group(2)] = True
+        if not flags:
+            logger.warning(
+                "--kv-cache-dtype hif8 is set, but %s carries no fa_q.scale/fa_k.scale tensors, "
+                "so no layer is quantized to HiF8.",
+                source,
+            )
         return flags
 
     def _get_linear_scheme(self, layer: torch.nn.Module, layer_name: str | None = None) -> AscendLinearScheme | None:
