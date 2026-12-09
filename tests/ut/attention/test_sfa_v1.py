@@ -1992,13 +1992,25 @@ class TestCannOpsTransformerAccessor(TestBase):
     def test_resolves_namespace_and_caches_it(self):
         from vllm_ascend.attention import sfa_v1
 
-        namespace = sfa_v1._cann_ops_transformer()
-        self.assertTrue(hasattr(namespace, "mixed_quant_sparse_flash_mla"))
-        self.assertTrue(hasattr(namespace, "kv_compress_epilog"))
+        fake_namespace = SimpleNamespace(
+            mixed_quant_sparse_flash_mla=object(),
+            kv_compress_epilog=object(),
+        )
+        sfa_v1._cann_ops_transformer.cache_clear()
+        self.addCleanup(sfa_v1._cann_ops_transformer.cache_clear)
+        with (
+            patch.object(sfa_v1, "import_module") as import_module,
+            patch.object(sfa_v1.torch, "ops", SimpleNamespace(cann_ops_transformer=fake_namespace)),
+        ):
+            namespace = sfa_v1._cann_ops_transformer()
+            self.assertIs(namespace, fake_namespace)
+            self.assertTrue(hasattr(namespace, "mixed_quant_sparse_flash_mla"))
+            self.assertTrue(hasattr(namespace, "kv_compress_epilog"))
+            import_module.assert_called_once_with("cann_ops_transformer")
 
-        hits = sfa_v1._cann_ops_transformer.cache_info().hits
-        self.assertIs(sfa_v1._cann_ops_transformer(), namespace)
-        self.assertEqual(sfa_v1._cann_ops_transformer.cache_info().hits, hits + 1)
+            hits = sfa_v1._cann_ops_transformer.cache_info().hits
+            self.assertIs(sfa_v1._cann_ops_transformer(), namespace)
+            self.assertEqual(sfa_v1._cann_ops_transformer.cache_info().hits, hits + 1)
 
     def test_missing_operator_package_fails_lazily(self):
         from vllm_ascend.attention import sfa_v1
