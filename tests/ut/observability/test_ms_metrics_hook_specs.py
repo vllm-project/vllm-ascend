@@ -32,6 +32,14 @@ Checked per yaml entry:
    matches a parameter of the wrapped function (or the function takes
    ``**kwargs``), so a renamed keyword fails here instead of silently reading
    the default forever.
+6. Symbols stay outside every ``@support_torch_compile`` capture path: the
+   module walks the call graph starting from each decorated model class and
+   rejects a symbol that Dynamo would inline into a compiled forward. A hook
+   wrapper inside that walk is bypassed by the compiled artifact, and the
+   hook chain's unconditional logging crashes graph capture -- the exact
+   failure that forced the ``parallel:sp_padding_ratio`` removal in
+   PR #25038. A regression anchor pins that removed point so the call-graph
+   walk cannot silently degenerate into a no-op.
 """
 
 import ast
@@ -291,3 +299,226 @@ def test_handler_named_kwargs_match_symbol():
                 f"{entry['symbol']} has no '{name}' parameter (has {sorted(symbol_names)})"
             )
     assert not problems, "handler reads kwargs the symbol no longer provides:\n" + "\n".join(problems)
+
+
+_COMPILE_DECORATOR = "support_torch_compile"
+_MODELS_DIR = _REPOSITORY_ROOT / "vllm_ascend" / "models"
+_CLOSURE_CACHE = None
+
+
+def _module_name_of(py_file):
+    """Reverse of ``_module_file``: dotted module name for a repo source file."""
+    relative = py_file.relative_to(_REPOSITORY_ROOT)
+    parts = list(relative.with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _is_compile_decorator(node):
+    """Match ``@support_torch_compile`` / ``@support_torch_compile(...)``."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    if isinstance(node, ast.Name):
+        return node.id == _COMPILE_DECORATOR
+    if isinstance(node, ast.Attribute):
+        return node.attr == _COMPILE_DECORATOR
+    return False
+
+
+def _import_map(tree, module_name):
+    """Map import-introduced local names to their origin for call resolution.
+
+    ``from m import name [as alias]`` maps to ``(m, name)``; ``import x [as y]``
+    binds the first segment only, so it resolves to ``(x, None)`` and only
+    single-level ``x.attr`` calls are followed. Relative imports are resolved
+    against the containing package of ``module_name``.
+    """
+    imports = {}
+    package_parts = module_name.split(".")[:-1]
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                imports[alias.asname or alias.name.split(".")[0]] = (alias.name.split(".")[0], None)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level:
+                base = package_parts[: len(package_parts) - stmt.level + 1]
+                target_base = ".".join(base)
+                target_module = f"{target_base}.{stmt.module}" if stmt.module else target_base
+            else:
+                target_module = stmt.module
+            for alias in stmt.names:
+                imports[alias.asname or alias.name] = (target_module, alias.name)
+    return imports
+
+
+def _top_level_named(tree, name):
+    for child in tree.body:
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == name:
+            return child
+    return None
+
+
+def _resolve_callee(call_node, module_name, tree, imports):
+    """Best-effort static resolution of a call to a project (module, name).
+
+    Followed shapes: bare ``name(...)`` (module-level definition or a
+    from-import), ``mod_alias.name(...)`` (an imported module), and
+    ``self.name(...)`` (a method on any class of the same module). Anything
+    else -- builtins, upstream calls, chained attributes, dynamic dispatch --
+    is left unexplored, keeping the closure conservative.
+    """
+    func = call_node.func
+    if isinstance(func, ast.Name):
+        if _top_level_named(tree, func.id) is not None:
+            return module_name, func.id
+        target = imports.get(func.id)
+        if target and target[1] is not None:
+            return target
+        return None
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        target = imports.get(func.value.id)
+        if target and target[1] is None:
+            return target[0], func.attr
+        if func.value.id == "self":
+            for child in tree.body:
+                if isinstance(child, ast.ClassDef) and _top_level_named(child, func.attr) is not None:
+                    return module_name, func.attr
+        return None
+    return None
+
+
+def _node_key(module_name, node):
+    """Stable identity for an ast node across independent parses."""
+    return (str(_module_file(module_name)), node.lineno, node.name)
+
+
+def _compiled_forward_starts():
+    """Methods of every vllm_ascend model class carrying ``@support_torch_compile``.
+
+    The decorator wraps the class ``forward`` with ``torch.compile`` and
+    Dynamo inlines the Python call graph it reaches, so the decorated class's
+    methods are the conservative starting set (a method outside the forward
+    path does not false-positive anything unless a hook is actually mounted
+    on it, which would be risky anyway).
+    """
+    starts = []
+    for py_file in sorted(_MODELS_DIR.rglob("*.py")):
+        if py_file.name == "__init__.py":
+            continue
+        module_name = _module_name_of(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for child in tree.body:
+            if not isinstance(child, ast.ClassDef):
+                continue
+            if not any(_is_compile_decorator(d) for d in child.decorator_list):
+                continue
+            for member in child.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    starts.append((member, module_name))
+    return starts
+
+
+def _compile_capture_closure():
+    """Keys of all vllm_ascend functions reachable from compiled model code.
+
+    A hook mounted on any function in this set is compiled over by Dynamo:
+    the wrapper is dropped from the compiled artifact on cache hits, and its
+    unconditional logging breaks ACL graph capture (PR #25038). Calls are
+    followed between vllm_ascend modules only; the walk cannot see into
+    upstream ``vllm`` code, so forwards inherited from compiled upstream
+    classes are not starting points (a documented blind spot, covered by
+    review for new points).
+    """
+    global _CLOSURE_CACHE
+    if _CLOSURE_CACHE is not None:
+        return _CLOSURE_CACHE
+
+    module_cache = {}
+
+    def _load(module_name):
+        if module_name not in module_cache:
+            py_file = _module_file(module_name)
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            module_cache[module_name] = (tree, _import_map(tree, module_name))
+        return module_cache[module_name]
+
+    closure = set()
+    visited = set()
+    queue = _compiled_forward_starts()
+    for node, module_name in queue:
+        key = _node_key(module_name, node)
+        visited.add(key)
+        closure.add(key)
+    while queue:
+        func_node, module_name = queue.pop()
+        tree, imports = _load(module_name)
+        for call in (n for n in ast.walk(func_node) if isinstance(n, ast.Call)):
+            target = _resolve_callee(call, module_name, tree, imports)
+            if target is None:
+                continue
+            callee_module, callee_attr = target
+            if not (callee_module == "vllm_ascend" or callee_module.startswith("vllm_ascend.")):
+                continue
+            if not _module_file(callee_module).is_file():
+                continue
+            try:
+                callee = _ast_resolve(callee_module, callee_attr)
+            except AssertionError:
+                continue
+            if not isinstance(callee, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            key = _node_key(callee_module, callee)
+            if key in visited:
+                continue
+            visited.add(key)
+            closure.add(key)
+            queue.append((callee, callee_module))
+
+    _CLOSURE_CACHE = closure
+    return closure
+
+
+def test_symbols_not_under_torch_compile_capture():
+    """A hook symbol must not sit on a ``@support_torch_compile`` capture path.
+
+    Dynamo compiles the wrapped forward's Python call graph, so a hook
+    wrapper mounted inside it is bypassed by the compiled artifact and the
+    hook chain's logging crashes graph capture -- the failure that forced the
+    ``parallel:sp_padding_ratio`` removal (PR #25038).
+    """
+    capture = _compile_capture_closure()
+    assert capture, "compiled-forward call closure came out empty; the scan is broken"
+    problems = []
+    for entry in _load_hook_entries():
+        symbol = _ast_resolve(entry["symbol_module"], entry["symbol_attr"])
+        if not isinstance(symbol, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if _node_key(entry["symbol_module"], symbol) not in capture:
+            continue
+        problems.append(
+            f"  {entry['file']}: symbol {entry['symbol']} is reachable from a @support_torch_compile "
+            "model. Dynamo compiles this call path, so the hook wrapper is dropped from the "
+            "compiled artifact and its logging crashes graph capture (see PR #25038). Mount the "
+            "metric outside the compile range, on a driver/framework-level symbol."
+        )
+    assert not problems, "hook symbols inside torch.compile capture paths:\n" + "\n".join(problems)
+
+
+def test_compile_capture_catches_removed_sp_padding_point():
+    """Regression anchor: the removed sp-padding point must stay in the closure.
+
+    PR #25038 removed ``parallel:sp_padding_ratio`` because
+    ``sp_padding_mask`` is called inside compiled model forwards
+    (deepseek_v4/v41, minimax_m3, kimi_k3). If this anchor ever fails, the
+    call-graph walk regressed and compile-range violations would pass
+    silently again; replace the anchor only with an equivalent known-in-range
+    function.
+    """
+    module_name = "vllm_ascend.models.common.ops.sequence_parallel"
+    symbol = _ast_resolve(module_name, "sp_padding_mask")
+    assert isinstance(symbol, (ast.FunctionDef, ast.AsyncFunctionDef))
+    assert _node_key(module_name, symbol) in _compile_capture_closure(), (
+        "sp_padding_mask is no longer detected as a torch.compile capture-path function; "
+        "the call-graph walk in this module regressed"
+    )
