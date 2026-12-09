@@ -3,8 +3,10 @@
 """DeepSeek-V4 Flash W4A8 MTP 1P1D PD disaggregation with a KV cache pool.
 
 Extends the plain 1P1D PD case in ``test_deepseek_v4_pd.py`` (PR #24455) with
-the pool-watch coverage of PR #22849, on the same 16-die A3 host (prefiller on
-dies 0-7, decoder on dies 8-15, both TP8).
+the pool-watch coverage of PR #22849, on a single-host 8-die A3 machine
+(prefiller on dies 0-3, decoder on dies 4-7, both TP4) — the same per-role
+footprint and platform family as the colocated pool-watch cases of #22849,
+whose 36,408-token perf prompt already runs at TP4 on the 800I A3 runner.
 
 Leg A serves PD with Mooncake KV cache pooling following the official
 DeepSeek-V4-Flash PD + pooling recipe: each role runs ``MultiConnector``
@@ -18,10 +20,11 @@ derived from block hashes, so a disagreement between the two sides makes
 lookups never hit. Both legs run the A3-family engine settings from the
 official PD recipe plus the RoCE pair (``ASCEND_ENABLE_USE_FABRIC_MEM=0`` /
 ``HCCL_INTRA_ROCE_ENABLE=1``, the colocated pool-watch cases of #22849 set)
-which fixes the decoder-side pull failure. The 16-die CI runner has no
-memcache AICPU kernel, so mooncake is the pool backend that runner can
-actually serve. Leg B keeps the same PD deployment without the pool child
-as the no-pool recompute control.
+which fixes the decoder-side pull failure. Mooncake is the pool backend the
+official DeepSeek-V PD pooling recipe uses; CI round 5 of this case also
+showed the 16-die 800T runner has no memcache AICPU kernel, so mooncake is
+the backend that runs on every A3 runner here. Leg B keeps the same PD
+deployment without the pool child as the no-pool recompute control.
 
 Functional oracles (PR #22849 parity): the R1 cold write -> R2/R3 exact
 hit-token count (16,384 for the lcm-aligned 16,388-token prompt) -> R4
@@ -60,7 +63,7 @@ from tests.e2e.pull_request.utils import PROMPTS_SHORT
 MODEL = os.environ.get("DEEPSEEK_V4_MTP_MODEL_PATH", "gdydems/DeepSeek-V4-Flash-w4a8-mtp")
 SERVED_MODEL_NAME = "dsv4-pd-pool"
 
-TENSOR_PARALLEL_SIZE = 8
+TENSOR_PARALLEL_SIZE = 4
 NUM_SPECULATIVE_TOKENS = 1
 BLOCK_SIZE = 128
 
@@ -539,7 +542,7 @@ def _run_leg(
     graph_mode="full_decode_only",
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_deepseek_v4_w4a8_1p1d_tp8_mtp_memcache_pool() -> None:
+def test_deepseek_v4_w4a8_1p1d_tp4_mtp_mooncake_pool() -> None:
     """Verify PD pooling hits, isolation, answers, transfer, MTP, and A/B throughput."""
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = _build_fact_prompt(tokenizer, HIT_PROMPT_TOKENS, POOL_SECRET, FACT_PADDING)
