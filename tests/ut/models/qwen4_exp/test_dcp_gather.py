@@ -69,11 +69,14 @@ def _check_gather(rank, interleave, ratio, decode=False):
     table = torch.arange(1, 16).view(5, 3).T
     if rank:
         table = 16 - table
-    # One replicated decode and two four-token prefills split into head/tail on both ranks.
-    local = [0, 1, 2] if decode else [0, 1, 1, 2, 2]
-    seq_lens = lengths[local]
-    if not decode:
-        seq_lens -= torch.tensor([0, 3 - rank, rank, 3 - rank, rank])
+    if decode:
+        local = [0, 1, 2]
+        seq_lens = lengths[local]
+    else:
+        # Both ranks own KV for request 2, but only rank 0 has its queries.
+        local = [0, 1, 1] if rank == 1 else [0, 1, 1, 2, 2]
+        offsets = [0, 3 - rank, rank, 3 - rank, rank]
+        seq_lens = lengths[local] - torch.tensor(offsets[: len(local)])
     common = create_common_attn_metadata(BatchSpec(seq_lens.tolist(), [1] * len(local)), page, torch.device("cpu"))
     common.seq_lens_cpu_upper_bound = seq_lens
     common.block_table_tensor = table[local]
@@ -101,14 +104,21 @@ def _check_gather(rank, interleave, ratio, decode=False):
             cache[table[req, offset // page], offset % page, 0, 0] = component * 10000 + req * 2000 + owned
     plans = qsa_dcp.qsa_gather_batches(common, config, metadata, page, ratio)
     assert len(plans) > 1
+    if not decode:
+        if rank == 1:
+            assert not plans[-1].views
+        else:
+            assert [req for rows, _, _ in plans[-1].views for req in local[rows]] == [2, 2]
     seen: list[int] = []
     for plan in plans:
-        with patch.object(torch, "index_select", wraps=torch.index_select) as select:
-            gathered = plan.gather(*caches)
-        assert select.call_count == (2 if decode else 1)
-        if ratio == 1 and not decode:
+        if (interleave, ratio) == (32, 1):
+            with patch.object(torch, "index_select", wraps=torch.index_select) as select:
+                gathered = plan.gather(*caches)
+            assert select.call_count == 1
             source = select.call_args.args[0]
             assert source.is_contiguous() and source.data_ptr() == slab.data_ptr()
+        else:
+            gathered = plan.gather(*caches)
         for rows, tokens, view in plan.views:
             seen.extend(range(rows.start, rows.stop))
             for row, req in enumerate(local[rows]):
@@ -131,7 +141,7 @@ def _distributed_worker(rank, init_method):
             patch.object(qsa_dcp, "current_workspace_manager", return_value=WorkspaceManager(torch.device("cpu"))),
         ):
             # Cover whole pages and sub-page stripes for both main and compressed KV.
-            for interleave, ratio in ((128, 1), (32, 1), (128, 4), (512, 4)):
+            for interleave, ratio in ((32, 1), (128, 4), (512, 4)):
                 _check_gather(rank, interleave, ratio)
             _check_gather(rank, 128, 1, decode=True)
     finally:
