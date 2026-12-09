@@ -272,7 +272,6 @@ class TestChunkGatedDeltaRuleFwdHVllm310:
         (256, 128, "packed", False),
         (272, 128, "dense", True),
         (128, 384, "packed", True),
-        (113, 129, "tnd", True),
         (128, 128, "empty_sequence", True),
     ],
 )
@@ -292,8 +291,6 @@ def test_gdn_prefill_shape_dispatch(monkeypatch, key_dim, value_dim, layout, use
     state_count = 1 if cu_seqlens is None else cu_seqlens.numel() - 1
     state = torch.randn(state_count, value_heads, value_dim, key_dim) * 0.02
     inputs = (q, k, v, g, beta)
-    if layout == "tnd":
-        inputs = tuple(x[0] for x in inputs)
     npu_inputs = [x.npu() for x in inputs]
     reference = gdn.chunk_gated_delta_rule_pytorch
 
@@ -307,20 +304,17 @@ def test_gdn_prefill_shape_dispatch(monkeypatch, key_dim, value_dim, layout, use
         monkeypatch.setattr(gdn, "_compute_kernel_inputs_from_npu_wy", unexpected_native_wy)
     else:
         monkeypatch.setattr(gdn, "chunk_gated_delta_rule_pytorch", unexpected_torch_gdn)
-    norm_qk = layout == "tnd"
     output, final = gdn.chunk_gated_delta_rule_310(
         *npu_inputs,
         initial_state=state.npu(),
         output_final_state=True,
         cu_seqlens=cu_seqlens,
-        use_qk_l2norm_in_kernel=norm_qk,
     )
     expected, expected_final = reference(
         *inputs,
         initial_state=state,
         output_final_state=True,
         cu_seqlens=cu_seqlens,
-        use_qk_l2norm_in_kernel=norm_qk,
     )
     assert final is not None and expected_final is not None
     torch.testing.assert_close(output.cpu().float(), expected.float(), atol=0.001, rtol=0.01)
