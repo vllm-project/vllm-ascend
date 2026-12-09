@@ -66,7 +66,7 @@ def gdn_recoverssm_compact(
             f"align={align_mode}, dim_stride={dim_stride}"
         )
     torch.ops._C_ascend.gdn_recoverssm_compact(
-        conv_state_base_addrs, conv_state_block_strides, conv_state_token_strides,
+        conv_state_ref, conv_state_base_addrs, conv_state_block_strides, conv_state_token_strides,
         state_indices, commit_lens, final_state_indices, boundary_state_indices, boundary_recovery_lens,
         rows, layers, state_indices.stride(0), null_block_id, channels, conv_history_len, tile, bool(align_mode),
     )

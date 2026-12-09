@@ -61,7 +61,7 @@ at::Tensor sgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_
 }
 
 void gdn_recoverssm_compact_meta(
-    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
     const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool) {}
 

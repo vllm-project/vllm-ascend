@@ -729,12 +729,14 @@ at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indic
 }
 
 void gdn_recoverssm_compact(
+    at::Tensor &conv_state_ref,
     const at::Tensor &base_addr, const at::Tensor &block_strides, const at::Tensor &token_strides,
     const at::Tensor &source, const at::Tensor &counts, const at::Tensor &finals,
     const at::Tensor &boundaries, const at::Tensor &lengths,
     int64_t rows, int64_t layers, int64_t src_stride, int64_t null_page,
     int64_t channels, int64_t history, int64_t tile, bool align)
 {
+    (void)conv_state_ref;
     TORCH_CHECK(rows <= 256, "gdn_recoverssm_compact: rows must be <= 256, got ", rows);
     TORCH_CHECK(source.scalar_type() == torch::kInt32 || source.scalar_type() == torch::kInt64,
                 "gdn_recoverssm_compact: source must be int32 or int64");
@@ -3162,10 +3164,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
 
     ops.def(
-        "gdn_recoverssm_compact(Tensor base_addr, Tensor block_strides, Tensor token_strides,"
-        "                       Tensor source, Tensor counts, Tensor finals, Tensor boundaries,"
-        "                       Tensor lengths, int rows, int layers, int src_stride, int null_page,"
-        "                       int channels, int history, int tile, bool align) -> ()");
+        "gdn_recoverssm_compact(Tensor! conv_state_ref, Tensor base_addr, Tensor block_strides,"
+        "                       Tensor token_strides, Tensor source, Tensor counts, Tensor finals,"
+        "                       Tensor boundaries, Tensor lengths, int rows, int layers,"
+        "                       int src_stride, int null_page, int channels, int history,"
+        "                       int tile, bool align) -> ()");
     ops.impl("gdn_recoverssm_compact", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_compact);
 
     ops.def(

@@ -78,7 +78,8 @@ def test_compact_dispatch_and_validation(monkeypatch):
     )
     fake.gdn_recoverssm_compact.assert_called_once()
     call_args = fake.gdn_recoverssm_compact.call_args.args
-    assert call_args[8:16] == (2, 2, 1, 0, 2560, 3, 2560, True)
+    assert call_args[0] is conv_ref
+    assert call_args[9:17] == (2, 2, 1, 0, 2560, 3, 2560, True)
 
     with pytest.raises(ValueError, match="Unsupported AscendC compact geometry"):
         ops_mod.gdn_recoverssm_compact(
