@@ -1676,6 +1676,11 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
+    if vllm_config.model_config.hf_config.model_type == "inkling2_loop":
+        from vllm.v1.worker.utils import allocate_kv_cache
+
+        return allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
+
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
