@@ -31,9 +31,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "disaggregated_prefill_v1"
-sys.path.insert(0, str(EXAMPLES_DIR))
+# Import through the top-level ``disaggregated_prefill_v1`` namespace rather
+# than ``examples.disaggregated_prefill_v1``: a vLLM checkout on PYTHONPATH
+# ships a regular ``examples`` package that shadows this repo's namespace
+# package, and that shadowing also breaks the ``spawn`` children that unpickle
+# ``proxy`` (they re-import this module by its qualified name).
+sys.path.insert(0, str(EXAMPLES_DIR.parent))
 
-from examples.disaggregated_prefill_v1 import (  # noqa: E402
+from disaggregated_prefill_v1 import (  # type: ignore[import-not-found]  # noqa: E402
     load_balance_proxy_layerwise_server_example as proxy,
 )
 

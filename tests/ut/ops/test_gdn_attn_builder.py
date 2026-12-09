@@ -690,6 +690,7 @@ def _make_vllm_config(
         ),
         speculative_config=speculative_config,
         num_speculative_tokens=num_speculative_tokens,
+        num_spec_tokens_for_verification=num_speculative_tokens,
         use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         scheduler_config=SimpleNamespace(
@@ -1825,7 +1826,17 @@ def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder.num_spec = 3
     builder.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
     with patch.object(ascend_gdn_attn_builder, "prepare_gdn", side_effect=AssertionError("CPU layout is unsafe")):
-        assert builder._build_fused_metadata(SimpleNamespace(num_reqs=3), None, None, 2, 3, ()) is None
+        assert (
+            builder._build_fused_metadata(
+                SimpleNamespace(num_reqs=3),
+                None,
+                None,
+                2,
+                3,
+                (),  # type: ignore[arg-type]
+            )
+            is None
+        )
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -2890,7 +2901,10 @@ def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
     native_lengths = torch.tensor([0, 9, 0], dtype=torch.int32)
 
     AscendGDNAttentionMetadataBuilder._attach_spec_decode_metadata(
-        builder, metadata, native_lengths, prepared_conv_indices
+        builder,  # type: ignore[arg-type]
+        metadata,
+        native_lengths,
+        prepared_conv_indices,
     )
 
     spec = metadata.spec_decode_metadata
@@ -2956,7 +2970,13 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", alternative)
     output = torch.empty(4, 1, 128, dtype=torch.bfloat16)
 
-    AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
+    AscendGatedDeltaNetAttention._forward_core(
+        layer,  # type: ignore[arg-type]
+        qkv,
+        torch.empty(4, 1),
+        torch.empty(4, 1),
+        output,
+    )
 
     backend.assert_called_once()
     assert backend.call_args.args[6] is metadata.prefill_query_start_loc
