@@ -122,3 +122,52 @@ def test_platform_leaves_non_engram_models_alone(engram_config):
     engram_config.model_config.architecture = "OtherModel"
     _validate_engram_config(engram_config)
     assert engram_config.engram_config is None
+
+
+@pytest.mark.parametrize("architecture", ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"])
+def test_qwen4_ple_resolution_and_validation_on_npu(engram_config, architecture):
+    from vllm.config import EngramConfig, VllmConfig
+
+    from vllm_ascend.platform import _validate_engram_config
+
+    config = engram_config
+    config.model_config = SimpleNamespace(
+        architecture=architecture,
+        hf_text_config=SimpleNamespace(ple_layer_ids=[2]),
+    )
+    config.engram_config = None
+
+    VllmConfig._resolve_and_verify_engram_config(config)
+    _validate_engram_config(config)
+    assert type(config.engram_config) is EngramConfig
+    assert config.engram_config.cpu_offload is True
+    assert config.engram_config.dp_shared_memory is True
+
+
+def test_qwen4_moe_ple_limits(engram_config):
+    from vllm.config import EngramConfig
+
+    from vllm_ascend.platform import _validate_engram_config
+
+    config = engram_config
+    config.model_config = SimpleNamespace(
+        architecture="Qwen4MoeForConditionalGeneration",
+        hf_text_config=SimpleNamespace(ple_layer_ids=[2]),
+    )
+
+    config.engram_config = EngramConfig(cpu_offload=True, disk_offload=True)
+    with pytest.raises(ValueError, match="disk offload"):
+        _validate_engram_config(config)
+
+    config.engram_config = EngramConfig(cpu_offload=True, embedding_across_dp=True)
+    with pytest.raises(ValueError, match="ETP=TP without THP"):
+        _validate_engram_config(config)
+
+    config.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False, use_thp=True)
+    with pytest.raises(ValueError, match="ETP=TP without THP"):
+        _validate_engram_config(config)
+
+    config.model_config.hf_text_config.ple_layer_ids = []
+    config.engram_config = EngramConfig(cpu_offload=True)
+    with pytest.raises(ValueError, match="non-empty n-gram"):
+        config.engram_config.verify_model_config(config.model_config)

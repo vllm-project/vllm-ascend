@@ -77,31 +77,40 @@ from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
 
 class CopyKernel(AscendTileLangJitKernel[tuple[int, str]]):
+    """Minimal Ascend TileLang wrapper contract keyed by (numel, dtype_name)."""
+
     def __init__(self):
         super().__init__()
+        # Reuse each @tilelang.jit instance so runtime can access the
+        # _kernel_cache populated during warmup.
         self._jit_impls = {}
 
     def get_warmup_keys(self, keys):
+        # Return the list of (numel, dtype_name) compile keys to precompile.
         return keys
 
     def warmup_inputs(self, compile_key):
+        # Build lightweight warmup tensors with no NPU allocation.
         numel, dtype = compile_key
         tensor = make_tilelang_warmup_tensor(getattr(torch, dtype), numel)
         return {"source": tensor, "destination": tensor}
 
     @kernel_launcher
     def __call__(self, source, destination):
+        # Derive the key from either warmup descriptors or runtime tensors.
+        # During warmup, @kernel_launcher checks it against the registered key.
         key = source.shape[0], str(source.dtype).removeprefix("torch.")
         return (key,), (source, destination)
 
     def kernel(self, compile_key):
         if compile_key in self._jit_impls:
             return self._jit_impls[compile_key]
+        # Import tilelang lazily so module import does not pull in the compiler.
         import tilelang
         import tilelang.ascend.language as T
 
         numel, dtype = compile_key
-        block_size = 128
+        block_size = 128  # Elements processed per block.
 
         @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
         def copy(
@@ -111,7 +120,7 @@ class CopyKernel(AscendTileLangJitKernel[tuple[int, str]]):
             with T.Kernel(T.ceildiv(numel, block_size)) as block, T.SimtVF(threads=128):
                 for index in T.Parallel(block_size):
                     offset = block * block_size + index
-                    if offset < numel:
+                    if offset < numel:  # Guard the tail block against out-of-bounds access.
                         destination[offset] = source[offset]
 
         self._jit_impls[compile_key] = copy
@@ -151,6 +160,10 @@ pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
 | `HAS_TILELANG` (`vllm_ascend.ops.tilelang`) | Package availability probe via `find_spec("tilelang")` without importing the compiler; controls whether `AscendTileLangJitKernel` registrations are retained by `kernel_warmup()`. |
 
 `JitWarmupRegistry.warmup()` compiles `VllmTileLangJitKernel` subclasses serially rather than through the Triton thread pool.
+
+### Common symptoms
+
+The table below lists common TileLang JIT warmup issues during startup, ACL Graph capture, and serving, along with what to check first:
 
 | Symptom | Check |
 | --- | --- |

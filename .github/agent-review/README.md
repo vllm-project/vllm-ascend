@@ -1,42 +1,143 @@
 # AI Review Knowledge Base (vllm-ascend, RFC #21451)
 
-Review rules fed to the AI review agent. Structure mirrors the domain
-ownership already encoded in `.github/CODEOWNERS`, so the people who own a
-module own the review rules for it.
+Review rules, prompts, and context used by the AI PR review workflow. The layout
+mirrors `.github/CODEOWNERS`, so the people who own a module also own its review
+rules.
 
 ## Layout
 
 ```text
-instructions.md        # output protocol; maintained by all maintainers
-allowlist.txt          # operators allowed to start reviews and use review commands
-L1/checklist.md        # cross-domain global rules; all maintainers
-domains.yaml           # coarse registry: path globs -> domain; maintainers
-L2/<domain>/           # ONE directory per domain; owned by that domain's
-   checklist.md        #   owners (same owners as the code it governs)
-   lessons/*.md        #   optional experience cards, auto-collected by the
-                       #   knowledge-base map as long as entries carry IDs
+.github/agent-review/
+├── allowlist.txt          # Operators allowed to enable, restart, and clean reviews
+├── domains.yaml           # Maps file path globs to L2 review domains
+├── L0/general.md          # Universal defect checks and do-not-report exclusions
+├── L1/checklist.md        # Project-wide rules distilled from AGENTS.md
+├── L2/<domain>/
+│   ├── checklist.md       # Domain-specific review rules (gated by CODEOWNERS)
+│   └── lessons/*.md       # Optional experience cards (auto-indexed if entries have rule IDs)
+├── context/
+│   └── architecture.md    # Repo module map and upstream inheritance surfaces
+│                          # (at runtime, repo-root AGENTS.md is copied to context/AGENTS.md)
+├── prompts/               # Shared instructions (common_rules.md) and four role contracts
+│                          # (preprocessor.md, lead.md, reviewer.md, reporter.md)
+└── badges/                # Severity badge SVGs shown in PR summaries and findings
 ```
 
-## How it is consumed
+The three documentation domains (`doc-quality`, `model-tutorial`, and
+`feature-guide`) are thin wrappers: their detailed review standards live in a
+private internal repository and are fetched into `L2/<domain>/upstream/` at CI
+runtime.
 
-The orchestrator resolves the PR's changed files against `domains.yaml` and
-tells the agent which domains the PR touches. The agent gets only a
-knowledge-base map (file paths + rule IDs) per round and reads the full
-checklists itself — progressive disclosure, so adding domains does not
-inflate the prompt.
+The workflow and runner script that consume this directory live in
+`.github/workflows/ai_review.yml` and `.github/workflows/scripts/ai_review.py`.
+
+## Requesting a review
+
+Operators are listed in `allowlist.txt`.
+
+| Trigger / Command | Who | Effect |
+| --- | --- | --- |
+| Add `ai-review` label | Allowlisted operator | Starts the first review round and posts the usage guide. |
+| Reapply `ai-review` label (with existing summary) | Allowlisted operator | Resets the 15-round quota without running AI. |
+| `/ai-review [focus note]` | PR author or allowlisted operator (when `ai-review` is enabled) | Runs the next review round; any focus note is answered on the same comment before reviewers start. |
+| `/ai-review-waive F001 reason` (or `all reason`) | PR author or allowlisted operator (when `ai-review` is enabled) | Waives open findings immediately and closes their threads without running AI. |
+| `/ai-review-restart [focus note]` | Allowlisted operator (when `ai-review` is enabled) | Starts a fresh session with a new summary comment. |
+| `/ai-review-clean` | Allowlisted operator | Deletes all AI review comments and threads on the PR (works even if `ai-review` is not set). |
+
+- **Pass condition and quota:** Each session allows up to 15 rounds. When a
+  round finishes with no open `MUST-FIX` findings (`SHOULD-FIX` and `NIT` do not
+  block), CI adds `ai-review-passed` and sets the `ai-review` commit status to
+  `success`. Pushing new commits or removing `ai-review` clears
+  `ai-review-passed`. If the PR changes, closes, or loses the label while a run
+  is in progress, that round is discarded. Human approval is still required to
+  merge.
+- **Multi-round discussions:** The summary comment links to every finding, and
+  each round publishes new findings in one review on changed lines or files.
+  Reply in a finding's thread or push a fix before requesting the next round.
+  Each round reads each finding's full thread history, answers human replies
+  posted after the bot's last reply, and resolves threads for fixed findings.
+
+## How CI runs a review
+
+Each run goes through three stages using the `dsh` agent CLI:
+
+1. **Preprocessing (low effort):** Freezes the PR (`pr_head`, `pr_base`,
+   `repo_base`), the pinned upstream `vllm` commit, the trusted knowledge base,
+   and all finding threads. It saves the Git patch, Difftastic structural diff,
+   and changed Python symbols, then writes `preprocessor/plan.json` to group
+   related files, findings, and replies. `domains.yaml` suggests L2 checklists
+   by path, and the preprocessor can also pull in other indexed L2 checklists
+   (such as `release-note`) or lesson cards when relevant. If nothing needs a
+   fresh look, CI reuses the previous summary and skips the next two stages.
+2. **Static review (high effort):** Checks the assigned source, tests,
+   workflows, prior findings, and developer replies against L0, L1, and assigned
+   L2 rules. A single group runs directly; multiple groups are dispatched by the
+   lead as native DSH subagents up to `AI_REVIEW_MAX_REVIEWERS` (1–5, default
+   `5`).
+3. **Reporting (low effort):** Combines reviewer notes, assigns final
+   severities, and writes status updates and thread replies. Each stage runs
+   `ai_review.py validate` to check its JSON output before finishing. Python
+   then posts the findings or replies and updates the PR summary.
+
+- **Incremental rounds:** Round 1 covers the full PR. Follow-up rounds compare
+  against the last published snapshot—using an exact diff when `pr_base` is
+  unchanged, or comparing old/new PR patches plus base-branch changes after a
+  rebase. If the prior snapshot is unavailable, CI falls back to reviewing the
+  full PR. The full PR diff stays available in every round.
+
+## Run artifacts
+
+Each run uploads one `ai-review-<run ID>-<attempt>` artifact (retained for 7
+days):
+
+- **Frozen inputs:** PR metadata, prior state, thread history, diffs, Python
+  symbol indexes, and the snapshotted knowledge base.
+- **Stage outputs and logs:** `preprocessor/plan.json`, `lead/reviewer-N.json`,
+  `result.json`, publication records, and the full console log (`review.log`).
+  Each stage also saves its rendered prompt, config, `events.jsonl` (including
+  reasoning and tool calls), stderr, final answer, and native DSH session logs
+  (such as `lead/sessions/`).
+- **Redaction and failure diagnostics:** Before upload, CI masks the literal
+  gateway API key in all output files and drops symlinks pointing outside the
+  run directory. Both redaction and upload still run when a review fails so
+  diagnostics remain available.
+
+## Writing an L2 rule
+
+Give each rule a stable ID and one default severity (`MUST-FIX`, `SHOULD-FIX`,
+or `NIT`). Write it as a bullet explaining what it applies to, what code or
+callers to check, what counts as a violation, and any valid exceptions:
+
+```markdown
+- `L2-<domain>#<slug>` [Default: SHOULD-FIX]: Describe the requirement,
+  applicable paths or behaviors, evidence to check, and supported exceptions.
+```
+
+- Use `MUST-FIX` only for issues that should normally block merging.
+- Use `L2-<domain>#<slug>` (or a short, consistent domain prefix such as
+  `L2-exec#` or `L2-rn#`). Issues outside the written rules fall back to
+  `general`.
+- Explicit severities or grading rules inside an entry override its default.
+  Otherwise, the reporter starts from the default, adjusts based on actual
+  impact, and explains any change.
+- Missing runtime or hardware measurements alone do not prove a defect;
+  reviewers record them as coverage gaps instead.
 
 ## Maintenance rules
 
-- **Owner-gated by CODEOWNERS, for free.** Adding `/vllm_ascend/foo`-governing
-  rules means: create `L2/<domain>/checklist.md`, add a `domains:` entry in
-  `domains.yaml`, and append a CODEOWNERS line
-  `/.github/agent-review/L2/<domain>/ @<owners>` (later entries win). From
-  then on, editing that domain's rules requires those owners' approval —
-  the same gate as editing the code.
-- **Rule IDs are stable.** Checklist entries cite IDs like `L1#slug` /
-  `L2-<domain>#slug`; agent findings must quote them. Renaming an ID is a
-  breaking change for anything that cited it.
-- **Entries must be checkable from a diff.** A rule the agent cannot verify
-  by reading the PR diff belongs in human review docs, not here.
-- Coarse domains only. Do not add per-file L2 directories; adjust the globs
-  in `domains.yaml` instead.
+- **Owner-gated via CODEOWNERS:** To add rules for a module, create
+  `L2/<domain>/checklist.md`, add a `domains:` entry in `domains.yaml`, and
+  append `/.github/agent-review/L2/<domain>/ @<owners>` to `.github/CODEOWNERS`
+  (later entries win). Editing that domain's rules then requires the same
+  owners' approval as editing the code.
+- **Keep rule IDs stable:** Findings cite IDs like `general#slug`, `L1#slug`,
+  and `L2-<domain>#slug`. Renaming an ID breaks references from past reviews.
+- **Keep rules statically checkable:** Only add rules the agent can verify by
+  reading the PR diff and source code; put runtime-only checks in human review
+  docs instead.
+- **Keep domains coarse:** Do not create per-file L2 directories; update the
+  globs in `domains.yaml` instead.
+- **Keep context and lessons tidy:** Update `context/architecture.md` when
+  top-level module boundaries or inheritance contracts change. Optional lesson
+  cards under `L2/<domain>/lessons/*.md` are picked up automatically by the rule
+  index as long as entries follow the rule ID format.

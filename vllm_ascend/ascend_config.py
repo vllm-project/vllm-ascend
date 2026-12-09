@@ -532,6 +532,18 @@ class SharedEngramConfig:
         return self
 
 
+def has_deepseek_v41_engram(vllm_config: VllmConfig) -> bool:
+    model = vllm_config.model_config
+    spec = vllm_config.speculative_config
+    if spec is not None and model is spec.draft_model_config:
+        model = spec.target_model_config
+    return (
+        model is not None
+        and getattr(model, "architecture", None) == "DeepseekV41ForCausalLM"
+        and bool(getattr(model.hf_text_config, "engram_layer_ids", None))
+    )
+
+
 def normalize_engram_config(vllm_config: VllmConfig) -> None:
     """Resolve the unified input before upstream Engram validation and hashing."""
     additional = getattr(vllm_config, "additional_config", None)
@@ -925,8 +937,15 @@ class AscendConfig:
             and not engram_config.dp_shared_memory
             and (vc.parallel_config.data_parallel_size > 1 or vc.parallel_config.prefill_context_parallel_size > 1)
         ):
-            # DP-dummy ranks have no hash work in MRV2. Share host tables
-            # across DP and PCP peers to avoid per-step lookup collectives.
+            if has_deepseek_v41_engram(vc):
+                dp = vc.parallel_config.data_parallel_size
+                pcp = vc.parallel_config.prefill_context_parallel_size
+                message = (
+                    "DeepSeek V4.1 Engram CPU offload requires dp_shared_memory=true "
+                    f"when DP or PCP is greater than 1 (DP={dp}, PCP={pcp})."
+                )
+                logger.error(message)
+                raise ValueError(message)
             engram_config.dp_shared_memory = True
         if self.enable_force_eplb:
             logger.warning(
