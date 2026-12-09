@@ -83,8 +83,9 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expec
     assert dflash_module.detect_draft_attn_architecture([groups]) == ("MLA", *expected)
 
 
+@pytest.mark.parametrize("target_model_type", ["glm_moe_dsa", "glm5_next_text", "qwen4_exp"])
 @pytest.mark.parametrize("causal", [False, True])
-def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, causal):
+def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, causal, target_model_type):
     from vllm.compilation import backends
     from vllm.config import AttentionConfig, CacheConfig, set_current_vllm_config
     from vllm.v1.attention import selector as selector_module
@@ -94,7 +95,9 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
     from vllm_ascend import platform
     from vllm_ascend.device.hardware_profile import AttentionBackendFamily
 
-    target_config = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"))
+    target_config = SimpleNamespace(
+        runner_type="generate", hf_text_config=SimpleNamespace(model_type=target_model_type)
+    )
     draft_config = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
         hf_config=SimpleNamespace(num_hidden_layers=6, is_causal=causal),
