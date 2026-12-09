@@ -1729,3 +1729,351 @@ def test_client_clamps_logical_hash_count_when_hashes_exceed_token_len(tmp_path,
     assert len(sent_suffix) == 12
     assert sent_suffix == [h.hex() for h in hashes[4:16]]
     assert trimmed == full
+
+
+@pytest.mark.parametrize(
+    ("token_len", "num_hashes"),
+    [(16384, 1024), (65536, 4096), (131072, 8192)],
+)
+@pytest.mark.parametrize("shared_mtp", [False, True])
+def test_v2_msgpack_encoder_keeps_large_payloads_in_one_frame(token_len, num_hashes, shared_mtp):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import SHARED_MTP_LOOKUP_MSG_V2
+
+    encoder = MsgpackEncoder()
+    decoder = MsgpackDecoder()
+    hash_strs = [f"{index:064x}" for index in range(num_hashes)]
+    draft_suffixes = [index if index % 2 == 0 else f"draft-{index}" for index in range(num_hashes)]
+    payload = [hash_strs, draft_suffixes] if shared_mtp else hash_strs
+    hash_frames = encoder.encode(payload)
+    kv_group_frames = encoder.encode([0])
+    msg_type = SHARED_MTP_LOOKUP_MSG_V2 if shared_mtp else LOOKUP_MSG_V2
+    frames = [
+        msg_type,
+        token_len.to_bytes(4, "big"),
+        *kv_group_frames,
+        (0).to_bytes(4, "big"),
+        (16).to_bytes(4, "big"),
+        num_hashes.to_bytes(4, "big"),
+        *hash_frames,
+    ]
+
+    assert len(hash_frames) == 1
+    assert len(kv_group_frames) == 1
+    assert len(frames) == 7
+    assert decoder.decode(kv_group_frames) == [0]
+    assert decoder.decode(frames[6:]) == payload
+
+
+@pytest.mark.parametrize(
+    ("hbm_hit_tokens", "draft_suffixes", "expected_kind", "expected_frame_count"),
+    [
+        (64, [7, "draft"], "shared_v2", 7),
+        (64, [], "shared_v2", 7),
+        (64, None, "flat_v2", 7),
+        (0, [], "shared_legacy", 5),
+    ],
+)
+def test_shared_mtp_lookup_client_wire_contract(
+    tmp_path,
+    monkeypatch,
+    hbm_hit_tokens,
+    draft_suffixes,
+    expected_kind,
+    expected_frame_count,
+):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
+        SHARED_MTP_LOOKUP_MSG,
+        SHARED_MTP_LOOKUP_MSG_V2,
+    )
+
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(16)
+    worker = make_worker(
+        [attention_group()],
+        [],
+        256,
+        hash_block_size=16,
+        use_coordinator=False,
+    )
+    expected_type = {
+        "shared_v2": SHARED_MTP_LOOKUP_MSG_V2,
+        "flat_v2": LOOKUP_MSG_V2,
+        "shared_legacy": SHARED_MTP_LOOKUP_MSG,
+    }[expected_kind]
+
+    with running_rpc(worker, config) as (client, recorder):
+        result = client.lookup(
+            256,
+            hashes,
+            [0],
+            hbm_hit_tokens=hbm_hit_tokens,
+            hash_block_size=16,
+            draft_suffixes=draft_suffixes,
+        )
+
+    expected_hit = 64 if hbm_hit_tokens == 64 else 0
+    assert result.hit_length == expected_hit
+    assert recorder.frames[0] == expected_type
+    assert len(recorder.frames) == expected_frame_count
+    payload_frames = recorder.frames[6:] if expected_frame_count == 7 else recorder.frames[4:]
+    payload = MsgpackDecoder().decode(payload_frames)
+    omitted = hbm_hit_tokens // 16 if expected_frame_count == 7 else 0
+    expected_hashes = [hash_value.hex() for hash_value in hashes[omitted:16]]
+    if expected_kind == "flat_v2":
+        assert payload == expected_hashes
+    else:
+        assert isinstance(payload, list)
+        assert len(payload) == 2
+        assert payload[0] == expected_hashes
+        assert payload[1] == draft_suffixes
+
+
+def _shared_mtp_v2_frames(token_len, hashes, draft_suffixes, hbm_hit_tokens=0, hash_block_size=16):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import SHARED_MTP_LOOKUP_MSG_V2
+
+    encoder = MsgpackEncoder()
+    logical_count = min(len(hashes), token_len // hash_block_size)
+    omitted = min(hbm_hit_tokens // hash_block_size, logical_count)
+    suffix_hashes = [hash_value.hex() for hash_value in hashes[omitted:logical_count]]
+    return [
+        SHARED_MTP_LOOKUP_MSG_V2,
+        token_len.to_bytes(4, "big"),
+        *encoder.encode([0]),
+        hbm_hit_tokens.to_bytes(4, "big"),
+        hash_block_size.to_bytes(4, "big"),
+        logical_count.to_bytes(4, "big"),
+        *encoder.encode([suffix_hashes, draft_suffixes]),
+    ]
+
+
+def test_shared_mtp_v2_server_rejects_malformed_requests_without_dying(tmp_path, monkeypatch):
+    config = make_config(tmp_path, monkeypatch)
+    hashes = make_hashes(16)
+    worker = make_worker(
+        [attention_group()],
+        [],
+        256,
+        hash_block_size=16,
+        use_coordinator=False,
+    )
+    valid = _shared_mtp_v2_frames(256, hashes, [7, "draft"], hbm_hit_tokens=64)
+    encoder = MsgpackEncoder()
+    malformed_requests = [
+        valid[:-1],
+        valid + list(encoder.encode([])),
+        valid[:5] + [b""] + valid[6:],
+        valid[:6] + encoder.encode([hash_value.hex() for hash_value in hashes[4:]]),
+        valid[:6] + encoder.encode([[hash_value.hex() for hash_value in hashes[4:]], [True]]),
+    ]
+
+    with running_rpc(worker, config), raw_req(config) as socket:
+        for frames in malformed_requests:
+            socket.send_multipart(frames)
+            assert socket.recv_multipart() == [RESP_ERR]
+        socket.send_multipart(valid)
+        assert socket.recv_multipart() != [RESP_ERR]
+
+
+@pytest.mark.parametrize("response", [[RESP_ERR], [], [b"\xc1"]])
+def test_shared_mtp_v2_client_degrades_and_closes_on_invalid_response(tmp_path, monkeypatch, response):
+    config = make_config(tmp_path, monkeypatch)
+    client = LookupKeyClient(config)
+    try:
+        monkeypatch.setattr(client.socket, "send_multipart", lambda *args, **kwargs: None)
+        monkeypatch.setattr(client.socket, "recv_multipart", lambda: response)
+        result = client.lookup(
+            256,
+            make_hashes(16),
+            [0],
+            hbm_hit_tokens=64,
+            hash_block_size=16,
+            draft_suffixes=[],
+        )
+        assert result == metadata.StoreLookupResult(0)
+        assert client.closed
+    finally:
+        client.close()
+
+
+def test_scheduler_shared_mtp_lookahead_uses_aligned_v2_hashes(tmp_path, monkeypatch):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes
+
+    config = make_config(tmp_path, monkeypatch)
+    tokens = list(range(256))
+    hashes = make_hashes(16)
+    request = SimpleNamespace(
+        request_id="request",
+        prompt_token_ids=tokens,
+        all_token_ids=tokens,
+        block_hashes=hashes,
+        mm_features=None,
+        prompt_embeds=None,
+    )
+    scheduler = object.__new__(KVPoolScheduler)
+    scheduler._failed_external_load_req_ids = set()
+    scheduler.enable_partial_hash_hits = False
+    scheduler.vllm_config = config
+    scheduler.cacheable_group_ids = [0]
+    scheduler.original_block_size = [16]
+    scheduler.num_hash_lookahead_tokens = 0
+    scheduler._discard_partial_chunks = True
+    scheduler.cache_transfer_granularity = 128
+    scheduler.hash_block_size = 16
+    scheduler.shared_mtp_lookahead = 1
+    scheduler.kv_cache_group_ids = [0]
+    scheduler.client = Mock()
+    scheduler.client.closed = False
+    scheduler.client.lookup.return_value = metadata.StoreLookupResult(128)
+    expected_suffixes = draft_key_suffixes(request, 16, 1)
+
+    assert scheduler._lookup_external_hit_tokens(request, 96).hit_length == 128
+    scheduler_kwargs = scheduler.client.lookup.call_args.kwargs
+    assert scheduler_kwargs["hash_block_size"] == 16
+    assert scheduler_kwargs["draft_suffixes"] == expected_suffixes
+
+    worker = make_worker(
+        [attention_group()],
+        [],
+        256,
+        hash_block_size=16,
+        use_coordinator=False,
+    )
+    shared_lookup = Mock(return_value=128)
+    worker.shared_pool = SimpleNamespace(lookup=shared_lookup)
+    with running_rpc(worker, config) as (client, _recorder):
+        scheduler.client = client
+        client_lookup = Mock(wraps=client.lookup)
+        client.lookup = client_lookup
+        assert scheduler._lookup_external_hit_tokens(request, 96).hit_length == 128
+
+    assert client_lookup.call_args.kwargs["hash_block_size"] == 16
+    assert client_lookup.call_args.kwargs["draft_suffixes"] == expected_suffixes
+    restored_hashes, restored_suffixes = shared_lookup.call_args.args[1:3]
+    assert type(restored_hashes).__name__ == "_HBMPrefixBlockHashes"
+    assert all(type(hash_value).__name__ == "_HBMBlockHash" for hash_value in restored_hashes[:6])
+    assert list(restored_hashes[6:]) == [hash_value.hex() for hash_value in hashes[6:]]
+    assert list(restored_suffixes) == expected_suffixes
+    hash_index = 96 // 16
+    assert restored_hashes[hash_index] == hashes[hash_index].hex()
+    assert restored_suffixes[hash_index] == expected_suffixes[hash_index]
+
+
+class _SharedLookupLayout:
+    def __init__(self, name, *, state=False):
+        self.name = name
+        self.chunk_size = 32
+        self.hash_block_size = 16
+        self.state = state
+        self.store_tp = 1
+
+    def key(self, shard, digest):
+        return f"{self.name}:{shard}:{digest}"
+
+
+class _SharedLookupIO:
+    def __init__(self, hits):
+        self.hits = hits
+        self.queries = []
+
+    def batch_is_exist(self, keys):
+        self.queries.extend(keys)
+        return [key.rsplit(":", 1)[-1] in self.hits.get(key.split(":", 1)[0], set()) for key in keys]
+
+
+def _shared_lookup_harness(*, role="kv_consumer", attention_hits=(), state_hits=(), with_state=False):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import shared_transfer
+
+    original = make_hashes(16)
+    restored = coordinator.restore_lookup_hashes(original[6:], omitted_hashes=6, num_hashes=16)
+    io = _SharedLookupIO(
+        {
+            "attention": {metadata.block_hash_to_str(original[index]) for index in attention_hits},
+            "state": {metadata.block_hash_to_str(original[index]) for index in state_hits},
+        }
+    )
+    transfer = object.__new__(shared_transfer.SharedPoolTransfer)
+    transfer.worker = SimpleNamespace(
+        cache_transfer_granularity=128,
+        vllm_config=SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                kv_role=role,
+                kv_connector_extra_config={},
+            )
+        ),
+        m_store=SimpleNamespace(
+            batch_is_exist=io.batch_is_exist, batch_is_readable=io.batch_is_exist, exists=io.batch_is_exist
+        ),
+    )
+    transfer.io = io
+    transfer.layouts = {0: _SharedLookupLayout("attention")}
+    if with_state:
+        transfer.layouts[1] = _SharedLookupLayout("state", state=True)
+    transfer.draft_layouts = {}
+    transfer._lookup_executor = None
+    return transfer, io, original, restored
+
+
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_producer"])
+def test_shared_lookup_skips_omitted_hashes_and_aligns_producer_coverage(role):
+    transfer, io, original, restored = _shared_lookup_harness(role=role, attention_hits=(7,))
+
+    assert transfer.lookup(256, restored, hbm_hit_tokens=96) == 128
+    allowed = {metadata.block_hash_to_str(original[index]) for index in range(6, 16)}
+    assert io.queries
+    assert all(query.rsplit(":", 1)[-1] in allowed for query in io.queries)
+
+
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_producer"])
+def test_shared_lookup_empty_store_returns_hbm_aligned_lower_bound(role):
+    transfer, io, _original, restored = _shared_lookup_harness(role=role)
+
+    hit = transfer.lookup(256, restored, hbm_hit_tokens=96)
+
+    assert hit == 0
+    assert hit <= 96
+    assert io.queries
+
+
+def test_shared_lookup_early_exit_performs_no_store_query():
+    transfer, io, _original, restored = _shared_lookup_harness()
+
+    assert transfer.lookup(128, restored, hbm_hit_tokens=128) == 128
+    assert io.queries == []
+
+
+def test_shared_lookup_recurrent_checkpoints_never_probe_lower_placeholder():
+    transfer, io, original, restored = _shared_lookup_harness(
+        attention_hits=tuple(range(7, 16)),
+        state_hits=(7,),
+        with_state=True,
+    )
+
+    assert transfer.lookup(256, restored, hbm_hit_tokens=96) == 128
+    state_digests = {query.rsplit(":", 1)[-1] for query in io.queries if query.startswith("state:")}
+    assert state_digests == {
+        metadata.block_hash_to_str(original[15]),
+        metadata.block_hash_to_str(original[7]),
+    }
+    allowed = {metadata.block_hash_to_str(original[index]) for index in range(6, 16)}
+    assert all(query.rsplit(":", 1)[-1] in allowed for query in io.queries)
+
+
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_producer"])
+def test_shared_lookup_zero_hbm_preserves_legacy_scan_behavior(role):
+    transfer, io, original, _restored = _shared_lookup_harness(
+        role=role,
+        attention_hits=(1, 3, 5, 7),
+    )
+
+    assert transfer.lookup(256, original, hbm_hit_tokens=0) == 128
+    assert io.queries
+
+
+def test_shared_lookup_rejects_out_of_range_hbm_hit_tokens():
+    transfer, io, _original, restored = _shared_lookup_harness()
+
+    with pytest.raises(ValueError):
+        transfer.lookup(256, restored, hbm_hit_tokens=-1)
+    with pytest.raises(ValueError):
+        transfer.lookup(256, restored, hbm_hit_tokens=257)
+    assert io.queries == []

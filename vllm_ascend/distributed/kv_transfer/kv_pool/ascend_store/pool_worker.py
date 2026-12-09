@@ -106,6 +106,8 @@ DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 class BaseKVPoolWorker(ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
+    shared_pool = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -118,6 +120,11 @@ class BaseKVPoolWorker(ABC):
         self.vllm_config = vllm_config
         self.use_recoverssm = getattr(vllm_config.cache_config, "use_kda_recoverssm", False) is True
         self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
+        if "store_tp_size" in extra_config:
+            if not model_config.use_mla and envs.VLLM_KV_CACHE_LAYOUT not in ("HND", "LBHNC"):
+                raise ValueError("Shared pool currently requires Ascend HND cache layout")
+            if self.use_kvpp:
+                raise ValueError("Shared pool KVPP buffer ownership is not implemented")
         self.kv_cache_config = kv_cache_config
         hf_text_config = getattr(model_config, "hf_text_config", None)
         hf_config = getattr(model_config, "hf_config", hf_text_config)
@@ -144,6 +151,11 @@ class BaseKVPoolWorker(ABC):
         self._transfer_threads_started = False
         self._kv_stats = AscendStoreKVConnectorStats()
         self._kv_stats_lock = threading.Lock()
+        self.shared_pool = None
+        if "store_tp_size" in extra_config:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+
+            self.shared_pool = SharedPoolTransfer(self)
 
     @abstractmethod
     def _start_kv_transfer_threads(self) -> None:
@@ -483,6 +495,8 @@ class BaseKVPoolWorker(ABC):
     def shutdown(self) -> None:
         if self._closed:
             return
+        if self.shared_pool is not None:
+            self.shared_pool.close()
         self._stop_transfer_threads()
         self.m_store.close()
         self._closed = True
@@ -801,6 +815,9 @@ class BaseKVPoolWorker(ABC):
         return layout.get_host_num_blocks(name) if layout is not None else None
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        if self.shared_pool is not None:
+            self.shared_pool.register(kv_caches)
+            return
         if self.use_recoverssm:
             kv_caches = self._recoverssm_store_caches(kv_caches)
         excluded_layer_names = None
@@ -1074,6 +1091,8 @@ class BaseKVPoolWorker(ABC):
         Join first so a put already on the send thread cannot land after
         ``remove_all`` and repopulate the pool with the previous weights.
         """
+        if self.shared_pool is not None:
+            raise RuntimeError("Shared pool reset requires a new cache_prefix; global deletion is not allowed")
         if self.kv_send_thread is not None:
             self.kv_send_thread.request_queue.join()
         self.m_store.remove_all()
@@ -1358,6 +1377,7 @@ class BaseKVPoolWorker(ABC):
         hbm_hit_tokens: int = 0,
         omitted_hashes: int = 0,
         logical_hash_count: int | None = None,
+        draft_suffixes: list[int | str] | None = None,
     ) -> StoreLookupResult:
         """Look up a full or suffix-only request hash sequence.
 
@@ -1387,6 +1407,15 @@ class BaseKVPoolWorker(ABC):
                     block_hashes,
                     omitted_hashes=omitted_hashes,
                     num_hashes=target_hashes,
+                )
+            if self.shared_pool is not None:
+                return StoreLookupResult(
+                    self.shared_pool.lookup(
+                        token_len,
+                        block_hashes,
+                        draft_suffixes or (),
+                        hbm_hit_tokens=hbm_hit_tokens,
+                    )
                 )
             hits: list[list[int]] = []
             max_hit_position = self.max_model_len
@@ -1555,6 +1584,10 @@ class BaseKVPoolWorker(ABC):
         return []
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        if self.shared_pool is not None:
+            events = self.shared_pool.completed_events
+            self.shared_pool.completed_events = {}
+            return AscendStoreKVConnectorWorkerMetadata(events) if events else None
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
             if ce := self.kv_send_thread.get_completed_events():
                 return AscendStoreKVConnectorWorkerMetadata(ce)
@@ -1652,6 +1685,9 @@ class KVPoolWorker(BaseKVPoolWorker):
         self._transfer_threads_started = True
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
+        if self.shared_pool is not None:
+            self.shared_pool.start_load(metadata)
+            return
         self.current_layer = 0
         logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
         if len(metadata.requests) == 0:

@@ -13,6 +13,7 @@ import torch
 from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from vllm_ascend.distributed.eplb import eplb_communicator
+from vllm_ascend.utils import vllm_version_is
 
 
 class _Tensor:
@@ -567,9 +568,11 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         worker=SimpleNamespace(rebuild=lambda: communicator.initialize({"main": model_communicator})),
         handle_output=MagicMock(),
     )
+    payload: tuple[str, tuple[()], dict[str, object], None] = ("rebuild", (), {}, None)
+    rpc_request = payload if vllm_version_is("0.34.0") else (1, *payload)
     if rollback_fails:
         with pytest.raises(SystemExit, match="worker must terminate") as fatal:
-            WorkerProc._execute_worker_rpc(rpc, ("rebuild", (), {}, None))
+            WorkerProc._execute_worker_rpc(rpc, rpc_request)
         rpc.handle_output.assert_not_called()
         cause = fatal.value.__cause__
         assert cause is not None and hasattr(cause, "hixl_session")
@@ -581,8 +584,10 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         assert storage_ref is not None
         assert storage_ref() is not None
     else:
-        WorkerProc._execute_worker_rpc(rpc, ("rebuild", (), {}, None))
+        WorkerProc._execute_worker_rpc(rpc, rpc_request)
         assert isinstance(rpc.handle_output.call_args.args[0], RuntimeError)
+        if not vllm_version_is("0.34.0"):
+            assert rpc.handle_output.call_args.args[1] == 1
         assert communicator._engine is None
         assert communicator._storage_refs == []
 
