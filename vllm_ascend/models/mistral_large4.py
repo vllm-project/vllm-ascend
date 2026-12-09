@@ -636,7 +636,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         )
         if fused is not None:
             return fused
-        return self.apply_indexer_rope(self._scale_indexer_query(q), cos, sin), weights
+        return self.apply_indexer_rope(self.ssmax(q, log_positions), cos, sin), weights
 
 
 def prepare_indexer_for_ascend(indexer: nn.Module, config: Any) -> nn.Module:

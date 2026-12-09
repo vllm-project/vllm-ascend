@@ -57,15 +57,13 @@ else:
 
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
-    supports_mistral_fusions = False
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         return None
 
-    @classmethod
+    @staticmethod
     def try_mistral_mla_query(
-        cls,
         query: torch.Tensor,
         log_positions: torch.Tensor,
         weight: torch.Tensor,
@@ -73,27 +71,16 @@ class BaseDeviceAdaptor:
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if not cls.supports_mistral_fusions:
-            return None
+        return None
 
-        from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
-
-        return try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
-
-    @classmethod
+    @staticmethod
     def try_mistral_mla_key_rope(
-        cls, kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
+        kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
     ) -> torch.Tensor | None:
-        if not cls.supports_mistral_fusions:
-            return None
+        return None
 
-        from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
-
-        return try_slice_k_rope(kv, cos, sin)
-
-    @classmethod
+    @staticmethod
     def try_mistral_indexer_query(
-        cls,
         query: torch.Tensor,
         weights: torch.Tensor,
         log_positions: torch.Tensor,
@@ -102,12 +89,7 @@ class BaseDeviceAdaptor:
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if not cls.supports_mistral_fusions:
-            return None
-
-        from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
-
-        return try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
+        return None
 
     @staticmethod
     def get_indexer_metadata_op():
@@ -1203,8 +1185,51 @@ class BaseDeviceAdaptor:
 
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
-    supports_mistral_fusions = HAS_TRITON
     native_dcp_indexer = True
+
+    @staticmethod
+    def try_mistral_mla_query(
+        query: torch.Tensor,
+        log_positions: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not HAS_TRITON:
+            return None
+
+        from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
+
+        return try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+
+    @staticmethod
+    def try_mistral_mla_key_rope(
+        kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        if not HAS_TRITON:
+            return None
+
+        from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
+
+        return try_slice_k_rope(kv, cos, sin)
+
+    @staticmethod
+    def try_mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor,
+        log_positions: torch.Tensor,
+        scale_weight: torch.Tensor,
+        scale_bias: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not HAS_TRITON:
+            return None
+
+        from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
+
+        return try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":

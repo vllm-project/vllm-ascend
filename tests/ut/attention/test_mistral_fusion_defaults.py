@@ -31,28 +31,24 @@ def load_method(relative, class_name, method_name, scope):
 
 
 @pytest.mark.parametrize(
-    "mode,supports_fusions,prefills,decode_tokens,use_rope,query_fused,key_fused",
+    "mode,prefills,decode_tokens,use_rope,query_eligible,key_eligible",
     [
-        (GraphMode.FULL, True, 0, 1, True, True, True),
-        (GraphMode.NONE, True, 0, 1, True, True, False),
-        (GraphMode.PIECEWISE, True, 0, 1, True, True, False),
-        (GraphMode.FULL, False, 0, 1, True, False, False),
-        (GraphMode.FULL, True, 1, 1, True, False, False),
-        (GraphMode.FULL, True, 1, 0, True, False, False),
-        (GraphMode.FULL, True, 0, 0, True, False, False),
-        (GraphMode.FULL, True, 0, 1, False, False, False),
-        (GraphMode.FULL, True, 0, 1, None, False, False),
+        (GraphMode.FULL, 0, 1, True, True, True),
+        (GraphMode.NONE, 0, 1, True, True, False),
+        (GraphMode.PIECEWISE, 0, 1, True, True, False),
+        (GraphMode.FULL, 1, 1, True, False, False),
+        (GraphMode.FULL, 1, 0, True, False, False),
+        (GraphMode.FULL, 0, 0, True, False, False),
+        (GraphMode.FULL, 0, 1, False, False, False),
+        (GraphMode.FULL, 0, 1, None, False, False),
     ],
 )
-def test_query_and_key_preserve_native_fallbacks(
-    mode, supports_fusions, prefills, decode_tokens, use_rope, query_fused, key_fused
-):
+def test_query_and_key_workload_eligibility(mode, prefills, decode_tokens, use_rope, query_eligible, key_eligible):
     decide = load_method(
         "vllm_ascend/attention/sfa_v1.py",
         "AscendSFAImpl",
         "_use_mistral_decode_fusion",
         {
-            "DeviceOperator": SimpleNamespace(supports_mistral_fusions=supports_fusions),
             "get_forward_context": lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
             "CUDAGraphMode": GraphMode,
         },
@@ -61,8 +57,8 @@ def test_query_and_key_preserve_native_fallbacks(
     if use_rope is not None:
         impl.mistral_use_rope = use_rope
     metadata = SimpleNamespace(num_prefills=prefills, num_decode_tokens=decode_tokens)
-    assert decide(impl, metadata) is query_fused
-    assert decide(impl, metadata, graph_only=True) is key_fused
+    assert decide(impl, metadata) is query_eligible
+    assert decide(impl, metadata, graph_only=True) is key_eligible
 
     # Execute the real K caller as well: the policy must reach its dispatch.
     fused = Mock(return_value=("key", "content"))
@@ -83,26 +79,23 @@ def test_query_and_key_preserve_native_fallbacks(
     impl.sfa_qsfa_tile_size = 128
     impl.use_rope = bool(use_rope)
     assert caller(impl, torch.zeros(1, 576), None, None, (), torch.zeros(1), metadata) == ("key", "content")
-    assert fused.call_args.kwargs["try_fused_k_rope"] is key_fused
+    assert fused.call_args.kwargs["try_fused_k_rope"] is key_eligible
 
 
 @pytest.mark.parametrize(
-    "supports_fusions,dcp,pcp,sparse,cache_dtype,rope_dim,ssmax_kind,expected",
+    "dcp,pcp,sparse,cache_dtype,rope_dim,ssmax_kind,expected",
     [
-        (True, 1, False, True, torch.float8_e4m3fn, 64, "plain", True),
-        (False, 1, False, True, torch.float8_e4m3fn, 64, "plain", False),
-        (True, 2, False, True, torch.float8_e4m3fn, 64, "plain", False),
-        (True, 1, True, True, torch.float8_e4m3fn, 64, "plain", False),
-        (True, 1, False, False, torch.float8_e4m3fn, 64, "plain", False),
-        (True, 1, False, True, torch.bfloat16, 64, "plain", False),
-        (True, 1, False, True, torch.float8_e4m3fn, 32, "plain", False),
-        (True, 1, False, True, torch.float8_e4m3fn, 64, "none", False),
-        (True, 1, False, True, torch.float8_e4m3fn, 64, "fused", False),
+        (1, False, True, torch.float8_e4m3fn, 64, "plain", True),
+        (2, False, True, torch.float8_e4m3fn, 64, "plain", False),
+        (1, True, True, torch.float8_e4m3fn, 64, "plain", False),
+        (1, False, False, torch.float8_e4m3fn, 64, "plain", False),
+        (1, False, True, torch.bfloat16, 64, "plain", False),
+        (1, False, True, torch.float8_e4m3fn, 32, "plain", False),
+        (1, False, True, torch.float8_e4m3fn, 64, "none", False),
+        (1, False, True, torch.float8_e4m3fn, 64, "fused", False),
     ],
 )
-def test_indexer_default_preserves_existing_eligibility(
-    supports_fusions, dcp, pcp, sparse, cache_dtype, rope_dim, ssmax_kind, expected
-):
+def test_indexer_default_preserves_existing_eligibility(dcp, pcp, sparse, cache_dtype, rope_dim, ssmax_kind, expected):
     class Backend:
         def __init__(self, _indexer, dimension):
             self.enable_sparse_li_c8 = sparse
@@ -122,7 +115,6 @@ def test_indexer_default_preserves_existing_eligibility(
         "Backend": Backend,
         "AscendMistralIndexer": object,
         "torch": torch,
-        "DeviceOperator": SimpleNamespace(supports_mistral_fusions=supports_fusions),
         "get_current_vllm_config": lambda: SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=dcp)
         ),
@@ -133,6 +125,42 @@ def test_indexer_default_preserves_existing_eligibility(
         SimpleNamespace(q_input_norm=None, ssmax=ssmax, indexer_use_rope=True), rope_dim
     )
     assert backend._enable_indexer_query_fusion is expected
+
+
+def test_indexer_falls_back_when_device_declines_fusion():
+    fused = Mock(return_value=None)
+    project = load_method(
+        "vllm_ascend/models/mistral_large4.py",
+        "AscendMistralIndexerBackend",
+        "_project_query_and_weights",
+        {"torch": torch, "DeviceOperator": SimpleNamespace(try_mistral_indexer_query=fused)},
+    )
+    query = torch.zeros(3, 32, 128)
+    weights = torch.zeros(3, 32)
+    logs = torch.arange(3, dtype=torch.float32)
+    scaled = query + 1
+    rotated = scaled + 1
+    backend = SimpleNamespace(
+        _enable_indexer_query_fusion=True,
+        ssmax=Mock(return_value=scaled),
+        log_positions=logs,
+        _step_log_positions=Mock(return_value=logs),
+        q_input_norm=lambda x: x,
+        wq_b=lambda x: (query.flatten(1), None),
+        n_head=32,
+        head_dim=128,
+        apply_indexer_rope=Mock(return_value=rotated),
+    )
+
+    actual, actual_weights = project(backend, query, query, query, query, weights)
+
+    fused.assert_called_once()
+    backend.ssmax.assert_called_once()
+    assert backend.ssmax.call_args.args[1] is logs
+    backend._step_log_positions.assert_called_once_with(3)
+    backend.apply_indexer_rope.assert_called_once_with(scaled, query, query)
+    assert actual is rotated
+    assert actual_weights is weights
 
 
 @pytest.mark.parametrize(
@@ -159,22 +187,12 @@ def test_mistral_device_operator_dispatch(monkeypatch, adaptor_name, has_triton,
             "Ascend310PDeviceAdaptor",
         ):
             node.body = [
-                member
-                for member in node.body
-                if (isinstance(member, ast.FunctionDef) and member.name in wrappers)
-                or (
-                    isinstance(member, ast.Assign)
-                    and any(
-                        isinstance(target, ast.Name) and target.id == "supports_mistral_fusions"
-                        for target in member.targets
-                    )
-                )
+                member for member in node.body if isinstance(member, ast.FunctionDef) and member.name in wrappers
             ] or [ast.Pass()]
             adaptors.append(node)
     scope = {"torch": torch, "HAS_TRITON": has_triton}
     exec(compile(ast.fix_missing_locations(ast.Module(body=adaptors, type_ignores=[])), str(path), "exec"), scope)
     adaptor = scope[adaptor_name]
-    assert adaptor.supports_mistral_fusions is expected
 
     for method, (module, wrapper, arg_count) in wrappers.items():
         fused = object()
