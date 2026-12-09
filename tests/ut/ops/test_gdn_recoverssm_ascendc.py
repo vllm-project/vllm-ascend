@@ -14,8 +14,6 @@ from vllm_ascend.ops import gdn_recoverssm_ascendc as ops_mod
 def _make_fake_c_ascend() -> SimpleNamespace:
     return SimpleNamespace(
         gdn_recoverssm_compact=MagicMock(),
-        gdn_recoverssm_verify_fp32=MagicMock(),
-        gdn_recoverssm_commit_fp32=MagicMock(),
         gdn_recoverssm_step_meta=MagicMock(),
         gdn_recoverssm_pack_verify=MagicMock(),
         gdn_recoverssm_verify_bf16_cube=MagicMock(),
@@ -98,52 +96,6 @@ def test_compact_dispatch_and_validation(monkeypatch):
             align_mode=False,
             dim_stride=2,
         )
-
-
-def test_verify_and_commit_fp32_dispatch(monkeypatch):
-    fake = _make_fake_c_ascend()
-    monkeypatch.setattr(torch.ops, "_C_ascend", fake, raising=False)
-
-    tokens, rows, hk, hv = 8, 2, 4, 16
-    a_log = torch.zeros((hv,), dtype=torch.float32)
-    a = torch.zeros((tokens, hv), dtype=torch.bfloat16)
-    b = torch.zeros((tokens, hv), dtype=torch.bfloat16)
-    dt_bias = torch.zeros((hv,), dtype=torch.bfloat16)
-    q = torch.zeros((1, tokens, hk, 128), dtype=torch.bfloat16)
-    k = torch.zeros((1, tokens, hk, 128), dtype=torch.bfloat16)
-    v = torch.zeros((1, tokens, hv, 128), dtype=torch.bfloat16)
-    state = torch.zeros((4, hv, 128, 128), dtype=torch.float32)
-    replay = torch.zeros((4, hv, 4, 257), dtype=torch.float32)
-    qsl = torch.tensor([0, 4, 8], dtype=torch.int32)
-    idx = torch.tensor([1, 2], dtype=torch.int32)
-
-    out = ops_mod.gdn_recoverssm_verify_fp32(
-        a_log,
-        a,
-        b,
-        dt_bias,
-        q,
-        k,
-        v,
-        checkpoint_state=state,
-        replay_cache=replay,
-        query_start_loc=qsl,
-        state_indices=idx,
-        spec_query_len=4,
-        use_qk_l2norm_in_kernel=False,
-    )
-    assert out.shape == v.shape
-    fake.gdn_recoverssm_verify_fp32.assert_called_once()
-
-    table = torch.zeros((2, 2, 3), dtype=torch.int64)
-    lens = torch.tensor([4, 3], dtype=torch.int32)
-    finals = torch.tensor([2, 3], dtype=torch.int32)
-    bounds = torch.zeros((2,), dtype=torch.int32)
-    recov = torch.zeros((2,), dtype=torch.int32)
-    ops_mod.gdn_recoverssm_commit_fp32(
-        state, replay, table, idx, lens, finals, bounds, recov, spec_query_len=4, align_mode=False
-    )
-    fake.gdn_recoverssm_commit_fp32.assert_called_once()
 
 
 def test_verify_and_commit_bf16_dispatch(monkeypatch):

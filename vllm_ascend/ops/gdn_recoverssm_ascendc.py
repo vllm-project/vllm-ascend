@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Pure AscendC Python wrappers for GDN RecoverSSM (FP32 and BF16)."""
+"""Pure AscendC Python wrappers for Qwen3.8-Flash-Next BF16 GDN RecoverSSM."""
 
 from contextlib import contextmanager
 from threading import Lock
@@ -69,73 +69,6 @@ def gdn_recoverssm_compact(
         conv_state_base_addrs, conv_state_block_strides, conv_state_token_strides,
         state_indices, commit_lens, final_state_indices, boundary_state_indices, boundary_recovery_lens,
         rows, layers, state_indices.stride(0), null_block_id, channels, conv_history_len, tile, bool(align_mode),
-    )
-
-
-def gdn_recoverssm_verify_fp32(
-    A_log: torch.Tensor,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    dt_bias: torch.Tensor,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    checkpoint_state: torch.Tensor,
-    replay_cache: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    state_indices: torch.Tensor,
-    spec_query_len: int,
-    use_qk_l2norm_in_kernel: bool = True,
-    scale: float | None = None,
-    softplus_beta: float = 1.0,
-    softplus_threshold: float = 20.0,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Pure AscendC FP32 Vector Verify preserving BF16 Q/K L2Norm boundary."""
-    if q.ndim != 4 or q.shape[0] != 1 or k.shape != q.shape or v.ndim != 4 or v.shape[:2] != q.shape[:2]:
-        raise ValueError("Verify FP32 expects flattened [1, tokens, heads, dim] Q/K/V")
-    rows, tokens, hk, dim = state_indices.numel(), q.shape[1], q.shape[2], q.shape[3]
-    hv = v.shape[2]
-    if dim != HEAD_DIM or v.shape[-1] != HEAD_DIM or spec_query_len != 4 or not 1 <= hv <= 32 or hv % hk:
-        raise ValueError(f"Unsupported FP32 Verify geometry: hk={hk}, hv={hv}, dim={dim}, window={spec_query_len}")
-    if scale not in (None, 128**-0.5) or softplus_beta != 1.0 or softplus_threshold != 20.0:
-        raise ValueError("FP32 Verify requires default scale and softplus parameters")
-    if use_qk_l2norm_in_kernel:
-        from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
-
-        q, k = l2norm_fwd(q.contiguous()), l2norm_fwd(k.contiguous())
-    if out is None:
-        out = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-    a_2d, b_2d = a.view(tokens, hv), b.view(tokens, hv)
-    torch.ops._C_ascend.gdn_recoverssm_verify_fp32(
-        A_log, a_2d, b_2d, dt_bias, q, k, v, checkpoint_state, replay_cache, query_start_loc, state_indices, out,
-        rows, hk, hv, checkpoint_state.stride(0), replay_cache.stride(0),
-        state_indices.stride(0), a_2d.stride(0), b_2d.stride(0), v.stride(1),
-    )
-    return out
-
-
-def gdn_recoverssm_commit_fp32(
-    state: torch.Tensor,
-    replay: torch.Tensor,
-    table: torch.Tensor,
-    indices: torch.Tensor,
-    lens: torch.Tensor,
-    final: torch.Tensor,
-    boundary: torch.Tensor,
-    recovery: torch.Tensor,
-    *,
-    spec_query_len: int,
-    align_mode: bool,
-) -> None:
-    """Pure AscendC FP32 forward Commit."""
-    layers, rows = table.shape[2], indices.numel()
-    if state.dtype != torch.float32 or spec_query_len != 4 or not 1 <= state.shape[1] <= 32:
-        raise ValueError("Unexpected FP32 Commit ABI")
-    torch.ops._C_ascend.gdn_recoverssm_commit_fp32(
-        state, replay, table, indices, lens, final, boundary, recovery,
-        layers, rows, state.shape[1], indices.stride(0), bool(align_mode),
     )
 
 
@@ -300,10 +233,8 @@ __all__ = [
     "HEAD_DIM",
     "REPLAY_RECORD_DIM",
     "gdn_recoverssm_commit_bf16",
-    "gdn_recoverssm_commit_fp32",
     "gdn_recoverssm_compact",
     "gdn_recoverssm_verify_bf16",
-    "gdn_recoverssm_verify_fp32",
     "has_ascendc_recoverssm_ops",
     "prepare_verify_exp_a_log",
     "prepare_verify_step_meta",

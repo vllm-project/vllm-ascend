@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "kernel_operator.h"
+#include "gdn_recoverssm_common.h"
 #include "types.h"
 
 #if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
@@ -55,27 +55,18 @@ public:
         using namespace AscendC;
 
         uint32_t off = 0;
-        auto half = ub_.GetWithOffset<bfloat16_t>(2 * 8192, off);
-        off += 2 * 8192 * sizeof(bfloat16_t);
-        auto records = ub_.GetWithOffset<float>(2 * 1056, off);
-        off += 2 * 1056 * sizeof(float);
-        auto initial = ub_.GetWithOffset<float>(8192, off);
-        off += 8192 * sizeof(float);
-        auto acc = ub_.GetWithOffset<float>(8192, off);
-        off += 8192 * sizeof(float);
-        auto outer = ub_.GetWithOffset<float>(8192, off);
-        off += 8192 * sizeof(float);
-        auto brcb_buf = ub_.GetWithOffset<float>(512, off);
-        off += 512 * sizeof(float);
-        auto weighted = ub_.GetWithOffset<float>(128, off);
-        off += 128 * sizeof(float);
-        auto table_ub = ub_.GetWithOffset<int64_t>(256, off);
-        off += 256 * sizeof(int64_t);
-        auto active_ub = ub_.GetWithOffset<int32_t>(256, off);
-        off += 256 * sizeof(int32_t);
+        auto half = gdn_recoverssm::AllocUb<bfloat16_t>(ub_, 2 * 8192, off);
+        auto records = gdn_recoverssm::AllocUb<float>(ub_, 2 * 1056, off);
+        auto initial = gdn_recoverssm::AllocUb<float>(ub_, 8192, off);
+        auto acc = gdn_recoverssm::AllocUb<float>(ub_, 8192, off);
+        auto outer = gdn_recoverssm::AllocUb<float>(ub_, 8192, off);
+        auto brcb_buf = gdn_recoverssm::AllocUb<float>(ub_, 512, off);
+        auto weighted = gdn_recoverssm::AllocUb<float>(ub_, 128, off);
+        auto table_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 256, off);
+        auto active_ub = gdn_recoverssm::AllocUb<int32_t>(ub_, 256, off);
         LocalTensor<float> boundary_acc;
         if constexpr (Align) {
-            boundary_acc = ub_.GetWithOffset<float>(8192, off);
+            boundary_acc = gdn_recoverssm::AllocUb<float>(ub_, 8192, off);
         }
 
         // 24 V-heads * 2 value-tiles (64x128 each) = 48 AIV lanes.
@@ -99,24 +90,21 @@ public:
         }
 
         int32_t num_active = 0;
-        const bool use_active_ub = rows_ <= 256;
-        if (use_active_ub) {
-            for (int32_t r = 0; r < rows_; ++r) {
-                const int32_t c = counts_.GetValue(r);
-                const int64_t sp = src_.GetValue(r * src_stride_);
-                const int64_t dp = finals_.GetValue(r);
-                if (c > 0 && sp > 0 && dp > 0) {
-                    active_ub.SetValue(num_active, r);
-                    ++num_active;
-                }
+        const int32_t clamped_rows = rows_ < 256 ? rows_ : 256;
+        for (int32_t r = 0; r < clamped_rows; ++r) {
+            const int32_t c = counts_.GetValue(r);
+            const int64_t sp = src_.GetValue(r * src_stride_);
+            const int64_t dp = finals_.GetValue(r);
+            if (c > 0 && sp > 0 && dp > 0) {
+                active_ub.SetValue(num_active, r);
+                ++num_active;
             }
         }
 
         #define GET_TABLE(idx) (cache_table ? table_ub.GetValue(idx) : table_.GetValue(idx))
 
-        if (use_active_ub && layers_ > 1) {
-            const int32_t total_waves = num_active * layers_;
-            if (total_waves > 0) {
+        const int32_t total_waves = num_active * layers_;
+        if (total_waves > 0) {
                 const int32_t r0 = active_ub.GetValue(0);
                 const int64_t sp0 = src_.GetValue(r0 * src_stride_);
                 const int32_t c0 = counts_.GetValue(r0);
@@ -256,107 +244,8 @@ public:
                     WaitFlag<HardEvent::MTE3_MTE2>(prev_buf);
                     WaitFlag<HardEvent::V_MTE2>(prev_buf);
                 }
-                WaitFlag<HardEvent::MTE3_MTE2>(last_buf);
-                WaitFlag<HardEvent::V_MTE2>(last_buf);
-            }
-        } else {
-            for (int32_t cur_row = 0; cur_row < rows_; ++cur_row) {
-                const int32_t cur_cnt = counts_.GetValue(cur_row);
-                const int64_t sp = src_.GetValue(cur_row * src_stride_);
-                const int64_t cur_dst = finals_.GetValue(cur_row);
-                if (cur_cnt <= 0 || sp <= 0 || cur_dst <= 0) {
-                    continue;
-                }
-                const int32_t n = cur_cnt < 4 ? cur_cnt : 4;
-                for (int32_t cur_lay = 0; cur_lay < layers_; ++cur_lay) {
-                    auto cur_sbase = reinterpret_cast<__gm__ bfloat16_t*>(GET_TABLE(cur_lay));
-                    const int64_t cur_sstride = GET_TABLE(layers_ + cur_lay);
-                    auto cur_rbase = reinterpret_cast<__gm__ float*>(GET_TABLE(2 * layers_ + cur_lay));
-                    const int64_t cur_rstride = GET_TABLE(3 * layers_ + cur_lay);
-
-                    state.SetGlobalBuffer(cur_sbase + sp * cur_sstride);
-                    replay.SetGlobalBuffer(cur_rbase + sp * cur_rstride);
-                    DataCopy(half[0], state[offset], 8192);
-                    DataCopyPad(
-                        records[0],
-                        replay[head * 1028],
-                        DataCopyExtParams(static_cast<uint16_t>(n), 1028, 0, 0, 0),
-                        DataCopyPadExtParams<float>(true, 0, 7, 0.0f));
-                    SetFlag<HardEvent::MTE2_V>(0);
-                    WaitFlag<HardEvent::MTE2_V>(0);
-                    SetFlag<HardEvent::MTE2_S>(0);
-                    WaitFlag<HardEvent::MTE2_S>(0);
-
-                    Cast(initial[0], half[0], RoundMode::CAST_NONE, 8192);
-                    Duplicate(acc[0], 0.0f, 8192);
-                    float decay = 1.0f;
-                    float boundary_decay = 1.0f;
-                    int64_t cur_bpage = 0;
-                    int32_t cur_prefix = 0;
-                    bool write_boundary = false;
-                    if constexpr (Align) {
-                        cur_bpage = bounds_.GetValue(cur_row);
-                        cur_prefix = prefixes_.GetValue(cur_row);
-                        write_boundary = cur_bpage > 0 && (cur_bpage != cur_dst || cur_prefix != cur_cnt);
-                        if (write_boundary) {
-                            Duplicate(boundary_acc[0], 0.0f, 8192);
-                        }
-                    }
-                    PipeBarrier<PIPE_V>();
-
-                    for (int32_t step = n - 1; step >= 0; --step) {
-                        const float d = records.GetValue(step * 264 + 256);
-                        Muls(weighted[0], records[step * 264 + 128], decay, 128);
-                        Brcb(brcb_buf[0], records[step * 264 + value], 8, BrcbRepeatParams(1, 8));
-                        PipeBarrier<PIPE_V>();
-                        Mul(outer[0], weighted[0], brcb_buf[0], 64, 64, BinaryRepeatParams(1, 1, 0, 16, 0, 1));
-                        Mul(outer[64], weighted[64], brcb_buf[0], 64, 64, BinaryRepeatParams(1, 1, 0, 16, 0, 1));
-                        PipeBarrier<PIPE_V>();
-                        Add(acc[0], acc[0], outer[0], 8192);
-                        PipeBarrier<PIPE_V>();
-                        decay *= d;
-                        if constexpr (Align) {
-                            if (write_boundary && step < cur_prefix) {
-                                Muls(weighted[0], records[step * 264 + 128], boundary_decay, 128);
-                                PipeBarrier<PIPE_V>();
-                                Mul(outer[0], weighted[0], brcb_buf[0], 64, 64, BinaryRepeatParams(1, 1, 0, 16, 0, 1));
-                                Mul(outer[64], weighted[64], brcb_buf[0], 64, 64, BinaryRepeatParams(1, 1, 0, 16, 0, 1));
-                                PipeBarrier<PIPE_V>();
-                                Add(boundary_acc[0], boundary_acc[0], outer[0], 8192);
-                                PipeBarrier<PIPE_V>();
-                                boundary_decay *= d;
-                            }
-                        }
-                    }
-
-                    if constexpr (Align) {
-                        if (write_boundary) {
-                            Muls(outer[0], initial[0], boundary_decay, 8192);
-                            PipeBarrier<PIPE_V>();
-                            Add(outer[0], outer[0], boundary_acc[0], 8192);
-                            PipeBarrier<PIPE_V>();
-                            Cast(half[0], outer[0], RoundMode::CAST_RINT, 8192);
-                            SetFlag<HardEvent::V_MTE3>(2);
-                            WaitFlag<HardEvent::V_MTE3>(2);
-                            state.SetGlobalBuffer(cur_sbase + cur_bpage * cur_sstride);
-                            DataCopy(state[offset], half[0], 8192);
-                            SetFlag<HardEvent::MTE3_V>(2);
-                            WaitFlag<HardEvent::MTE3_V>(2);
-                        }
-                    }
-                    Muls(initial[0], initial[0], decay, 8192);
-                    PipeBarrier<PIPE_V>();
-                    Add(initial[0], initial[0], acc[0], 8192);
-                    PipeBarrier<PIPE_V>();
-                    Cast(half[0], initial[0], RoundMode::CAST_RINT, 8192);
-                    SetFlag<HardEvent::V_MTE3>(0);
-                    WaitFlag<HardEvent::V_MTE3>(0);
-                    state.SetGlobalBuffer(cur_sbase + cur_dst * cur_sstride);
-                    DataCopy(state[offset], half[0], 8192);
-                    SetFlag<HardEvent::MTE3_MTE2>(0);
-                    WaitFlag<HardEvent::MTE3_MTE2>(0);
-                }
-            }
+            WaitFlag<HardEvent::MTE3_MTE2>(last_buf);
+            WaitFlag<HardEvent::V_MTE2>(last_buf);
         }
         #undef GET_TABLE
         PipeBarrier<PIPE_ALL>();

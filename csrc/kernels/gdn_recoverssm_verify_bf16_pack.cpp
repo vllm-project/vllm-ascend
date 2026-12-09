@@ -51,74 +51,36 @@ public:
     {
         using namespace AscendC;
         auto meta_ub = ub_.GetWithOffset<int32_t>(2052, 0);
-        const bool use_ub_burst = (rows_ <= 256);
+        const int32_t clamped_rows = rows_ < 256 ? rows_ : 256;
         int32_t total = 0;
 
-        for (int32_t row = 0; row < rows_; ++row) {
+        for (int32_t row = 0; row < clamped_rows; ++row) {
             const int32_t begin = starts_.GetValue(row);
             const int32_t end = starts_.GetValue(row + 1);
             const bool valid = (begin >= 0) && (end <= tokens_) && (end > begin) && (end - begin <= 4);
-            const int32_t map_off = (rows_ + 1 + row) * 4;
+            const int32_t map_off = (clamped_rows + 1 + row) * 4;
             if (valid) {
                 const int32_t page = slots_.GetValue(row * index_stride_);
                 const int32_t c = page < 0 ? 0 : (page > pages_ - 1 ? pages_ - 1 : page);
-                const int32_t clamped = c * page_rows_;
                 const int32_t m_off = (1 + total) * 4;
-                if (use_ub_burst) {
-                    meta_ub.SetValue(m_off + 0, page);
-                    meta_ub.SetValue(m_off + 1, clamped);
-                    meta_ub.SetValue(m_off + 2, begin);
-                    meta_ub.SetValue(m_off + 3, end);
-                    if (write_row_map_ != 0) {
-                        meta_ub.SetValue(map_off, total);
-                    }
-                } else {
-                    meta_ub.SetValue(0, page);
-                    meta_ub.SetValue(1, clamped);
-                    meta_ub.SetValue(2, begin);
-                    meta_ub.SetValue(3, end);
-                    SetFlag<HardEvent::S_MTE3>(0);
-                    WaitFlag<HardEvent::S_MTE3>(0);
-                    DataCopyExtParams p = {1, static_cast<uint32_t>(4 * sizeof(int32_t)), 0, 0, 0};
-                    DataCopyPad(meta_[m_off], meta_ub[0], p);
-                    SetFlag<HardEvent::MTE3_S>(0);
-                    WaitFlag<HardEvent::MTE3_S>(0);
-                    if (write_row_map_ != 0) {
-                        meta_ub.SetValue(0, total);
-                        SetFlag<HardEvent::S_MTE3>(0);
-                        WaitFlag<HardEvent::S_MTE3>(0);
-                        DataCopyExtParams pm = {1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
-                        DataCopyPad(meta_[map_off], meta_ub[0], pm);
-                        SetFlag<HardEvent::MTE3_S>(0);
-                        WaitFlag<HardEvent::MTE3_S>(0);
-                    }
+                meta_ub.SetValue(m_off + 0, page);
+                meta_ub.SetValue(m_off + 1, c * page_rows_);
+                meta_ub.SetValue(m_off + 2, begin);
+                meta_ub.SetValue(m_off + 3, end);
+                if (write_row_map_ != 0) {
+                    meta_ub.SetValue(map_off, total);
                 }
                 ++total;
             } else if (write_row_map_ != 0) {
-                if (use_ub_burst) {
-                    meta_ub.SetValue(map_off, -1);
-                } else {
-                    meta_ub.SetValue(0, -1);
-                    SetFlag<HardEvent::S_MTE3>(0);
-                    WaitFlag<HardEvent::S_MTE3>(0);
-                    DataCopyExtParams pm = {1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
-                    DataCopyPad(meta_[map_off], meta_ub[0], pm);
-                    SetFlag<HardEvent::MTE3_S>(0);
-                    WaitFlag<HardEvent::MTE3_S>(0);
-                }
+                meta_ub.SetValue(map_off, -1);
             }
         }
         meta_ub.SetValue(0, total);
         SetFlag<HardEvent::S_MTE3>(0);
         WaitFlag<HardEvent::S_MTE3>(0);
-        if (use_ub_burst) {
-            const int32_t out_elems = (write_row_map_ != 0 ? (2 * rows_ + 1) : (rows_ + 1)) * 4;
-            DataCopyExtParams p = {1, static_cast<uint32_t>(out_elems * sizeof(int32_t)), 0, 0, 0};
-            DataCopyPad(meta_[0], meta_ub[0], p);
-        } else {
-            DataCopyExtParams p = {1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
-            DataCopyPad(meta_[0], meta_ub[0], p);
-        }
+        const int32_t out_elems = (write_row_map_ != 0 ? (2 * clamped_rows + 1) : (clamped_rows + 1)) * 4;
+        DataCopyExtParams p = {1, static_cast<uint32_t>(out_elems * sizeof(int32_t)), 0, 0, 0};
+        DataCopyPad(meta_[0], meta_ub[0], p);
         PipeBarrier<PIPE_ALL>();
     }
 

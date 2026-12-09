@@ -63,20 +63,15 @@ public:
         const uint32_t elements = static_cast<uint32_t>(history_) * static_cast<uint32_t>(tile_);
         uint32_t offset = 0;
 
-        auto snapshot = ub_.GetWithOffset<bfloat16_t>(elements, offset);
-        offset += elements * sizeof(bfloat16_t);
+        auto snapshot = gdn_recoverssm::AllocUb<bfloat16_t>(ub_, elements, offset);
         AscendC::LocalTensor<bfloat16_t> edge_snapshot;
         if (align_) {
-            edge_snapshot = ub_.GetWithOffset<bfloat16_t>(elements, offset);
-            offset += elements * sizeof(bfloat16_t);
+            edge_snapshot = gdn_recoverssm::AllocUb<bfloat16_t>(ub_, elements, offset);
         }
-        auto base_ub = ub_.GetWithOffset<int64_t>(64, offset);
-        offset += 64 * sizeof(int64_t);
-        auto bstride_ub = ub_.GetWithOffset<int64_t>(64, offset);
-        offset += 64 * sizeof(int64_t);
-        auto tstride_ub = ub_.GetWithOffset<int64_t>(64, offset);
-        offset += 64 * sizeof(int64_t);
-        auto active_ub = ub_.GetWithOffset<int32_t>(256, offset);
+        auto base_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
+        auto bstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
+        auto tstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
+        auto active_ub = gdn_recoverssm::AllocUb<int32_t>(ub_, 256, offset);
 
         AscendC::GlobalTensor<bfloat16_t> page;
 
@@ -93,34 +88,28 @@ public:
         }
 
         int32_t num_active = 0;
-        const bool use_active_ub = rows_ <= 256;
-        if (use_active_ub) {
-            for (int32_t r = 0; r < rows_; ++r) {
-                const int64_t from = ReadSource(r * src_stride_);
-                const int32_t n = counts_.GetValue(r);
-                const int64_t to = static_cast<int64_t>(finals_.GetValue(r));
-                if (from > null_page_ && n > 0 && to > null_page_) {
-                    active_ub.SetValue(num_active, r);
-                    ++num_active;
-                }
+        const int32_t clamped_rows = rows_ < 256 ? rows_ : 256;
+        for (int32_t r = 0; r < clamped_rows; ++r) {
+            const int64_t from = ReadSource(r * src_stride_);
+            const int32_t n = counts_.GetValue(r);
+            const int64_t to = static_cast<int64_t>(finals_.GetValue(r));
+            if (from > null_page_ && n > 0 && to > null_page_) {
+                active_ub.SetValue(num_active, r);
+                ++num_active;
             }
         }
 
-        const int64_t effective_rows = use_active_ub ? static_cast<int64_t>(num_active) : static_cast<int64_t>(rows_);
-        const int64_t total_jobs = effective_rows * layers_ * parts_;
+        const int64_t total_jobs = static_cast<int64_t>(num_active) * layers_ * parts_;
         const uint32_t tile_bytes = static_cast<uint32_t>(tile_) * sizeof(bfloat16_t);
 
         for (int64_t job = lane; job < total_jobs; job += block_num) {
             const int32_t r_idx = static_cast<int32_t>(job / (static_cast<int64_t>(layers_) * parts_));
-            const int32_t row = use_active_ub ? active_ub.GetValue(r_idx) : r_idx;
+            const int32_t row = active_ub.GetValue(r_idx);
             const int32_t layer = static_cast<int32_t>((job / parts_) % layers_);
             const int32_t channel = static_cast<int32_t>(job % parts_) * tile_;
             const int64_t from = ReadSource(row * src_stride_);
             const int32_t n = counts_.GetValue(row);
             const int64_t to = static_cast<int64_t>(finals_.GetValue(row));
-            if (!use_active_ub && (from <= null_page_ || n <= 0 || to <= null_page_)) {
-                continue;
-            }
 
             auto base = reinterpret_cast<__gm__ bfloat16_t*>(
                 cache_tables ? base_ub.GetValue(layer) : base_addr_.GetValue(layer));

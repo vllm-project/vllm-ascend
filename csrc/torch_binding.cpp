@@ -735,6 +735,7 @@ void gdn_recoverssm_compact(
     int64_t rows, int64_t layers, int64_t src_stride, int64_t null_page,
     int64_t channels, int64_t history, int64_t tile, bool align)
 {
+    TORCH_CHECK(rows <= 256, "gdn_recoverssm_compact: rows must be <= 256, got ", rows);
     TORCH_CHECK(source.scalar_type() == torch::kInt32 || source.scalar_type() == torch::kInt64,
                 "gdn_recoverssm_compact: source must be int32 or int64");
     bool index_is_int64 = (source.scalar_type() == torch::kInt64);
@@ -755,67 +756,11 @@ void gdn_recoverssm_compact(
     cmd.Run();
 }
 
-void gdn_recoverssm_verify_fp32(
-    const at::Tensor &log_a, const at::Tensor &a, const at::Tensor &b, const at::Tensor &bias,
-    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &state,
-    at::Tensor &replay, const at::Tensor &starts, const at::Tensor &slots, at::Tensor &out,
-    int64_t rows, int64_t hk, int64_t hv, int64_t state_stride, int64_t replay_stride,
-    int64_t index_stride, int64_t a_stride, int64_t b_stride, int64_t v_stride)
-{
-    int64_t total_jobs = rows * hv;
-    if (total_jobs <= 0) {
-        return;
-    }
-    uint32_t block_dim = static_cast<uint32_t>(total_jobs < 48 ? total_jobs : 48);
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_la = log_a.data_ptr(), *p_a = a.data_ptr(), *p_b = b.data_ptr(), *p_bi = bias.data_ptr();
-    void *p_q = q.data_ptr(), *p_k = k.data_ptr(), *p_v = v.data_ptr(), *p_st = state.data_ptr();
-    void *p_rp = replay.data_ptr(), *p_s = starts.data_ptr(), *p_sl = slots.data_ptr(), *p_o = out.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_verify_fp32");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_verify_fp32_impl(
-            stream, p_la, p_a, p_b, p_bi, p_q, p_k, p_v, p_st, p_rp, p_s, p_sl, p_o,
-            static_cast<int32_t>(rows), static_cast<int32_t>(hk), static_cast<int32_t>(hv),
-            state_stride, replay_stride, static_cast<int32_t>(index_stride),
-            static_cast<int32_t>(a_stride), static_cast<int32_t>(b_stride), static_cast<int32_t>(v_stride),
-            block_dim);
-        return 0;
-    });
-    cmd.Run();
-}
-
-void gdn_recoverssm_commit_fp32(
-    at::Tensor &state, const at::Tensor &replay, const at::Tensor &table, const at::Tensor &source,
-    const at::Tensor &counts, const at::Tensor &final_idx, const at::Tensor &boundary, const at::Tensor &prefix,
-    int64_t layers, int64_t batch, int64_t heads, int64_t index_stride, bool align)
-{
-    (void)state;
-    (void)replay;
-    int64_t total_jobs = batch * layers * heads;
-    if (total_jobs <= 0) {
-        return;
-    }
-    uint32_t block_dim = static_cast<uint32_t>(total_jobs < 48 ? total_jobs : 48);
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_tb = table.data_ptr(), *p_src = source.data_ptr(), *p_cnt = counts.data_ptr();
-    void *p_fin = final_idx.data_ptr(), *p_bnd = boundary.data_ptr(), *p_pfx = prefix.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_commit_fp32");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_commit_fp32_impl(
-            stream, p_tb, p_src, p_cnt, p_fin, p_bnd, p_pfx,
-            static_cast<int32_t>(layers), static_cast<int32_t>(batch), static_cast<int32_t>(heads),
-            static_cast<int32_t>(index_stride), align, block_dim);
-        return 0;
-    });
-    cmd.Run();
-}
-
 void gdn_recoverssm_step_meta(
     const at::Tensor &starts, const at::Tensor &slots, at::Tensor &meta,
     int64_t tokens, int64_t rows, int64_t index_stride, int64_t pages, int64_t page_rows, int64_t write_row_map)
 {
+    TORCH_CHECK(rows <= 256, "gdn_recoverssm_step_meta: rows must be <= 256, got ", rows);
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     void *p_st = starts.data_ptr(), *p_sl = slots.data_ptr(), *p_mt = meta.data_ptr();
     at_npu::native::OpCommand cmd;
@@ -886,6 +831,7 @@ void gdn_recoverssm_commit_bf16(
 {
     (void)state;
     (void)replay;
+    TORCH_CHECK(rows <= 256, "gdn_recoverssm_commit_bf16: rows must be <= 256, got ", rows);
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     void *p_tb = table.data_ptr(), *p_src = src.data_ptr(), *p_cnt = counts.data_ptr();
     void *p_fin = finals.data_ptr(), *p_bnd = bounds.data_ptr(), *p_pfx = prefixes.data_ptr();
@@ -3221,20 +3167,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                       Tensor lengths, int rows, int layers, int src_stride, int null_page,"
         "                       int channels, int history, int tile, bool align) -> ()");
     ops.impl("gdn_recoverssm_compact", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_compact);
-
-    ops.def(
-        "gdn_recoverssm_verify_fp32(Tensor log_a, Tensor a, Tensor b, Tensor bias, Tensor q,"
-        "                           Tensor k, Tensor v, Tensor state, Tensor! replay, Tensor starts,"
-        "                           Tensor slots, Tensor! out, int rows, int hk, int hv,"
-        "                           int state_stride, int replay_stride, int index_stride,"
-        "                           int a_stride, int b_stride, int v_stride) -> ()");
-    ops.impl("gdn_recoverssm_verify_fp32", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_verify_fp32);
-
-    ops.def(
-        "gdn_recoverssm_commit_fp32(Tensor! state, Tensor replay, Tensor table, Tensor source,"
-        "                           Tensor counts, Tensor final_idx, Tensor boundary, Tensor prefix,"
-        "                           int layers, int batch, int heads, int index_stride, bool align) -> ()");
-    ops.impl("gdn_recoverssm_commit_fp32", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_commit_fp32);
 
     ops.def(
         "gdn_recoverssm_step_meta(Tensor starts, Tensor slots, Tensor! meta, int tokens, int rows,"
