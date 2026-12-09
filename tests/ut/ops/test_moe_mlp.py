@@ -212,6 +212,37 @@ class TestW8A8FusedMoEMethod(unittest.TestCase):
         self.assertEqual((out, scale), ("quant_out", "qscale"))
         mock_clipped.assert_called_once_with("gmm1_out", swiglu_limit=10.0, swiglu_alpha=1.0, swiglu_beta=0.0)
 
+    def test_apply_gmm1_act_quant_custom_alpha_beta_forwards_to_clipped_swiglu(self):
+        method = self._make_method()
+        layer = _w8a8_layer()
+        mlp_compute_input = _mlp_compute_input(
+            layer=layer,
+            fusion=False,
+            swiglu_limit=7.0,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+        )
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic._EXTRA_CTX",
+                SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER),
+            ),
+            patch("torch_npu.npu_grouped_matmul", return_value=["gmm1_out"], create=True),
+            patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.HAS_TRITON", True),
+            patch(
+                "vllm_ascend.ops.triton.activation.swiglu_quant.swiglu_quant",
+                side_effect=AssertionError("custom alpha/beta must not bypass clipped_swiglu"),
+            ),
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.DeviceOperator.clipped_swiglu",
+                return_value="clipped_out",
+            ) as mock_clipped,
+            patch("torch_npu.npu_dynamic_quant", return_value=("quant_out", "qscale"), create=True),
+        ):
+            out, scale = method.apply_gmm1_act_quant(mlp_compute_input)
+        self.assertEqual((out, scale), ("quant_out", "qscale"))
+        mock_clipped.assert_called_once_with("gmm1_out", swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0)
+
     def test_apply_gmm1_uses_soft_quant_matmul(self):
         method = self._make_method()
         layer = _w8a8_layer()

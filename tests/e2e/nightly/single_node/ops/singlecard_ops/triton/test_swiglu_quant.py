@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+import torch_npu
 
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -39,20 +40,24 @@ def init_triton_device_properties():
     init_device_properties_triton()
 
 
-def _swiglu_reference(x: torch.Tensor) -> torch.Tensor:
+def _swiglu_reference(x: torch.Tensor, swiglu_limit: float = 0.0) -> torch.Tensor:
     x_fp32 = x.cpu().float()
     gate, up = x_fp32.chunk(2, dim=-1)
+    if swiglu_limit > 0.0:
+        gate = gate.clamp(max=swiglu_limit)
+        up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
     return F.silu(gate) * up
 
 
 def _dynamic_quant_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scale = x.abs().amax(dim=-1) / INT8_MAX
-    quantized = torch.round(x / scale.unsqueeze(-1)).clamp(-INT8_MAX, INT8_MAX).to(torch.int8)
+    safe_inv = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
+    quantized = torch.round(x * safe_inv.unsqueeze(-1)).clamp(-INT8_MAX, INT8_MAX).to(torch.int8)
     return quantized, scale
 
 
-def _assert_quantized_result(x, actual, actual_scale):
-    swiglu_ref = _swiglu_reference(x)
+def _assert_quantized_result(x, actual, actual_scale, swiglu_limit: float = 0.0):
+    swiglu_ref = _swiglu_reference(x, swiglu_limit=swiglu_limit)
     expected, expected_scale = _dynamic_quant_reference(swiglu_ref)
     scale_rtol, scale_atol = SCALE_TOLERANCES[x.dtype]
 
@@ -139,6 +144,107 @@ def test_swiglu_quant_without_quantization(dtype):
     assert actual.shape == expected.shape
     assert actual.dtype == dtype
     torch.testing.assert_close(actual.cpu().float(), expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    ("shape", "dtype", "group_counts", "group_list_dtype", "group_list_type", "swiglu_limit"),
+    [
+        pytest.param((16, 4096), torch.float16, [4, 0, 12], torch.int32, 1, 10.0, id="single-pass-fp16-limit10"),
+        pytest.param(
+            (32, 3072),
+            torch.bfloat16,
+            [10, 0, 22],
+            torch.int64,
+            0,
+            10.0,
+            id="single-pass-bf16-nonpow2-limit10",
+        ),
+        pytest.param(
+            (17, 14336),
+            torch.bfloat16,
+            [0, 5, 0, 12],
+            torch.int64,
+            1,
+            7.0,
+            id="tiled-bf16-limit7",
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_swiglu_quant_with_limit(shape, dtype, group_counts, group_list_dtype, group_list_type, swiglu_limit):
+    torch.manual_seed(42)
+    # Scale input variance so values routinely exceed +/-swiglu_limit.
+    x = (torch.randn(shape, dtype=dtype, device=DEVICE) * 8.0).contiguous()
+    group_list = torch.tensor(group_counts, dtype=group_list_dtype, device=DEVICE)
+    if group_list_type == 0:
+        group_list = group_list.cumsum(dim=0)
+
+    actual, actual_scale = swiglu_quant(x, group_list, group_list_type=group_list_type, swiglu_limit=swiglu_limit)
+    _assert_quantized_result(x, actual, actual_scale, swiglu_limit=swiglu_limit)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("shape", [(9, 3072), (9, 6144)], ids=["single-pass", "tiled"])
+@torch.inference_mode()
+def test_swiglu_quant_with_limit_without_quantization(shape):
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    swiglu_limit = 7.0
+    x = (torch.randn(shape, dtype=dtype, device=DEVICE) * 8.0).contiguous()
+    group_list = torch.tensor([2, 0, 7], dtype=torch.int64, device=DEVICE)
+
+    actual, _ = swiglu_quant(x, group_list, group_list_type=1, need_quant=False, swiglu_limit=swiglu_limit)
+    expected = _swiglu_reference(x, swiglu_limit=swiglu_limit)
+    rtol, atol = TOLERANCES[dtype]
+
+    assert actual.shape == expected.shape
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual.cpu().float(), expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("half_cols", [1536, 3072], ids=["single-pass", "tiled"])
+@torch.inference_mode()
+def test_swiglu_quant_zero_row_and_gmm2_finite(half_cols):
+    torch.manual_seed(42)
+    x = (torch.randn((4, half_cols * 2), dtype=torch.bfloat16, device=DEVICE) * 4.0).contiguous()
+    x[0].zero_()
+    group_list = torch.tensor([2, 2], dtype=torch.int64, device=DEVICE)
+
+    actual, actual_scale = swiglu_quant(x, group_list, group_list_type=1, swiglu_limit=10.0)
+    assert torch.all(actual[0] == 0)
+    assert actual_scale[0].item() == 0.0
+    assert torch.isfinite(actual_scale).all()
+    _assert_quantized_result(x, actual, actual_scale, swiglu_limit=10.0)
+
+    # Confirm downstream GMM2 stays finite and exact zero when per_token_scale is 0.0.
+    out_cols = 128
+    w2 = torch.randint(-8, 8, (2, half_cols, out_cols), dtype=torch.int8, device=DEVICE)
+    w2_scale = torch.full((2, out_cols), 1 / 32, dtype=torch.bfloat16, device=DEVICE)
+    gmm2_out = torch_npu.npu_grouped_matmul(
+        x=[actual],
+        weight=[w2],
+        scale=[w2_scale],
+        bias=None,
+        per_token_scale=[actual_scale],
+        split_item=2,
+        group_type=0,
+        group_list=group_list,
+        group_list_type=1,
+        output_dtype=torch.bfloat16,
+    )[0]
+    assert torch.isfinite(gmm2_out).all()
+    assert gmm2_out[0].abs().max().item() == 0.0
 
 
 @pytest.mark.skipif(
@@ -270,7 +376,7 @@ def test_token_dispatcher_with_all_gather_quant(
     quant_method.use_expert_weight_list = False
     assert mlp_compute_input.fusion is False
 
-    def check_swiglu_input(hidden_states, group_list, group_list_type, need_quant=True):
+    def check_swiglu_input(hidden_states, group_list, group_list_type, need_quant=True, swiglu_limit=0.0):
         assert hidden_states.shape == (m * topk, 2 * n)
         assert hidden_states.dtype == dtype
         assert hidden_states.is_contiguous()
@@ -278,10 +384,17 @@ def test_token_dispatcher_with_all_gather_quant(
         assert group_list.dtype == torch.int64
         assert group_list_type == 1
         assert need_quant is True
+        assert swiglu_limit == 0.0
         assert (group_list >= 0).all().item()
         assert group_list.sum().item() == hidden_states.shape[0]
-        result = swiglu_quant(hidden_states, group_list, group_list_type, need_quant=need_quant)
-        _assert_quantized_result(hidden_states, *result)
+        result = swiglu_quant(
+            hidden_states,
+            group_list,
+            group_list_type,
+            need_quant=need_quant,
+            swiglu_limit=swiglu_limit,
+        )
+        _assert_quantized_result(hidden_states, *result, swiglu_limit=swiglu_limit)
         return result
 
     # Exercise the real local kernel and verify the MLP hands it valid data.
