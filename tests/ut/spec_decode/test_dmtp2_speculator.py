@@ -206,6 +206,7 @@ def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
     expected_tokens = torch.tensor([0, 2]) if is_profile else torch.full((2,), spec.parallel_drafting_token_id)
 
     def check_draft_inputs(*args, **kwargs):
+        assert spec.input_batch is batch  # The trunk graph dispatch reads the current batch.
         assert len(args[4]) == 1 and args[4][0] is trunk_hidden
         torch.testing.assert_close(spec.t1_hidden[:2], expected_hidden)
         torch.testing.assert_close(spec.t1_tokens[:2], expected_tokens)
@@ -254,7 +255,7 @@ def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
         spec.model.compute_t1_logits.assert_not_called()
 
 
-def test_residual_draft_reads_live_page_tables_eagerly(monkeypatch):
+def test_enforce_eager_disables_both_graphs(monkeypatch):
     calls: list[CUDAGraphMode] = []
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator.init_cudagraph_manager",
@@ -262,7 +263,9 @@ def test_residual_draft_reads_live_page_tables_eagerly(monkeypatch):
     )
     speculator = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
 
+    speculator.speculative_config = SimpleNamespace(enforce_eager=True)
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert speculator.t1_graph is None
     assert calls == [CUDAGraphMode.NONE]
 
 

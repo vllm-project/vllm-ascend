@@ -23,6 +23,7 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -45,11 +46,15 @@ _FIA_PAGE_SIZE = 128
 def _fia_window_inputs(anchors, tables, lengths, slots, window, page_size, pitch, slot_mapping):
     """Trim whole pages and mask the partial first page equally for every query."""
     batch = anchors.shape[0]
-    # Ascend parallel drafting already materializes the post-rejection
-    # seq_lens_list. Slice the common single-request case without device indexing.
-    kv_lengths = [end - max(0, end - slots - window) // page_size * page_size for end in lengths]
+    # FIA binds its host length list at capture. In a graph, allow one
+    # partial leading page and compute both live boundaries on device.
+    if lengths is None:
+        capacity = min(window + slots + page_size - 1, tables.shape[1] * page_size)
+        kv_lengths = [capacity] * batch
+    else:
+        kv_lengths = [end - max(0, end - slots - window) // page_size * page_size for end in lengths]
     width = (max(kv_lengths) + page_size - 1) // page_size
-    if batch == 1:
+    if batch == 1 and lengths is not None:
         start = max(0, lengths[0] - slots - window)
         first = start // page_size
         pages = tables[:1, first : first + width]
@@ -66,9 +71,14 @@ def _fia_window_inputs(anchors, tables, lengths, slots, window, page_size, pitch
     # Page 0 is a sentinel and may contain NaNs. Redirect masked holes to
     # a real page in this row before FIA reads K/V, even when the mask is set.
     null = pages <= 0
+    if lengths is None:
+        # Past the live block, table entries may belong to a prior request.
+        null |= columns * page_size >= anchors[:, None] + slots
     pages = torch.where(null, live_page, pages)
     lanes = torch.arange(width * page_size, device=anchors.device)
     masked = lanes[None, :] < left_skip
+    if lengths is None:
+        masked |= lanes[None, :] + first * page_size >= anchors[:, None] + slots
     masked |= null.unsqueeze(-1).expand(-1, -1, page_size).reshape(batch, -1)
     mask = masked[:, None, None, :].expand(-1, 1, slots, -1).contiguous()
     mapping = slot_mapping[: batch * slots]
@@ -91,25 +101,40 @@ def _physical_pages(cache: torch.Tensor, pitch: int) -> torch.Tensor:
 
 
 def _paged_anchor_attention(
-    query, key, value, anchors, key_pages, value_pages, metadata, window, max_model_len, head_first, plans
+    query,
+    key,
+    value,
+    anchors,
+    key_pages,
+    value_pages,
+    metadata,
+    window,
+    max_model_len,
+    head_first,
+    plans,
+    *,
+    graph_mode=False,
 ):
     """Run non-causal FIA on the same anchor-relative prefix for all live slots."""
     batch, slots, heads, dim = query.shape
     page_size = key_pages.shape[2 if head_first else 1]
-    lengths = getattr(metadata, "seq_lens_list", None)
+    lengths = None if graph_mode else getattr(metadata, "seq_lens_list", None)
     mapping = getattr(metadata, "slot_mapping", None)
     # The runner clips positions and drops writes at the model limit. The
     # dense path keeps all live K/V visible even for such a partial block.
-    if (
+    if not graph_mode and (
         not lengths
         or len(lengths) != batch
         or min(lengths) < slots
         or max(lengths) >= max_model_len
-        or mapping is None
+        or max(lengths) > metadata.block_tables.shape[1] * page_size
+    ):
+        return None
+    if (
+        mapping is None
         or mapping.numel() < batch * slots
         or page_size != _FIA_PAGE_SIZE
         or key_pages.shape[0] == 0
-        or max(lengths) > metadata.block_tables.shape[1] * page_size
         or key_pages.stride() != value_pages.stride()
         or not key_pages[0].is_contiguous()
     ):
@@ -118,6 +143,11 @@ def _paged_anchor_attention(
     if remainder or pitch < 1:
         return None
     tables = metadata.block_tables
+    if graph_mode:
+        # FIA validates the maximum block count across the captured batch.
+        width = min(tables.shape[1], (window + slots + 2 * (page_size - 1)) // page_size)
+        if batch * width > (key_pages.shape[0] - 1) * pitch + 1:
+            return None
     plan_key = (id(metadata), window, page_size, pitch)
     if plan_key not in plans:
         plans[plan_key] = _fia_window_inputs(anchors, tables, lengths, slots, window, page_size, pitch, mapping)
@@ -216,6 +246,7 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
                 self.max_model_len,
                 head_first,
                 plans,
+                graph_mode=context.cudagraph_runtime_mode == CUDAGraphMode.FULL,
             )
             if output is not None:
                 logger.info_once("DMTP2 anchor attention is using paged FIA.")
