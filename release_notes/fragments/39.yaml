@@ -1,0 +1,12 @@
+pr: 39
+entries:
+  - category: config
+    text: >-
+      HY4 Flash eager Prefill uses the standard vLLM sampler by default. Enable
+      `enable_eager_prefill_greedy_sampling` in `--additional-config` to opt in
+      to the HY4 greedy sampling fast path on supported producer requests.
+  - category: config
+    text: >-
+      HY4 Flash Prefill producers with `enable_sparse_prefill_catlass` enabled
+      now check for `ascend-catlass==2.3.0` at startup. Install the package in
+      the producer environment before enabling this option.
