@@ -169,8 +169,9 @@ def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     impl.dtype = torch.int8
     layer = _make_owner(impl, AscendMLABackend)
     spec = _get_owner_spec(monkeypatch, layer)
-    assert spec.head_size == (640 if quantized else 576)
+    assert spec.head_size == 576
     assert spec.dtype == (torch.int8 if quantized else torch.bfloat16)
+    assert spec.state_content_bytes == (640 if quantized else None)
     assert spec.page_size_bytes == 128 * (640 if quantized else 1152)
     if quantized:
         assert spec.cache_dtype_str is None
@@ -198,6 +199,9 @@ def test_quantized_draft_spec_uses_its_own_rope_dtype(monkeypatch):
 
     assert spec.dtype == torch.float8_e4m3fn
     assert spec.rope_dtype == torch.float16
+    assert spec.head_size == 576
+    assert spec.state_content_bytes == 640
+    assert spec.page_size_bytes == 128 * 640
 
 
 def test_quant_flashmla_keeps_one_storage_dtype(monkeypatch):
@@ -253,7 +257,8 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
     spec = AscendMLAAttentionSpec(
         block_size=128 * kernel_blocks_per_manager,
         num_kv_heads=1,
-        head_size=row_bytes,
+        head_size=576,
+        state_content_bytes=None if fused else row_bytes,
         dtype=cache_dtype,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
@@ -289,8 +294,16 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
     assert tuple(view.dtype for view in views) == dtypes
     if not fused:
         assert views[1].data_ptr() - views[0].data_ptr() == 128 * 512
+        # The last RoPE of page zero ends where the next page's NoPE starts.
+        boundary = spec.page_size_bytes
+        views[1][kernel_blocks_per_manager - 1, -1].view(torch.uint8).fill_(1)
+        views[0][kernel_blocks_per_manager, 0].view(torch.uint8).fill_(2)
+        assert raw[boundary - 128 : boundary].eq(1).all()
+        assert raw[boundary : boundary + 512].eq(2).all()
+        raw[boundary] = 3
+        assert views[0][kernel_blocks_per_manager, 0].view(torch.uint8).flatten()[0].item() == 3
         with pytest.raises(ValueError, match="smaller than its cache components"):
-            backend.get_runtime_shapes_and_dtypes(replace(spec, head_size=576), 2, kernel_block_size=128)
+            backend.get_runtime_shapes_and_dtypes(replace(spec, state_content_bytes=576), 2, kernel_block_size=128)
     with pytest.raises(AssertionError, match="same Ascend KV cache layout"):
         AscendMLAAttentionSpec.merge([spec, replace(spec, rope_dtype=torch.float32)])
     if not fused:
@@ -301,7 +314,7 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
 
 def test_split_fia_rejects_unaligned_fa_quant_cache_row():
     with pytest.raises(ValueError, match="aligned to the NoPE dtype"):
-        AscendMLABackend.get_fa_quant_cache_head_size(512, 1, torch.bfloat16, torch.int8)
+        AscendMLABackend.get_fa_quant_cache_row_bytes(512, 1, torch.bfloat16, torch.int8)
 
 
 def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):

@@ -1,14 +1,13 @@
-from abc import abstractmethod
 from copy import copy
 from dataclasses import dataclass, fields, replace
-from typing import Any, ClassVar, NamedTuple, TypeVar, cast
+from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.compilation import backends
-from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import (
@@ -193,14 +192,6 @@ class AscendMLABackendBase(AttentionBackend):
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [128]
 
-    @staticmethod
-    @abstractmethod
-    def get_fa_quant_cache_head_size(
-        kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
-    ) -> int:
-        """Return the page capacity in cache-dtype elements."""
-        raise NotImplementedError
-
 
 class AscendMLABackend(AscendMLABackendBase):
     """Default dense MLA backend using FIA. Keeps the original class path and ASCEND_MLA backend name."""
@@ -210,15 +201,14 @@ class AscendMLABackend(AscendMLABackendBase):
         return "ASCEND_MLA"
 
     @staticmethod
-    def get_fa_quant_cache_head_size(
+    def get_fa_quant_cache_row_bytes(
         kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
     ) -> int:
         cache_dtype_bytes = get_dtype_size(cache_dtype)
         row_bytes = kv_lora_rank * cache_dtype_bytes + qk_rope_head_dim * get_dtype_size(model_dtype)
-        head_size, remainder = divmod(row_bytes, cache_dtype_bytes)
-        if remainder:
+        if row_bytes % cache_dtype_bytes:
             raise ValueError("Split FIA cache row must be aligned to the NoPE dtype.")
-        return head_size
+        return row_bytes
 
     @staticmethod
     def get_builder_cls():
@@ -243,13 +233,6 @@ class AscendFlashMLABackend(AscendMLABackendBase):
     @staticmethod
     def get_name() -> str:
         return "ASCEND_FLASHMLA"
-
-    @staticmethod
-    def get_fa_quant_cache_head_size(
-        kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
-    ) -> int:
-        # NoPE and RoPE share the cache dtype in a fused row.
-        return kv_lora_rank + qk_rope_head_dim
 
     @staticmethod
     def get_builder_cls():
@@ -396,9 +379,8 @@ class AscendMLAAttention(MLAAttention):
         speculative_config = getattr(vllm_config, "speculative_config", None)
         draft_config = getattr(speculative_config, "draft_model_config", None)
         is_draft = is_draft or self.is_draft_layer
-        owner_config = draft_config if is_draft and draft_config is not None else vllm_config.model_config
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
-            spec, owner_config
+            spec
         )
         if (
             is_draft
@@ -425,6 +407,9 @@ class AscendMLAAttention(MLAAttention):
             if (is_draft or self.is_draft_layer) and draft_config is not None:
                 model_config = draft_config
             rope_dtype = model_config.dtype
+            values["state_content_bytes"] = self.attn_backend.get_fa_quant_cache_row_bytes(
+                self.kv_lora_rank, self.qk_rope_head_dim, dtype, rope_dtype
+            )
 
         # Preserve upstream metadata and apply all owner fields together.
         # Reuse the physical packing selected by the execution implementation.
@@ -455,9 +440,7 @@ class AscendMLAAttention(MLAAttention):
         )
         return AscendMLAAttentionSpec(**values)
 
-    def _get_kv_cache_format(
-        self, spec: MLAAttentionSpec, owner_config: ModelConfig
-    ) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:
+    def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:
         """Resolve cache dimensions, dtype and SFA flags from the execution format."""
         # Keep TurboQuant's existing precedence when both SFA switches are set.
         use_sfa_turboquant = getattr(self.impl, "enable_sparse_sfa_turboquant", False)
@@ -483,10 +466,7 @@ class AscendMLAAttention(MLAAttention):
             # FA quantization is selected per layer. The backend class hook
             # must not reselect it from global configuration.
             dtype = self.impl.dtype
-            backend = cast(type[AscendMLABackendBase], self.attn_backend)
-            head_size = backend.get_fa_quant_cache_head_size(
-                self.kv_lora_rank, self.qk_rope_head_dim, dtype, owner_config.dtype
-            )
+            head_size = self.kv_lora_rank + self.qk_rope_head_dim
             cache_dtype_str = None
         elif use_sfa_hif8:
             dtype = torch.uint8
