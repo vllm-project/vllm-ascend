@@ -248,8 +248,8 @@ class AscendFlashMLABackend(AscendMLABackendBase):
     def get_fa_quant_cache_head_size(
         kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
     ) -> int:
-        # Keep the existing page reservation for the fused reader.
-        return kv_lora_rank + 2 * qk_rope_head_dim
+        # NoPE and RoPE share the cache dtype in a fused row.
+        return kv_lora_rank + qk_rope_head_dim
 
     @staticmethod
     def get_builder_cls():
