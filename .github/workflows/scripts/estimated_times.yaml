@@ -29,6 +29,7 @@ estimated_times:
   tests/e2e/pull_request/four_card/test_kvpp_pd.py: 170
   tests/e2e/pull_request/two_card/test_kvpp.py: 300
   tests/e2e/pull_request/two_card/test_qwen3_8_27b_dense_sp.py: 530
+  tests/e2e/pull_request/two_card/test_qwen3_8_27b_fia.py: 420
   tests/e2e/pull_request/one_card/_310p/test_classification_310p.py: 60
   tests/e2e/pull_request/one_card/_310p/test_dense_model_310p.py: 340
   tests/e2e/pull_request/one_card/_310p/test_qwen35_dense_model_310p.py: 780
@@ -121,7 +122,9 @@ estimated_times:
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.py: 360
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dspark.py: 510
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_mtp.py: 1050
+  tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_dspark.py: 520
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_dspine.py: 450
+  tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_mtp.py: 600
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_lilicorr.py: 500
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8b_dspark_batch_sharded.py: 240
   tests/e2e/pull_request/two_card/model_runner_v2/test_spec_decode_data_parallel.py: 350
