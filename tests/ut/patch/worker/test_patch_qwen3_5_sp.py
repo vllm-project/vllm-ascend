@@ -483,7 +483,6 @@ class TestDenseSpFusedColumnOp:
         # The op constructors and the moved runtime impls both resolve the
         # TP group from sequence_parallel.
         monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(2))
-        monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(2))
         monkeypatch.setattr(sequence_parallel, "DeviceOperator", _FakeDeviceOperator)
         monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
         # Tests use 3-6 row tensors; the shard threshold (x.shape[0] * world_size)
