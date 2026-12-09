@@ -762,6 +762,81 @@ def test_gating_kernel_applies_routed_scaling_factor():
     torch.testing.assert_close(weights, ref_weights * 2.5, rtol=0, atol=1e-6)
 
 
+def test_fused_and_nonfused_scale_paths_agree_on_device_with_padded_rows():
+    """A/B the two scale paths on device for one MoE layer.
+
+    ``_sync_router_routed_scaling_factor`` is the only thing that changes when
+    shared fusion toggles: the fused step hands ``base x runner`` to the
+    gating kernel and zeroes the comm fold, the non-fused step keeps ``base``
+    in the router and the runner applies ``runner`` once to the routed output.
+    The two paths must agree row by row, including the rows a decode batch is
+    padded with, and the shared-expert term must stay unscaled.
+    """
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU to run the gating kernel")
+
+    torch.manual_seed(0)
+    # A decode batch padded up to a graph bucket: 24 real rows + 8 padding
+    # rows. Hidden size 128 with 8 groups and top-4 groups keeps the grouped
+    # router on the fused kernel path for top_k=4.
+    num_rows, pad_rows = 32, 8
+    num_experts, top_k, hidden_dim = 128, 4, 128
+    base, runner_factor = 2.0, 2.5
+
+    router = AscendFusedTopKRouter(
+        top_k=top_k,
+        global_num_experts=num_experts,
+        num_expert_group=8,
+        topk_group=4,
+        scoring_func="softmax",
+        routed_scaling_factor=base,
+        e_score_correction_bias=torch.randn(num_experts, dtype=torch.float32, device="npu"),
+    )
+    hidden_states = torch.zeros((num_rows, hidden_dim), dtype=torch.float32, device="npu")
+    router_logits = torch.randn((num_rows, num_experts), dtype=torch.float32, device="npu")
+    expert_out = torch.randn((num_rows, top_k), dtype=torch.float32, device="npu")
+    shared_out = torch.randn((num_rows, 1), dtype=torch.float32, device="npu")
+
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.router = router
+    runner.routed_scaling_factor = runner_factor
+    runner._router_routed_scaling_factor = base
+    runner.routed_experts = SimpleNamespace(ascend_megamoe_fold_scale=None)
+    # Any mode other than vLLM's FP16-guard mode scales the routed output,
+    # which is the branch the runner default takes for non-FP16 outputs.
+    runner.routed_scale_mode = None
+
+    def route():
+        weights, ids = router._compute_native_routing(hidden_states, router_logits, None)
+        return (weights * expert_out).sum(dim=-1, keepdim=True), weights, ids
+
+    # Fused step: the gating kernel carries base x runner and MegaMoe adds the
+    # shared expert inside the operator, so nothing scales the output after it.
+    runner._sync_router_routed_scaling_factor(megamoe_shared_fused=True)
+    assert runner.routed_experts.ascend_megamoe_fold_scale == 1.0
+    fused_routed, fused_weights, fused_ids = route()
+    fused_out = fused_routed + shared_out
+
+    # Non-fused step: the router carries base and the runner applies runner
+    # once to the routed output.
+    runner._sync_router_routed_scaling_factor(megamoe_shared_fused=False)
+    nonfused_routed, nonfused_weights, nonfused_ids = route()
+    scaled_shared, scaled_routed = runner._maybe_apply_routed_scale_to_output(shared_out.clone(), nonfused_routed)
+    nonfused_out = scaled_shared + scaled_routed
+
+    # Same routing decision, and the fused weights carry the factor exactly
+    # once (a second application would show up as another x2.5 here).
+    assert torch.equal(fused_ids, nonfused_ids)
+    torch.testing.assert_close(fused_weights, nonfused_weights * runner_factor, rtol=0, atol=1e-5)
+    # Real rows and graph-padded rows alike produce the same layer output.
+    assert fused_routed[num_rows - pad_rows :].abs().sum() > 0
+    torch.testing.assert_close(fused_out, nonfused_out, rtol=0, atol=1e-5)
+    # The output-side scaling only ever touches the routed branch.
+    torch.testing.assert_close(scaled_shared, shared_out, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ("is_sequence_parallel", "output_is_reduced", "should_reduce"),
     [
