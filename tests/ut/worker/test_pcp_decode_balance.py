@@ -144,6 +144,31 @@ class TestDecodeBalance(TestCase):
         self.assertIsNone(manager._decode_partition_plan)
         self.assertEqual(manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np), 2)
 
+    def test_short_prefill_is_preserved_with_a_decode_plan(self):
+        for contexts, owners in (
+            ([100, 80, 80, 60], [-1, 0, 1, 1, 0]),
+            ([80, 80, 80, 80], [-1, 0, 1, 0, 1]),
+        ):
+            with self.subTest(owners=owners):
+                manager = make_manager()
+                batch = prepare(manager, [0, *contexts], [1, 4, 4, 4, 4], [True, False, False, False, False])
+                plan = manager._decode_partition_plan
+                assert plan is not None
+                np.testing.assert_array_equal(plan.owner_ranks, owners)
+                with patch.object(manager, "_decode_owner_ranks", plan.owner_ranks):
+                    prefill_chunks = [
+                        [
+                            (offset, length)
+                            for req_idx, offset, length in manager._iter_rank_chunks(
+                                rank, batch.num_scheduled_tokens, batch.is_prefilling_np
+                            )
+                            if req_idx == 0
+                        ]
+                        for rank in range(manager.pcp_world_size)
+                    ]
+                self.assertEqual(prefill_chunks, [[(0, 1)], []])
+                self.assertEqual((plan.max_num_tokens, plan.max_num_local_rows), (9, 3))
+
     def test_changed_phase_mask_invalidates_the_snapshot(self):
         manager = make_manager()
         batch = prepare(manager, [1000, 1, 1000, 1])
@@ -275,11 +300,20 @@ class TestBalanceConfig(TestCase):
         self.assertEqual(cfg.pcp_decode_balance_policy, "round_robin")
         self.assertEqual(cfg.pcp_decode_balance_flatten_guard_tau, 0.10)
 
+    def test_tau_accepts_integer_zero(self):
+        cfg = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False), pcp_decode_balance_flatten_guard_tau=0
+        )
+        self.assertIs(type(cfg.pcp_decode_balance_flatten_guard_tau), float)
+        self.assertEqual(cfg.pcp_decode_balance_flatten_guard_tau, 0.0)
+
     def test_invalid_policy_and_tau(self):
         for key, value in (
             ("pcp_decode_balance_policy", "balanced"),
             ("pcp_decode_balance_flatten_guard_tau", -0.1),
             ("pcp_decode_balance_flatten_guard_tau", float("inf")),
+            ("pcp_decode_balance_flatten_guard_tau", True),
+            ("pcp_decode_balance_flatten_guard_tau", "0.0"),
         ):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                 AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **{key: value})
