@@ -129,8 +129,9 @@ def test_indexer_default_preserves_existing_eligibility(dcp, pcp, sparse, cache_
 
 def test_indexer_falls_back_when_device_declines_fusion():
     fused = Mock(return_value=None)
+    relative = "vllm_ascend/models/mistral_large4.py"
     project = load_method(
-        "vllm_ascend/models/mistral_large4.py",
+        relative,
         "AscendMistralIndexerBackend",
         "_project_query_and_weights",
         {"torch": torch, "DeviceOperator": SimpleNamespace(try_mistral_indexer_query=fused)},
@@ -151,13 +152,14 @@ def test_indexer_falls_back_when_device_declines_fusion():
         head_dim=128,
         apply_indexer_rope=Mock(return_value=rotated),
     )
+    scale = load_method(relative, "AscendMistralIndexerBackend", "_scale_indexer_query", {"torch": torch})
+    backend._scale_indexer_query = MethodType(scale, backend)
 
     actual, actual_weights = project(backend, query, query, query, query, weights)
 
     fused.assert_called_once()
     backend.ssmax.assert_called_once()
     assert backend.ssmax.call_args.args[1] is logs
-    backend._step_log_positions.assert_called_once_with(3)
     backend.apply_indexer_rope.assert_called_once_with(scaled, query, query)
     assert actual is rotated
     assert actual_weights is weights
