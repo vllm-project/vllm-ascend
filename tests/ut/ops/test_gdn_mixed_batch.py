@@ -9,12 +9,12 @@ from torch import nn
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
-from vllm_ascend.ops.gdn import (
+from vllm_ascend.attention.gdn import (
     AscendGatedDeltaNetAttention,
     _pack_conv_weights,
     initialize_packed_conv_weight,
 )
-from vllm_ascend.ops.gdn_attn_builder import (
+from vllm_ascend.attention.gdn_attn_builder import (
     GDNCausalConv1dMetadata,
     GDNDecodeMetadata,
     GDNPrefillMetadata,
@@ -174,41 +174,41 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
     with (
         override_forward_context(forward_context),
         patch(
-            "vllm_ascend.ops.gdn.get_pcp_group",
+            "vllm_ascend.attention.gdn.get_pcp_group",
             return_value=SimpleNamespace(world_size=1),
         ),
         patch(
-            "vllm_ascend.ops.gdn.get_current_hardware_profile",
+            "vllm_ascend.attention.gdn.get_current_hardware_profile",
             return_value=SimpleNamespace(supports=lambda _: False),
         ),
         patch(
-            "vllm_ascend.ops.gdn.DeviceOperator.fused_gdn_gating",
+            "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
             return_value=gating,
         ),
-        patch("vllm_ascend.ops.gdn.l2norm_fwd", side_effect=lambda x: x),
+        patch("vllm_ascend.attention.gdn.l2norm_fwd", side_effect=lambda x: x),
         patch.object(AscendGatedDeltaNetAttention, "_probe_fused_chunk", return_value=True),
         patch.object(AscendGatedDeltaNetAttention, "_chunk_gated_delta_rule_fused") as fused_chunk_mock,
-        patch("vllm_ascend.ops.gdn.clear_ssm_states"),
+        patch("vllm_ascend.attention.gdn.clear_ssm_states"),
         patch(
-            "vllm_ascend.ops.gdn.gather_ssm_states",
+            "vllm_ascend.attention.gdn.gather_ssm_states",
             side_effect=lambda state, indices, has_initial_state, **kwargs: state.index_select(
                 0, indices.to(torch.long)
             ),
         ),
         patch(
-            "vllm_ascend.ops.gdn.chunk_gated_delta_rule",
+            "vllm_ascend.attention.gdn.chunk_gated_delta_rule",
             side_effect=chunk_gated_delta_rule,
         ) as chunk_mock,
-        patch("vllm_ascend.ops.gdn.maybe_save_kv_layer_to_connector"),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
         patch(
-            "vllm_ascend.ops.gdn.causal_conv1d_fn",
+            "vllm_ascend.attention.gdn.causal_conv1d_fn",
             side_effect=lambda x, *a, **k: causal_conv1d(x, *a, **k),
         ) as prefill_conv,
         patch(
-            "vllm_ascend.ops.gdn.causal_conv1d_update",
+            "vllm_ascend.attention.gdn.causal_conv1d_update",
             side_effect=lambda x, *a, **k: causal_conv1d(x, *a, **k),
         ) as decode_conv,
-        patch("vllm_ascend.ops.gdn.recurrent_gated_delta_rule", side_effect=recurrent_gated_delta_rule),
+        patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=recurrent_gated_delta_rule),
     ):
         AscendGatedDeltaNetAttention._forward_core(
             layer,
@@ -343,19 +343,19 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive):
     with (
         override_forward_context(context),
         patch("torch.cat", side_effect=AssertionError("unexpected decode cat")),
-        patch("vllm_ascend.ops.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
+        patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
         patch(
-            "vllm_ascend.ops.gdn.DeviceOperator.fused_gdn_gating",
+            "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
             return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)),
         ),
-        patch("vllm_ascend.ops.gdn.l2norm_fwd", side_effect=lambda x: x),
-        patch("vllm_ascend.ops.gdn.causal_conv1d_update", side_effect=lambda x, *a, **k: x.clone()) as conv,
+        patch("vllm_ascend.attention.gdn.l2norm_fwd", side_effect=lambda x: x),
+        patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=lambda x, *a, **k: x.clone()) as conv,
         patch(
-            "vllm_ascend.ops.gdn.causal_conv1d_update_varlen", side_effect=lambda x, *a, **k: x.clone()
+            "vllm_ascend.attention.gdn.causal_conv1d_update_varlen", side_effect=lambda x, *a, **k: x.clone()
         ) as varlen_conv,
-        patch("vllm_ascend.ops.gdn.recurrent_gated_delta_rule", side_effect=recurrent),
-        patch("vllm_ascend.ops.gdn.fused_recurrent_gated_delta_rule", side_effect=upstream_recurrent),
-        patch("vllm_ascend.ops.gdn.maybe_save_kv_layer_to_connector"),
+        patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=recurrent),
+        patch("vllm_ascend.attention.gdn.fused_recurrent_gated_delta_rule", side_effect=upstream_recurrent),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
     ):
         AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(4, 1), torch.zeros(4, 1), output)
     torch.testing.assert_close(output, packed[:, 4:].reshape(4, 1, 2))
@@ -412,28 +412,28 @@ def test_prefill_conv_layout_for_pure_and_mixed_batches(mixed, head_dim):
     output = torch.empty(3, 1, head_dim)
     with (
         override_forward_context(context),
-        patch("vllm_ascend.ops.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
-        patch("vllm_ascend.ops.gdn._get_fla_gdn_prefill_op", return_value=None),
+        patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
+        patch("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=None),
         patch(
-            "vllm_ascend.ops.gdn.DeviceOperator.fused_gdn_gating",
+            "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
             return_value=(torch.zeros(1, 3, 1), torch.ones(1, 3, 1)),
         ),
-        patch("vllm_ascend.ops.gdn.causal_conv1d_fn", side_effect=conv) as conv_mock,
+        patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=conv) as conv_mock,
         patch(
-            "vllm_ascend.ops.gdn.causal_conv1d_update",
+            "vllm_ascend.attention.gdn.causal_conv1d_update",
             side_effect=lambda x, *args, **kwargs: x.clone(),
         ) as update_mock,
-        patch("vllm_ascend.ops.gdn.l2norm_fwd", side_effect=lambda x: x),
-        patch("vllm_ascend.ops.gdn.clear_ssm_states"),
+        patch("vllm_ascend.attention.gdn.l2norm_fwd", side_effect=lambda x: x),
+        patch("vllm_ascend.attention.gdn.clear_ssm_states"),
         patch(
-            "vllm_ascend.ops.gdn.chunk_gated_delta_rule",
+            "vllm_ascend.attention.gdn.chunk_gated_delta_rule",
             side_effect=lambda **kw: (kw["v"].clone(), kw["initial_state"]),
         ),
         patch(
-            "vllm_ascend.ops.gdn.recurrent_gated_delta_rule",
+            "vllm_ascend.attention.gdn.recurrent_gated_delta_rule",
             side_effect=lambda q, k, v, *args, **kw: v.clone(),
         ),
-        patch("vllm_ascend.ops.gdn.maybe_save_kv_layer_to_connector"),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
     ):
         AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(3, 1), torch.zeros(3, 1), output)
     conv_mock.assert_called_once()
@@ -491,25 +491,25 @@ def test_prefill_gathers_only_selected_rows_from_padded_state(padded_state) -> N
 
     with (
         override_forward_context(context),
-        patch("vllm_ascend.ops.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
-        patch("vllm_ascend.ops.gdn._get_fla_gdn_prefill_op", return_value=None),
+        patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
+        patch("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=None),
         patch(
-            "vllm_ascend.ops.gdn.DeviceOperator.fused_gdn_gating",
+            "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
             return_value=(torch.zeros(1, 3, 1), torch.ones(1, 3, 1)),
         ),
-        patch("vllm_ascend.ops.gdn.causal_conv1d_fn", side_effect=conv),
-        patch("vllm_ascend.ops.gdn.l2norm_fwd", side_effect=lambda x: x),
-        patch("vllm_ascend.ops.gdn.clear_ssm_states") as clear_mock,
-        patch("vllm_ascend.ops.gdn.gather_ssm_states", side_effect=gather_state) as gather_mock,
-        patch("vllm_ascend.ops.gdn.scatter_ssm_states_", side_effect=scatter_state) as scatter_mock,
+        patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=conv),
+        patch("vllm_ascend.attention.gdn.l2norm_fwd", side_effect=lambda x: x),
+        patch("vllm_ascend.attention.gdn.clear_ssm_states") as clear_mock,
+        patch("vllm_ascend.attention.gdn.gather_ssm_states", side_effect=gather_state) as gather_mock,
+        patch("vllm_ascend.attention.gdn.scatter_ssm_states_", side_effect=scatter_state) as scatter_mock,
         patch(
-            "vllm_ascend.ops.gdn.chunk_gated_delta_rule",
+            "vllm_ascend.attention.gdn.chunk_gated_delta_rule",
             side_effect=lambda **kw: (
                 kw["v"].clone(),
                 torch.full_like(kw["initial_state"], 7.0),
             ),
         ),
-        patch("vllm_ascend.ops.gdn.maybe_save_kv_layer_to_connector"),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
     ):
         AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(3, 1), torch.zeros(3, 1), output)
 

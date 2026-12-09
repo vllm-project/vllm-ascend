@@ -47,8 +47,11 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
 )
-from vllm_ascend.attention.tree_spec import (
+from vllm_ascend.attention.tree_attention.common_tree import (
     align_up,
+    as_bsnd_fia_mask,
+    configure_tree_mask,
+    tree_attention_mask,
     tree_decode_threshold,
     tree_spec_enabled,
     tree_verify_shape,
@@ -286,7 +289,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         self.chunked_prefill_enabled = scheduler_config.enable_chunked_prefill
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
         if self.tree_spec_enabled:
-            self.attn_mask_builder.configure_tree_mask(
+            configure_tree_mask(
                 max_num_decode=int(scheduler_config.max_num_seqs),
                 query_len=self.decode_threshold,
                 kv_len=align_up(int(self.model_config.max_model_len)),
@@ -354,7 +357,8 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         attn_state = common_attn_metadata.attn_state
 
         if self.tree_spec_enabled:
-            attn_mask = self.attn_mask_builder.get_attention_mask(
+            attn_mask = tree_attention_mask(
+                self.attn_mask_builder,
                 common_attn_metadata.causal,
                 self.model_config,
                 tree_visibility=common_attn_metadata.tree_visibility,
@@ -604,7 +608,7 @@ class TreeFIAParamProvider:
         }
         if metadata.attn_mask is not None:
             params["atten_mask"] = AscendAttentionBackendImpl._bsnd_tree_attn_mask(
-                metadata.attn_mask, self.num_decodes, self.query_len
+                self.num_decodes, self.query_len
             )
         if metadata.block_tables is not None:
             tables = metadata.block_tables
@@ -884,10 +888,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         return attn_mask
 
     @staticmethod
-    def _bsnd_tree_attn_mask(attn_mask: torch.Tensor | None, batch_size: int, q_len: int) -> torch.Tensor | None:
+    def _bsnd_tree_attn_mask(batch_size: int, q_len: int) -> torch.Tensor | None:
         """Use the capture-stable 3D view updated during attention preparation."""
-        device = attn_mask.device if attn_mask is not None else torch.device("cpu")
-        return AttentionMaskBuilder(device).as_bsnd_fia_mask(batch_size, q_len)
+        return as_bsnd_fia_mask(batch_size, q_len)
 
     @staticmethod
     def _tree_fia_bsnd_shape(num_tokens: int, num_decodes: int) -> tuple[int, int] | None:
@@ -961,7 +964,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         else:
             key = key.contiguous()
             value = value.contiguous()
-        attn_mask = self._bsnd_tree_attn_mask(attn_metadata.attn_mask, num_decodes, q_len)
+        attn_mask = self._bsnd_tree_attn_mask(num_decodes, q_len)
         softmax_lse = torch.empty(1, dtype=query.dtype, device=query.device)
         kwargs = {
             "query": fia_query,
@@ -1409,7 +1412,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         shape = self._tree_fia_bsnd_shape(num_tokens, num_decodes)
         if shape is not None:
             num_decodes, q_len = shape
-            mask = self._bsnd_tree_attn_mask(attn_mask, num_decodes, q_len)
+            mask = self._bsnd_tree_attn_mask(num_decodes, q_len)
             return run(query.view(num_decodes, q_len, self.num_heads, self.head_size), bt, mask, kv_lens).flatten(0, 1)
 
         # TND's compressed causal mask cannot represent a truncated tree.

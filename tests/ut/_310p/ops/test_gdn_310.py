@@ -30,7 +30,7 @@ from vllm_ascend._310p.ops.gdn_attn_builder_310 import (
     AscendGDNAttentionBackend310,
     AscendGDNAttentionMetadataBuilder310,
 )
-from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 
 
 def test_ascend_gdn_attention_310_uses_310p_backend():

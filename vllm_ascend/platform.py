@@ -288,7 +288,7 @@ class NPUPlatform(Platform):
             and not attn_selector_config.use_pcp
             and _validate_draft_fa3_backend(attn_selector_config)
         ):
-            backend = "vllm_ascend.attention.tree_draft_attention.AscendTreeDraftFA3AttentionBackend"
+            backend = "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
 
         # Upstream rejects a dtype the selected backend cannot store from
         # get_valid_backends, which get_attn_backend_cls calls

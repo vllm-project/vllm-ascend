@@ -1014,7 +1014,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
             }
         )
     else:
-        from vllm_ascend.ops.gdn import AscendGatedDeltaNetAttention
+        from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
 
@@ -1110,7 +1110,7 @@ def enable_sp(vllm_config=None) -> bool:
     # Qwen3.5 patch (vllm_ascend.patch.worker.patch_qwen3_5). The lazy import
     # keeps this module free of the patch module's import-time monkey
     # patches. Mirror the STANDARD_WORKER_PATCHES gate from
-    # patch/worker/__init__.py: patch_qwen3_5 imports vllm_ascend.ops.gdn
+    # patch/worker/__init__.py: patch_qwen3_5 imports vllm_ascend.attention.gdn
     # (fla_npu) at module level, which 310P runners do not install, so
     # devices excluded from the standard worker patch bundle must not
     # import it from here either.
