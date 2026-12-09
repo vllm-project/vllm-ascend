@@ -147,7 +147,10 @@ def ensure_memcache_transfer(protocol: str, local_rank_size: int, *, optional: b
             )
         except subprocess.TimeoutExpired:
             last_failure = f"{protocol} did not finish in {MEMCACHE_TRANSFER_GATE_TIMEOUT_S}s"
-            print(f"[memcache_transfer_probe] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} timed out", flush=True)
+            print(
+                f"[memcache_transfer_probe] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} timed out",
+                flush=True,
+            )
         else:
             elapsed = time.monotonic() - started
             if completed.returncode == 0:
