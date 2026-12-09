@@ -21,11 +21,11 @@ You can check the [support status of vLLM V1 Engine][v1_user_guide]. Below is th
 | Beam search                   | 🔵 Experimental  | CI needed                                                                |
 | Guided Decoding               | 🟢 Functional    | [vllm-ascend#177][guided_decoding]                                       |
 | Tensor Parallel               | 🟢 Functional    | Make TP >4 work with graph mode.                                         |
-| Pipeline Parallel             | 🟢 Functional    | See [Pipeline Parallel][pipeline_parallel]. An end-to-end tutorial is planned. |
+| Pipeline Parallel             | 🟢 Functional    | See [Pipeline Parallel][pipeline_parallel].                              |
 | Expert Parallelism            | 🟢 Functional    | Supports asynchronous EPLB with the Ascend STAIR policy as the default; see [EPLB][eplb]. |
 | Data Parallel                 | 🟢 Functional    | Data Parallel support for Qwen3 MoE.                                     |
 | Prefill Decode Disaggregation | 🟢 Functional    | Functional, xPyD is supported.                                           |
-| Quantization                  | 🟢 Functional    | W8A8 available; working on more quantization method support (W4A8, etc.) |
+| Quantization                  | 🟢 Functional    | W8A8, W4A8, and W4A4/MXFP4 are available for validated model and hardware combinations. |
 | Graph Mode                    | 🟢 Functional    | Functional, see detailed note: [Graph Mode][graph_mode]                  |
 | Sleep Mode                    | 🟢 Functional    | Functional, see detailed note: [Sleep Mode][sleep_mode]                  |
 | Runtime Guard                 | 🔵 Experimental  | Detect / report / dump_kv; see [Runtime Guard][runtime_guard].           |
