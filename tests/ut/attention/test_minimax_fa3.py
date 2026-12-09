@@ -357,6 +357,7 @@ def fa3(monkeypatch):
         "get_current_vllm_config_or_none": lambda: None,
         "dist": torch.distributed,
         "get_tp_group": Mock(return_value=NS(world_size=1, device_group=None)),
+        "model_parallel_is_initialized": Mock(return_value=True),
         "_FA3_WARMUP_KEYS": set(),
         "flash_attn_with_kvcache": Mock(),
         "envs_vllm": NS(VLLM_KV_CACHE_LAYOUT="NHD"),
