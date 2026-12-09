@@ -606,7 +606,6 @@ class AscendPCPManager(PCPManager):
                 tail_len = tail_width + int(tail_index < extra)
             yield req_idx, tail_offset, tail_len
 
-
     @staticmethod
     def validate_config(
         vllm_config: VllmConfig,

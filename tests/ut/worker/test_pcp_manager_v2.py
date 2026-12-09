@@ -606,7 +606,9 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
     locals_by_rank = []
     for rank in range(2):
         config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY)
-        manager = _make_factory_pcp_manager(config, rank, batch_capacity=4 * query_len)
+        manager = _make_factory_pcp_manager(
+            config, rank, batch_capacity=4 * query_len, block_tables=_cpu_block_tables(capacity=4 * query_len)
+        )
         manager.global_input_buffers = buffers
         manager.decode_balance_policy = "load_balance"
         manager.prepare_decode_partition(
