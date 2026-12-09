@@ -42,7 +42,7 @@ def assert_truncated_message(raw: bytes, _content_type: str) -> None:
 
 
 def message_events(raw: bytes, content_type: str, stop_reason: str) -> list[dict]:
-    events = parse_sse(raw, content_type)
+    events = parse_sse(raw, content_type, require_event_name=True)
     types = [event["type"] for event in events]
     assert types[0] == "message_start" and types.count("message_start") == 1, types
     assert types[-1] == "message_stop" and types.count("message_stop") == 1, types
