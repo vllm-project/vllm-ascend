@@ -581,6 +581,17 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
 
+    def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
+        """Temporary mock until the native soft-pin API is generally available.
+
+        No eviction protection is provided; validation requires a non-full pool.
+        """
+        return [0] * len(keys)
+
+    def soft_pin_dec(self, keys: list[str]) -> list[int]:
+        """Match the mocked add without calling the native soft-pin API."""
+        return [0] * len(keys)
+
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
         assert self.store is not None
         return self.store.batch_add_lease(keys, lease_ttl_ms)
