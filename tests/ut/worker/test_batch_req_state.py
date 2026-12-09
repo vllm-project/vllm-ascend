@@ -7,7 +7,7 @@ from typing import NamedTuple
 import numpy as np
 import pytest
 
-from vllm_ascend.worker.v2.batch_utils import prepare_attention_batch_req_state, prepare_cp_batch_req_state
+from vllm_ascend.worker.v2.batch_req_state import prepare_attention_batch_req_state, prepare_cp_batch_req_state
 
 
 class BatchReqState(NamedTuple):

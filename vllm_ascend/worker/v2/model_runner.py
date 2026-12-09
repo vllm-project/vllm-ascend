@@ -148,7 +148,7 @@ if not vllm_version_is("0.34.0"):
     from vllm.distributed.pp_transport import NcclBroadcast
 
     from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
-from vllm_ascend.worker.v2.batch_utils import prepare_attention_batch_req_state, prepare_cp_batch_req_state
+from vllm_ascend.worker.v2.batch_req_state import prepare_attention_batch_req_state, prepare_cp_batch_req_state
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import (
     AscendInputBatch,

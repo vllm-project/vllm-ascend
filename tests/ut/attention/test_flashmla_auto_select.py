@@ -15,7 +15,7 @@ from vllm_ascend.attention import utils as flashmla
 from vllm_ascend.attention.flashmla import split_flashmla_requests
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.device.hardware_profile import HardwareCapability
-from vllm_ascend.worker.v2.batch_utils import prepare_attention_batch_req_state
+from vllm_ascend.worker.v2.batch_req_state import prepare_attention_batch_req_state
 
 
 def _selector_impl(**attrs):

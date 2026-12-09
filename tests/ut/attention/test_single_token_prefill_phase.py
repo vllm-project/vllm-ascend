@@ -16,7 +16,7 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
 )
-from vllm_ascend.worker.v2.batch_utils import prepare_attention_batch_req_state, prepare_cp_batch_req_state
+from vllm_ascend.worker.v2.batch_req_state import prepare_attention_batch_req_state, prepare_cp_batch_req_state
 
 
 def _batch(prompt_lens, computed, prompt_tokens, draft_tokens, override=None):
