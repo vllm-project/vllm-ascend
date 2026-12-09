@@ -743,6 +743,6 @@ implement this guide's Mooncake EC routing contract.
 
 - [Upstream ECMooncakeConnector documentation PR #59196](https://github.com/vllm-project/vllm/pull/59196)
 - [Upstream cross-Encoder cache guide](https://github.com/vllm-project/vllm/blob/main/docs/features/cross_encoder_cache.md)
-- [Ascend encoder-cache CPU offload](encoder_cache_cpu_offload.md) for shared CPU-memory caching with `ECCPUConnector`
+- [Ascend encoder-cache offload](encoder_cache_offload.md) for shared CPU-memory caching with `ECCPUConnector`
 - [Mooncake PD disaggregation on one node](../../tutorials/features/pd_disaggregation_mooncake_single_node.md)
 - [Mooncake PD disaggregation across nodes](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md)
