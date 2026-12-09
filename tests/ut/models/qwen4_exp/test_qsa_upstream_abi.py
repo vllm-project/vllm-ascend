@@ -654,19 +654,29 @@ def test_pcp_indexer_projects_padding_for_collective_but_selects_only_live_queri
     torch.testing.assert_close(selected, hidden[:num_local_tokens])
 
 
-def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch) -> None:
-    backing = torch.zeros(2, 2, 4, 2, 3)
+@pytest.mark.parametrize("is_hnd", [False, True])
+def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch, is_hnd: bool) -> None:
+    if is_hnd:
+        backing = torch.zeros(2, 2, 2, 4, 3)
+    else:
+        backing = torch.zeros(2, 2, 4, 2, 3)
     cache = backing[:, 0]
     slots = torch.tensor([5])
     rows = torch.arange(1, 7, dtype=cache.dtype).view(1, 2, 3)
 
-    def store(cache_view, slot_mapping, flat_rows):
-        cache_view[slot_mapping // 4, slot_mapping % 4, 0] = flat_rows
+    def store(cache_view, slot_mapping, flat_rows, *, is_hnd: bool = False):
+        if is_hnd:
+            cache_view[slot_mapping // 4, :, slot_mapping % 4] = flat_rows
+        else:
+            cache_view[slot_mapping // 4, slot_mapping % 4, :] = flat_rows
 
     monkeypatch.setattr(qsa, "qsa_store_cache_rows", store)
-    qsa._store_qsa_cache_rows(cache, slots, rows)
+    qsa._store_qsa_cache_rows(cache, slots, rows, is_hnd=is_hnd)
 
-    torch.testing.assert_close(cache[1, 1], rows[0])
+    if is_hnd:
+        torch.testing.assert_close(cache[1, :, 1], rows[0])
+    else:
+        torch.testing.assert_close(cache[1, 1, :], rows[0])
     assert not backing[:, 1].any()
 
 

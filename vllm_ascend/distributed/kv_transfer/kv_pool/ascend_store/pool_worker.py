@@ -17,7 +17,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
@@ -105,6 +104,8 @@ DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 class BaseKVPoolWorker(ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
+    shared_pool = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -117,6 +118,11 @@ class BaseKVPoolWorker(ABC):
         self.vllm_config = vllm_config
         self.use_recoverssm = getattr(vllm_config.cache_config, "use_kda_recoverssm", False) is True
         self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
+        if "store_tp_size" in extra_config:
+            if not model_config.use_mla and envs.VLLM_KV_CACHE_LAYOUT not in ("HND", "LBHNC"):
+                raise ValueError("Shared pool currently requires Ascend HND cache layout")
+            if self.use_kvpp:
+                raise ValueError("Shared pool KVPP buffer ownership is not implemented")
         self.kv_cache_config = kv_cache_config
         hf_text_config = getattr(model_config, "hf_text_config", None)
         hf_config = getattr(model_config, "hf_config", hf_text_config)
@@ -143,6 +149,11 @@ class BaseKVPoolWorker(ABC):
         self._transfer_threads_started = False
         self._kv_stats = AscendStoreKVConnectorStats()
         self._kv_stats_lock = threading.Lock()
+        self.shared_pool = None
+        if "store_tp_size" in extra_config:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+
+            self.shared_pool = SharedPoolTransfer(self)
 
     @abstractmethod
     def _start_kv_transfer_threads(self) -> None:
@@ -187,17 +198,6 @@ class BaseKVPoolWorker(ABC):
         self.pp_layer_offset = 0
         self.pp_layer_end = None
         self.total_layers = None
-        if self.pp_size > 1 and self.pcp_size > 1:
-            # vLLM 0.33.0 derives the PP stage without the PCP rank dimension.
-            # Fixed upstream: https://github.com/vllm-project/vllm/pull/65539
-            # TODO: Remove once vLLM 0.33.0 support is dropped and PP/PCP
-            # layer-range regression tests pass with the v0.34.0 baseline.
-            self.total_layers = model_config.get_total_num_hidden_layers()
-            start, end = get_pp_indices(self.total_layers, self.pp_rank, self.pp_size)
-            self.pp_layer_offset, self.pp_layer_end = start, end
-            self.num_layers = end - start
-            return
-
         try:
             start, end = model_config.get_layers_start_end_indices(parallel_config)
             self.total_layers = model_config.get_total_num_hidden_layers()
@@ -477,6 +477,8 @@ class BaseKVPoolWorker(ABC):
     def shutdown(self) -> None:
         if self._closed:
             return
+        if self.shared_pool is not None:
+            self.shared_pool.close()
         self._stop_transfer_threads()
         self.m_store.close()
         self._closed = True
@@ -795,6 +797,9 @@ class BaseKVPoolWorker(ABC):
         return layout.get_host_num_blocks(name) if layout is not None else None
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        if self.shared_pool is not None:
+            self.shared_pool.register(kv_caches)
+            return
         if self.use_recoverssm:
             kv_caches = self._recoverssm_store_caches(kv_caches)
         excluded_layer_names = None
@@ -1068,6 +1073,8 @@ class BaseKVPoolWorker(ABC):
         Join first so a put already on the send thread cannot land after
         ``remove_all`` and repopulate the pool with the previous weights.
         """
+        if self.shared_pool is not None:
+            raise RuntimeError("Shared pool reset requires a new cache_prefix; global deletion is not allowed")
         if self.kv_send_thread is not None:
             self.kv_send_thread.request_queue.join()
         self.m_store.remove_all()
@@ -1345,12 +1352,15 @@ class BaseKVPoolWorker(ABC):
         kv_cache_group_ids: list[int] | None = None,
         use_layerwise: bool = False,
         hbm_hit_tokens: int = 0,
+        draft_suffixes: list[int | str] | None = None,
     ) -> StoreLookupResult:
         """
         Checks the existence of KV cache of the tokens from the cache engine.
         :param tokens: the input tokens, with shape [seq_len]
         :return: Recoverable prefix length and per-group tail-key boundaries.
         """
+        if self.shared_pool is not None:
+            return StoreLookupResult(self.shared_pool.lookup(token_len, block_hashes, draft_suffixes or ()))
         try:
             hits: list[list[int]] = []
             max_hit_position = self.max_model_len
@@ -1499,6 +1509,10 @@ class BaseKVPoolWorker(ABC):
         return []
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        if self.shared_pool is not None:
+            events = self.shared_pool.completed_events
+            self.shared_pool.completed_events = {}
+            return AscendStoreKVConnectorWorkerMetadata(events) if events else None
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
             if ce := self.kv_send_thread.get_completed_events():
                 return AscendStoreKVConnectorWorkerMetadata(ce)
@@ -1596,6 +1610,9 @@ class KVPoolWorker(BaseKVPoolWorker):
         self._transfer_threads_started = True
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
+        if self.shared_pool is not None:
+            self.shared_pool.start_load(metadata)
+            return
         self.current_layer = 0
         logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
         if len(metadata.requests) == 0:

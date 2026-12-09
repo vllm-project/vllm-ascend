@@ -14,6 +14,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from cachetools import LRUCache
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
@@ -29,7 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullRecvingThread,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
-    SizedDict,
+    REMOTE_ENGINE_CACHE_MAX_SIZE,
     group_concurrent_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
@@ -1447,9 +1448,9 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
     thread = make_thread()
     thread.encoder = msgspec.msgpack.Encoder()
     thread.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
-    thread.remote_metadata = SizedDict()
-    thread.remote_tp_rank_groups = SizedDict()
-    thread.remote_layer_index_pairs = SizedDict()
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_tp_rank_groups = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_layer_index_pairs = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     expected = make_metadata_groups()
     socket = MagicMock()
     context = MagicMock()
@@ -1486,11 +1487,55 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
     assert thread.remote_layer_index_pairs["engine-p"] == {0: [(0, 0)]}
 
 
+@pytest.mark.parametrize("missing", [None, "remote_tp_rank_groups", "remote_layer_index_pairs"])
+def test_remote_metadata_lrus_refresh_and_recover_together(monkeypatch, missing):
+    thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    names = ("remote_metadata", "remote_tp_rank_groups", "remote_layer_index_pairs")
+    for name in names:
+        setattr(thread, name, LRUCache(maxsize=2))
+    thread.encoder = Mock()
+    thread.decoder = Mock()
+    thread._validate_remote_metadata = Mock()
+    thread._build_remote_transfer_layout = Mock(return_value=({0: {(0, 0): [[0]]}}, {0: [(0, 0)]}))
+    context = MagicMock()
+    monkeypatch.setattr(pull_worker, "zmq_ctx", Mock(return_value=context))
+    monkeypatch.setattr(pull_worker, "ensure_zmq_send", Mock())
+    recv = Mock(return_value=b"metadata")
+    monkeypatch.setattr(pull_worker, "ensure_zmq_recv", recv)
+
+    def get(engine_id):
+        thread.decoder.decode.return_value = SimpleNamespace(engine_id=engine_id)
+        return thread._get_remote_metadata(engine_id, "10.0.0.1", 6000)
+
+    first = get("a")
+    get("b")
+    assert get("a") is first
+    get("c")
+    for name in names:
+        assert set(getattr(thread, name)) == {"a", "c"}
+    assert recv.call_count == 3
+    if missing is not None:
+        del getattr(thread, missing)["a"]
+        refreshed = get("a")
+        assert refreshed is not first
+        assert recv.call_count == 4
+        for name in names:
+            assert "a" in getattr(thread, name)
+    else:
+        assert get("a") is first
+    # Revisit an evicted engine: rebuild all of its metadata and layout.
+    before = recv.call_count
+    get("b")
+    assert recv.call_count == before + 1
+    for name in names:
+        assert set(getattr(thread, name)) == {"a", "b"}
+
+
 def test_get_remote_metadata_rejects_empty_response(monkeypatch: pytest.MonkeyPatch) -> None:
     thread = make_thread()
     thread.encoder = msgspec.msgpack.Encoder()
     thread.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
-    thread.remote_metadata = SizedDict()
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     socket = MagicMock()
     context = MagicMock()
     context.__enter__.return_value = socket
@@ -1971,7 +2016,7 @@ def test_get_remote_metadata_propagates_network_error_without_caching(
     thread = make_thread()
     thread.encoder = msgspec.msgpack.Encoder()
     thread.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
-    thread.remote_metadata = SizedDict()
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     context = MagicMock()
     context.__enter__.return_value = MagicMock()
     monkeypatch.setattr(

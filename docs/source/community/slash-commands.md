@@ -465,19 +465,18 @@ The authoritative decision is made by the `ci-gate` job itself (`.github/workflo
 ### `/ai-review` family
 
 An allowlisted operator starts AI review by applying the `ai-review` label.
-The PR author or a listed operator can then request another round. See [AI Code Review](ai-review.md).
+Reapplying `ai-review` on a PR with an existing summary only resets the round
+quota without running AI. See [AI Code Review](ai-review.md).
 
 | Command | Effect |
 |---|---|
-| `/ai-review explanation` | Request one review of the latest code, using the supplied explanation and existing findings |
-| `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Waive the selected open findings for the reviewed commit, update their inline annotations and recalculate the result without calling the model (allowlisted operators only) |
-| `/ai-review-stop` | Stop review and remove the review labels; reapply `ai-review` to restart (allowlisted operators only) |
+| `/ai-review [focus note]` | Review the current PR and new thread replies. The preprocessor explains on the command what it scheduled or declined. |
+| `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Immediately waive matching open findings (reason required), resolve their threads and update the summary without running AI. |
+| `/ai-review-restart [focus note]` | Start a fresh review session from Round 1 with a new summary comment (allowlisted operators only). |
+| `/ai-review-clean` | Delete all AI review comments and threads on this PR (allowlisted operators only). |
 
-Use new top-level PR comments; inline replies do not trigger these commands.
-The bot appends feedback and the Actions link directly to your command
-comment. Rejections explain the reason there, including permissions and
-round limits. These messages do not count as review rounds. Review results
-update the bot's separate summary comment.
+Post commands as new PR comments. Reply to findings inside their review
+threads. Each command receives status updates on the original comment.
 
 ### /wait-feedback
 
@@ -522,7 +521,8 @@ use the general dispatcher flow:
 | `/nightly` | ✅ | ❌ |
 | `/ai-review` | ✅ | ❌ |
 | `/ai-review-waive` | ✅ | ❌ |
-| `/ai-review-stop` | ✅ | ❌ |
+| `/ai-review-restart` | ✅ | ❌ |
+| `/ai-review-clean` | ✅ | ❌ |
 | `/download` | ✅ | ❌ |
 | `/presmoke` | ✅ | ❌ |
 | `/weekly` | ✅ | ❌ |
@@ -548,7 +548,8 @@ use the general dispatcher flow:
 | `/ignore-owner` / `/ignore-owner-clear` | Users with write+ permission on the repository only (no PR-author exception) |
 | `/wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
 | `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-waive` | Allowlisted operators |
-| `/ai-review-stop` | Allowlisted operators |
+| `/ai-review-waive` | PR author or allowlisted operators, while `ai-review` is enabled |
+| `/ai-review-restart` | Allowlisted operators, while `ai-review` is enabled |
+| `/ai-review-clean` | Allowlisted operators |
 
 Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).
