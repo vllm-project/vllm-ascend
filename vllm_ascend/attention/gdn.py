@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+from dataclasses import replace
 from functools import lru_cache, wraps
 from inspect import signature
 
@@ -1087,6 +1088,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_checkpoint_prefill = (
                 getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
             )
+            hardware_profile = get_current_hardware_profile()
+            use_native_fla_prefill = (
+                query_non_spec.device.type == "npu"
+                and query_non_spec.dtype == torch.bfloat16
+                and ssm_state.dtype == torch.float32
+                and get_pcp_group().world_size == 1
+                and hardware_profile.supports(HardwareCapability.FLA_GDN_PREFILL)
+                and not hardware_profile.supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+                and _get_fla_gdn_prefill_op() is not None
+            )
+            if use_native_fla_prefill and checkpoint is None:
+                use_checkpoint_prefill = False
             supports_fused_prefill = (
                 query_non_spec.dtype == torch.bfloat16
                 and not use_checkpoint_prefill
@@ -1122,10 +1135,21 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
             elif fla_gdn_prefill_op is not None:
-                initial_state = gather_ssm_states(
-                    ssm_state,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
+                prefill_chunk = attn_metadata.non_spec_prefill_metadata.chunk
+                if use_native_fla_prefill and prefill_chunk.keep_meta is not None:
+                    # Compact the page mapping before gather and scatter.
+                    # An empty row does not update its cached state.
+                    keep = prefill_chunk.keep_meta
+                    prefill_state_indices = prefill_state_indices[keep]
+                    prefill_has_initial_state = prefill_has_initial_state[keep]
+                    prefill_chunk = replace(
+                        prefill_chunk, cu_seqlens_host=prefill_chunk.cu_seqlens_kern, keep_meta=None
+                    )
+                zero_initial = use_native_fla_prefill and getattr(attn_metadata, "fla_zero_initial_state", False)
+                initial_state = (
+                    None
+                    if zero_initial
+                    else gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 )
                 # The A5 chunk32 kernel applies sigmoid internally: pass raw b,
                 # while decode and other prefill routes keep the processed beta.
@@ -1146,7 +1170,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     beta=beta_fla,
                     initial_state=initial_state,
                     scale=key_non_spec.shape[-1] ** -0.5,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                    prebuilt_meta=prefill_chunk,
                     fused_fwd=fla_gdn_prefill_op,
                 )
                 scatter_ssm_states_(
