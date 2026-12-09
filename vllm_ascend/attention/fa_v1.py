@@ -4,7 +4,7 @@
 """Device-length CANN FlashAttn for A5 V2 drafts."""
 
 from dataclasses import dataclass, replace
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn.functional as F
@@ -145,7 +145,14 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
     @classmethod
-    def uses_contiguous_cache_components(cls, spec: AttentionSpec | None = None) -> bool:
+    def uses_contiguous_cache_components(
+        cls,
+        spec: AttentionSpec | None = None,
+        *,
+        layer: Any = None,
+        vllm_config: Any = None,
+    ) -> bool:
+        del spec, layer, vllm_config
         return True
 
     @classmethod

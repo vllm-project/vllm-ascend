@@ -854,7 +854,14 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
         return (KVCacheLayout.LBNHC,)
 
     @classmethod
-    def uses_contiguous_cache_components(cls, spec: AttentionSpec | None = None) -> bool:
+    def uses_contiguous_cache_components(
+        cls,
+        spec: AttentionSpec | None = None,
+        *,
+        layer: Any = None,
+        vllm_config: Any = None,
+    ) -> bool:
+        del layer, vllm_config
         return getattr(spec, "dtype", None) != torch.int8
 
     @classmethod

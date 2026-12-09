@@ -53,6 +53,7 @@ from vllm_ascend.attention.utils import (
     _select_seq_lens,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
+    requires_contiguous_pa_kv_cache,
     split_decodes_and_prefills,
     uses_pcp_sharded_layout,
     using_paged_attention,
@@ -86,14 +87,25 @@ class AscendAttentionBackend(AttentionBackend):
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     @classmethod
-    def uses_contiguous_cache_components(cls, spec: AttentionSpec | None = None) -> bool:
-        if cls is not AscendAttentionBackend or type(spec) is not FullAttentionSpec:
+    def uses_contiguous_cache_components(
+        cls,
+        spec: AttentionSpec | None = None,
+        *,
+        layer: Any = None,
+        vllm_config: VllmConfig | None = None,
+    ) -> bool:
+        if cls is not AscendAttentionBackend or type(spec) is not FullAttentionSpec or spec.head_size != spec.head_size_v:
             return False
-        vllm_config = get_current_vllm_config_or_none()
+        vllm_config = vllm_config or get_current_vllm_config_or_none()
+        if vllm_config is None or spec.page_size_bytes != spec.real_page_size_bytes:
+            return False
+        if getattr(getattr(vllm_config, "parallel_config", None), "decode_context_parallel_size", 1) > 1:
+            return True
+        if layer is not None and getattr(layer, "impl", None) is not None:
+            return requires_contiguous_pa_kv_cache(layer, vllm_config, spec)
         return (
-            vllm_config is not None
-            and getattr(getattr(vllm_config, "model_config", None), "runner_type", None) != "pooling"
-            and spec.page_size_bytes == spec.real_page_size_bytes
+            getattr(getattr(vllm_config, "model_config", None), "runner_type", None) != "pooling"
+            and hasattr(vllm_config, "speculative_config")
             and using_paged_attention(None, vllm_config, spec.head_size)
         )
 

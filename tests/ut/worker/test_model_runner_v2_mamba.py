@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -27,9 +28,9 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetada
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
     _align_hybrid_attention_page_sizes,
-    _allocate_kv_cache,
     _reshape_kv_cache_v2,
     get_kv_cache_spec,
+    unified_allocate_kv_cache,
 )
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states import init_asecnd_model_state
@@ -832,28 +833,22 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
     spec = _mamba_spec()
     kv_cache_config = _kv_cache_config(spec)
 
-    raw_caches = _allocate_kv_cache(
+    group = _group(spec)
+    group.backend = SimpleNamespace()
+    caches = unified_allocate_kv_cache(
         kv_cache_config,
+        torch.device("cpu"),
+        None,
+        [spec.block_size],
+        attn_groups=[group],
         shared_layers={},
-        device=torch.device("cpu"),
-    )
-    raw_cache = raw_caches["linear_attn"]
-    assert isinstance(raw_cache, torch.Tensor)
-    assert raw_cache.numel() == 3 * spec.page_size_bytes
-
-    caches = _reshape_kv_cache_v2(
-        attn_groups=[_group(spec)],
-        kv_cache_raw_tensors=raw_caches,
-        cache_dtype="auto",
-        kernel_block_sizes=[spec.block_size],
-        shared_kv_cache_layers={},
-        kv_cache_config=kv_cache_config,
     )
     state_tensors = caches["linear_attn"]
-    assert isinstance(state_tensors, list)
+    assert isinstance(state_tensors, tuple)
     assert len(state_tensors) == len(spec.shapes)
 
     conv_state, ssm_state = state_tensors
+    assert conv_state.untyped_storage().nbytes() == 3 * spec.page_size_bytes
     assert conv_state.shape == (3, 2, 3)
     assert ssm_state.shape == (3, 2, 2)
     assert conv_state.dtype == torch.float16
@@ -862,8 +857,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
     assert not ssm_state.is_contiguous()
     assert conv_state.stride(0) * conv_state.element_size() == spec.page_size_bytes
     assert ssm_state.stride(0) * ssm_state.element_size() == spec.page_size_bytes
-    assert conv_state.data_ptr() == raw_cache.data_ptr()
-    assert ssm_state.data_ptr() - raw_cache.data_ptr() == (conv_state[0].numel() * conv_state.element_size())
+    assert ssm_state.data_ptr() - conv_state.data_ptr() == (conv_state[0].numel() * conv_state.element_size())
 
 
 @patch(
@@ -920,62 +914,45 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
             ),
         ],
     )
-    raw_caches = _allocate_kv_cache(
-        kv_cache_config,
-        shared_layers={},
-        device=torch.device("cpu"),
-    )
-    raw_cache = raw_caches["linear_attn"]
-    assert isinstance(raw_cache, torch.Tensor)
-    full_attn_raw = raw_caches["full_attn"]
-    mtp_attn_raw = raw_caches["mtp_attn"]
-    assert isinstance(full_attn_raw, torch.Tensor)
-    assert isinstance(mtp_attn_raw, torch.Tensor)
-    assert full_attn_raw.data_ptr() == raw_cache.data_ptr()
-    backing_ptr = raw_cache.untyped_storage().data_ptr()
-    assert full_attn_raw.untyped_storage().data_ptr() == backing_ptr
-    assert mtp_attn_raw.untyped_storage().data_ptr() == backing_ptr
-    assert mtp_attn_raw.data_ptr() - backing_ptr == 40
-
-    backend = MagicMock()
-    backend.get_kv_cache_shape.return_value = (2, 2, 4, 1, 1)
     attention_group = SimpleNamespace(
         kernel_block_size=None,
         kv_cache_group_id=0,
         kv_cache_spec=attention_spec,
         layer_names=["full_attn", "mtp_attn"],
-        backend=backend,
+        backend=AscendAttentionBackend,
     )
     mamba_group = SimpleNamespace(
         kernel_block_size=None,
         kv_cache_group_id=1,
         kv_cache_spec=mamba_spec,
         layer_names=["linear_attn"],
+        backend=SimpleNamespace(),
     )
-    caches = _reshape_kv_cache_v2(
+    caches = unified_allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        None,
+        [4, 4],
         attn_groups=[attention_group, mamba_group],
-        kv_cache_raw_tensors=raw_caches,
-        cache_dtype="auto",
-        kernel_block_sizes=[4, 4],
-        shared_kv_cache_layers={},
-        kv_cache_config=kv_cache_config,
+        shared_layers={},
     )
 
     key_cache, value_cache = caches["full_attn"]
     mtp_key_cache, mtp_value_cache = caches["mtp_attn"]
     mamba_states = caches["linear_attn"]
-    assert isinstance(mamba_states, list)
+    assert isinstance(mamba_states, tuple)
     conv_state, ssm_state = mamba_states
+    assert conv_state.untyped_storage().data_ptr() == key_cache.untyped_storage().data_ptr()
+    assert conv_state.untyped_storage().data_ptr() == mtp_key_cache.untyped_storage().data_ptr()
     assert conv_state.shape == (2, 2)
     assert ssm_state.shape == (2, 4)
     assert not conv_state.is_contiguous()
     assert not ssm_state.is_contiguous()
     assert conv_state.stride(0) * conv_state.element_size() == mamba_spec.page_size_bytes
     assert ssm_state.stride(0) * ssm_state.element_size() == mamba_spec.page_size_bytes
-    assert conv_state.data_ptr() == raw_cache.data_ptr()
-    assert ssm_state.data_ptr() - raw_cache.data_ptr() == (conv_state[0].numel() * conv_state.element_size())
-    assert key_cache.data_ptr() == raw_cache.data_ptr()
-    assert value_cache.data_ptr() - raw_cache.data_ptr() == 8
+    assert ssm_state.data_ptr() - conv_state.data_ptr() == (conv_state[0].numel() * conv_state.element_size())
+    assert key_cache.data_ptr() == conv_state.data_ptr()
+    assert value_cache.data_ptr() - conv_state.data_ptr() == 8
     assert key_cache.stride(0) * key_cache.element_size() == attention_spec.page_size_bytes
     assert value_cache.stride(0) * value_cache.element_size() == attention_spec.page_size_bytes
     assert not key_cache.is_contiguous()
@@ -1265,15 +1242,34 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()],
     )
-    backend = SimpleNamespace(get_kv_cache_shape=lambda n, b, h, d, _dtype: (2, n, b, h, d))
     groups = [
         SimpleNamespace(
-            kernel_block_size=None, kv_cache_group_id=i, kv_cache_spec=spec, layer_names=[name], backend=backend
+            kernel_block_size=None,
+            kv_cache_group_id=i,
+            kv_cache_spec=spec,
+            layer_names=[name],
+            backend=SimpleNamespace() if isinstance(spec, MambaSpec) else AscendAttentionBackend,
         )
         for i, (name, spec) in enumerate(specs.items())
     ]
-    raw_caches = _allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"))
-    caches = _reshape_kv_cache_v2(groups, raw_caches, "auto", [128] * len(groups), {}, kv_cache_config)
+    allocations = []
+    orig_alloc = attn_utils._allocate_int8_cache_tensor
+
+    def _track_alloc(*args, **kwargs):
+        tensor = orig_alloc(*args, **kwargs)
+        allocations.append(tensor)
+        return tensor
+
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", _track_alloc)
+    caches = unified_allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        None,
+        [128] * len(groups),
+        attn_groups=groups,
+        shared_layers={},
+    )
+    (backing,) = allocations
 
     def group_by_logical_block(cache):
         assert cache.shape[0] % num_blocks == 0
@@ -1290,7 +1286,7 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
             assert cache.shape[1] == 128
             draft_cache = group_by_logical_block(cache)
             for block_id in range(num_blocks):
-                raw_caches["target.full"].zero_()
+                backing.zero_()
                 before = [tensor.clone() for tensor in target_caches]
                 draft_cache[block_id].fill_(99)
                 other_blocks = torch.arange(num_blocks) != block_id
@@ -1640,12 +1636,22 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     )
     groups = [
         SimpleNamespace(
-            kernel_block_size=None, kv_cache_group_id=i, kv_cache_spec=spec, layer_names=[name], backend=backend
+            kernel_block_size=None,
+            kv_cache_group_id=i,
+            kv_cache_spec=spec,
+            layer_names=[name],
+            backend=SimpleNamespace() if isinstance(spec, MambaSpec) else AscendAttentionBackend,
         )
         for i, (name, spec) in enumerate(specs.items())
     ]
-    raw_caches = _allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"))
-    caches = _reshape_kv_cache_v2(groups, raw_caches, "auto", [128] * len(groups), {}, kv_cache_config)
+    caches = unified_allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        None,
+        [128] * len(groups),
+        attn_groups=groups,
+        shared_layers={},
+    )
     k_full, v_full = caches["target.full"]
     k_sw, v_sw = caches["draft.sliding"]
     assert k_full.shape == (4, 128, 1, 2)
@@ -1654,7 +1660,9 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     assert v_sw.shape == (8, 128, 1, 1)
 
     # Step5 summary auxiliary cache takes its own tensor-view path without K/V split validation.
-    summary = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
+    from vllm.models.step5.common.sparse_summary_cache import Step5SparseSummaryBackend
+
+    summary = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float8_e4m3fn)
     step_config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
@@ -1667,30 +1675,44 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: step_config)
     step_specs = {"model.layers.0.self_attn": full, "model.layers.0.self_attn.sparse_summary_cache": summary}
+    total_size = num_blocks * (full.page_size_bytes + summary.page_size_bytes)
     step_cfg = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             _make_kv_cache_tensor(
-                num_blocks * full.page_size_bytes,
+                total_size,
                 ["model.layers.0.self_attn"],
                 full.page_size_bytes,
                 layer_stride=num_blocks * full.page_size_bytes,
             ),
-            _make_kv_cache_tensor(
-                num_blocks * summary.page_size_bytes,
-                ["model.layers.0.self_attn.sparse_summary_cache"],
-                summary.page_size_bytes,
-                layer_stride=num_blocks * summary.page_size_bytes,
+            replace(
+                _make_kv_cache_tensor(
+                    total_size,
+                    ["model.layers.0.self_attn.sparse_summary_cache"],
+                    summary.page_size_bytes,
+                    layer_stride=num_blocks * summary.page_size_bytes,
+                ),
+                offset=num_blocks * full.page_size_bytes,
             ),
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in step_specs.items()],
     )
     step_groups = [
         SimpleNamespace(
-            kernel_block_size=None, kv_cache_group_id=i, kv_cache_spec=spec, layer_names=[name], backend=backend
+            kernel_block_size=None,
+            kv_cache_group_id=i,
+            kv_cache_spec=spec,
+            layer_names=[name],
+            backend=Step5SparseSummaryBackend if name.endswith(".sparse_summary_cache") else AscendAttentionBackend,
         )
         for i, (name, spec) in enumerate(step_specs.items())
     ]
-    step_raw = _allocate_kv_cache(step_cfg, {}, torch.device("cpu"))
-    step_caches = _reshape_kv_cache_v2(step_groups, step_raw, "auto", [128, 128], {}, step_cfg)
+    step_caches = unified_allocate_kv_cache(
+        step_cfg,
+        torch.device("cpu"),
+        None,
+        [128, 128],
+        attn_groups=step_groups,
+        shared_layers={},
+    )
     assert isinstance(step_caches["model.layers.0.self_attn.sparse_summary_cache"], torch.Tensor)

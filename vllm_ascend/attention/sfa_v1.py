@@ -404,7 +404,14 @@ class AscendSFABackend(AttentionBackend):
     # cache component (NoPE / RoPE, or packed rows) to stay contiguous across
     # blocks within its layer slice, except block-strided GLM-5.3-Flash pages.
     @classmethod
-    def uses_contiguous_cache_components(cls, spec: AttentionSpec | None = None) -> bool:
+    def uses_contiguous_cache_components(
+        cls,
+        spec: AttentionSpec | None = None,
+        *,
+        layer: Any = None,
+        vllm_config: Any = None,
+    ) -> bool:
+        del layer, vllm_config
         return not getattr(spec, "indexes_kv_by_block_stride", False)
 
     @classmethod

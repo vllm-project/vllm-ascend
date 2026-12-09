@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.compilation import backends
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import (
@@ -159,6 +159,31 @@ class AscendMLABackend(AttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.LBNHC,)
+
+    @classmethod
+    def uses_contiguous_cache_components(
+        cls,
+        spec: AttentionSpec | None = None,
+        *,
+        layer: Any = None,
+        vllm_config: VllmConfig | None = None,
+    ) -> bool:
+        if not isinstance(spec, AscendMLAAttentionSpec) or spec.mla_cache_layout == "token_interleaved":
+            return False
+        vllm_config = vllm_config or get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return False
+        if (
+            not spec.supports_single_raw_backing
+            or spec.rope_dtype is not None
+            or not use_component_major_mla_pd_layout(vllm_config)
+        ):
+            return True
+        if layer is None:
+            return False
+        if enable_sfa(vllm_config):
+            return True
+        return not supports_strided_mla_cache(vllm_config, layer, spec)
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(

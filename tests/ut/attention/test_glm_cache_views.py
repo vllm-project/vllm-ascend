@@ -525,7 +525,6 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
 @pytest.mark.parametrize(
     "scenario",
     [
-        "deepseek_v3",
         "store_on_host",
         "kvpp",
         "blhnc_non_dense_main",
@@ -538,7 +537,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
 
     from vllm_ascend.attention import fa_v1
 
-    model_type = "deepseek_v3" if scenario == "deepseek_v3" else "glm_moe_dsa"
+    model_type = "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
     runtime = _make_glm_runtime(model_type=model_type, layout=layout, enable_kvpp=(scenario == "kvpp"))
     main = AscendMLAAttentionSpec(
@@ -593,7 +592,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     legacy.assert_called_once()
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa"])
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa", "deepseek_v3", "qwen3"])
 def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, model_type):
     """Unified models must never silently fall back to legacy allocation on invalid descriptors."""
     runtime = _make_glm_runtime(model_type=model_type)
