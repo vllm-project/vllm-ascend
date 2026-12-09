@@ -1,0 +1,7 @@
+pr: 20386
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 DSpark drafting on Ascend removes temporary SWA metadata
+      output allocations and two NPU copies per logical Triton metadata build.
+      No configuration changes are required.

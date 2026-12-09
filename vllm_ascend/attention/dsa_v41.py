@@ -1290,12 +1290,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         noncausal = not bool(getattr(common, "causal", True))
         if noncausal and req.ori_sparse_indices is None:
             # Buffers are allocated in __init__ and retained for graph replay.
-            indices_output = cast(
-                torch.Tensor, self._dspark_swa_indices
-            )[: req.num_actual_tokens]
-            lengths_output = cast(
-                torch.Tensor, self._dspark_swa_lengths
-            )[: req.num_actual_tokens]
+            num_tokens = req.num_actual_tokens
+            indices_output = cast(torch.Tensor, self._dspark_swa_indices)[:num_tokens]
+            lengths_output = cast(torch.Tensor, self._dspark_swa_lengths)[:num_tokens]
 
             req.ori_sparse_indices, req.ori_topk_length = build_dspark_swa_indices(
                 common.block_table_tensor[: req.num_reqs],
@@ -1304,26 +1301,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 req.storage_block_size,
                 common.query_start_loc[: req.num_reqs + 1],
                 req.seq_lens,
-                req.num_actual_tokens,
+                num_tokens,
                 index_width=indices_output.shape[-1],
                 indices_output=indices_output,
                 lengths_output=lengths_output,
                 use_logical_indices=True,
             )
-            # Full draft graphs retain these addresses from capture. Rebuild
-            # the values in persistent buffers rather than returning temporary
-            # tensors whose capture-time contents never advance with decoding.
-            if self._dspark_swa_indices is None:
-                self._dspark_swa_indices = req.ori_sparse_indices.new_empty(
-                    (self._max_tokens, *req.ori_sparse_indices.shape[1:])
-                )
-                self._dspark_swa_lengths = req.ori_topk_length.new_empty(
-                    (self._max_tokens, *req.ori_topk_length.shape[1:])
-                )
-            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
-            assert self._dspark_swa_lengths is not None
-            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
-            req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
         replay_start = getattr(common, "replay_start", None)
         replay_visible_lens = None
         if replay_start is not None and req.cache_kind == "swa":
