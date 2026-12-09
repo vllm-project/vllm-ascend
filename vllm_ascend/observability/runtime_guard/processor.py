@@ -206,18 +206,15 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             self.runner = runner
             self.runtime_config = runtime_config
             self.action_executor.rebind_runner(runner, runtime_config=runtime_config)
-            self.detectors.rebind_runner(runner)
+            self.detectors.rebind_runner(runner, defer_warmup=True)
             # Tokenizer may differ across runners; force lazy reload.
             self._tokenizer = None
             self._tokenizer_failed = False
             self.action_executor.start()
             if not self._bus_worker.started:
                 self._bus_worker.start()
-
-    def _apply_config_cascade(self, *, prev_needs_sample_hooks: bool) -> None:
-        # Serialize detector reset / IO purge with CPU incident delivery.
-        with self._reap_lock:
-            super()._apply_config_cascade(prev_needs_sample_hooks=prev_needs_sample_hooks)
+        self.detectors.warmup_token_repeat()
+        self._reap_finished_requests()
 
     def shutdown(self) -> None:
         """Stop async workers (process teardown / tests)."""
@@ -441,10 +438,14 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         retained: list[Any] = []
         with self._reap_lock:
             try:
-                self._reap_finished_requests_locked(retained)
+                waiting_for_warmup = self._reap_finished_requests_locked(retained)
             finally:
                 self._reap_job_inflight = False
         retained.clear()
+        # An epoch change on the final bounded build attempt may have left a
+        # pending build without an owner. Only its builder schedules another reap.
+        if waiting_for_warmup and self.detectors.warmup_token_repeat():
+            self._reap_finished_requests()
 
     def _run_reap_locked(self) -> None:
         retained: list[Any] = []
@@ -452,13 +453,13 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             self._reap_finished_requests_locked(retained)
         retained.clear()
 
-    def _reap_finished_requests_locked(self, retained: list[Any]) -> None:
+    def _reap_finished_requests_locked(self, retained: list[Any]) -> bool:
         """Clear reqs that are finished and drained."""
         store = RequestGuardStore.get()
         wave = self._current_wave()
         reapable = store.list_reapable(current_wave=wave)
         if not reapable:
-            return
+            return False
         # Flush token_repeat's sub-64-token tail while IO/report context still exists.
         # Forced reap may have outstanding jobs: Store identities invalidate
         # late snapshots; never flush a state still being consumed.
@@ -469,15 +470,22 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 "with outstanding CPU jobs",
                 len(reapable) - len(drained),
             )
+        deferred: set[str] = set()
         try:
-            for alert in self.detectors.finish_requests(drained):
+            for alert in self.detectors.finish_requests(drained, deferred=deferred):
                 self._handle_alert(alert, detector=self.detectors.get(alert.incident_type))
         except Exception:
             # Invalid optional resources must not pin finished Store rows forever.
             logger.exception("[runtime_guard] terminal token-repeat detect failed; cleaning finished requests")
         # Tail alerts may arm dump jobs, which now pin the request as usual.
         candidates = set(reapable)
-        reapable = [rid for rid in store.list_reapable(current_wave=wave) if rid in candidates]
+        reapable = [rid for rid in store.list_reapable(current_wave=wave, deferred=deferred) if rid in candidates]
+        if deferred and (forced := deferred.intersection(reapable)):
+            logger.warning(
+                "[runtime_guard] forced reap skips terminal token_repeat check for %d requests awaiting warmup",
+                len(forced),
+            )
+            deferred -= forced
         from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
 
         detector = self.detectors.get("token_repeat")
@@ -485,6 +493,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             retained.extend(detector.retain_native_states(reapable))
         store.clear_many(reapable, detectors=self.detectors)
         self.wave_tracker.discard_many(reapable)
+        return bool(deferred)
 
     def should_check_after_spec(self) -> bool:
         if not self.action_executor.is_action_leader():

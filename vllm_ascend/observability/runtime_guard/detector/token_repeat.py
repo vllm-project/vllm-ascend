@@ -118,16 +118,10 @@ class TokenRepeatDetector(ConfigBackedDetector):
     def warmup_failed(self) -> bool:
         return self._warmup_failed.is_set()
 
-    def refresh_from_config(self) -> None:
-        # Config parse/validate and per-request bookkeeping stay under the
-        # lock; the seconds-long native table build is deferred outside it
-        # (see warmup) so a hot-reload enable cannot stall the engine
-        # thread's lock-free epoch snapshot.
+    def refresh_from_config(self, *, defer_warmup: bool = False) -> None:
         with self._lock:
             super().refresh_from_config()
-            pending_warmup = self._pending_warmup
-            self._pending_warmup = False
-        if pending_warmup:
+        if not defer_warmup:
             self.warmup()
 
     def _enable_pattern(self) -> None:
@@ -137,8 +131,10 @@ class TokenRepeatDetector(ConfigBackedDetector):
             for rid, state in live.items():
                 self._consumed_len[rid] = len(state.output_token_ids)
                 self._owners[rid] = ref(state)
-        # Built outside the detector lock by refresh_from_config → warmup().
-        self._pending_warmup = True
+        from vllm_ascend.observability.runtime_guard.rank_gate import should_run_anomaly_check_on_rank
+
+        # Remains set from the enable boundary until this epoch publishes or fails.
+        self._pending_warmup = self._runner is None or should_run_anomaly_check_on_rank(self._runner)
 
     def _apply_detector_section(self, section: dict[str, Any] | None) -> None:
         if not isinstance(section, dict):
@@ -152,8 +148,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
         if self.enabled and (not was_enabled or epoch != self._epoch):
             self._enable_pattern()
 
-    def warmup(self) -> None:
-        """Prepare model-specific CPU tables at enable time, outside detection batches.
+    def warmup(self) -> bool:
+        """Build pending model-specific CPU tables. Return whether this caller attempted a build.
 
         The table build (tokenizer scan, seconds) runs WITHOUT the detector
         lock: the engine thread snapshots :attr:`epoch` every decode step and
@@ -162,18 +158,15 @@ class TokenRepeatDetector(ConfigBackedDetector):
         tables, so the loop rebuilds for the new epoch; bounded because epoch
         only moves on explicit config/rebind actions.
         """
-        if not self.enabled or self.warmup_failed:
-            return
+        if not self._pending_warmup:
+            return False
         from vllm_ascend.observability.runtime_guard.detector.pattern_backend import load_pattern_backend
-        from vllm_ascend.observability.runtime_guard.rank_gate import should_run_anomaly_check_on_rank
 
-        for _ in range(_WARMUP_REBUILD_LIMIT):
+        for attempt in range(_WARMUP_REBUILD_LIMIT):
             with self._lock:
-                if self._warming or self._backend is not None or not self.enabled or self.warmup_failed:
-                    return
+                if self._warming or not self._pending_warmup:
+                    return attempt > 0
                 runner, think_end, epoch = self._runner, self._think_end, self._epoch
-                if runner is not None and not should_run_anomaly_check_on_rank(runner):
-                    return
                 self._warming = True
             try:
                 backend = load_pattern_backend(runner, think_end)
@@ -182,38 +175,40 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 # Latch off enqueue (see manager.token_repeat_enabled) until disable/re-enable.
                 with self._lock:
                     self._warming = False
-                    if not self.enabled:
-                        return
                     if self._epoch != epoch:
                         continue
+                    self._pending_warmup = False
                     self._warmup_failed.set()
                 logger.warning(
                     "[runtime_guard: token_repeat] pattern warmup failed; latching off CPU detect until "
                     "detector.token_repeat.enabled is turned off then on again: %s",
                     exc,
                 )
-                return
+                return True
             with self._lock:
                 self._warming = False
-                if backend is not None and self.enabled and self._epoch == epoch and self._backend is None:
+                if self._epoch == epoch:
                     self._backend = backend
-                    return
-                if not self.enabled or self.warmup_failed or self._backend is not None:
-                    return
+                    self._pending_warmup = False
+                    return True
             # Epoch moved while the build ran: drop these tables, rebuild.
-        with self._lock:
-            self._pending_warmup = self.enabled and self._backend is None and not self.warmup_failed
         logger.warning(
             "[runtime_guard: token_repeat] pattern warmup rebuilt %d times without settling; "
-            "retrying on the next config refresh",
+            "retrying on the next refresh or terminal drain",
             _WARMUP_REBUILD_LIMIT,
         )
+        return True
 
-    def rebind_runner(self, runner: Any, *, runtime_config: RuntimeConfig | None = None) -> None:
+    def rebind_runner(
+        self, runner: Any, *, runtime_config: RuntimeConfig | None = None, defer_warmup: bool = False
+    ) -> None:
         with self._lock:
             self.on_disabled()
             self._enabled = False
-            super().rebind_runner(runner, runtime_config=runtime_config)
+            self._set_runner(runner, runtime_config)
+            super().refresh_from_config()
+        if not defer_warmup:
+            self.warmup()
 
     def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
         think_end = int(getter("think_end", -1))
@@ -268,8 +263,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
         expected_epoch=None,
         expected_states=None,
     ) -> list[Incident]:
+        self.refresh_from_config()
         with self._lock:
-            self.refresh_from_config()
             if expected_epoch is not None and expected_epoch != self._epoch:
                 return []
             if not self.enabled:
@@ -431,7 +426,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
         while pending and self._backend is not None:
             previous = [self._consumed_len.get(rid, 0) for rid in pending]
             self._retry_armed = False
-            alerts.extend(self.check_all(None, pending, skipped))
+            alerts.extend(self._check_pattern(pending, skipped, None))
             next_pending = []
             with RequestGuardStore.get().read_states() as live:
                 for rid in pending:
@@ -475,12 +470,29 @@ class TokenRepeatDetector(ConfigBackedDetector):
             alerts.append(self._incident(rid, None, result.fired_at, result.reason, getattr(result, "rule", ""), True))
         return False
 
-    def finish_requests(self, req_ids):
+    def finish_requests(self, req_ids, *, deferred: set[str] | None = None):
         """Drain unread output, retrying a failed tail before the Store is reaped."""
         with self._lock:
+            if not req_ids:
+                return []
+            # Config sync may precede the processor cascade. Observe the same
+            # enable boundary as check_all, without building under the reap lock.
+            super().refresh_from_config()
             if not self.enabled:
                 return []
             skipped = RequestGuardStore.get().stopped_req_ids()
+            if self._pending_warmup:
+                if deferred is not None:
+                    with RequestGuardStore.get().read_states() as live:
+                        for rid in req_ids:
+                            owner = live.get(rid)
+                            if owner is None or rid in skipped:
+                                continue
+                            previous = self._owners.get(rid)
+                            cursor = self._consumed_len.get(rid, 0) if previous and previous() is owner else 0
+                            if owner.output_token_ids and len(owner.output_token_ids) != cursor:
+                                deferred.add(rid)
+                return []
             alerts: list[Incident] = []
             pending = list(dict.fromkeys(req_ids))
             for _ in range(_MAX_PATTERN_FAILURES_PER_REQUEST):

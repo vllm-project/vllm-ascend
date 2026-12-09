@@ -65,12 +65,15 @@ class AnomalyDetector:
 
     def rebind_runner(self, runner: Any, *, runtime_config: RuntimeConfig | None = None) -> None:
         """Replace runner inputs and refresh even if the new config reuses a version."""
+        self._set_runner(runner, runtime_config)
+        self.refresh_from_config()
+
+    def _set_runner(self, runner: Any, runtime_config: RuntimeConfig | None) -> None:
         self._runner = runner
         if runtime_config is not None:
             self._runtime_config = runtime_config
         if hasattr(self, "_applied_config_version"):
             self._applied_config_version: float | None = None
-        self.refresh_from_config()
 
     def clear_finished(self, req_id: str, *, expected_state: RequestGuardState | None = None) -> None:
         """Drop private state, optionally restricted to the supplied request generation.

@@ -18,6 +18,7 @@
 import importlib
 import importlib.util
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, RLock, Thread, get_ident
 from types import SimpleNamespace
@@ -352,7 +353,7 @@ class ProductionPatternTests(_PatternFixture):
         old = self.snapshot(["a"], [[1]])
         epoch = self.det.epoch
         self.section["enabled"] = False
-        self.det.refresh_from_config()
+        self.assertEqual(self.manager.finish_requests(["a"]), [])
         self.assertFalse(self.det._states)
         self.assertIsNone(self.det._backend)
         self.assertEqual(self.det.epoch, epoch + 1)
@@ -498,9 +499,9 @@ class ProductionPatternTests(_PatternFixture):
         flushed = Event()
         finish = self.manager.finish_requests
 
-        def record_thread(req_ids):
+        def record_thread(req_ids, *, deferred):
             finish_threads.append(get_ident())
-            alerts = finish(req_ids)
+            alerts = finish(req_ids, deferred=deferred)
             flushed.set()
             return alerts
 
@@ -528,37 +529,85 @@ class ProductionPatternTests(_PatternFixture):
             release.set()
             queue.stop()
 
-    def test_warmup_build_does_not_block_epoch_snapshot(self):
+    @contextmanager
+    def _while_building_backend(self, operation, *, fail=False):
         self.section["enabled"] = False
         self.det.refresh_from_config()
-        build_started, build_done = Event(), Event()
-        reads = {"n": 0}
+        self.section["enabled"] = True
+        entered, resume = Event(), Event()
 
-        def slow_build(runner, think_end):
-            build_started.set()
-            build_done.wait(2)
+        def build(*_):
+            entered.set()
+            if not resume.wait(5):
+                raise TimeoutError("test did not release the vocabulary build")
+            if fail:
+                raise ValueError("vocabulary build failed")
             return self.backend
 
-        self.loader.target.load_pattern_backend.side_effect = slow_build
-        self.section["enabled"] = True
-        warmer = Thread(target=lambda: self.det.refresh_from_config())
-        warmer.start()
-        self.assertTrue(build_started.wait(2))
+        with patch.object(self.loader.target, "load_pattern_backend", side_effect=build), ThreadPoolExecutor(1) as pool:
+            task = pool.submit(operation)
+            try:
+                self.assertTrue(entered.wait(2), "vocabulary build did not start")
+                yield
+            finally:
+                resume.set()
+                task.result(timeout=5)
 
-        def engine_thread():
-            # The engine thread snapshots detector epoch every decode step;
-            # a seconds-long warmup must not hold the detector lock.
-            while not build_done.is_set():
-                reads["epoch"] = self.det.epoch
-                reads["n"] += 1
+    @patch("vllm_ascend.observability.runtime_guard.rank_gate.should_run_anomaly_check_on_rank", new=lambda _: True)
+    def test_warmup_build_releases_guard_locks(self):
+        processor = self.processor()
+        processor.report_writer = MagicMock()
+        runner = SimpleNamespace(ascend_config=SimpleNamespace(runtime_config=self.config))
+        for entry, operation in (
+            ("refresh", self.det.refresh_from_config),
+            ("check_all", lambda: self.det.check_all(None, ["r"])),
+            ("cascade", lambda: processor._apply_config_cascade(prev_needs_sample_hooks=False)),
+            ("rebind", lambda: processor._rebind_runner(runner)),
+        ):
+            with self.subTest(entry=entry):
+                with self._while_building_backend(operation):
+                    for name, lock in (("reap", processor._reap_lock), ("detector", self.det._lock)):
+                        self.assertTrue(lock.acquire(blocking=False), f"{entry} held the {name} lock during warmup")
+                        lock.release()
+                    self.assertIsInstance(self.det.epoch, int)
+                self.assertIs(self.det._backend, self.backend)
 
-        reader = Thread(target=engine_thread)
-        reader.start()
-        build_done.set()
-        warmer.join(2)
-        reader.join(2)
-        self.assertIs(self.det._backend, self.backend)
-        self.assertGreater(reads["n"], 1000)
+    def test_finished_request_keeps_its_tail_during_warmup(self):
+        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
+
+        processor = self.processor()
+        processor.report_writer = MagicMock()
+        queue = ActionQueue()
+        self.addCleanup(queue.stop)
+        processor.action_executor.action_queue = queue
+        store = RequestGuardStore.get()
+        wave = store.max_deferred_waves
+        self.replace_method(processor, "_current_wave", return_value=wave)
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                processor._handle_alert.reset_mock()
+                store.append_output_ids("history", [1])
+                with self._while_building_backend(
+                    lambda: processor._apply_config_cascade(prev_needs_sample_hooks=False), fail=fail
+                ):
+                    self.snapshot(["tail", "forced"], [[1, 2, 3], [1]])
+                    store.mark_finished(["tail", "history"], wave=wave)
+                    store.mark_finished(["forced"], wave=0)
+                    processor._run_reap_locked()
+                    self.assertEqual(store.list_req_ids(), ["tail"])
+                # The cascade itself schedules the last reap, even without a later sample.
+                done = Event()
+                self.assertTrue(queue.submit(done.set))
+                self.assertTrue(done.wait(2))
+                self.assertIsNone(store.get_state("tail"))
+                if fail:
+                    processor._handle_alert.assert_not_called()
+                else:
+                    processor._handle_alert.assert_called_once()
+                    alert = processor._handle_alert.call_args.args[0]
+                    self.assertEqual(
+                        (alert.req_id, alert.detail["fired_at"], alert.detail["finish_only"]), ("tail", 3, True)
+                    )
 
     def test_cpu_alert_delivery_rechecks_request_generation_and_config(self):
         store = RequestGuardStore.get()

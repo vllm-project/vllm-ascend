@@ -94,12 +94,17 @@ class DetectorManager:
         ):
             self._registry.register(det)
 
-    def rebind_runner(self, runner: Any) -> None:
+    def rebind_runner(self, runner: Any, *, defer_warmup: bool = False) -> None:
         """Point this manager and all detectors at a new runner."""
         self._runner = runner
         self._runtime_config = runner.ascend_config.runtime_config
         for det in self._registry:
-            det.rebind_runner(runner, runtime_config=self._runtime_config)
+            if det is self._token_repeat_det:
+                self._token_repeat_det.rebind_runner(
+                    runner, runtime_config=self._runtime_config, defer_warmup=defer_warmup
+                )
+            else:
+                det.rebind_runner(runner, runtime_config=self._runtime_config)
 
     def get(self, incident_type: str) -> AnomalyDetector | None:
         """Resolve a detector for alert routing (``RuntimeGuardProcessor._handle_alert`` only)."""
@@ -119,10 +124,16 @@ class DetectorManager:
         for det in self._registry:
             det.clear_finished(req_id, expected_state=expected_state)
 
-    def apply_runtime_config(self) -> None:
+    def apply_runtime_config(self, *, defer_warmup: bool = False) -> None:
         """All-rank hook after runtime_config JSON sync — refresh detector deps."""
         for det in self._registry:
-            det.refresh_from_config()
+            if det is self._token_repeat_det:
+                self._token_repeat_det.refresh_from_config(defer_warmup=defer_warmup)
+            else:
+                det.refresh_from_config()
+
+    def warmup_token_repeat(self) -> bool:
+        return self._token_repeat_det.warmup()
 
     # ---- detection gating -------------------------------------------------
 
@@ -264,8 +275,8 @@ class DetectorManager:
             expected_states=snap.request_states,
         )
 
-    def finish_requests(self, req_ids: list[str]) -> list[Incident]:
-        return self._token_repeat_det.finish_requests(req_ids)
+    def finish_requests(self, req_ids: list[str], *, deferred: set[str] | None = None) -> list[Incident]:
+        return self._token_repeat_det.finish_requests(req_ids, deferred=deferred)
 
     def _after_sample_setup(self, req_ids: list[str] | None) -> tuple[list[str], bool, bool, set[str]]:
         resolved_ids = resolve_batch_req_ids(self._runner, req_ids)

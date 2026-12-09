@@ -557,7 +557,7 @@ class RequestGuardStore:
         with self._lock:
             return rid not in self._reaped_set
 
-    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int) -> bool:
+    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int, deferred: bool = False) -> bool:
         # Defer-cap first: a finished req must not linger past it even if the
         # drain probe is stuck (dropped AsyncOutput / dead consumer).
         mark = state.finish_mark_wave
@@ -569,11 +569,10 @@ class RequestGuardStore:
                 return True
             mark = int(current_wave)
             state.finish_mark_wave = mark
-        if state.cpu_jobs > 0 or state.dump_jobs > 0:
-            if int(current_wave) - mark < int(self.max_deferred_waves):
-                return False
         if int(current_wave) - mark >= int(self.max_deferred_waves):
             return True
+        if deferred or state.cpu_jobs > 0 or state.dump_jobs > 0:
+            return False
         probe = self._drain_probe
         if probe is not None:
             try:
@@ -588,7 +587,7 @@ class RequestGuardStore:
         with self._lock:
             return list(self._by_req)
 
-    def list_reapable(self, *, current_wave: int) -> list[str]:
+    def list_reapable(self, *, current_wave: int, deferred: set[str] | None = None) -> list[str]:
         """Finished reqs whose drain probe is clear (or past defer cap).
 
         Scans only the finished index (O(finished)), not every live request.
@@ -597,7 +596,9 @@ class RequestGuardStore:
         with self._lock:
             out: list[str] = []
             for rid in self._finished:
-                if self._ready_to_reap_locked(self._by_req[rid], current_wave=w):
+                if self._ready_to_reap_locked(
+                    self._by_req[rid], current_wave=w, deferred=bool(deferred and rid in deferred)
+                ):
                     out.append(rid)
             return out
 
