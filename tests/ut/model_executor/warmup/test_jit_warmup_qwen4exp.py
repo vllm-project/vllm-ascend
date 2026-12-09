@@ -2,12 +2,13 @@
 """Unit tests for the Qwen4Exp JIT warmup registrations."""
 
 import importlib
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    TritonWarmupTensor,
     triton_scalar_specialization_rep,
 )
 from vllm.triton_utils import HAS_TRITON
@@ -125,13 +126,52 @@ def test_constexprs_match_the_production_launch_config():
         ],
     }
     for kernel, cases in warmup.qwen4exp_warmup_variants(config):
-        constexpr_names = {name for name in kernel.kernel.arg_names if name.isupper()}
+        constexpr_names = kernel.constexpr_arg_names
         wanted = expected[kernel]
         assert len(cases) == len(wanted)
         for case, reference in zip(cases, wanted):
             for name, value in reference.items():
                 assert case[name] == value
             assert {name: case[name] for name in constexpr_names} == reference
+
+
+@requires_triton
+def test_constexpr_values_stay_exact_in_the_compile_key():
+    """A constexpr is part of the key by value, so the key must never replace
+    it with the representative of a runtime specialization class."""
+    for kernel, cases in warmup.qwen4exp_warmup_variants(_config()):
+        assert kernel.constexpr_arg_names
+        for case in cases:
+            inputs = dict(kernel.key_from_launch(**case).inputs)
+            for name in kernel.constexpr_arg_names:
+                assert inputs[name] == case[name]
+
+
+def test_constexprs_come_from_the_kernel_declaration():
+    """The key reads the constexpr declaration of the kernel, not the spelling
+    of the argument names."""
+    kernel = SimpleNamespace(arg_names=("x_ptr", "ROWS", "block"), constexprs=(2,))
+    owner = warmup.Qwen4ExpJitKernel(kernel)
+    key = owner.key_from_launch(
+        x_ptr=TritonWarmupTensor(torch.bfloat16),
+        # An uppercase runtime scalar still takes its specialization class.
+        ROWS=24,
+        # A lowercase constexpr stays exact.
+        block=24,
+    )
+
+    assert owner.constexpr_arg_names == frozenset({"block"})
+    inputs = dict(key.inputs)
+    assert inputs["block"] == 24
+    assert inputs["ROWS"] == triton_scalar_specialization_rep(24) == 2
+
+
+def test_a_kernel_without_a_constexpr_declaration_is_reported():
+    """Guessing would hide a kernel the owner cannot read."""
+    owner = warmup.Qwen4ExpJitKernel(SimpleNamespace(arg_names=("x_ptr", "rows")))
+
+    with pytest.raises(TypeError):
+        owner.key_from_launch(x_ptr=TritonWarmupTensor(torch.bfloat16), rows=24)
 
 
 @requires_triton
@@ -258,3 +298,30 @@ def test_kernel_warmup_skips_other_models():
     with patch.object(kw, "HAS_TRITON", True):
         kw.kernel_warmup(worker)
     assert len(registry) == 0
+
+
+def test_hook_lookup_skips_an_architecture_without_a_hook():
+    from vllm_ascend import models
+
+    assert models.get_model_warmup_hook("DeepseekV41ForCausalLM") is None
+
+
+def test_hook_lookup_propagates_an_import_error(monkeypatch):
+    """A hook module that cannot be imported is a defect: silently skipping it
+    is what leaves the first request paying the compilation."""
+    from vllm_ascend import models
+
+    def _import_module(name):
+        raise ImportError(f"cannot import {name}")
+
+    monkeypatch.setattr(models, "import_module", _import_module)
+    with pytest.raises(ImportError):
+        models.get_model_warmup_hook("Qwen4ExpForCausalLM")
+
+
+def test_hook_lookup_requires_the_hook_attribute(monkeypatch):
+    from vllm_ascend import models
+
+    monkeypatch.setattr(models, "import_module", ModuleType)
+    with pytest.raises(AttributeError):
+        models.get_model_warmup_hook("Qwen4ExpForCausalLM")

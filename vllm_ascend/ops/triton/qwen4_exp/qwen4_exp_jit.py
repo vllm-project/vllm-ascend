@@ -9,6 +9,7 @@ variants before the first request.
 """
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -43,17 +44,38 @@ class Qwen4ExpJitKernel(AscendTritonJitKernel["Qwen4ExpJitKernel.CompileKey"]):
         self.dynamic_scalars = dynamic_scalars
         super().__init__()
 
+    @cached_property
+    def constexpr_arg_names(self) -> frozenset[str]:
+        """Names of the constexpr parameters of the wrapped JITFunction.
+
+        Triton declares them itself: ``JITFunction.constexprs`` holds the
+        positions of the constexpr parameters in ``arg_names``. The compile key
+        reads that declaration instead of inferring a constexpr from the
+        spelling of an argument name, so a lowercase constexpr or an uppercase
+        runtime scalar cannot silently diverge from the production launch.
+        """
+        arg_names = tuple(self.kernel.arg_names)
+        constexprs = getattr(self.kernel, "constexprs", None)
+        if constexprs is None:
+            raise TypeError(
+                f"{type(self.kernel).__name__} does not declare its constexpr "
+                "parameters, so the warmup key cannot tell them from the "
+                "runtime scalars"
+            )
+        return frozenset(arg_names[index] for index in constexprs)
+
     def key_from_launch(self, *args, **kwargs):
         inputs = dict(zip(self.kernel.arg_names, args))
         inputs.update(kwargs)
+        constexpr_arg_names = self.constexpr_arg_names
         for name, value in inputs.items():
             if isinstance(value, TritonWarmupTensor):
                 # Pointer dtype and alignment specialize Triton; the shape is
                 # expressed by the explicit scalar launch arguments instead.
                 inputs[name] = TritonWarmupTensor(value.dtype, aligned=value.aligned)
-            # The Qwen4Exp kernels spell their constexpr parameters in
-            # uppercase; every other integer is a runtime scalar.
-            elif type(value) is int and not name.isupper():
+            # A constexpr is part of the compile key by value; every other
+            # integer is a runtime scalar Triton specializes on.
+            elif type(value) is int and name not in constexpr_arg_names:
                 representative = triton_scalar_specialization_rep(value)
                 if name in self.dynamic_scalars:
                     # do_not_specialize keeps the integer type, not the

@@ -8,8 +8,8 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Architecture -> module that owns the JIT warmup registration of that
-# model. The module is imported on demand, so a model whose Triton kernels
-# are unavailable stays importable.
+# model. The module is imported on demand, so this registry stays importable
+# without the Triton kernels of a model.
 _MODEL_WARMUP_HOOK_MODULES = {
     "Qwen4ExpForCausalLM": "vllm_ascend.models.qwen4_exp.hc_warmup",
     "Qwen4ExpForConditionalGeneration": "vllm_ascend.models.qwen4_exp.hc_warmup",
@@ -17,11 +17,17 @@ _MODEL_WARMUP_HOOK_MODULES = {
 
 
 def get_model_warmup_hook(architecture: str) -> Callable[["VllmConfig"], int] | None:
-    """Return the JIT warmup hook of one architecture, if it owns one."""
+    """Return the JIT warmup hook of one architecture, if it owns one.
+
+    Only an architecture that owns no hook returns ``None``. A mapped module
+    that fails to import, or that does not expose the hook, is a defect rather
+    than a reason to skip the warmup: the error propagates, because a silently
+    skipped registration is what leaves the first request paying the compile.
+    """
     module_name = _MODEL_WARMUP_HOOK_MODULES.get(architecture)
     if module_name is None:
         return None
-    return getattr(import_module(module_name), "register_jit_warmup_variants", None)
+    return import_module(module_name).register_jit_warmup_variants
 
 
 def register_model():
