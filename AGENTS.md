@@ -367,7 +367,7 @@ A title without one of them fails the check. A bracketed tag naming the module m
 
 When creating a PR, please follow the template in `.github/PULL_REQUEST_TEMPLATE.md` and ensure the following sections are completed:
 
-> **Note**: A bot rewrites the PR description on every push. It removes all HTML comments and every line starting with `- vLLM `, then appends the `- vLLM main:` line. If you update the description via API or CLI, keep that line.
+> **Note**: A bot rewrites the PR description on every push. It removes all HTML comments and every line starting with `- vLLM`, then appends the `- vLLM main:` line. If you update the description via API or CLI, keep that line.
 
 - **What this PR does / why we need it?** - Clearly describe the changes and their purpose
 - **Does this PR introduce _any_ user-facing change?** - Indicate if there are any user-visible changes
