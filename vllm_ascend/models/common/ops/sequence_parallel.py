@@ -29,6 +29,13 @@ def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
     return tensor_model_parallel_all_gather(x, 0)
 
 
+def get_hcom() -> str:
+    """Resolve the HCCL communicator handle at runtime (not at trace time)."""
+    tp_group = get_tp_group()
+    backend = tp_group.device_group._get_backend(torch.device("npu"))
+    return backend.get_hccl_comm_name(tp_group.rank_in_group)
+
+
 def _ascend_sp_shard_impl(x: torch.Tensor) -> torch.Tensor:
     """Pad the token axis (dim 0) to the TP multiple, then take this rank's chunk."""
     tp_size = get_tensor_model_parallel_world_size()

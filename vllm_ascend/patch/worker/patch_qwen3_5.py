@@ -44,7 +44,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm_ascend.models.common.ops.sequence_parallel import get_hcom, sp_all_gather, sp_reduce_scatter
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
@@ -109,13 +109,6 @@ def _dense_sp_can_fuse(
 # ---------------------------------------------------------------------------
 
 
-def _get_hcom():
-    """Resolve the HCCL communicator handle at runtime (not at trace time)."""
-    tp_group = get_tp_group()
-    backend = tp_group.device_group._get_backend(torch.device("npu"))
-    return backend.get_hccl_comm_name(tp_group.rank_in_group)
-
-
 def _dense_sp_all_gather_mm_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -132,7 +125,7 @@ def _dense_sp_all_gather_mm_impl(
         return DeviceOperator.npu_all_gather_base_mm(
             x.contiguous(),
             weight.t(),
-            _get_hcom(),
+            get_hcom(),
             world_size,
             bias=bias,
             comm_mode="ai_cpu",
@@ -178,7 +171,7 @@ def _dense_sp_mm_reduce_scatter_impl(
         output = DeviceOperator.npu_mm_reduce_scatter_base(
             x,
             weight.t(),
-            _get_hcom(),
+            get_hcom(),
             world_size,
             reduce_op="sum",
         )
