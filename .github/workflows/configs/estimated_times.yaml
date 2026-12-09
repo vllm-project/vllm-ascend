@@ -171,6 +171,7 @@ estimated_times:
   # Collection only while the module-level DeepSeek HCCL skip remains in place.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_deepseek_hccl.py: 20
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_v4_ipc.py: 425
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/test_deepseek_v4_mxfp8_disk_reload.py: 200
   tests/e2e/pull_request/two_card/test_xlite.py: 840
   tests/e2e/pull_request/two_card/_310p/test_dense_model_310p.py: 230
   tests/e2e/pull_request/two_card/_310p/test_moe_model_310p.py: 250

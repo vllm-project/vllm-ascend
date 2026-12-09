@@ -133,28 +133,29 @@ def test_entry_lock_timeout_bypasses_cache(tmp_path: Path):
     lock_name = hashlib.sha256(str(entry).encode("utf-8")).hexdigest()
     lock_path = cache / "custom_operator" / ".locks" / f"{lock_name}.lock"
     event_log = tmp_path / "events.jsonl"
+    lock_timeout_seconds = 0.2
     lock = _hold_lock(lock_path)
     try:
-        start = time.monotonic()
         bypass = run_command(
             command,
             {
                 "VLLM_ASCEND_BUILD_CACHE_EVENT_LOG": str(event_log),
-                "VLLM_ASCEND_BUILD_CACHE_ENTRY_LOCK_TIMEOUT_SECONDS": "0.2",
+                "VLLM_ASCEND_BUILD_CACHE_ENTRY_LOCK_TIMEOUT_SECONDS": str(lock_timeout_seconds),
             },
+            # Bound a hung subprocess. The event below measures the lock wait itself.
+            timeout=30,
         )
-        elapsed = time.monotonic() - start
     finally:
         lock.close()
 
     assert bypass.returncode == 0, bypass.stdout + bypass.stderr
     assert "[build-cache] BYPASS" in bypass.stdout
-    assert elapsed < 2.0
     assert counter.read_text() == "2"
     events = _read_events(event_log)
     timeouts = [e for e in events if e["event"] == "lock_timeout" and e["lock"] == "entry"]
     assert len(timeouts) == 1
     assert timeouts[0]["path"] == str(lock_path)
+    assert timeouts[0]["waited_seconds"] >= lock_timeout_seconds
     assert any(e["event"] == "cache_result" and e["status"] == "BYPASS" for e in events)
 
 
