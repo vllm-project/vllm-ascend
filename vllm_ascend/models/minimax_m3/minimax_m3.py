@@ -559,7 +559,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return (
             HAS_TRITON
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
-            and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.int8)
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and positions.ndim == 1
@@ -587,10 +587,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         metadata = get_forward_context().attn_metadata
         main_meta = metadata[self.layer_name]
         index_meta = metadata[self.indexer.index_cache.prefix]
-        key_cache, value_cache = self.kv_cache
-        index_cache = self.indexer.index_cache.kv_cache
-        if isinstance(index_cache, (tuple, list)):
-            index_cache = index_cache[0]
+        key_cache, value_cache = self.kv_cache[:2]
+        index_pair = self.indexer.index_cache.kv_cache
+        index_cache = index_pair[0] if isinstance(index_pair, (tuple, list)) else index_pair
+        # INT8 C8 caches: quantize K/V/index K in-kernel and write the FP32
+        # ledgers in the same launch, replacing the separate dynamic-quant +
+        # scatter chain of _insert_kv.
+        kv_int8 = key_cache.dtype == torch.int8
+        index_int8 = index_cache.dtype == torch.int8
         wait_for_kv_layer_from_connector(self.layer_name)
         query, index_query = minimax_qknorm_rope_cache(
             qkv,
@@ -615,6 +619,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # backends retain their existing BF16 query contract.
             query_fp8=key_cache.dtype == torch.float8_e4m3fn
             and (main_meta.num_prefills == 0 or getattr(self.impl, "use_union_attention", False)),
+            index_scale=(
+                index_pair[1]
+                if index_int8 and isinstance(index_pair, (tuple, list))
+                else None
+            ),
+            k_scale=self.kv_cache[2] if kv_int8 else None,
+            v_scale=self.int8_v_scale if kv_int8 else None,
         )
         with attention_transfer_window():
             topk_idx = self.indexer(index_query)

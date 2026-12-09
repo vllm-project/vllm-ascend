@@ -35,7 +35,7 @@ def make_layer():
     [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype", "int8_cache"],
 )
 @pytest.mark.parametrize("use_dspark", [False, True])
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
 def test_fusion_guard(unsupported, use_dspark, cache_dtype):
     layer = make_layer()
     layer.use_dspark = use_dspark
