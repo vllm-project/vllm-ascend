@@ -234,6 +234,25 @@ Check the server's `/metrics` endpoint for
 `vllm:ascend_store_load_get_keys_total` to track keys read by AscendStore.
 A request served from the local prefix cache may leave both counters unchanged.
 
+### Global Hot pool
+
+Set `global_hot_pool_rows` in `--attention-config` to enable experimental global
+Hot caching. For example, add
+`"hisparse_config":{"eager_host_mirror":true,"global_hot_pool_rows":32768}`
+to the attention options in the example above. Use the matching vLLM Core
+build that exposes this option. The global pool uses the same execution
+stream as attention during eager execution and ACLGraph capture/replay.
+This mode currently requires PCP=1 and compatible packed KV row layouts
+across layers on each NPU. The configured rows must cover at least one
+query's Top-K. Each NPU has its own pool.
+
+All decode requests and participating layers compete for the same Hot
+capacity. Requests that select the same row from a shared Host page in the
+same layer reuse its cached copy. Rows found in Resident are staged into a
+bounded workspace for attention. Decode launches consume each chunk before
+its Hot slots are reused. The policy uses ordered demand loading from Host
+memory.
+
 ## Configuration Parameters
 
 | Parameter | Description |

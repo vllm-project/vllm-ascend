@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -55,7 +56,7 @@ def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor,
 
 
 @torch.inference_mode(False)
-def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
+def prepare_hisparse_workspaces(forward_context: dict[str, Any], global_hot_rows: int | None = None) -> None:
     """Create real next-binding storage before Worker memory profiling.
 
     Core fixes group geometry when loading the model. Retain one scratch owner
@@ -64,12 +65,32 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     """
     from vllm.v1.worker.workspace import current_workspace_manager
 
+    global_hot_pool = None
+    global_hot_geometry = None
+    global_hot_layers = set()
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
             continue
         runtime = cache.runtime
         group = runtime.index_group
+        if global_hot_rows is not None and runtime not in global_hot_layers:
+            from vllm_ascend.hisparse.global_lru import GlobalHotPool
+
+            topk = group.shared_topk.device_topk_rows.shape[1]
+            geometry = (topk, runtime.row_width, runtime.kv_dtype, runtime.device)
+            if global_hot_pool is None:
+                global_hot_geometry = geometry
+                pool_key = ("ascend_hisparse_global_hot", global_hot_rows, geometry)
+                global_hot_pool = current_workspace_manager().get_persistent_resource(
+                    pool_key, partial(GlobalHotPool, global_hot_rows, *geometry)
+                )
+            elif geometry != global_hot_geometry:
+                raise ValueError("Global HiSparse Hot requires compatible KV row layouts across layers")
+            layer_id = len(global_hot_layers)
+            global_hot_layers.add(runtime)
+            runtime._ascend_global_hot_pool = global_hot_pool
+            runtime._ascend_global_hot_layer = layer_id
         workspace = getattr(group, "_ascend_profiled_resolver", None)
         if workspace is None:
             # Identity, not shape, separates groups. The manager key does not
