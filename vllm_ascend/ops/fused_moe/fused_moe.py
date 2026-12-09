@@ -343,6 +343,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     def _maybe_fused_muls_add(self, shared_output: torch.Tensor | None, fused_output: torch.Tensor) -> torch.Tensor:
         """Combine expert outputs, using fused scale/add where supported."""
         if not self._megamoe_shared_expert_fused:
+            # FP16 must use the existing overflow-safe scaling of the shared output.
             if (
                 self._explicit_muls_add
                 and shared_output is not None
