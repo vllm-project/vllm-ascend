@@ -36,6 +36,64 @@ from vllm_ascend.models.deepseek_v41.model import (
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 
 
+@pytest.mark.parametrize(
+    ("deepgemm", "mode", "is_draft", "replicas"),
+    [
+        (False, "static", True, 16),
+        (False, "dynamic", True, 16),
+        (True, "static", True, 16),
+        (True, "dynamic", True, 0),
+        (True, "dynamic", False, 16),
+    ],
+)
+def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_draft, replicas):
+    from vllm_ascend.distributed.eplb.placement import slice_static_role_rows
+
+    module = deepseek_v41_module
+    group = SimpleNamespace(size=lambda: 16)
+    monkeypatch.setattr(module, "get_ep_group", lambda: SimpleNamespace(device_group=group, rank_in_group=0))
+    monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(module, "get_ascend_config", lambda: SimpleNamespace(eplb_config=SimpleNamespace(mode=mode)))
+    monkeypatch.setattr(module, "is_deepgemm_mega_moe_requested", lambda: deepgemm)
+    monkeypatch.setattr(module, "GateLinear", lambda **_: torch.nn.Module())
+    make_experts = MagicMock(return_value=torch.nn.Module())
+    monkeypatch.setattr(module, "FusedMoEFactory", make_experts)
+    config = SimpleNamespace(
+        n_routed_experts=384,
+        n_shared_experts=None,
+        num_hash_layers=0,
+        hidden_size=16,
+        moe_intermediate_size=16,
+        num_experts_per_tok=6,
+        norm_topk_prob=True,
+    )
+    parallel = SimpleNamespace(
+        use_sequence_parallel_moe=False,
+        enable_eplb=True,
+        eplb_config=SimpleNamespace(num_redundant_experts=16),
+    )
+
+    layer = module.DeepseekV41MoE(config, parallel, prefix="mtp.0.mlp", is_draft_layer=is_draft)
+
+    assert layer.enable_eplb is bool(replicas)
+    assert layer.n_physical_experts == 384 + replicas
+    assert make_experts.call_args.kwargs["enable_eplb"] is bool(replicas)
+    assert make_experts.call_args.kwargs["num_redundant_experts"] == replicas
+    if mode == "static":
+        row = list(range(384)) + list(range(16))
+        snapshot = {
+            "ep_size": 16,
+            "draft": {"num_logical_experts": 384, "num_redundant_experts": 16, "physical_to_logical_map": [row]},
+        }
+        moe_model = SimpleNamespace(
+            moe_layers=[layer],
+            num_logical_experts=layer.n_logical_experts,
+            num_redundant_experts=layer.n_redundant_experts,
+        )
+        assert slice_static_role_rows(snapshot, "draft", moe_model, group) == [row]
+
+
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
     spec = AscendSlidingWindowMLASpec(
         block_size=128,

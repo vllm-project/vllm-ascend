@@ -290,11 +290,14 @@ class DeepseekV41MoE(nn.Module):
             return_bias=False,
         )
 
-        # Load balancing settings.
-        eplb_config = parallel_config.eplb_config
-        # MRV2 registers expert load views for the target model.
-        self.enable_eplb = parallel_config.enable_eplb and not is_draft_layer
-        self.n_redundant_experts = eplb_config.num_redundant_experts if self.enable_eplb else 0
+        # Keep the configured placement for static snapshots and other MoE backends.
+        ascend_config = get_ascend_config()
+        self.enable_eplb = parallel_config.enable_eplb
+        self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
+        if is_draft_layer and is_deepgemm_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
+            # The DeepGEMM draft keeps its checkpoint placement during target migration.
+            self.enable_eplb = False
+            self.n_redundant_experts = 0
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
@@ -302,7 +305,7 @@ class DeepseekV41MoE(nn.Module):
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
         self.physical_expert_end = self.physical_expert_start + self.n_local_physical_experts
 
-        self.is_fusion_moe_shared_experts_enabled = getattr(get_ascend_config(), "mix_placement", False)
+        self.is_fusion_moe_shared_experts_enabled = getattr(ascend_config, "mix_placement", False)
         if config.n_shared_experts is None or self.is_fusion_moe_shared_experts_enabled:
             self.shared_experts = None
         else:
