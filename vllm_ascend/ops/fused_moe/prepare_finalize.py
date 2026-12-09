@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
@@ -458,6 +459,132 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
 
         return self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
 
+    def prepare_with_local_topk(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        select_experts: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+        *,
+        input_ids: torch.Tensor | None = None,
+        quant_type=QuantType.NONE,
+    ) -> tuple[MoEPrepareOutput, torch.Tensor, torch.Tensor]:
+        """Route local rows, then gather hidden states and packed routes.
+
+        For PCP, the DP gather still moves full router logits so that DP
+        padding rows are routed exactly like the existing path; only the PCP
+        gather switches to the packed payload. For a DP-only AllGather, routing
+        runs on each DP-padded shard before the DP gather, so the logits
+        collective is replaced as well.
+
+        Padding precedes routing so empty shards and padded expert assignments
+        follow the same semantics as routing the gathered logits.
+        """
+        assert not self._use_ep_sequence_parallel()
+        dp_size = self.moe_config.dp_size
+        pcp_size = self.moe_config.pcp_size
+        assert dp_size > 1 or pcp_size > 1
+
+        if pcp_size > 1:
+            hidden_states, router_logits = self._prepare_dp_inputs(hidden_states, router_logits)
+            input_ids = self._align_input_ids_with_local_rows(input_ids)
+            self.num_tokens_pcp = hidden_states.shape[0]
+            pad_size = _EXTRA_CTX.max_tokens_across_pcp - self.num_tokens_pcp
+            if pad_size > 0:
+                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+                if input_ids is not None:
+                    input_ids = nn.functional.pad(input_ids, (0, pad_size))
+        else:
+            self.num_tokens = hidden_states.shape[0]
+            pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
+            if pad_size > 0:
+                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+                if input_ids is not None:
+                    input_ids = nn.functional.pad(input_ids, (0, pad_size))
+
+        topk_weights, topk_ids = select_experts(hidden_states, router_logits, input_ids=input_ids)
+        packed_routes, route_layout = self._pack_local_routes(topk_weights, topk_ids)
+
+        pertoken_scale = None
+        if pcp_size > 1:
+            # Quantize each token on its owner before replicating it across
+            # PCP, matching _prepare_with_dp_group. LoRA keeps FP activations.
+            if getattr(self, "lora_context", None) is None and hidden_states.shape[0] > 0:
+                if quant_type == QuantType.W8A8:
+                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+                elif quant_type == QuantType.W8A8MXFP:
+                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                        hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
+                    )
+            hidden_states = get_pcp_group().all_gather(hidden_states, dim=0)
+            packed_routes = get_pcp_group().all_gather(packed_routes, dim=0)
+            if pertoken_scale is not None:
+                pertoken_scale = get_pcp_group().all_gather(pertoken_scale, dim=0)
+        else:
+            hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
+            packed_routes = self.moe_config.dp_group.all_gather(packed_routes, 0)
+
+        topk_weights, topk_ids = self._unpack_local_routes(packed_routes, route_layout)
+        prepare_output = MoEPrepareOutput(
+            hidden_states=hidden_states,
+            router_logits=packed_routes,
+            mc2_mask=None,
+            padded_hidden_states_shape=None,
+            pertoken_scale=pertoken_scale,
+        )
+        return prepare_output, topk_weights, topk_ids
+
+    def _align_input_ids_with_local_rows(self, input_ids: torch.Tensor | None) -> torch.Tensor | None:
+        """Apply the DP half of prepare's layout without the PCP gather."""
+        if input_ids is None:
+            return None
+        if self.moe_config.dp_size > 1:
+            pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
+            if pad_size > 0:
+                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+            input_ids = self.moe_config.dp_group.all_gather(input_ids, 0)
+        return input_ids
+
+    @staticmethod
+    def _pack_local_routes(
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[torch.dtype, torch.dtype, int, int]]:
+        """Pack routes into one int32 payload for a single collective."""
+        weight_dtype, id_dtype = topk_weights.dtype, topk_ids.dtype
+        compact_int32 = weight_dtype == torch.float32 and id_dtype == torch.int32
+        if compact_int32:
+            top_k = topk_ids.shape[-1]
+            packed_routes = torch.cat((topk_weights.contiguous().view(torch.int32), topk_ids.contiguous()), dim=-1)
+            return packed_routes, (weight_dtype, id_dtype, top_k, 0)
+        # Preserve native dtypes, including INT64 ids from grouped routing.
+        weight_bytes = topk_weights.shape[-1] * topk_weights.element_size()
+        id_bytes = topk_ids.shape[-1] * topk_ids.element_size()
+        packed_bytes = torch.cat(
+            (topk_weights.contiguous().view(torch.uint8), topk_ids.contiguous().view(torch.uint8)), dim=-1
+        )
+        packed_bytes = nn.functional.pad(packed_bytes, (0, -(weight_bytes + id_bytes) % 4))
+        return packed_bytes.view(torch.int32), (weight_dtype, id_dtype, weight_bytes, id_bytes)
+
+    @staticmethod
+    def _unpack_local_routes(
+        packed_routes: torch.Tensor,
+        layout: tuple[torch.dtype, torch.dtype, int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Split a gathered payload back into ``(weights, ids)`` bit-exactly."""
+        weight_dtype, id_dtype, first, second = layout
+        if second == 0:
+            top_k = first
+            topk_weights = packed_routes[:, :top_k].contiguous().view(torch.float32)
+            topk_ids = packed_routes[:, top_k:].contiguous()
+            return topk_weights, topk_ids
+        weight_bytes, id_bytes = first, second
+        packed_bytes = packed_routes.contiguous().view(torch.uint8)
+        topk_weights = packed_bytes[:, :weight_bytes].contiguous().view(weight_dtype)
+        topk_ids = packed_bytes[:, weight_bytes : weight_bytes + id_bytes].contiguous().view(id_dtype)
+        return topk_weights, topk_ids
+
     def _prepare_with_ep_group(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
     ) -> MoEPrepareOutput:
@@ -493,6 +620,25 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             pertoken_scale=pertoken_scale,
         )
 
+    def _prepare_dp_inputs(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Keep DP padding/gather and finalize metadata identical on both paths."""
+        if self.moe_config.dp_size > 1:
+            max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
+
+            self.num_tokens = hidden_states.shape[0]
+            pad_size = max_tokens_across_dp - self.num_tokens
+            if pad_size > 0:
+                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+
+            # All-gather across DP group
+            hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
+            router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
+
+        return hidden_states, router_logits
+
     def _prepare_with_dp_group(
         self,
         hidden_states: torch.Tensor,
@@ -509,18 +655,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
-        if self.moe_config.dp_size > 1:
-            max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
-
-            self.num_tokens = hidden_states.shape[0]
-            pad_size = max_tokens_across_dp - self.num_tokens
-            if pad_size > 0:
-                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
-                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
-
-            # All-gather across DP group
-            hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
-            router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
+        hidden_states, router_logits = self._prepare_dp_inputs(hidden_states, router_logits)
 
         pertoken_scale = None
         if self.moe_config.pcp_size > 1:
