@@ -944,7 +944,6 @@ Expected output: MetaService starts successfully with no errors.
     # See Configuration Parameters section for detailed parameter descriptions
     if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }; then
         echo 200000 > /proc/sys/vm/nr_hugepages
-        export MC_STORE_USE_HUGEPAGE=1
         export HCCL_IF_IP=$LOCAL_IP
         export GLOO_SOCKET_IFNAME=$NIC_NAME
         export TP_SOCKET_IFNAME=$NIC_NAME
@@ -1059,7 +1058,6 @@ Expected output: MetaService starts successfully with no errors.
     # See Configuration Parameters section for detailed parameter descriptions
     if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }; then
         echo 200000 > /proc/sys/vm/nr_hugepages
-        export MC_STORE_USE_HUGEPAGE=1
         export HCCL_IF_IP=$LOCAL_IP
         export GLOO_SOCKET_IFNAME=$NIC_NAME
         export TP_SOCKET_IFNAME=$NIC_NAME
