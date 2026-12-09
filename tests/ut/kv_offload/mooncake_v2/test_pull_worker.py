@@ -1493,6 +1493,7 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
 @pytest.mark.parametrize("missing", [None, "remote_tp_rank_groups", "remote_layer_index_pairs"])
 def test_remote_metadata_lrus_refresh_and_recover_together(monkeypatch, missing):
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    thread.remote_metadata_lock = threading.Lock()
     names = ("remote_metadata", "remote_tp_rank_groups", "remote_layer_index_pairs")
     for name in names:
         setattr(thread, name, LRUCache(maxsize=2))

@@ -220,8 +220,8 @@ def test_pull_uses_cached_peer_endpoint_with_or_without_ft(ft):
     recv = NS(
         remote_metadata={"peer": old},
         remote_metadata_lock=threading.Lock(),
-        remote_tp_rank_groups={},
-        remote_layer_index_pairs={},
+        remote_tp_rank_groups={"peer": {}},
+        remote_layer_index_pairs={"peer": {}},
         vllm_config=NS(parallel_config=NS(enable_fault_tolerance=ft)),
         encoder=Mock(),
         decoder=NS(decode=lambda _: new),
