@@ -118,4 +118,24 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
+# ** File: platform/patch_scheduler_kv_connector.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.sched.scheduler.Scheduler.update_from_output`
+#    Why:
+#       On 0-token steps under UniprocExecutor (TP=1), P-side pull workers have
+#       no local completions and return EMPTY_MODEL_RUNNER_OUTPUT
+#       (kv_connector_output=None). Upstream skips update_connector_output()
+#       when kv_connector_output is None, leaving scheduler-side ACKs and
+#       expired leases undrained while preemption is deferred.
+#    How:
+#       When self.connector.has_pending_block_frees() is True and
+#       kv_connector_output is None, pass a shallow copy carrying an empty
+#       KVConnectorOutput() to the original update_from_output().
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/72823
+#    Future Plan:
+#       Remove this patch once upstream vLLM PR #72823 lands in all supported
+#       vLLM versions.
+import vllm_ascend.patch.platform.patch_scheduler_kv_connector  # noqa: F401,E402
+
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
