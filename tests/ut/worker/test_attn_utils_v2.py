@@ -1054,6 +1054,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
+            use_mla=False,
         ),
     )
     kv_cache_config = _get_kv_cache_config_deepseek_v4_main(vllm_config, groups, num_blocks=num_blocks)
@@ -1091,7 +1092,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     assert allocations == [backing_size]
     cache_views: dict[str, torch.Tensor] = {}
     for layer_name, views in caches.items():
-        assert isinstance(views, list) and len(views) == 1
+        assert isinstance(views, tuple) and len(views) == 1
         assert isinstance(views[0], torch.Tensor)
         cache_views[layer_name] = views[0]
     assert len({view.untyped_storage().data_ptr() for view in cache_views.values()}) == 1
@@ -1475,6 +1476,7 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
             dtype=torch.bfloat16,
             hf_config=hf_config,
             hf_text_config=hf_config,
+            use_mla=False,
         ),
         cache_config=cache_config,
         kv_transfer_config=None,
@@ -4067,3 +4069,332 @@ def test_hisparse_mla_excluded_from_mamba_page_padding(monkeypatch):
     specs = attn_utils.get_kv_cache_spec(config)
     assert specs["layer_1.dense_attn"].page_size_padded == mamba_spec.page_size_bytes
     assert specs["layer_0.hisparse_attn"].page_size_padded is None
+
+
+def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+    from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheConfig, KVCacheLayout, KVCacheTensor, MambaSpec
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+
+    mamba_spec = MambaSpec(
+        block_size=128,
+        shapes=((4, 16), (8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    ring_spec = CircularBufferSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=32,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    mla_single_spec = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=32,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    hidden_spec = HiddenStateCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    num_blocks = 2
+    specs = [
+        ("mamba.0", mamba_spec, GDNAttentionBackend),
+        ("ring.0", ring_spec, GDNAttentionBackend),
+        ("mla_single.0", mla_single_spec, GDNAttentionBackend),
+        ("hidden.0", hidden_spec, GDNAttentionBackend),
+    ]
+    total_bytes = num_blocks * sum(s.page_size_bytes for _, s, _ in specs)
+    tensors = []
+    offset = 0
+    for name, spec, _ in specs:
+        layer_bytes = num_blocks * spec.page_size_bytes
+        tensors.append(
+            KVCacheTensor(
+                size=total_bytes,
+                layers=[name],
+                offset=offset,
+                layer_stride=layer_bytes,
+                block_stride=spec.page_size_bytes,
+            )
+        )
+        offset += layer_bytes
+    config = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=tensors, kv_cache_groups=[])
+    backing = torch.zeros(total_bytes, dtype=torch.int8)
+    groups = [
+        AttentionGroup(backend, [name], spec, idx) for idx, (name, spec, backend) in enumerate(specs)
+    ]
+    caches = attn_utils.create_kv_cache_runtime_views(
+        config,
+        backing,
+        groups,
+        [128, 4, 128, 128],
+        {},
+        layout=KVCacheLayout.LBNHC,
+    )
+    conv, ssm = caches["mamba.0"]
+    assert conv.shape == (2, 4, 16) and conv.dtype == torch.bfloat16
+    assert ssm.shape == (2, 8, 8) and ssm.dtype == torch.float32
+    assert isinstance(caches["ring.0"], torch.Tensor) and caches["ring.0"].shape == (2, 1, 4, 32)
+    assert isinstance(caches["mla_single.0"], torch.Tensor) and caches["mla_single.0"].shape == (2, 1, 32, 32)
+    assert isinstance(caches["hidden.0"], torch.Tensor) and caches["hidden.0"].shape == (2, 1, 128, 64)
+
+
+def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayout, KVCacheTensor, KVQuantMode
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+    quant_spec = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        kv_quant_mode=KVQuantMode.CUSTOM,
+    )
+    quant_cfg = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * quant_spec.page_size_bytes,
+                layers=["layer.0"],
+                layer_stride=2 * quant_spec.page_size_bytes,
+                block_stride=quant_spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[],
+    )
+    k, v = attn_utils.create_kv_cache_runtime_views(
+        quant_cfg,
+        torch.zeros(2 * quant_spec.page_size_bytes, dtype=torch.int8),
+        [AttentionGroup(AscendAttentionBackend, ["layer.0"], quant_spec, 0)],
+        [128],
+        {},
+        layout=KVCacheLayout.LBHNC,
+    )["layer.0"]
+    assert k.shape == (2, 2, 128, 64) and v.shape == (2, 2, 128, 64)
+
+    padded_spec = FullAttentionSpec(
+        block_size=256,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        page_size_padded=256 * 2 * 64 * 2 * 2 + 128,
+    )
+    padded_cfg = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * padded_spec.page_size_bytes,
+                layers=["layer.0"],
+                layer_stride=2 * padded_spec.page_size_bytes,
+                block_stride=padded_spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[],
+    )
+    pk, pv = attn_utils.create_kv_cache_runtime_views(
+        padded_cfg,
+        torch.zeros(2 * padded_spec.page_size_bytes, dtype=torch.int8),
+        [AttentionGroup(AscendAttentionBackend, ["layer.0"], padded_spec, 0)],
+        [128],
+        {},
+    )["layer.0"]
+    assert pk.shape == (4, 128, 2, 64) and pv.shape == (4, 128, 2, 64)
+    assert pk.stride(0) * pk.element_size() == padded_spec.page_size_bytes // 2
+
+    indivisible_spec = replace(padded_spec, page_size_padded=256 * 2 * 64 * 2 * 2 + 1)
+    with pytest.raises(ValueError, match="adjacent physical kernel slots"):
+        attn_utils.create_kv_cache_runtime_views(
+            replace(
+                padded_cfg,
+                kv_cache_tensors=[
+                    KVCacheTensor(
+                        size=2 * indivisible_spec.page_size_bytes,
+                        layers=["layer.0"],
+                        layer_stride=2 * indivisible_spec.page_size_bytes,
+                        block_stride=indivisible_spec.page_size_bytes,
+                    )
+                ],
+            ),
+            torch.zeros(2 * indivisible_spec.page_size_bytes, dtype=torch.int8),
+            [AttentionGroup(AscendAttentionBackend, ["layer.0"], indivisible_spec, 0)],
+            [128],
+            {},
+        )
+    for bad_layout in (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC):
+        with pytest.raises(ValueError, match="layer-compact, block-compact"):
+            attn_utils.create_kv_cache_runtime_views(
+                quant_cfg,
+                torch.zeros(2 * quant_spec.page_size_bytes, dtype=torch.int8),
+                [AttentionGroup(AscendAttentionBackend, ["layer.0"], quant_spec, 0)],
+                [128],
+                {},
+                layout=bad_layout,
+            )
+    sfa_spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        dtype=torch.bfloat16,
+    )
+    with pytest.raises(ValueError, match="does not support KV cache layout"):
+        attn_utils.create_kv_cache_runtime_views(
+            KVCacheConfig(
+                num_blocks=2,
+                kv_cache_tensors=[
+                    KVCacheTensor(
+                        size=2 * sfa_spec.page_size_bytes,
+                        layers=["layer.0"],
+                        layer_stride=2 * sfa_spec.page_size_bytes,
+                        block_stride=sfa_spec.page_size_bytes,
+                    )
+                ],
+                kv_cache_groups=[],
+            ),
+            torch.zeros(2 * sfa_spec.page_size_bytes, dtype=torch.int8),
+            [AttentionGroup(AscendSFABackend, ["layer.0"], sfa_spec, 0)],
+            [128],
+            {},
+            layout=KVCacheLayout.LBHNC,
+        )
+
+
+def test_create_kv_cache_runtime_views_pa_contiguous_and_padded_strided(monkeypatch):
+    """Verify PA contiguous views, padded hybrid strided views, and contiguous-padded errors."""
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.attention import attention_v1
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+    full_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.float16)
+    padded_full_spec = replace(full_spec, page_size_padded=full_spec.page_size_bytes + 128)
+    mamba_spec = MambaSpec(block_size=128, shapes=((4, 16),), dtypes=(torch.bfloat16,))
+    num_blocks = 2
+    impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    impl.sliding_window = None
+    layers = {"full.0": SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend, num_heads=4, impl=impl)}
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(runner_type="generate"),
+        speculative_config=None,
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
+    )
+    monkeypatch.setattr(attention_v1, "requires_contiguous_pa_kv_cache", lambda *_args: True)
+
+    pure_bytes = num_blocks * full_spec.page_size_bytes
+    pure_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=pure_bytes,
+                layers=["full.0"],
+                offset=0,
+                layer_stride=pure_bytes,
+                block_stride=full_spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["full.0"], kv_cache_spec=full_spec)],
+    )
+    pure_caches = attn_utils.create_kv_cache_runtime_views(
+        pure_config,
+        torch.zeros(pure_bytes, dtype=torch.int8),
+        [AttentionGroup(AscendAttentionBackend, ["full.0"], full_spec, 0)],
+        [128],
+        {},
+        attn_layers=layers,
+        vllm_config=vllm_config,
+    )
+    k, v = pure_caches["full.0"]
+    assert k.shape == v.shape == (2, 128, 2, 64)
+    assert k.is_contiguous() and v.is_contiguous()
+    assert v.data_ptr() == k.data_ptr() + k.nbytes
+
+    padded_bytes = num_blocks * padded_full_spec.page_size_bytes
+    mamba_bytes = num_blocks * mamba_spec.page_size_bytes
+    total_bytes = padded_bytes + mamba_bytes
+    hybrid_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=total_bytes,
+                layers=["full.0"],
+                offset=0,
+                layer_stride=padded_bytes,
+                block_stride=padded_full_spec.page_size_bytes,
+            ),
+            KVCacheTensor(
+                size=total_bytes,
+                layers=["mamba.0"],
+                offset=padded_bytes,
+                layer_stride=mamba_bytes,
+                block_stride=mamba_spec.page_size_bytes,
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=["full.0"], kv_cache_spec=padded_full_spec),
+            KVCacheGroupSpec(layer_names=["mamba.0"], kv_cache_spec=mamba_spec),
+        ],
+    )
+    hybrid_caches = attn_utils.create_kv_cache_runtime_views(
+        hybrid_config,
+        torch.zeros(total_bytes, dtype=torch.int8),
+        [
+            AttentionGroup(AscendAttentionBackend, ["full.0"], padded_full_spec, 0),
+            AttentionGroup(GDNAttentionBackend, ["mamba.0"], mamba_spec, 1),
+        ],
+        [128, 128],
+        {},
+        attn_layers=layers,
+        vllm_config=vllm_config,
+    )
+    hk, hv = hybrid_caches["full.0"]
+    assert not hk.is_contiguous()
+    assert hk[0].is_contiguous() and hv[0].is_contiguous()
+    assert hk.stride(0) * hk.element_size() == padded_full_spec.page_size_bytes
+    assert hv.data_ptr() == hk.data_ptr() + hk[0].nbytes
+    (conv,) = hybrid_caches["mamba.0"]
+    assert conv.shape == (2, 4, 16) and conv.dtype == torch.bfloat16
+
+    sfa_padded_spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        dtype=torch.bfloat16,
+        page_size_padded=128 * 576 * 2 + 128,
+    )
+    sfa_padded_bytes = num_blocks * sfa_padded_spec.page_size_bytes
+    sfa_padded_cfg = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=sfa_padded_bytes,
+                layers=["sfa.0"],
+                offset=0,
+                layer_stride=sfa_padded_bytes,
+                block_stride=sfa_padded_spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["sfa.0"], kv_cache_spec=sfa_padded_spec)],
+    )
+    with pytest.raises(ValueError, match="Contiguous cache components"):
+        attn_utils.create_kv_cache_runtime_views(
+            sfa_padded_cfg,
+            torch.zeros(sfa_padded_bytes, dtype=torch.int8),
+            [AttentionGroup(AscendSFABackend, ["sfa.0"], sfa_padded_spec, 0)],
+            [128],
+            {},
+        )
