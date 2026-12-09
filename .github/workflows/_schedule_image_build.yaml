@@ -243,11 +243,15 @@ jobs:
     - name: Tag digest to prevent GC
       if: ${{ inputs.should_push }}
       run: |
+        SHORT_DIGEST="${{ steps.build.outputs.digest }}"
+        SHORT_DIGEST="${SHORT_DIGEST#sha256:}"
+        SHORT_DIGEST="${SHORT_DIGEST:0:12}"
+
         SUFFIX=""
         if [ -n "${{ inputs.suffix }}" ]; then
           SUFFIX="-${{ inputs.suffix }}"
         fi
-        TAG="nightly-${{ steps.tag_pattern.outputs.pattern }}${SUFFIX}-${{ matrix.runner_info.tag }}-temp"
+        TAG="nightly-${{ steps.tag_pattern.outputs.pattern }}${SUFFIX}-${{ matrix.runner_info.tag }}-${SHORT_DIGEST}-temp"
         echo "Creating temp tag: ${{ inputs.swr_temp_repo }}:$TAG"
 
         # Copy the digest to a temp tag to prevent GC. The build uses
