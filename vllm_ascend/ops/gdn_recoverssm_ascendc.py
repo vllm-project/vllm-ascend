@@ -60,7 +60,7 @@ def gdn_recoverssm_compact(
         return
     channels = conv_state_ref.shape[1]
     tile = select_compact_tile(channels, conv_history_len, align_mode)
-    if tile is None or (dim_stride is not None and dim_stride != 1):
+    if tile is None or dim_stride != 1:
         raise ValueError(
             f"Unsupported AscendC compact geometry: channels={channels}, history={conv_history_len}, "
             f"align={align_mode}, dim_stride={dim_stride}"

@@ -17,7 +17,7 @@
 #include "gdn_recoverssm_common.h"
 #include "types.h"
 
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
 template <bool Align>
 class GdnRecoverSSMCommitBf16Kernel {
@@ -302,7 +302,7 @@ extern void gdn_recoverssm_commit_bf16_impl(
     int32_t src_stride,
     bool align)
 {
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
     if (align) {
         gdn_recoverssm_commit_bf16_a1<<<48, nullptr, stream>>>(
             table, src, counts, finals, bounds, prefixes, rows, layers, src_stride);

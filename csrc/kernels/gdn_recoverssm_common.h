@@ -13,7 +13,7 @@ constexpr int32_t kRecordGmPitch = 257;
 constexpr int32_t kRecordUbPitch = 264;
 constexpr float kInvSqrt128 = 0.08838834764831845f;
 
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
 template <typename T>
 __aicore__ inline AscendC::LocalTensor<T> AllocUb(

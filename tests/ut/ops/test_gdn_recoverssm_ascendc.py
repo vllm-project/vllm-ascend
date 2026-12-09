@@ -81,22 +81,23 @@ def test_compact_dispatch_and_validation(monkeypatch):
     assert call_args[0] is conv_ref
     assert call_args[9:17] == (2, 2, 1, 0, 2560, 3, 2560, True)
 
-    with pytest.raises(ValueError, match="Unsupported AscendC compact geometry"):
-        ops_mod.gdn_recoverssm_compact(
-            conv_ref,
-            base_addrs,
-            block_strides,
-            dim_strides,
-            token_strides,
-            indices,
-            lens,
-            finals,
-            bounds,
-            recov,
-            conv_history_len=3,
-            align_mode=False,
-            dim_stride=2,
-        )
+    for bad_dim_stride in (None, 2):
+        with pytest.raises(ValueError, match="Unsupported AscendC compact geometry"):
+            ops_mod.gdn_recoverssm_compact(
+                conv_ref,
+                base_addrs,
+                block_strides,
+                dim_strides,
+                token_strides,
+                indices,
+                lens,
+                finals,
+                bounds,
+                recov,
+                conv_history_len=3,
+                align_mode=False,
+                dim_stride=bad_dim_stride,
+            )
 
 
 def test_verify_and_commit_bf16_dispatch(monkeypatch):

@@ -17,7 +17,7 @@
 #include "kernel_operator.h"
 #include "types.h"
 
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
 class GdnRecoverSSMStepMetaKernel {
 public:
@@ -367,7 +367,7 @@ extern void gdn_recoverssm_step_meta_impl(
     int32_t tokens, int32_t rows, int32_t index_stride,
     int32_t pages, int32_t page_rows, int32_t write_row_map)
 {
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
     gdn_recoverssm_step_meta_kernel<<<1, nullptr, stream>>>(
         starts, slots, meta, tokens, rows, index_stride, pages, page_rows, write_row_map);
 #endif
@@ -379,7 +379,7 @@ extern void gdn_recoverssm_pack_verify_impl(
     int32_t q_stride, int32_t k_stride, int32_t a_stride, int32_t b_stride,
     bool precomputed_exp, bool alog_bf16, bool bias_bf16, uint32_t block_dim)
 {
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
     gdn_recoverssm_pack_verify_kernel<<<block_dim, nullptr, stream>>>(
         q, k, a, b, alog, bias, meta, packed, gates,
         q_stride, k_stride, a_stride, b_stride,

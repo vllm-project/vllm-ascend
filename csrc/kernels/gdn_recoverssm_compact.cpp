@@ -17,7 +17,7 @@
 #include "gdn_recoverssm_common.h"
 #include "types.h"
 
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
 class GdnRecoverSSMCompactKernel {
 public:
@@ -192,7 +192,7 @@ extern void gdn_recoverssm_compact_impl(
     int32_t rows, int32_t layers, int32_t src_stride, int32_t null_page,
     int32_t channels, int32_t history, int32_t tile, bool align, bool index_is_int64, uint32_t block_dim)
 {
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
     gdn_recoverssm_compact_kernel<<<block_dim, nullptr, stream>>>(
         base_addr, block_strides, token_strides, source, counts, finals, boundaries, lengths,
         rows, layers, src_stride, null_page, channels, history, tile,

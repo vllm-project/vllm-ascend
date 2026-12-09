@@ -17,7 +17,7 @@
 #include "gdn_recoverssm_common.h"
 #include "types.h"
 
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
 namespace {
 
@@ -583,7 +583,7 @@ extern void gdn_recoverssm_verify_bf16_cube_impl(
     int32_t pages, int64_t replay_stride, int32_t value_stride, float norm_eps,
     bool prefetch_state, int32_t norm_mode, bool norm_weight_fp32)
 {
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
     gdn_recoverssm_verify_bf16_cube_kernel<<<24u, nullptr, stream>>>(
         state, slots, packed, gate, yws, gws, v, replay, output, norm_z, norm_w,
         pages, replay_stride, value_stride, norm_eps,

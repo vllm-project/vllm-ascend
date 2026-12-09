@@ -763,6 +763,9 @@ void gdn_recoverssm_step_meta(
     int64_t tokens, int64_t rows, int64_t index_stride, int64_t pages, int64_t page_rows, int64_t write_row_map)
 {
     TORCH_CHECK(rows <= 256, "gdn_recoverssm_step_meta: rows must be <= 256, got ", rows);
+    TORCH_CHECK(starts.scalar_type() == torch::kInt32 && slots.scalar_type() == torch::kInt32 &&
+                    meta.scalar_type() == torch::kInt32,
+                "gdn_recoverssm_step_meta: starts, slots, and meta must be int32");
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     void *p_st = starts.data_ptr(), *p_sl = slots.data_ptr(), *p_mt = meta.data_ptr();
     at_npu::native::OpCommand cmd;
@@ -834,6 +837,10 @@ void gdn_recoverssm_commit_bf16(
     (void)state;
     (void)replay;
     TORCH_CHECK(rows <= 256, "gdn_recoverssm_commit_bf16: rows must be <= 256, got ", rows);
+    TORCH_CHECK(src.scalar_type() == torch::kInt32 && counts.scalar_type() == torch::kInt32 &&
+                    finals.scalar_type() == torch::kInt32 && bounds.scalar_type() == torch::kInt32 &&
+                    prefixes.scalar_type() == torch::kInt32,
+                "gdn_recoverssm_commit_bf16: index/metadata tensors must be int32");
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     void *p_tb = table.data_ptr(), *p_src = src.data_ptr(), *p_cnt = counts.data_ptr();
     void *p_fin = finals.data_ptr(), *p_bnd = bounds.data_ptr(), *p_pfx = prefixes.data_ptr();
