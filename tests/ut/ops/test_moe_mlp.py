@@ -169,6 +169,49 @@ class TestW8A8FusedMoEMethod(unittest.TestCase):
         mock_gmm.assert_called_once()
         self.assertIs(mock_gmm.call_args.kwargs["weight"][0], layer.w13_weight)
 
+    def test_apply_gmm1_act_quant_triton_forwards_swiglu_limit(self):
+        method = self._make_method()
+        layer = _w8a8_layer()
+        mlp_compute_input = _mlp_compute_input(layer=layer, fusion=False, swiglu_limit=10.0)
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic._EXTRA_CTX",
+                SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER),
+            ),
+            patch("torch_npu.npu_grouped_matmul", return_value=["gmm1_out"], create=True),
+            patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.HAS_TRITON", True),
+            patch(
+                "vllm_ascend.ops.triton.activation.swiglu_quant.swiglu_quant",
+                return_value=("quant_out", "qscale"),
+            ) as mock_sq,
+            patch("torch_npu.npu_dynamic_quant", return_value=("qx", "pscale"), create=True),
+        ):
+            out, scale = method.apply_gmm1_act_quant(mlp_compute_input)
+        self.assertEqual((out, scale), ("quant_out", "qscale"))
+        mock_sq.assert_called_once()
+        self.assertEqual(mock_sq.call_args.kwargs["swiglu_limit"], 10.0)
+
+    def test_apply_gmm1_act_quant_non_triton_uses_clipped_swiglu_when_limit_set(self):
+        method = self._make_method()
+        layer = _w8a8_layer()
+        mlp_compute_input = _mlp_compute_input(layer=layer, fusion=False, swiglu_limit=10.0)
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic._EXTRA_CTX",
+                SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER),
+            ),
+            patch("torch_npu.npu_grouped_matmul", return_value=["gmm1_out"], create=True),
+            patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.HAS_TRITON", False),
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.DeviceOperator.clipped_swiglu",
+                return_value="clipped_out",
+            ) as mock_clipped,
+            patch("torch_npu.npu_dynamic_quant", return_value=("quant_out", "qscale"), create=True),
+        ):
+            out, scale = method.apply_gmm1_act_quant(mlp_compute_input)
+        self.assertEqual((out, scale), ("quant_out", "qscale"))
+        mock_clipped.assert_called_once_with("gmm1_out", swiglu_limit=10.0, swiglu_alpha=1.0, swiglu_beta=0.0)
+
     def test_apply_gmm1_uses_soft_quant_matmul(self):
         method = self._make_method()
         layer = _w8a8_layer()
