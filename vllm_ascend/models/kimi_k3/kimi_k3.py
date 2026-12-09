@@ -718,8 +718,9 @@ class AscendKimiDSAAttention(AscendKimiMLAAttention):
     """Kimi projections and output gate on the shared GLM/DeepSeek SFA stack."""
 
     def __init__(self, config, vllm_config: VllmConfig, prefix: str, topk_indices_buffer) -> None:
-        # This constructor is patched by Ascend: it builds the same indexer,
-        # cache layers, MLA wrapper, and sparse backend used by GLM DSA.
+        # Reuse the native DeepSeek MLA constructor: it builds the same
+        # indexer, cache layers, MLA wrapper, and sparse backend used by GLM
+        # DSA, and it already owns the IndexCache/MTP skip schedule.
         DeepseekV2MLAAttention.__init__(
             self,
             vllm_config=vllm_config,

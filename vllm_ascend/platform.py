@@ -783,6 +783,39 @@ class NPUPlatform(Platform):
                 )
 
     @classmethod
+    def _disable_unsupported_dcp_q_replicate(cls, vllm_config: VllmConfig) -> None:
+        """Drop Q replication for MLA paths that cannot consume it.
+
+        Upstream selects the DCP-group Q projection from the parallel config
+        (and from ``VLLM_DCP_Q_REPLICATE`` when that env var is set). Ascend's
+        SFA attention backend and LoRA adapters do not support the replicated
+        Q layout, so the request has to be withdrawn before any layer is
+        built.
+        """
+        parallel = vllm_config.parallel_config
+        if parallel.decode_context_parallel_size <= 1 or parallel.prefill_context_parallel_size > 1:
+            # Neither the config field nor the env var can turn Q replication
+            # on here, so there is nothing to withdraw.
+            return
+        requested = bool(parallel.dcp_q_replicate) or envs_vllm.is_set("VLLM_DCP_Q_REPLICATE")
+        if not requested:
+            return
+
+        from vllm_ascend.utils import dcp_q_replicate_unsupported_reason
+
+        reason = dcp_q_replicate_unsupported_reason(vllm_config)
+        if reason is None:
+            return
+
+        logger.warning_once("Ascend dcp_q_replicate is not supported for %s; disabling Q replication.", reason)
+        parallel.dcp_q_replicate = False
+        if envs_vllm.is_set("VLLM_DCP_Q_REPLICATE"):
+            # The env var wins over the config field in upstream's selection
+            # logic, so force it off as well. is_set() stays true, which keeps
+            # the env-var branch on a value that resolves to False.
+            os.environ["VLLM_DCP_Q_REPLICATE"] = "0"
+
+    @classmethod
     def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
         pp_size = vllm_config.parallel_config.pipeline_parallel_size
         if pp_size <= 1:
@@ -872,6 +905,7 @@ class NPUPlatform(Platform):
                 if ratios:
                     config.compress_ratios = list(ratios)
 
+        cls._disable_unsupported_dcp_q_replicate(vllm_config)
         cls._validate_indexer_pp_config(vllm_config)
 
         _validate_target_dcp_config(vllm_config)

@@ -574,27 +574,19 @@
 #
 # ** 2. File: worker/patch_deepseek_v2.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.models.deepseek_v2.DeepseekV2MLAAttention.__init__`
-#    Why:
-#       GLM-5.2 checkpoints omit `Indexer` weights on shared-indexer layers,
-#       while GLM-5.1 IndexCache overrides only skip top-k computation and keep
-#       per-layer `Indexer` weights. Treating both layouts alike breaks GLM-5.1
-#       weight loading.
-#    How:
-#       Skip `Indexer` construction only when the layer both skips top-k and is
-#       explicitly marked `shared` in `indexer_types`. MTP layers always retain
-#       a complete `Indexer`. The runtime `skip_topk` handed to the MLA wrapper
-#       is additionally masked with `not is_mtp_layer` (same as upstream
-#       deepseek_v2.py): MTP layers must never start in skip mode, because they
-#       compute their own indices at draft step 0 and toggle at runtime via
-#       `set_skip_topk` (index_share_for_mtp_iteration).
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/45895
-#    Future Plan:
-#       Remove this patch when vLLM Ascend depends on a vLLM version that includes
-#       PR #45895.
+#   `vllm.model_executor.models.deepseek_v2.DeepseekV2MLAAttention.__init__`
+#   is intentionally NOT patched. Upstream already owns every piece that used
+#   to be copied here:
+#     - the DCP-group Q projection class, which resolves to
+#       `AscendDCPGroupColumnParallelLinear` through `REGISTERED_ASCEND_OPS`;
+#     - the IndexCache/IndexShare construction schedule
+#       (`index_topk_pattern` / `index_topk_freq`), including the MTP masking;
+#     - `is_inplace_rope`, `allow_short_prefill_indexer_scoring_skip`, and the
+#       q_lora_rank/cache_config assertions.
+#   The Ascend-only SFA/LoRA guards that used to live here moved to
+#   `NPUPlatform._disable_unsupported_dcp_q_replicate`.
 #
-#   2. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model.__init__`
+#   1. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model.__init__`
 #    Why:
 #       GLM-5.3 uses the generic DeepseekV2Model on Ascend, where the last PP
 #       stage lacks the target embedding required by DFlash2's sharing check.
@@ -611,7 +603,7 @@
 #       Remove only this embedding provisioning when the minimum supported vLLM
 #       version provides it in DeepseekV2Model; keep the unrelated PP transport.
 #
-#   3. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model.forward`
+#   2. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model.forward`
 #      `vllm.model_executor.models.deepseek_v2.DeepseekV2ForCausalLM.set_aux_hidden_state_layers`
 #    Why:
 #       Ascend needs residual-aware aux capture, TP/SP gathering, and shared
@@ -626,7 +618,7 @@
 #       Remove the forward patch when upstream extension points cover Ascend
 #       capture, gathering, and TopK transport without copying the forward.
 #
-#   4. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model`
+#   3. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model`
 #    Why:
 #       vLLM main #66177 identifies aux decoders by EagleModelMixin and moves
 #       remote-state aggregation into PPHandler. Copying release-only fields

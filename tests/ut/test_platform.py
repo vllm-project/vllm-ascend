@@ -253,6 +253,72 @@ def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
         _validate_initial_dcp_kv_interleave(config)
 
 
+def _dcp_q_replicate_config(*, index_topk=None, compress_ratios=None, lora=False, requested=True):
+    hf_text_config = SimpleNamespace()
+    if index_topk is not None:
+        hf_text_config.index_topk = index_topk
+    if compress_ratios is not None:
+        hf_text_config.compress_ratios = compress_ratios
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=hf_text_config),
+        parallel_config=SimpleNamespace(
+            dcp_q_replicate=requested,
+            decode_context_parallel_size=2,
+            prefill_context_parallel_size=1,
+        ),
+        lora_config=SimpleNamespace() if lora else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "index_topk,lora,expected",
+    [
+        (2048, False, False),  # SFA cannot consume the replicated-Q layout
+        (None, True, False),  # LoRA wrappers do not implement the layout
+        (None, False, True),  # plain MLA keeps the request untouched
+    ],
+)
+def test_disable_unsupported_dcp_q_replicate(index_topk, lora, expected, monkeypatch):
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    vllm_config = _dcp_q_replicate_config(index_topk=index_topk, lora=lora)
+
+    NPUPlatform._disable_unsupported_dcp_q_replicate(vllm_config)
+
+    assert vllm_config.parallel_config.dcp_q_replicate is expected
+
+
+def test_disable_dcp_q_replicate_ignores_single_dcp(monkeypatch):
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    vllm_config = _dcp_q_replicate_config(index_topk=2048)
+    vllm_config.parallel_config.decode_context_parallel_size = 1
+
+    NPUPlatform._disable_unsupported_dcp_q_replicate(vllm_config)
+
+    assert vllm_config.parallel_config.dcp_q_replicate is True
+
+
+def test_disable_dcp_q_replicate_keeps_v4_compressed_cache(monkeypatch):
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    vllm_config = _dcp_q_replicate_config(index_topk=2048, compress_ratios=[0, 4])
+
+    NPUPlatform._disable_unsupported_dcp_q_replicate(vllm_config)
+
+    assert vllm_config.parallel_config.dcp_q_replicate is True
+
+
+def test_disable_dcp_q_replicate_overrides_env_var(monkeypatch):
+    import vllm.envs as envs_vllm
+
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
+    vllm_config = _dcp_q_replicate_config(index_topk=2048, requested=None)
+
+    NPUPlatform._disable_unsupported_dcp_q_replicate(vllm_config)
+
+    # The env var wins over the config field upstream, so it has to be forced off.
+    assert os.environ["VLLM_DCP_Q_REPLICATE"] == "0"
+    assert envs_vllm.VLLM_DCP_Q_REPLICATE is False
+
+
 @pytest.mark.parametrize(
     "partition",
     ["20,23", "19,24", "28,15", "20,8,15", "23,20", "21,22", "17,26", "20,4,19"],

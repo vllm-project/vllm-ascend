@@ -14,7 +14,6 @@ import vllm_ascend.worker.v2.pp_transport as pp_transport
 from vllm_ascend.patch.worker.patch_deepseek_v2 import (
     _patched_deepseek_v2_model_init,
     _patched_forward,
-    _should_skip_indexer_init,
 )
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
@@ -54,56 +53,37 @@ def _aux_handler_fixture(model, last_rank):
     return handler
 
 
-@pytest.mark.parametrize("non_causal", [None, False, True])
-def test_mla_constructor_preserves_decode_mask_flag(monkeypatch, non_causal):
-    for name in ("DeepSeekV2FusedQkvAProjLinear", "ColumnParallelLinear", "RowParallelLinear", "RMSNorm"):
-        monkeypatch.setattr(patch_deepseek_v2, name, lambda *args, **kwargs: torch.nn.Identity())
-    monkeypatch.setattr(patch_deepseek_v2, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(patch_deepseek_v2, "get_rope", lambda *args, **kwargs: torch.nn.Identity())
-    wrapper = Mock(return_value=torch.nn.Identity())
-    monkeypatch.setattr(patch_deepseek_v2, "MultiHeadLatentAttentionWrapper", wrapper)
-    options = {} if non_causal is None else {"non_causal_multi_token_decode": non_causal}
-    attention = torch.nn.Module()
-    patch_deepseek_v2._deepseek_v2_mla_attention_init(
-        attention,
-        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1)),
-        config=_config(rms_norm_eps=1e-5, rope_parameters={"rope_type": "default"}),
-        hidden_size=32,
-        num_heads=4,
-        qk_nope_head_dim=4,
-        qk_rope_head_dim=4,
-        v_head_dim=8,
-        q_lora_rank=16,
-        kv_lora_rank=8,
-        prefix="model.layers.0.self_attn",
-        **options,
-    )
-    assert wrapper.call_args.kwargs["non_causal_multi_token_decode"] is (non_causal is True)
+def test_find_topk_indices_buffer_reads_wrapper():
+    from vllm_ascend.patch.worker.patch_deepseek_v2 import _find_topk_indices_buffer
+
+    buffer = torch.zeros((8, 2), dtype=torch.int32)
+    # Ascend wrapper: property forwarding to the impl, present on every layer.
+    wrapper = SimpleNamespace(topk_indices_buffer=buffer)
+    layer = SimpleNamespace(self_attn=SimpleNamespace(mla_attn=wrapper))
+
+    assert _find_topk_indices_buffer([layer]) is buffer
 
 
-def test_glm51_skip_topk_keeps_per_layer_indexer():
-    assert not _should_skip_indexer_init(
-        _config(),
-        "model.layers.2.self_attn",
-        skip_topk=True,
-    )
+def test_find_topk_indices_buffer_falls_back_to_impl():
+    from vllm_ascend.patch.worker.patch_deepseek_v2 import _find_topk_indices_buffer
+
+    buffer = torch.zeros((8, 2), dtype=torch.int32)
+    # Upstream wrapper: no attribute without an indexer, but the impl always has it.
+    wrapper = SimpleNamespace()
+    wrapper.mla_attn = SimpleNamespace(impl=SimpleNamespace(topk_indices_buffer=buffer))
+    layer = SimpleNamespace(self_attn=SimpleNamespace(mla_attn=wrapper))
+
+    assert _find_topk_indices_buffer([layer]) is buffer
 
 
-def test_glm52_shared_layer_skips_indexer_init():
-    assert _should_skip_indexer_init(
-        _config(indexer_types=["full", "full", "shared"]),
-        "model.layers.2.self_attn",
-        skip_topk=True,
-    )
+def test_find_topk_indices_buffer_skips_non_mla_layers():
+    from vllm_ascend.patch.worker.patch_deepseek_v2 import _find_topk_indices_buffer
 
+    mha_layer = SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=torch.zeros(1)))
+    pp_missing_layer = SimpleNamespace()
 
-def test_mtp_layer_keeps_indexer():
-    indexer_types = ["full"] * 80 + ["shared"]
-    assert not _should_skip_indexer_init(
-        _config(indexer_types=indexer_types),
-        "model.layers.80.self_attn",
-        skip_topk=True,
-    )
+    assert _find_topk_indices_buffer([mha_layer, pp_missing_layer]) is None
+    assert _find_topk_indices_buffer([]) is None
 
 
 @pytest.mark.parametrize("last_rank", [False, True])
@@ -313,7 +293,11 @@ def test_model_init_adds_pp_topk_receive_buffer(monkeypatch):
 
     def original_init(model, *, vllm_config, prefix):
         model.embed_tokens = torch.nn.Identity()
-        model.layers = [SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=topk_indices_buffer))]
+        model.layers = [
+            SimpleNamespace(
+                self_attn=SimpleNamespace(mla_attn=SimpleNamespace(topk_indices_buffer=topk_indices_buffer))
+            )
+        ]
         model.config = _config(
             num_hidden_layers=8,
             indexer_types=["full", "shared", "shared", "shared"] * 2,
