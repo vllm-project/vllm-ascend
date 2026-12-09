@@ -278,7 +278,7 @@ def draft_c8_attention(query, rows, selected, sink, scale, *, block_size=None):
         layout_kv = "PA_BSND"
     result = c8_sparse_attention(
         query[:, None].contiguous(),
-        packed.view(torch.float8_e4m3fn),
+        packed.view(FP8),
         indices,
         sink.contiguous(),
         scale,
