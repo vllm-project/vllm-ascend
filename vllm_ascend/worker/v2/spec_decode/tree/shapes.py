@@ -23,10 +23,12 @@ Convention:
   ``parent[i] == i - 1``.
 """
 
+import os
+
 import torch
 
 T_MAX = 16  # Ascend TND fused-attention per-request query limit
-D_MAX = 6  # Root plus up to 5 speculative draft levels
+D_MAX = int(os.environ.get("TREE_D_MAX", "6"))  # Root plus draft levels (6 for MTP-5, 8/16 for DFlash)
 
 
 def chain(n: int) -> list[int]:
