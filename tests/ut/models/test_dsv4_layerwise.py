@@ -40,10 +40,12 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
     if independent is not None:
         extra["layerwise_independent_layers"] = independent
     runtime = SimpleNamespace(
+        additional_config={},
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(
             hf_config=hf,
             hf_text_config=hf,
+            use_mla=False,
             get_num_layers=lambda _: count,
             get_total_num_hidden_layers=lambda: count,
             enforce_eager=True,

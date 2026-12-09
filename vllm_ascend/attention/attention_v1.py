@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 import torch_npu
@@ -25,7 +25,7 @@ import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionBackend,
     AttentionCGSupport,
@@ -39,7 +39,8 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
     register_backend,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -52,6 +53,7 @@ from vllm_ascend.attention.utils import (
     _select_seq_lens,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
+    requires_contiguous_pa_kv_cache,
     split_decodes_and_prefills,
     uses_pcp_sharded_layout,
     using_paged_attention,
@@ -63,6 +65,7 @@ from vllm_ascend.compilation.updatable_graph import (
 from vllm_ascend.core.kv_cache_compat import (
     CrossAttentionSpec,
     EncoderOnlyAttentionSpec,
+    FullAttentionSpec,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -78,35 +81,60 @@ _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
-    # Standard GQA/MHA kernels (PA, FIA, DCP, and all PD connectors) consume
-    # contiguous K and V component planes within each layer's byte slice.
-    uses_contiguous_cache_components: ClassVar[bool] = True
-
-    @staticmethod
-    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        return tuple(components)
 
     @classmethod
-    def get_runtime_shapes(
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    @classmethod
+    def uses_contiguous_cache_components(
+        cls,
+        spec: AttentionSpec | None = None,
+        *,
+        layer: Any = None,
+        vllm_config: VllmConfig | None = None,
+    ) -> bool:
+        if cls is not AscendAttentionBackend or type(spec) is not FullAttentionSpec or spec.head_size != spec.head_size_v:
+            return False
+        vllm_config = vllm_config or get_current_vllm_config_or_none()
+        if vllm_config is None or spec.page_size_bytes != spec.real_page_size_bytes:
+            return False
+        if layer is not None and getattr(layer, "impl", None) is not None:
+            return requires_contiguous_pa_kv_cache(layer, vllm_config, spec)
+        return (
+            vllm_config.model_config.runner_type != "pooling"
+            and using_paged_attention(None, vllm_config, spec.head_size)
+        )
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
         cls,
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Describe standard GQA/MHA K/V components as [kernel_blocks, heads, tokens, bytes]."""
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe standard GQA/MHA K/V components in physical [B, N, H, C] or [B, H, N, C] order."""
         if cls is not AscendAttentionBackend:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
-            raise ValueError(f"Unified runtime views do not support HND layout ({envs_vllm.VLLM_KV_CACHE_LAYOUT}).")
-        tokens = kernel_block_size or spec.num_states
-        blocks = num_blocks * (spec.num_states // tokens)
-        elem_size = get_dtype_size(spec.dtype)
-        head_size_v = getattr(spec, "head_size_v", spec.head_size)
-        return (
-            (blocks, spec.num_kv_heads, tokens, spec.head_size * elem_size),
-            (blocks, spec.num_kv_heads, tokens, head_size_v * elem_size),
-        )
+        if (
+            spec.tokens_per_state != 1
+            or spec.num_head_slots is not None
+            or spec.state_content_bytes is not None
+            or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR, KVQuantMode.CUSTOM)
+        ):
+            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        if layout is KVCacheLayout.LBHNC:
+            prefix = (runtime_blocks, spec.num_kv_heads, block_size)
+        elif layout is KVCacheLayout.LBNHC:
+            prefix = (runtime_blocks, block_size, spec.num_kv_heads)
+        else:
+            raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
+        return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
 
     @staticmethod
     def get_name() -> str:
@@ -620,7 +648,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.kv_cache_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
-        self.use_bnsd_kv_cache = self.kv_cache_layout in ("LBHNC", "HND")
+        self._use_bnsd_kv_cache: bool | None = None
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -661,6 +689,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
         self._layer_name: str | None = None
+
+    @property
+    def use_bnsd_kv_cache(self) -> bool:
+        if self._use_bnsd_kv_cache is not None:
+            return self._use_bnsd_kv_cache
+        layout = self.vllm_config.cache_config.kv_cache_layout
+        return (layout if isinstance(layout, str) else self.kv_cache_layout) in ("LBHNC", "HND", "BLHNC")
+
+    @use_bnsd_kv_cache.setter
+    def use_bnsd_kv_cache(self, value: bool) -> None:
+        self._use_bnsd_kv_cache = bool(value)
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
         layer_name = layer.layer_name if layer is not None else self._layer_name
