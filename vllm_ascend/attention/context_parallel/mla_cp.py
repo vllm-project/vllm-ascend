@@ -583,6 +583,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             }
         if attention_kind is CPKVScope.CURRENT and getattr(current, "cu", None) is not None:
             cu, used_q = current.cu, current.used_q
+            # Windowed DCP sets cu/used_q as a pair; other current paths leave
+            # both unset and fall through to the flash scope.
+            assert used_q is not None, "DCP window current scope requires paired cu/used_q"
         else:
             cu, used_q = flash.cu, flash.used_q
         output, lse = adapter.attention(

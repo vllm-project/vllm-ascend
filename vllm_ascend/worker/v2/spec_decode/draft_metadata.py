@@ -77,6 +77,8 @@ def update_draft_attn_metadata(speculator: Any, attn_metadata: dict[str, Any], n
     """Match padded Q lengths and align KV rows only for the FIA backend."""
     query_lens_list = [(i + 1) * speculator.num_query_per_req for i in range(num_reqs_padded)]
     for layer_name, metadata in attn_metadata.items():
+        if metadata is None:
+            continue
         if getattr(metadata, "external_flashmla", None) is not None:
             continue
         decode_metadata = getattr(metadata, "decode", None)
@@ -85,7 +87,7 @@ def update_draft_attn_metadata(speculator: Any, attn_metadata: dict[str, Any], n
         decode_metadata.actual_seq_lengths_q = query_lens_list
         # Backend subclasses can use different metadata contracts (e.g.
         # device-length CANN FlashAttn). Restrict KV trimming to FIA itself.
-        if speculator.attn_backends[layer_name] is not AscendAttentionBackend:
+        if speculator.attn_backends.get(layer_name) is not AscendAttentionBackend:
             continue
         # The builder may append a synthetic request for the padded Q tail.
         # Uniform Q already covers that tail, so discard its extra KV row.

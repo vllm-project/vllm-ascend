@@ -59,8 +59,8 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             type(builder)
             for groups in runner.attn_groups
             for group in groups
-            if any(name not in draft_layer_names for name in group.layer_names)
-            for builder in group.metadata_builders
+            if any(name not in draft_layer_names for name in getattr(group, "layer_names", []) or [])
+            for builder in getattr(group, "metadata_builders", []) or []
         }
         if not target_builders or not target_builders <= supported:
             return False
