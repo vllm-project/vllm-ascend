@@ -22,7 +22,7 @@ def make_runner(tokens=16384, pcp=16, requests=64, query=4, method="mtp", dcp=1)
     runner.max_num_reqs = requests
     runner.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp),
-        model_config=SimpleNamespace(enforce_eager=True),
+        model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(model_type="test")),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, cudagraph_capture_sizes=[]),
     )
     runner.speculative_config = SimpleNamespace(
@@ -215,3 +215,47 @@ def test_dcp_budget_still_covers_prefill_graph():
     config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
     config.compilation_config.prefill_cudagraph_capture_token_sizes = [4096]
     assert get_pcp_profile_num_tokens(config, runner.max_num_tokens, runner.max_num_reqs) == 4096
+
+
+@pytest.mark.parametrize("randomize_inputs", [False, True])
+def test_mrv2_prewarms_bounded_moe_graphs_before_activation_peak(randomize_inputs):
+    runner = make_runner()
+    runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    runner.device = SimpleNamespace(index=0)
+    runner._dummy_run = Mock()
+    segments = [
+        dict(device=0, segment_pool_id=(0, 0), total_size=1000, allocated_size=800),
+        dict(device=0, segment_pool_id=(0, 1), total_size=900, allocated_size=300),
+        dict(device=0, segment_pool_id=(0, 1), total_size=200, allocated_size=100),
+        dict(device=1, segment_pool_id=(0, 2), total_size=500, allocated_size=50),
+    ]
+
+    def profile(**kwargs):
+        assert runner._dummy_run.call_count == 2 and runner.max_num_tokens == 1392
+        snapshot.assert_not_called()
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=None),
+        patch("vllm_ascend.worker.v2.model_runner.override_mrv2_in_profile_run", return_value=nullcontext()),
+        patch.object(GPUModelRunner, "profile_run", side_effect=profile) as parent,
+        patch("vllm_ascend.ops.fused_moe.prefill_graph.prefill_moe_graph_sizes", return_value=(1024, 128)),
+        patch("vllm_ascend.worker.v2.model_runner.torch.npu.memory_snapshot", return_value=segments) as snapshot,
+    ):
+        runner.profile_run(randomize_inputs=randomize_inputs)
+    parent.assert_called_once_with(randomize_inputs=randomize_inputs)
+    assert runner.max_num_tokens == 16384 and runner.prefill_moe_graph_pool_slack == 700
+    assert [c.args for c in runner._dummy_run.call_args_list] == [(1024,), (128,)]
+    assert all(
+        c.kwargs == dict(skip_attn=True, is_profile=True, skip_eplb=True, randomize_inputs=randomize_inputs)
+        for c in runner._dummy_run.call_args_list
+    )
+
+
+def test_mrv2_shutdown_releases_prefill_moe_graphs():
+    runner = make_runner()
+    runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
+    runner.model_config = SimpleNamespace(_prefill_moe_graphs=object())
+    with patch.object(GPUModelRunner, "shutdown") as parent:
+        runner.shutdown()
+    parent.assert_called_once_with()
+    assert not hasattr(runner.model_config, "_prefill_moe_graphs")
