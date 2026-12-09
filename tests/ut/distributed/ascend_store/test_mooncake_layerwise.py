@@ -109,7 +109,7 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
 
     def test_key_major_ranges_use_full_object_offsets(self):
         request = ReqMeta("r1", block_ids=[2], block_hashes=[])
-        request.save_block_keys = ["key"]
+        request.transfer.save_block_keys = ["key"]
         task = LayerTransferTask(
             layer_id=1,
             layer_idx_in_group=1,
@@ -149,9 +149,10 @@ class TestMooncakeLayerBatchBuilder(unittest.TestCase):
                     block_ids_by_group_np=[block_table] if is_save else None,
                     block_ids_np=None if is_save else block_table,
                 )
-                request.save_block_keys = request.load_block_keys = ["first", "second", None, None, "third"]
-                request.save_key_block_offset = request.load_key_block_offset = 1018
-                request.save_last_block_key = request.load_last_block_key = "tail"
+                transfer = request.transfer
+                transfer.save_block_keys = transfer.load_block_keys = ["first", "second", None, None, "third"]
+                transfer.save_key_block_offset = transfer.load_key_block_offset = 1018
+                transfer.save_last_block_key = transfer.load_last_block_key = "tail"
                 task = LayerTransferTask(
                     layer_id=1,
                     layer_idx_in_group=1,
@@ -208,7 +209,7 @@ class TestMooncakeLayerSaveSession(unittest.TestCase):
             session_tracker=tracker,
         )
         request = ReqMeta("r1", block_ids=[2, 3], block_hashes=[], is_last_chunk=True)
-        request.save_block_keys = ["key", "key2"]
+        request.transfer.save_block_keys = ["key", "key2"]
 
         for layer_id in range(2):
             task = LayerTransferTask(
@@ -315,8 +316,8 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker._data_plane._prepare_single_put_session(request)
 
         worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0"], [60])
-        self.assertEqual(request.save_key_block_offset, 1)
-        self.assertEqual(request.save_block_keys, ["model@6831@0"])
+        self.assertEqual(request.transfer.save_key_block_offset, 1)
+        self.assertEqual(request.transfer.save_block_keys, ["model@6831@0"])
 
     def test_decode_save_starts_only_missing_prefill_ancestors_and_decode_key(self):
         worker = self._make_worker()
@@ -337,7 +338,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker._data_plane._prepare_single_put_session(request)
 
         worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0", "model@6832@0"], [60, 60])
-        self.assertEqual(request.save_block_keys, [None, "model@6831@0", "model@6832@0"])
+        self.assertEqual(request.transfer.save_block_keys, [None, "model@6831@0", "model@6832@0"])
 
     def test_full_remote_hit_loads_last_block_even_when_vllm_keeps_one_token(self):
         worker = self._make_worker()
@@ -351,8 +352,8 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         slots = worker._data_plane._prepare_single_get_session(request)
 
         self.assertEqual(len(slots), 4)
-        self.assertEqual(request.load_block_keys[-1], "model@6833@0")
-        self.assertIsNone(request.load_last_block_key)
+        self.assertEqual(request.transfer.load_block_keys[-1], "model@6833@0")
+        self.assertIsNone(request.transfer.load_last_block_key)
 
     def test_next_chunk_reloads_committed_prefix_without_new_load_spec(self):
         worker = self._make_worker()
@@ -375,7 +376,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker._process_load_for_layer_batch([request], 0)
 
         self.assertEqual(slots, [("model@6830@0", 10, 0)])
-        self.assertEqual(request.load_block_keys, ["model@6830@0"])
+        self.assertEqual(request.transfer.load_block_keys, ["model@6830@0"])
         self.assertEqual(len(worker.layer_load_tasks[0]), 1)
         block_range = worker.layer_load_tasks[0][0].block_ranges[0]
         self.assertEqual((block_range.start_block, block_range.end_block), (0, 1))
@@ -393,10 +394,10 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         slots = worker._data_plane._prepare_single_get_session(request)
 
         self.assertEqual(
-            request.load_block_keys,
+            request.transfer.load_block_keys,
             ["model@6830@0", "model@r1_lastblock@0"],
         )
-        self.assertIsNone(request.load_last_block_key)
+        self.assertIsNone(request.transfer.load_last_block_key)
         self.assertEqual(slots[-1], ("model@r1_lastblock@0", 11, 1))
 
 

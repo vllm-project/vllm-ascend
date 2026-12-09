@@ -308,6 +308,9 @@ a5:
       - name: singlecard-ops-a5
         os: linux-aarch64-a5-8
         tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
+      - name: situ-mx-interface-a5
+        os: linux-aarch64-a5-8
+        tests: tests/e2e/nightly/single_node/ops/integration/test_situ_mx_quant.py
       - name: mr-v2-mtp-logprobs-a5
         os: linux-aarch64-a5-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py

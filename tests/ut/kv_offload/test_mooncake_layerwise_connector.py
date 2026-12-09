@@ -1436,6 +1436,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
             return_value={("decoder", 30300): {"local_block_ids": [3], "remote_block_ids": [5], "trans_count": 1}}
         )
         self.connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
+        self.connector._kv_transfer_config = self.worker.vllm_config.kv_transfer_config
         self.connector._is_kv_producer = True
         self.connector._connector_metadata = None
         self.connector.connector_worker = self.worker
@@ -1528,6 +1529,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
     def test_consumer_receive_tracking_stays_in_start_load(self):
         self.connector._is_kv_producer = False
         self.worker.vllm_config.kv_transfer_config = SimpleNamespace(is_kv_producer=False, is_kv_consumer=True)
+        self.connector._kv_transfer_config = self.worker.vllm_config.kv_transfer_config
         self.worker.request_map = {}
         self.worker._recving_metadata = {}
         self.worker.virtual_request = set()

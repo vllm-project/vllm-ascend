@@ -7,6 +7,8 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from vllm.compilation import breakable_cudagraph
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend.device import device_config
@@ -366,9 +368,11 @@ def test_state_without_engram_window_is_passthrough(runtime, monkeypatch):
 
 
 @pytest.mark.parametrize("dummy", [False, True])
-def test_graph_producer_stages_fixed_coordinates_without_external_submission(runtime, monkeypatch, dummy):
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+def test_graph_producer_stages_fixed_coordinates_without_external_submission(runtime, monkeypatch, dummy, mode):
     model = make_model()
     state = make_state(model, monkeypatch)
+    state._cg_mode = mode
     query = torch.full((5,), -99, dtype=torch.int32)
     valid = torch.tensor([-99], dtype=torch.int32)
     state._engram_graph_inputs = dict(engram_query_start_loc=query, engram_valid_token_count=valid)
@@ -506,38 +510,78 @@ def test_pcp_global_history_feeds_local_padded_lookup_buffers(runtime, monkeypat
 
 
 @pytest.mark.parametrize("failure", [None, "producer", "consumer"])
-def test_graph_producer_is_inside_forward_and_always_joins(runtime, failure):
-    calls, _, aux, _ = runtime
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypatch, failure, mode):
+    calls, context, aux, _ = runtime
+    context.cudagraph_runtime_mode = mode
+    monkeypatch.setattr(breakable_cudagraph, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(breakable_cudagraph, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        breakable_cudagraph,
+        "weak_ref_tensor",
+        lambda value: value.detach() if isinstance(value, torch.Tensor) else value,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "CUDAGraph",
+        lambda: SimpleNamespace(capture_begin=lambda: None, capture_end=lambda: None, replay=lambda: None),
+    )
     model = make_model()
     valid = torch.tensor([0], dtype=torch.int32)
+    input_ids, positions, lookback, query = torch.arange(4), torch.arange(4), torch.full((4, 2), -1), torch.zeros(5)
+    capture = BreakableCUDAGraphCapture()
+    phases: list[tuple[str, bool]] = []
+    main = torch.npu.current_stream()
+    original_join = main.wait_stream
+    original_wait = main.wait_event
+
+    def join(stream):
+        phases.append(("join", capture._capturing))
+        original_join(stream)
+
+    def wait(event):
+        phases.append(("wait", capture._capturing))
+        original_wait(event)
+
+    monkeypatch.setattr(main, "wait_stream", join)
+    monkeypatch.setattr(main, "wait_event", wait)
 
     def produce(*args, **kwargs):
+        phases.append(("producer", capture._capturing))
         assert torch.npu.current_stream() is aux
-        assert kwargs["valid_token_count"] is valid
-        assert not kwargs.get("force_dummy", False)
-        calls.append(("producer",))
         if failure == "producer":
             raise RuntimeError("producer")
+        kwargs["mask_output_buffer"].copy_(torch.arange(8) < kwargs["valid_token_count"])
+        kwargs["mask_ready_event"].record(aux)
+        for event in kwargs["ready_events"].values():
+            event.record(aux)
 
     model.prepare_engram = Mock(side_effect=produce)
 
     def run():
-        with model.captured_engram_inputs(
-            torch.arange(4), torch.arange(4), torch.full((4, 2), -1), torch.zeros(5), valid
-        ) as inputs:
-            assert torch.npu.current_stream().name == "main"
-            assert "engram_graph_events" not in inputs  # ordinary in-graph events
-            calls.append(("consumer",))
+        with capture, model.captured_engram_inputs(input_ids, positions, lookback, query, valid) as inputs:
+            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_mask_ready_event"])
+            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_pending"][1])
             if failure == "consumer":
                 raise RuntimeError("consumer")
+            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_pending"][2])
 
     if failure:
         with pytest.raises(RuntimeError, match=failure):
             run()
     else:
         run()
+    in_graph = mode == CUDAGraphMode.FULL
+    waits = 0 if failure == "producer" else 2 if failure == "consumer" else 3
+    assert phases == [("producer", in_graph)] + [("wait", in_graph)] * waits + [("join", in_graph)]
     assert calls[0] == ("reuse", "main") and calls[-1] == ("join", "aux")
-    assert model._engram_graph_events == {}
+    if failure is None and not in_graph:
+        valid.fill_(3)
+        phases.clear()
+        capture.replay()
+        assert phases == [("producer", False), *[("wait", False)] * 3, ("join", False)]
+        _, mask = model._get_engram_input_buffers()
+        assert mask.tolist() == [True, True, True, False, False, False, False, False]
 
 
 @pytest.mark.parametrize(
