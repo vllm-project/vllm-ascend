@@ -105,6 +105,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/rlhf/state_transitions/test_sleep_level2_reload.py: 190
   tests/e2e/pull_request/one_card/rlhf/state_transitions/test_release_kv_cache.py: 380
   tests/e2e/pull_request/one_card/test_sampler.py: 240
+  tests/e2e/pull_request/one_card/test_tokenizer_cache.py: 180
   tests/e2e/pull_request/one_card/test_turboquant_finalize.py: 50
   tests/e2e/pull_request/one_card/test_vlm.py: 650
   tests/e2e/pull_request/one_card/test_xlite.py: 250
