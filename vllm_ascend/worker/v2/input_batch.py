@@ -91,6 +91,20 @@ class AscendInputBatch(InputBatch):
         uniform_token_count: int | None = None,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
+        # Upstream CPU tests (e.g. tests/v1/cudagraph/test_cudagraph_manager.py)
+        # build plain vllm InputBuffers and call the patched
+        # InputBatch.make_dummy. They lack the Ascend-only metadata
+        # (dummy_num_tokens / seq_lens_np), so fall back to the upstream
+        # dummy batch instead of touching Ascend-only attributes.
+        if not isinstance(input_buffers, AscendInputBuffers):
+            return InputBatch.make_dummy(
+                num_reqs,
+                num_tokens,
+                input_buffers,
+                max_query_len=max_query_len,
+                is_padding=is_padding,
+                **({} if vllm_version_is("0.34.0") else {"uniform_token_count": uniform_token_count}),
+            )  # type: ignore[return-value]
         # The incoming count includes graph padding. Save it for the model input
         # views below, while building query metadata from the original scheduled
         # count used for DP synchronization. Only _dummy_run supplies that override.
