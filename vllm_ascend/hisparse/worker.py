@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
-from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
@@ -44,19 +43,6 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             is_host_writer=is_host_writer,
             **host_leader_kwargs,
         )
-        self._global_hot_pool = getattr(cache_handles[0].runtime, "_ascend_global_hot_pool", None)
-        hot_rows = getattr(self.vllm_config.attention_config.hisparse_config, "global_hot_pool_rows", None)
-        if hot_rows is not None and self._global_hot_pool is None:
-            raise RuntimeError("Global HiSparse Hot workspace was not initialized")
-        if self._global_hot_pool is not None:
-            host_rows = cache_handles[0].runtime.host_cache.size(0)
-            if any(
-                getattr(handle.runtime, "_ascend_global_hot_pool", None) is not self._global_hot_pool
-                or handle.runtime.host_cache.size(0) != host_rows
-                for handle in cache_handles
-            ):
-                raise ValueError("Global HiSparse Hot requires a shared pool and uniform source row namespace")
-            self._global_hot_pool.reset()
         self.cache_layer_names = tuple(cache_layer_names)
         self.shared_host_region = manager.shared_region if manager is not None else None
         self._host_write_sync = (
@@ -75,21 +61,9 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             super()._restore_pages(transfers)
 
     def invalidate_blocks(self, block_ids, request_state_indices):
-        pool = getattr(self, "_global_hot_pool", None)
-        if pool is not None and block_ids:
-            runtime = self.cache_handles[0].runtime
-            recycled = async_tensor_h2d(block_ids, runtime.device, torch.int64)
-            pool.invalidate(recycled, runtime.host_cache.size(0), self.kernel_block_size)
-            return
         owner = getattr(self, "_ascend_recycled_invalidator", None)
         if owner is None or not owner.try_call(self, block_ids, request_state_indices):
             return super().invalidate_blocks(block_ids, request_state_indices)
-
-    def reset_hot_state(self) -> None:
-        pool = getattr(self, "_global_hot_pool", None)
-        if pool is not None:
-            pool.reset()
-        super().reset_hot_state()
 
     def _finish_previous_step(self) -> None:
         super()._finish_previous_step()

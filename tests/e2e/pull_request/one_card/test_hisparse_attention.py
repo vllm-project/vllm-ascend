@@ -469,9 +469,11 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
 
 @pytest.mark.usefixtures("_require_npu_sfa")
 def test_global_hot_graph_replays_live_rows_and_invalidated_host_pages():
+    from vllm.v1.hisparse.global_lru import GlobalHotPool
+
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
     from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
-    from vllm_ascend.hisparse.global_lru import GlobalHotPool
     from vllm_ascend.hisparse.host_pool import MappedHostTensor
 
     device = torch.device("npu:0")
@@ -481,10 +483,11 @@ def test_global_hot_graph_replays_live_rows_and_invalidated_host_pages():
     host = registered.view(torch.float32).view(64, 16)
     host.copy_(torch.arange(64, dtype=torch.float32)[:, None].expand_as(host))
     mapping = MappedHostTensor(registered)
-    pool = GlobalHotPool(4, 2, 16, torch.float32, device)
+    pool = GlobalHotPool(4, 2, 16, torch.float32, device, block_size=128)
     runtime = SimpleNamespace(
-        _ascend_global_hot_pool=pool,
-        _ascend_global_hot_layer=0,
+        global_hot_pool=pool,
+        global_hot_layer=0,
+        backend=AscendHiSparseBackend(),
         host_cache=host,
         cache_ops=HiSparseNPUOps(mapping),
         request_state_indices=torch.arange(3, device=device, dtype=torch.int32),

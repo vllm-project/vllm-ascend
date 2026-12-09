@@ -724,11 +724,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
         return output
 
     def _global_hot_attention(self, query, query_rope, logical, metadata):
-        from vllm_ascend.hisparse.cache_ops import gather_resident_rows
-
         runtime = self.hisparse_cache.runtime
-        pool = runtime._ascend_global_hot_pool
-        layer_id = runtime._ascend_global_hot_layer
+        pool = runtime.global_hot_pool
+        if pool is None:
+            raise RuntimeError("HiSparse global Hot workspace was not initialized")
+        layer_id = runtime.global_hot_layer
         outputs = []
         for start in range(0, query.shape[0], pool.query_chunk):
             rows = slice(start, start + pool.query_chunk)
@@ -738,7 +738,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 metadata.req_id_per_token[rows],
                 logical[rows],
                 metadata.seq_lens,
-                gather_resident_rows,
                 num_valid_rows=metadata.query_start_loc[-1:],
                 row_offset=start,
             )
