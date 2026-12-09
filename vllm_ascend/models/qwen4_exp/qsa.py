@@ -22,6 +22,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import torch
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
@@ -808,8 +809,26 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
 
 
+class AscendQSACompressedKeyMetadataBuilder(QSAIndexerMetadataBuilder):
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if (
+            envs.VLLM_BATCH_INVARIANT
+            and common_attn_metadata.max_query_len > 1
+            and common_attn_metadata.num_reqs > 1
+            and not _qsa_full_graph_replay.get()
+        ):
+            offsets = common_attn_metadata.query_start_loc_cpu[: common_attn_metadata.num_reqs + 1]
+            metadata.qsa_bi_prefill_offsets = offsets.tolist()
+        return metadata
+
+
 class AscendQSACompressedKeyBackend(QSAIndexerBackend):
     selects_kernel_blocks_per_attention_group = True
+
+    @staticmethod
+    def get_builder_cls() -> type[AscendQSACompressedKeyMetadataBuilder]:
+        return AscendQSACompressedKeyMetadataBuilder
 
     @staticmethod
     def get_name() -> str:

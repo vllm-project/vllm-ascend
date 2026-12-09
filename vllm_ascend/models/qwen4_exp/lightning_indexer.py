@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from typing import Protocol
 
 import torch
@@ -37,6 +38,40 @@ def qsa_select_paged_tokens_lightning_v2(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    offsets = getattr(attn_metadata, "qsa_bi_prefill_offsets", None)
+    if offsets is None:
+        return _select_paged_tokens(query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out)
+
+    # CANN can change the selected set when another prefill shares the TND launch.
+    # The builder supplies CPU offsets so request slicing needs no device sync.
+    if out is None:
+        out = torch.empty((len(query), token_topk + compress_ratio - 1), dtype=torch.int32, device=query.device)
+    out.fill_(-1)
+    for req, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        end = min(end, len(query))
+        if end <= start:
+            continue
+        local = copy(attn_metadata)
+        local.num_actual_tokens = end - start
+        local.block_table = attn_metadata.block_table[req : req + 1]
+        local.seq_lens = attn_metadata.seq_lens[req : req + 1]
+        local.logical_positions = attn_metadata.logical_positions[start:end]
+        local.token_to_req = attn_metadata.token_to_req[start:end] - req
+        local.query_start_loc = attn_metadata.query_start_loc[req : req + 2] - start
+        # A schedule for the original batch cannot be reused for this request.
+        local.qsa_lightning_v2_metadata = None
+        _select_paged_tokens(query[start:end], compressed_key_cache, local, token_topk, compress_ratio, out[start:end])
+    return out
+
+
+def _select_paged_tokens(
+    query: torch.Tensor,
+    compressed_key_cache: torch.Tensor,
+    attn_metadata: QSAIndexerMetadataProtocol,
+    token_topk: int,
+    compress_ratio: int,
+    out: torch.Tensor | None,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
