@@ -9,7 +9,6 @@ Consumers receive size-sealed memfds, register and then protect their mappings.
 import argparse
 import array
 import contextlib
-import fcntl
 import hashlib
 import json
 import mmap
@@ -17,6 +16,7 @@ import os
 import select
 import socket
 import struct
+import tempfile
 import threading
 import time
 import uuid
@@ -24,6 +24,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 PROTOCOL_VERSION = 1
+MAX_SOCKET_PATH_BYTES = 107  # Linux sockaddr_un.sun_path includes a terminating NUL.
+ATTACH_TIMEOUT = 1800
+RPC_TIMEOUT = 30
 # Linux UAPI value on Ascend host architectures, including older Python builds.
 SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)
 COPY_BYTES = 16 * 1024 * 1024
@@ -32,6 +35,60 @@ INDEX_FILES = (
     "quant_model_weights.safetensors.index.json",
     "model.safetensors.index.json",
 )
+
+
+def validate_endpoint(endpoint: str) -> None:
+    if (
+        not endpoint.startswith("/")
+        or "\0" in endpoint
+        or len(os.fsencode(endpoint)) > MAX_SOCKET_PATH_BYTES
+        or any(part in ("", ".", "..") for part in endpoint.split("/")[1:])
+        or (":" in endpoint and endpoint.rsplit(":", 1)[1].isdigit())
+    ):
+        raise ValueError("Local Engram requires an absolute Unix socket path without aliases or a port")
+
+
+def _publish_ready(endpoint: str, generation: str, fingerprint: str) -> None:
+    # Publish a complete record once. Never substitute another owner under a running deployment.
+    record = dict(endpoint=endpoint, generation=generation, fingerprint=fingerprint)
+    with tempfile.NamedTemporaryFile(dir=Path(endpoint).parent) as staging:
+        staging.write(json.dumps(record).encode())
+        staging.flush()
+        os.link(staging.name, endpoint + ".ready")
+
+
+def _read_ready(endpoint: str) -> dict:
+    record = json.loads(Path(endpoint + ".ready").read_bytes())
+    if (
+        not isinstance(record, dict)
+        or record.get("endpoint") != endpoint
+        or not all(isinstance(record.get(key), str) and record[key] for key in ("generation", "fingerprint"))
+    ):
+        raise ValueError("Invalid Engram owner ready record")
+    return record
+
+
+def resolve_node_table(endpoint: str, fingerprint: str, *, rpc_timeout=None, timeout=ATTACH_TIMEOUT) -> dict:
+    """Pin the deployment identity before any layer connects, even if the socket is replaced."""
+    validate_endpoint(endpoint)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            record = _read_ready(endpoint)
+            break
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for Engram owner ready record") from None
+            time.sleep(0.2)
+    if record["fingerprint"] != fingerprint:
+        raise ValueError("Engram checkpoint mismatch")
+    return dict(
+        endpoint=endpoint,
+        generation=record["generation"],
+        fingerprint=fingerprint,
+        timeout=timeout,
+        rpc_timeout=RPC_TIMEOUT if rpc_timeout is None else rpc_timeout,
+    )
 
 
 def checkpoint_layout(model_path):
@@ -125,7 +182,7 @@ def _recv_json(connection):
     return json.loads(_recv_exact(connection, size))
 
 
-def request(endpoint, message, timeout=30):
+def request(endpoint, message, timeout=RPC_TIMEOUT):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(timeout)
         connection.connect(endpoint)
@@ -158,13 +215,13 @@ class _Lease(NamedTuple):
 class NodeTableLease:
     """A control lease kept until device synchronization and unregister finish."""
 
-    def __init__(self, endpoint, generation, fingerprint, key, timeout=1800):
+    def __init__(self, endpoint, generation, fingerprint, key, timeout=ATTACH_TIMEOUT, *, rpc_timeout=RPC_TIMEOUT):
         deadline = time.monotonic() + timeout
         self.connection: socket.socket | None = None
         self.fds: list[int] = []
         while True:
             connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            connection.settimeout(min(30, max(1, deadline - time.monotonic())))
+            connection.settimeout(min(rpc_timeout, max(1, deadline - time.monotonic())))
             try:
                 connection.connect(endpoint)
                 _send_json(
@@ -196,6 +253,8 @@ class NodeTableLease:
                         self.fds.extend(handles)
                 if received != b"F" or flags & socket.MSG_CTRUNC or len(self.fds) != 2:
                     raise RuntimeError("Invalid Engram FD response")
+                if response.get("generation") != generation:
+                    raise RuntimeError("Engram generation mismatch")
                 self.metadata = response
                 self.connection = connection
                 break
@@ -228,6 +287,8 @@ class NodeTableLease:
 
 
 def _load_sealed_memfd(part):
+    import fcntl
+
     fd = os.memfd_create("engram-" + part["name"], os.MFD_ALLOW_SEALING)
     try:
         os.ftruncate(fd, part["size"])
@@ -294,9 +355,12 @@ class NodeTableOwner:
                 raise ValueError("Checkpoint changed while loading")
             with self.lock:
                 if self.state == "loading":
+                    _publish_ready(self.endpoint, self.generation, self.layout["fingerprint"])
                     self.handles = loaded
                     loaded = {}
                     self.state = "ready"
+                    ready = dict(stage="POOL_READY", endpoint=self.endpoint, generation=self.generation)
+                    print(json.dumps(ready), flush=True)
         except Exception as exc:
             with self.lock:
                 self.error = f"{type(exc).__name__}: {exc}"
@@ -340,7 +404,7 @@ class NodeTableOwner:
         delivered = False
         released = False
         try:
-            connection.settimeout(30)
+            connection.settimeout(RPC_TIMEOUT)
             peer_pid, peer_uid, _ = struct.unpack(
                 "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             )
@@ -353,9 +417,7 @@ class NodeTableOwner:
                     _send_json(connection, self.status())
                     return
                 if op in ("drain", "drain_if_matches"):
-                    if op == "drain_if_matches" and "generation" not in message and "fingerprint" not in message:
-                        raise ValueError("Guarded Engram drain requires a generation or checkpoint")
-                    if "generation" in message and message["generation"] != self.generation:
+                    if message.get("generation") != self.generation:
                         raise ValueError("Engram generation mismatch")
                     if "fingerprint" in message and message["fingerprint"] != self.layout["fingerprint"]:
                         raise ValueError("Engram checkpoint mismatch")
@@ -415,13 +477,18 @@ class NodeTableOwner:
             connection.close()
 
     def serve(self):
+        import fcntl
+
+        validate_endpoint(self.endpoint)
         endpoint = Path(self.endpoint)
-        if not endpoint.parent.is_dir():
-            raise ValueError("Create a private Engram endpoint directory first")
+        parent = endpoint.parent.stat()
+        if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+            raise ValueError("Create a private Engram endpoint directory first (mode 0700)")
         with open(str(endpoint) + ".lock", "a") as owner_lock:
             fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if endpoint.exists():
-                endpoint.unlink()
+            if os.path.lexists(self.endpoint + ".ready"):
+                raise FileExistsError("Engram deployment already published. Use a fresh socket path")
+            # bind() rejects an existing socket or file. Do not unlink another deployment.
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
                 server.bind(str(endpoint))
                 os.chmod(endpoint, 0o600)
@@ -456,30 +523,37 @@ class NodeTableOwner:
                 raise RuntimeError(self.error)
 
 
-def run_cli(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("serve", "status", "wait", "drain"))
+def run_cli(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--backend", choices=("a5",), required=True)
+    parser.add_argument("operation", nargs="?", default="serve", choices=("serve", "status", "wait", "drain"))
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--generation")
     parser.add_argument("--model")
-    parser.add_argument("--timeout", type=float, default=1800)
     args = parser.parse_args(argv)
-    if args.operation == "drain" and (args.generation == "" or args.model == ""):
-        parser.error("drain requires nonempty values for --generation and --model when supplied")
+    validate_endpoint(args.endpoint)
+    if args.generation == "" or args.model == "":
+        parser.error("supply nonempty values for --generation and --model")
     if args.operation == "serve":
-        if not args.model or not args.generation:
-            parser.error("serve requires --model and --generation")
-        NodeTableOwner(args.endpoint, args.generation, args.model).serve()
+        if not args.model:
+            parser.error("serve requires --model")
+        if args.generation is not None:
+            parser.error("the local owner generates its own generation")
+        NodeTableOwner(args.endpoint, uuid.uuid4().hex, args.model).serve()
         return
-    message = {"op": "drain" if args.operation == "drain" else "status"}
-    if args.operation == "drain" and (args.generation or args.model):
-        # Older owners reject an unknown operation instead of draining unconditionally.
-        message["op"] = "drain_if_matches"
-        if args.generation:
-            message["generation"] = args.generation
-        if args.model:
-            message["fingerprint"] = checkpoint_layout(args.model)["fingerprint"]
-    deadline = time.monotonic() + args.timeout
+    message = {"op": "status"}
+    if args.operation == "drain":
+        record = _read_ready(args.endpoint)
+        if args.generation and args.generation != record["generation"]:
+            raise RuntimeError("Engram generation mismatch")
+        if args.model and checkpoint_layout(args.model)["fingerprint"] != record["fingerprint"]:
+            raise RuntimeError("Engram checkpoint mismatch")
+        message = {
+            "op": "drain_if_matches",
+            "generation": record["generation"],
+            "fingerprint": record["fingerprint"],
+        }
+    deadline = time.monotonic() + ATTACH_TIMEOUT
     while True:
         try:
             result = request(args.endpoint, message)
@@ -493,6 +567,10 @@ def run_cli(argv):
                 and result["fingerprint"] != checkpoint_layout(args.model)["fingerprint"]
             ):
                 raise ValueError("Engram checkpoint mismatch")
+            if args.operation == "wait" and result["state"] == "ready":
+                record = _read_ready(args.endpoint)
+                if any(record[key] != result[key] for key in ("generation", "fingerprint")):
+                    raise ValueError("Engram owner does not match its ready record")
             if args.operation != "wait" or result["state"] == "ready":
                 print(json.dumps(result, indent=2), flush=True)
                 if not result["ok"]:
@@ -508,4 +586,4 @@ def run_cli(argv):
 
 
 if __name__ == "__main__":
-    raise SystemExit("Use python -m vllm_ascend.shared_engram --backend a5-uva followed by the owner operation.")
+    raise SystemExit("Use python -m vllm_ascend.shared_engram --backend a5 --endpoint /path/to/owner.sock.")

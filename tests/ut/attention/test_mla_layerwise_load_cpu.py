@@ -14,6 +14,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 MLA = "vllm_ascend/attention/mla_v1.py"
 POOL = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/layerwise/pool_worker.py"
+CONNECTOR = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py"
 
 
 def load(path, name, scope, owner=None):
@@ -42,6 +43,9 @@ def make_pool(has_load):
     worker = SimpleNamespace(
         current_layer=3,
         num_layers=4,
+        pp_size=1,
+        use_block_key_layerwise=False,
+        _enable_early_tail_save=False,
         use_kvpp=False,
         layer_load_finished_events=[Event(), Event(), Event(), tracked_event],
         layer_load_tasks=[[], [], [], [object()] if has_load else []],
@@ -50,8 +54,13 @@ def make_pool(has_load):
         kv_recv_thread=SimpleNamespace(raise_if_failed=Mock()),
         _submit_ready_layer_loads=Mock(),
     )
-    scope = {"reset_attention_gates": Mock(return_value=(Mock(), Mock())), "logger": Mock()}
-    worker.wait_for_layer_load = MethodType(load(POOL, "wait_for_layer_load", scope, "LayerwiseKVPoolWorker"), worker)
+    scope = {
+        "reset_attention_load_gate": Mock(return_value=Mock()),
+        "is_kv_save_role": lambda *_: True,
+        "logger": Mock(),
+    }
+    for name in ("_get_num_local_layers", "wait_for_layer_load"):
+        setattr(worker, name, MethodType(load(POOL, name, scope, "LayerwiseKVPoolWorker"), worker))
     return worker, event, tracked_event
 
 
@@ -282,6 +291,75 @@ def test_failed_load_stops_mla_before_cache_access(path):
     scope["maybe_save_kv_layer_to_connector"].assert_not_called()
 
 
+@pytest.mark.parametrize("draft_layer", [False, True])
+@pytest.mark.parametrize("block_key_hybrid", [False, True])
+@pytest.mark.parametrize("can_put", [False, True])
+@pytest.mark.parametrize("use_layerwise", [False, True])
+def test_ascend_store_saves_only_at_layer_end(block_key_hybrid, can_put, use_layerwise, draft_layer):
+    order = []
+    worker = SimpleNamespace(
+        current_layer=0,
+        num_layers=2,
+        use_block_key_layerwise=True,
+        block_key_hybrid=block_key_hybrid,
+        _attention_saved_layers=set(),
+        _extract_physical_layer_index=Mock(return_value=0),
+        dflash_draft_layer_indices=frozenset({0}) if draft_layer else frozenset(),
+        sync_save_events=[Mock(record=lambda: order.append("record"))],
+        layer_save_finished_events=[Event()],
+        layer_save_tasks=[[SimpleNamespace(block_ranges=[])]],
+        kv_send_thread=SimpleNamespace(raise_if_failed=Mock(), add_request=lambda _: order.append("put")),
+        _finish_attention_window=lambda: order.append("finish"),
+    )
+    worker_scope = {"cast": lambda _, value: value, "KVCacheStoreLayerSendingThreadBase": object}
+    for name in ("_get_num_local_layers", "_submit_layer_save", "save_kv_layer"):
+        setattr(worker, name, MethodType(load(POOL, name, worker_scope, "LayerwiseKVPoolWorker"), worker))
+    connector = SimpleNamespace(
+        use_layerwise=use_layerwise,
+        can_put=can_put,
+        shared_pool_enabled=False,
+        connector_worker=worker,
+        _get_connector_metadata=lambda: object(),
+    )
+    scope = {"cast": lambda _, value: value, "LayerwiseKVPoolWorker": object}
+    connector.save_kv_layer = MethodType(load(CONNECTOR, "save_kv_layer", scope, "AscendStoreConnector"), connector)
+    notify = load(
+        "vllm_ascend/attention/utils.py",
+        "notify_kv_cache_written",
+        {
+            "has_kv_transfer_group": lambda: True,
+            "is_v1_kv_transfer_group": lambda: True,
+            "get_kv_transfer_group": lambda: connector,
+        },
+    )
+    notify("model.layers.0.attn")
+    assert order == []
+    assert worker.current_layer == 0
+
+    connector.save_kv_layer("model.layers.0.attn", [], None)
+    if can_put and use_layerwise and not draft_layer:
+        assert order == ["record", "put"] + (["finish"] if block_key_hybrid else [])
+        assert worker.current_layer == 1
+    else:
+        assert order == []
+        assert worker.current_layer == 0
+
+
+def test_cache_written_notification_keeps_other_connector_hooks():
+    hook = Mock()
+    notify = load(
+        "vllm_ascend/attention/utils.py",
+        "notify_kv_cache_written",
+        {
+            "has_kv_transfer_group": lambda: True,
+            "is_v1_kv_transfer_group": lambda: True,
+            "get_kv_transfer_group": lambda: SimpleNamespace(on_kv_cache_written=hook),
+        },
+    )
+    notify("model.layers.0.attn")
+    hook.assert_called_once_with("model.layers.0.attn")
+
+
 @pytest.mark.parametrize("has_group,has_metadata", [(False, True), (True, False)])
 def test_connector_wait_noops_without_transfer_metadata(has_group, has_metadata):
     connector = SimpleNamespace(has_connector_metadata=lambda: has_metadata, wait_for_layer_load=Mock())
@@ -297,14 +375,10 @@ def test_connector_wait_noops_without_transfer_metadata(has_group, has_metadata)
 
 
 @pytest.mark.parametrize("speculative", [False, True])
-def test_decode_attention_opens_gate_for_next_layer_prefetch(speculative):
-    # A real receiver waits on this boundary before copying the next layer.
-    # Without the signal, adding the MLA load wait deadlocks on layer 1.
-    gate = Event()
+def test_decode_attention_runs_for_speculative_and_regular_paths(speculative):
     attention_calls = []
 
     def attention(query, *_args, **_kwargs):
-        assert gate.is_set(), "decode left subsequent layer prefetch blocked"
         attention_calls.append(True)
         return query, None
 
@@ -315,7 +389,6 @@ def test_decode_attention_opens_gate_for_next_layer_prefetch(speculative):
         "AscendAttentionState": state,
         "_EXTRA_CTX": SimpleNamespace(is_draft_model=False, capturing=False),
         "get_graph_params": lambda: None,
-        "record_attention_compute_start": gate.set,
     }
     impl = SimpleNamespace(
         fa_quant_layer=False,
@@ -346,3 +419,33 @@ def test_decode_attention_opens_gate_for_next_layer_prefetch(speculative):
     decode = load(MLA, "_forward_decode", scope, "AscendMLAImpl")
     decode(impl, result, 128, metadata)
     assert attention_calls == [True]
+
+
+@pytest.mark.parametrize("layerwise_offload", [False, True])
+def test_block_key_load_wait_never_submits_an_early_put(layerwise_offload):
+    worker, _, _ = make_pool(has_load=False)
+    worker.block_key_hybrid = True
+    worker.use_block_key_layerwise = True
+    worker.layerwise_offload = layerwise_offload
+    worker.next_layer_to_submit = worker.num_layers
+    worker.has_shared_kv = False
+    worker._layer_load_aborted = Event()
+    worker._data_plane = SimpleNamespace(finish_sessions=Mock())
+    worker._current_layerwise_last_chunk_req_ids = []
+    worker._check_hybrid_load_errors = Mock()
+    worker._recurrent_layers = set()
+    worker.kv_role = "kv_both"
+    worker.save_decode_cache = False
+    worker.sync_save_events = [Mock() for _ in range(worker.num_layers)]
+    worker.kv_send_thread = SimpleNamespace(add_request=Mock())
+    worker._submit_layer_save = Mock()
+    worker._finish_attention_window = Mock()
+
+    worker.wait_for_layer_load()
+
+    worker._submit_ready_layer_loads.assert_called_once_with(None)
+    worker._submit_layer_save.assert_not_called()
+    worker.kv_send_thread.add_request.assert_not_called()
+    worker._finish_attention_window.assert_not_called()
+    assert all(event.record.call_count == 0 for event in worker.sync_save_events)
+    assert worker.current_layer == 3

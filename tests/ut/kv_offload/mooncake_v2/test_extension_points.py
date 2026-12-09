@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Component selection happens before constructors can start background work."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
@@ -56,4 +56,4 @@ def test_default_registration_uses_the_managed_registry():
     with patch.object(base_worker, "global_te") as registry:
         worker._register_transfer_buffers([1000], [128])
         worker._register_transfer_buffers([], [])
-    registry.register_buffer.assert_called_once_with([1000], [128])
+    assert registry.register_buffer.call_args_list == [call([1000], [128]), call([], [])]

@@ -62,7 +62,7 @@ def test_scale_registration_failure_retains_lease_until_unregistered(monkeypatch
     table._codes_uva = table._scales_uva = None
     table._checkpoint_key = "layer.weight"
     lease = Mock(fds=[10, 11], metadata={"parts": {"codes": {"shape": [2, 32]}, "scales": {"shape": [2, 1]}}})
-    monkeypatch.setattr(embedding, "NodeTableLease", lambda *args: lease)
+    monkeypatch.setattr(embedding, "NodeTableLease", lambda *args, **kwargs: lease)
     codes, scales = Mock(), Mock()
     error = npu.HostUvaBufferCleanupError(scales, ValueError("get device pointer"), RuntimeError("unregister"))
     monkeypatch.setattr(embedding, "NodeUvaBuffer", Mock(side_effect=[codes, error]))
@@ -70,7 +70,7 @@ def test_scale_registration_failure_retains_lease_until_unregistered(monkeypatch
     # The production rollback helper retains failed cleanups until process exit.
     retained: list[Callable[[], None]] = []
     monkeypatch.setattr(shared_pool, "_failed_startup_cleanups", retained)
-    config = {"endpoint": "owner", "generation": "g1", "fingerprint": "fp", "timeout": 1}
+    config = {"endpoint": "owner", "generation": "g1", "fingerprint": "fp", "timeout": 1, "rpc_timeout": 30}
     with pytest.raises(npu.HostUvaBufferCleanupError):
         table._attach_node_table(config, (2, 32), (2, 1), "cpu")
     assert table._codes_uva is None and table._scales_uva is scales

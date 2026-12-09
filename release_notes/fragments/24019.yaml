@@ -2,7 +2,7 @@ pr: 24019
 entries:
   - category: feature
     text: >-
-      DeepSeek-V4.1-Flash instances on the same Ascend A5 host can share one
-      copy of their native MXFP8 Engram tables. Select a5-uva in shared_engram
-      and specify the local owner's Unix socket and generation. Pass --generation
-      when draining a reused owner socket.
+      DeepSeek-V4.1-Flash services on one Ascend A5 host can share a single
+      copy of their MXFP8 Engram tables with a CPU-only owner. Pass one
+      absolute Unix socket path in engram_config.standalone_pool.endpoints
+      and start the owner with --backend a5 and the same --endpoint.

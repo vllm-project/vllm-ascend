@@ -81,10 +81,6 @@ class AscendDeepseekV41ForCausalLM(
     def filter_unused_checkpoint_weights(self) -> bool:
         return self.language_model.filter_unused_checkpoint_weights
 
-    @property
-    def node_shared_engram_weight_names(self) -> frozenset[str]:
-        return self.language_model.node_shared_engram_weight_names
-
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self.language_model.is_unused_checkpoint_weight(name)
 
@@ -98,7 +94,9 @@ class AscendDeepseekV41ForCausalLM(
             return IMAGE_PLACEHOLDER
         return None
 
-    @close_engram_on_init_failure(("language_model", "model", "_engram_remote_reader"))
+    @close_engram_on_init_failure(
+        ("language_model", "model", "_engram_remote_reader"), ("language_model", "model", "engram_offload_pool")
+    )
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
         super().__init__()
         model_config = vllm_config.model_config

@@ -11,7 +11,8 @@ from vllm import SamplingParams
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeLoadSpec
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import SchedulerTransferTable
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
-from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+from vllm.v1.core.encoder_cache_manager import EncoderCacheManager, EncoderDecoderCacheManager
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
@@ -28,6 +29,7 @@ from vllm_ascend.core.recompute_scheduler import (
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
+from vllm_ascend.utils import vllm_version_is
 
 PROMPT_TOKENS = 32
 MAX_NUM_BATCHED_TOKENS = 64
@@ -63,7 +65,9 @@ def _make_scheduler(scheduler_cls: type[Scheduler]) -> Scheduler:
     return scheduler
 
 
-def _image_request(images: list[tuple[str, int]], request_id: str = "image-request") -> Request:
+def _image_request(
+    images: list[tuple[str, int]], request_id: str = "image-request", prompt_tokens: int = PROMPT_TOKENS
+) -> Request:
     """Build a request whose prompt starts with the given (identifier, length) images."""
     sampling_params = SamplingParams(max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
@@ -81,11 +85,71 @@ def _image_request(images: list[tuple[str, int]], request_id: str = "image-reque
         offset += length
     return Request(
         request_id=request_id,
-        prompt_token_ids=[1] * PROMPT_TOKENS,
+        prompt_token_ids=[1] * prompt_tokens,
         sampling_params=sampling_params,
         pooling_params=None,
         mm_features=features,
     )
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM #70242 changed waiting request cleanup on main")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_failed_kv_allocation_preserves_encoder_decoder_capacity(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.is_encoder_decoder = True
+    manager = EncoderDecoderCacheManager(cache_size=ENCODER_BUDGET)
+    scheduler.encoder_cache_manager = manager
+    request = _image_request([("encoder", ENCODER_BUDGET)])
+    scheduler.add_request(request)
+    with patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None) as allocate:
+        for _ in range(2):
+            output = scheduler.schedule()
+            assert request.request_id not in output.num_scheduled_tokens
+            assert request in scheduler.waiting
+            assert manager.num_free_slots == manager.cache_size
+        assert allocate.call_count == 2
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM #70242 changed waiting request cleanup on main")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("zero_path", ["lookahead", "unchunked_mm"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_zero_token_request_releases_only_its_encoder_cache_hits(scheduler_cls, zero_path, shared):
+    scheduler = _make_scheduler(scheduler_cls)
+    manager = scheduler.encoder_cache_manager
+    owner = _image_request([("cached", ENCODER_BUDGET)], "owner")
+    manager.allocate(owner, 0)
+    if not shared:
+        manager.free(owner)
+
+    images = [("cached", ENCODER_BUDGET)]
+    if zero_path == "lookahead":
+        scheduler.num_prefill_lookahead = 3
+        scheduler.max_num_scheduled_tokens = 1
+        blocked = _image_request(images, "blocked", prompt_tokens=ENCODER_BUDGET + 2)
+    else:
+        scheduler.scheduler_config.disable_chunked_mm_input = True
+        scheduler.num_prefill_lookahead = 1
+        scheduler.max_num_scheduled_tokens = 4
+        blocked = _image_request(images + [("uncached", ENCODER_BUDGET)], "blocked")
+    blocked.num_computed_tokens = ENCODER_BUDGET - 1
+    successor = _image_request([("new", 1)], "successor")
+    scheduler.add_request(blocked)
+    scheduler.add_request(successor)
+
+    with patch.object(manager, "check_and_update_cache", wraps=manager.check_and_update_cache) as cache_lookup:
+        output = scheduler.schedule()
+    cache_lookup.assert_any_call(blocked, 0)
+    assert blocked in scheduler.kv_holding_waiting
+    assert blocked.request_id not in output.num_scheduled_tokens
+    assert blocked.request_id not in manager.request_cached_ids
+    if shared:
+        assert manager.cached["cached"] == {owner.request_id}
+        assert successor.request_id not in output.num_scheduled_tokens
+    else:
+        assert "cached" not in manager.cached
+        assert output.scheduled_encoder_inputs[successor.request_id] == [0]
+        assert output.num_scheduled_tokens[successor.request_id] > 0
 
 
 def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeScheduler]:
@@ -151,17 +215,189 @@ def _finish_prefill_chunk(scheduler: Scheduler, request: Request, scheduler_outp
     scheduler.update_from_output(scheduler_output, runner_output)
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Prefill hold is a vLLM main scheduler option")
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+def test_dp_prefill_hold_defers_waiting_prefill_and_records_the_step(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    running = _image_request([], request_id="running")
+    scheduler.add_request(running)
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, create_model_runner_output([running]))
+    assert running in scheduler.running and not running.is_prefill_chunk
+
+    scheduler.prefill_hold = MagicMock(hold=True)
+    waiting = _image_request([], request_id="waiting")
+    scheduler.add_request(waiting)
+
+    output = scheduler.schedule()
+
+    assert running.request_id in output.num_scheduled_tokens
+    assert waiting.request_id not in output.num_scheduled_tokens
+    scheduler.prefill_hold.on_scheduled.assert_called_once_with(output, scheduler.requests)
+
+
+@pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
+@pytest.mark.parametrize("path", ["waiting", "running"])
+@pytest.mark.parametrize(
+    ("lookahead", "chunk_end", "expected_end"),
+    [(3, 31, 29), (3, 32, 32), (1, 31, 31)],
+    ids=["reserve-lookahead", "finish-prefill", "single-module"],
+)
+def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, chunk_end, expected_end):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.num_prefill_lookahead = lookahead
+    sampling_params = SamplingParams(max_tokens=4)
+    sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+    request = Request(
+        request_id="prefill-lookahead",
+        prompt_token_ids=[1] * PROMPT_TOKENS,
+        sampling_params=sampling_params,
+        pooling_params=None,
+    )
+    scheduler.add_request(request)
+
+    if path == "running":
+        scheduler.max_num_scheduled_tokens = 16
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {request.request_id: 16}
+        _finish_prefill_chunk(scheduler, request, first)
+        assert request in scheduler.running
+    else:
+        assert request.status == RequestStatus.WAITING
+
+    computed_tokens = request.num_computed_tokens
+    scheduler.max_num_scheduled_tokens = chunk_end - computed_tokens
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {request.request_id: expected_end - computed_tokens}
+    assert request.num_computed_tokens == expected_end
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Producer publication reuse was added in vLLM #71228")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
+def test_encoder_only_cache_publication_uses_scheduled_window(scheduler_cls, running):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.is_mm_encoder_only = True
+    scheduler.num_prefill_lookahead = 0
+    scheduler.max_num_scheduled_tokens = 8
+    request = _image_request([("first", 8), ("second", 4)])
+    scheduler.add_request(request)
+    if running:
+        first = scheduler.schedule()
+        assert first.scheduled_encoder_inputs == {request.request_id: [0]}
+        _finish_prefill_chunk(scheduler, request, first)
+        assert request in scheduler.running
+
+    connector = MagicMock()
+    connector.get_cache_publication_rows.side_effect = lambda req, i: req.get_num_encoder_embeds(i)
+    scheduler.ec_connector = connector
+    start = request.num_computed_tokens
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 8}
+    assert not output.scheduled_encoder_inputs
+    connector.commit_cache_publication.assert_called_once_with(request, [1 if running else 0], start, start + 8)
+    connector.commit_local_encode.assert_not_called()
+
+
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
+def test_mamba_alignment_limits_the_encoder_window(scheduler_cls, running):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.num_prefill_lookahead = 0
+    request = _image_request([("first", 4), ("second", 4), ("third", 4)])
+    scheduler.add_request(request)
+    if running:
+        scheduler.max_num_scheduled_tokens = 4
+        first = scheduler.schedule()
+        _finish_prefill_chunk(scheduler, request, first)
+        assert request in scheduler.running
+
+    scheduler.max_num_scheduled_tokens = 16
+    scheduler.need_mamba_block_aligned_split = True
+    with patch.object(scheduler, "_mamba_block_aligned_split", return_value=4) as align:
+        output = scheduler.schedule()
+    align.assert_called_once()
+    assert output.num_scheduled_tokens == {request.request_id: 4}
+    assert output.scheduled_encoder_inputs == {request.request_id: [1 if running else 0]}
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Check the main scheduler full-prefill admission path")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_encoder_budget_cannot_split_a_full_prefill(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.scheduler_config.enable_chunked_prefill = False
+    scheduler.max_num_encoder_input_tokens = 4
+    blocked = _image_request([("first", 4), ("second", 8)], "blocked")
+    successor = _image_request([], "successor")
+    scheduler.add_request(blocked)
+    scheduler.add_request(successor)
+    output = scheduler.schedule()
+    assert blocked.request_id not in output.num_scheduled_tokens
+    assert blocked.request_id not in output.scheduled_encoder_inputs
+    assert output.num_scheduled_tokens[successor.request_id] == successor.num_prompt_tokens
+
+
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
+def test_clipped_speculative_padding_schedules_one_token(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.num_spec_tokens = 3
+    scheduler.need_mamba_block_aligned_split = True
+    request = _image_request([], prompt_tokens=1)
+    scheduler.add_request(request)
+    with patch.object(scheduler, "_mamba_block_aligned_split", return_value=2) as align:
+        output = scheduler.schedule()
+    assert align.call_args.args[:2] == (request, 4)
+    assert output.num_scheduled_tokens == {request.request_id: 1}
+    assert request.request_id not in output.scheduled_spec_decode_tokens
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Detached prefill checkpoints are a main feature")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_cache_copies_and_checkpoints_share_one_step_fence(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    request = _image_request([])
+    scheduler.add_request(request)
+    fence = scheduler.sched_step_seq + 1
+    manager = scheduler.kv_cache_manager
+    copies = [KVCacheBlockCopy(1, 2)]
+    checkpoints = {0: {request.request_id: (3, 4)}}
+    copy_blocks = [object(), object()]
+    checkpoint_blocks = [object()]
+    with (
+        patch.object(manager, "take_kv_cache_block_copies", return_value=(copies, copy_blocks)),
+        patch.object(manager, "take_mamba_prefill_checkpoints", return_value=(checkpoints, checkpoint_blocks)),
+        patch.object(scheduler, "_free_cow_retained_blocks") as free,
+    ):
+        output = scheduler.schedule()
+    assert output.kv_cache_block_copies == copies
+    assert output.mamba_prefill_checkpoints == checkpoints
+    free.assert_called_once_with(copy_blocks + checkpoint_blocks, fence)
+
+
+def _capture_encoder_refs_before_update(scheduler, request, captured):
+    update = scheduler._update_after_schedule
+
+    def record(output):
+        captured.append(set(scheduler.encoder_cache_manager.get_cached_input_ids(request)))
+        return update(output)
+
+    return patch.object(scheduler, "_update_after_schedule", side_effect=record)
+
+
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
 def test_waiting_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
     request = _image_request([("shared", 4), ("shared", 4)])
     scheduler.add_request(request)
 
-    output = scheduler.schedule()
+    refs_before_update: list[set[int]] = []
+    with _capture_encoder_refs_before_update(scheduler, request, refs_before_update):
+        output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
     manager = scheduler.encoder_cache_manager
-    assert manager.get_cached_input_ids(request) == {0, 1}
+    assert refs_before_update == [{0, 1}]
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert manager.get_cached_input_ids(request) == set()
 
@@ -178,12 +414,19 @@ def test_running_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
     assert request in scheduler.running
 
     scheduler.max_num_scheduled_tokens = 4
-    with patch.object(scheduler, "_allocate_encoder_inputs", wraps=scheduler._allocate_encoder_inputs) as allocate:
+    refs_before_update: list[set[int]] = []
+    with (
+        patch.object(scheduler, "_allocate_encoder_inputs", wraps=scheduler._allocate_encoder_inputs) as allocate,
+        _capture_encoder_refs_before_update(scheduler, request, refs_before_update),
+    ):
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs == {request.request_id: [1]}
-    allocate.assert_called_once_with(request, [1], [2])
-    assert {1, 2} <= scheduler.encoder_cache_manager.get_cached_input_ids(request)
+    if vllm_version_is("0.34.0"):
+        allocate.assert_called_once_with(request, [1], [2])
+    else:
+        allocate.assert_called_once_with(request, [1], [], [2], [])
+    assert {1, 2} <= refs_before_update[0]
 
 
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)

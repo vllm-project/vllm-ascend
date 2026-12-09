@@ -22,7 +22,6 @@ from vllm_ascend.models.deepseek_v41.engram.npu import NodeUvaBuffer, gather_deq
 
 ROWS, WIDTH = 4096, 256
 KEY = "layers.0.engram.embed.weight"
-GENERATION = "two-card"
 TIMEOUT = 180
 
 
@@ -54,7 +53,8 @@ def _worker(rank, endpoint, fingerprint, pipe):
     indices = torch.tensor([0, 1, ROWS - 1, 0], device=device, dtype=torch.int32).reshape(-1, 1)
     scale = torch.tensor([0.5, 2.0] * (WIDTH // 64), dtype=torch.bfloat16).repeat_interleave(32)
     expected = torch.tensor([1.0, -2.0, -2.0, 1.0], dtype=torch.bfloat16).unsqueeze(1) * scale
-    lease = shared.NodeTableLease(endpoint, GENERATION, fingerprint, KEY, timeout=TIMEOUT)
+    config = shared.resolve_node_table(endpoint, fingerprint, timeout=TIMEOUT)
+    lease = shared.NodeTableLease(key=KEY, **config)
     buffers = []
     try:
         buffers.append(NodeUvaBuffer(lease.fds[0], (ROWS, WIDTH), torch.float8_e4m3fn, device))
@@ -102,17 +102,15 @@ def test_surviving_worker_reads_same_node_backing():
                 "-m",
                 "vllm_ascend.shared_engram",
                 "--backend",
-                "a5-uva",
-                "serve",
+                "a5",
                 "--model",
                 dirname,
                 "--endpoint",
                 endpoint,
-                "--generation",
-                GENERATION,
             ]
         )
         try:
+            generation = shared.resolve_node_table(endpoint, fingerprint, timeout=TIMEOUT)["generation"]
             workers, pipes = [], []
             for rank in range(2):
                 parent, child = ctx.Pipe()
@@ -125,6 +123,7 @@ def test_surviving_worker_reads_same_node_backing():
                 pipes.append(parent)
                 inodes = _lookup_result(parent)
                 status = shared.request(endpoint, {"op": "status"})
+                assert status["generation"] == generation
                 assert inodes == status["backing_inodes"][KEY]
                 assert status["active_leases"] == rank + 1
 
@@ -137,7 +136,7 @@ def test_surviving_worker_reads_same_node_backing():
             pipes[1].send("exit")
             workers[1].join(TIMEOUT)
             assert workers[1].exitcode == 0
-            assert shared.request(endpoint, {"op": "drain_if_matches", "generation": GENERATION})["active_leases"] == 0
+            assert shared.request(endpoint, {"op": "drain_if_matches", "generation": generation})["active_leases"] == 0
             assert owner.wait(timeout=10) == 0
         finally:
             if owner.poll() is None:
