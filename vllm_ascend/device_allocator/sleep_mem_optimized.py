@@ -108,6 +108,9 @@ class AclGraphSleepWakeupManager:
         for wrapper in list(acl_graph._acl_graph_wrappers):
             wrapper.concrete_aclgraph_entries.clear()
             wrapper.first_run_finished = False
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+
+        BreakableCUDAGraphWrapper.clear_all_graphs()
 
     @staticmethod
     def reset_model_runner_graph_manager(model_runner: Any) -> None:
