@@ -90,6 +90,101 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 
+class TestSharedPoolConnector(unittest.TestCase):
+    def test_pd_connector_callbacks_publish_tail(self):
+        from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
+        from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata, PoolPDRequest
+        from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
+
+        from .test_shared_io import MemoryBackend
+        from .test_shared_transfer import step, transfer
+
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise), patch.object(torch.npu, "Event", MagicMock):
+                backend = MemoryBackend()
+                execution, caches = transfer(backend, 2, 0, layerwise, True)
+                connector = LayerwisePoolConnector.__new__(LayerwisePoolConnector)
+                connector._mamba_state = None
+                connector.worker = PoolPDWorker(SimpleNamespace(shared_pool=execution))
+                metadata = PoolPDMetadata(step(), tails=[PoolPDRequest("p", 3, "prompt", [[1]], [])])
+                connector.bind_connector_metadata(metadata)
+                connector.start_load_kv(None)
+                for owner in caches:
+                    connector.wait_for_layer_load(owner)
+                    connector.save_kv_layer(owner, None, None)
+                connector.wait_for_save()
+                assert len(backend.readable) == 2
+                assert not backend.leases
+
+    def test_mla_registration_uses_existing_main_indexer_bundle(self):
+        from dataclasses import replace
+
+        from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+
+        from .test_shared_io import MemoryBackend
+        from .test_shared_mla import mla
+
+        _, caches = mla(2, 0, True)
+        main = AscendMLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float32)
+        indexer = AscendSFAIndexerCacheSpec(
+            block_size=4, num_kv_heads=1, head_size=7, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float32
+        )
+        groups = [
+            KVCacheGroupSpec(layer_names=["draft.layers.0"], kv_cache_spec=replace(main, is_draft=True)),
+            KVCacheGroupSpec(layer_names=["model.layers.0.attn"], kv_cache_spec=main),
+            KVCacheGroupSpec(layer_names=["model.layers.0.indexer"], kv_cache_spec=indexer),
+        ]
+        worker = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(enforce_eager=True),
+                kv_transfer_config=SimpleNamespace(
+                    kv_connector_extra_config={"store_tp_size": 4, "cache_prefix": "epoch", "use_layerwise": True}
+                ),
+            ),
+            kv_cache_config=SimpleNamespace(kv_cache_groups=groups, num_blocks=3),
+            m_store=MemoryBackend(),
+            model_name="model",
+            tp_size=2,
+            tp_rank=0,
+            hash_block_size=2,
+            _as_cache_tuple=tuple,
+        )
+        transfer = SharedPoolTransfer(worker)
+        transfer.register(caches)
+        assert set(transfer.layouts) == {1, 2}
+        assert transfer.layer_bundles == {"model.layers.0.attn": ("model.layers.0.attn", "model.layers.0.indexer")}
+        transfer.close()
+
+    def test_existing_connector_callbacks_drive_shared_objects(self):
+        from .test_shared_io import MemoryBackend
+        from .test_shared_transfer import saved_request, step, transfer
+
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise), patch.object(torch.npu, "Event", MagicMock):
+                backend = MemoryBackend()
+                execution, caches = transfer(backend, 2, 0, layerwise, True)
+                connector = AscendStoreConnector.__new__(AscendStoreConnector)
+                connector.shared_pool_enabled = True
+                connector.use_layerwise = layerwise
+                connector.can_put = True
+                connector._mamba_state = None
+                connector.connector_worker = SimpleNamespace(
+                    shared_pool=execution,
+                    start_load_kv=execution.start_load,
+                )
+                metadata = step(saved_request())
+                connector.bind_connector_metadata(metadata)
+                connector.start_load_kv(None)
+                for owner, tensors in caches.items():
+                    connector.wait_for_layer_load(owner)
+                    connector.save_kv_layer(owner, tensors, None)
+                connector.wait_for_save()
+                self.assertEqual(len(backend.readable), 2)
+                self.assertFalse(backend.leases)
+                execution.close()
+
+
 class TestDSparkPrefixRegistration(unittest.TestCase):
     def test_only_final_pipeline_stage_registers_draft_cache(self):
         for pp_rank in (0, 1):
@@ -3932,6 +4027,20 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 self.assertEqual(store.mock_calls, operations)
                 self.assertEqual(worker._step_load_keys, {"resident", "ssd"} if leased_ssd else {"resident"})
 
+    def test_batched_load_unmatched_partial_fails_fast(self):
+        worker = self._make_gva_worker(2)
+        keys = ["group0-full", "group0-partial", "group1-full", "group1-partial"]
+        worker.m_store.batch_get_key_info.return_value = [
+            SimpleNamespace(size=lambda: 64, gva_list=lambda value=value: [value]) for value in (301, 0, 303, 0)
+        ]
+        worker.m_store.batch_add_lease.return_value = [0, -3101, 0, -3101]
+
+        self.assertEqual(worker._data_plane._lease_load_gvas(keys), [301, 0, 303, 0])
+
+        self.assertEqual(worker.m_store.batch_add_lease.call_count, 1)
+        self.assertEqual(worker.m_store.batch_add_lease.call_args.args[0], keys)
+        self.assertEqual(worker._step_load_keys, {"group0-full", "group1-full"})
+
     @staticmethod
     def _make_multi_block_gva_request(block_hashes):
         block_ids = list(range(7, 7 + len(block_hashes)))
@@ -5616,6 +5725,54 @@ class TestLazyInitGate(unittest.TestCase):
             False, False, "auto", ["OtherArchitecture", "Qwen4ExpForConditionalGeneration"]
         )
         self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+
+
+class TestWorkerLogsOmitKeyMaterial(unittest.TestCase):
+    """This task's contract is that block hashes never reach a log line. The
+    tp_mismatch get/put and backend-get debug lines used to echo `sample_keys`, so
+    each one is pinned here: the reachable path asserts it at the logger, the other
+    two sit behind so much transfer scaffolding that a behavioural probe would be a
+    mock maze -- those are pinned on the log format itself, which is exactly what a
+    regression would change."""
+
+    SECRET = "sensitive-tpmismatch-key-0123456789ab"
+
+    def _worker(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        worker = KVPoolWorker.__new__(KVPoolWorker)
+        worker.tp_rank = 0
+        worker.backend_name = "mooncake"
+        worker.m_store = MagicMock()
+        worker._wait_for_block_zeroing_before_get = MagicMock()
+        worker._record_kv_connector_operation = MagicMock()
+        return worker
+
+    def test_tp_mismatch_get_log_carries_counts_only(self):
+        worker = self._worker()
+        worker._build_tp_mismatch_keys_and_addrs = MagicMock(return_value=([self.SECRET], [1], [64], [7]))
+        worker.m_store.get.return_value = [0]
+
+        with self.assertLogs("vllm", level="DEBUG") as logs:
+            self.assertIsNone(worker._load_kv_tp_mismatch([self.SECRET], [7], 64, 1))
+
+        text = "\n".join(logs.output)
+        self.assertIn("tp_mismatch get keys=1", text)
+        self.assertNotIn(self.SECRET, text)
+
+    def test_no_debug_line_in_worker_logs_key_samples(self):
+        import pathlib
+        import re
+
+        # tests/ut/distributed/ascend_store/<this file> -> repo root
+        repo = pathlib.Path(__file__).resolve().parents[4]
+        text = (repo / "vllm_ascend" / "distributed" / "kv_transfer" / "kv_pool" / "ascend_store" / "pool_worker.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("sample_keys", text)
+        self.assertNotIn("exists_sample", text)
+        # The count-only fields must still be there, or the guard above is vacuous.
+        self.assertGreaterEqual(len(re.findall(r"keys=%d", text)), 3)
 
 
 if __name__ == "__main__":

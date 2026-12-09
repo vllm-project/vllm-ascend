@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -209,6 +210,44 @@ def decode_lookup_result(
     return StoreLookupResult(hit_tokens, boundaries)
 
 
+# Request token counts are unsigned 32-bit values.
+_LOOKUP_INT_BYTES_LEN = INT_FRAME_BYTES
+SHARED_MTP_LOOKUP_MSG = b"shared_mtp_lookup"
+DESCRIBE_SHARED_GROUPS_MSG = b"ascend_shared_groups_v1"
+
+
+def validate_shared_groups(description, group_count):
+    """Validate worker-owned group IDs against the scheduler's allocation."""
+    if not isinstance(description, dict) or description.get("version") != 1:
+        raise ValueError("Invalid shared pool group description version")
+    if type(description.get("group_count")) is not int or description["group_count"] != group_count:
+        raise ValueError("Shared pool worker/scheduler group count mismatch")
+    for name in ("target_groups", "prefix_groups"):
+        groups = description.get(name)
+        if (
+            not isinstance(groups, list)
+            or not groups
+            or any(type(gid) is not int or not 0 <= gid < group_count for gid in groups)
+            or groups != sorted(set(groups))
+        ):
+            raise ValueError(f"Invalid shared pool {name}")
+    if not set(description["prefix_groups"]) <= set(description["target_groups"]):
+        raise ValueError("Shared prefix groups must belong to target groups")
+    if type(description.get("stateful")) is not bool:
+        raise ValueError("Shared pool description is missing stateful semantics")
+    return description
+
+
+def get_shared_groups(vllm_config, cache_config):
+    # Worker registration precedes scheduler construction. Use its full owner
+    # metadata: scheduler configs may retain only one representative per group.
+    client = LookupKeyClient(vllm_config)
+    try:
+        return client.describe_shared_groups(len(cache_config.kv_cache_groups))
+    finally:
+        client.close()
+
+
 def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
     # NOTE: This isolates lookup IPC paths only. MooncakeConnector (V1) worker
     # handshake ports and MooncakeConnectorV2 scheduler control ports may still
@@ -324,6 +363,8 @@ class LookupKeyClient:
         block_hashes: list[BlockHash],
         kv_cache_group_ids: list[int] | None = None,
         hbm_hit_tokens: int = 0,
+        *,
+        draft_suffixes: list[int | str] | None = None,
     ) -> StoreLookupResult:
         """Return the recoverable prefix length and per-group tail-key boundaries."""
         if self._closed:
@@ -336,10 +377,10 @@ class LookupKeyClient:
             # Only reachable when a previous reopen failed; `_fail` retries the open here.
             return self._fail("send:socket_unavailable", detail)
         hash_strs = [h.hex() for h in block_hashes]
-        hash_frames = self.encoder.encode(hash_strs)
+        hash_frames = self.encoder.encode(hash_strs if draft_suffixes is None else (hash_strs, draft_suffixes))
         kv_group_frames = self.encoder.encode(groups)
         all_frames = [
-            LOOKUP_MSG,
+            LOOKUP_MSG if draft_suffixes is None else SHARED_MTP_LOOKUP_MSG,
             token_len.to_bytes(INT_FRAME_BYTES, byteorder="big"),
             *kv_group_frames,
             hbm_hit_tokens.to_bytes(INT_FRAME_BYTES, byteorder="big"),
@@ -432,6 +473,31 @@ class LookupKeyClient:
             self._recover()
             return False
         return bytes(resp) == RESP_OK
+
+    def describe_shared_groups(self, group_count):
+        if self._closed:
+            raise RuntimeError("Shared pool lookup client is closed")
+        if self.socket is None:
+            self.close()
+            raise RuntimeError("Shared pool lookup socket is unavailable")
+        try:
+            self.socket.send(DESCRIBE_SHARED_GROUPS_MSG)
+            response = self.socket.recv()
+            description = json.loads(response)
+            if isinstance(description, dict) and description.get("error"):
+                raise RuntimeError(f"Shared pool lookup failed: {description['error']}")
+            return validate_shared_groups(description, group_count)
+        except zmq.Again as exc:  # type: ignore[attr-defined]
+            # Our bounded socket turns main's unbounded construction-time wait
+            # into a timeout; it still raises rather than degrading to a miss.
+            self.close()
+            raise RuntimeError(
+                f"Shared pool lookup timed out after {self.timeout_ms} ms; the worker may not be serving yet"
+            ) from exc
+        except Exception:
+            self.close()
+            # Ownership errors cannot safely degrade to a prefix-cache miss.
+            raise
 
     def close(self):
         if self._closed:
@@ -548,13 +614,31 @@ class LookupKeyServer:
         except Exception as exc:
             raise ProtocolViolation("decode:decode_error") from exc
 
-    def _handle_lookup(self, all_frames: list[Any]) -> list[bytes]:
+    def _handle_lookup(self, all_frames: list[Any], *, shared_mtp: bool = False) -> list[bytes]:
         if len(all_frames) != EXPECTED_LOOKUP_FRAMES:
             raise ProtocolViolation("decode:frame_count")
         token_len = self._read_int_frame(all_frames[1])
         kv_group_ids = self._decode_list(all_frames[2])
         hbm_hit_tokens = self._read_int_frame(all_frames[3])
-        hashes_str = self._decode_list(all_frames[4])
+        payload = self._decode_list(all_frames[4])
+
+        if shared_mtp:
+            # The shared-MTP client packs (hashes, draft suffixes) into the one
+            # trailing frame; msgpack restores a tuple as a list, so the shape
+            # check is on the decoded value rather than the msg_type alone.
+            if not isinstance(payload, list) or len(payload) != 2:
+                raise ProtocolViolation("decode:field_invalid")
+            hashes_str, draft_suffixes = payload
+            # An empty suffix list is legal (`draft_key_suffixes` returns one per
+            # full hash block, so a short prompt yields none), and the worker
+            # indexes it against the hash list, so that is the real bound.
+            if not isinstance(draft_suffixes, list):
+                raise ProtocolViolation("decode:field_invalid")
+            if any(type(s) is not int and not isinstance(s, str) for s in draft_suffixes):
+                raise ProtocolViolation("decode:field_invalid")
+        else:
+            hashes_str = payload
+            draft_suffixes = None
 
         if not isinstance(kv_group_ids, list) or not 1 <= len(kv_group_ids) <= MAX_GROUPS:
             raise ProtocolViolation("decode:field_invalid")
@@ -565,6 +649,10 @@ class LookupKeyServer:
         if not isinstance(hashes_str, list) or not 1 <= len(hashes_str) <= MAX_HASHES:
             raise ProtocolViolation("decode:field_invalid")
         if any(not isinstance(h, str) or not h or len(h) > MAX_HASH_CHARS for h in hashes_str):
+            raise ProtocolViolation("decode:field_invalid")
+        if shared_mtp and len(draft_suffixes) > len(hashes_str):
+            # The worker indexes suffixes against the hash list, so extra entries
+            # are unusable and would otherwise be an unbounded request.
             raise ProtocolViolation("decode:field_invalid")
         if hbm_hit_tokens > token_len:
             raise ProtocolViolation("decode:field_invalid")
@@ -577,6 +665,7 @@ class LookupKeyServer:
                 kv_group_ids,
                 use_layerwise=False,
                 hbm_hit_tokens=hbm_hit_tokens,
+                **({"draft_suffixes": draft_suffixes} if shared_mtp else {}),
             )
         except Exception as exc:
             self._note_failure("server:backend_error", detail)
@@ -604,6 +693,27 @@ class LookupKeyServer:
             len(checked.tail_key_boundaries),
         )
         return self._encode(_ok_envelope(checked.hit_length, checked.tail_key_boundaries))
+
+    def _handle_describe_shared_groups(self, all_frames: list[Any]) -> list[bytes]:
+        # Ownership metadata cannot degrade to a cache miss: the client re-raises. One
+        # wire format (JSON) is kept for both outcomes so the client never has to infer
+        # a failure from a decode error.
+        if len(all_frames) != 1:
+            self._note_failure("decode:frame_count", f"frames={len(all_frames)}")
+            return [json.dumps({"version": 1, "error": "shared group description frame count"}).encode()]
+        detail = f"frames={len(all_frames)}"
+        shared = getattr(self.pool_worker, "shared_pool", None)
+        if shared is None:
+            self._note_failure("server:backend_error", detail)
+            logger.error("KV pool shared pool is not enabled")
+            return [json.dumps({"version": 1, "error": "shared pool is not enabled"}).encode()]
+        try:
+            description = shared.describe_groups()
+        except Exception as exc:
+            self._note_failure("server:backend_error", detail)
+            logger.error("KV pool shared group description failed: %s", type(exc).__name__)
+            return [json.dumps({"version": 1, "error": "shared group description failed"}).encode()]
+        return [json.dumps(description).encode()]
 
     def _handle_reset(self, all_frames: list[Any]) -> list[bytes]:
         if len(all_frames) != 1:
@@ -665,8 +775,10 @@ class LookupKeyServer:
             msg_type = bytes(all_frames[0])
             detail = f"frames={len(all_frames)}"
             try:
-                if msg_type == LOOKUP_MSG:
-                    response = self._handle_lookup(all_frames)
+                if msg_type in (LOOKUP_MSG, SHARED_MTP_LOOKUP_MSG):
+                    response = self._handle_lookup(all_frames, shared_mtp=msg_type == SHARED_MTP_LOOKUP_MSG)
+                elif msg_type == DESCRIBE_SHARED_GROUPS_MSG:
+                    response = self._handle_describe_shared_groups(all_frames)
                 elif msg_type == RESET_MSG:
                     response = self._handle_reset(all_frames)
                 else:

@@ -1482,3 +1482,135 @@ def test_the_retry_wait_exists_and_close_wakes_it(sockets):
     server._serve_iteration(poller)
     woke_ms = (time.monotonic() - started) * 1000
     assert woke_ms < 20, f"close did not wake the retry wait ({woke_ms:.0f} ms)"
+
+
+# --------------------------------------------------------------------------------------
+# Clause 8: the shared-MTP path main added must live inside our frame contract.
+# --------------------------------------------------------------------------------------
+
+
+def _shared_mtp_frames(hashes, suffixes, token_len=64, groups=(0, 1), hbm=8):
+    from vllm.v1.serial_utils import MsgpackEncoder
+
+    enc = MsgpackEncoder()
+    return [
+        lookup_key.SHARED_MTP_LOOKUP_MSG,
+        int_frame(token_len),
+        *enc.encode(list(groups)),
+        int_frame(hbm),
+        *enc.encode((hashes, suffixes)),
+    ]
+
+
+@pytest.mark.parametrize("suffixes", [[17], [], ["ab12", 3]], ids=["int", "empty", "mixed"])
+def test_shared_mtp_request_stays_five_frames_and_reaches_the_worker(suffixes):
+    """`draft_key_suffixes` legitimately returns no suffixes for a short prompt,
+    and msgpack turns the packed tuple back into a list. Both must still satisfy
+    the five-frame contract and hand the worker exactly what the client sent."""
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+    # One suffix per full hash block, so the hash list is never shorter.
+    hashes = [HASH_HEX] * max(1, len(suffixes))
+    frames = _shared_mtp_frames(hashes, suffixes)
+    assert len(frames) == EXPECTED_LOOKUP_FRAMES, "packing suffixes must not add a frame"
+
+    with patch(f"{MODULE}.threading.Thread"):
+        server = LookupKeyServer(MagicMock(), make_config())
+    server.encoder = MsgpackEncoder()
+    server.decoder = MsgpackDecoder()
+    server.pool_worker.lookup_scheduler.return_value = StoreLookupResult(24)
+
+    response = server._handle_lookup(frames, shared_mtp=True)
+
+    server.pool_worker.lookup_scheduler.assert_called_once_with(
+        64, hashes, [0, 1], use_layerwise=False, hbm_hit_tokens=8, draft_suffixes=suffixes
+    )
+    payload = MsgpackDecoder().decode(response)
+    assert payload["version"] == 1 and payload["status"] == "ok"
+    assert payload["hit_tokens"] == 24
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [[HASH_HEX]],
+        HASH_HEX,
+        [[HASH_HEX], "17"],
+        [[HASH_HEX], [[1]]],
+        [[HASH_HEX, "second"], [1, 2, 3]],
+    ],
+    ids=["not-a-pair", "scalar", "suffixes-scalar", "suffix-nested", "suffix-overflow"],
+)
+def test_malformed_shared_mtp_payload_is_refused_without_leaking_keys(payload):
+    server = build_server([])
+    use_decodes(server, [0, 1], payload)
+    server.pool_worker.lookup_scheduler.return_value = StoreLookupResult(8)
+
+    with pytest.raises(lookup_key.ProtocolViolation) as excinfo:
+        server._handle_lookup(lookup_frames(), shared_mtp=True)
+
+    assert excinfo.value.code == "decode:field_invalid"
+    assert HASH_HEX not in str(excinfo.value)
+
+
+def test_plain_lookup_still_omits_draft_suffixes(sockets):
+    """An ordinary lookup must not start passing a kwarg the worker may not take."""
+    server = build_server(sockets)
+    use_decodes(server, [0], [HASH_HEX])
+    server.pool_worker.lookup_scheduler.return_value = StoreLookupResult(12)
+
+    server._handle_lookup(lookup_frames(groups=b"g"))
+
+    assert "draft_suffixes" not in server.pool_worker.lookup_scheduler.call_args.kwargs
+
+
+def test_describe_shared_groups_answers_the_worker_json_verbatim(sockets):
+    server = build_server(sockets)
+    shared = MagicMock()
+    shared.describe_groups.return_value = {"version": 1, "group_count": 2}
+    server.pool_worker.shared_pool = shared
+
+    response = server._handle_describe_shared_groups([lookup_key.DESCRIBE_SHARED_GROUPS_MSG])
+
+    assert json.loads(response[0]) == {"version": 1, "group_count": 2}
+
+
+def test_describe_without_shared_pool_is_counted_as_an_error(sockets):
+    server = build_server(sockets)
+    server.pool_worker.shared_pool = None
+
+    response = server._handle_describe_shared_groups([lookup_key.DESCRIBE_SHARED_GROUPS_MSG])
+
+    assert json.loads(response[0])["error"] == "shared pool is not enabled"
+    assert server.snapshot()["server:backend_error"] == 1
+
+
+def test_describe_reports_the_server_error_readably(sockets):
+    """A failed ownership RPC must surface as a message an operator can read, not as
+    a decode error -- while still raising rather than degrading to a cache miss."""
+    client = build_client(sockets)
+    client.socket.recv.return_value = json.dumps({"version": 1, "error": "shared pool is not enabled"}).encode()
+
+    with pytest.raises(RuntimeError, match="shared pool is not enabled"):
+        client.describe_shared_groups(2)
+
+    assert client.closed
+
+
+def test_describe_timeout_raises_instead_of_degrading_to_a_miss(sockets):
+    """Our bounded socket must not turn an ownership lookup into a cache miss."""
+    client = build_client(sockets)
+    client.socket.recv.side_effect = Again()
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        client.describe_shared_groups(2)
+
+    assert client.closed
+
+
+def test_describe_on_a_missing_socket_raises_without_attribute_error(sockets):
+    client = build_client(sockets)
+    client.socket = None
+
+    with pytest.raises(RuntimeError, match="unavailable"):
+        client.describe_shared_groups(2)
