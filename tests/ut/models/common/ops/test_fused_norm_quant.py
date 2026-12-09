@@ -134,28 +134,6 @@ def test_fused_norm_quant_producers_and_key_helper(monkeypatch):
     fq._fused_add_norm_quant_producers.cache_clear()
 
 
-def test_rms_norm_dynamic_quant_producer():
-    hidden = torch.ones(4, 64, dtype=torch.bfloat16)
-    weight = torch.ones(64, dtype=hidden.dtype)
-    data = torch.zeros_like(hidden, dtype=torch.int8)
-    scale = torch.ones(4)
-    linear = MagicMock()
-    with patch.object(fq.torch, "ops") as ops:
-        op = ops._C_ascend.npu_rms_norm_dynamic_quant
-        op.return_value = (data, scale)
-        result = fq._rms_norm_dynamic_quant(hidden, weight, 1e-6, linear)
-        assert isinstance(result, QuantizedActivation)
-        assert result.data is data and result.scale is scale
-        assert result.orig_dtype == hidden.dtype and result.orig_shape == hidden.shape
-        assert result.quant_key == kInt8DynamicTokenSym
-        op.assert_called_once_with(hidden, weight, epsilon=1e-6)
-
-        op.reset_mock()
-        assert fq._rms_norm_dynamic_quant(hidden[:0], weight, 1e-6, linear) is None
-        assert fq._rms_norm_dynamic_quant(hidden, weight.float(), 1e-6, linear) is None
-        op.assert_not_called()
-
-
 def test_rms_norm_dynamic_mx_quant_producer():
     hidden = torch.ones(4, 64, dtype=torch.bfloat16)
     weight = torch.ones(64, dtype=hidden.dtype)
@@ -173,7 +151,7 @@ def test_rms_norm_dynamic_mx_quant_producer():
     assert result.quant_key == kMxfp8Dynamic
 
 
-def test_fused_norm_quant_int8_registration(monkeypatch):
+def test_fused_norm_quant_registration(monkeypatch):
     fq._fused_norm_quant_producers.cache_clear()
     profile = MagicMock()
     profile.supports.return_value = True
@@ -183,10 +161,12 @@ def test_fused_norm_quant_int8_registration(monkeypatch):
     monkeypatch.setattr(fq, "get_ascend_config", lambda: config)
     monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", False)
     try:
-        with patch.object(fq.torch, "ops"):
-            assert fq._fused_norm_quant_producers()[kInt8DynamicTokenSym] is fq._rms_norm_dynamic_quant
+        assert fq._fused_norm_quant_producers()[kMxfp8Dynamic] is fq._rms_norm_dynamic_mx_quant
+        hidden = torch.ones(4, 64, dtype=torch.bfloat16)
+        weight = torch.ones(64, dtype=hidden.dtype)
+        assert fq.fused_norm_quant(kInt8DynamicTokenSym, hidden, weight, 1e-6, MagicMock()) is None
         fq._fused_norm_quant_producers.cache_clear()
         monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", True)
-        assert kInt8DynamicTokenSym not in fq._fused_norm_quant_producers()
+        assert kMxfp8Dynamic not in fq._fused_norm_quant_producers()
     finally:
         fq._fused_norm_quant_producers.cache_clear()

@@ -161,28 +161,6 @@ def get_ascend_input_quant_key(
     return key() if callable(key) else key
 
 
-def _rms_norm_dynamic_quant(
-    hidden_states: torch.Tensor,
-    weight: torch.Tensor,
-    epsilon: float,
-    linear: LinearBase,
-) -> QuantizedActivation | None:
-    if (
-        hidden_states.dtype not in (torch.bfloat16, torch.float16)
-        or weight.dtype != hidden_states.dtype
-        or hidden_states.numel() == 0
-    ):
-        return None
-    quantized, scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(hidden_states, weight, epsilon=epsilon)
-    return QuantizedActivation(
-        data=quantized,
-        scale=scale,
-        orig_dtype=hidden_states.dtype,
-        orig_shape=hidden_states.shape,
-        quant_key=kInt8DynamicTokenSym,
-    )
-
-
 def _rms_norm_dynamic_mx_quant(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -225,10 +203,6 @@ def _fused_norm_quant_producers():
         and compilation_config.fuse_norm_quant
         and not envs.VLLM_BATCH_INVARIANT
     ):
-        if profile.supports(HardwareCapability.RMS_NORM_DYNAMIC_QUANT) and hasattr(
-            torch.ops._C_ascend, "npu_rms_norm_dynamic_quant"
-        ):
-            producers[kInt8DynamicTokenSym] = _rms_norm_dynamic_quant
         if profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION):
             producers[kMxfp8Dynamic] = _rms_norm_dynamic_mx_quant
     return MappingProxyType(producers)
