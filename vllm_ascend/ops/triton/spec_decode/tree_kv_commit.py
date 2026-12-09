@@ -38,7 +38,8 @@ def _tree_commit_kv_cache_kernel(
     accepted_pos_ptr,  # [B, D_MAX] int32 request-relative accepted positions
     num_accepted_ptr,  # [B] int32 accepted count per request
     prefix_lens_ptr,  # [B] int32 committed KV length before this step
-    block_table_ptr,  # [B, max_blocks] int32 paged KV block ids
+    block_table_ptr,  # [B, max_blocks] int32 paged KV block ids (fallback)
+    block_table_addrs_ptr,  # [num_layers] int64 per-layer block_table data_ptr
     stride_src_t: tl.constexpr,
     stride_src_h: tl.constexpr,
     stride_cache_blk: tl.constexpr,
@@ -50,6 +51,7 @@ def _tree_commit_kv_cache_kernel(
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     DMAX: tl.constexpr,
+    USE_PER_LAYER_BT: tl.constexpr,
 ):
     pid_l = tl.program_id(0)  # layer index (0 .. num_attn_layers - 1)
     pid_b = tl.program_id(1)  # request index (0 .. B - 1)
@@ -70,7 +72,11 @@ def _tree_commit_kv_cache_kernel(
 
     offs_d = tl.arange(0, HEAD_DIM)
     acc_row = accepted_pos_ptr + pid_b * stride_acc_b
-    bt_row = block_table_ptr + pid_b * stride_bt_b
+    if USE_PER_LAYER_BT:
+        bt_base = tl.load(block_table_addrs_ptr + pid_l).to(tl.pointer_type(tl.int32))
+        bt_row = bt_base + pid_b * stride_bt_b
+    else:
+        bt_row = block_table_ptr + pid_b * stride_bt_b
 
     for step in tl.static_range(DMAX):
         if step < n_acc:
@@ -102,6 +108,7 @@ def tree_commit_kv_cache(
     num_accepted: torch.Tensor,
     prefix_lens: torch.Tensor,
     block_table: torch.Tensor,
+    block_table_addrs: torch.Tensor | None = None,
 ) -> None:
     """Write only accepted tree tokens' K/V to paged KV cache across all attention layers in one launch."""
     if k_src_ref.ndim != 3 or k_cache_ref.ndim != 4:
@@ -132,6 +139,15 @@ def tree_commit_kv_cache(
     if num_layers == 0 or batch == 0:
         return
 
+    use_per_layer_bt = block_table_addrs is not None
+    if use_per_layer_bt:
+        block_table_addrs = block_table_addrs.contiguous()
+        if block_table_addrs.numel() != num_layers:
+            raise ValueError("block_table_addrs length must equal num_layers")
+        bt_addrs_arg = block_table_addrs
+    else:
+        bt_addrs_arg = k_cache_addrs
+
     dmax = accepted_pos.shape[1]
     grid = (num_layers, batch, hkv)
     _tree_commit_kv_cache_kernel[grid](
@@ -145,6 +161,7 @@ def tree_commit_kv_cache(
         num_accepted_ptr=num_accepted,
         prefix_lens_ptr=prefix_lens,
         block_table_ptr=block_table,
+        block_table_addrs_ptr=bt_addrs_arg,
         stride_src_t=k_src_ref.stride(0),
         stride_src_h=k_src_ref.stride(1),
         stride_cache_blk=k_cache_ref.stride(0),
@@ -156,4 +173,5 @@ def tree_commit_kv_cache(
         NUM_KV_HEADS=hkv,
         HEAD_DIM=head_dim,
         DMAX=dmax,
+        USE_PER_LAYER_BT=use_per_layer_bt,
     )
