@@ -11,6 +11,7 @@ from vllm.forward_context import BatchDescriptor, get_forward_context, set_forwa
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     MoECommPolicy,
@@ -492,7 +493,9 @@ def select_moe_comm_method(
         # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
-        moe_comm_type = MoECommType.ALLTOALL
+        config = getattr(vllm_config.model_config, "hf_config", None)
+        is_kimi = getattr(config, "model_type", None) == "kimi_k31"
+        moe_comm_type = MoECommType.ALLGATHER if is_kimi and is_950() else MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

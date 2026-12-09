@@ -624,7 +624,31 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         2 Reduce_results is True usually happens when model has no shared experts. We still do reduce scatter
         here, then skip allreudce in FusedMoe.
         """
+        if (
+            getattr(self.moe_config, "kimi_fp32_expert_combine", False) is True
+            and self.moe_config.dp_size == 2
+            and hidden_states.dtype == torch.float32
+        ):
+            from vllm.distributed import get_ep_group
+            from vllm.forward_context import get_forward_context
+
+            from vllm_ascend.ops.register_custom_ops import _get_ep_local_sizes
+
+            ep = get_ep_group()
+            metadata = get_forward_context().dp_metadata
+            sizes = _get_ep_local_sizes(metadata, ep)
+            # Sum source partials in the same EP rank order for every token,
+            # independently of the destination rank in the reduce-scatter ring.
+            if sizes is not None:
+                partials = ep.all_gather(hidden_states.contiguous(), 0).reshape(ep.world_size, *hidden_states.shape)
+                combined = partials[0]
+                for source in range(1, ep.world_size):
+                    combined = combined + partials[source]
+                start = sum(sizes[: ep.rank_in_group])
+                return combined.narrow(0, start, sizes[ep.rank_in_group]).to(torch.bfloat16)
         hidden_states = torch.ops.vllm.maybe_pad_and_reduce(hidden_states)
+        if getattr(self.moe_config, "kimi_fp32_expert_combine", False) is True and hidden_states.dtype == torch.float32:
+            hidden_states = hidden_states.to(torch.bfloat16)
 
         return hidden_states
 

@@ -222,6 +222,7 @@ class AllGatherCommImpl(MoECommMethod):
 
     def _get_token_dispatcher(self):
         return TokenDispatcherWithAllGather(
+            moe_config=self.moe_config,
             top_k=self.moe_config.experts_per_token,
             num_experts=self.moe_config.num_experts,
             num_local_experts=self.moe_config.num_local_experts,
