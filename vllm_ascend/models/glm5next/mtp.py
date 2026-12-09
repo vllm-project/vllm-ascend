@@ -203,12 +203,18 @@ class Glm5NextMultiTokenPredictor(nn.Module):
             or scratch.device != first_buf.device
             or scratch.dtype != first_buf.dtype
         ):
+            # Size to the active request count (num_slots) rather than
+            # first_buf.shape[0] (max_num_batched_tokens), growing only on demand.
             scratch = torch.empty(
-                (max(num_slots, first_buf.shape[0]), first_buf.shape[1]),
+                (num_slots, first_buf.shape[1]),
                 dtype=first_buf.dtype,
                 device=first_buf.device,
             )
             self._topk_compact_scratch = scratch
+        # staged is shared across _mtp_mla_attns and relies on single-stream
+        # sequential execution: each copy_(staged) completes in stream order
+        # before the next index_select(..., out=staged) overwrites it. Do not
+        # dispatch iterations across separate streams without per-buffer scratch.
         staged = scratch[:num_slots]
         for mla_attn in self._mtp_mla_attns:
             topk_indices_buffer = mla_attn.topk_indices_buffer
