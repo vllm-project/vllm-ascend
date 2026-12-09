@@ -30,9 +30,15 @@ from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCa
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
 
 try:
-    from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MultiTokenPredictor
+    import vllm.model_executor.models.qwen3_5_mtp as _qwen3_5_mtp
     from vllm.sequence import IntermediateTensors
+
+    Qwen3_5MTP = getattr(_qwen3_5_mtp, "Qwen3_5MTP", None)
+    Qwen3_5MoeMTP = getattr(_qwen3_5_mtp, "Qwen3_5MoeMTP", None)
+    Qwen3_5MultiTokenPredictor = getattr(_qwen3_5_mtp, "Qwen3_5MultiTokenPredictor", None)
 except ImportError:
+    Qwen3_5MTP = None
+    Qwen3_5MoeMTP = None
     Qwen3_5MultiTokenPredictor = None
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
@@ -47,6 +53,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
 from vllm_ascend.utils import vllm_version_is
 
 _GDN_PATCH_TARGET = _GDNBaseCls
@@ -417,8 +424,15 @@ def _patch_gdn_model_state_classmethods(target):
 # devices that exclude this patch (310P wires its GDN stack through
 # patch_idex_310 instead).
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+    _qwen3_5_mx_policy = MXQuantScalePolicy(
+        fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        mc2_scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT,
+    )
     if Qwen3_5MultiTokenPredictor is not None:
         Qwen3_5MultiTokenPredictor.forward = qwen3_5_mtp_forward
+    for _qwen3_5_mtp_cls in (Qwen3_5MTP, Qwen3_5MoeMTP, Qwen3_5MultiTokenPredictor):
+        if _qwen3_5_mtp_cls is not None:
+            _qwen3_5_mtp_cls.mx_quant_scale_policy = _qwen3_5_mx_policy
 
     Qwen3NextAttention.forward = AscendQwen3NextAttention.forward
     # Sequence-parallel decoder layout (upstream SP-MoE contract plus the dense
@@ -428,6 +442,8 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
 
     for _model_cls in (Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, Qwen3NextForCausalLM):
         _patch_gdn_model_state_classmethods(_model_cls)
+    for _qwen3_5_cls in (Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM):
+        _qwen3_5_cls.mx_quant_scale_policy = _qwen3_5_mx_policy
 
     _GDN_PATCH_TARGET._split_ba_for_tp = AscendGatedDeltaNetAttention._split_ba_for_tp
     _GDN_PATCH_TARGET.get_state_shape = AscendGatedDeltaNetAttention.get_state_shape
