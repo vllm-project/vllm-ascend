@@ -399,8 +399,12 @@ class DeepseekV41MoE(nn.Module):
             return None
         runner = self.experts
         routed = getattr(runner, "routed_experts", None)
-        backend = getattr(routed, "_deepgemm_mega_moe", None)
-        if backend is None or not runner.is_internal_router or routed.enable_npugraph_ex_static_kernel:
+        if (
+            routed is None
+            or getattr(routed, "_deepgemm_mega_moe", None) is None
+            or not runner.is_internal_router
+            or routed.enable_npugraph_ex_static_kernel
+        ):
             return None
         return mega_mhc_moe(
             x,

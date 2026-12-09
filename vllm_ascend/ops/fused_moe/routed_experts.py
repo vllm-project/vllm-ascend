@@ -16,6 +16,7 @@
 #
 from collections.abc import Iterable
 from functools import lru_cache
+from typing import cast
 
 import torch
 import torch_npu
@@ -47,6 +48,7 @@ from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
+    DeepGemmFusedMC2CommImpl,
     FusedExpertsResult,
     get_moe_comm_method,
 )
@@ -753,8 +755,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             if prepare_output.hidden_states is not hidden_states:
                 # A changed token order or padded shape needs its own quantization.
                 prequantized_mx = None
-                if image_token_mask is not None:
-                    image_token_mask = moe_comm_method.pad_and_split_input_ids(image_token_mask)
+                if mega_gate is not None and image_token_mask is not None:
+                    deepgemm_comm = cast(DeepGemmFusedMC2CommImpl, moe_comm_method)
+                    image_token_mask = deepgemm_comm.pad_and_split_input_ids(image_token_mask)
             hidden_states = prepare_output.hidden_states
             router_logits = prepare_output.router_logits
             mc2_mask = prepare_output.mc2_mask
