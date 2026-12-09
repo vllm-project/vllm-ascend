@@ -65,6 +65,7 @@ def _make_glm_runtime(
             hf_config=text_config,
             hf_text_config=text_config,
             use_mla=True,
+            runner_type="generate",
             supports_kv_cache_grouping=False,
             get_total_num_hidden_layers=lambda: text_config.num_hidden_layers,
         ),
@@ -91,7 +92,8 @@ def _make_glm_runtime(
             if connector
             else None
         ),
-        compilation_config=SimpleNamespace(static_forward_context={}),
+        speculative_config=None,
+        compilation_config=SimpleNamespace(static_forward_context={}, cudagraph_mode=None),
     )
 
 
@@ -134,7 +136,7 @@ def _allocate_unified(
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend, num_heads=1)
     if extra_layers:
         layers.update(extra_layers)
-    runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
+    runtime.compilation_config.static_forward_context = layers
 
     size = config.kv_cache_tensors[0].size
     raw = torch.full((size,), 33, dtype=torch.int8)
@@ -228,15 +230,14 @@ def test_glm52_53_unified_pool_supports_all_sfa_and_indexer_formats(
         parts = caches[main_name]
         assert isinstance(parts, tuple)
         assert all(part.is_contiguous() and part.dtype == main_dtype for part in parts)
-        if main_spec.uses_packed_sfa_main_cache:
+        if main_spec.uses_packed_sfa_main_cache or rope_dim == 0:
             (packed_view,) = parts
             assert packed_view.shape == (3, 4, 1, main_width)
         else:
             nope_view, rope_view = parts
             assert nope_view.shape == (3, 4, 1, nope_dim)
             assert rope_view.shape == (3, 4, 1, rope_dim)
-            if rope_dim > 0:
-                assert rope_view.data_ptr() == nope_view.data_ptr() + nope_view.nbytes
+            assert rope_view.data_ptr() == nope_view.data_ptr() + nope_view.nbytes
 
     for idx_name in ("model.layers.0.self_attn.indexer.k_cache", "model.layers.1.self_attn.indexer.k_cache"):
         idx_parts = caches[idx_name]
@@ -407,8 +408,9 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
     expected_blocks = 3 * (4 // kernel_block_size)
     assert draft_k.shape == (expected_blocks, kernel_block_size, 2, 8)
     assert draft_v.shape == (expected_blocks, kernel_block_size, 2, head_size_v)
-    assert draft_k.is_contiguous() and draft_v.is_contiguous()
-    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k.nbytes
+    assert draft_k[0].is_contiguous() and draft_v[0].is_contiguous()
+    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k[0].nbytes
+    assert draft_k.stride(0) * draft_k.element_size() == draft_k[0].nbytes + draft_v[0].nbytes
 
     snapshot = raw.clone()
     for name, parts in caches.items():
@@ -498,8 +500,9 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
     draft_k, draft_v = caches["draft.layers.0.self_attn.attn"]
     assert draft_k.shape == (3, 128, 2, expected_head_size)
     assert draft_v.shape == (3, 128, 2, expected_head_size)
-    assert draft_k.is_contiguous() and draft_v.is_contiguous()
-    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k.nbytes
+    assert draft_k[0].is_contiguous() and draft_v[0].is_contiguous()
+    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k[0].nbytes
+    assert draft_k.stride(0) * draft_k.element_size() == draft_k[0].nbytes + draft_v[0].nbytes
 
     snapshot = raw.clone()
     for name, parts in caches.items():
@@ -549,26 +552,20 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     if scenario == "unmigrated_draft_backend":
         specs["draft.0"] = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
     elif scenario == "padded_overlay_draft":
-        specs["draft.0"] = FullAttentionSpec(
-            block_size=4,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.float16,
-            page_size_padded=256,
-        )
+        specs["draft.0"] = replace(main, page_size_padded=256)
     config = _build_glm_plan(runtime, specs, num_blocks=3)
     layers = {
         name: SimpleNamespace(
             get_attn_backend=lambda name=name, spec=spec: (
                 CacheOnlyAttentionBackend
                 if scenario == "unmigrated_draft_backend" and name == "draft.0"
-                else (AscendAttentionBackend if isinstance(spec, FullAttentionSpec) else AscendSFABackend)
+                else (AscendSFABackend if isinstance(spec, AscendMLAAttentionSpec) else AscendAttentionBackend)
             ),
             num_heads=1,
         )
         for name, spec in specs.items()
     }
-    runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
+    runtime.compilation_config.static_forward_context = layers
     legacy = MagicMock(return_value={})
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
@@ -593,7 +590,7 @@ def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, mo
         qk_rope_head_dim=4,
     )
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1) for name in ("l0", "l1")}
-    runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
+    runtime.compilation_config.static_forward_context = layers
     bad_config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
@@ -755,18 +752,22 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
         assert torch.all(scale[:dst_block].view(torch.uint8) == 33)
 
 
-def test_ascend_attention_runtime_shapes_rejects_subclasses_and_hnd(monkeypatch):
-    import vllm.envs as envs_vllm
-
+def test_ascend_attention_runtime_shapes_rejects_subclasses_and_supports_hnd():
     class _DerivedAttentionBackend(AscendAttentionBackend):
         pass
 
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
     with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
-        _DerivedAttentionBackend.get_runtime_shapes(spec, 3, None)
-    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
-    with pytest.raises(ValueError, match="HND layout"):
-        AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
+        _DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
+    assert AscendAttentionBackend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+    assert AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBNHC) == (
+        ((3, 4, 2, 8), (3, 4, 2, 8)),
+        (torch.float16, torch.float16),
+    )
+    assert AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBHNC) == (
+        ((3, 2, 4, 8), (3, 2, 4, 8)),
+        (torch.float16, torch.float16),
+    )
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
