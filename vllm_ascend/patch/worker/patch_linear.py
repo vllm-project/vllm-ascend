@@ -13,7 +13,7 @@ if _upstream_apply_flattened is not None:
 
     @wraps(_upstream_apply_flattened)
     def _apply_flattened(fn, x):
-        if isinstance(x, PreparedLinearInput):
+        if isinstance(x, (PreparedLinearInput, tuple)):
             # The quantization scheme owns the layout of both data and scales.
             return fn(x)
         return _upstream_apply_flattened(fn, x)

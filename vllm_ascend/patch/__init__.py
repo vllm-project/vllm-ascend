@@ -1534,10 +1534,10 @@
 #   1. `vllm.model_executor.layers.linear.apply_flattened`
 #    Why:
 #       vLLM #66547 inspects tensor shape before calling the quantization
-#       method. Ascend's PreparedLinearInput carries data and scales with a
-#       layout selected by that method.
+#       method. Ascend's PreparedLinearInput and quantized tuples carry data
+#       and scales with a layout selected by that method.
 #    How:
-#       Pass PreparedLinearInput directly to the original quantization call.
+#       Pass either form directly to the original quantization call.
 #       Other inputs use the upstream flattening path.
 #    Related PR: https://github.com/vllm-project/vllm/pull/66547
 #    Future Plan:

@@ -29,12 +29,13 @@ def _load_patch(upstream=None):
 
 
 @pytest.mark.parametrize("shape", [(2, 4), (2, 3, 4)])
-def test_prepared_input_reaches_quantization_with_original_layout(shape):
+@pytest.mark.parametrize("wrapped", [True, False], ids=["prepared", "tuple"])
+def test_prepared_input_reaches_quantization_with_original_layout(shape, wrapped):
     upstream = Mock(side_effect=AssertionError("Attempted to flatten prepared input"))
     apply = Mock(return_value=object())
     data = torch.zeros(shape, dtype=torch.int8)
     scale = torch.ones(shape[:-1])
-    prepared = PreparedLinearInput(data, scale, torch.bfloat16)
+    prepared = PreparedLinearInput(data, scale, torch.bfloat16) if wrapped else (data, scale)
 
     linear = _load_patch(upstream)
 
