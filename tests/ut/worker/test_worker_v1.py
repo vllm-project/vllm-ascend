@@ -1502,75 +1502,11 @@ class TestNPUWorker(TestBase):
 
     @patch("vllm_ascend.worker.worker.set_random_seed")
     @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.logger")
-    @patch("vllm_ascend.worker.worker.NPUWorker._warm_up_atb")
-    def test_compile_or_warm_up_model_with_eager_mode(
-        self,
-        mock_warm_up_atb,
-        mock_logger,
-        mock_get_ascend_config,
-        mock_get_ascend_device_type,
-        mock_set_random_seed,
-    ):
-        """Test compile_or_warm_up_model method - eager mode"""
-        mock_ascend_config = MagicMock()
-        mock_ascend_config.ascend_compilation_config = MagicMock()
-        mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
-        mock_ascend_config.enable_cpu_binding = False
-        mock_get_ascend_config.return_value = mock_ascend_config
-        mock_get_ascend_device_type.return_value = get_hardware_profile(AscendDeviceType.A2)
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create worker mock
-        with (
-            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
-            patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
-            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
-        ):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
-            worker.model_config = MagicMock()
-            worker.model_config.enforce_eager = True
-            worker.model_config.seed = 12345
-            worker.cache_config = MagicMock()
-            worker.cache_config.kv_cache_memory_bytes = 1024
-
-            # Setup compilation config
-            worker.vllm_config.compilation_config = MagicMock()
-            worker.vllm_config.compilation_config.compile_sizes = [1, 4, 8, 16]
-            worker.vllm_config.compilation_config.cudagraph_capture_sizes = [4, 8]
-
-            # Test compile_or_warm_up_model
-            worker.compile_or_warm_up_model()
-
-            # Verify _dummy_run call count and order (by size descending)
-            expected_calls = [
-                unittest.mock.call(16),
-                unittest.mock.call(8),
-                unittest.mock.call(4),
-                unittest.mock.call(1),
-            ]
-            worker.model_runner._dummy_run.assert_has_calls(expected_calls)
-
-            # Should not call capture_model in eager mode
-            worker.model_runner.capture_model.assert_not_called()
-
-            # Verify log output
-            self.assertEqual(mock_logger.info.call_count, 4)
-
-            # Verify atb warm up
-            mock_warm_up_atb.assert_called_once()
-            mock_kernel_warmup.assert_called_once_with(worker)
-
-    @patch("vllm_ascend.worker.worker.set_random_seed")
-    @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
     @patch("vllm_ascend.worker.worker.CUDAGraphMode")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.logger")
     @patch("vllm_ascend.worker.worker.NPUWorker._warm_up_atb")
-    def test_compile_or_warm_up_model_with_graph_capture(
+    def test_compile_or_warm_up_model(
         self,
         mock_warm_up_atb,
         mock_logger,
@@ -1579,7 +1515,10 @@ class TestNPUWorker(TestBase):
         mock_get_ascend_device_type,
         mock_set_random_seed,
     ):
-        """Test compile_or_warm_up_model method - with graph capture enabled"""
+        """compile_or_warm_up_model warms every compile size in eager mode and
+        only the sizes outside cudagraph_capture_sizes when capturing graphs."""
+        from vllm_ascend.worker.worker import NPUWorker
+
         mock_ascend_config = MagicMock()
         mock_ascend_config.ascend_compilation_config = MagicMock()
         mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
@@ -1587,43 +1526,51 @@ class TestNPUWorker(TestBase):
         mock_get_ascend_config.return_value = mock_ascend_config
         mock_get_ascend_device_type.return_value = get_hardware_profile(AscendDeviceType.A2)
         mock_cudagraph_mode.NONE = mock_cudagraph_mode.NONE
-        from vllm_ascend.worker.worker import NPUWorker
 
-        # Create worker mock
-        with (
-            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
-            patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
-            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
-        ):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
-            worker.model_config = MagicMock()
-            worker.model_config.enforce_eager = False  # Enable graph capture
-            worker.model_config.seed = 67890
-            worker.cache_config = MagicMock()
-            worker.cache_config.kv_cache_memory_bytes = 1024
+        cases = (
+            # (name, enforce_eager, expected_dummy_run_sizes, expect_capture, expected_log_count)
+            ("eager_mode", True, [16, 8, 4, 1], False, 4),
+            ("graph_capture", False, [16, 1], True, None),
+        )
+        for name, enforce_eager, expected_sizes, expect_capture, expected_log_count in cases:
+            with self.subTest(case=name):
+                from vllm_ascend.worker.worker import NPUWorker
 
-            # Setup compilation config
-            worker.vllm_config.compilation_config = MagicMock()
-            worker.vllm_config.compilation_config.compile_sizes = [1, 4, 8, 16]
-            worker.vllm_config.compilation_config.cudagraph_capture_sizes = [4, 8]
-            worker.vllm_config.compilation_config.cudagraph_mode = mock_cudagraph_mode.FULL
-            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+                with (
+                    patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+                    patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
+                    patch("vllm_ascend.worker.worker.freeze_gc_heap"),
+                ):
+                    worker = NPUWorker()
+                    worker.model_runner = MagicMock()
+                    worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+                    worker.model_config = MagicMock()
+                    worker.model_config.enforce_eager = enforce_eager
+                    worker.model_config.seed = 12345 if enforce_eager else 67890
+                    worker.cache_config = MagicMock()
+                    worker.cache_config.kv_cache_memory_bytes = 1024
 
-            # Test compile_or_warm_up_model
-            worker.compile_or_warm_up_model()
+                    worker.vllm_config.compilation_config = MagicMock()
+                    worker.vllm_config.compilation_config.compile_sizes = [1, 4, 8, 16]
+                    worker.vllm_config.compilation_config.cudagraph_capture_sizes = [4, 8]
+                    worker.vllm_config.compilation_config.cudagraph_mode = mock_cudagraph_mode.FULL
+                    worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
 
-            # Verify only call _dummy_run for sizes not in cudagraph_capture_sizes
-            expected_calls = [unittest.mock.call(16), unittest.mock.call(1)]
-            worker.model_runner._dummy_run.assert_has_calls(expected_calls)
+                    worker.compile_or_warm_up_model()
 
-            # Should call capture_model in non-eager mode
-            worker.model_runner.capture_model.assert_called_once()
+                    # Warm-up runs by size descending, skipping capture sizes in graph mode
+                    worker.model_runner._dummy_run.assert_has_calls(
+                        [unittest.mock.call(size) for size in expected_sizes]
+                    )
 
-            # Verify atb warm up
-            mock_warm_up_atb.assert_called_once()
-            mock_kernel_warmup.assert_called_once_with(worker)
+                    if expect_capture:
+                        worker.model_runner.capture_model.assert_called_once()
+                    else:
+                        worker.model_runner.capture_model.assert_not_called()
+                        self.assertEqual(mock_logger.info.call_count, expected_log_count)
+
+                    mock_warm_up_atb.assert_called_once()
+                    mock_kernel_warmup.assert_called_once_with(worker)
 
     def test_compile_or_warm_up_model_saves_startup_plan_after_graph_capture(self):
         """Use categorized-memory fallback when HiSparse profile metadata is absent."""
