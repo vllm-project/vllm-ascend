@@ -315,7 +315,6 @@ class PagedAttentionGraphParam:
         return iter(self.params)
 
 
-
 def get_sfa_fp4_packed_head_dim(kv_lora_rank: int, group_size: int = FP4_KV_QUANT_GROUP_SIZE) -> int:
     """Bytes of one packed FP4 NoPE latent row.
 

@@ -2052,15 +2052,15 @@ class TestSparseSfaFp4HardwareValidation(TestBase):
 
     def test_non_a5_hardware_rejects_packed_fp4(self):
         for device in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType._310P):
-            with self.subTest(device=device):
-                with patch(
+            with (
+                self.subTest(device=device),
+                patch(
                     "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
                     return_value=get_hardware_profile(device),
-                ):
-                    with self.assertRaisesRegex(
-                        NotImplementedError, "not supported by the current hardware profile"
-                    ):
-                        self._config(True)._validate_sparse_sfa_fp4_hardware()
+                ),
+                self.assertRaisesRegex(NotImplementedError, "not supported by the current hardware profile"),
+            ):
+                self._config(True)._validate_sparse_sfa_fp4_hardware()
 
 
 class TestTopLevelSwitchTypeValidation(TestBase):
