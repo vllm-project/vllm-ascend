@@ -275,7 +275,7 @@ class NPUWorker(GPUWorker):
         ascend_config = init_ascend_config(vllm_config)
         from vllm_ascend.logger import configure_ascend_file_logging
 
-        configure_ascend_file_logging(ascend_config.ascend_log_path)
+        configure_ascend_file_logging(ascend_config.ascend_log_config, ascend_config.ascend_log_path)
         check_ascend_device_type()
 
         # FusedMoE may read the decode capacity during model runner construction.
