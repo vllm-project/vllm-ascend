@@ -412,10 +412,12 @@ class TestTorchNPUProfilerWrapper(TestBase):
         wrapper.set_profiler_kwargs({"with_stack": True})
         wrapper.start()
         wrapper.set_profiler_kwargs({"with_stack": False})
+        wrapper.set_output_name("ignored_duplicate")
         wrapper.start()
         native.profile.assert_not_called()
         wrapper.step()
         self.assertIs(native.profile.call_args.kwargs["with_stack"], True)
+        self.assertEqual(native.tensorboard_trace_handler.call_args.kwargs["worker_name"], "trace_name")
         wrapper.stop()
 
         native.profile.reset_mock()

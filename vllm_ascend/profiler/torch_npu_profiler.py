@@ -60,6 +60,10 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
         self._with_stack_override: bool | None = None
         self.profiler: Any = None
 
+    def set_output_name(self, worker_name: str) -> None:
+        if not self._active:
+            self._trace_name = worker_name
+
     def set_profiler_kwargs(self, profiler_kwargs: dict | None) -> None:
         # An accepted session is active even before its delayed start.
         if not self._active:

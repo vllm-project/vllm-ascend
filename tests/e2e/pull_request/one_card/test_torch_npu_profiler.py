@@ -30,10 +30,11 @@ def test_operator_call_stack_override_is_scoped_to_one_session(tmp_path: Path, s
             "operator-stack-test",
         )
         seen: set[Path] = set()
-        for kwargs, expected in (
-            ({"with_stack": not startup_with_stack}, not startup_with_stack),
-            (None, startup_with_stack),
+        for name, kwargs, expected in (
+            ("override", {"with_stack": not startup_with_stack}, not startup_with_stack),
+            ("default", None, startup_with_stack),
         ):
+            profiler.set_output_name(name)
             profiler.set_profiler_kwargs(kwargs)
             profiler.start()
             try:
@@ -44,6 +45,7 @@ def test_operator_call_stack_override_is_scoped_to_one_session(tmp_path: Path, s
 
             (operator_details,) = set(tmp_path.rglob("operator_details.csv")) - seen
             seen.add(operator_details)
+            assert operator_details.relative_to(tmp_path).parts[0].startswith(f"{name}_")
             with operator_details.open(encoding="utf-8-sig", newline="") as csv_file:
                 reader = csv.DictReader(csv_file)
                 stack_column = next(
