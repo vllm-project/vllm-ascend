@@ -95,10 +95,14 @@ class ExampleTritonKernel(AscendTritonJitKernel["ExampleTritonKernel.CompileKey"
 EXAMPLE_TRITON_KERNEL = ExampleTritonKernel()
 ```
 
-In the component module, the runner constructs the component while its warmup registry is active. The constructor receives the runner's `VllmConfig` and registers the imported wrapper instance with that configuration.
+`VllmConfig` holds the current engine's settings, including its model, parallelism, and cache configuration. The runner passes this object to the component's constructor as `vllm_config` while the warmup registry is active.
+
+Pass that same object to `register_warmup`. The wrapper's `get_warmup_keys(vllm_config)` can then read the fields it needs, such as `vllm_config.model_config.dtype`, to determine which kernel variants to prepare for this engine.
 
 ```python
 # example_component.py (component that uses the operator)
+from vllm.config import VllmConfig
+
 from .example_triton import EXAMPLE_TRITON_KERNEL
 
 
