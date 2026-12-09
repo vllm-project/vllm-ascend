@@ -18,7 +18,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole
-from vllm.v1.kv_offload.base import CanonicalKVCaches
+from vllm.v1.kv_offload.base import CanonicalKVCaches, GPULoadStoreSpec
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
@@ -94,6 +95,88 @@ def _prepare_worker(
     worker._init_worker = captured.append
     monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {})
     return worker, captured
+
+
+@pytest.mark.parametrize(
+    "kernel_blocks,padding,mixed",
+    [(3, 0, False), (3, 0, True), (3, 4, False), (3, 4, True), (1, 4, True), (1, 4, False)],
+)
+def test_single_tensor_registers_manager_block_payloads(
+    monkeypatch: pytest.MonkeyPatch, kernel_blocks: int, padding: int, mixed: bool
+) -> None:
+    name = "model.layers.0.self_attn"
+    row_bytes = 8
+    stride = row_bytes + padding
+    spec = FullAttentionSpec(
+        block_size=2 * kernel_blocks,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=DTYPE,
+        page_size_padded=kernel_blocks * stride,
+    )
+    groups = [_group(name, spec=spec)]
+    prefix = 4
+    raw = torch.arange(prefix + NUM_BLOCKS * kernel_blocks * stride).to(torch.int8)
+    rows = raw[prefix:].view(-1, stride)
+    caches: dict[str, torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...]] = {
+        name: rows[:, :row_bytes].view(DTYPE).view(-1, 2, 1, 2)
+    }
+    if mixed:
+        groups.append(_group("other"))
+        caches["other"] = _split_attention_cache()
+    worker, captured = _prepare_worker(monkeypatch, _config(groups))
+    mapping = SimpleNamespace(local_page_size_bytes=kernel_blocks * row_bytes)
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {name: mapping})
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker.derive_canonical_mappings",
+        lambda *args: {name: mapping},
+    )
+    worker.register_kv_caches(caches)
+
+    (canonical,) = captured
+    refs = canonical.group_data_refs[0]
+    fragments = kernel_blocks if padding else 1
+    manager_stride = kernel_blocks * stride
+    payload = kernel_blocks * row_bytes // fragments
+    assert len(refs) == fragments
+    # Resolve a nonzero manager block and copy its payload back into block zero.
+    source = NUM_BLOCKS - 1
+    pointers = resolve_device_pointers(
+        GPULoadStoreSpec([source], (1, 0) if mixed else (1,), (0,) * len(groups)), canonical
+    )
+    expected = raw.clone()
+    expected_rows = expected[prefix:].view(NUM_BLOCKS, kernel_blocks, stride)
+    expected_rows[0, :, :row_bytes].copy_(expected_rows[source, :, :row_bytes])
+    for index, ref in enumerate(refs):
+        view = canonical.tensors[ref.tensor_idx].tensor
+        assert view.stride() == (manager_stride, 1)
+        assert pointers.ptrs[index] == rows.data_ptr() + source * manager_stride + index * stride
+        assert pointers.sizes[index] == ref.page_size_bytes == payload
+        assert ref.mapping is (mapping if fragments == 1 else None)
+        view[0, :payload].copy_(view[source, :payload])
+    torch.testing.assert_close(raw, expected)
+
+
+@pytest.mark.parametrize("representation", ["flat", "padded_rows", "permuted_payload"])
+def test_single_tensor_whole_padded_pages(monkeypatch: pytest.MonkeyPatch, representation: str) -> None:
+    spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=DTYPE, page_size_padded=12)
+    raw = torch.arange(4 + NUM_BLOCKS * spec.page_size_bytes, dtype=torch.int8)[4:]
+    rows = raw.view(NUM_BLOCKS, spec.page_size_bytes)
+    if representation == "flat":
+        cache = raw
+    elif representation == "padded_rows":
+        cache = rows
+    else:
+        cache = rows[:, :8].view(DTYPE).view(NUM_BLOCKS, 2, 2).transpose(1, 2)
+    worker, captured = _prepare_worker(monkeypatch, _config([_group("full", spec=spec), _group("split")]))
+    worker.register_kv_caches({"full": cache, "split": _split_attention_cache()})
+    (canonical,) = captured
+    (ref,) = canonical.group_data_refs[0]
+    view = canonical.tensors[ref.tensor_idx].tensor
+    assert view.data_ptr() == raw.data_ptr()
+    assert view.stride(0) == spec.page_size_bytes
+    assert ref.page_size_bytes == spec.unpadded_page_size_bytes == 8
+    torch.testing.assert_close(view[:, : ref.page_size_bytes], rows[:, :8])
 
 
 def test_only_prefix_cacheable_groups_are_registered(
