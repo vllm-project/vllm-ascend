@@ -274,7 +274,7 @@ def test_owner_cli_uses_shared_backend_and_endpoint(pool_module, monkeypatch):
     spec.loader.exec_module(cli)
     monkeypatch.setattr(cli.signal, "signal", lambda *args: None)
     monkeypatch.setattr(cli, "threading", types.SimpleNamespace(Event=lambda: types.SimpleNamespace(wait=lambda: None)))
-    monkeypatch.setattr(cli, "checkpoint_identity", lambda _: "model-a")
+    monkeypatch.setattr(pool_module, "checkpoint_identity", lambda _: "model-a")
     monkeypatch.setattr(cli, "load_tables", lambda *args: None)
     captured = []
 
@@ -291,7 +291,7 @@ def test_owner_cli_uses_shared_backend_and_endpoint(pool_module, monkeypatch):
         def close(self, timeout):
             self.closed = True
 
-    monkeypatch.setattr(cli, "SharedPoolOwner", Owner)
+    monkeypatch.setattr(pool_module, "SharedPoolOwner", Owner)
     monkeypatch.setattr(
         sys, "argv", ["shared_engram", "--backend", "a3", "--model", "model", "--endpoint", "owner:29500"]
     )
@@ -422,7 +422,8 @@ def test_owner_failure_releases_other_buffers_and_retries(pool_module, owner):
     assert owner.closed and failing.closed
 
 
-def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool_module, owner):
+@pytest.mark.parametrize("node_shared", [False, True])
+def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool_module, owner, node_shared):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     model = next(
         n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "DeepseekV41Model"
@@ -457,6 +458,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
     model_obj = types.SimpleNamespace(
         engram_layout=types.SimpleNamespace(primes=[[[32]], [[32]]]),
         engram_weight_root="unused",
+        engram_node_shared={} if node_shared else None,
         engram_dp_shared_memory=False,
         layers=[layer, layer],
         engram_offload_pool=None,
@@ -469,7 +471,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         self=model_obj,
         config=config,
         vllm_config=vc,
-        shared_pool_endpoint=["pool"],
+        shared_pool_endpoint=None if node_shared else ["pool"],
         shared_pool_identity="model-a",
         shared_config=types.SimpleNamespace(timeout_seconds=None),
         offload_config=None,
@@ -512,6 +514,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     layer = types.SimpleNamespace(engram=types.SimpleNamespace(embed_tokens=None), self_attn=attn)
     model_obj = types.SimpleNamespace(
         engram_layout=types.SimpleNamespace(primes=[[[32]]]),
+        engram_node_shared=None,
         engram_weight_root="unused",
         engram_root="unused",
         engram_dp_shared_memory=dp_shared_memory,
@@ -621,7 +624,8 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
-def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, cleanup_fails):
+@pytest.mark.parametrize("lease_attr", ["_shared_pool_client", "_node_lease"])
+def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, cleanup_fails, lease_attr):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     module = ast.parse(path.read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41LLMForCausalLM")
@@ -638,8 +642,10 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
             raise RuntimeError("cleanup failed")
         client.close()
 
-    embedding = types.SimpleNamespace(_shared_pool_client=client, close_host_offload=close)
-    inner = types.SimpleNamespace(modules=lambda: [embedding])
+    embedding = types.SimpleNamespace(close_host_offload=close, **{lease_attr: client})
+    inner = types.SimpleNamespace(
+        modules=lambda: [embedding], engram_node_shared={} if lease_attr == "_node_lease" else None
+    )
 
     def fail_head(*args, **kwargs):
         raise RuntimeError("head failed")
@@ -679,7 +685,8 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
 
 @pytest.mark.parametrize("failure", ["context_exit", "attribute"])
 @pytest.mark.parametrize("cleanup_fails", [False, True])
-def test_vl_constructor_failure_releases_language_model_lease(pool_module, owner, failure, cleanup_fails):
+@pytest.mark.parametrize("lease_attr", ["_shared_pool_client", "_node_lease"])
+def test_vl_constructor_failure_releases_language_model_lease(pool_module, owner, failure, cleanup_fails, lease_attr):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/vl_model.py"
     module = ast.parse(path.read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41ForCausalLM")
@@ -693,13 +700,13 @@ def test_vl_constructor_failure_releases_language_model_lease(pool_module, owner
     class Embedding(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self._shared_pool_client = client
+            setattr(self, lease_attr, client)
 
         def close_host_offload(self):
             if cleanup_fails:
                 raise RuntimeError("cleanup failed")
             client.close()
-            self._shared_pool_client = None
+            setattr(self, lease_attr, None)
 
     class Language(torch.nn.Module):
         def __init__(self, **kwargs):
@@ -805,7 +812,7 @@ def test_embedding_constructor_failure_after_mapping_releases_lease(pool_module,
         client.close()
 
     embedding = types.SimpleNamespace(
-        _shared_pool_client=types.SimpleNamespace(close=close), _weight_loader=None, vocab_start_idx=0
+        _shared_pool_client=types.SimpleNamespace(close=close), _node_lease=None, _weight_loader=None, vocab_start_idx=0
     )
 
     def fail_attributes(*args):

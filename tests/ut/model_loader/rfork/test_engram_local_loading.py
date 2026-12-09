@@ -36,15 +36,19 @@ def embedding_runtime(monkeypatch):
         get_tp_group=lambda: SimpleNamespace(cpu_group="tp"),
         in_the_same_node_as=lambda group: [True, True],
     )
+    _stub(monkeypatch, "vllm.compilation.breakable_cudagraph", eager_break_during_capture=lambda fn: fn)
     _stub(monkeypatch, "vllm.model_executor.utils", set_weight_attrs=set_weight_attrs)
     _stub(monkeypatch, "vllm.models.deepseek_v41.common.engram", ParallelEngramEmbedding=torch.nn.Module)
     for name in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.deepseek_v41", prefix):
         _stub(monkeypatch, name, __path__=[])
+    _stub(monkeypatch, "vllm_ascend.engram_node_shared", NodeTableLease=Mock)
+    _load_module(monkeypatch, "vllm_ascend.models.host_offload", str(RFORK_ROOT.parents[1] / "models/host_offload.py"))
     _stub(
         monkeypatch,
         f"{prefix}.npu",
         HostUvaBuffer=Mock,
         HostUvaBufferCleanupError=RuntimeError,
+        NodeUvaBuffer=Mock,
         SharedUvaBuffer=Mock,
         gather_dequantize_engram_int8=Mock(),
         gather_dequantize_host_uva=Mock(),
@@ -59,11 +63,10 @@ def embedding_runtime(monkeypatch):
         get_engram_dp_group=lambda: None,
         get_engram_dp_size=lambda: 1,
     )
-    module = _load_module(
-        monkeypatch,
-        f"{prefix}.embedding",
-        str(RFORK_ROOT.parents[1] / "models/deepseek_v41/engram/embedding.py"),
-    )
+    engram_dir = RFORK_ROOT.parents[1] / "models/deepseek_v41/engram"
+    for dependency in ("partition", "local_shared_vmm", "shared_host", "shared_pool"):
+        _load_module(monkeypatch, f"{prefix}.{dependency}", str(engram_dir / f"{dependency}.py"))
+    module = _load_module(monkeypatch, f"{prefix}.embedding", str(engram_dir / "embedding.py"))
 
     def allocate(table):
         weight = torch.zeros(table.part_num_embeddings, table.dim, dtype=table.storage_dtype)

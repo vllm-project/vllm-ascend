@@ -511,16 +511,31 @@ class SharedEngramConfig:
             return options
         return data
 
+    @property
+    def is_local_uva(self) -> bool:
+        return self.backend == "a5" and len(self.endpoints) == 1 and self.endpoints[0].startswith("/")
+
     @model_validator(mode="after")
     def _validate(self):
         if not self.endpoints:
             raise ValueError("shared Engram endpoints must not be empty")
         if len(set(self.endpoints)) != len(self.endpoints):
             raise ValueError("shared Engram endpoints must be distinct")
-        for endpoint in self.endpoints:
-            host, separator, port = endpoint.rpartition(":")
-            if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
-                raise ValueError("shared Engram endpoint must be host:port")
+        if any(endpoint.startswith("/") for endpoint in self.endpoints):
+            from vllm_ascend.engram_node_shared import validate_endpoint
+
+            if not self.is_local_uva:
+                raise ValueError("Local Engram requires a single A5 Unix socket")
+            validate_endpoint(self.endpoints[0])
+            if self.capacity != 65536 or any(
+                value is not None for value in (self.library_path, self.listen_port, self.local_comm_res)
+            ):
+                raise ValueError("Local Engram does not accept HIXL options")
+        else:
+            for endpoint in self.endpoints:
+                host, separator, port = endpoint.rpartition(":")
+                if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
+                    raise ValueError("shared Engram endpoint must be host:port")
         if not 0 < self.capacity <= 262144:
             raise ValueError("shared Engram capacity must be in [1, 262144]")
         if self.listen_port is not None and not 0 < self.listen_port < 65536:
@@ -906,6 +921,26 @@ class AscendConfig:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
+        if isinstance(shared_config, SharedEngramConfig) and shared_config.is_local_uva:
+            if not is_950():
+                raise ValueError("Node-shared MXFP8 Engram requires Ascend A5")
+            if not has_deepseek_v41_engram(vc):
+                raise ValueError("Local Engram requires a DeepSeek V4.1 model with Engram layers")
+            if engram_config is None or not engram_config.cpu_offload or not engram_config.dp_shared_memory:
+                raise ValueError("Node-shared Engram requires cpu_offload=true and dp_shared_memory=true")
+            if vc.parallel_config.tensor_parallel_size != 1 or vc.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError("Node-shared Engram currently supports TP1/PP1 full tables")
+            if vc.model_config.enable_sleep_mode:
+                raise ValueError("Node-shared Engram does not support sleep mode")
+            loader_options = vc.load_config.model_loader_extra_config
+            if not isinstance(loader_options, dict):
+                raise ValueError("Node-shared Engram requires model_loader_extra_config to be a dict")
+            if (
+                vc.load_config.load_format not in ("auto", "safetensors")
+                or vc.load_config.safetensors_load_strategy not in (None, "lazy")
+                or loader_options.get("enable_multithread_load")
+            ):
+                raise ValueError("Node-shared Engram requires default lazy safetensors loading")
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")
