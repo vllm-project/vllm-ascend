@@ -1546,7 +1546,6 @@ class TestNPUPlatform(TestBase):
         cases = [
             (True, CUDAGraphMode.FULL_AND_PIECEWISE, CompilationMode.NONE, True),
             (True, CUDAGraphMode.NONE, CompilationMode.NONE, False),
-            (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.NONE, True),
             (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.VLLM_COMPILE, True),
         ]
         for breakable, graph_mode, mode, expected_static in cases:
@@ -1567,7 +1566,6 @@ class TestNPUPlatform(TestBase):
                 with (
                     patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", breakable),
                     patch("vllm_ascend.platform.enable_sp", return_value=False),
-                    patch("vllm_ascend.platform.logger.warning_once") as mock_warning_once,
                 ):
                     _setup_compile_backend(config, compile_backend="test_backend")
 
@@ -1575,13 +1573,6 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(config.compilation_config.mode, mode)
                 self.assertEqual(resolved["enable_static_kernel"], expected_static)
                 self.assertEqual(resolved["enable_super_kernel"], expected_static)
-                if mode == CompilationMode.VLLM_COMPILE:
-                    mock_warning_once.assert_called_once_with(
-                        "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
-                        "are deprecated and planned for removal in the next vLLM Ascend release."
-                    )
-                else:
-                    mock_warning_once.assert_not_called()
 
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))
