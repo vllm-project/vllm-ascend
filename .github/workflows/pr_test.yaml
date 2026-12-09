@@ -668,6 +668,9 @@ jobs:
       source: ${{ steps.decide.outputs.mode }}
       has_tests_a5: ${{ steps.scope-a5.outputs.has_tests || steps.noop-a5.outputs.has_tests }}
       test_groups_a5: ${{ steps.scope-a5.outputs.test_groups || steps.noop-a5.outputs.test_groups }}
+      # Failing coverage-config items, one per line with the fix. Lets ci-gate
+      # put them in its failure reason instead of a pointer to the job log.
+      coverage_config_errors: ${{ steps.coverage-config.outputs.coverage_config_errors || '' }}
     steps:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
@@ -707,10 +710,30 @@ jobs:
           git rebase "$BASE_SHA"
           echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
 
+      # Split in two so the failing items reach ci-gate through a job output:
+      # a step's outputs are only reliable when the step itself succeeds.
       - name: Validate test coverage config
+        id: coverage-config
         run: |
           pip install pyyaml
-          python3 .github/workflows/scripts/coverage.py
+          errors_file="${RUNNER_TEMP}/coverage_config_errors.txt"
+          # The shell runs with -e, so the exit status is read here rather
+          # than from $?.
+          if ! python3 .github/workflows/scripts/coverage.py --errors-file "${errors_file}"; then
+            {
+              echo "coverage_config_errors<<__COVERAGE_CONFIG_ERRORS__"
+              cat "${errors_file}"
+              echo "__COVERAGE_CONFIG_ERRORS__"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+          # Deliberately not failing here; the next step does.
+          exit 0
+
+      - name: Reject invalid test coverage config
+        if: steps.coverage-config.outputs.coverage_config_errors != ''
+        run: |
+          echo "Test coverage config is invalid; see the errors reported by the previous step."
+          exit 1
 
       - name: Decide test selection mode
         id: decide
@@ -1127,6 +1150,7 @@ jobs:
           HAS_READY_A5_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
           SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
           MATCHED_MODULES: ${{ needs.select-tests.outputs.matched_modules }}
+          COVERAGE_CONFIG_ERRORS: ${{ needs.select-tests.outputs.coverage_config_errors }}
           # The in-job CODEOWNERS gate steps above; 'skipped' on lint-failed
           # runs or when an earlier step aborted the job.
           CODEOWNERS_COVERAGE_OUTCOME: ${{ steps.codeowners-coverage.outcome }}
@@ -1239,6 +1263,13 @@ jobs:
                 add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
               fi
             elif [ "${SELECT_TESTS_RESULT}" != "success" ]; then
+              # Passed through an environment variable, not interpolated into
+              # the script: the lines contain file names from the PR diff.
+              while IFS= read -r coverage_error; do
+                if [ -n "${coverage_error}" ]; then
+                  add "${coverage_error}"
+                fi
+              done <<< "${COVERAGE_CONFIG_ERRORS}"
               add "select-tests failed. Open the failed 'select-tests' job above to see which step failed (checkout/rebase, coverage config validation, or test selection)."
             fi
 
