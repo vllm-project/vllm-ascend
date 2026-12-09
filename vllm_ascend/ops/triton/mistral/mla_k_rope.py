@@ -34,7 +34,7 @@ def try_slice_k_rope(kv, cos, sin):
         kv.device.type != "npu"
         or kv.dtype != torch.bfloat16
         or kv.shape != (tokens, 1, 1, 576)
-        or not 0 < tokens <= 8
+        or not 0 < tokens <= 16
         or not kv.is_contiguous()
         or not all(
             x is not None
