@@ -780,13 +780,9 @@
 #       The upstream CUDA causal_conv1d kernels use `tl.extra.cuda.gdc_wait`,
 #       which Ascend Triton does not provide.
 #    How：
-#       Rebind the two upstream symbols to the AscendC implementations in
+#       Rebind the two upstream symbols to the PyTorch implementations in
 #       `vllm_ascend.ops.causal_conv1d`, dropping the CUDA-only block-table and
-#       spec-decode kwargs those kernels do not accept. The AscendC wrappers
-#       are the live path: the retired `worker/patch_triton.py` tried to layer
-#       an NPU Triton update kernel on top, but that import never resolved (the
-#       symbol did not exist anywhere), so nothing is lost with the patch's
-#       retirement and no import order is required anymore.
+#       spec-decode kwargs those implementations do not accept.
 #    Future Plan:
 #       Remove this patch once upstream exposes a backend-dispatch hook for the
 #       causal_conv1d kernels.
