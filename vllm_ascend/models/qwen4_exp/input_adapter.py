@@ -231,7 +231,13 @@ class Qwen4ExpPreparedInputAdapter:
             # its existing per-span fallback; the hot decode-only path has no
             # host request plan and can safely reuse one prepared schedule.
             # HiSparse prepares GBSA against the pages produced by the connector.
-            if getattr(main, "qsa_request_plan", None) is None and getattr(layer, "hisparse_cache", None) is None:
+            if (
+                getattr(main, "qsa_request_plan", None) is None
+                and getattr(layer, "hisparse_cache", None) is None
+                and getattr(main, "qsa_fia_capacity", None) is None
+                and getattr(main, "qsa_fia_spans", None) is None
+                and not getattr(main, "qsa_use_selected_fia", False)
+            ):
                 self._prepare_gbsa(
                     layer,
                     main,

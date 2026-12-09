@@ -43,7 +43,9 @@ def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeyp
     assert key.untyped_storage().data_ptr() == value.untyped_storage().data_ptr() == backing_ptr
 
 
-def test_dense_draft_prefill_uses_standard_gbsa_with_hisparse():
+def test_dense_draft_prefill_uses_standard_gbsa_with_hisparse(monkeypatch):
+    fp8_profile = Mock(return_value=True)
+    monkeypatch.setattr("vllm_ascend.models.qwen4_exp.qsa._use_native_fp8_fia", fp8_profile)
     config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config={}))
     builder = AscendQSAMetadataBuilder(SimpleNamespace(block_size=128), ["draft"], config, torch.device("cpu"))
     common = SimpleNamespace(
@@ -57,7 +59,10 @@ def test_dense_draft_prefill_uses_standard_gbsa_with_hisparse():
 
     metadata = builder.build(0, common)
 
+    fp8_profile.assert_not_called()
     assert metadata.qsa_request_plan is None
+    assert not hasattr(metadata, "qsa_fia_capacity")
+    assert not getattr(metadata, "qsa_use_selected_fia", False)
 
 
 def test_mtp3_graph_capture_keeps_verification_tokens_in_decode():

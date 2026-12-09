@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -194,6 +195,31 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
     assert compressed.qsa_lightning_v2_metadata[0].item() == 2
     assert main.qsa_gbsa_metadata[0].item() == 4
     assert calls == {"li": 2, "gbsa": 2}
+
+
+@pytest.mark.parametrize(
+    ("hisparse_cache", "fia_metadata"),
+    [
+        (object(), {}),
+        (None, {"qsa_fia_capacity": 128}),
+        (None, {"qsa_fia_spans": [(0, 8, 8), (8, 16, 8)]}),
+        (None, {"qsa_use_selected_fia": True}),
+    ],
+)
+def test_hisparse_and_fia_skip_standard_gbsa_preparation(monkeypatch, hisparse_cache, fia_metadata):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.hisparse_cache = hisparse_cache
+    adapter = adapter_cls([layer])
+    lightning, gbsa = Mock(), Mock()
+    monkeypatch.setattr(adapter, "_prepare_lightning", lightning)
+    monkeypatch.setattr(adapter, "_prepare_gbsa", gbsa)
+    metadata = {layer.layer_name: SimpleNamespace(**fia_metadata), "raw": object(), "compressed": object()}
+
+    adapter.prepare_attention_metadata(metadata, full_graph=True)
+
+    lightning.assert_called_once()
+    gbsa.assert_not_called()
 
 
 def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):

@@ -52,10 +52,13 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
+from vllm_ascend.ops.triton.qwen4_exp.selected_fia import selected_fia
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .cache_config import is_qsa_hisparse_enabled
+from .fp8_fia import fused_qsa, fused_qsa_by_request
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+from .gbsa_capabilities import gbsa_rejects_256
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .topk_buffer import share_topk_buffer
 
@@ -566,6 +569,51 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         packed_width = layer.indexer.token_topk // layer.indexer.compress_ratio + layer.indexer.compress_ratio - 1
         compact_indices = selected_indices[:, :packed_width]
+        spans = getattr(attn_metadata, "qsa_fia_spans", None)
+        if spans is not None:
+            logger.info_once("Qwen4 QSA is using one paged FIA gather per prefill request on Ascend 950DT.")
+            return fused_qsa_by_request(
+                query,
+                key_cache,
+                value_cache,
+                compact_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                logical_positions,
+                seq_lens,
+                output,
+                spans,
+            )
+        if getattr(attn_metadata, "qsa_use_selected_fia", False):
+            logger.info_once("Qwen4 QSA is using selected-token FIA for 256-wide heads on Ascend 950DT.")
+            selected_fia(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                compact_indices,
+                attn_metadata.block_table,
+                token_to_req[:num_tokens],
+                logical_positions[:num_tokens],
+                seq_lens,
+                output[:num_tokens],
+            )
+            return output
+        fia_capacity = getattr(attn_metadata, "qsa_fia_capacity", None)
+        if fia_capacity is not None:
+            logger.info_once("Qwen4 QSA is using single-request paged FIA on Ascend 950DT.")
+            fused_qsa(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                compact_indices,
+                attn_metadata.block_table,
+                token_to_req[:num_tokens],
+                logical_positions[:num_tokens],
+                seq_lens,
+                output[:num_tokens],
+                fia_capacity,
+            )
+            return output
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         if request_plan is None:
             logger.info_once("QSA attention is using the CANN GBSA backend.")
@@ -631,9 +679,104 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
         _qsa_full_graph_replay.reset(token)
 
 
+def _is_single_card_fp8_qsa(vllm_config: VllmConfig, spec: AttentionSpec, device: torch.device) -> bool:
+    """Check target architecture, quantization, cache geometry and parallelism."""
+    if (
+        device.type != "npu"
+        or spec.head_size != 256
+        or spec.block_size != GBSA_PAGE_SIZE
+        or spec.dtype != torch.bfloat16
+    ):
+        return False
+    draft = vllm_config.speculative_config
+    if draft is not None and (draft.method != "mtp" or draft.num_speculative_tokens > 3):
+        return False
+    # MTP can replace the draft HF config. Eligibility follows the target checkpoint.
+    target = (draft.target_model_config if draft else None) or vllm_config.model_config
+    quant = getattr(target.hf_config, "quantization_config", None) or {}
+    parallel = vllm_config.parallel_config
+    if not (
+        target.architecture == "Qwen4MoeForConditionalGeneration"
+        and quant.get("quant_method") == "fp8"
+        and quant.get("weight_block_size") == [128, 128]
+        and getattr(target.hf_text_config, "indexer_compress_ratio", None) == 4
+        and target.dtype == torch.bfloat16
+        and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+        and vllm_config.kv_transfer_config is None
+    ):
+        return False
+    return torch.npu.get_device_name(device).split("_")[0] == "Ascend950DT"
+
+
+def _use_native_fp8_fia(vllm_config: VllmConfig, spec: AttentionSpec, device: torch.device) -> bool:
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    if not _is_single_card_fp8_qsa(vllm_config, spec, device):
+        return False
+    draft = vllm_config.speculative_config
+    target = (draft.target_model_config if draft else None) or vllm_config.model_config
+    return (
+        target.max_model_len <= 4096
+        and vllm_config.scheduler_config.max_num_seqs == 1
+        and get_ascend_config().fp8_mode == "native"
+    )
+
+
+def _single_request_prefill_capacity(common: CommonAttentionMetadata, rows: int) -> int | None:
+    """Use the scheduler's host KV bound without synchronizing device lengths."""
+    if common.num_reqs != 1:
+        return None
+    capacity = common.max_seq_len
+    bounds = common.seq_lens_cpu_upper_bound
+    if bounds is not None and bounds.device.type == "cpu" and bounds.numel() == 1:
+        capacity = int(bounds[0])
+    # A bounded gather reads each KV page once. For a prefix hit or a later
+    # prefill chunk, the KV extent can be much longer than the scheduled query.
+    return capacity if rows <= capacity <= 4096 else None
+
+
+def _bounded_batch_prefill_spans(common: CommonAttentionMetadata, rows: int) -> list[tuple[int, int, int]] | None:
+    """Bound per-request FIA launches and require a complete scheduler partition."""
+    n = common.num_reqs
+    if not 2 <= n <= 8 or common.max_query_len <= 4:
+        return None
+    bounds = common.seq_lens_cpu_upper_bound
+    offsets = common.query_start_loc_cpu
+    if bounds is None or bounds.device.type != "cpu" or offsets.device.type != "cpu":
+        return None
+    starts = offsets[: n + 1].tolist()
+    limits = bounds[:n].tolist()
+    if len(starts) != n + 1 or len(limits) != n or starts[0] != 0 or starts[-1] != rows:
+        return None
+    spans = list(zip(starts[:-1], starts[1:], limits))
+    if any(not 0 < end - start <= bound <= 4096 for start, end, bound in spans):
+        return None
+    return spans
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+
+    _use_fp8_fia = False
+    _use_selected_fia = False
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Dense MTP layers in HiSparse mode use the upstream GBSA path.
+        if vllm_config.attention_config.hisparse_config is not None:
+            return
+        self._use_fp8_fia = _use_native_fp8_fia(vllm_config, kv_cache_spec, device)
+        self._use_selected_fia = (
+            not self._use_fp8_fia
+            and _is_single_card_fp8_qsa(vllm_config, kv_cache_spec, device)
+            and gbsa_rejects_256(
+                device,
+                vllm_config.model_config.get_num_attention_heads(vllm_config.parallel_config),
+                kv_cache_spec.num_kv_heads,
+            )
+        )
 
     def prepare_step_metadata(
         self,
@@ -710,6 +853,29 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
         metadata.qsa_request_plan = None
+        if self._use_selected_fia:
+            rows = metadata.num_actual_tokens
+            if not for_capture and not full_graph_mode and rows > 4:
+                if common_attn_metadata.num_reqs == 1:
+                    capacity = _single_request_prefill_capacity(common_attn_metadata, rows)
+                    if capacity is not None:
+                        metadata.qsa_fia_capacity = capacity
+                        return metadata
+                else:
+                    spans = _bounded_batch_prefill_spans(common_attn_metadata, rows)
+                    if spans is not None:
+                        metadata.qsa_fia_spans = spans
+                        return metadata
+            metadata.qsa_use_selected_fia = True
+            return metadata
+        if self._use_fp8_fia and metadata.block_table.shape[0] == 1:
+            # Draft steps can enter capture without the target runner's graph flag.
+            # Keep all decode and MTP row buffers independent of the warmup length.
+            if for_capture or full_graph_mode or metadata.num_actual_tokens <= 4:
+                metadata.qsa_fia_capacity = metadata.block_table.shape[1] * GBSA_PAGE_SIZE
+            else:
+                metadata.qsa_fia_capacity = common_attn_metadata.max_seq_len
+            return metadata
         if pcp_context is None and (for_capture or full_graph_mode):
             if for_capture:
                 metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc

@@ -1,0 +1,21 @@
+# Single Ascend 950DT with resident block FP8 weights and three MTP draft tokens.
+trust-remote-code: true
+dtype: bfloat16
+max-model-len: 32768
+max-num-seqs: 8
+max-num-batched-tokens: 4096
+enable-prefix-caching: false
+mamba-ssm-cache-dtype: bfloat16
+engram-config:
+  cpu_offload: false
+  dp_shared_memory: false
+additional-config:
+  fp8_mode: native
+  enable_fused_mc2: 0
+  ascend_compilation_config:
+    fuse_norm_quant: false
+compilation-config:
+  cudagraph_mode: FULL_DECODE_ONLY
+speculative-config:
+  method: mtp
+  num_speculative_tokens: 3

@@ -303,6 +303,54 @@ Before starting:
     - TP1 × DP1 runs on a single 950DT device (`2`) with the `Qwen4-35B-A3B-W4A8-PLE-MXFP8` checkpoint (`--quantization ascend --dtype bfloat16`).
     - Enables `--tokenizer-mode qwen4`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`--engram-config '{"cpu_offload":true}'`), prefix caching, `FULL_DECODE_ONLY` graph capture, and three-token MTP.
 
+    **Official block-FP8 checkpoint on one 950DT**
+
+    From the vLLM Ascend repository root, set `MODEL_DIR` to the downloaded
+    `Qwen/Qwen4-35B-A3B-FP8` checkpoint and select an available device.
+
+    ```bash
+    ASCEND_RT_VISIBLE_DEVICES=0 vllm serve "$MODEL_DIR" \
+        --config examples/online_serving/qwen4-35b-a3b-fp8-950dt.yaml
+    ```
+
+    This profile keeps the checkpoint's 128 × 128 block-FP8 weights and its
+    E4M3 PLE embeddings on the NPU. It uses BF16 activations and KV cache,
+    paged fused attention for the 256-dimensional QSA heads, and decode graph
+    replay. One active request can use up to 4,096 tokens, including the
+    generated response. The server uses the checkpoint's native Qwen4 tokenizer
+    and chat renderer. Send text and image requests to `/v1/chat/completions`.
+
+    To allow concurrent requests and use the model's default context limit,
+    start with host-offloaded PLE and keep the checkpoint's native weight format:
+
+    ```bash
+    ASCEND_RT_VISIBLE_DEVICES=0 vllm serve "$MODEL_DIR" --trust-remote-code \
+        --additional-config '{"fp8_mode":"native","enable_fused_mc2":0}'
+    ```
+
+    The default `fp8_mode=mxfp8` converts the checkpoint weights to MXFP8.
+    Select `native` to retain the original block-FP8 weights. On 950DT systems
+    whose GBSA operator rejects 256-wide heads, batched QSA gathers each
+    request's selected keys and values and calls fused attention. The installed
+    operator is checked once before graph capture. The KV cache budget and
+    available device memory determine how many context tokens can be served.
+
+    For a 32,768-token context and up to eight active requests on one 950DT,
+    the following profile keeps FP8 PLE on the NPU and enables three-token MTP:
+
+    ```bash
+    ASCEND_RT_VISIBLE_DEVICES=0 vllm serve "$MODEL_DIR" \
+        --config examples/online_serving/qwen4-35b-a3b-fp8-950dt-32k.yaml
+    ```
+
+    The context limit includes the generated response. The scheduler processes
+    up to 4,096 tokens per step. On systems with 128-wide GBSA, a single
+    prefill whose KV length fits in 4,096 tokens can reuse one paged KV gather
+    across its query rows. Prefill batches of up to eight requests can use
+    the same optimization independently for each request when every KV length
+    fits. Longer contexts use selected-token attention. Decode graphs read
+    live lengths and page tables on replay.
+
 **Service Verification:**
 
 Wait for model loading and graph capture to complete, then check the service from the serving host. Use port `8000` for A2 series, `18440` for A3 series, or `8062` for 950DT:

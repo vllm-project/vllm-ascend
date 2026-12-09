@@ -220,12 +220,31 @@ def load_builder(*, full_graph=False):
         CommonAttentionMetadata=object,
         torch=torch,
         build_qsa_request_plan=plan,
+        GBSA_PAGE_SIZE=128,
     )
     exec(compile(ast.Module(body=[builder], type_ignores=[]), str(source), "exec"), namespace)
     builder_cls = namespace["AscendQSAMetadataBuilder"]
     instance = builder_cls.__new__(builder_cls)
     instance.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
     return instance, plans
+
+
+@pytest.mark.parametrize(
+    ("capture", "replay", "rows", "expected"),
+    [
+        (True, False, 9, 384),
+        (False, True, 9, 384),
+        (False, False, 4, 384),
+        (False, False, 9, 130),
+    ],
+)
+def test_native_fp8_fia_keeps_decode_capacity_static(capture, replay, rows, expected):
+    builder, plans = load_builder(full_graph=replay)
+    builder._use_fp8_fia = True
+    common = SimpleNamespace(block_table_tensor=torch.zeros(1, 3), num_actual_tokens=rows, max_seq_len=130)
+    meta = builder.build(0, common, for_capture=capture)
+    assert meta.qsa_fia_capacity == expected
+    assert plans == []
 
 
 def test_metadata_builder_keeps_decode_capture_on_gbsa():

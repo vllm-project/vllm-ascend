@@ -1,0 +1,13 @@
+pr: 24906
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B-FP8 can retain its native block-FP8 weights on a single
+      Ascend 950DT with 128-wide GBSA support. Prefill can gather cached keys
+      and values once per request for batches of up to eight requests when
+      each KV length fits in 4,096 tokens.
+  - category: feature
+    text: >-
+      A 32K serving profile supports eight active requests, NPU-resident FP8
+      PLE, and three MTP draft tokens. The 4K single-request profile also
+      supports decode graph replay with up to three draft tokens.

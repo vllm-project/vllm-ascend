@@ -861,3 +861,123 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
     assert executed["seqused_kv"] is prepared["seqused_kv"] is seq_lens
     assert executed["block_table"] is pages
     assert executed["metadata"] is schedule
+
+
+@pytest.mark.parametrize(
+    ("arch", "quant", "fp8_mode", "soc", "seqs", "draft_steps", "expected"),
+    [
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 1, 0, True),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 1, 3, True),
+        ("Qwen4MoeForConditionalGeneration", None, "native", "Ascend950DT_9582", 1, 3, False),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "mxfp8", "Ascend950DT_9582", 1, 3, False),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950PR", 1, 3, False),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 2, 3, False),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 1, 4, False),
+        ("Qwen4ExpForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 1, 3, False),
+    ],
+)
+def test_native_fp8_fia_profile(monkeypatch, arch, quant, fp8_mode, soc, seqs, draft_steps, expected):
+    target = SimpleNamespace(
+        architecture=arch,
+        hf_text_config=SimpleNamespace(indexer_compress_ratio=4),
+        max_model_len=4096,
+        dtype=torch.bfloat16,
+        hf_config=SimpleNamespace(
+            quantization_config={"quant_method": quant, "weight_block_size": [128, 128]} if quant else None
+        ),
+    )
+    # A draft model uses its target's checkpoint to decide whether FIA is eligible.
+    draft = (
+        SimpleNamespace(method="mtp", num_speculative_tokens=draft_steps, target_model_config=target)
+        if draft_steps
+        else None
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace() if draft else target,
+        speculative_config=draft,
+        scheduler_config=SimpleNamespace(max_num_seqs=seqs),
+        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+    )
+    spec = SimpleNamespace(head_size=256, block_size=128, dtype=torch.bfloat16)
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: SimpleNamespace(fp8_mode=fp8_mode))
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda _: soc)
+    assert qsa._use_native_fp8_fia(config, spec, SimpleNamespace(type="npu")) is expected
+
+    if expected:
+        target.hf_text_config.indexer_compress_ratio = 8
+        assert not qsa._use_native_fp8_fia(config, spec, SimpleNamespace(type="npu"))
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [(None, False), ("headDim currently only supports 128, but got 256", True), ("unrelated operator failure", False)],
+)
+def test_950dt_gbsa_probe_only_selects_known_head_width_error(monkeypatch, error, expected):
+    from vllm_ascend.models.qwen4_exp import gbsa_capabilities as module
+
+    calls = []
+
+    def metadata(*args, **kwargs):
+        calls.append(args[4])
+        if error:
+            raise RuntimeError(error)
+
+    monkeypatch.setattr(module, "generic_block_sparse_attention_metadata", metadata)
+    module.gbsa_rejects_256.cache_clear()
+    try:
+        for _ in range(2):
+            assert module.gbsa_rejects_256(torch.device("cpu"), 16, 2) is expected
+        assert calls == [256]
+    finally:
+        module.gbsa_rejects_256.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("requests", "rows", "max_len", "bounds", "expected"),
+    [
+        (1, 3072, 1048576, [3072], 3072),
+        (1, 128, 1048576, [4096], 4096),
+        (1, 128, 1048576, [4097], None),
+        (1, 3072, 1048576, [128], None),
+        (2, 3072, 1048576, [1536, 1536], None),
+        (1, 128, 4096, None, 4096),
+        (1, 128, 1048576, None, None),
+    ],
+)
+def test_single_request_prefill_uses_a_safe_host_kv_bound(requests, rows, max_len, bounds, expected):
+    metadata = SimpleNamespace(
+        num_reqs=requests,
+        max_seq_len=max_len,
+        seq_lens_cpu_upper_bound=torch.tensor(bounds) if bounds is not None else None,
+    )
+    assert qsa._single_request_prefill_capacity(metadata, rows) == expected
+
+
+@pytest.mark.parametrize(
+    ("starts", "bounds", "rows", "max_query", "expected"),
+    [
+        ([0, 4, 19], [4096, 37], 19, 15, [(0, 4, 4096), (4, 19, 37)]),
+        ([0, 4, 19], [4097, 37], 19, 15, None),
+        ([0, 4, 19], [4096, 10], 19, 15, None),
+        ([0, 4, 19], None, 19, 15, None),
+        ([0, 4, 19], [10, 20], 18, 15, None),
+        ([0, 4, 4], [10, 20], 4, 5, None),
+        ([0, 4, 8], [10, 20], 8, 4, None),
+        (list(range(10)), [10] * 9, 9, 5, None),
+    ],
+)
+def test_batched_prefill_requires_bounded_cpu_lengths_and_complete_spans(starts, bounds, rows, max_query, expected):
+    common = SimpleNamespace(
+        num_reqs=len(starts) - 1,
+        max_query_len=max_query,
+        query_start_loc_cpu=torch.tensor(starts),
+        seq_lens_cpu_upper_bound=torch.tensor(bounds) if bounds is not None else None,
+    )
+    assert qsa._bounded_batch_prefill_spans(common, rows) == expected

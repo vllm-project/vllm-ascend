@@ -1,0 +1,19 @@
+# Single-card, native block-FP8 serving for Qwen/Qwen4-35B-A3B-FP8.
+trust-remote-code: true
+dtype: bfloat16
+max-model-len: 4096
+max-num-seqs: 1
+max-num-batched-tokens: 4096
+enable-prefix-caching: false
+mamba-ssm-cache-dtype: bfloat16
+engram-config:
+  cpu_offload: false
+  dp_shared_memory: false
+additional-config:
+  fp8_mode: native
+  enable_fused_mc2: 0
+  ascend_compilation_config:
+    fuse_norm_quant: false
+compilation-config:
+  cudagraph_mode: FULL_DECODE_ONLY
+  cudagraph_capture_sizes: [1]
