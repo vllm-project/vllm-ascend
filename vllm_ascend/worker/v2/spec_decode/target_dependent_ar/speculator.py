@@ -443,7 +443,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             )
         self.on_prefill_end(self.max_num_reqs)
 
-        if self.num_speculative_steps == 1:
+        # A prefill producer can keep a multi-step drafter but verify no drafts.
+        verification_width = (
+            self.num_speculative_steps
+            if vllm_version_is("0.34.0")
+            else self.vllm_config.num_spec_tokens_for_verification
+        )
+        if verification_width <= 1:
             return
 
         # Capture all decode draft generation steps as a single graph.

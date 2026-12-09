@@ -1122,8 +1122,8 @@
 #       The shared v2 autoregressive speculative-decoding path (Eagle/MTP) uses
 #       an upstream CUDA graph manager, which is not usable on Ascend.
 #    How：
-#       Replace the shared upstream manager with `AutoRegressiveAclGraphManager`
-#       (ACL graph).
+#       Bind the device's ACL graph manager to the prefill and decode creation
+#       sites separately. Both phases can have query length one (vLLM #70829).
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm-ascend/pull/14310
 #    Future Plan:

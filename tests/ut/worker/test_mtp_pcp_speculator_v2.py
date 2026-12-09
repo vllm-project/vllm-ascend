@@ -557,6 +557,7 @@ def test_capture_follows_upstream_contract() -> None:
     speculator = object.__new__(AscendMTPSpeculator)
     events: list[tuple[str, object]] = []
     speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=3)
     speculator.max_num_reqs = 4
     speculator.last_token_indices = torch.full((4,), 7)
     speculator.idx_mapping = torch.full((4,), 9, dtype=torch.int32)
