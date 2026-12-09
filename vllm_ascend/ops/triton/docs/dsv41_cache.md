@@ -143,6 +143,63 @@ VLLM_PCP_C2_CASES_JSON=/path/to/observed_cases.json python -m pytest -sv tests/e
 
 The observed-model-case test skips unless a nonempty case file is supplied.
 
+### Collecting real model cases
+
+The repository does not yet contain an observed-case fixture. Synthetic test
+sizes must not be relabeled as observed shapes. Collect host tensor metadata
+from the actual DeepSeek V4.1 PCP configuration before selecting the nightly
+regression cases:
+
+```bash
+python tools/capture_pcp_c2_cases.py --output-dir /tmp/pcp-c2-capture -- \
+    python -m vllm.entrypoints.cli.main serve MODEL [normal PCP server options]
+```
+
+Replace the model and server arguments with the original launch command, send
+the validation workload, then shut down the server. The launcher adds a
+temporary import hook to the server and its Python workers; it does not change
+the installed operator source. Use a fresh output directory for each run.
+Each `cases-<pid>.json` contains deduplicated `tokens`, `send_rows`, `width`,
+`kv_stride` and `score_stride` values from actual packing calls. Only host
+metadata is read. Capture performs host logging and must be disabled for
+performance measurements. The launcher needs normal Python startup and
+inherited `PYTHONPATH`; workers launched on other hosts need the same diagnostic
+setup. It does not collect tensor contents, model scores or compiler events.
+
+Run the existing observed-case test against a nonempty per-worker capture:
+
+```bash
+VLLM_PCP_C2_CASES_JSON=/tmp/pcp-c2-capture/cases-<pid>.json \
+    python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k observed_model_cases
+```
+
+Replace `<pid>` with an actual filename. Record the model revision,
+hardware, software versions, parallel settings and workload alongside the
+selected cases. To complete normal nightly coverage, commit at least one
+representative nonempty case as a repository fixture, load it by default from
+the test, and remove the environment-dependent skip. An external case file is
+useful for additional validation but does not establish default nightly coverage.
+
+### Acceptance evidence
+
+The serving results for this PR must describe packing alone. The send buffer
+is still allocated per invocation and the existing `all_gather` is used.
+
+| Check | Comparison and required report |
+| --- | --- |
+| Packing performance | At observed `T/S/D` and strides, measure the former `cat -> index_select -> copy -> masked_fill` path against `pack_pcp_c2_rows`. State whether allocation is timed, use matching conditions, warm up first and synchronize NPU timing. Report latency and variability; exclude collectives from the packing measurement. |
+| Operator accuracy | Compare packed rows exactly with the CPU reference and require exact zeros for invalid rows. |
+| Model accuracy | Evaluate baseline and packing-only revisions on the same dataset with the same model, quantization, parallelism and decoding settings. Report scores and commands. Successful requests and matching speculative acceptance statistics do not establish model accuracy. |
+| Compilation | For this kernel, report actual new compilations separately for dummy runs, explicit warmup, graph capture and serving, under both cold and warm caches. Include the observed width, strides and pointer alignment classes. |
+
+CPU mock tests establish registration and argument-binding behavior. A registered
+compile key is not a measurement of backend compilation. Width and projection
+strides are compile-time values, and offset views can change pointer alignment
+classes even when strides match. Exercise the documented offset and strided
+layouts separately, identify the layouts reachable in model serving, and explain
+any remaining first-use compilations. State the compiler-event instrumentation
+and distinguish cache hits, new variants and actual compiler invocations.
+
 ## PCP ring writes
 
 After local pooling, `AscendDSAV41PCPImpl._compress_local_c2` calls

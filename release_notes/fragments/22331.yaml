@@ -1,0 +1,10 @@
+pr: 22331
+entries:
+  - category: performance
+    text: >-
+      Improved DeepSeek V4.1 PCP serving latency on Ascend NPUs by reducing
+      intermediate data movement when preparing compressed attention rows.
+      The reported DeepSeek-V4.1-Flash-1017 W4A8 prefix-repetition comparison,
+      with 50K input tokens, 550 output tokens and 0.65 requests/s, reduced
+      mean TTFT by 4.31% and mean TPOT by 2.85%, while output throughput
+      remained effectively unchanged.
