@@ -17,10 +17,23 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, PreprocessType
 from vllm_ascend.models import register_model
+from vllm_ascend.models.config import (
+    KIMI_MODEL_CONFIG_ARCHITECTURES,
+    AscendKimiModelConfig,
+    register_model_config_hooks,
+)
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention
 from vllm_ascend.ops import rotary_embedding
-from vllm_ascend.patch.platform.patch_kimi_k31_config import AscendKimiModelConfig, KimiK31Config, KimiK31TextConfig
+from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config, KimiK31TextConfig
 from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _register_ascend_model_config_hooks():
+    # The hook registration used to be an import side effect of the patch
+    # module; it now runs from NPUPlatform.pre_register_and_update, which this
+    # CPU test never reaches.
+    register_model_config_hooks()
 
 
 def text_config(**changes):
@@ -55,6 +68,11 @@ def test_nested_dsa_config_roundtrip_and_layer_numbering():
     assert restored.supports_dspark_device_length_flash_attn is True
     assert restored.text_config.dsa_config == text.dsa_config
     assert restored.text_config.is_dsa_layer(4)
+
+
+def test_kimi_architectures_use_the_ascend_config_hook():
+    for architecture in KIMI_MODEL_CONFIG_ARCHITECTURES:
+        assert MODELS_CONFIG_MAP[architecture] is AscendKimiModelConfig
 
 
 @pytest.mark.parametrize("method", ["dspark", "eagle3", "mtp"])
