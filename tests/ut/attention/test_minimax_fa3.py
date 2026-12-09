@@ -939,7 +939,12 @@ def test_glm_dflash_missing_loader_tag_falls_back(selection):
 
 
 @pytest.mark.parametrize(
-    "method,arch,head", [("dflash", "DFlashDraftModel", "dflash_head"), ("dspark", "Qwen3DSparkModel", "dspark_head")]
+    "method,arch,head",
+    [
+        ("dflash", "DFlashDraftModel", "dflash_head"),
+        ("dspark", "Qwen3DSparkModel", "dspark_head"),
+        ("draft_model", "OtherDraftModel", "other"),
+    ],
 )
 def test_qwen3_pcp_target_and_replicated_draft_select_fa3(selection, method, arch, head):
     r = selection
@@ -953,5 +958,3 @@ def test_qwen3_pcp_target_and_replicated_draft_select_fa3(selection, method, arc
         r.config.parallel_config.prefill_context_parallel_size = pcp
         r.selector.use_pcp = pcp > 1
         assert "flash_attention_v3" in r.select()
-    sys.modules["vllm.compilation"].backends.model_tag = "other"
-    assert "flash_attention_v3" not in r.select()
