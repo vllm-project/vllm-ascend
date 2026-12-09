@@ -391,8 +391,16 @@ class SharedPoolLayout:
         self.layout = self._make_layout(layout_specs)
 
     def _make_layout(self, specs):
+        # Mooncake computes addresses for this group. SharedPoolLayout.key
+        # builds the external keys, so the layer range is local to the group.
+        if TYPE_CHECKING or not vllm_version_is("0.34.0"):
+            metadata = store_layout.KeyMetadata(
+                self.metadata.model_name, self.rank, 0, 0, layer_range=(0, len(self.specs))
+            )
+        else:
+            metadata = store_layout.KeyMetadata(self.metadata.model_name, self.rank, 0, 0, pp_rank=0)
         kwargs = dict(
-            metadata=store_layout.KeyMetadata(self.metadata.model_name, self.rank, 0, 0, 0),
+            metadata=metadata,
             block_size=self.block_size,
             hash_block_size=self.hash_block_size,
             local_tp_size=self.local_tp,
