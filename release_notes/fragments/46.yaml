@@ -1,0 +1,4 @@
+pr: 46
+entries:
+  - category: performance
+    text: Reduced IndexPool tail update overhead for HY4 Flash paged Decode by batching key encoding across requests.
