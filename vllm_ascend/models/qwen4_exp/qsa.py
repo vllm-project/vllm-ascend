@@ -119,6 +119,7 @@ UpstreamQSABackend = upstream_qsa.Qwen4ExpQSABackend  # type: ignore[attr-define
 
 QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
 QSAKVCache: TypeAlias = tuple[torch.Tensor, ...]
+DCPTopK: TypeAlias = Iterator[tuple[int, Callable[[], None]]]
 
 
 def _gather_pcp_cache_rows(
@@ -350,13 +351,14 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         del attn, qkv, slot_mapping, gate_out
         selected, topk = self.prepare_topk(hidden_states, positions, out)
         if topk is not None:
-            topk()
+            for _, select in topk:
+                select()
         return selected, None
 
     def prepare_topk(
         self, hidden_states: torch.Tensor, positions: torch.Tensor, out: torch.Tensor | None
-    ) -> tuple[torch.Tensor, Callable[[], None] | None]:
-        """Prepare the shared selection buffer, deferring only the last DCP selection."""
+    ) -> tuple[torch.Tensor, DCPTopK | None]:
+        """Defer DCP selection so each main KV gather can overlap its top-k work."""
         metadata = self._metadata()
         if metadata is None:
             if self.skip_topk and out is not None:
@@ -501,9 +503,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 position_rows,
             )
 
-    def _prepare_dcp_topk(
-        self, query: torch.Tensor, batches: list[QSAGatherBatch], out: torch.Tensor
-    ) -> Callable[[], None] | None:
+    def _prepare_dcp_topk(self, query: torch.Tensor, batches: list[QSAGatherBatch], out: torch.Tensor) -> DCPTopK:
         out.fill_(-1)
         for batch in batches:
             (keys,) = batch.gather(self.compressed_key_cache.kv_cache)
@@ -514,11 +514,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                         query[tokens], keys, view, self.token_topk, self.compress_ratio, out[tokens]
                     )
 
-            # Earlier selections must finish before the next gather reuses keys.
-            if batch is batches[-1] and batch.views:
-                return select
-            select()
-        return None
+            # The caller consumes this selection before the next gather reuses keys.
+            yield batch.request_end, select
 
     def _select(
         self,
@@ -652,7 +649,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         logical_positions: torch.Tensor | None = None,
         seq_lens: torch.Tensor | None = None,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
-        dcp_topk: Callable[[], None] | None = None,
+        dcp_topk: DCPTopK | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -682,7 +679,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         logical_positions: torch.Tensor,
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
-        dcp_topk: Callable[[], None] | None = None,
+        dcp_topk: DCPTopK | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -695,9 +692,15 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         if batches is not None:
+            selected_end = 0
             for batch in batches:
-                keys, values = batch.gather(key_cache, value_cache, topk=dcp_topk)
-                dcp_topk = None
+                select = None
+                # Compressed and main pages can split at different request boundaries.
+                while dcp_topk is not None and selected_end < batch.request_end:
+                    if select is not None:
+                        select()
+                    selected_end, select = next(dcp_topk)
+                keys, values = batch.gather(key_cache, value_cache, topk=select)
                 for reqs, tokens, view in batch.views:
                     args = (
                         query[tokens],

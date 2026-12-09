@@ -1319,7 +1319,7 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, manager_bloc
     monkeypatch.setattr(qsa_dcp, "all_gather_async", gather)
     budget = qsa_dcp._page_budget(config, cache.size(1), compressed.compress_ratio)
     interleave = config.parallel_config.cp_kv_cache_interleave_size // compressed.compress_ratio
-    batch = qsa_dcp.QSAGatherBatch(torch.tensor([1]), [], interleave, budget)
+    batch = qsa_dcp.QSAGatherBatch(torch.tensor([1]), [], interleave, budget, request_end=1)
     cache[1].copy_(torch.arange(keys_per_page)[:, None, None])
     (gathered,) = batch.gather(cache)
     torch.testing.assert_close(gathered, cache[1:2].expand_as(gathered))

@@ -121,6 +121,7 @@ class QSAGatherBatch:
     views: list[tuple[slice, slice, Any]]
     interleave: int
     page_budget: int
+    request_end: int  # Exclusive end in the global request order, even on ranks with no views.
     kv_blocks: torch.Tensor | None = None
 
     def gather(self, *caches: torch.Tensor, topk: Callable[[], None] | None = None) -> tuple[torch.Tensor, ...]:
@@ -247,5 +248,5 @@ def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> l
             # Reuse the component-major send order across all main layers.
             key_blocks = blocks * 2
             kv_blocks = torch.cat((key_blocks, key_blocks + 1))
-        plans.append(QSAGatherBatch(blocks, views, unit, page_budget, kv_blocks))
+        plans.append(QSAGatherBatch(blocks, views, unit, page_budget, stop, kv_blocks))
     return plans

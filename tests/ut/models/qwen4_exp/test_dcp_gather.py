@@ -22,7 +22,16 @@ from vllm_ascend.worker.worker import NPUWorker
 
 
 @pytest.mark.parametrize("second_prefill", [False, True])
-def test_topk_overlaps_first_main_gather(monkeypatch, second_prefill):
+@pytest.mark.parametrize(
+    ("index_ends", "main_ends", "local_reqs", "expected"),
+    [
+        ((1, 2), (1, 2), 2, "start topk wait attn start topk wait attn"),
+        ((1, 2), (2,), 2, "topk start topk wait attn attn"),
+        ((2,), (1, 2), 2, "start topk topk wait attn attn"),
+        ((1, 2), (1, 2), 1, "start topk wait attn start wait"),
+    ],
+)
+def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, main_ends, local_reqs, expected):
     workspace = WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
@@ -40,39 +49,47 @@ def test_topk_overlaps_first_main_gather(monkeypatch, second_prefill):
 
     def select(query, keys, view, topk, ratio, out):
         events.append("topk")
-        out.copy_(keys[0, 0, 0, 0])
+        out.copy_(keys[view.block_table.item(), 0, 0, 0])
 
     monkeypatch.setattr(qsa_dcp, "all_gather_async", gather)
     monkeypatch.setattr(qsa, "qsa_select_paged_tokens_lightning_v2", select)
-    monkeypatch.setattr(qsa, "qsa_gbsa_attention", lambda *args, **kwargs: events.append("gbsa"))
-    view = SimpleNamespace(block_table=torch.zeros(1, 1), query_start_loc=torch.arange(2))
-    second_view = SimpleNamespace(**vars(view))
-    if second_prefill:
-        second_view.qsa_request_plan = object()
 
-    def dispatch(query, key, value, compact, table, requests, positions, lengths, output, plan):
-        assert plan is second_view.qsa_request_plan and table is second_view.block_table
-        assert requests.tolist() == [0] and compact[0, 0] == 4
-        events.append("union")
+    def batches(ends):
+        result = []
+        start = 0
+        for end in ends:
+            views = []
+            for i in range(start, min(end, local_reqs)):
+                rows = slice(i, i + 1)
+                view = SimpleNamespace(block_table=torch.tensor([[i - start]]), query_start_loc=torch.arange(2))
+                if i == 1 and second_prefill:
+                    view.qsa_request_plan = object()
+                views.append((rows, rows, view))
+            result.append(qsa_dcp.QSAGatherBatch(torch.arange(start, end), views, 4, 2, end))
+            start = end
+        return result
 
-    monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
-    batches = [
-        qsa_dcp.QSAGatherBatch(torch.tensor([i]), [(slice(i, i + 1), slice(i, i + 1), item)], 4, 2)
-        for i, item in enumerate((view, second_view))
-    ]
+    def attention(query, key, value, compact, table, requests, positions, lengths, output, *plan, **kwargs):
+        i = int(positions.item())
+        assert bool(plan) == (i == 1 and second_prefill)
+        assert requests.tolist() == [0] and compact[0, 0] == 4 * i
+        events.append("attn")
+
+    monkeypatch.setattr(qsa, "dispatch_qsa_attention", attention)
+    monkeypatch.setattr(qsa, "qsa_gbsa_attention", attention)
     cache = torch.arange(8, dtype=torch.int32).reshape(2, 4, 1, 1)
     indexer = SimpleNamespace(
         compressed_key_cache=SimpleNamespace(kv_cache=cache), token_topk=4, compress_ratio=4, skip_topk=False
     )
-    query = torch.zeros(2, 1, 1)
-    out = torch.empty(2, 4, dtype=torch.int32)
-    topk = qsa.AscendQSAIndexer._prepare_dcp_topk(indexer, query, batches, out)
+    query = torch.zeros(local_reqs, 1, 1)
+    out = torch.empty(local_reqs, 4, dtype=torch.int32)
+    topk = qsa.AscendQSAIndexer._prepare_dcp_topk(indexer, query, batches(index_ends), out)
     layer = SimpleNamespace(indexer=indexer, topk_indices_buffer=out)
-    metadata = SimpleNamespace(qsa_dcp_batches=batches, num_actual_tokens=2, max_query_len=1)
-    args = (torch.arange(2), torch.zeros(2, dtype=torch.long), torch.ones(2, dtype=torch.int32))
+    metadata = SimpleNamespace(qsa_dcp_batches=batches(main_ends), num_actual_tokens=local_reqs, max_query_len=1)
+    args = (torch.arange(local_reqs), torch.arange(local_reqs), torch.ones(local_reqs, dtype=torch.int32))
     qsa.AscendQSAImpl._dispatch_qsa(None, layer, query, (cache + 10, cache + 20), metadata, query.clone(), *args, topk)
-    assert events == ["topk", "start", "topk", "wait", "gbsa", "union" if second_prefill else "gbsa"]
-    assert out[:, 0].tolist() == [0, 4]
+    assert events == expected.split()
+    assert out[:, 0].tolist() == [0, 4][:local_reqs]
 
 
 def _check_gather(rank, interleave, ratio, decode=False):
@@ -116,6 +133,7 @@ def _check_gather(rank, interleave, ratio, decode=False):
             cache[table[req, offset // page], offset % page, 0, 0] = component * 10000 + req * 2000 + owned
     plans = qsa_dcp.qsa_gather_batches(common, config, metadata, page, ratio)
     assert len(plans) > 1
+    assert plans[-1].request_end == len(lengths)
     if not decode:
         if rank == 1:
             assert not plans[-1].views
