@@ -24,7 +24,7 @@
      - Greedy bonus rows compute and store only per-block `(block_max, block_argmax)` and skip `tl.exp`, `tl.sum`, and `local_mass` writes.
      - Random residual rows accumulate per-block probability mass into `local_mass`; random bonus rows store `local_max`, `local_argmax`, and local `sum(exp(logit - block_max))`.
   2. `_categorical_finalize_kernel` launches one program per request:
-     - Greedy rows early-return without reading `local_mass`, `draft_sampled`, or invoking RNG: greedy bonus reduces `local_max` (sanitizing `NaN` to `-inf` and clamping fallback block selection to block `0` when all blocks are `-inf`/`NaN`), loads `local_argmax`, writes `sampled[r, step]`, and advances `num_sampled[r]`.
+     - Greedy rows early-return without reading `local_mass`, `draft_sampled`, or invoking RNG: greedy bonus reduces `local_max` (sanitizing `NaN` to `-inf` and clamping `greedy_selected_block` via `tl.minimum(greedy_selected_block, num_blocks - 1)` to match the random path), loads `local_argmax`, writes `sampled[r, step]`, and advances `num_sampled[r]`.
      - Random rows draw one uniform scalar `u ~ Uniform[0, 1)`, select the first block crossing `u * total_mass`, rebuild token masses for only that 1024-token block, write the selected token into `sampled[r, step]`, and advance `num_sampled[r]`.
 - **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT (A5) Products in eager execution and ACLGraph/NPUGraph capture and replay (zero host-device synchronizations). Ascend 310P uses its separate non-Triton rejection sampler path (`vllm_ascend/_310p/worker/v2/rejection_sampler.py`). **Hardware validation status**: validated locally on Ascend 910B4-1 (Atlas A2); Atlas A3 and A5 validation runs in CI.
 
@@ -84,7 +84,7 @@ def resample(
 - When `use_block_verification=True`, `cumulative_log_p` must not be `None`.
 - `num_reqs == 0` returns immediately as a no-op; `vocab_size == 0` raises `ValueError`.
 - Callers guarantee `0 <= num_sampled[r] < cu_num_logits[r + 1] - cu_num_logits[r]` and `0 <= expanded_idx_mapping[row] < max_num_reqs`. For non-bonus rows, `draft_sampled[row + 1]` is either a valid token ID in `[0, vocab_size)` or a negative placeholder (`-1`, which falls back to target softmax on random rows and is ignored on greedy rows).
-- Individual `-inf` logits are supported as zero-mass tokens and padded tail lanes are masked out. On greedy bonus rows, `NaN` block maxima are defensively replaced with `-inf` and out-of-range block selection falls back to block `0` to prevent OOB `local_argmax` reads; stochastic exceptional (`NaN`/`+inf`/all-`-inf`) inputs retain the same undefined contract as the legacy Gumbel path.
+- Individual `-inf` logits are supported as zero-mass tokens and padded tail lanes are masked out. On greedy bonus rows, `NaN` block maxima are defensively replaced with `-inf` and out-of-range block selection is clamped via `tl.minimum(greedy_selected_block, num_blocks - 1)` (matching the random path) to prevent OOB `local_argmax` reads; stochastic exceptional (`NaN`/`+inf`/all-`-inf`) inputs retain the same undefined contract as the legacy Gumbel path.
 - Probability-mass arithmetic is performed in fp32 (no fp64 residual mode), and `pos` must fit in int32 for Ascend Philox.
 - **Graph-mode & specialization**: Contains zero host-device synchronizations and supports ACLGraph/NPUGraph capture and replay across dynamic `temperature` (greedy/random/mixed) changes. `temperature`, `is_greedy`, and `is_bonus` are runtime device values; changing greedy vs random requests does not trigger JIT recompilation. Compile-time specialization depends only on tensor dtypes, `BLOCK_SIZE` (fixed `1024`), `PADDED_NUM_BLOCKS` (fixed per model `vocab_size`), `HAS_DRAFT_LOGITS`, `USE_BLOCK_VERIFICATION`, and non-suppressed strides/pointers.
 
@@ -92,15 +92,15 @@ def resample(
 
 - **Origin**: Replaces the previous NPU MRV2 `_resample_kernel` / `_npu_gumbel_block_argmax` / upstream `_insert_resampled_kernel` path called from `vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py::rejection_sample`.
 - **Differences**:
-  - **NPU adaptation for performance**: Uses two-stage hierarchical categorical sampling over a Vector-Core-aligned 1D persistent worker grid instead of materializing full-vocabulary `-log(-log(u))` Gumbel noise, and adds a greedy fast-path (`temperature == 0.0`) that skips probability-mass exponentiation, `local_mass` stores, RNG, and categorical reduction in both kernels.
-  - **vLLM-Ascend contract**: Encapsulates all temporary workspace allocations inside `resample()`, supports block verification (`cumulative_log_p`) and target/draft vocab clamping, and leaves greedy non-bonus verification token ownership in `_probabilistic_rejection_kernel`.
+    - **NPU adaptation for performance**: Uses two-stage hierarchical categorical sampling over a Vector-Core-aligned 1D persistent worker grid instead of materializing full-vocabulary `-log(-log(u))` Gumbel noise, and adds a greedy fast-path (`temperature == 0.0`) that skips probability-mass exponentiation, `local_mass` stores, RNG, and categorical reduction in both kernels.
+    - **vLLM-Ascend contract**: Encapsulates all temporary workspace allocations inside `resample()`, supports block verification (`cumulative_log_p`) and target/draft vocab clamping, and leaves greedy non-bonus verification token ownership in `_probabilistic_rejection_kernel`.
 
 ## Test Cases
 
 - **Reference implementations**:
-  - Deterministic and greedy paths: exact PyTorch `argmax` / constructed deterministic support (`rtol=0, atol=0`, exact integer token equality).
-  - Stochastic paths: independent analytic residual/softmax probability distributions verified via `STAT_TRIALS = 4096` empirical frequencies (`rtol=0.0, atol=0.03`).
-- **Covered scenarios**: Finite logits, partial `-inf`, vocabulary tail (`1023/1024/1025`), full-draft and one-hot residuals, random and greedy bonus (including dense business shape `vocab_size=151936` in `fp16`/`bf16`/`fp32`), greedy non-bonus preservation, ragged requests, shuffled `expanded_idx_mapping`, multi-block persistent-worker mixed greedy+random batches (with non-unit temperatures and untouched-slot checks), negative `-1` `draft_sampled` placeholders (`has_draft_logits={False, True}`), multi-block greedy all-`-inf`/all-`NaN`/`NaN`/cross-block-tie safety (`fp16`/`bf16`/`fp32`), block verification, entropy-verify recovery, layout/wrapper error guards, and end-to-end `rejection_sample`.
+    - Deterministic and greedy paths: exact PyTorch `argmax` / constructed deterministic support (`rtol=0, atol=0`, exact integer token equality).
+    - Stochastic paths: independent analytic residual/softmax probability distributions verified via `STAT_TRIALS = 4096` empirical frequencies (`rtol=0.0, atol=0.03`).
+- **Covered scenarios**: Finite logits, partial `-inf`, vocabulary tail (`1023/1024/1025`), full-draft and one-hot residuals, random and greedy bonus (including dense business shape `vocab_size=151936` in `fp16`/`bf16`/`fp32`), greedy non-bonus preservation, ragged requests, shuffled `expanded_idx_mapping`, multi-block persistent-worker mixed greedy+random batches (with non-unit temperatures and untouched-slot checks), mixed greedy+stochastic batches with distinct `draft_temperature != temperature` and near-`1.0` Philox `u` finalization, negative `-1` `draft_sampled` placeholders (`has_draft_logits={False, True}`), multi-block greedy all-`-inf`/all-`NaN`/`NaN`/cross-block-tie safety (`fp16`/`bf16`/`fp32`), block verification, entropy-verify recovery, layout/wrapper error guards, and end-to-end `rejection_sample`.
 - **Test commands**:
   ```bash
   pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_resample.py
@@ -132,5 +132,6 @@ resample(
     has_draft_logits=has_draft_logits,
     cumulative_log_p=cumulative_log_p,
     use_block_verification=use_block_verification,
+    draft_temperature=draft_temperature,
 )
 ```
