@@ -591,6 +591,14 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM correction buffer must use float32")
     if kg_cache.dtype != k.dtype:
         raise ValueError("KDA RecoverSSM key/gate buffer must match activation dtype")
+    # Both kernels index the record buffers as dense [R, H, Q, K] and commit
+    # reads them as BF16, so a same-shape strided view must be rejected here.
+    expected_record_shape = (record_capacity, num_heads, spec_query_len, key_dim)
+    for name, record_cache in (("decay", decay_cache), ("normalized key", normalized_key_cache)):
+        if record_cache.shape != expected_record_shape or record_cache.dtype != torch.bfloat16:
+            raise ValueError(f"KDA RecoverSSM {name} buffer needs bfloat16 shape {expected_record_shape}")
+        if not record_cache.is_contiguous():
+            raise ValueError(f"KDA RecoverSSM {name} buffer must be contiguous")
     if A_log.shape != (num_heads,) or dt_bias.numel() != num_heads * key_dim:
         raise ValueError("KDA RecoverSSM gate parameters are incompatible")
     if not A_log.is_contiguous() or not dt_bias.is_contiguous():
@@ -618,6 +626,8 @@ def kda_recoverssm_verify(
             checkpoint_state,
             correction_cache,
             kg_cache,
+            decay_cache,
+            normalized_key_cache,
             query_start_loc,
             state_indices,
             out,
@@ -839,6 +849,19 @@ class KDARecoverSSMCommitContext:
 
         decay_caches = tuple(layer.recoverssm_records.decay_cache for layer in layers)
         normalized_key_caches = tuple(layer.recoverssm_records.normalized_key_cache for layer in layers)
+        # Commit keeps the base addresses captured here and indexes the buffers
+        # as dense BF16 [R, H, Q, K], so validate them before the capture.
+        expected_record_shape = (record_capacity, num_heads, spec_query_len, key_dim)
+        for record_cache in (*decay_caches, *normalized_key_caches):
+            if (
+                record_cache.shape != expected_record_shape
+                or record_cache.dtype != torch.bfloat16
+                or record_cache.device != state_ref.device
+                or not record_cache.is_contiguous()
+            ):
+                raise ValueError(
+                    f"KDA RecoverSSM record buffers need contiguous bfloat16 shape {expected_record_shape}"
+                )
         decay_base_addrs = _base_addrs(decay_caches)
         normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
