@@ -12,6 +12,8 @@ key per-size graph state by token count, so a replay graph and a model graph of
 the same width may collide.
 """
 
+from collections.abc import Callable
+
 import torch
 from vllm.logger import init_logger
 
@@ -122,3 +124,50 @@ class ReplayInputBuffers:
         self.pre_mix[num_rows:].zero_()
         self.positions[num_rows:].zero_()
         self.input_ids[num_rows:].zero_()
+
+
+class ReplayGraphRunner:
+    """Runs a replay batch through the graph bucket that holds it.
+
+    `play` is the captured-graph executor: it takes a bucket and that bucket's
+    gathered inputs and returns the layers' outputs. Capture is not wired yet,
+    so the real caller passes a breakable ACL graph wrapper and the tests pass a
+    fake.
+    """
+
+    def __init__(
+        self,
+        sizes: list[int],
+        buffers: dict[int, ReplayInputBuffers],
+        play: "Callable[[int, list[torch.Tensor | None]], tuple[torch.Tensor, ...]]",
+    ) -> None:
+        self.sizes = sizes
+        self.buffers = buffers
+        self.play = play
+
+    def dispatch(self, num_rows: int) -> int | None:
+        """Smallest bucket that holds `num_rows`, if one was captured."""
+        bucket = replay_bucket(self.sizes, num_rows)
+        if bucket is None or bucket not in self.buffers:
+            return None
+        return bucket
+
+    def run(
+        self,
+        rows: torch.Tensor,
+        hidden_states: torch.Tensor,
+        pre_mix: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Gather the rows into a bucket and replay its graph, or None to fall back."""
+        num_rows = rows.shape[0]
+        bucket = self.dispatch(num_rows)
+        if bucket is None:
+            return None
+        buffers = self.buffers[bucket]
+        views = buffers.gather(rows, hidden_states, pre_mix, positions, input_ids)
+        # A previous step may have left more rows than this one holds; the graph
+        # reads the whole bucket, so its padding tail has to be clean.
+        buffers.clear_padding(num_rows)
+        return self.play(bucket, views)
