@@ -34,7 +34,7 @@ def _make_runner(quant_type: QuantType) -> AscendSharedExperts:
     runner._megamoe_shared_fusion = shared_experts_module.MegamoeSharedExpertFusion()
     # Mirror the remaining __init__ fields so this helper cannot drift again.
     runner._megamoe_shared_weight_dtype = None
-    runner._megamoe_shared_fusion_platform = "arch22 INT8"
+    runner._megamoe_shared_payload_family = "INT8"
     runner._megamoe_shared_weights_disposed = False
     return runner
 
@@ -135,7 +135,7 @@ def test_collect_rejects_w4a8_shared_quant_type() -> None:
 def test_collect_rejects_int8_shared_on_a5_mxfp() -> None:
     """An int8 shared linear cannot ride the A5 MXFP-only MegaMoe payload family."""
     runner = _make_runner(QuantType.W8A8MXFP)
-    runner._megamoe_shared_fusion_platform = "A5/MXFP"
+    runner._megamoe_shared_payload_family = "MXFP"
     runner._collect_megamoe_shared_weight("w1", _shared_linear(torch.int8, QuantType.W8A8))
 
     assert runner._megamoe_shared_fusion_disabled is True
