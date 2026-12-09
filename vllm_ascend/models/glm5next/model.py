@@ -385,12 +385,17 @@ class Glm5NextDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         # Cached for the hot forward path (isinstance per layer per step).
         self._mlp_is_moe = isinstance(self.mlp, Glm5NextMoE)
-        self._fuse_mhc_dense_norm_quant = not self._mlp_is_moe and vllm_config.lora_config is None
         # In SP, the attention output projection leaves a partial sum; the
         # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
         if self.is_sequence_parallel:
             self.self_attn.o_proj.reduce_results = False
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self._fuse_mhc_dense_norm_quant = (
+            not self._mlp_is_moe
+            and vllm_config.lora_config is None
+            and getattr(self.mlp.gate_up_proj, "custom_op", None) is None
+            and self.post_attention_layernorm.variance_epsilon in (1e-5, 1e-6)
+        )
 
         if self.mhc and not is_mtp_layer:
             # mhc config
@@ -566,13 +571,7 @@ class Glm5NextDecoderLayer(nn.Module):
             key = get_ascend_input_quant_key(norm_linear) if norm_linear is not None else None
             quantized = (
                 fused_norm_quant(key, layer_input, norm_weight, norm_eps, norm_linear)
-                if (
-                    norm_linear is not None
-                    and key is not None
-                    and getattr(norm_linear, "custom_op", None) is None
-                    and norm_eps in (1e-5, 1e-6)
-                    and layer_input.ndim == 2
-                )
+                if norm_linear is not None and key is not None and layer_input.ndim == 2
                 else None
             )
             layer_input = (
