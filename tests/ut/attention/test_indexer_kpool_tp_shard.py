@@ -198,7 +198,7 @@ def test_row_shard_uploads_npu_metadata_in_one_non_blocking_copy():
             return NpuBlockTable(self.tensor[index])
 
         def index_select(self, dim, indices):
-            return self.tensor.index_select(dim, indices)
+            raise AssertionError("contiguous active requests should slice block_table without index_select")
 
     def pin_metadata(tensor):
         transfers.append(("pin", tuple(tensor.shape)))
@@ -221,9 +221,10 @@ def test_row_shard_uploads_npu_metadata_in_one_non_blocking_copy():
             actual = builder._build_indexer_row_shard(common, graph_capture=False)
 
     assert expected is not None and actual is not None
-    assert transfers == [("pin", (4, expected.cum_query_lens.numel())), ("upload", {"non_blocking": True})]
-    for field in ("cum_query_lens", "seq_lens", "pool_tail", "block_table"):
+    assert transfers == [("pin", (3, expected.cum_query_lens.numel())), ("upload", {"non_blocking": True})]
+    for field in ("cum_query_lens", "seq_lens", "pool_tail"):
         torch.testing.assert_close(getattr(actual, field), getattr(expected, field))
+    torch.testing.assert_close(actual.block_table.tensor, expected.block_table)
 
 
 def test_exchange_pads_slices_and_restores_global_row_order():
@@ -477,3 +478,32 @@ def test_topk_buffer_padding_survives_exchange_and_mtp_compact():
     _compact(buffer, slot_ids2)
     assert torch.equal(buffer[: slot_ids2.numel(), :logical_width], expected2[slot_ids2])
     assert torch.all(buffer[:, logical_width:] == -1), "padding must survive a second compact reuse"
+
+
+def test_row_shard_block_table_slice_aliases_storage_zero_copy():
+    """Contiguous active request ranges return a zero-copy view of block_table_tensor."""
+    common = _common_metadata([5000, 1, 6000, 13000], [5000, 4097, 41000, 13002])
+    builder = _builder(tp_size=4)
+    for rank in range(4):
+        with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=rank):
+            shard = builder._build_indexer_row_shard(common, graph_capture=False)
+        assert shard is not None
+        assert shard.block_table.untyped_storage().data_ptr() == (
+            common.block_table_tensor.untyped_storage().data_ptr()
+        )
+
+
+def test_row_shard_avoids_d2h_sync_on_fresh_prefill_with_upper_bound():
+    """Fresh prefills with seq_lens_cpu_upper_bound == query_lens avoid device .cpu() sync."""
+    rows = MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * 4
+    # Two long fresh requests whose cumulative cost clears the sharding floor.
+    common = _common_metadata([rows * 4, rows * 4], [rows * 4, rows * 4])
+    common.seq_lens_cpu = None
+    common._seq_lens_cpu = None
+    common.seq_lens_cpu_upper_bound = torch.tensor([rows * 4, rows * 4], dtype=torch.int32)
+    # Fail if .cpu() is called on device seq_lens.
+    common.seq_lens = SimpleNamespace(cpu=lambda: (_ for _ in ()).throw(AssertionError("unexpected D2H .cpu()")))
+    with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=0):
+        shard = _builder(tp_size=4)._build_indexer_row_shard(common, graph_capture=False)
+    assert shard is not None
+    assert shard.stop > shard.start
