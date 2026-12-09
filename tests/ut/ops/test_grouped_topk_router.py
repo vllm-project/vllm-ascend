@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import pytest
+import torch
+
+from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+
+
+def _make_router(num_expert_group: int | None, topk_group: int | None) -> AscendGroupedTopKRouter:
+    router = AscendGroupedTopKRouter.__new__(AscendGroupedTopKRouter)
+    router.num_expert_group = num_expert_group
+    router.topk_group = topk_group
+    return router
+
+
+@pytest.mark.parametrize(
+    ("num_expert_group", "topk_group"),
+    [
+        (1, 1),
+        (0, 0),
+        (None, None),
+        (4, 4),
+        (4, 8),
+    ],
+)
+def test_native_grouped_topk_short_circuits_when_all_groups_selected(num_expert_group, topk_group):
+    weights = torch.randn(16, 64, dtype=torch.bfloat16).sigmoid()
+    router = _make_router(num_expert_group, topk_group)
+    out = router._native_grouped_topk(weights)
+    assert out is weights
+
+
+def test_native_grouped_topk_masks_unselected_groups():
+    torch.manual_seed(0)
+    weights = torch.randn(16, 288, dtype=torch.float32).sigmoid() + 0.1
+    router = _make_router(num_expert_group=8, topk_group=4)
+    out = router._native_grouped_topk(weights)
+    assert out.shape == weights.shape
+    zero_groups = (out.view(16, 8, 36).abs().sum(dim=-1) == 0).sum(dim=-1)
+    assert torch.all(zero_groups == 4)
