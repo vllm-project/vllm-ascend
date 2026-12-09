@@ -66,13 +66,24 @@ def kv_dump_wave_dirname(wave: int | None) -> str:
     return "wave_unknown" if wave is None else f"wave_{int(wave)}"
 
 
+def _ensure_within(root: str | Path, candidate: Path) -> Path:
+    try:
+        root_resolved = Path(root).resolve()
+        candidate_resolved = candidate.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"failed to resolve path {candidate} within {root}: {exc}") from exc
+    if candidate_resolved == root_resolved or not candidate_resolved.is_relative_to(root_resolved):
+        raise ValueError(f"path {candidate} escapes root {root}")
+    return candidate
+
+
 def kv_dump_type_dir(dump_root: str | Path, *, incident_type: str | None) -> Path:
-    return Path(dump_root) / sanitize_path_segment(incident_type or "unknown")
+    return _ensure_within(dump_root, Path(dump_root) / sanitize_path_segment(incident_type or "unknown"))
 
 
 def kv_dump_req_dir(dump_root: str | Path, *, incident_type: str | None, req_id: str | None) -> Path:
     safe_req = sanitize_path_segment(req_id or "unknown", default="req")
-    return kv_dump_type_dir(dump_root, incident_type=incident_type) / safe_req
+    return _ensure_within(dump_root, kv_dump_type_dir(dump_root, incident_type=incident_type) / safe_req)
 
 
 def kv_dump_wave_dir(
@@ -80,10 +91,10 @@ def kv_dump_wave_dir(
 ) -> Path:
     wave_dir = kv_dump_req_dir(dump_root, incident_type=incident_type, req_id=req_id) / kv_dump_wave_dirname(wave)
     if not rank_tag:
-        return wave_dir
+        return _ensure_within(dump_root, wave_dir)
     if len(rank_tag) > MAX_PATH_SEGMENT_LEN or not _RANK_TAG_RE.fullmatch(rank_tag):
         rank_tag = sanitize_path_segment(rank_tag, default="rank")
-    return wave_dir / rank_tag
+    return _ensure_within(dump_root, wave_dir / rank_tag)
 
 
 def kv_dump_snapshot_filename(*, req_id: str, layer_name: str) -> str:
@@ -100,6 +111,7 @@ def report_file_path(
 ) -> Path:
     safe_stamp = sanitize_path_segment(stamp, default="ts", max_len=MAX_STAMP_SEGMENT_LEN)
     req_tag = f"_{sanitize_path_segment(req_id, default='req')}" if req_id else ""
-    return (
-        kv_dump_type_dir(report_dir, incident_type=incident_type) / f"report_{safe_stamp}{req_tag}_pid{int(pid)}.json"
+    return _ensure_within(
+        report_dir,
+        kv_dump_type_dir(report_dir, incident_type=incident_type) / f"report_{safe_stamp}{req_tag}_pid{int(pid)}.json",
     )

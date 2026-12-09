@@ -66,12 +66,12 @@ def _kv_dump_req_ids_for_report(
                 if not isinstance(row, dict):
                     continue
                 rid = str(row.get("req_id") or "")
-                if rid and rid != MANUAL_TRIGGER_REQ_ID and rid not in out:
+                if rid.strip() and rid != MANUAL_TRIGGER_REQ_ID and rid not in out:
                     out.append(rid)
     if out:
         return out
     rid = str(req_id or "")
-    if rid:
+    if rid.strip():
         return [rid]
     return ["unknown"]
 
