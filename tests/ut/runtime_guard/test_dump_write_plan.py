@@ -227,6 +227,27 @@ def test_slice_blocks_default_return_shape_unchanged():
     assert _slice_blocks(t, []) is None
 
 
+def test_slice_blocks_zero_stats_falls_back_to_full_scan_when_block_stats_fail():
+    # Defensive contract: if the per-block hot-path stats raise, the drain
+    # must still report correct zero stats via the full-page fallback while
+    # the copied payload itself stays unaffected.
+    t = torch.zeros(8, 64, 1, 16, dtype=torch.bfloat16)
+    t[1, 0] = 1.0
+    t[3, 5] = 1.0
+
+    with patch(
+        "vllm_ascend.observability.runtime_guard.dump._block_zero_stats",
+        side_effect=RuntimeError("block stats unavailable"),
+    ):
+        sliced = _slice_blocks(t, [1, 3], collect_zero_stats=True)
+    assert sliced is not None
+    payload, used_ids, stats = sliced
+    assert used_ids == [1, 3]
+    assert stats == (128, 2)
+    assert stats == _page_zero_stats(payload)
+    assert torch.equal(payload, t[[1, 3]])
+
+
 # ---- iter_request_snapshots payload fields ---------------------------------
 
 
