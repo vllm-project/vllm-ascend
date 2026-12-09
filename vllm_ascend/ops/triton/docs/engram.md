@@ -164,6 +164,76 @@ Keep all referenced allocations alive through execution and graph replays;
 drain execution and retire referencing graphs before releasing the pool.
 The kernels do not establish model-level collective or stream ordering.
 
+## Replayed slot padding (`engram_replayed_slots.py`)
+
+### Description
+
+- **Function**: Overwrites KV slot-mapping entries in place with `PAD_SLOT_ID` (`-1`) for tokens replayed during SWA bounded prefix-cache replay, preventing cacheable KV groups from rewriting already-cached blocks while allowing non-cacheable SWA groups to rebuild their sliding-window KV. Exposed through `PadV2ReplayedSlotsKernel` (`_PAD_V2_REPLAYED_SLOTS_KERNEL`) and `register_pad_v2_replayed_slots_warmup` in `vllm_ascend/ops/triton/engram_replayed_slots.py`, launched by `EngramModelState.prepare_attn`, and registered at startup by `EngramModelState.register_post_kv_warmup`.
+- **Formula**: For each request `req` in `[0, num_reqs)` with `start = replay_start[req]`:
+  - If `start <= 0`, no slot entries for request `req` are modified.
+  - If `start > 0`, let `[begin, end) = [query_start_loc[req], query_start_loc[req + 1])`. For every token index `t` in `[begin, end)` and every cacheable KV-group row `g` in `cacheable_groups[0 : NUM_GROUPS]`:
+    ```text
+    slot_mappings[g, t] = pad_slot_id   if start <= positions[t] < start + replay_window
+    slot_mappings[g, t] unchanged       otherwise
+    ```
+  - **Untouched entries**:
+    - All entries for requests with `replay_start[req] <= 0` (ordinary prefills, decode steps, and padded request rows) and any request rows with index `>= num_reqs`.
+    - Tokens outside the half-open position interval `[start, start + replay_window)` (including `positions[t] < start` and `positions[t] >= start + replay_window`).
+    - Tile padding tails (`offsets >= end`), columns outside `[query_start_loc[req], query_start_loc[req + 1])`, and any backing-buffer columns beyond `num_tokens`.
+    - Every non-cacheable KV-group row `g` not listed in `cacheable_groups` (such as sliding-window attention groups whose window KV must be recomputed and written).
+- **Algorithm flow** (processed per request, independently):
+  1. Launch a 1D grid `(num_reqs,)` with one program per request `req = tl.program_id(0)`.
+  2. Load `start = replay_start[req]`; return early if `start <= 0`.
+  3. Load `begin = query_start_loc[req]` and `end = query_start_loc[req + 1]`, then step over `[begin, end)` in tiles of `BLOCK` (`1024`) tokens.
+  4. For each tile, load `positions[offsets]` with mask `offsets < end`, evaluate `replayed = (offsets < end) & (pos >= start) & (pos < start + replay_window)`, and iterate `i` over `tl.static_range(NUM_GROUPS)` to load `group = cacheable_groups[i]` and store `pad_slot_id` into `slot_mappings_ptr + group * group_stride + offsets` where `replayed` is true.
+- **Local and PCP layouts and warmup specialization**:
+  - **Local layout**: `block_tables.slot_mappings` has 2D shape `[num_kv_groups, max_tokens]` (allocated as `int32` by `AscendBlockTables`, sliced per step to `[:, :num_tokens]` or `[:, :num_tokens_after_padding]`) with row pitch `group_stride = slot_mappings.stride(0)` equal to the backing buffer width (`max_num_batched_tokens`).
+  - **PCP layout**: when prefill context parallelism is active, `EngramModelState.prepare_attn` passes `pcp_context.global_slot_mappings` (a slice of `pcp_manager._global_batch_slot_mappings`, shape `[num_kv_groups, global_tokens]`) with its own `group_stride = global_slot_mappings.stride(0)`, and then synchronizes local views via `pcp_manager.refresh_gathered_slot_mappings(slot_mappings)`.
+  - **Warmup specialization**: `_pad_v2_replayed_slots_kernel` marks `group_stride` and `replay_window` with `do_not_specialize=["group_stride", "replay_window"]`, so `PadV2ReplayedSlotsKernel.CompileKey` depends only on `(slot_mappings_dtype, positions_dtype, num_groups, block)`. One warmed binary therefore covers both local and PCP layouts whenever they share a dtype. `EngramModelState.register_post_kv_warmup` inspects both `block_tables.slot_mappings` and `pcp_manager._global_batch_slot_mappings` (deduplicating by dtype) and skips registration when both local prefix caching (`cache_config.enable_prefix_caching`) is disabled and no external KV connector (`kv_transfer_config`) is configured.
+- **Supported modes**: Shared V2 Engram metadata-preparation path on Atlas A2, Atlas A3, and 950PR&950DT (A5). Exact-equality and compile-reuse behavior have been hardware-validated on Ascend 950PR; A2/A3 share the same Triton kernel path without separate runtime CI coverage here. Runs during host-scheduled `prepare_attn` before forward/graph replay, not inside ACL graph capture.
+
+### Parameters
+
+> [!NOTE]
+> All parameters are required.
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `slot_mappings_ptr` (`slot_mappings`) | Input/Output | 2D KV slot-mapping buffer `[num_kv_groups, num_tokens]` modified in place; row `g` starts at `g * group_stride` | `int32` / `int64` | 2D strided (`stride(1) == 1`) |
+| `group_stride` | Input (attribute, `do_not_specialize`) | Element stride between KV-group rows (`slot_mappings.stride(0)`) | `int32` / `int64` | scalar |
+| `cacheable_groups_ptr` (`cacheable_groups`) | Input | 1D row indices of prefix-cacheable KV groups to pad (`[NUM_GROUPS]`) | `int32` | 1D contiguous |
+| `query_start_loc_ptr` (`query_start_loc`) | Input | 1D cumulative token offsets per request (at least `num_reqs + 1` elements) | `int32` | 1D contiguous |
+| `positions_ptr` (`positions`) | Input | 1D per-token sequence positions `[num_tokens]` | `int64` / `int32` | 1D contiguous |
+| `replay_start_ptr` (`replay_start`) | Input | 1D per-request replay start positions (at least `num_reqs` elements); `<= 0` skips the request | `int32` | 1D contiguous |
+| `replay_window` | Input (attribute, `do_not_specialize`) | Bounded prefix replay length (`> 0`); pads `[start, start + replay_window)` | `int32` / `int64` | scalar |
+| `pad_slot_id` | Input (attribute) | Padding sentinel written to replayed cacheable slots (`PAD_SLOT_ID = -1`) | `int32` / `int64` | scalar |
+| `NUM_GROUPS` | Attribute (`tl.constexpr`) | Number of cacheable KV groups (`cacheable_groups.numel() > 0`) | `int` | compile-time constant |
+| `BLOCK` | Attribute (`tl.constexpr`) | Token tile size per iteration (default `_PAD_V2_REPLAYED_SLOTS_BLOCK = 1024`) | `int` | compile-time constant |
+| `num_reqs` | Input (launch grid) | Number of active requests launched as the 1D grid `(num_reqs,)` in `PadV2ReplayedSlotsKernel.__call__` | `int` | scalar |
+
+### Constraints
+
+- `slot_mappings` must be at least 2D with contiguous inner dimension (`stride(1) == 1`) and `group_stride = slot_mappings.stride(0) > 0`; every index `g` in `cacheable_groups` must satisfy `0 <= g < slot_mappings.shape[0]`.
+- `query_start_loc` must provide monotonic offsets `0 <= query_start_loc[req] <= query_start_loc[req + 1] <= slot_mappings.shape[1]` and `<= positions.shape[0]` for `0 <= req < num_reqs`.
+- `cacheable_groups` must have length `NUM_GROUPS >= 1`; `replay_start` must have length `>= num_reqs`; `replay_window > 0`.
+- Varying `slot_mappings.dtype`, `positions.dtype`, `NUM_GROUPS`, or `BLOCK` requires a distinct compiled variant; varying `group_stride`, `replay_window`, `num_reqs`, or active token count reuses the same compiled binary.
+- Executed eagerly during `EngramModelState.prepare_attn` before model forward/ACL graph replay; not captured inside an ACL graph.
+
+### Origin and Differences
+
+- **Origin**: Adapted from upstream vLLM's `_pad_v2_replayed_slots_kernel` in `vllm/models/deepseek_v41/nvidia/model_state.py`.
+- **Differences**:
+  - Extracted into `vllm_ascend/ops/triton/engram_replayed_slots.py` and wrapped with `PadV2ReplayedSlotsKernel(AscendTritonJitKernel)` so `kernel_warmup()` precompiles the kernel at startup instead of lazily compiling on the first prefix-cache hit.
+  - Added `do_not_specialize=["group_stride", "replay_window"]` and derived `group_stride` from `slot_mappings.stride(0)` inside the wrapper launcher so one precompiled kernel covers both local `block_tables.slot_mappings` and PCP `pcp_manager._global_batch_slot_mappings` layouts without runtime recompilation.
+
+### Test Cases
+
+The single-card device test checks bit-exact equality (`torch.equal`) against a pure PyTorch reference across `int32` and `int64` `slot_mappings`, local and wider PCP-style `group_stride` views, multi-block token ranges (`> 1024`), mixed requests with `replay_start == 0` and `replay_start > 0`, exact interval boundaries (`start - 1`, `start`, `start + replay_window - 1`, `start + replay_window`), untouched non-cacheable SWA rows, and isolated-process warmup compile reuse across local and PCP strides with a `NUM_GROUPS` positive control. Run it on a supported Ascend device with:
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_replayed_slots.py
+```
+
 ## Validation entry points
 
 CPU unit tests cover pool routing, contributor/consumer ownership, chunk

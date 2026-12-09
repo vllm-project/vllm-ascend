@@ -38,6 +38,8 @@ from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, PostKVWarmupContext, ReplayAttnMetadata
 
+_MISSING = object()
+
 
 class EngramModelState(AscendModelState):
     """AscendModelState plus the engram lookback window and overlapped lookups.
@@ -117,13 +119,37 @@ class EngramModelState(AscendModelState):
         cacheable_indices = [i for i, spec in enumerate(specs) if is_prefix_cacheable(spec)]
         return max(windows, default=0), cacheable_indices
 
+    def _can_produce_prefix_replay(self) -> bool:
+        """Whether this engine configuration can ever trigger prefix replay.
+
+        The scheduler only calls ``_mark_prefix_replay`` (which sets
+        ``request.replay_start > 0``) on local prefix-cache hits
+        (``cache_config.enable_prefix_caching=True``) or external KV connector
+        loads (``kv_transfer_config is not None``, including async remote KV
+        loads when local prefix caching is disabled). Conservatively keep
+        warmup enabled unless both routes are explicitly disabled.
+        """
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is None:
+            return True
+        cache_config = getattr(vllm_config, "cache_config", None)
+        enable_prefix_caching = (
+            _MISSING if cache_config is None else getattr(cache_config, "enable_prefix_caching", _MISSING)
+        )
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", _MISSING)
+        return enable_prefix_caching is not False or kv_transfer_config is not None
+
     def register_post_kv_warmup(self, context: PostKVWarmupContext) -> int:
         """Register Engram post-KV Triton kernels for startup JIT warmup.
 
         Covers both local ``slot_mappings`` and PCP ``_global_batch_slot_mappings``
-        when present without allocating any device tensors.
+        when present without allocating any device tensors. Skips registration
+        when neither local prefix caching nor an external KV transfer connector
+        is enabled, since ``request.replay_start`` can never be set.
         """
         registered = super().register_post_kv_warmup(context)
+        if not self._can_produce_prefix_replay():
+            return registered
         if self._replay_groups is not None:
             replay_window, cacheable_groups = self._replay_groups
             num_groups = cacheable_groups.numel()

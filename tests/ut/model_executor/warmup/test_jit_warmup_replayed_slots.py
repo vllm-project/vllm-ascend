@@ -238,6 +238,70 @@ def test_engram_model_state_skips_when_no_replay_or_no_slot_mappings():
     assert len(registry) == 0
 
 
+@pytest.mark.parametrize(
+    ("enable_prefix_caching", "kv_transfer_config", "has_kv_transfer_attr", "expected_registrations"),
+    [
+        (False, None, True, 0),
+        (False, SimpleNamespace(kv_connector="ExampleConnector"), True, 1),
+        (True, None, True, 1),
+        (True, SimpleNamespace(kv_connector="ExampleConnector"), True, 1),
+        (None, None, True, 1),
+        (False, None, False, 1),
+    ],
+)
+def test_engram_model_state_prefix_replay_config_gate(
+    enable_prefix_caching,
+    kv_transfer_config,
+    has_kv_transfer_attr,
+    expected_registrations,
+):
+    from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
+    from vllm_ascend.worker.v2.model_states.default import PostKVWarmupContext
+
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(kv_cache_spec=SimpleNamespace(prefix_replay_tokens=4096, cacheable=False)),
+            SimpleNamespace(kv_cache_spec=SimpleNamespace(prefix_replay_tokens=0, cacheable=True)),
+        ]
+    )
+    context = PostKVWarmupContext(
+        kv_cache_config=kv_cache_config,
+        block_tables=SimpleNamespace(slot_mappings=torch.zeros((2, 8192), dtype=torch.int32)),
+        input_buffers=SimpleNamespace(positions=torch.zeros(8192, dtype=torch.int64)),
+    )
+
+    registry = make_registry(None)
+    state = object.__new__(engram_state.EngramModelState)
+    if has_kv_transfer_attr:
+        state.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
+            kv_transfer_config=kv_transfer_config,
+        )
+    else:
+        state.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
+        )
+    state._replay_groups = None
+    state.pcp_manager = SimpleNamespace(_global_batch_slot_mappings=torch.zeros((2, 100), dtype=torch.int32))
+
+    with (
+        patch("vllm_ascend.core.kv_cache_interface.is_prefix_cacheable", side_effect=lambda s: s.cacheable),
+        registry.activate(),
+    ):
+        assert state.register_post_kv_warmup(context) == expected_registrations
+
+    assert state._replay_groups is None
+    assert len(registry) == expected_registrations
+
+    if expected_registrations == 0:
+        # Even if _replay_groups is already populated, disabled prefix replay
+        # must still skip registration.
+        state._replay_groups = (4096, torch.tensor([1], dtype=torch.int32))
+        with registry.activate():
+            assert state.register_post_kv_warmup(context) == 0
+        assert len(registry) == 0
+
+
 def test_wrapper_runtime_and_warmup_bind_exact_kernel_args():
     slot_mappings = torch.zeros((2, 64), dtype=torch.int32)
     cacheable_groups = torch.tensor([0, 1], dtype=torch.int32)
