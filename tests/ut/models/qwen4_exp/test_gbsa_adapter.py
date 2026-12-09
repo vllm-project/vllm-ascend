@@ -9,17 +9,20 @@ import torch
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 
 
-def _load_cache_views():
+def _load_cache_views(kv_cache_layout: str = "NHD"):
     import math
+    from types import SimpleNamespace
 
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/cache_config.py"
     module = ast.parse(source.read_text())
-    names = {"make_slab_view", "make_qsa_kernel_page_cache"}
+    names = {"make_slab_view", "use_hnd_kv_cache_layout", "make_qsa_kernel_page_cache"}
     module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {
         "torch": torch,
         "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
         "math": math,
+        "envs_vllm": SimpleNamespace(VLLM_KV_CACHE_LAYOUT=kv_cache_layout),
+        "get_current_vllm_config_or_none": lambda: None,
         "get_dtype_size": lambda dtype: torch.empty((), dtype=dtype).element_size(),
     }
     exec(compile(module, str(source), "exec"), namespace)

@@ -41,6 +41,7 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         "Any": object,
         "GBSA_COMPRESS_RATIO": 4,
         "GBSA_PAGE_SIZE": 128,
+        "use_hnd_kv_cache_layout": lambda kv_cache_layout=None: False,
         "generic_block_sparse_attention_metadata": gbsa_metadata,
     }
     exec(compile(module, str(source), "exec"), namespace)

@@ -10,6 +10,8 @@ from typing import Any
 
 import torch
 
+from .gbsa import resolve_qsa_kv_layout
+
 UNION_SIZE = 8
 BLOCK_Y = 4
 INVALID_KEY = 1 << 30
@@ -118,7 +120,7 @@ def _run_union_gbsa(
     max_query_length: int,
 ) -> torch.Tensor:
     """Use the same native attention contract for single and packed requests."""
-    kv_heads = key_cache.shape[2]
+    kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
     q_heads = query.shape[1]
     if kv_heads < 1 or q_heads < 1 or q_heads % kv_heads or q_heads // kv_heads > 16:
         raise ValueError("Union GBSA requires 1 to 16 Q heads per KV head and evenly sized head groups")
@@ -130,7 +132,7 @@ def _run_union_gbsa(
         cu_seqlens_q=cu_q,
         seqused_kv=seq_lens,
         layout_q="TND",
-        layout_kv="PA_BBND",
+        layout_kv=layout_kv,
         layout_sparse_pattern=4,
         mask_mode=3,
         quant_mode=0,
