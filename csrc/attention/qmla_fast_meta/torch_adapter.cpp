@@ -18,12 +18,12 @@ int64_t scheduleCols(int64_t requests)
 }
 
 template <bool GroupRequests>
-void launchFastMeta(
+void buildFastMetaOut(
     const Tensor& lengths,
     const Tensor& cu,
     const c10::optional<Tensor>& used,
     int64_t heads,
-    const Tensor& out)
+    Tensor& out)
 {
     const auto device = lengths.device();
     const int64_t requests = lengths.numel();
@@ -31,6 +31,13 @@ void launchFastMeta(
                 "qmla_fast_meta: invalid lengths");
     TORCH_CHECK(cu.device() == device && cu.scalar_type() == at::kInt && cu.sizes() == at::IntArrayRef({requests + 1}),
                 "qmla_fast_meta: invalid cu");
+    const auto cols = scheduleCols(requests);
+    if (!out.defined()) {
+        out = at::empty({2, cols}, lengths.options().dtype(at::kInt));
+    } else {
+        TORCH_CHECK(out.device() == device && out.scalar_type() == at::kInt && out.is_contiguous() &&
+                    out.sizes() == at::IntArrayRef({2, cols}), "qmla_fast_meta: invalid schedule output");
+    }
     c10_npu::NPUGuard guard(device);
     int64_t cores = 0;
     TORCH_CHECK(aclrtGetDeviceInfo(device.index(), ACL_DEV_ATTR_CUBE_CORE_NUM, &cores) == ACL_SUCCESS &&
@@ -46,23 +53,16 @@ void launchFastMeta(
     }
     auto stream = c10_npu::getCurrentNPUStream();
 
-    const uint32_t reqU = static_cast<uint32_t>(requests);
-    // A zero section count asks the device to group the live request prefix.
-    const uint32_t sections = GroupRequests ? 0U : reqU;
-    const uint32_t headsU = static_cast<uint32_t>(heads);
-    const uint32_t coresU = static_cast<uint32_t>(cores);
-    const uint32_t colsU = static_cast<uint32_t>(out.size(1));
-
     at_npu::native::OpCommand::RunOpApiV2(
         "QmlaFastMeta",
-        [stream, lenKeep, cuKeep, usedKeep, out, reqU, headsU, coresU, colsU, sections]() -> int {
+        [stream, lenKeep, cuKeep, usedKeep, out, requests, heads, cores, cols]() -> int {
             launch_qmla_fast_meta(
                 stream.stream(false),
                 static_cast<uint8_t*>(lenKeep.data_ptr()),
                 static_cast<uint8_t*>(cuKeep.data_ptr()),
                 usedKeep.defined() ? static_cast<uint8_t*>(usedKeep.data_ptr()) : nullptr,
                 static_cast<uint8_t*>(out.data_ptr()),
-                reqU, headsU, coresU, colsU, sections);
+                requests, heads, cores, cols, GroupRequests ? 0 : requests);
             return 0;
         });
 }
@@ -74,18 +74,9 @@ Tensor buildFastMeta(
     const c10::optional<Tensor>& used,
     int64_t heads)
 {
-    Tensor out = at::empty({2, scheduleCols(lengths.numel())}, lengths.options().dtype(at::kInt));
-    launchFastMeta<GroupRequests>(lengths, cu, used, heads, out);
+    Tensor out;
+    buildFastMetaOut<GroupRequests>(lengths, cu, used, heads, out);
     return out;
-}
-
-template <bool GroupRequests>
-void buildFastMetaOut(
-    const Tensor& lengths, const Tensor& cu, const c10::optional<Tensor>& used, int64_t heads, Tensor& out)
-{
-    TORCH_CHECK(out.device() == lengths.device() && out.scalar_type() == at::kInt && out.is_contiguous() &&
-                out.sizes() == at::IntArrayRef({2, scheduleCols(lengths.numel())}), "qmla_fast_meta: invalid schedule output");
-    launchFastMeta<GroupRequests>(lengths, cu, used, heads, out);
 }
 
 Tensor inferSchedule(const Tensor& lengths, const Tensor&, const c10::optional<Tensor>&, int64_t)
