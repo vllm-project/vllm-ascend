@@ -1,0 +1,8 @@
+pr: 24871
+entries:
+  - category: performance
+    text: >-
+      MiniMax-M3 Union prefill on Ascend A3 with BF16 KV caches now avoids
+      repeated per-layer selection counting and sorting when CANN fused
+      TopK is available. This optimization applies automatically to
+      supported configurations.

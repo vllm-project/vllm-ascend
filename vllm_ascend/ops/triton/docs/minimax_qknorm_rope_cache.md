@@ -123,10 +123,5 @@ tests require A5. CPU mocks alone do not establish that contract or a speedup.
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_mixed_fp8.py
 ```
-
-Before merging, compare the baseline and optimized full prefill path on the same
-A5 workload, including metadata preparation and producer overhead. Capture a
-trace to verify that the supported fused path has only UnionSparseGen between
-IndexScore and GBSA. Separate model accuracy and end-to-end performance runs
-remain necessary; this structural reduction is not an end-to-end speedup claim.
