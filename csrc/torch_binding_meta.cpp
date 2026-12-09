@@ -1096,7 +1096,7 @@ std::tuple<at::Tensor, at::Tensor> npu_rms_norm_dynamic_quant_meta(
     const c10::optional<at::Tensor>& beta,
     double epsilon)
 {
-    at::Tensor y_out = at::empty_like(x, x.options().dtype(at::kChar));
+    at::Tensor y_out = at::empty_like(x);
     auto options = x.options();
     c10::SymDimVector scale_out_shape;
     for (size_t i = 0; i < x.dim() - 1; i++) {
