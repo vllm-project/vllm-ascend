@@ -480,6 +480,9 @@ class TestDenseSpFusedColumnOp:
     @pytest.fixture(autouse=True)
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
+        # The op constructors resolve the TP group from the patch module;
+        # the moved runtime impls resolve it from sequence_parallel.
+        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: _make_fake_tp_group(2))
         monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(2))
         monkeypatch.setattr(sequence_parallel, "DeviceOperator", _FakeDeviceOperator)
         monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
@@ -541,6 +544,7 @@ class TestDenseSpFusedRowOp:
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
         fake_group = _make_fake_tp_group(2)
+        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: fake_group)
         # CustomLinearOp.tp_rank resolves the group from linear_op's module.
         monkeypatch.setattr(linear_op, "get_tp_group", lambda: fake_group)
@@ -727,6 +731,7 @@ class TestFusedDecoderFlow:
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
         fake_group = _make_fake_tp_group(2)
+        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(linear_op, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(sequence_parallel, "DeviceOperator", _FakeDeviceOperator)

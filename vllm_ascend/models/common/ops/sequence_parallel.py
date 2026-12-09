@@ -129,8 +129,10 @@ direct_register_custom_op(
     op_func=_dense_sp_all_gather_mm_impl,
     fake_impl=_dense_sp_all_gather_mm_fake,
     mutates_args=[],
-    dispatch_key="PrivateUse1",
 )
+# The impl is device-agnostic (fused kernel or plain GEMM + collective);
+# the CPU registration lets the CPU-only unit tests dispatch the op.
+torch.library.impl("vllm::dense_sp_all_gather_mm", "CPU", _dense_sp_all_gather_mm_impl)
 
 
 # ---------------------------------------------------------------------------
@@ -180,8 +182,8 @@ direct_register_custom_op(
     op_func=_dense_sp_mm_reduce_scatter_impl,
     fake_impl=_dense_sp_mm_reduce_scatter_fake,
     mutates_args=[],
-    dispatch_key="PrivateUse1",
 )
+torch.library.impl("vllm::dense_sp_mm_reduce_scatter", "CPU", _dense_sp_mm_reduce_scatter_impl)
 
 
 def _ascend_sp_shard_impl(x: torch.Tensor) -> torch.Tensor:
