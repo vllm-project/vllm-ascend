@@ -1,5 +1,13 @@
 pr: 24524
 entries:
+  - category: bugfix
+    text: >-
+      HY4 Flash Decode retains constants used by every captured ACLGraph
+      bucket, preventing invalid outputs and lost speculative decoding
+      throughput when using larger request batches.
+    model: hy4-flash
+    hardware:
+      - 950DT
   - category: feature
     text: >-
       HY4 Flash supports text and vision-language serving on Ascend 950DT with
@@ -18,12 +26,24 @@ entries:
   - category: performance
     text: >-
       HY4 Flash PD Decode on Ascend 950DT processes up to eight requests per tile for
-      paged IndexPool selection and compact C8 attention to reduce score and
-      KV intermediates. Dedicated eager Prefill selects fused input preparation
+      paged IndexPool selection and compact C8 attention for all request counts,
+      including partial final tiles, to reduce score and KV intermediates without
+      falling back to per-request IndexPool selection for larger batches.
+      Set `enable_decode_engram_uva` to true in the Decode
+      service's additional config to read CPU-offloaded BF16 Engram weights
+      directly from mapped host memory with full graphs. TP1 can gather four
+      layers in one launch. The option defaults to false.
+      Dedicated eager Prefill selects fused input preparation
       and W4A8_MXFP routed-expert activation quantization for eligible batches.
       It shares compatible Q/KV projection inputs, widens native C8 attention
-      head groups and reuses repeated Engram rows on mapped BF16 weights.
+      head groups and reuses repeated Engram rows on mapped BF16 and groupwise
+      INT8 tables. CPU-offloaded INT8 Engram weights on eligible Prefill
+      instances are read and dequantized directly on the NPU.
       Eligible DP Prefill ranks select experts before gathering routing data.
+      Eligible eager TP1 Prefill overlaps index and output-gate projections
+      with attention work and uses fused iHC boundaries and wider attention
+      batches. Set --attention_config.indexer_kv_dtype fp8 on Prefill to
+      enable C8 Lightning Indexer scoring for eligible long-context batches.
     model: hy4-flash
     hardware:
       - 950DT

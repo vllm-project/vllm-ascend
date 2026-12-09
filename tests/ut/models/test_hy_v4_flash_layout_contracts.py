@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Contracts for packed C8 and layout-only fusion fallbacks."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -73,6 +74,11 @@ def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypa
 
 
 def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import sparse_catlass_decode
+
+    monkeypatch.setattr(
+        sparse_catlass_decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=False)
+    )
     queries, heads, window = 6, 64, 512
     seq_lens = torch.tensor([0, 3, 2000])
     live = torch.tensor([[False] * queries, [True] * queries, [True] * 4 + [False] * 2])
@@ -228,7 +234,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
 
 @pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 32, 64, 128])
 @pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
-def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypatch, batch, quantized, ratio, budget):
+def test_sparse_verification_tiles_indexpool_for_every_request_count(monkeypatch, batch, quantized, ratio, budget):
     from vllm_ascend.models.hy_v4_flash import indexpool_ops
 
     queries = 6
@@ -304,13 +310,41 @@ def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypa
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
-    if batch in (2, 4, 8):
-        assert request_tiles == [batch]
-        assert not single_requests
-    else:
-        assert not request_tiles
-        assert single_requests == list(range(batch))
+    assert request_tiles == [min(8, batch - first) for first in range(0, batch, 8)]
+    assert not single_requests
     assert torch.equal(out, rows)
+
+
+@pytest.mark.parametrize("batch", [1, 3, 9, 17])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, batch, quantized):
+    ops = SimpleNamespace()
+
+    from vllm_ascend.models.hy_v4_flash.indexpool_ops import prepare_paged_indexpool_selection
+
+    visible = torch.arange(4090, 4096).expand(batch, -1).clone()
+    visible[-1, -2:] = -1
+    if batch > 1:
+        visible[0].fill_(-1)
+    observed = []
+
+    def metadata(*args, **kwargs):
+        observed.append(kwargs)
+        return object()
+
+    name = "quant_lightning_indexer_metadata" if quantized else "lightning_indexer_metadata"
+    setattr(ops, name, metadata)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=ops))
+    lengths, residual, _ = prepare_paged_indexpool_selection(visible, 65536, quantized=quantized)
+    expected_lengths = torch.full((batch,), 1023, dtype=torch.int32)
+    expected_residual = torch.full((batch,), 3, dtype=torch.int32)
+    if batch > 1:
+        expected_lengths[0] = 512
+        expected_residual[0] = 0
+    torch.testing.assert_close(lengths, expected_lengths)
+    torch.testing.assert_close(residual, expected_residual)
+    assert observed[0]["batch_size"] == batch
+    assert observed[0]["max_seqlen_q"] == 6
 
 
 @pytest.mark.parametrize("incremental_pool", [False, True])

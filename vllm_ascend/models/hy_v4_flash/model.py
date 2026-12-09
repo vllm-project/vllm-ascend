@@ -3,7 +3,7 @@
 
 from contextlib import contextmanager
 from copy import copy
-from functools import lru_cache
+from functools import cache
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
@@ -35,7 +35,10 @@ FLASHCOMM_950_PEER_BYTES = 768 * 1024
 logger = init_logger_ascend(__name__)
 
 
-@lru_cache(maxsize=8)
+# ACLGraphs retain device addresses, not Python tensor references. Warmup
+# creates these constants before capture; evicting one can free storage still
+# referenced by a captured graph. Retain every captured shape for this worker.
+@cache
 def _mega_mhc_identity(device, stream_id, tokens):
     return torch.eye(4, dtype=torch.float32, device=device).expand(tokens, -1, -1).contiguous()
 
