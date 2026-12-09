@@ -27,10 +27,24 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerRangeReqMeta,
     LayerTransferTask,
     SharedBlockData,
+    StoreLayerLoadTask,
+    StoreLayerTask,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ChunkedTokenDatabase, ReqMeta
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    ReqMeta,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
+    ChunkedTokenDatabase,
+)
 
 _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
+
+
+def submit_layer_load_window(current, depth, layer_count, next_layer, submit):
+    stop = min(current + depth + 1, layer_count)
+    while next_layer < stop and submit(next_layer):
+        next_layer += 1
+    return next_layer
 
 
 def _build_range_debug_payload(
@@ -117,12 +131,14 @@ class LayerBatchBuilder:
         group_block_stride = token_database.group_block_stride.get(group_id, token_database.group_block_len[group_id])
         self._block_stride_np = np.asarray(group_block_stride, dtype=np.int64)
         layer_cache_entry_offsets = token_database.group_layer_cache_entry_offsets.get(group_id)
-        if layer_cache_entry_offsets is None:
+        if layer_cache_entry_offsets is not None:
+            self._layer_cache_entry_offsets_np = np.asarray(layer_cache_entry_offsets, dtype=np.int64)
+        else:
             caches_per_layer = max(1, self._block_len_np.shape[0] // max(1, num_layers))
-            layer_cache_entry_offsets = [
-                min(layer * caches_per_layer, self._block_len_np.shape[0]) for layer in range(num_layers + 1)
-            ]
-        self._layer_cache_entry_offsets_np = np.asarray(layer_cache_entry_offsets, dtype=np.int64)
+            self._layer_cache_entry_offsets_np = np.asarray(
+                [min(layer * caches_per_layer, self._block_len_np.shape[0]) for layer in range(num_layers + 1)],
+                dtype=np.int64,
+            )
         self._block_ids_buf: np.ndarray | None = None
         self._block_gvas_buf: np.ndarray | None = None
 
@@ -212,37 +228,7 @@ class LayerBatchBuilder:
         is_save: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         request = block_range.request
-        group_id = self.group_id
-        block_ids_np: np.ndarray | None
-        block_gvas_np: np.ndarray | None
-        if is_save:
-            group_block_ids = request.block_ids_by_group_np
-            group_block_gvas = request.block_gvas_by_group_np
-            if (
-                group_block_ids is not None
-                and group_block_gvas is not None
-                and group_id < len(group_block_ids)
-                and group_id < len(group_block_gvas)
-            ):
-                block_ids_np = group_block_ids[group_id]
-                block_gvas_np = group_block_gvas[group_id]
-            else:
-                block_ids_np = request.block_ids_np
-                block_gvas_np = request.block_gvas_np
-        else:
-            group_block_ids = request.block_ids_by_group_np
-            group_block_gvas = request.load_block_gvas_by_group_np
-            if (
-                group_block_ids is not None
-                and group_block_gvas is not None
-                and group_id < len(group_block_ids)
-                and group_id < len(group_block_gvas)
-            ):
-                block_ids_np = group_block_ids[group_id]
-                block_gvas_np = group_block_gvas[group_id]
-            else:
-                block_ids_np = request.block_ids_np
-                block_gvas_np = request.load_block_gvas_np
+        block_ids_np, block_gvas_np = request.get_transfer_arrays(self.group_id, is_save)
         if block_ids_np is None or block_gvas_np is None:
             raise RuntimeError(
                 f"ReqMeta {'save' if is_save else 'load'} block metadata"
@@ -276,14 +262,14 @@ class LayerBatchBuilder:
             request = block_range.request
             req_ids.append(request.req_id)
             is_last_chunks.append(request.is_last_chunk)
-            if request.save_keys:
-                all_save_keys.extend(request.save_keys)
-            if request.load_keys and id(request) not in collected_load_keys_request_ids:
+            if request.transfer.save_keys:
+                all_save_keys.extend(request.transfer.save_keys)
+            if request.transfer.load_keys and id(request) not in collected_load_keys_request_ids:
                 # Avoid collecting the same request's load_keys multiple times
                 collected_load_keys_request_ids.add(id(request))
-                all_load_keys.extend(request.load_keys)
+                all_load_keys.extend(request.transfer.load_keys)
             block_ids_np, block_gvas_np = self._require_request_arrays(block_range, is_save)
-            gva_block_offset = request.gva_block_offset if is_save else request.load_gva_block_offset
+            gva_block_offset = request.transfer.gva_block_offset if is_save else request.transfer.load_gva_block_offset
 
             num_blocks = block_range.end_block - block_range.start_block
             if num_blocks > 0:
@@ -303,7 +289,9 @@ class LayerBatchBuilder:
             if block_range.partial_block_index is not None:
                 partial_block_gva = None
                 partial_gva_per_group = (
-                    request.partial_save_gva_per_group if is_save else request.partial_load_gva_per_group
+                    request.transfer.partial_save_gva_per_group
+                    if is_save
+                    else request.transfer.partial_load_gva_per_group
                 )
                 if task.group_id < len(partial_gva_per_group):
                     partial_block_gva = partial_gva_per_group[task.group_id]
@@ -354,21 +342,20 @@ class LayerBatchBuilder:
     ) -> tuple[list[str | None], int, str | None]:
         if is_save:
             return (
-                request.save_block_keys,
-                request.save_key_block_offset,
-                request.save_last_block_key,
+                request.transfer.save_block_keys,
+                request.transfer.save_key_block_offset,
+                request.transfer.save_last_block_key,
             )
         return (
-            request.load_block_keys,
-            request.load_key_block_offset,
-            request.load_last_block_key,
+            request.transfer.load_block_keys,
+            request.transfer.load_key_block_offset,
+            request.transfer.load_last_block_key,
         )
 
     def _request_block_ids(self, request: ReqMeta) -> list[int]:
-        if request.block_ids_by_group_np is not None and self.group_id < len(request.block_ids_by_group_np):
-            return request.block_ids_by_group_np[self.group_id].tolist()
-        if request.block_ids_np is not None:
-            return request.block_ids_np.tolist()
+        block_ids = request.get_block_ids_array(self.group_id)
+        if block_ids is not None:
+            return block_ids.tolist()
         if self.group_id < len(request.block_ids_by_group):
             return request.block_ids_by_group[self.group_id]
         return request.block_ids
@@ -390,7 +377,7 @@ class LayerBatchBuilder:
             request = block_range.request
             req_ids.append(request.req_id)
             is_last_chunks.append(request.is_last_chunk)
-            all_load_keys.extend(request.load_keys)
+            all_load_keys.extend(request.transfer.load_keys)
             request_block_ids = self._request_block_ids(request)
             if (
                 block_range.start_block < 0
@@ -580,15 +567,17 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         self._active_put_keys: set[str] | None = None
         self._group_put_keys: dict[int, set[str] | None] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
-        if group_builders is not None:
+        if group_builders:
             self.layer_batch_builder = group_builders[0]
-        else:
+        elif group_builders is None:
             self.layer_batch_builder = LayerBatchBuilder(
                 token_database,
                 page_size_bytes,
                 num_layers,
                 group_id=0,
             )
+        # An explicitly empty builder list is for StoreLayerTask: its ranges
+        # are already planned and must not be reinterpreted by a legacy layout.
 
     def delete_finished_stored_request(self, req_id: str):
         with self.done_task_lock:
@@ -714,8 +703,19 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             self.request_queue.task_done()
 
     def _handle_request(  # type: ignore[override]
-        self, request: list[LayerTransferTask] | _LayerRevokeTask
+        self, request: list[LayerTransferTask] | _LayerRevokeTask | StoreLayerTask
     ):
+        if isinstance(request, StoreLayerTask):
+            try:
+                request.ready.synchronize()
+                request.io.copy_save_layer(request.sessions, request.owners, self._send_layer_vectors)
+            except Exception as error:
+                # Publish failure before task_done wakes a draining caller.
+                self._fatal_error = error
+                raise
+            finally:
+                self.request_queue.task_done()
+            return
         if isinstance(request, _LayerRevokeTask):
             try:
                 self._revoke_range_keys(list(request.keys))
@@ -755,6 +755,9 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             self.layer_save_finished_events[layer_id].set()
             request.clear()
             self.request_queue.task_done()
+
+    def _send_layer_vectors(self, gvas, addresses, sizes):
+        return self._batch_copy(gvas, addresses, sizes, 0)
 
     def _copy_gva_layers(self, transfer_tasks: list[LayerTransferTask]) -> bool:
         if self.save_disabled.is_set():
@@ -858,9 +861,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
-        if group_builders is not None:
+        if group_builders:
             self.layer_batch_builder = group_builders[0]
-        else:
+        elif group_builders is None:
             self.layer_batch_builder = LayerBatchBuilder(
                 token_database,
                 page_size_bytes,
@@ -1004,8 +1007,22 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self.request_queue.task_done()
 
     def _handle_request(  # type: ignore[override]
-        self, data: LayerLoadTask
+        self, data: LayerLoadTask | StoreLayerLoadTask
     ):
+        if isinstance(data, StoreLayerLoadTask):
+            try:
+                if data.ready is not None:
+                    data.ready.synchronize()
+                with data.copy_lock:
+                    for session in data.sessions:
+                        data.io.copy(session, data.owners)
+            except Exception as exc:
+                self._fatal_error = exc
+                raise
+            finally:
+                self.layer_load_finished_events[data.layer_id].set()
+                self.request_queue.task_done()
+            return
         if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
             self._handle_range_layer_task(data)
             return
