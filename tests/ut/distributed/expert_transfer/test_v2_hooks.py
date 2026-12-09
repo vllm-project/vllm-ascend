@@ -63,7 +63,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         def gather_batch_req_state(self, scheduler_output, dummy_run):
             if dummy_run:
                 return None, 1
-            return SimpleNamespace(has_prefill=getattr(scheduler_output, "has_prefill", has_prefill)), 1
+            return SimpleNamespace(has_prefill=getattr(scheduler_output, "has_prefill", has_prefill), num_tokens=1), 1
 
         def shutdown(self):
             events.append("parent_shutdown")
@@ -213,6 +213,7 @@ def test_execute_preserves_dummy_pool_and_restores_decode_phase(load_hook_class)
         scheduler_output.has_prefill = prefill
         runner.execute_model(scheduler_output, is_profile=profile, dummy_run=dummy)
         assert manager.has_prefill is (dummy or prefill)
+        assert manager.num_observed_tokens == (0 if dummy or profile or prefill else 1)
         assert events[-1] == ("parent_execute", dummy, profile)
 
 
@@ -331,11 +332,11 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
         "ExpertOffloadMoEMethod",
         {"apply"},
         Parent,
-        {"_EXTRA_CTX": context},
+        {"_EXTRA_CTX": context, "DecodeSplitPlan": type("DecodeSplitPlan", (), {})},
     )
     binding = Mock()
     binding.prepare.return_value = view, physical, execution_weights, slot_comm
     layer = SimpleNamespace(_expert_offload_binding=binding)
     assert cls().apply(layer, x, logical_weights, logical) is x
-    binding.prepare.assert_called_once_with(layer, logical, logical_weights)
+    binding.prepare.assert_called_once_with(layer, logical, logical_weights, allow_split=True)
     assert context.moe_comm_method is original_comm

@@ -190,3 +190,34 @@ def test_pool_validation_runs_during_config_derivation():
     _, vc, ac = make_pool_configs(protected=0)
     with pytest.raises(ValueError, match="protected_positions"):
         AscendConfig.derive_and_validate(ac, vc)
+
+
+@pytest.mark.parametrize("policy", ["slot_order", "lrc"])
+def test_cache_policy_selection_and_typed_defaults(policy):
+    config = TypeAdapter(ExpertOffloadConfig).validate_python(
+        {"enabled": True, "num_device_experts": 4, "cache_policy": policy, "cache_recent_window": "8"}
+    )
+    assert config.cache_policy == policy and config.cache_recent_window == 8
+    assert config.cache_ema_beta == 0.9
+    assert ExpertOffloadConfig().cache_policy == "slot_order"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("cache_policy", "lru"),
+        ("cache_policy", "cpp"),
+        ("cache_recent_window", 0),
+        ("cache_ema_beta", -0.1),
+        ("cache_ema_beta", 1),
+        ("cache_ema_beta", float("nan")),
+        ("cache_recent_weight", -1),
+        ("cache_ema_weight", float("inf")),
+        ("cache_router_weight", float("nan")),
+        ("cache_age_weight", -1),
+        ("cache_stats_log_interval", -1),
+    ],
+)
+def test_invalid_cache_options_are_rejected(field, value):
+    with pytest.raises(ValueError):
+        TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
