@@ -1456,3 +1456,66 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+# ** File: platform/patch_qwen4_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)
+#   2. `vllm.model_executor.models.config.MODELS_CONFIG_MAP` (`"Qwen4MoeForConditionalGeneration"`)
+#   3. `vllm.config.vllm.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES`
+#   4. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
+#   5. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
+#      `ToolParserManager` (`"qwen4"`)
+#    Why:
+#       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
+#       `Qwen4MoeForConditionalGeneration`, and native Qwen4 chat/parser rules
+#       while the paired vLLM revisions predate upstream PR #71659.
+#    How:
+#       Apply narrow compatibility registrations via `setdefault` / existence
+#       checks without overriding upstream entries: normalize `qwen4_moe` to
+#       `Qwen4ExpConfig`, register a `Qwen4MoeForConditionalGeneration` verifier
+#       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
+#       to `"qwen4"` during ModelConfig construction, add breakable CUDA graph
+#       membership, register `ple_layer_ids` in `_NGRAM_LAYER_FIELDS`, and lazily
+#       register the `"qwen4"` frontend components from `patch_qwen4_renderer.py`
+#       and `patch_qwen4_parser.py`.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/71659
+#    Future Plan:
+#       After all supported vLLM versions include PR #71659, verify each native
+#       coverage item and remove `patch_qwen4_config.py` while retaining Ascend
+#       model binding validation.
+#
+# ** File: platform/patch_qwen4_renderer.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `Qwen4Renderer` (lazily registered under `RENDERER_REGISTRY["qwen4"]`)
+#   2. `OnlineRenderer.preprocess_chat` and `PoolingIOProcessor._validate_chat_template`
+#    Why:
+#       Paired vLLM revisions predate upstream PR #71659 and lack both the native
+#       Qwen4 chat renderer and the `validate_request_chat_template_kwargs` hook.
+#    How:
+#       Backport `Qwen4Renderer` from vLLM PR #71659. When the base renderer does
+#       not provide `validate_request_chat_template_kwargs`, wrap
+#       `OnlineRenderer.preprocess_chat` and `PoolingIOProcessor._validate_chat_template`
+#       to reject server-owned tokenizer kwargs on Qwen4 requests before server
+#       defaults are merged.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/71659
+#    Future Plan:
+#       Remove `patch_qwen4_renderer.py` once all supported vLLM versions include
+#       PR #71659 natively.
+#
+# ** File: platform/patch_qwen4_parser.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `Qwen4Parser`, `Qwen4ParserReasoningAdapter`, `Qwen4EngineToolParser`
+#      (lazily registered under `ReasoningParserManager` / `ToolParserManager` `"qwen4"`)
+#    Why:
+#       Paired vLLM revisions predate upstream PR #71659 and lack Qwen4's native
+#       thinking-toggle and `<tool_call>`-gated parser rules.
+#    How:
+#       Backport `qwen4_config`, `Qwen4Parser`, and its reasoning/tool adapters
+#       from vLLM PR #71659.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/71659
+#    Future Plan:
+#       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
+#       PR #71659 natively.
+#
