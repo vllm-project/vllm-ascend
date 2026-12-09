@@ -1671,8 +1671,6 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
     from vllm.config import CompilationMode
     from vllm.config.compilation import CUDAGraphMode
 
-    _add_activation_quant_decode_split(vllm_config)
-
     compilation_config = vllm_config.compilation_config
     model_config = vllm_config.model_config
     additional_config = vllm_config.additional_config
@@ -1798,6 +1796,8 @@ def _setup_compile_backend(
         if scheduler_config.max_num_scheduled_tokens is None:
             scheduler_config.max_num_scheduled_tokens = logical_max_num_tokens
         scheduler_config.max_num_batched_tokens = max_num_tokens
+
+    _add_activation_quant_decode_split(vllm_config)
 
     compilation_config.cudagraph_num_of_warmups = 1
     vllm_config._set_cudagraph_sizes()

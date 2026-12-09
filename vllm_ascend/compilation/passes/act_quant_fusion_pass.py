@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import math
+
 import torch
 from torch._inductor.pattern_matcher import PatternMatcherPass
 from vllm.compilation.passes.vllm_inductor_pass import VllmInductorPass
@@ -9,8 +11,35 @@ from vllm.config.compilation import Range
 from vllm.logger import logger
 
 from vllm_ascend.compilation.passes.base_pattern import BasePattern
+from vllm_ascend.compilation.passes.utils.npugraph_ex_utils_check import extra_stream_scope_check
 
 DECODE_FUSION_MAX_TOKENS = 128
+
+
+def _shape_within_decode_budget(shape) -> bool:
+    if not shape:
+        return False
+    token_count = math.prod(int(dim) for dim in shape[:-1])
+    return token_count <= DECODE_FUSION_MAX_TOKENS
+
+
+def _activation_quant_extra_check(match) -> bool:
+    """Keep the global npugraph_ex registration decode-sized."""
+    if not extra_stream_scope_check(match):
+        return False
+
+    quant_matmul = torch.ops.npu.npu_quant_matmul.default
+    for node in match.nodes:
+        if getattr(node, "target", None) is not quant_matmul:
+            continue
+        activation_node = node.args[0]
+        for value_node in (activation_node, node):
+            value = value_node.meta.get("val", value_node.meta.get("example_value"))
+            shape = getattr(value, "shape", None)
+            if shape is not None:
+                return _shape_within_decode_budget(shape)
+        return False
+    return False
 
 
 class QuantMatmulDequantSwigluQuantPattern(BasePattern):
@@ -73,6 +102,9 @@ class QuantMatmulDequantSwigluQuantPattern(BasePattern):
             )
 
         return replacement
+
+    def get_extra_stream_scope_check(self):
+        return _activation_quant_extra_check
 
 
 class ActivationQuantFusionPass(VllmInductorPass):

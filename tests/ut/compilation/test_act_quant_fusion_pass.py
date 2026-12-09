@@ -79,3 +79,17 @@ def test_only_applies_to_decode_range(pass_module):
 
     assert pass_.is_applicable_for_range(Range(1, 128))
     assert not pass_.is_applicable_for_range(Range(1, 129))
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected"),
+    [
+        ((128, 128), True),
+        ((2, 64, 128), True),
+        ((129, 128), False),
+        ((2, 65, 128), False),
+        ((), False),
+    ],
+)
+def test_npugraph_ex_check_uses_decode_token_budget(pass_module, shape, expected):
+    assert pass_module._shape_within_decode_budget(shape) is expected

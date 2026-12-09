@@ -1319,6 +1319,31 @@ class TestNPUPlatform(TestBase):
         self.assertEqual(config.scheduler_config.max_num_scheduled_tokens, 15)
         self.assertEqual(config.scheduler_config.max_num_batched_tokens, 16)
 
+    def test_setup_compile_backend_adds_activation_quant_split_after_padding(self):
+        config = TestNPUPlatform.mock_vllm_config()
+        config.scheduler_config.max_num_batched_tokens = 15
+        config.scheduler_config.max_num_scheduled_tokens = None
+        config.parallel_config.tensor_parallel_size = 4
+        config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        config.model_config.enforce_eager = True
+        config.additional_config = {"ascend_compilation_config": {}}
+        config._set_cudagraph_sizes = partial(VllmConfig._set_cudagraph_sizes, config)
+
+        observed_max_tokens = []
+        original = _add_activation_quant_decode_split
+
+        def record_split(vllm_config):
+            observed_max_tokens.append(vllm_config.scheduler_config.max_num_batched_tokens)
+            original(vllm_config)
+
+        with (
+            patch("vllm_ascend.utils.enable_sp", return_value=True),
+            patch("vllm_ascend.platform._add_activation_quant_decode_split", side_effect=record_split),
+        ):
+            _setup_compile_backend(config, compile_backend="test_backend")
+
+        self.assertEqual(observed_max_tokens, [16])
+
     def test_apply_config_platform_defaults_sets_sp_threshold(self):
         for enabled_option in ("enable_sp", "fuse_gemm_comms"):
             with self.subTest(enabled_option=enabled_option):
