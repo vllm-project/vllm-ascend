@@ -246,7 +246,7 @@ def test_flashmla_wo_projection_consumes_packed_activation_scale(monkeypatch):
     wo_a_matmul = Mock(return_value=wo_a_output)
     wo_b = Mock(return_value=torch.ones((1, 4)))
     projector = SimpleNamespace(wo_a=SimpleNamespace(weight=weight, weight_scale=weight_scale), wo_b=wo_b)
-    monkeypatch.setattr(dsa_v41_flashmla.torch_npu, "npu_transpose_quant_batchmatmul", wo_a_matmul)
+    monkeypatch.setattr(dsa_v41_flashmla.torch_npu, "npu_transpose_quant_batchmatmul", wo_a_matmul, raising=False)
 
     assert dsa_v41_flashmla.project_wo_from_fp8(projector, values, packed_scale) is wo_b.return_value
     args, kwargs = wo_a_matmul.call_args
