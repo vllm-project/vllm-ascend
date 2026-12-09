@@ -27,7 +27,9 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         compilation_time=0.0,
     )
     worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(compilation_config=compilation_config),
+        vllm_config=SimpleNamespace(
+            compilation_config=compilation_config, kernel_config=SimpleNamespace(enable_jit_warmup=False)
+        ),
         model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
         model_runner=SimpleNamespace(

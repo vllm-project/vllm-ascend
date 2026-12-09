@@ -4,6 +4,7 @@
 import importlib
 import inspect
 import sys
+from contextlib import contextmanager
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
@@ -385,6 +386,97 @@ def test_real_npu_worker_constructor_initializes_parent_and_npu_state(worker_con
 
     worker = construct_worker(worker_constructor, cache_dtype=cache_dtype)
     assert worker.cache_dtype == (torch.float16 if cache_dtype == "auto" else torch.float32)
+
+
+@pytest.mark.parametrize(
+    ("worker_kind", "adaptor_family", "has_triton", "enable_jit_warmup", "expect_warmup"),
+    [
+        ("default", "standard", True, True, True),
+        ("default", "standard", True, False, False),
+        ("default", "standard", False, True, False),
+        ("default", "compatibility", True, True, False),
+        ("310p", "compatibility", False, True, False),
+        ("310p", "standard", True, True, False),
+    ],
+    ids=[
+        "triton-enabled",
+        "jit-disabled",
+        "without-triton",
+        "compatibility-profile",
+        "310p-without-triton",
+        "310p-with-triton-installed",
+    ],
+)
+def test_prefill_decode_warmup_before_capture(
+    worker_constructor,
+    monkeypatch,
+    worker_kind,
+    adaptor_family,
+    has_triton,
+    enable_jit_warmup,
+    expect_warmup,
+):
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.gpu import warmup
+
+    from vllm_ascend._310p.worker_310p import NPUWorker310
+    from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+
+    module = worker_constructor.module
+    monkeypatch.setattr(module, "HAS_TRITON", has_triton)
+    monkeypatch.setattr(gpu_worker, "HAS_TRITON", has_triton)
+    worker_cls = NPUWorker310 if worker_kind == "310p" else module.NPUWorker
+    worker = construct_worker(worker_constructor, worker_cls)
+    assert not hasattr(worker, "use_v2_model_runner")
+
+    profile = module.get_current_hardware_profile.return_value
+    profile.device_adaptor_family = (
+        DeviceAdaptorFamily.COMPATIBILITY if adaptor_family == "compatibility" else DeviceAdaptorFamily.STANDARD
+    )
+    worker.model_config.enforce_eager = False
+    worker.model_config.seed = 0
+    worker.cache_config.kv_cache_memory_bytes = 1024
+    worker.vllm_config.kernel_config.enable_jit_warmup = enable_jit_warmup
+    worker.vllm_config.compilation_config = SimpleNamespace(
+        compile_sizes=[],
+        cudagraph_mode=CUDAGraphMode.FULL,
+        cudagraph_capture_sizes=[1],
+        get_compile_ranges=lambda: [],
+        compilation_time=0.0,
+    )
+    module.get_ascend_config.return_value.enable_cpu_binding = False
+    startup = Mock()
+
+    @contextmanager
+    def suppress_eplb():
+        startup.eplb_suppress_enter()
+        try:
+            yield
+        finally:
+            startup.eplb_suppress_exit()
+
+    worker.model_runner = SimpleNamespace(
+        capture_model=startup.capture_model,
+        eplb=SimpleNamespace(suppress=suppress_eplb),
+    )
+    registry_warmup = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
+    monkeypatch.setattr(registry_warmup, "kernel_warmup", startup.kernel_warmup)
+    monkeypatch.setattr(warmup, "warmup_kernels", startup.warmup_kernels)
+    monkeypatch.setattr(module, "set_random_seed", Mock())
+
+    worker.compile_or_warm_up_model()
+
+    expected = [call.kernel_warmup(worker)]
+    if expect_warmup:
+        expected.extend(
+            [
+                call.eplb_suppress_enter(),
+                call.warmup_kernels(worker.model_runner, worker.execute_model, worker.sample_tokens),
+                call.eplb_suppress_exit(),
+            ]
+        )
+    assert startup.mock_calls == [*expected, call.capture_model()]
 
 
 def test_310p_parent_constructor_restores_triton_availability(worker_constructor, monkeypatch):

@@ -139,6 +139,10 @@ class NPUWorker310(NPUWorker):
         )
         return int(self.available_kv_cache_memory_bytes)
 
+    def _warm_up_kernels(self) -> None:
+        # 310P runs Model Runner V2 without Triton kernels.
+        logger.info_once("Skip V2 Triton kernel warm-up for 310P device.")
+
     def _warm_up_atb(self):
         # 310p device do not support torch_npu._npu_matmul_add_fp32 atb ops
         logger.info_once("Skip warm-up atb ops for 310P device.")
