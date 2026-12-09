@@ -612,6 +612,11 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
+        if get_ascend_config().enable_mega_gdn:
+            from vllm_ascend.ops.mega_gdn_aot import preload_mega_gdn_packages
+
+            preload_mega_gdn_packages()
+
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
             torch.npu.current_stream()
