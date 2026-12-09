@@ -463,14 +463,7 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
 
 
 class TestAscendReplicatedLinear(BaseLinearTest):
-    def test_init_disable_tp(self):
-        linear = AscendReplicatedLinear(
-            input_size=16,
-            output_size=8,
-        )
-        self.assertTrue(isinstance(linear.quant_method, AscendUnquantizedLinearMethod))
-
-    def test_init_without_disable_tp(self):
+    def test_init(self):
         linear = AscendReplicatedLinear(
             input_size=16,
             output_size=8,
