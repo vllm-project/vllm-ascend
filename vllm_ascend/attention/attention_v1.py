@@ -437,11 +437,18 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # capture, and _get_fia_params derives the PrefillCacheHit batch size from
         # seq_lens.shape[0], so the tensor has to carry the dummy request too.
         num_reqs_fia = len(actual_seq_lengths_q)
-        if len(seq_lens_list) < num_reqs_fia:
+        # Non-causal DFlash graphs pad only the query side. Their KV cache and
+        # block table keep the real request batch, so adding a dummy KV row
+        # makes FIA reject actual_seq_lengths_kv with error 561002. Encoder-only
+        # and cross-attention layers keep the historical padding behavior.
+        pad_kv_for_dummy_query = causal or isinstance(
+            self.kv_cache_spec, (CrossAttentionSpec, EncoderOnlyAttentionSpec)
+        )
+        if pad_kv_for_dummy_query and len(seq_lens_list) < num_reqs_fia:
             padding_len = num_reqs_fia - len(seq_lens_list)
             seq_lens_list = seq_lens_list + [1] * padding_len
             seq_lens = torch.cat([seq_lens, seq_lens.new_ones(padding_len)])
-        if block_table is not None and block_table.shape[0] < num_reqs_fia:
+        if pad_kv_for_dummy_query and block_table is not None and block_table.shape[0] < num_reqs_fia:
             block_table = torch.cat(
                 [
                     block_table,

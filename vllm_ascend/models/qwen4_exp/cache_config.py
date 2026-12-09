@@ -29,6 +29,7 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
@@ -290,7 +291,7 @@ class Qwen4KVCacheLayout:
         }[self.owner(layer_name).role]
 
 
-def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
+def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
         return HIDDEN
     if layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec):
@@ -301,6 +302,10 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
+    # DFlash2 draft sliding-window layers own private KV storage; they are
+    # not QSA main/raw/compressed owners.
+    if is_draft and isinstance(spec, SlidingWindowSpec):
+        return HIDDEN
     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
@@ -372,7 +377,7 @@ def build_qwen4_kv_cache_layout(
     for group_id, group in enumerate(kv_cache_groups):
         for layer_name, spec in get_group_layer_layouts(group).items():
             owner_group_ids[layer_name] = group_id
-            role = _classify_spec(layer_name, spec)
+            role = _classify_spec(layer_name, spec, group.is_eagle_group)
             if role is None:
                 unknown.append((layer_name, spec))
             else:
