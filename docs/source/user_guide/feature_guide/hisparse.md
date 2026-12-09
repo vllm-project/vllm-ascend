@@ -48,56 +48,77 @@ If HiSparse Host pool initialization fails, check the MemFabric logs for `Try Ha
 
 ## Feature Usage
 
-### Usage Example
+### Configuration Examples
 
-Set `MODEL_PATH` to a compatible sparse MLA model and start the server with
-Model Runner V2. The following example uses BF16 KV on 950PR&950DT Products:
+#### Environment Preparation
 
-```bash
-VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
-  --block-size 128 \
---kv-cache-dtype bfloat16 \
---attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true}}' \
---kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":4}}'
-```
+Use the vLLM Core revision pinned by your vLLM-Ascend build and install the
+custom operators for your device. Set `MODEL_PATH` to a compatible sparse MLA
+checkpoint and keep the model's weight quantization options. The examples
+configure the main and Indexer KV cache formats separately from model weights.
 
-For native C8 on 950PR&950DT Products, replace the two dtype options with:
+#### Start a Colocated Prefill and Decode Service
 
-```bash
---kv-cache-dtype fp8 \
---attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}'
-```
+Select your hardware. Each example uses a 4 GiB host pool. Adjust
+`host_pool_gib` for your context length and concurrency.
 
-For A2/A3 INT8 C8, use a compatible INT8 KV model and replace the two dtype
-options with:
+=== "A3"
 
-```bash
---kv-cache-dtype int8 \
---attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}'
-```
+    Use a model that supports INT8 C8 for both KV caches.
 
-These options select KV-cache quantization independently of model-weight
-quantization; keep the weight-quantization options required by the model.
+    ```bash
+    export VLLM_USE_V2_MODEL_RUNNER=1
 
-On A3 with HDK 25.5.1, select MemFabric in the HiSparse connector to provide
-AIV Host-memory mapping. The SDK must include the A3 AccOffload extension.
-If the extension is missing, source the CANN environment and build it with
-`mfcli kernel install --soc-version A3`.
+    vllm serve "$MODEL_PATH" \
+      --block-size 128 \
+      --kv-cache-dtype int8 \
+      --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}' \
+      --kv-transfer-config '{
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"host_pool_gib": 4}
+      }'
+    ```
 
-When serving 1M-token contexts with HiSparse on A3 servers with 1 TB or 2 TB
-of host DRAM, upgrade to BIOS 32.85 or a later version supported by your
-server model, then enable `MSD Base Address Adjust` to make more host memory
-accessible to HiSparse over HCCS. See
-[Expanding usable memory on A3](https://memcache-rtd.readthedocs.io/zh-cn/latest/user_guide/deployment_guide/MemCache%E6%89%A9%E5%A4%A7A3%E5%8F%AF%E7%94%A8%E5%86%85%E5%AD%98%E7%A9%BA%E9%97%B4/)
-for the firmware and setup steps.
+    **A3 MemFabric setup.** On A3 with HDK 25.5.1, add
+    `"transfer_backend": "memfabric"` to `kv_connector_extra_config` to enable
+    AIV host-memory mapping. If the MemFabric SDK lacks the A3 AccOffload
+    extension, source the CANN environment and run
+    `mfcli kernel install --soc-version A3`.
 
-```bash
---kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":4,"transfer_backend":"memfabric"}}'
-```
+    When serving 1M-token contexts with HiSparse on A3 servers with 1 TB or 2 TB
+    of host DRAM, upgrade to BIOS 32.85 or a later version supported by your
+    server model, then enable `MSD Base Address Adjust` to make more host memory
+    accessible to HiSparse over HCCS. See
+    [Expanding usable memory on A3](https://memcache-rtd.readthedocs.io/zh-cn/latest/user_guide/deployment_guide/MemCache%E6%89%A9%E5%A4%A7A3%E5%8F%AF%E7%94%A8%E5%86%85%E5%AD%98%E7%A9%BA%E9%97%B4/)
+    for the firmware and setup steps.
 
-For a `MultiConnector` configuration, put `transfer_backend` in the
-`HiSparseConnector` child's extra configuration. This setting selects
-the private Host allocator. Omitting it uses native ACL Host-memory registration.
+=== "A5"
+
+    On A5 (950PR and 950DT), this example uses native FP8 C8 for both KV caches.
+
+    ```bash
+    export VLLM_USE_V2_MODEL_RUNNER=1
+
+    vllm serve "$MODEL_PATH" \
+      --block-size 128 \
+      --kv-cache-dtype fp8 \
+      --attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}' \
+      --kv-transfer-config '{
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"host_pool_gib": 4}
+      }'
+    ```
+
+    For a model using BF16 HiSparse, set `--kv-cache-dtype bfloat16` and
+    `"indexer_kv_dtype": "bf16"`.
+
+The HiSparse host allocator uses native ACL host-memory registration by
+default. To select MemFabric with `MultiConnector`, set `transfer_backend` in
+the `HiSparseConnector` child's `kv_connector_extra_config`.
+
+### Prefill and Decode Disaggregation
 
 For SFA serving with separate Prefill and Decode instances, pair `HiSparseConnector` with `MooncakeConnectorV2` on Decode.
 On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake connector's
@@ -110,9 +131,8 @@ on both endpoints to push each layer from Prefill as it becomes ready, and use t
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
 manages the Host Source, Resident, and Hot buffers.
 
-Use the vLLM Core revision pinned by the matching vLLM Ascend build with
-Ascend HiSparse support. Keep the attention options above and pass the following
-JSON to `--kv-transfer-config`.
+Start with the command for your hardware above and replace the
+`--kv-transfer-config` value with the following JSON.
 
 ```json
 {
