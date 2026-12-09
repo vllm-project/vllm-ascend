@@ -6,11 +6,14 @@ from typing import Any
 from unittest import mock
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_config
+from vllm_ascend.device.hardware_profile import WeightLayoutPolicy
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import linear, linear_op
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
@@ -21,11 +24,114 @@ from vllm_ascend.ops.linear import (
     AscendReplicatedLinear,
     AscendRowParallelLinear,
     AscendUnquantizedLinearMethod,
+    _pack_transposed_nz_weight,
+    unquantized_gemm,
+    unquantized_gemm_fake,
 )
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, vllm_version_is
+
+
+@pytest.mark.parametrize("output_size,alignment", [(12, 16), (32, 1)])
+@pytest.mark.parametrize("nz_mode", [0, 1, 2])
+def test_transposed_nz_projection_preserves_values_padding_and_reload(output_size, alignment, nz_mode):
+    weight = torch.randn(output_size, 64, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        weight=torch.nn.Parameter(weight.clone(), requires_grad=False),
+        output_projection_alignment=alignment,
+    )
+    parameter = layer.weight
+    x = torch.randn(6, 64, dtype=torch.bfloat16)
+    with (
+        patch("torch_npu.npu_format_cast", side_effect=lambda tensor, *args, **kwargs: tensor.clone()) as cast,
+        patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=nz_mode)),
+        patch(
+            "vllm_ascend.utils.get_current_hardware_profile",
+            return_value=SimpleNamespace(weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE),
+        ),
+    ):
+        _pack_transposed_nz_weight(layer)
+        pointer = layer._transposed_nz_weight_buf.data_ptr()
+        for _ in range(3):
+            assert layer.weight is parameter
+            assert layer.weight.shape == weight.shape
+            actual = unquantized_gemm(x, layer.weight)
+            torch.testing.assert_close(actual, torch.nn.functional.linear(x, weight))
+            metadata = unquantized_gemm_fake(x, layer.weight)
+            assert metadata.shape == actual.shape
+            assert metadata.stride() == actual.stride()
+            assert layer._transposed_nz_weight_buf.data_ptr() == pointer
+            if output_size < alignment:
+                torch.testing.assert_close(
+                    layer._transposed_nz_weight_buf[:, output_size:],
+                    torch.zeros(64, alignment - output_size, dtype=torch.bfloat16),
+                )
+            AscendUnquantizedLinearMethod.restore_weights_for_rl_loading(None, layer)
+            assert layer.weight.is_contiguous()
+            torch.testing.assert_close(layer.weight, weight)
+            weight = torch.randn_like(weight)
+            layer.weight.data.copy_(weight)
+            _pack_transposed_nz_weight(layer)
+        assert any(call.args[1] == ACL_FORMAT_FRACTAL_NZ for call in cast.call_args_list) is (nz_mode == 2)
+
+
+@pytest.mark.parametrize(
+    "case", ["eligible", "ordinary", "cpu", "fp16", "singleton", "bias", "skip", "precast", "unsupported"]
+)
+def test_transposed_projection_preparation_eligibility(case):
+    weight = MagicMock(spec=torch.Tensor)
+    weight.data = weight
+    weight.dtype, weight.ndim, weight.shape = torch.bfloat16, 2, (12, 64)
+    weight.device = SimpleNamespace(type="npu")
+    layer = SimpleNamespace(prefix="kimi.b_proj", weight=weight, prefer_transposed_nz=True)
+    if case == "ordinary":
+        layer.prefer_transposed_nz = False
+    elif case == "cpu":
+        weight.device.type = "cpu"
+    elif case == "fp16":
+        weight.dtype = torch.float16
+    elif case == "singleton":
+        weight.shape = (1, 64)
+    elif case == "bias":
+        layer.bias = torch.zeros(12)
+    elif case == "skip":
+        layer.skip_weight_nz_conversion = True
+    elif case == "precast":
+        layer.precast_fp32_weight = True
+    with (
+        patch.object(UnquantizedLinearMethod, "process_weights_after_loading"),
+        patch.object(linear, "_should_keep_nd_for_compatibility_weight", return_value=False),
+        patch.object(
+            linear,
+            "get_current_hardware_profile",
+            return_value=SimpleNamespace(supports=lambda _: case != "unsupported"),
+        ),
+        patch.object(linear, "maybe_trans_nz"),
+        patch.object(linear, "replace_parameter"),
+        patch.object(linear, "_pack_transposed_nz_weight") as pack,
+    ):
+        AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
+    assert pack.called is (case == "eligible")
+
+
+def test_padded_nd_projection_dispatches_to_grouped_matmul():
+    packed = torch.randn(64, 16, dtype=torch.bfloat16)
+    weight = packed.t()[:12]
+    x = SimpleNamespace(device=SimpleNamespace(type="npu"), ndim=2)
+    output = torch.randn(6, 16, dtype=torch.bfloat16)
+    with (
+        patch.object(linear, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda _: True)),
+        patch("torch_npu.npu_grouped_matmul", return_value=[output]) as grouped_matmul,
+    ):
+        actual = unquantized_gemm(x, weight)
+    arguments = grouped_matmul.call_args.kwargs
+    assert arguments["x"] == [x]
+    assert arguments["split_item"] == 0 and arguments["group_type"] == -1
+    torch.testing.assert_close(arguments["weight"][0], packed)
+    torch.testing.assert_close(actual, output[:, :12])
+    assert actual.stride() == (16, 1)
 
 
 class BaseLinearTest(unittest.TestCase):

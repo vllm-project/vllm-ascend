@@ -9,9 +9,11 @@ import pytest
 import torch
 from torch import nn
 from vllm.model_executor.layers.attention import is_deferred_attention_layer
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.glm5next import kda_input_projection_tp as common_projection
 from vllm_ascend.ops.kimi_kda import (
     _PACKED_CONV_WEIGHT_NAME,
@@ -21,9 +23,11 @@ from vllm_ascend.ops.kimi_kda import (
     _KDAFusedBFGLinear,
     _prepare_beta,
 )
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
@@ -411,6 +415,31 @@ def test_fused_qkv_splits_mxfp_dynamic_quant_from_matmul(quant_method_type):
     adapter.apply.assert_called_once_with(attention.in_proj_qkvgfab, qkv_input, bias=None)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_qkv_int8_overlap_does_not_require_dynamic_mx_fusion(dtype):
+    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    inner_quant_method = AscendW8A8DynamicLinearMethod()
+    adapter = SimpleNamespace(quant_method=inner_quant_method, apply=MagicMock())
+    attention.in_proj_qkvgfab = SimpleNamespace(quant_method=adapter)
+    hidden = torch.randn(4, 6, dtype=dtype)
+    prepared = object()
+    # A3 supports INT8 input preparation without A5's MX fusion capability.
+    profile = SimpleNamespace(
+        supports=MagicMock(side_effect=lambda capability: capability is HardwareCapability.KDA_INT8_QUANT_OVERLAP)
+    )
+    with (
+        patch.object(projection_module, "get_current_hardware_profile", return_value=profile),
+        patch.object(inner_quant_method, "prepare_input_for_overlap", return_value=prepared) as prepare,
+    ):
+        actual = attention._quantize_fused_qkv(hidden)
+    assert actual is prepared
+    prepare.assert_called_once_with(attention.in_proj_qkvgfab, hidden)
+    profile.supports.assert_called_once_with(HardwareCapability.KDA_INT8_QUANT_OVERLAP)
+    assert attention._matmul_fused_qkv(actual) is adapter.apply.return_value
+    adapter.apply.assert_called_once_with(attention.in_proj_qkvgfab, prepared, bias=None)
+
+
 def test_fused_qkv_keeps_non_mxfp_quantization_in_linear_apply():
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
@@ -679,6 +708,7 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode, source_layout):
         ),
     ):
         attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
+        attention._submit_causal_conv1d = AscendKimiK3DeltaAttention._submit_causal_conv1d.__get__(attention)
         AscendKimiK3DeltaAttention._forward(
             attention,
             values,
@@ -769,6 +799,7 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
         patch("vllm_ascend.ops.kimi_kda.kda_recoverssm_verify", side_effect=verify) as recover,
     ):
         attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
+        attention._submit_causal_conv1d = AscendKimiK3DeltaAttention._submit_causal_conv1d.__get__(attention)
         AscendKimiK3DeltaAttention._forward(
             attention, qkv, torch.zeros(1, num_tokens, 1, dim), torch.zeros(num_tokens, 1, dim), raw_beta, output
         )
@@ -832,8 +863,8 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         ),
     ):
         attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
+        attention._submit_causal_conv1d = AscendKimiK3DeltaAttention._submit_causal_conv1d.__get__(attention)
         raw_beta = torch.linspace(-2, 2, tokens).reshape(1, tokens, 1).expand(-1, -1, heads)
-        attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
         AscendKimiK3DeltaAttention._forward(
             attention,
             torch.randn(tokens, 3 * heads * dim),
@@ -855,10 +886,12 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
 
 
 @pytest.mark.parametrize("groups", ["shared", "distinct", "qkv_only", "gate_only"])
-@pytest.mark.parametrize("mode", ["decode", "verify", "mixed", "idle", "no_metadata"])
-@pytest.mark.parametrize("comm_mode", ["CCU_SCHED", "AIV", "AIV_ONLY"])
+@pytest.mark.parametrize(
+    "mode", ["decode", "verify", "mixed", "prefill", "prefill_decode", "spec_prefill", "idle", "no_metadata"]
+)
 @pytest.mark.parametrize("in_profile_run", [False, True])
-def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, in_profile_run):
+@pytest.mark.parametrize("hardware_support", [False, True], ids=["a3", "a5"])
+def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_run, hardware_support):
     """Trace stream submissions through the real KDA dispatch, including owners with no recurrent work."""
     trace = []
     main, aux = MagicMock(), MagicMock()
@@ -878,23 +911,41 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
 
     main.wait_stream.side_effect = lambda stream: mark("join")
     aux.wait_stream.side_effect = lambda stream: mark("fork")
-    pack_ready = object()
+    gathered_ready, inputs_ready, gate_ready = object(), object(), object()
+    beta_ready = object()
+    conv_done = object()
+    main_events = iter((("gathered_ready", gathered_ready), ("inputs_ready", inputs_ready), ("gate_ready", gate_ready)))
 
     def record_event():
-        mark("pack_ready")
-        return pack_ready
+        name, event = next(main_events)
+        mark(name)
+        return event
 
     def wait_event(event):
-        assert event is pack_ready
-        mark("wait_pack")
+        mark({gathered_ready: "wait_gathered", inputs_ready: "wait_inputs", gate_ready: "wait_gate"}[event])
 
     main.record_event.side_effect = record_event
     aux.wait_event.side_effect = wait_event
-    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", comm_mode)
+
+    def record_aux_event():
+        if trace[-1][0] == "conv":
+            mark("conv_done")
+            return conv_done
+        mark("beta_ready")
+        return beta_ready
+
+    def wait_main_event(event):
+        assert event in (beta_ready, conv_done)
+        mark("wait_beta" if event is beta_ready else "wait_conv")
+
+    aux.record_event.side_effect = record_aux_event
+    main.wait_event.side_effect = wait_main_event
     monkeypatch.setattr(torch.npu, "current_stream", lambda: active)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(projection_module, "_kda_bfg_stream", lambda: aux)
     monkeypatch.setattr(projection_module, "npu_stream_switch", switch)
+    profile = SimpleNamespace(supports=MagicMock(return_value=hardware_support))
+    monkeypatch.setattr(projection_module, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=2))
 
     def gather(hidden, dim):
@@ -911,6 +962,21 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
 
     monkeypatch.setattr(projection_module, "all_gather_async", gather_async)
     monkeypatch.setattr(common_projection.dist, "all_to_all_single", exchange)
+    original_cat = torch.cat
+
+    def concat(tensors, *args, dim=0, **kwargs):
+        if dim == -1 and len(tensors) == 2 and tensors[0].shape[-1] == 3 * q_layout.width:
+            mark("pack")
+        return original_cat(tensors, *args, dim=dim, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", concat)
+    original_prepare_beta = projection_module._prepare_beta
+
+    def prepare_beta(*args, **kwargs):
+        mark("prepare_beta")
+        return original_prepare_beta(*args, **kwargs)
+
+    monkeypatch.setattr(projection_module, "_prepare_beta", prepare_beta)
     group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
     q_group = None if groups == "gate_only" else group
     g_group = None if groups == "qkv_only" else group
@@ -918,13 +984,19 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         g_group = SimpleNamespace(world_size=2, device_group=object(), all_gather=gather)
     layout = common_projection.KDAInputProjectionTPLayout
     q_layout, g_layout = layout(q_group, 2, 2), layout(g_group, 2, 2)
+    restore_qkv_beta = q_layout.restore_qkv_beta
     restore_gate = g_layout.restore_gate
+
+    def restore_qkv(received, capacity):
+        mark("restore_QKV_beta")
+        return restore_qkv_beta(received, capacity)
 
     def restore(received, capacity):
         mark("restore_G")
         return restore_gate(received, capacity)
 
     monkeypatch.setattr(g_layout, "restore_gate", restore)
+    monkeypatch.setattr(q_layout, "restore_qkv_beta", restore_qkv)
 
     def linear(name, width):
         def apply(x):
@@ -950,21 +1022,29 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         mark("verify")
         return v.contiguous()
 
+    def prefill(q, k, v, *args, **kwargs):
+        mark("prefill")
+        return v.contiguous()
+
     def norm(x, gate, *, out):
         mark("norm")
         assert gate.shape == x.shape[1:] == (2, 2, 2)
         out.copy_(x * gate)
 
-    speculative = mode in ("verify", "mixed")
+    speculative = mode in ("verify", "mixed", "spec_prefill")
+    has_prefill = mode in ("prefill", "prefill_decode", "spec_prefill")
     conv_meta = SimpleNamespace(
-        query_start_loc=torch.tensor([0, 2]), cache_indices=torch.tensor([0]), num_accepted_tokens=None
+        query_start_loc=torch.tensor([0, 2]),
+        cache_indices=torch.tensor([0]),
+        num_accepted_tokens=None,
+        initial_state_mode=torch.tensor([True]),
     )
-    ids = torch.tensor([0]) if mode == "mixed" else torch.tensor([0, 1])
+    ids = torch.tensor([0]) if mode in ("mixed", "spec_prefill") else torch.tensor([0, 1])
     metadata = SimpleNamespace(
         num_actual_tokens=0 if mode == "idle" else 2,
-        num_prefills=0,
-        num_decodes=int(mode in ("decode", "mixed")),
-        num_decode_tokens=int(mode == "mixed") or 2,
+        num_prefills=int(has_prefill),
+        num_decodes=int(mode in ("decode", "mixed", "prefill_decode")),
+        num_decode_tokens=1 if mode in ("mixed", "prefill_decode") else 2,
         num_spec_decodes=int(speculative),
         spec_sequence_masks=None,
         spec_token_indx=ids,
@@ -975,6 +1055,9 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         non_spec_state_indices_tensor=torch.tensor([0]),
         spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv_meta),
         non_spec_decode_metadata=SimpleNamespace(causal_conv1d=conv_meta),
+        non_spec_prefill_metadata=SimpleNamespace(causal_conv1d=conv_meta, chunk=None),
+        prefill_state_indices=torch.tensor([0]),
+        prefill_has_initial_state=torch.tensor([True]),
     )
     monkeypatch.setattr(projection_module, "GDNAttentionMetadata", SimpleNamespace)
     monkeypatch.setattr(
@@ -983,11 +1066,8 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         lambda: SimpleNamespace(attn_metadata=None if mode == "no_metadata" else {"layer": metadata}),
     )
     monkeypatch.setattr(projection_module, "kda_recoverssm_verify", verify)
-    for name in (
-        "maybe_save_kv_layer_to_connector",
-        "wait_for_kv_layer_from_connector",
-    ):
-        monkeypatch.setattr(projection_module, name, MagicMock())
+    monkeypatch.setattr(projection_module, "maybe_save_kv_layer_to_connector", MagicMock())
+    monkeypatch.setattr(projection_module, "wait_for_kv_layer_from_connector", lambda _: mark("wait_kv"))
     layer = SimpleNamespace(
         qkv_layout=q_layout,
         gate_layout=g_layout,
@@ -1007,6 +1087,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         get_parameter=lambda name: None,
         _run_causal_conv1d=conv,
         _run_recurrent=recurrent,
+        _run_prefill=prefill,
         f_a_proj=linear("F_a", 2),
         f_b_proj=linear("F_b", 4),
         b_proj=linear("beta", q_layout.heads),
@@ -1017,25 +1098,38 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         o_proj=lambda x: (x, None),
     )
     layer._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(layer)
+    layer._submit_causal_conv1d = AscendKimiK3DeltaAttention._submit_causal_conv1d.__get__(layer)
     hidden = torch.ones((0 if mode == "idle" else 2, 4))
     layer._forward_local_tp = AscendKimiK3DeltaAttention._forward_local_tp.__get__(layer)
     with override_mrv2_in_profile_run(in_profile_run):
         output = AscendKimiK3DeltaAttention.forward(layer, hidden, torch.arange(len(hidden)))
+    profile.supports.assert_not_called()
     sync_qkv_gather = q_group is not None and in_profile_run
     sync_gate_gather = g_group is not None and g_group is not q_group
     assert trace.count(("AG", "main")) == int(sync_qkv_gather) + int(sync_gate_gather)
     assert trace.count(("AG_submit", "main")) == int(q_group is not None and not in_profile_run)
     assert trace.count(("AG_wait", "main")) == int(q_group is not None and not in_profile_run)
-    qkv_exchange_stream = "aux" if comm_mode == "CCU_SCHED" else "main"
+    qkv_exchange_stream = "aux"
     assert trace.count(("QKV_A2A", qkv_exchange_stream)) == int(q_group is not None)
     assert trace.count(("G_A2A", "aux")) == int(g_group is not None)
     quant_index = trace.index(("quant", "main"))
-    assert trace[quant_index : quant_index + 3] == [("quant", "main"), ("QKV", "main"), ("beta", "main")]
+    assert trace.index(("beta", "aux")) < quant_index
+    assert trace[quant_index : quant_index + 3] == [("quant", "main"), ("wait_beta", "main"), ("QKV", "main")]
     gate_index = trace.index(("G", "main"))
+    assert trace.count(("G", "main")) == 1
     assert trace.index(("F_a", "main")) < trace.index(("F_b", "main")) < quant_index < gate_index
     if q_group is not None:
+        pack_index = trace.index(("pack", "aux"))
+        assert trace.count(("pack", "aux")) == 1
+        assert ("pack", "main") not in trace
         qkv_exchange_index = trace.index(("QKV_A2A", qkv_exchange_stream))
-        assert gate_index < qkv_exchange_index
+        restore_index = trace.index(("restore_QKV_beta", "aux"))
+        assert pack_index < qkv_exchange_index < restore_index
+        assert restore_index < gate_index
+        assert not any(
+            stream == "main" and name in ("join", "wait_conv", "wait_beta")
+            for name, stream in trace[pack_index:gate_index]
+        )
         if in_profile_run:
             assert trace.index(("AG", "main")) < trace.index(("F_a", "main"))
         else:
@@ -1046,9 +1140,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
                 < trace.index(("AG_wait", "main"))
                 < quant_index
             )
-        if comm_mode == "CCU_SCHED":
-            assert trace.index(("pack_ready", "main")) < gate_index < trace.index(("wait_pack", "aux"))
-            assert trace[qkv_exchange_index + 1] == ("join", "main")
     if g_group is not None:
         gate_exchange_index = trace.index(("G_A2A", "aux"))
         assert gate_index < gate_exchange_index
@@ -1059,13 +1150,26 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         assert ("norm", "main") not in trace
         torch.testing.assert_close(output, torch.zeros_like(hidden))
     else:
-        first_kernel = "verify" if speculative else "recurrent"
-        assert gate_index < trace.index(("conv", "main")) < trace.index((first_kernel, "main"))
+        first_kernel = "verify" if speculative else "prefill" if mode == "prefill" else "recurrent"
+        conv_index = trace.index(("conv", "aux"))
+        assert gate_index < conv_index < trace.index(("wait_conv", "main"))
+        assert trace.index(("wait_conv", "main")) < trace.index((first_kernel, "main"))
+        assert trace.count(("conv", "aux")) == trace.count(("wait_conv", "main"))
+        assert ("conv", "main") not in trace
+        assert trace.index(("wait_kv", "aux")) < conv_index
+        assert ("wait_gate", "aux") not in trace[gate_index:conv_index]
+        if not speculative:
+            assert ("prepare_beta", "aux") in trace
+        assert conv_index < trace.index((first_kernel, "main"))
+        if q_group is not None:
+            assert restore_index < conv_index
         if g_group is not None:
-            assert trace.index(("conv", "main")) < gate_exchange_index < trace.index((first_kernel, "main"))
+            assert conv_index < gate_exchange_index < trace.index((first_kernel, "main"))
             assert trace[-3] == ("join", "main")
-        if mode == "mixed":
+        if mode in ("mixed", "prefill_decode"):
             assert trace.index(("recurrent", "main")) < trace.index(("restore_G", "main"))
+        if has_prefill:
+            assert trace.index(("prefill", "main")) < trace.index(("restore_G", "main"))
         assert trace[-2:] == [("restore_G", "main"), ("norm", "main")]
         torch.testing.assert_close(output, torch.ones_like(hidden))
 
@@ -1129,6 +1233,56 @@ def test_kimi_projection_checks_its_own_head_contract(qkv_size, gate_size, heads
         pytest.raises(ValueError, match=error),
     ):
         AscendKimiK3DeltaAttention(config, vc)
+
+
+@pytest.mark.parametrize("hardware_support", [False, True])
+def test_local_tp_bf16_projections_bind_ascend_weight_processing(monkeypatch, hardware_support):
+    def init(attention, config, vllm_config, prefix):
+        nn.Module.__init__(attention)
+        attention.recoverssm_records = None
+        attention.num_heads = attention.local_num_heads = 4
+        attention.hidden_size = attention.projection_size = attention.local_projection_size = 8
+        attention.head_dim = 2
+        attention.conv_size = 4
+        attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
+        attention.o_norm = SimpleNamespace(eps=1e-5)
+        attention.conv1d = nn.Linear(4, 24, bias=False)
+        attention.conv1d.quant_method = SimpleNamespace(process_weights_after_loading=lambda *args: None)
+
+    group = SimpleNamespace(world_size=2)
+
+    def column(input_size, output_size, **kwargs):
+        width = sum(output_size) if isinstance(output_size, list) else output_size
+        width //= kwargs["tp_group"].world_size if kwargs.get("tp_group") is not None else 1
+        layer = nn.Linear(input_size, width, bias=False, dtype=torch.bfloat16)
+        layer.quant_method = UnquantizedLinearMethod()
+        return layer
+
+    monkeypatch.setattr(projection_module.KimiK3DeltaAttention, "__init__", init)
+    monkeypatch.setattr(projection_module, "HeadParallelColumnLinear", column)
+    monkeypatch.setattr(projection_module, "HeadParallelMergedColumnLinear", column)
+    monkeypatch.setattr(projection_module, "get_qkv_iproj_tp_group", lambda: group)
+    monkeypatch.setattr(projection_module, "get_gproj_tp_group", lambda: group)
+    monkeypatch.setattr(
+        projection_module,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda capability: hardware_support),
+    )
+    config = SimpleNamespace(linear_attn_config={"use_full_rank_gate": True}, rms_norm_eps=1e-6)
+    vllm_config = SimpleNamespace(
+        quant_config=SimpleNamespace(uses_kimi_k3_mixed_kda_projection=lambda prefix: True),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        additional_config={
+            "finegrained_tp_config": {"qkv_iproj_tensor_parallel_size": 2, "gproj_tensor_parallel_size": 2}
+        },
+    )
+    attention = AscendKimiK3DeltaAttention(config, vllm_config)
+    for layer in (attention.b_proj, attention.g_proj):
+        assert isinstance(layer.quant_method, AscendUnquantizedLinearMethod)
+        assert layer.prefer_transposed_nz
+    assert attention.b_proj.output_projection_alignment == 16
+    assert type(attention.f_a_proj.quant_method) is UnquantizedLinearMethod
+    assert type(attention.f_b_proj.quant_method) is UnquantizedLinearMethod
 
 
 def test_kda_forward_preserves_core_override():
