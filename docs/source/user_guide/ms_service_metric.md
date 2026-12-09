@@ -28,7 +28,7 @@ The output can be scraped by Prometheus and visualized in Grafana. Use `ms-servi
 
 ## Metric Level
 
-Ascend-owned handlers record a `MetricSpec` only when its `level` is less than or equal to the active level. Hooks stay installed for the life of the process. The next sample in that process uses the new level.
+Ascend-owned handlers record a `MetricSpec` only when its `level` is less than or equal to the active level. Hooks stay installed for the life of the process, so when the level changes, the next sample in that process uses the new level.
 
 | Value | Name | Recorded metrics |
 | --- | --- | --- |
