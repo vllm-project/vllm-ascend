@@ -250,6 +250,7 @@ jobs:
           IS_PRESMOKE_IMAGE="false"
           PUBLISH="false"
           OS_FILTER="all"
+          OS_FILTER_SET=0
           NEXT_IS_OS=0
           MODULE=""
           NEXT_IS_MODULE=0
@@ -302,6 +303,7 @@ jobs:
               PENDING_OPTION=""
             elif [ "$NEXT_IS_OS" = "1" ]; then
               OS_FILTER="$WORD"
+              OS_FILTER_SET=1
               NEXT_IS_OS=0
               PENDING_OPTION=""
             elif [ "$PENDING_OPTION" = "--profile-start-after" ]; then
@@ -437,7 +439,7 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "$OS_FILTER" != "all" ] && [ "$COMMAND" != "presmoke" ]; then
+          if [ "$OS_FILTER_SET" = "1" ] && [ "$COMMAND" != "presmoke" ]; then
             echo "ERROR: --os is supported only by the /presmoke command"
             exit 1
           fi
@@ -450,11 +452,12 @@ jobs:
             exit 1
           fi
           # The openEuler OS mark occupies the same tag position as --module, so
-          # allowing it here would publish an image whose tag collides with the
-          # openEuler variant (nightly-ci-<branch>-<target>-openeuler) and
-          # silently overwrite it.
-          if [ "$MODULE" = "openeuler" ]; then
-            echo "ERROR: --module 'openeuler' is reserved for the openEuler image variant"
+          # 'openeuler' and any 'openeuler-*' name would publish an image whose
+          # tag collides with an openEuler variant (e.g. ubuntu + module
+          # 'openeuler-cann' and openeuler + module 'cann' both produce
+          # nightly-ci-<branch>-<target>-openeuler-cann) and silently overwrite it.
+          if [ "$MODULE" = "openeuler" ] || [[ "$MODULE" == openeuler-* ]]; then
+            echo "ERROR: --module names 'openeuler' and 'openeuler-*' are reserved for the openEuler image variant"
             exit 1
           fi
 
