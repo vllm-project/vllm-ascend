@@ -203,7 +203,7 @@ if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950"))
 endif()
 
 if(TARGET vllm_ascend_kernels AND RUN_MODE STREQUAL "npu")
-    target_sources(vllm_ascend_kernels PRIVATE csrc/kernels/host/soc_guard.cpp)
+    target_sources(vllm_ascend_kernels PRIVATE csrc/kernels/compat/soc_guard.cpp)
     target_include_directories(vllm_ascend_kernels PRIVATE ${ASCEND_HOME_PATH}/include)
     target_link_options(vllm_ascend_kernels PRIVATE "LINKER:--wrap=aclrtGetSocName")
     set_property(SOURCE csrc/camem_allocator.cpp APPEND PROPERTY
