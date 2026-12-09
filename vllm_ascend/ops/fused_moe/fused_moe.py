@@ -277,8 +277,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if shared_experts_input is None and not raw_latent_input:
             hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
 
-        self._sync_router_routed_scaling_factor(self._megamoe_shared_expert_fused)
-
         if raw_latent_input:
             # Keep the projection and its stream events inside the same opaque
             # graph operation. The fake returns a routed tensor of latent width.
@@ -721,6 +719,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
+        # Runs inside the ``moe_forward`` / ``ascend_moe_forward_shared_sp``
+        # custom op, i.e. at runtime outside the compiled graph. Hand the scale
+        # to the router here instead of in ``forward``: a write in ``forward``
+        # is a Dynamo side effect applied after the graph runs, while the
+        # router reads the value inside the op, so the first call after a
+        # state change would still route with the previous step's factor.
+        self._sync_router_routed_scaling_factor(self._megamoe_shared_expert_fused)
         with self._sequence_parallel_context(), super_kernel_scope(None, enabled=multistream_overlap):
             latent_width = None
             if shared_experts_input is None and self._use_latent_moe_overlap():

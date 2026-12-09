@@ -687,6 +687,51 @@ def test_router_scale_sync_defaults_to_comm_fold_without_init():
     assert runner.routed_experts.ascend_megamoe_fold_scale == 2.5
 
 
+def test_forward_impl_hands_scale_to_router_before_routing(monkeypatch):
+    """The scale hand-off must land before routing on the very same step.
+
+    ``forward`` is traced by Dynamo, so a write there is applied only after
+    the compiled graph has run, while the router reads the value inside the
+    ``moe_forward`` custom op at runtime. The hand-off therefore lives in
+    ``_forward_impl``: the first routing call after a fused-state flip must
+    already see the new factor instead of the previous step's value.
+    """
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.gate = None
+    runner.routed_scaling_factor = 2.5
+    runner._router_routed_scaling_factor = 1.0
+    runner.router = SimpleNamespace(routed_scaling_factor=1.0)
+    runner.routed_experts = SimpleNamespace()
+    runner.ascend_shared_experts = None
+    runner._sequence_parallel_context = MagicMock(return_value=nullcontext())
+
+    seen_at_routing = []
+
+    def forward_impl(**kwargs):
+        seen_at_routing.append(runner.router.routed_scaling_factor)
+        return torch.empty(2, 4)
+
+    runner.routed_experts.forward_impl = MagicMock(side_effect=forward_impl)
+
+    fused_states = iter([True, False])
+    monkeypatch.setattr(
+        AscendMoERunner,
+        "_megamoe_shared_expert_fused",
+        property(lambda _: next(fused_states)),
+    )
+
+    hidden_states = torch.randn(2, 4)
+    router_logits = torch.randn(2, 3)
+    runner._forward_impl(hidden_states, router_logits, shared_experts_input=None)
+    runner._forward_impl(hidden_states, router_logits, shared_experts_input=None)
+
+    # Fused step: base * runner applied by the gating kernel. First unfused
+    # step after the flip: restored in the same call, so the output-side
+    # scaling applies the factor exactly once (no 2.5 * 2.5).
+    assert seen_at_routing == [2.5, 1.0]
+
+
 def test_gating_kernel_applies_routed_scaling_factor():
     torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
