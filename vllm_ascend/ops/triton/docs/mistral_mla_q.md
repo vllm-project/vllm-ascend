@@ -29,7 +29,7 @@
 
 ## Constraints
 
-- All inputs reside on the same NPU. `1 <= tokens <= 8` and `1 <= heads <= 64`.
+- All inputs reside on the same NPU. `1 <= tokens <= 16` and `1 <= heads <= 64`.
   The TP8 deployment uses eight local query heads.
 - This operator handles the 64-content/64-RoPE layout. NoPE layers use the
   ordinary attention path and are not rotated.
@@ -60,8 +60,8 @@
 
 ## Test Cases
 
-The retained original test compares both outputs exactly against RoPE followed
-by upstream SSMax, including the unsupported nine-token fallback. Additional
+The test compares both outputs exactly against RoPE followed by upstream SSMax
+at supported decode sizes through 16 tokens. It checks fallback at 17 tokens. Additional
 cases cover local head counts 8/16/32/64 and the one-head boundary, BF16/FP32
 scaling inputs, padded table row strides, input immutability and invalid inputs.
 These arithmetic cases apply both BF16 criteria: at least 99% of elements within
