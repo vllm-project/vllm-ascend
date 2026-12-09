@@ -71,6 +71,15 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
+try:
+    from flashinfer.attention.indexer_prolog import indexer_prolog
+    from flashinfer.npu import graph_requirements
+    from flashinfer.runtime import DispatchError, GraphCapability
+except ModuleNotFoundError as exc:
+    if exc.name not in ("flashinfer", "flashinfer.attention", "flashinfer.attention.indexer_prolog"):
+        raise
+    indexer_prolog = None
+
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
@@ -97,6 +106,7 @@ def _indexer_qk_stream() -> torch.npu.Stream:
 # tuple (the scale slot exists only when LI C8 is enabled).
 INDEXER_K_CACHE_SLOT = 0
 INDEXER_SCALE_CACHE_SLOT = 1
+_PROLOG_CACHE_PAGES = 4096
 
 
 @dataclass(frozen=True)
@@ -530,6 +540,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
+        self.register_buffer("_prolog_wk", None, persistent=False)
+        self.register_buffer("_prolog_wq", None, persistent=False)
+        self._prolog_capture_safe = False
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -597,6 +610,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.k_hadamard is None:
             hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.bfloat16, device="npu")
             self.k_hadamard = hadamard / (128**0.5)
+        self._prepare_indexer_prolog()
         if (
             type(self) is AscendSFAIndexerBackend
             and self._is_kimi_k31
@@ -625,6 +639,83 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 and self.c8_k_scale_cache_dtype == torch.float16
             ):
                 self._fused_k_cache = indexer_quant_cache_int8
+
+    @torch.no_grad()
+    def _prepare_indexer_prolog(self) -> None:
+        self._prolog_wk = self._prolog_wq = None
+        self._prolog_capture_safe = False
+        if not (
+            indexer_prolog is not None
+            and type(self) is AscendSFAIndexerBackend
+            and self._is_kimi_k31
+            and get_current_vllm_config().lora_config is None
+            and not self.use_pcp
+            and self._parallel_config.decode_context_parallel_size == 1
+            and self.enable_sparse_li_c8
+            and self.c8_k_cache_dtype == torch.float8_e4m3fn
+            and not self.qk_rope_head_dim
+        ):
+            return
+        wk = self.wk_weights_proj.weight
+        wq = self.wq_b.weight
+        wq_scale = getattr(self.wq_b, "weight_scale", None)
+        if (
+            self.wk_weights_proj.bias is not None
+            or self.wq_b.bias is not None
+            or wq_scale is None
+            or self.k_norm.bias is None
+            or getattr(self.k_norm, "eps", None) != 1e-6
+        ):
+            return
+        self._prolog_wk = torch_npu.npu_format_cast(wk, 2).contiguous()
+        # The prologue reads WQ_B in NK order.
+        self._prolog_wq = as_byte_view(torch_npu.npu_format_cast(wq, 2)).t().contiguous()
+        capability, _ = graph_requirements("catlass_dsl/attention/indexer_prolog/Ascend950")
+        self._prolog_capture_safe = capability is GraphCapability.CAPTURE_SAFE
+
+    def _run_indexer_prolog(self, hidden_states, q_c, k_hidden_states, metadata, compute_topk):
+        tokens = hidden_states.size(0)
+        if (
+            self._prolog_wq is None
+            or not compute_topk
+            or hidden_states is not k_hidden_states
+            or not isinstance(q_c, tuple)
+            or metadata.num_decode_tokens != tokens
+            or metadata.kv_gather_block_ids is not None
+        ):
+            return None
+        k_cache, scales = self.k_cache.kv_cache
+        if (
+            not (k_cache.is_contiguous() and scales.is_contiguous())
+            or torch.compiler.is_compiling()
+            or (torch.npu.is_current_stream_capturing() and not self._prolog_capture_safe)
+        ):
+            return None
+        if not self._prolog_capture_safe:
+            # The eager-only wheel uses a fixed cache window.
+            k_cache, scales = k_cache[:_PROLOG_CACHE_PAGES], scales[:_PROLOG_CACHE_PAGES]
+        q, q_scale = q_c
+        q_scale = as_byte_view(q_scale)
+        if q_scale.ndim == 2:
+            q_scale = q_scale.unflatten(-1, (-1, 2))
+        try:
+            query, query_scale, _, weights = indexer_prolog(
+                hidden_states,
+                self._prolog_wk,
+                as_byte_view(q),
+                q_scale,
+                self._prolog_wq,
+                as_byte_view(self.wq_b.weight_scale),
+                self.k_norm.weight.detach(),
+                self.k_norm.bias.detach(),
+                self.q_hadamard,
+                as_byte_view(k_cache),
+                scales,
+                metadata.slot_mapping.flatten().to(torch.int32),
+            )
+        except (ValueError, DispatchError):
+            return None
+        return (query.view(torch.float8_e4m3fn), query_scale, (tokens, self.n_head, self.head_dim)), weights
 
     def register_k_cache_warmup(self) -> None:
         """Register the INT8 epilogue after the worker binds the real cache."""
@@ -1118,42 +1209,48 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         inputs."""
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
-        q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
-        q_result = None
-        if q_stream is not None:
-            q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
-                hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
-            )
-        elif fuse_cache:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, quantize=False)
-        elif fuse_store:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, defer_scale_cast=True)
+        fused_prolog = self._run_indexer_prolog(hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk)
+        if fused_prolog is not None:
+            q_result, indexer_weights = fused_prolog
         else:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
-        k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
-        if fuse_cache:
-            int8_cache = self.c8_k_cache_dtype == torch.int8
-            slots = slot_mapping.view(-1)
-            assert self._fused_k_cache is not None
-            self._fused_k_cache(
-                self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
-                k_li,
-                slots if int8_cache else slots.to(torch.int32),
-                quant_mode="int8" if int8_cache else "fp8",
-                round_scale=False,  # Match npu_dynamic_quant's per-token FP32 scale.
+            q_stream, fuse_cache, fuse_store = self._select_execution_paths(
+                k_hidden_states, indexer_metadata, compute_topk
             )
-        elif fuse_store:
-            assert k_li_scale is not None
-            store_indexer_key_scale(
-                k_li,
-                k_li_scale,
-                slot_mapping,
-                self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
-            )
-        else:
-            self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
+            q_result = None
+            if q_stream is not None:
+                q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
+                    hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
+                )
+            elif fuse_cache:
+                k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, quantize=False)
+            elif fuse_store:
+                k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, defer_scale_cast=True)
+            else:
+                k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
+            k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+            if fuse_cache:
+                int8_cache = self.c8_k_cache_dtype == torch.int8
+                slots = slot_mapping.view(-1)
+                assert self._fused_k_cache is not None
+                self._fused_k_cache(
+                    self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
+                    self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                    k_li,
+                    slots if int8_cache else slots.to(torch.int32),
+                    quant_mode="int8" if int8_cache else "fp8",
+                    round_scale=False,  # Match npu_dynamic_quant's per-token FP32 scale.
+                )
+            elif fuse_store:
+                assert k_li_scale is not None
+                store_indexer_key_scale(
+                    k_li,
+                    k_li_scale,
+                    slot_mapping,
+                    self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
+                    self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                )
+            else:
+                self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
         if not compute_topk:
             return None
 
@@ -1931,8 +2028,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             )
 
         num_decode_tokens = 0
-        if is_pcp_sharded or self.use_dcp:
-            # PCP's gather and native DCP's fused store need the decode boundary.
+        hf_config = self.vllm_config.model_config.hf_config
+        use_indexer_prolog = (
+            indexer_prolog is not None
+            and (getattr(hf_config, "model_type", None) == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False))
+            and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+        )
+        if is_pcp_sharded or self.use_dcp or use_indexer_prolog:
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,

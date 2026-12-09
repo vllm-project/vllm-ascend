@@ -1147,3 +1147,21 @@ def test_kda_forward_preserves_core_override():
     torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
     torch.testing.assert_close(owner_gate, gate[:2])
     assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output
+
+
+@pytest.mark.parametrize(
+    ("installed", "contiguous", "capturing", "capture_safe", "expected"),
+    [
+        (True, True, False, False, True),
+        (True, True, True, False, False),
+        (True, True, True, True, True),
+        (True, False, True, True, False),
+        (False, True, False, False, False),
+    ],
+)
+def test_fused_conv_checks_state_and_capture(monkeypatch, installed, contiguous, capturing, capture_safe, expected):
+    monkeypatch.setattr(projection_module, "causal_conv1d_update_fused", MagicMock() if installed else None)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing, raising=False)
+    state = SimpleNamespace(device=SimpleNamespace(type="npu"), is_contiguous=lambda: contiguous)
+    layer = SimpleNamespace(kv_cache=(state,), _conv1d_capture_safe=capture_safe)
+    assert projection_module._can_fuse_conv1d(layer) is expected

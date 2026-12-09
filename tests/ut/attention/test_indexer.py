@@ -917,3 +917,49 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+def test_flashinfer_indexer_reuses_fused_query_and_cache_write():
+    hidden = torch.zeros(2, 7168, dtype=torch.bfloat16)
+    query = torch.zeros(64, 128, dtype=torch.float8_e4m3fn)
+    scale = torch.ones(64)
+    weights = torch.ones(2, 32, dtype=torch.bfloat16)
+    topk = torch.zeros(2, 1, dtype=torch.int32)
+    selector = Mock(return_value=topk)
+    metadata = SimpleNamespace(
+        cos=None,
+        sin=None,
+        num_actual_tokens=2,
+        kv_gather_block_ids=None,
+        actual_seq_lengths_query=torch.tensor([2]),
+        actual_seq_lengths_key=torch.tensor([2]),
+        topk_selector=selector,
+    )
+    backend = SimpleNamespace(
+        _run_indexer_prolog=Mock(return_value=((query, scale, (2, 32, 128)), weights)),
+        _select_execution_paths=Mock(),
+        _forward_q=Mock(),
+        write_cache=Mock(),
+        k_cache=SimpleNamespace(kv_cache=()),
+        wk_weights_proj=Mock(),
+        wq_b=Mock(),
+    )
+
+    assert AscendSFAIndexerBackend.forward(backend, hidden, hidden, hidden, metadata) is topk
+    backend._select_execution_paths.assert_not_called()
+    backend._forward_q.assert_not_called()
+    backend.write_cache.assert_not_called()
+    selector.assert_called_once_with(query, weights, backend, metadata, scale)
+
+
+def test_indexer_prolog_leaves_strided_cache_on_existing_path(monkeypatch):
+    hidden = torch.empty(2, 7168, dtype=torch.bfloat16)
+    k_cache = torch.empty(2, 128, 1, 129, dtype=torch.uint8)[..., :128]
+    k_scale = torch.empty(2, 128, 1, 1)
+    prolog = Mock()
+    backend = SimpleNamespace(_prolog_wq=object(), k_cache=SimpleNamespace(kv_cache=(k_cache, k_scale)))
+    metadata = SimpleNamespace(num_decode_tokens=2, kv_gather_block_ids=None)
+    monkeypatch.setattr(indexer_module, "indexer_prolog", prolog)
+
+    assert AscendSFAIndexerBackend._run_indexer_prolog(backend, hidden, (None, None), hidden, metadata, True) is None
+    prolog.assert_not_called()
