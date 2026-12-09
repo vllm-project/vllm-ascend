@@ -14,6 +14,7 @@ from vllm.config import CUDAGraphMode
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
+from vllm_ascend.patch.worker import patch_v2_static_kernel
 
 
 @pytest.fixture
@@ -513,6 +514,11 @@ def test_pcp_global_history_feeds_local_padded_lookup_buffers(runtime, monkeypat
 def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypatch, failure, mode):
     calls, context, aux, _ = runtime
     context.cudagraph_runtime_mode = mode
+    monkeypatch.setattr(
+        patch_v2_static_kernel,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False)),
+    )
     monkeypatch.setattr(breakable_cudagraph, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(breakable_cudagraph, "get_forward_context", lambda: context)
     monkeypatch.setattr(
