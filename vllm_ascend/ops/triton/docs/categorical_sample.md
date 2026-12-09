@@ -1,14 +1,14 @@
-# categorical\_sample
+# categorical_sample
 
 ## Description
 
 - **Function**: Samples one token per input row from the categorical distribution represented by `logits`. It is used as the Ascend NPU replacement for vLLM `gumbel_sample`: `temperature == 0` performs greedy argmax; non-zero temperature performs random categorical sampling. The implementation keeps the existing sampling interface, including optional raw-logit caching for speculative decoding.
 - **Formula**:
-  - Let the effective logit for token `i` be `x_i = logits_i / temperature` when `apply_temperature=True` and `temperature != 0`, otherwise `x_i = logits_i`.
-  - Greedy mode (`temperature == 0`): `sample = argmax_i x_i`.
-  - Random mode (`temperature != 0`): `P(sample=i) = exp(x_i) / sum_j exp(x_j)`.
-  - For numerical stability, each coarse block `b` uses `m_b = max_{i in b} x_i` and `S_b = sum_{i in b} exp(x_i - m_b)`. With `M = max_b m_b`, the global block mass is `W_b = S_b * exp(m_b - M)`.
-  - A stateless uniform draw keyed by the request seed and position defines `threshold = u * sum_b W_b`. Draft sampling also uses the cache column as the speculative step when provided, so a position revisited at a different step receives a fresh draw. The same threshold is propagated through coarse-block, fine-block, and token-level cumulative masses.
+    - Let the effective logit for token `i` be `x_i = logits_i / temperature` when `apply_temperature=True` and `temperature != 0`, otherwise `x_i = logits_i`.
+    - Greedy mode (`temperature == 0`): `sample = argmax_i x_i`.
+    - Random mode (`temperature != 0`): `P(sample=i) = exp(x_i) / sum_j exp(x_j)`.
+    - For numerical stability, each coarse block `b` uses `m_b = max_{i in b} x_i` and `S_b = sum_{i in b} exp(x_i - m_b)`. With `M = max_b m_b`, the global block mass is `W_b = S_b * exp(m_b - M)`.
+    - A stateless uniform draw keyed by the request seed and position defines `threshold = u * sum_b W_b`. Draft sampling also uses the cache column as the speculative step when provided, so a position revisited at a different step receives a fresh draw. The same threshold is propagated through coarse-block, fine-block, and token-level cumulative masses.
 - **Algorithm flow** (processed row by row, independently):
   1. Split each vocabulary row into 8192-element coarse blocks. Flatten `(token, coarse_block)` tasks and distribute them across at most the available Vector Cores.
   2. `_categorical_prepare_mass_kernel` loads each coarse block, optionally stores raw pre-temperature logits into `logits_cache`, applies temperature when requested, computes the block max/argmax, and computes probability masses. Each 8192-element block is further reduced into eight 1024-element fine-block masses.
@@ -56,11 +56,11 @@
 
 - **Origin**: Replaces the `gumbel_sample` path from `vllm/v1/worker/gpu/sample/gumbel.py` for Ascend NPU. Gumbel-Max and direct categorical sampling represent the same categorical distribution for non-zero temperature.
 - **Differences**:
-  - NPU adaptation for performance: replaces per-vocabulary Gumbel RNG and two logarithms with one stateless uniform draw per sampled row plus hierarchical probability-mass selection. The prepare stage uses 8192-element coarse blocks and stores eight 1024-element fine-block masses so the final sampling stage reloads only one 1024-element block.
-  - NPU adaptation for performance: flattens `(token, coarse_block)` work and limits launches to the available Vector Core count; the sampling stage similarly distributes token rows over the available Vector Cores.
-  - Modified for vllm-ascend logic: preserves the existing sampling call contract, including per-request temperature/seed, request-index mapping, optional pre-temperature `logits_cache`, scalar or per-token cache columns, and greedy rows mixed with random rows.
-  - Random sampling is distribution-equivalent to Gumbel-Max but does not consume random numbers in the same way. Therefore the same `seed`/`pos` is deterministic within `categorical_sample`, but is not required to return the exact same token sequence as the previous Gumbel implementation.
-  - FP64/fixed-point sampling is not added by this operator; `use_fp64=True` remains unsupported on NPU.
+    - NPU adaptation for performance: replaces per-vocabulary Gumbel RNG and two logarithms with one stateless uniform draw per sampled row plus hierarchical probability-mass selection. The prepare stage uses 8192-element coarse blocks and stores eight 1024-element fine-block masses so the final sampling stage reloads only one 1024-element block.
+    - NPU adaptation for performance: flattens `(token, coarse_block)` work and limits launches to the available Vector Core count; the sampling stage similarly distributes token rows over the available Vector Cores.
+    - Modified for vllm-ascend logic: preserves the existing sampling call contract, including per-request temperature/seed, request-index mapping, optional pre-temperature `logits_cache`, scalar or per-token cache columns, and greedy rows mixed with random rows.
+    - Random sampling is distribution-equivalent to Gumbel-Max but does not consume random numbers in the same way. Therefore the same `seed`/`pos` is deterministic within `categorical_sample`, but is not required to return the exact same token sequence as the previous Gumbel implementation.
+    - FP64/fixed-point sampling is not added by this operator; `use_fp64=True` remains unsupported on NPU.
 
 ## Test Cases
 
