@@ -244,6 +244,9 @@ class TokenRepeatDetector(ConfigBackedDetector):
     def on_disabled(self) -> None:
         with self._lock:
             self._epoch += 1
+            with RequestGuardStore.get().read_states() as live:
+                for owner in live.values():
+                    owner.output_waves = None
             self._consumed_len.clear()
             self._alerted.clear()
             self._states.clear()
@@ -281,10 +284,14 @@ class TokenRepeatDetector(ConfigBackedDetector):
     def _incident(self, rid, idx, fired_at, reason, rule="", finish=False):
         self._alerted.add(rid)
         fired_at += self._start_offset.get(rid, 0)
+        with RequestGuardStore.get().read_states() as live:
+            owner = live.get(rid)
+            wave = owner.wave_at_token(fired_at) if owner is not None and self._owners[rid]() is owner else None
         return Incident(
             incident_type=self.incident_type,
             req_id=rid,
             req_idx=idx,
+            wave=wave,
             is_ill=True,
             ill_type=ILL_TYPE_REPEAT,
             detail={
@@ -344,6 +351,13 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 cursor = self._consumed_len.get(rid, 0)
                 previous = self._owners.get(rid)
                 reset = cursor > total or (previous is not None and previous() is not owner)
+                if not reset and owner.output_waves:
+                    if rid in self._failed or rid in self._alerted:
+                        owner.output_waves = None
+                    else:
+                        # Keep the consumed endpoint: finish may still flag its partial block.
+                        while owner.output_waves and owner.output_waves[0][1] < cursor:
+                            owner.output_waves.popleft()
                 if not reset and previous is not None and (cursor == total or rid in self._failed):
                     continue
                 skip = bool(skip_req_ids and rid in skip_req_ids) or (not reset and rid in self._alerted)

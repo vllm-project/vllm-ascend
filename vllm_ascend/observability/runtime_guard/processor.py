@@ -702,6 +702,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             logits_alerts, snap = self.detectors.after_sample_hot_path(
                 sampled_token_ids,
                 req_ids=req_ids,
+                wave_by_req=wave_by_req,
             )
             log_sampling_meta_debug(self.runner, req_ids)
             for alert in logits_alerts:
@@ -717,7 +718,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 # Store-only token_repeat fold needs a job only when this step
                 # produced at least one non-empty row (append already ran).
                 if snap.has_nonempty_sampled:
-                    self._enqueue_after_sample_cpu(snap, wave_by_req)
+                    self._enqueue_after_sample_cpu(snap)
 
         # Keep final output append and CPU pinning atomic against terminal reap.
         with self._reap_lock:
@@ -727,7 +728,6 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
     def _enqueue_after_sample_cpu(
         self,
         snap: Any,
-        wave_by_req: dict[str, int],
     ) -> None:
         """Submit CPU after-sample detect; never run inline on get_output."""
         req_ids_job = [rid for rid in snap.req_ids if rid]
@@ -757,7 +757,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                         self._handle_alert(
                             alert,
                             detector=detector,
-                            arm_wave=wave_by_req.get(alert.req_id),
+                            arm_wave=alert.wave,
                         )
             except Exception:
                 logger.exception("[runtime_guard] after-sample CPU detect failed")

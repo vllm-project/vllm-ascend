@@ -198,6 +198,8 @@ class DetectorManager:
         self,
         sampled_token_ids: Any,
         req_ids: list[str] | None = None,
+        *,
+        wave_by_req: dict[str, int] | None = None,
     ) -> tuple[list[Incident], AfterSampleCpuSnapshot | None]:
         """Append IO; drain logits_finite incidents; build CPU-detect gate snapshot.
 
@@ -220,9 +222,9 @@ class DetectorManager:
         if need_io and io_owner:
             io = RequestIoSnapshotManager.get()
             if repeat_enabled:
-                owners = io.append_single_token_batch(resolved_ids, sampled_token_ids)
+                owners = io.append_single_token_batch(resolved_ids, sampled_token_ids, wave_by_req=wave_by_req)
             if owners is None:
-                io.append_batch(resolved_ids, sampled_token_ids)
+                io.append_batch(resolved_ids, sampled_token_ids, wave_by_req=wave_by_req if repeat_enabled else None)
 
         alerts: list[Incident] = []
         alerts.extend(self._logits_finite_det.check_deferred(skip_req_ids=skip))
@@ -235,7 +237,9 @@ class DetectorManager:
         snap = AfterSampleCpuSnapshot(
             req_ids=list(resolved_ids),
             detector_epoch=self._token_repeat_det.epoch,
-            request_states={rid: ref(state) for rid, state in owners.items()} if owners is not None else {
+            request_states={rid: ref(state) for rid, state in owners.items()}
+            if owners is not None
+            else {
                 rid: ref(state) if (state := RequestGuardStore.get().get_state(rid)) is not None else None
                 for rid in resolved_ids
             },

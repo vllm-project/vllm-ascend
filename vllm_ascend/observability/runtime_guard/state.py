@@ -333,6 +333,28 @@ class RequestGuardState:
     # In-flight KV dump arms (queued → drain/drop). Reap waits so finished
     # requests can still complete an already-armed dump_kv (+1 wave).
     dump_jobs: int = 0
+    # Stamped output ranges (zero-based start, exclusive end, sampling wave).
+    # Store._lock protects these alongside output_token_ids.
+    output_waves: deque[tuple[int, int, int]] | None = None
+
+    def record_output_wave(self, count: int, wave: int | None) -> None:
+        end = len(self.output_token_ids)
+        start = end - count
+        if self.output_waves and start < self.output_waves[-1][1]:
+            self.output_waves = None  # Output cache was reset.
+        if wave is None or self.detection_stopped:
+            return
+        if self.output_waves is None:
+            self.output_waves = deque()
+        self.output_waves.append((start, end, wave))
+
+    def wave_at_token(self, position: int) -> int | None:
+        # Native fired_at is one-based, including for a terminal partial block.
+        if self.output_waves:
+            for start, end, wave in self.output_waves:
+                if position <= end:
+                    return wave if start < position else None
+        return None
 
 
 class RequestGuardStore:
@@ -622,7 +644,9 @@ class RequestGuardStore:
 
     # ---- IO helpers -------------------------------------------------------
 
-    def append_output_ids(self, req_id: str, token_ids: list[int], *, expected_state=None) -> None:
+    def append_output_ids(
+        self, req_id: str, token_ids: list[int], *, expected_state=None, wave: int | None = None
+    ) -> None:
         if not req_id or not token_ids:
             return
         rid = str(req_id)
@@ -641,15 +665,21 @@ class RequestGuardStore:
                     self._reaped_set.discard(rid)
                 self._by_req[rid] = state
             state.output_token_ids.extend(token_ids)
+            if wave is not None or state.output_waves:
+                state.record_output_wave(len(token_ids), wave)
 
-    def append_single_token_batch(self, rows: list[tuple[str, int]]) -> dict[str, RequestGuardState] | None:
+    def append_single_token_batch(
+        self, rows: list[tuple[str, int]], *, wave_by_req: dict[str, int] | None = None
+    ) -> dict[str, RequestGuardState] | None:
         """Append to existing rows as one operation, or defer the entire batch."""
         with self._lock:
             owners = {rid: self._by_req[rid] for rid, _ in rows if rid in self._by_req}
             if any(rid not in owners for rid, _ in rows):
                 return None
             for rid, token in rows:
-                owners[rid].output_token_ids.append(token)
+                owner = owners[rid]
+                owner.output_token_ids.append(token)
+                owner.record_output_wave(1, wave_by_req.get(rid) if wave_by_req else None)
             return owners
 
     def new_output_ids_since(self, req_id: str, consumed: int) -> tuple[int, list[int]]:
@@ -723,3 +753,4 @@ class RequestGuardStore:
             if state is None:
                 return
             state.detection_stopped = True
+            state.output_waves = None

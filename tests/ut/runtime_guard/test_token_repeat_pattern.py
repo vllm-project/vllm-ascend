@@ -29,7 +29,7 @@ from vllm_ascend.observability.runtime_guard.detector.base import DetectorRegist
 from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot, DetectorManager
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
-from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
+from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore, WaveTracker
 
 if TYPE_CHECKING:
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
@@ -131,6 +131,20 @@ class _PatternFixture(unittest.TestCase):
 
 
 class ProductionPatternTests(_PatternFixture):
+    def test_wave_ranges_keep_the_pending_tail_and_clear_on_disable(self):
+        store = RequestGuardStore.get()
+        for wave in range(32):
+            _, snap = self.manager.after_sample_hot_path([[1]], ["r"], wave_by_req={"r": wave})
+            assert snap is not None
+            self.manager.run_after_sample_cpu(snap)
+        owner = store.get_state("r")
+        assert owner is not None and owner.output_waves is not None
+        self.assertLessEqual(len(owner.output_waves), 2)
+        self.assertEqual(owner.wave_at_token(32), 31)
+        self.assertIsNone(owner.wave_at_token(33))
+        self.det.on_disabled()
+        self.assertIsNone(owner.output_waves)
+
     def test_old_row_keeps_other_snapshot_indices(self):
         snap = self.snapshot(["old", "live", "clean"], [[4], [9], [2]])
         store = RequestGuardStore.get()
@@ -267,7 +281,7 @@ class ProductionPatternTests(_PatternFixture):
         try:
             self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5))))
             self.assertTrue(entered.wait(2))
-            processor._enqueue_after_sample_cpu(snap, {})
+            processor._enqueue_after_sample_cpu(snap)
             self.assertEqual(owner.cpu_jobs, 1)
             store.mark_finished(["tail"], wave=0)
             with patch.object(processor, "_reap_discarded", side_effect=discarded) as callback:
@@ -295,7 +309,7 @@ class ProductionPatternTests(_PatternFixture):
         owner = store.get_state("live")
         assert owner is not None
         with self.assertRaisesRegex(RuntimeError, "worker unavailable"):
-            processor._enqueue_after_sample_cpu(snap, {})
+            processor._enqueue_after_sample_cpu(snap)
         self.assertEqual(owner.cpu_jobs, 1)
 
     def test_start_retry_preserves_monitored_suffix(self):
@@ -444,7 +458,7 @@ class ProductionPatternTests(_PatternFixture):
                     self.assertTrue(queue.submit(block_worker, heavy=True))
                     self.assertTrue(entered.wait(2))
                     snap = self.snapshot(["queued"], [[1, 2]])
-                    processor._enqueue_after_sample_cpu(snap, {})
+                    processor._enqueue_after_sample_cpu(snap)
                     state = store.get_state("queued")
                     assert state is not None
                     self.assertEqual(state.cpu_jobs, 1)
@@ -572,7 +586,7 @@ class ProductionPatternTests(_PatternFixture):
                     patch.object(processor, "_handle_alert") as handle,
                     patch.object(processor, "_reap_finished_requests"),
                 ):
-                    processor._enqueue_after_sample_cpu(snap, {})
+                    processor._enqueue_after_sample_cpu(snap)
                     job = processor.action_executor.action_queue.submit.call_args.args[0]
                     job()
                     self.assertEqual(handle.call_count, int(change == "healthy"))
@@ -938,6 +952,66 @@ class NativePatternTests(_PatternFixture):
                 expected = [] if length < 96 else [(min(length, 128), "exact_x3", "vllm[32,2000]x3", length < 128)]
                 self.assertEqual(actual, expected, (length, width))
 
+    def test_queued_alert_uses_the_wave_containing_fired_at(self):
+        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
+
+        self.det._backend = self.native(self.tables)
+        processor = self.processor()
+        tracker = processor.wave_tracker = WaveTracker()
+        queue = processor.action_executor.action_queue = ActionQueue(maxsize=1)
+        entered, release = Event(), Event()
+        ids = ["late", "early"]
+        tokens = list(range(32)) * 4
+        self.assertEqual(self.sampled(ids, [tokens[:126], tokens[:127]]), [])
+        try:
+            self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5))))
+            self.assertTrue(entered.wait(2))
+            for _ in range(10):
+                tracker.advance()
+            tracker.record_sample_waves(ids)
+            processor.check_after_sample([[30], [31]], ids)
+            tracker.advance()
+            tracker.record_sample_waves(ids)
+            # The queue is full. The earlier job will consume both waves.
+            processor.check_after_sample([[31, -1, 0], [0, 1]], ids)
+            release.set()
+            queue._queue.join()
+            self.assertEqual(
+                [
+                    (call.args[0].req_id, call.args[0].detail["fired_at"], call.kwargs["arm_wave"])
+                    for call in processor._handle_alert.call_args_list
+                ],
+                [("late", 128, 11), ("early", 128, 10)],
+            )
+        finally:
+            release.set()
+            queue.stop()
+
+    def test_reap_uses_last_token_wave_after_id_reuse_and_dropped_jobs(self):
+        self.det._backend = self.native(self.tables)
+        processor = self.processor()
+        tracker = processor.wave_tracker = WaveTracker()
+        processor.action_executor.action_queue.submit.return_value = False
+        store = RequestGuardStore.get()
+        ids = ["reused"]
+        tokens = list(range(32)) * 3
+        tracker.advance()
+        tracker.record_sample_waves(ids)
+        processor.check_after_sample([tokens], ids)
+        store.clear("reused", detectors=self.manager)
+        tracker.advance()
+        tracker.record_sample_waves(ids)
+        processor.check_after_sample([tokens], ids)
+        tracker.advance()
+        tracker.record_sample_waves(ids)
+        processor.check_after_sample([[]], ids)
+        store.mark_finished(ids, wave=tracker.current_wave())
+        processor._run_reap_locked()
+        processor._handle_alert.assert_called_once()
+        alert = processor._handle_alert.call_args.args[0]
+        self.assertEqual((alert.detail["fired_at"], alert.detail["finish_only"], alert.wave), (96, True, 2))
+        self.assertIsNone(store.get_state("reused"))
+
     def test_reaper_recovers_first_native_tail_alert(self):
         detector = self.native(self.tables)
         for committed in (False, True):
@@ -953,7 +1027,9 @@ class NativePatternTests(_PatternFixture):
                 return detector.finish(state)
 
             backend.finish.side_effect = finish
-            self.assertEqual(self.sampled([rid], [list(range(32)) * 3]), [])
+            _, snap = self.manager.after_sample_hot_path([list(range(32)) * 3], [rid], wave_by_req={rid: 0})
+            assert snap is not None
+            self.assertEqual(self.manager.run_after_sample_cpu(snap), [])
             store = RequestGuardStore.get()
             store.mark_finished([rid], wave=1)
             processor = self.processor()
@@ -970,6 +1046,7 @@ class NativePatternTests(_PatternFixture):
                 ),
             )
             self.assertEqual(backend.finish.call_count, 1 if committed else 2)
+            self.assertEqual(alert.wave, 0)
             self.assertEqual(backend.feed_events.call_count, 1 if committed else 2)
             self.assertIsNone(store.get_state(rid))
 

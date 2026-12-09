@@ -224,7 +224,7 @@ class RequestIoSnapshotManager:
         """
         return RequestGuardStore.get().new_output_ids_since(req_id, consumed)
 
-    def append_output(self, req_id: str, token_ids: Any, *, expected_state=None) -> None:
+    def append_output(self, req_id: str, token_ids: Any, *, expected_state=None, wave: int | None = None) -> None:
         """Normalize accepted ids and append into :class:`RequestGuardStore`.
 
         Drops ``-1`` placeholders. MR v2 records each step once, in
@@ -235,7 +235,7 @@ class RequestIoSnapshotManager:
         new_ids = filter_valid_token_ids(token_ids)
         if not new_ids:
             return
-        RequestGuardStore.get().append_output_ids(req_id, new_ids, expected_state=expected_state)
+        RequestGuardStore.get().append_output_ids(req_id, new_ids, expected_state=expected_state, wave=wave)
         # Same-wave ``include_token_ids`` snapshots must not keep pre-append ids.
         self.clear_req_cache(req_id)
 
@@ -245,6 +245,7 @@ class RequestIoSnapshotManager:
         sampled_rows: Any,
         *,
         expected_states=None,
+        wave_by_req: dict[str, int] | None = None,
     ) -> None:
         """Append one step of per-req sampled / accepted token rows."""
         if not req_ids or sampled_rows is None:
@@ -256,12 +257,15 @@ class RequestIoSnapshotManager:
                 row = sampled_rows[i]
             except (IndexError, TypeError, KeyError):
                 continue
-            if expected_states is None:
-                self.append_output(req_id, row)
-            elif (expected := expected_states.get(req_id)) is not None:
-                self.append_output(req_id, row, expected_state=expected)
+            expected = expected_states.get(req_id) if expected_states is not None else None
+            if expected_states is None or expected is not None:
+                self.append_output(
+                    req_id, row, expected_state=expected, wave=wave_by_req.get(req_id) if wave_by_req else None
+                )
 
-    def append_single_token_batch(self, req_ids: list[str], sampled_rows: Any) -> dict[str, RequestGuardState] | None:
+    def append_single_token_batch(
+        self, req_ids: list[str], sampled_rows: Any, *, wave_by_req: dict[str, int] | None = None
+    ) -> dict[str, RequestGuardState] | None:
         if type(sampled_rows) is not list or len(sampled_rows) != len(req_ids):
             return None
         rows = []
@@ -272,7 +276,7 @@ class RequestIoSnapshotManager:
             if type(token) is not int or token < 0:
                 return None
             rows.append((rid, token))
-        owners = RequestGuardStore.get().append_single_token_batch(rows)
+        owners = RequestGuardStore.get().append_single_token_batch(rows, wave_by_req=wave_by_req)
         if owners is not None:
             for rid in owners:
                 self.clear_req_cache(rid)
