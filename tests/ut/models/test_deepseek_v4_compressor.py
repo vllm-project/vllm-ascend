@@ -14,8 +14,13 @@ from vllm_ascend.models.deepseek_v4.compressor import (
     AscendCompressorMetadata,
     AscendCompressorStateCache,
     Compressor,
+    _get_or_build_projected_owners,
 )
-from vllm_ascend.ops.triton.compressor.dsv4_compressor import compressor_from_projected
+from vllm_ascend.ops.triton.compressor.dsv4_compressor import (
+    ProjectedCompressorOwners,
+    build_projected_compressor_owners,
+    compressor_from_projected,
+)
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 
 
@@ -130,6 +135,41 @@ class TestCompressorForward:
         torch.testing.assert_close(gate, projected + (adapter_projection == "wgate"))
         assert pool.call_args.kwargs["output_dtype"] == torch.bfloat16
         assert pool.call_args.kwargs["state_block_table"] is state_metadata.block_table
+        assert pool.call_args.kwargs["owners"] is None
+
+    def test_projected_owners_memoized_per_forward_context_and_ratio(self):
+        cu_seqlens = SimpleNamespace(device=SimpleNamespace(type="npu"), data_ptr=lambda: 100, shape=(5,))
+        start_pos = SimpleNamespace(device=SimpleNamespace(type="npu"), data_ptr=lambda: 200, shape=(4,))
+        c4_owners = ProjectedCompressorOwners(
+            torch.zeros(4, dtype=torch.int32),
+            torch.zeros(4, dtype=torch.int32),
+            torch.zeros(4, dtype=torch.int32),
+        )
+        c128_owners = ProjectedCompressorOwners(
+            torch.zeros(4, dtype=torch.int32),
+            torch.zeros(4, dtype=torch.int32),
+            torch.zeros(4, dtype=torch.int32),
+        )
+        ctx = SimpleNamespace(additional_kwargs={})
+        with (
+            patch("vllm_ascend.models.deepseek_v4.compressor.is_forward_context_available", return_value=True),
+            patch("vllm_ascend.models.deepseek_v4.compressor.get_forward_context", return_value=ctx),
+            patch(
+                "vllm_ascend.models.deepseek_v4.compressor.build_projected_compressor_owners",
+                side_effect=[c4_owners, c128_owners],
+            ) as build,
+        ):
+            first = _get_or_build_projected_owners(cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=4)
+            second = _get_or_build_projected_owners(
+                cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=4
+            )
+            third = _get_or_build_projected_owners(
+                cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=128
+            )
+        assert first is c4_owners
+        assert second is c4_owners
+        assert third is c128_owners
+        assert build.call_count == 2
 
     def test_projection_keeps_fp32_accumulation(self):
         projection = AscendCompressorLinear.__new__(AscendCompressorLinear)
@@ -223,6 +263,52 @@ class TestCompressorStateCache:
                 compress_ratio=4,
                 norm_eps=1e-6,
                 output_dtype=torch.bfloat16,
+            )
+
+    def test_projected_compressor_rejects_invalid_owners(self):
+        projection = torch.empty(2, 256)
+        rope = torch.empty(1, 64)
+        bad_owners = ProjectedCompressorOwners(
+            output_request=torch.zeros(2, dtype=torch.int32),
+            output_begins=torch.zeros(1, dtype=torch.int32),
+            token_request=torch.zeros(2, dtype=torch.int32),
+        )
+        with pytest.raises(ValueError, match="owner maps"):
+            compressor_from_projected(
+                projection,
+                projection,
+                torch.empty(2, 8, 512),
+                torch.empty(4, 256),
+                torch.ones(128),
+                rope,
+                rope,
+                state_block_table=torch.ones(1, 1, dtype=torch.int32),
+                cu_seqlens=torch.tensor([0, 2], dtype=torch.int32),
+                start_pos=torch.zeros(1, dtype=torch.int32),
+                compress_ratio=4,
+                norm_eps=1e-6,
+                output_dtype=torch.bfloat16,
+                owners=bad_owners,
+            )
+
+    def test_build_projected_compressor_owners_empty_and_validation(self):
+        empty = build_projected_compressor_owners(
+            torch.zeros(2, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
+            num_tokens=0,
+            num_outputs=3,
+            compress_ratio=4,
+        )
+        assert torch.equal(empty.output_request, torch.full((3,), -1, dtype=torch.int32))
+        assert torch.equal(empty.output_begins, torch.zeros(1, dtype=torch.int32))
+        assert empty.token_request.shape == (0,)
+        with pytest.raises(ValueError, match="ratio 4 or 128"):
+            build_projected_compressor_owners(
+                torch.zeros(2, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int32),
+                num_tokens=1,
+                num_outputs=1,
+                compress_ratio=8,
             )
 
     @pytest.mark.parametrize(

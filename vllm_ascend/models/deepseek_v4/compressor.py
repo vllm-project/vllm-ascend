@@ -32,6 +32,7 @@ from torch import nn
 # DeepseekV4Config is provided by Transformers on both supported versions.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.lora.layers import ReplicatedLinearWithLoRA
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -42,7 +43,11 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.linear import AscendReplicatedLinear
-from vllm_ascend.ops.triton.compressor.dsv4_compressor import compressor_from_projected
+from vllm_ascend.ops.triton.compressor.dsv4_compressor import (
+    ProjectedCompressorOwners,
+    build_projected_compressor_owners,
+    compressor_from_projected,
+)
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
@@ -51,6 +56,44 @@ if not vllm_version_is("0.34.0"):
 
 if typing.TYPE_CHECKING:
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+
+_PROJECTED_OWNERS_CACHE_KEY = "dsv4_projected_compressor_owners_cache"
+
+
+def _get_or_build_projected_owners(
+    cu_seqlens: torch.Tensor,
+    start_pos: torch.Tensor,
+    *,
+    num_tokens: int,
+    num_outputs: int,
+    compress_ratio: int,
+) -> ProjectedCompressorOwners | None:
+    if not is_forward_context_available() or cu_seqlens.device.type != "npu":
+        return None
+    cache = get_forward_context().additional_kwargs.setdefault(_PROJECTED_OWNERS_CACHE_KEY, {})
+    key = (
+        compress_ratio,
+        cu_seqlens.data_ptr(),
+        cu_seqlens.shape,
+        start_pos.data_ptr(),
+        start_pos.shape,
+        num_tokens,
+        num_outputs,
+    )
+    entry = cache.get(key)
+    if entry is not None:
+        return entry[2]
+    owners = build_projected_compressor_owners(
+        cu_seqlens,
+        start_pos,
+        num_tokens=num_tokens,
+        num_outputs=num_outputs,
+        compress_ratio=compress_ratio,
+    )
+    # Retain input references for the forward-context lifetime so the allocator
+    # cannot reuse their data pointers for different metadata within the step.
+    cache[key] = (cu_seqlens, start_pos, owners)
+    return owners
 
 
 class AscendCompressorStateCache(CompressorStateCache):
@@ -246,20 +289,30 @@ class Compressor(nn.Module):
         assert state_metadata is not None
         compress_cos, compress_sin, slot_mapping = self._compute_metadata(compressor_metadata)
         if isinstance(self.wkv, BaseLinearLayerWithLoRA) or isinstance(self.wgate, BaseLinearLayerWithLoRA):
+            sin = compress_sin.view(-1, compress_sin.shape[-1])
+            cos = compress_cos.view(-1, compress_cos.shape[-1])
+            owners = _get_or_build_projected_owners(
+                compressor_metadata.query_start_loc,
+                compressor_metadata.start_pos,
+                num_tokens=hidden_states.shape[0],
+                num_outputs=sin.shape[0],
+                compress_ratio=self.compress_ratio,
+            )
             compressed_kv = compressor_from_projected(
                 self.wkv(hidden_states),
                 self.wgate(hidden_states),
                 state_cache.squeeze(-2),
                 self.ape,
                 self.norm.weight,
-                compress_sin.view(-1, compress_sin.shape[-1]),
-                compress_cos.view(-1, compress_cos.shape[-1]),
+                sin,
+                cos,
                 state_block_table=state_metadata.block_table,
                 cu_seqlens=compressor_metadata.query_start_loc,
                 start_pos=compressor_metadata.start_pos,
                 compress_ratio=self.compress_ratio,
                 norm_eps=self.norm_eps,
                 output_dtype=hidden_states.dtype,
+                owners=owners,
             )
             return compressed_kv, slot_mapping
         compressed_kv = torch.ops._C_ascend.compressor(

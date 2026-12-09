@@ -5,7 +5,11 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.ops.triton.compressor.dsv4_compressor import compressor_from_projected
+from vllm_ascend.ops.triton.compressor.dsv4_compressor import (
+    OWNER_REQUEST_CHUNK,
+    build_projected_compressor_owners,
+    compressor_from_projected,
+)
 from vllm_ascend.utils import enable_custom_op
 
 
@@ -223,3 +227,192 @@ def test_projected_compressor_empty_input():
     )
     assert output.shape == (0, 128)
     assert torch.count_nonzero(state).item() == 0
+
+
+@pytest.mark.parametrize("ratio", [4, 128])
+@torch.inference_mode()
+def test_projected_compressor_many_requests_spans_owner_chunks(ratio):
+    """Cover >OWNER_REQUEST_CHUNK requests, padded tails, and precomputed owner reuse."""
+    generator = torch.Generator().manual_seed(64881 + ratio)
+    head_dim = 128 if ratio == 4 else 512
+    width = (2 if ratio == 4 else 1) * head_dim
+    num_requests = OWNER_REQUEST_CHUNK + 44
+    lengths = [0 if r % 17 == 0 else (2 if r % 19 == 0 else 1) for r in range(num_requests)]
+    starts_list = [-1 if r % 23 == 0 else (r * 7) % (2 * ratio) for r in range(num_requests)]
+    cumulative = torch.tensor([0] + lengths, dtype=torch.int32).cumsum(0).int()
+    starts = torch.tensor(starts_list, dtype=torch.int32)
+    tokens = sum(lengths)
+    block_size = 8 if ratio == 4 else 32
+    max_position = max(max(start, 0) + length for start, length in zip(starts_list, lengths))
+    blocks_per_request = (max_position + block_size - 1) // block_size + 1
+    table = torch.arange(1, 1 + num_requests * blocks_per_request, dtype=torch.int32).reshape(num_requests, -1)
+    page_count = table.max().item() + 1
+    state = torch.randn(page_count, block_size, 2 * width, generator=generator)
+    kv = torch.randn(tokens, width, generator=generator)
+    scores = torch.randn(tokens, width, generator=generator)
+    ape = torch.randn(ratio, width, generator=generator)
+    norm = torch.randn(head_dim, generator=generator)
+    output_rows = min(tokens, tokens // ratio + num_requests)
+    angles = torch.randn(output_rows, 32, generator=generator).repeat_interleave(2, -1)
+    sin, cos = angles.sin(), angles.cos()
+    dev_cu, dev_starts, dev_table = cumulative.npu(), starts.npu(), table.npu()
+    dev_kv, dev_scores, dev_ape, dev_norm = kv.npu(), scores.npu(), ape.npu(), norm.npu()
+    dev_sin, dev_cos = sin.npu(), cos.npu()
+    owners = build_projected_compressor_owners(
+        dev_cu,
+        dev_starts,
+        num_tokens=tokens,
+        num_outputs=output_rows,
+        compress_ratio=ratio,
+    )
+    state_auto = state.npu()
+    state_reused = state.npu()
+    out_auto = compressor_from_projected(
+        dev_kv,
+        dev_scores,
+        state_auto,
+        dev_ape,
+        dev_norm,
+        dev_sin,
+        dev_cos,
+        state_block_table=dev_table,
+        cu_seqlens=dev_cu,
+        start_pos=dev_starts,
+        compress_ratio=ratio,
+        norm_eps=1e-6,
+        output_dtype=torch.bfloat16,
+    )
+    out_reused = compressor_from_projected(
+        dev_kv,
+        dev_scores,
+        state_reused,
+        dev_ape,
+        dev_norm,
+        dev_sin,
+        dev_cos,
+        state_block_table=dev_table,
+        cu_seqlens=dev_cu,
+        start_pos=dev_starts,
+        compress_ratio=ratio,
+        norm_eps=1e-6,
+        output_dtype=torch.bfloat16,
+        owners=owners,
+    )
+    expected, expected_state = projected_reference(
+        kv, scores, state, ape, norm, sin, cos, table, cumulative, starts, ratio, torch.bfloat16
+    )
+    torch.testing.assert_close(out_reused.cpu(), out_auto.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(state_reused.cpu(), state_auto.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(out_reused.cpu(), expected, rtol=2**-6, atol=2**-6)
+    torch.testing.assert_close(state_reused.cpu(), expected_state, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_projected_compressor_graph_replay_updates_active_requests():
+    """ACLGraph replay must recompute owner maps and re-zero newly padded output rows."""
+    generator = torch.Generator().manual_seed(64882)
+    ratio, head_dim = 4, 128
+    width, block_size = 2 * head_dim, 8
+    num_requests, tokens = 8, 8
+    cumulative = torch.arange(num_requests + 1, dtype=torch.int32)
+    starts_capture = torch.full((num_requests,), ratio - 1, dtype=torch.int32)
+    starts_replay = torch.tensor([ratio - 1, ratio - 1, 0, -1, -1, -1, -1, -1], dtype=torch.int32)
+    table = torch.arange(1, 1 + num_requests * 2, dtype=torch.int32).reshape(num_requests, 2)
+    state = torch.randn(table.max().item() + 1, block_size, 2 * width, generator=generator)
+    kv = torch.randn(tokens, width, generator=generator)
+    scores = torch.randn(tokens, width, generator=generator)
+    ape = torch.randn(ratio, width, generator=generator)
+    norm = torch.randn(head_dim, generator=generator)
+    angles = torch.randn(tokens, 32, generator=generator).repeat_interleave(2, -1)
+    sin, cos = angles.sin(), angles.cos()
+    dev_state = state.npu()
+    dev_kv, dev_scores, dev_ape, dev_norm = kv.npu(), scores.npu(), ape.npu(), norm.npu()
+    dev_sin, dev_cos, dev_table = sin.npu(), cos.npu(), table.npu()
+    dev_cu, dev_starts = cumulative.npu(), starts_capture.npu()
+
+    def run():
+        owners = build_projected_compressor_owners(
+            dev_cu,
+            dev_starts,
+            num_tokens=tokens,
+            num_outputs=tokens,
+            compress_ratio=ratio,
+        )
+        return compressor_from_projected(
+            dev_kv,
+            dev_scores,
+            dev_state,
+            dev_ape,
+            dev_norm,
+            dev_sin,
+            dev_cos,
+            state_block_table=dev_table,
+            cu_seqlens=dev_cu,
+            start_pos=dev_starts,
+            compress_ratio=ratio,
+            norm_eps=1e-6,
+            output_dtype=torch.bfloat16,
+            owners=owners,
+        )
+
+    run()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = run()
+    dev_state.copy_(state)
+    dev_starts.copy_(starts_replay)
+    graph.replay()
+    expected, expected_state = projected_reference(
+        kv, scores, state, ape, norm, sin, cos, table, cumulative, starts_replay, ratio, torch.bfloat16
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=2**-6, atol=2**-6)
+    torch.testing.assert_close(actual.cpu()[2:], torch.zeros_like(expected[2:]), rtol=0, atol=0)
+    torch.testing.assert_close(dev_state.cpu(), expected_state, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_projected_compressor_zero_outputs_updates_state():
+    """Zero allocated output rows still writes incoming token state."""
+    generator = torch.Generator().manual_seed(64883)
+    ratio, head_dim = 4, 128
+    width, block_size = 2 * head_dim, 8
+    kv = torch.randn(3, width, generator=generator)
+    scores = torch.randn(3, width, generator=generator)
+    ape = torch.randn(ratio, width, generator=generator)
+    state = torch.zeros(3, block_size, 2 * width)
+    table = torch.tensor([[1], [2]], dtype=torch.int32)
+    cumulative = torch.tensor([0, 2, 3], dtype=torch.int32)
+    starts = torch.tensor([0, 1], dtype=torch.int32)
+    dev_state = state.npu()
+    output = compressor_from_projected(
+        kv.npu(),
+        scores.npu(),
+        dev_state,
+        ape.npu(),
+        torch.ones(head_dim, device="npu"),
+        torch.empty(0, 64, device="npu"),
+        torch.empty(0, 64, device="npu"),
+        state_block_table=table.npu(),
+        cu_seqlens=cumulative.npu(),
+        start_pos=starts.npu(),
+        compress_ratio=ratio,
+        norm_eps=1e-6,
+        output_dtype=torch.bfloat16,
+    )
+    _, expected_state = projected_reference(
+        kv,
+        scores,
+        state,
+        ape,
+        torch.ones(head_dim),
+        torch.empty(0, 64),
+        torch.empty(0, 64),
+        table,
+        cumulative,
+        starts,
+        ratio,
+        torch.bfloat16,
+    )
+    assert output.shape == (0, head_dim)
+    torch.testing.assert_close(dev_state.cpu(), expected_state, rtol=0, atol=0)
