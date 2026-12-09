@@ -130,25 +130,28 @@ def _mamba_block_aligned_split(
             request.num_tokens - 1,
         ):
             block_size = self.block_size
+            skips_eagle_drop = _skips_eagle_block_drop(kv_transfer_config)
+            use_partial_checkpoint = (
+                skips_eagle_drop
+                and self.mamba_partial_cache_hit
+                and self.cache_config.enable_prefix_caching
+                and request.num_tokens == request.num_prompt_tokens
+            )
             if vllm_version_is("0.34.0"):
-                skips_eagle_drop = _skips_eagle_block_drop(kv_transfer_config)
                 last_cache_position = request.num_tokens - request.num_tokens % block_size
                 if self.use_eagle and not skips_eagle_drop:
                     last_cache_position = max(last_cache_position - block_size, 0)
-                elif (
-                    skips_eagle_drop
-                    and self.mamba_partial_cache_hit
-                    and self.cache_config.enable_prefix_caching
-                    and request.num_tokens == request.num_prompt_tokens
-                ):
-                    # DCP's logical attention page can span several KDA hash blocks.
-                    # Materialize the checkpoint that a subsequent HBM lookup can reuse.
+                elif use_partial_checkpoint:
                     last_cache_position = get_mamba_prefill_checkpoint_position(
                         request.num_prompt_tokens, self.hash_block_size, False, self.num_hash_lookahead_tokens
                     )
             else:
+                # DCP shards attention pages, but reusable Mamba state can end
+                # inside one. Match the boundary published by MambaManager.
                 last_cache_position = get_reusable_prefix_length(
-                    request.num_tokens, self.num_hash_lookahead_tokens, alignment_tokens=block_size
+                    request.num_tokens,
+                    self.num_hash_lookahead_tokens,
+                    alignment_tokens=self.hash_block_size if use_partial_checkpoint else block_size,
                 )
             scheduled_end = num_computed_tokens + num_new_tokens
             if scheduled_end < last_cache_position:

@@ -196,12 +196,46 @@ def test_sparse_index_kpool_stops_at_last_cacheable_boundary():
     assert result == (36 if vllm_version_is("0.34.0") else 100)
 
 
+@pytest.mark.parametrize(
+    ("prompt_tokens", "fine_grained", "checkpoint"),
+    [
+        (14_756, True, 13_056),
+        (117_975, True, 117_504),
+        # An identical prompt must leave one token for logits recomputation.
+        (13_056, True, 10_880),
+        # Without partial hash hits, only the scheduler block is reusable.
+        (14_756, False, 8_704),
+    ],
+)
+def test_sparse_index_kpool_materializes_reusable_dcp_checkpoint(prompt_tokens, fine_grained, checkpoint):
+    scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True, uses_sparse_index_kpool=True)
+    scheduler.cache_config.enable_prefix_caching = vllm_version_is("0.34.0") or fine_grained
+    scheduler.vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=4)
+    scheduler.block_size = 8_704
+    scheduler.hash_block_size = scheduler.cache_config.block_size = 2_176
+    scheduler.mamba_partial_cache_hit = fine_grained
+    request = _request(num_computed_tokens=0, num_prompt_tokens=prompt_tokens, num_tokens=prompt_tokens)
+
+    ends = []
+    while request.num_computed_tokens < prompt_tokens:
+        # Leave a non-block-aligned budget to exercise ordinary chunked prefill.
+        budget = min(35_000, prompt_tokens - request.num_computed_tokens)
+        chunk = _mamba_block_aligned_split(scheduler, request, num_new_tokens=budget)
+        assert 0 < chunk <= budget
+        request.num_computed_tokens += chunk
+        ends.append(request.num_computed_tokens)
+
+    assert checkpoint in ends
+    if vllm_version_is("0.34.0") or not fine_grained:
+        assert all(end % scheduler.block_size == 0 for end in ends if end < checkpoint)
+
+
 @pytest.mark.parametrize("dcp_size", [1, 4, 8])
 @pytest.mark.parametrize(
     ("prompt_tokens", "checkpoint"),
     [(14_756, 13_056), (117_975, 117_504), (13_056, 10_880)],
 )
-def test_sparse_index_kpool_materializes_reusable_dcp_checkpoint(dcp_size, prompt_tokens, checkpoint):
+def test_pull_producer_apc_materializes_kda_checkpoint(dcp_size, prompt_tokens, checkpoint):
     scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True, uses_sparse_index_kpool=True)
     scheduler.vllm_config.kv_transfer_config.kv_connector = "MooncakeConnectorV2"
     scheduler.cache_config.enable_prefix_caching = True
