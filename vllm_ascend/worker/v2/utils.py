@@ -154,19 +154,39 @@ class C8KVBlockZeroer:
     def zero_block_ids(self, block_ids: list[int]) -> None:
         if not block_ids:
             return
-        # Validate the whole batch before any device write.
+        # Validate the whole batch before any device write: one range check replaces the
+        # per-block Python loop, but the error still names the offending id and the limit.
+        lo, hi = min(block_ids), max(block_ids)
         for entry in self.entries:
             num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
-            for block_id in block_ids:
-                if block_id < 0 or block_id >= num_blocks:
-                    raise IndexError(f"C8 physical block ID out of range: {block_id}")
+            if lo < 0 or hi >= num_blocks:
+                bad = lo if lo < 0 else hi
+                raise IndexError(f"C8 physical block ID out of range: {bad} (num_blocks={num_blocks})")
         if self.delegate is not None:
             self.delegate.zero_block_ids(block_ids)
+        # Restore every page of the batch with one indexed copy per cache entry (the same
+        # broadcast-assignment form kv_connector._restore uses) instead of a Python fill()
+        # per block, where each call costs a slice + view construction + copy_ launch.
+        ids = None
+        ids_device = None
         for entry in self.entries:
             ratio = entry.kernel_blocks_per_page
-            for block_id in block_ids:
-                start = block_id * ratio
-                self.fill(entry.value_scale, entry.value_scale_cache[start : start + ratio])
+            if ids is None or ids_device != entry.value_scale_cache.device:
+                ids = torch.tensor(block_ids, dtype=torch.long, device=entry.value_scale_cache.device)
+                ids_device = entry.value_scale_cache.device
+            if ratio == 1:
+                page_indices = ids
+            else:
+                # [b0*ratio .. b0*ratio+ratio-1, b1*ratio ..] : one flat, duplicate-free page list
+                page_indices = (
+                    (ids * ratio).unsqueeze(1) + torch.arange(ratio, device=ids.device).view(1, -1)
+                ).flatten()
+            value_scale = entry.value_scale
+            value_scale_cache = entry.value_scale_cache
+            source = value_scale.view(
+                1, value_scale_cache.shape[1], value_scale_cache.shape[2], 1, value_scale_cache.shape[4], 1
+            )
+            value_scale_cache[page_indices] = source.expand(page_indices.numel(), *value_scale_cache.shape[1:])
 
 
 if TYPE_CHECKING:

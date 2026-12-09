@@ -618,6 +618,12 @@ class NPUPlatform(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
 
+        if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
+            compilation_config = vllm_config.compilation_config
+            custom_ops = compilation_config.custom_ops
+            if "all" not in custom_ops and "none" not in custom_ops:
+                compilation_config.custom_ops = ["all", *custom_ops]
+
         # TODO: Remove this memory-saving capture-size override and its ceiling
         # restoration once MC2 is no longer used.
         reduced_cg_cap = _get_reduced_cg_cap(vllm_config)
@@ -903,7 +909,7 @@ class NPUPlatform(Platform):
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
 
-        # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
+        # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
         # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
@@ -949,7 +955,9 @@ class NPUPlatform(Platform):
         from vllm_ascend.ascend_forward_context import (
             _is_decode_only_node,
             get_mc2_mask,
+            get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
+            select_draft_moe_comm_routes,
             select_moe_comm_method,
             use_cann_megamoe,
         )
@@ -1005,10 +1013,14 @@ class NPUPlatform(Platform):
 
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
-        moe_comm_type = select_moe_comm_method(
-            max_tokens_across_dp,
-            vllm_config,
-        )
+        draft_routing_config = get_mrv2_draft_routing_config()
+        draft_moe_comm_types = None
+        if draft_routing_config is None:
+            moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
+        else:
+            moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
+                max_tokens_across_dp, draft_routing_config
+            )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
         mc2_mask = None
@@ -1022,7 +1034,7 @@ class NPUPlatform(Platform):
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
                 mc2_mask[:num_actual_tokens] = True
                 mc2_mask[num_actual_tokens:] = False
-        return {
+        extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
             "use_mega_moe": use_cann_megamoe(vllm_config),
@@ -1041,6 +1053,9 @@ class NPUPlatform(Platform):
             "sinks": sinks,
             "dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg,
         }
+        if draft_moe_comm_types:
+            extras["draft_moe_comm_types"] = draft_moe_comm_types
+        return extras
 
 
 def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
@@ -1383,6 +1398,18 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     # EPLB load. Keep target validation strict and preserve other checks.
     if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
         raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+    # Phase-filtered collection is not supported with data parallelism yet:
+    # owner-counted MoE paths cannot tell which DP rank sent a token, so a
+    # mixed-phase step is dropped and the other phase's windows starve. Force
+    # "all" so data-parallel deployments keep the supported behavior.
+    if load_collection_phase != "all" and vllm_config.parallel_config.data_parallel_size > 1:
+        logger.warning_once(
+            "additional_config.eplb_config.load_collection_phase=%r is not supported with "
+            "data_parallel_size=%d yet; it is forced to 'all'.",
+            load_collection_phase,
+            vllm_config.parallel_config.data_parallel_size,
+        )
+        eplb_config["load_collection_phase"] = "all"
     expert_placement_path = eplb_config.get("expert_placement_path")
     if expert_placement_path is not None:
         eplb_config["expert_placement_path"] = validate_expert_placement_path(
@@ -1840,10 +1867,6 @@ def _setup_worker_and_scheduler(
             parallel_config.worker_cls = hardware_profile.default_worker_cls
 
     refresh_block_size(vllm_config)
-
-    # Automatically activate all custom ops on profiles using the standard path.
-    if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
-        vllm_config.compilation_config.custom_ops = ["all"]
 
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config
@@ -2477,6 +2500,7 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     if model_config is not None and model_config.architecture in (
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     ):
         if engram_config is not None:
             if getattr(engram_config, "disk_offload", False):

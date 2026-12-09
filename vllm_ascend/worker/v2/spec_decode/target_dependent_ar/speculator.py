@@ -41,6 +41,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
+from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
@@ -48,6 +49,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.utils import model_supports_dcp, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -204,19 +206,29 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         loading_config.parallel_config = self.draft_vllm_config.parallel_config
         self.vllm_config = loading_config
         try:
-            draft_model = super().load_draft_model(
-                target_model,
-                target_attn_layer_names,
-            )
+            # Upstream passes the draft ModelConfig separately to the loader,
+            # so the active VllmConfig can still identify the target runner.
+            with mrv2_draft_routing_context(self.draft_vllm_config):
+                draft_model = super().load_draft_model(
+                    target_model,
+                    target_attn_layer_names,
+                )
         finally:
             self.vllm_config = target_config
+        # Weight post-processing can determine the final quantization type.
+        self.draft_vllm_config.model_config.__dict__["draft_moe_quant_types"] = {
+            layer.layer_name: layer.quant_type
+            for layer in draft_model.modules()
+            if isinstance(layer, AscendRoutedExperts)
+        }
         self._maybe_remove_d2t(draft_model)
         return draft_model
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
+        with mrv2_draft_routing_context(self.draft_vllm_config):
+            super().init_cudagraph_manager(cudagraph_mode)
         assert self.prefill_cudagraph_manager is not None
         assert self.decode_cudagraph_manager is not None
         # The Ascend graph managers are patched onto the upstream module and
@@ -450,6 +462,22 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 progress_bar_desc="Capturing decode CUDA graphs",
             )
         self.on_multi_step_decode_end(self.max_num_reqs)
+
+    def _run_model(
+        self,
+        num_tokens: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Upstream uses the target config to build its forward context, including
+        # during graph capture. Supply the draft config to the routing hook only.
+        with mrv2_draft_routing_context(self.draft_vllm_config):
+            return super()._run_model(
+                num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode, mm_inputs
+            )
 
     def _decode(
         self,

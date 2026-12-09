@@ -940,6 +940,12 @@ def runtime(builders, monkeypatch):
                 return torch.cat(rank_send_rows, dim=dim)
 
             monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+            monkeypatch.setattr(
+                dsa_v41_cp,
+                "all_gather_async",
+                lambda value, group: (group.all_gather(value, dim=0), None),
+            )
+            monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
             projector.reference_input = torch.zeros_like(peers[rank])
             projector.reference_input[: len(batch.local_ids)] = canonical[batch.local_ids]
             projector.peer_inputs = [peer.masked_fill((peer == 9999.0), 0) for peer in peers]
@@ -1196,6 +1202,8 @@ class TestPCPBatchLifecycle:
 
         def scatter(cache, slots, values):
             block_size = 8 if cache.data_ptr() == attn.dsa_attn.swa_cache_layer.kv_cache.data_ptr() else 4
+            if block_size == 8:
+                state.events.append("write_swa")
             valid = slots[:, 0] >= 0
             stores.append(int(valid.sum()))
             indices = slots[valid, 0].long() * block_size + slots[valid, 1]
@@ -1236,6 +1244,7 @@ class TestPCPBatchLifecycle:
         for scenario in ("prefill", "decode", "dummy", "mixed", "empty", "decode"):
             stores.clear()
             ring_steps.clear()
+            state.events.clear()
             batch, metadata = state.run(scenario)
             expected_live = 0 if scenario == "dummy" else len(batch.positions)
             expected_completed = 0 if scenario == "dummy" else int((batch.positions % 2 == 1).sum())
@@ -1245,6 +1254,10 @@ class TestPCPBatchLifecycle:
             )
             assert ring_steps == ([expected_local] if batch.local_ids else [])
             assert stores == [expected_live, expected_completed, expected_completed, expected_completed]
+            if scenario == "prefill" and overlap and not packed:
+                gather_positions = [i for i, event in enumerate(state.events) if event == "cache_gather"]
+                assert len(gather_positions) == 3
+                assert gather_positions[0] < state.events.index("write_swa") < gather_positions[1]
             assert compressor._ring_pooled.shape == (64, 2)
 
 

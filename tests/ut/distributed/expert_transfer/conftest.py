@@ -85,6 +85,8 @@ def expert_factory(load_hook_class, monkeypatch):
                     weight.transpose(1, 2).contiguous(),
                     scale.transpose(1, 2).contiguous(),
                 ),
+                "is_internal_npu_format": lambda _: False,
+                "can_use_gmm_swiglu_oai_mx_quant": lambda *a, **k: False,
             },
             helpers={"_process_batched_weights", "_is_situ", "_w13_cast_spec"},
         )()

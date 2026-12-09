@@ -47,7 +47,7 @@ c10::SymInt ceil_div(const c10::SymInt& value, int64_t divisor)
     return (value + c10::SymInt(divisor - 1)) / c10::SymInt(divisor);
 }
 
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
 // LoRA kernels update the values in the output buffer without changing its
 // metadata. Meta kernels must repeat the exact PrivateUse1 kernel signatures:
 // the dispatcher rejects mismatched C++ signatures across dispatch keys.
@@ -59,45 +59,6 @@ void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
 
 void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
                       int64_t) {}
-
-void mla_preprocess(
-    const at::Tensor &hiddenState,
-    const at::Tensor &wdqkv,
-    const c10::optional<at::Tensor> &descale0,
-    const at::Tensor &gamma1,
-    const c10::optional<at::Tensor> &beta1,
-    const at::Tensor &wuq,
-    const c10::optional<at::Tensor> &descale1,
-    const at::Tensor &gamma2,
-    const c10::optional<at::Tensor> &cos,
-    const c10::optional<at::Tensor> &sin,
-    const at::Tensor &wuk,
-    const at::Tensor &kv_cache,
-    const at::Tensor &kv_cache_rope,
-    const at::Tensor &slotmapping,
-    const c10::optional<at::Tensor> &quant_scale0,
-    const c10::optional<at::Tensor> &quant_offset0,
-    const c10::optional<at::Tensor> &bias0,
-    const c10::optional<at::Tensor> &quant_scale1,
-    const c10::optional<at::Tensor> &quant_offset1,
-    const c10::optional<at::Tensor> &bias1,
-    const c10::optional<at::Tensor> &ctkv_scale,
-    const c10::optional<at::Tensor> &q_nope_scale,
-    c10::optional<c10::string_view> cache_mode,
-    c10::optional<c10::string_view> quant_mode,
-    c10::optional<bool> enable_inner_out,
-    at::Tensor &,
-    at::Tensor &,
-    at::Tensor &,
-    at::Tensor &,
-    at::Tensor &
-    )
-{
-    TORCH_CHECK(
-        cos.has_value() == sin.has_value(),
-        "mla_preprocess requires cos and sin to both be tensors or both be None.");
-}
-
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -1561,44 +1522,6 @@ std::tuple<at::Tensor, at::Tensor> dequant_situ_quant_meta(
     return {y, scale};
 }
 
-std::tuple<at::Tensor, at::Tensor> situ_mx_quant_meta(
-    const at::Tensor& x,
-    double beta,
-    double linear_beta,
-    bool activate_left,
-    int64_t dst_type)
-{
-    constexpr int64_t DST_TYPE_E5M2 = 35;
-    constexpr int64_t DST_TYPE_E4M3FN = 36;
-    constexpr int64_t MX_BLOCK_SPAN = 64;
-    constexpr int64_t MX_SCALE_ALIGN = 2;
-
-    TORCH_CHECK(x.dim() >= 1,
-                "situ_mx_quant: x must be at least 1-dimensional, but got ",
-                x.dim());
-    TORCH_CHECK(x.scalar_type() == at::kBFloat16,
-                "situ_mx_quant: x must be bfloat16, but got ", x.scalar_type());
-    TORCH_CHECK(beta > 0.0,
-                "situ_mx_quant: beta must be greater than 0, but got ", beta);
-    TORCH_CHECK(dst_type == DST_TYPE_E4M3FN || dst_type == DST_TYPE_E5M2,
-                "situ_mx_quant: dst_type must be 36 (E4M3FN) or 35 (E5M2), but got ",
-                dst_type);
-
-    (void)linear_beta;
-    (void)activate_left;
-
-    c10::SymDimVector y_shape(x.sym_sizes().begin(), x.sym_sizes().end());
-    y_shape.back() = y_shape.back() / 2;
-    c10::SymDimVector mxscale_shape(y_shape.begin(), y_shape.end());
-    mxscale_shape.back() = (mxscale_shape.back() + MX_BLOCK_SPAN - 1) / MX_BLOCK_SPAN;
-    mxscale_shape.emplace_back(MX_SCALE_ALIGN);
-
-    auto y_dtype = dst_type == DST_TYPE_E5M2 ? at::kFloat8_e5m2 : at::kFloat8_e4m3fn;
-    at::Tensor y = at::empty_symint(y_shape, x.options().dtype(y_dtype));
-    at::Tensor mxscale = at::empty_symint(mxscale_shape, x.options().dtype(at::kFloat8_e8m0fnu));
-    return {y, mxscale};
-}
-
 std::tuple<at::Tensor, at::Tensor> make_grouped_matmul_situ_quant_meta_output(
     const at::Tensor &x, const c10::SymInt &n)
 {
@@ -1760,6 +1683,25 @@ void npu_indexer_region_score_ids_out_meta(
     }
 }
 
+std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
+    const at::Tensor& x, at::TensorList weight, at::TensorList, const at::Tensor&,
+    const at::Tensor&, c10::optional<int64_t>, c10::optional<double>,
+    c10::optional<double>, c10::optional<double>, c10::optional<double>)
+{
+    TORCH_CHECK(!weight.empty(), "weight must not be empty");
+    bool fp4 = x.scalar_type() == at::ScalarType::Float4_e2m1fn_x2 || x.scalar_type() == at::kByte;
+    auto m = x.sym_size(0);
+    auto n = weight[0].sym_size(fp4 ? 1 : 2);
+    c10::SymDimVector output_shape = {m, n / (fp4 ? 4 : 2)};
+    c10::SymDimVector scale_shape = {m, n / 128, 2};
+    auto output = at::empty_symint(output_shape, x.options().dtype(fp4 ? at::kByte : at::ScalarType::Float8_e4m3fn));
+    if (fp4) {
+        output = output.view(at::ScalarType::Float4_e2m1fn_x2);
+    }
+    auto scale = at::empty_symint(scale_shape, x.options().dtype(at::kByte));
+    return {output, scale.view(at::ScalarType::Float8_e8m0fnu)};
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1778,6 +1720,12 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
+#ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
+    // Bgmv expand
+    ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
+    // Sgmv expand
+    ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+#endif
 }
 }
 #else
@@ -1788,7 +1736,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);
     ops.impl("dequant_situ_quant", &vllm_ascend::meta::dequant_situ_quant_meta);
-    ops.impl("situ_mx_quant", &vllm_ascend::meta::situ_mx_quant_meta);
+    ops.impl("gmm_swiglu_oai_mx_quant", &vllm_ascend::meta::gmm_swiglu_oai_mx_quant_meta);
 
     ops.impl("grouped_matmul_situ_quant", &vllm_ascend::meta::grouped_matmul_situ_quant_meta);
     ops.impl("grouped_matmul_situ_quant.list", &vllm_ascend::meta::grouped_matmul_situ_quant_list_meta);
@@ -1812,8 +1760,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
-    // MLA preprocess
-    ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);

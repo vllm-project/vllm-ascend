@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import ast
+import sys
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -15,6 +16,7 @@ from torch.nn import functional as F
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SituAndMul
 
+from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend import utils as ascend_utils
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -51,6 +53,38 @@ from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("order", [("bf16", "mxfp8"), ("mxfp8", "bf16")])
+def test_mixed_draft_experts_and_reduction_use_the_preselected_layer_route(monkeypatch, order):
+    routes = {"mxfp8": MoECommType.FUSED_MC2, "bf16": MoECommType.ALLGATHER}
+    parallel = SimpleNamespace(is_sequence_parallel=False)
+    context = SimpleNamespace(
+        additional_kwargs={"moe_comm_type": MoECommType.MC2, "draft_moe_comm_types": routes},
+        no_compile_layers={name: SimpleNamespace(moe_config=parallel) for name in routes},
+    )
+    monkeypatch.setattr(afc, "get_forward_context", lambda: context)
+    monkeypatch.setattr(custom_ops, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        AscendRoutedExperts,
+        "_forward_with_preselected_comm",
+        lambda self, *_: afc._EXTRA_CTX.moe_comm_type,
+    )
+    for name in order:
+        route = routes[name]
+        layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.layer_name = name
+        assert layer.forward_impl(hidden_states=torch.empty(0), router_logits=torch.empty(0)) is route
+        assert afc._EXTRA_CTX.moe_comm_type is MoECommType.MC2
+        runner = AscendMoERunner.__new__(AscendMoERunner)
+        torch.nn.Module.__init__(runner)
+        runner.layer_name = name
+        runner.moe_config = parallel
+        expected_reduced = name == "mxfp8"
+        assert runner._fused_output_is_reduced is expected_reduced
+        assert custom_ops._routed_output_is_reduced(name) is expected_reduced
+    assert context.additional_kwargs["draft_moe_comm_types"] == routes
 
 
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
@@ -1440,10 +1474,12 @@ def test_w4a8_mxfp_shared_situ_uses_situ_mx_quant(monkeypatch):
         MagicMock(return_value=(quantized_input, input_scale)),
         raising=False,
     )
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace(situ_mx_quant=situ_mx_quant))
     monkeypatch.setattr(
-        shared_experts_module.torch.ops,
-        "_C_ascend",
-        SimpleNamespace(situ_mx_quant=situ_mx_quant),
+        shared_experts_module,
+        "situ_mx_quant",
+        MagicMock(side_effect=AssertionError("shared experts must import the CANN operator at the call site")),
+        raising=False,
     )
 
     output = shared_experts.forward(
@@ -1491,10 +1527,16 @@ def test_w4a8_mxfp_gate_up_waits_for_router_output(monkeypatch):
         MagicMock(return_value=(quantized_input, input_scale)),
         raising=False,
     )
-    monkeypatch.setattr(
-        shared_experts_module.torch.ops,
-        "_C_ascend",
+    monkeypatch.setitem(
+        sys.modules,
+        "cann_ops_nn",
         SimpleNamespace(situ_mx_quant=MagicMock(return_value=(quantized_act, act_scale))),
+    )
+    monkeypatch.setattr(
+        shared_experts_module,
+        "situ_mx_quant",
+        MagicMock(side_effect=AssertionError("shared experts must import the CANN operator at the call site")),
+        raising=False,
     )
 
     output = shared_experts.forward(
@@ -1820,10 +1862,12 @@ def test_k3_w4a8_mxfp_multistream_schedule_on_a3_and_a5(monkeypatch, parallel_mo
     monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: stream_state["current"])
     monkeypatch.setattr(shared_experts_module, "_EXTRA_CTX", SimpleNamespace(num_tokens=4))
     monkeypatch.setattr(shared_experts_module.torch_npu, "npu_dynamic_mx_quant", dynamic_quant, raising=False)
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace(situ_mx_quant=MagicMock(side_effect=activation)))
     monkeypatch.setattr(
-        shared_experts_module.torch.ops,
-        "_C_ascend",
-        SimpleNamespace(situ_mx_quant=MagicMock(side_effect=activation)),
+        shared_experts_module,
+        "situ_mx_quant",
+        MagicMock(side_effect=AssertionError("shared experts must import the CANN operator at the call site")),
+        raising=False,
     )
 
     result = shared_experts.forward(
@@ -1932,8 +1976,10 @@ def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypa
     gathered = torch.randn(shard_size * tp_size, 2)
     all_gather = MagicMock(return_value=gathered)
     reduce_scatter = MagicMock(return_value=torch.zeros(shard_size, 2))
+    pad_rows = MagicMock(side_effect=lambda x, rows: F.pad(x, (0, 0, 0, rows)))
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_all_gather", all_gather)
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
+    monkeypatch.setattr(shared_experts_module, "pad_rows", pad_rows)
     monkeypatch.setattr(shared_experts_module, "_EXTRA_CTX", SimpleNamespace(num_tokens=num_tokens))
 
     full_input = shared_experts._gather_sp_input(hidden_shard)
@@ -1948,10 +1994,13 @@ def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypa
     assert scattered.shape[0] == shard_size * tp_size
     torch.testing.assert_close(scattered[:num_tokens], full_output)
     if num_tokens % tp_size:
+        pad_rows.assert_called_once_with(full_output, tp_size - num_tokens % tp_size)
         torch.testing.assert_close(
             scattered[num_tokens:],
             torch.zeros(tp_size - num_tokens % tp_size, 2),
         )
+    else:
+        pad_rows.assert_not_called()
 
 
 @pytest.mark.parametrize(
