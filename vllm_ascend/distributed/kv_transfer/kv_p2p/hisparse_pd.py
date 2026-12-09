@@ -37,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFa
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.staged_host_pull import StagedHostPull
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
@@ -246,6 +247,11 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                     ptr, length = base, size
                     break
             regions[ptr] = max(regions.get(ptr, 0), length)
+        stage = getattr(self, "_host_read_stage", None)
+        if stage is not None:
+            for base in self._host_read_pools:
+                regions.pop(base, None)
+            regions[stage.data_ptr()] = stage.numel()
         super()._register_transfer_buffers(list(regions), list(regions.values()))
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
@@ -304,6 +310,19 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         self._host_pool_regions = {
             cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes() for cache in source_parts
         }
+        stage_bytes = self.kv_transfer_config.kv_connector_extra_config.get("memfabric_hisparse_read_staging_bytes")
+        if stage_bytes is not None:
+            if self.kv_transfer_config.kv_connector_extra_config.get("use_layerwise") or not host_group_ids:
+                raise ValueError("Host read staging requires Mooncake Pull and a local Host pool")
+            if not isinstance(stage_bytes, int) or stage_bytes <= 0 or stage_bytes % 4096:
+                raise ValueError("Host read staging size must be a positive 4 KiB multiple")
+            self._host_read_pools = {}
+            for cache in source_parts:
+                storage = cache.untyped_storage()
+                self._host_read_pools[storage.data_ptr()] = torch.empty(0, dtype=torch.uint8, device="cpu").set_(
+                    storage, 0, (storage.nbytes(),), (1,)
+                )
+            self._host_read_stage = torch.empty(stage_bytes, dtype=torch.uint8, device="npu")
         for group_id in transfer_group_ids:
             group = config.kv_cache_groups[group_id]
             if group.role == "hisparse_indexer":
@@ -338,7 +357,11 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         self._set_host_handshake_layout()
-        return super()._create_recving_thread(ready_event)
+        thread = super()._create_recving_thread(ready_event)
+        stage = getattr(self, "_host_read_stage", None)
+        if stage is not None:
+            thread.engine = StagedHostPull(thread.engine, stage, self._host_read_pools)
+        return thread
 
 
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
@@ -578,8 +601,13 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
         transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
+        if len(transferable) < 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
             raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
+        if len(transferable) > 2:
+            from vllm_ascend.models.deepseek_v41.hisparse import has_v41_pd_transfer_groups
+
+            if not has_v41_pd_transfer_groups(transferable):
+                raise ValueError("Mooncake memfabric received unsupported extra transfer groups")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
 

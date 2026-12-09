@@ -470,3 +470,46 @@ def test_mla_indexer_state_content_size_bytes_prevents_scale_overlap():
     for idx, name in enumerate(specs, start=1):
         key, scale = kv_caches[name]
         assert torch.all(key == idx * 10) and torch.all(scale == idx * 10 + 1)
+
+
+def test_dsv41_mooncake_pull_transfer_includes_swa_and_compressor_state():
+    from vllm.config import KVTransferConfig
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import validate_hisparse_pd_config
+
+    source = "model.layers.20.self_attn.long_kv_cache"
+    other_main = "model.layers.2.self_attn.long_kv_cache"
+    indexer = "model.layers.20.self_attn.indexer.k_cache"
+    swa = "model.layers.20.self_attn.swa_cache"
+    ring = "model.layers.2.self_attn.compressor.state_cache"
+    specs = {
+        source: _mla_spec(tokens_per_state=1),
+        other_main: _mla_spec(),
+        indexer: _mla_spec(head_size=64, tokens_per_state=1, cache_role=SparseCacheRole.INDEXER),
+        swa: AscendSlidingWindowMLASpec(block_size=128, num_kv_heads=1, head_size=544, dtype=torch.uint8,
+                                       sliding_window=128, model_version="deepseek_v41"),
+        ring: AscendCircularBufferSpec(block_size=32, num_kv_heads=1, head_size=1024, dtype=torch.float32),
+    }
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector", kv_role="kv_consumer",
+            kv_connector_extra_config={"connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer",
+                 "kv_connector_extra_config": {"transfer_backend": "memfabric"}},
+            ]},
+        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=512)),
+        cache_config=SimpleNamespace(block_size=128, kv_cache_layout=None),
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=4096),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1),
+    )
+    groups = cache_groups(config, specs)
+    pending = SimpleNamespace(hisparse_host_num_blocks=32, kv_cache_groups=groups)
+    validate_hisparse_pd_config(config.kv_transfer_config, pending)
+    assert {name for group in groups if group.enable_kv_transfer for name in group.layer_names} == set(specs)
+    assert {name for group in groups if group.host_resident for name in group.layer_names} == {source}
+
+    config.kv_transfer_config = _vllm_config_with_sources().kv_transfer_config
+    groups = cache_groups(config, specs)
+    assert {name for group in groups if group.enable_kv_transfer for name in group.layer_names} == {source, other_main, indexer}

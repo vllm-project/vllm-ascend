@@ -58,13 +58,38 @@ def _index_topk(vllm_config) -> int:
     return text_config.index_topk
 
 
+def is_pd_auxiliary_group(group):
+    """Identify the DSV4.1 local state required by Decode's first model step."""
+    spec = group.kv_cache_spec
+    specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
+    return all(isinstance(item, (AscendSlidingWindowMLASpec, AscendCircularBufferSpec)) for item in specs)
+
+
+def has_v41_pd_transfer_groups(groups):
+    from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
+
+    return (
+        is_deepseek_v41_cache(groups)
+        and len(groups) > 2
+        and {owner_number(name) for name in groups[0].layer_names} == {20}
+        and all(not group.host_resident and is_pd_auxiliary_group(group) for group in groups[2:])
+    )
+
+
 def cache_groups(vllm_config, specs):
     """Separate long-lived GPU KV from reclaimable source copies and SWA."""
+    owners = offloaded_sources(vllm_config)
+    transfer = vllm_config.kv_transfer_config
+    mooncake_decode = (
+        getattr(transfer, "kv_role", None) == "kv_consumer" and transfer.has_connector("MooncakeConnectorV2")
+    )
+    if mooncake_decode and owners != {20}:
+        raise ValueError("DSV4.1 HiSparse Mooncake Pull currently expects the C1 source 20")
 
     def _group(subset):
-        return KVCacheGroupSpec(list(subset), UniformTypeKVCacheSpecs.from_specs(subset), enable_kv_transfer=False)
+        return KVCacheGroupSpec(list(subset), UniformTypeKVCacheSpecs.from_specs(subset),
+                                enable_kv_transfer=mooncake_decode)
 
-    owners = offloaded_sources(vllm_config)
     topk = _index_topk(vllm_config)
     main = {
         name: replace(spec, is_index_group_leader=True, topk_buffer_width=topk)
