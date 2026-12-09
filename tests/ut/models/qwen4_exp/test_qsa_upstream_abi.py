@@ -462,6 +462,7 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     batch.positions = torch.arange(126, 130) if prefill else torch.tensor([131])
     local = BatchSpec([127, 130], [1, 1]) if prefill else BatchSpec([132], [1])
     common = create_common_attn_metadata(local, spec.block_size, device)
+    common.is_prefilling = torch.full((len(local.seq_lens),), prefill)
     common.block_table_tensor.zero_()
     common.slot_mapping = slots[indices]
     common.pcp_cache_group_idx = 0
@@ -487,6 +488,24 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     for metadata in (read, main_view):
         _, _, view = metadata.qsa_dcp_batches[0].views[0]
         torch.testing.assert_close(view.query_start_loc, common.query_start_loc, check_dtype=False)
+    if prefill:
+        from vllm_ascend.ops.triton.qwen4_exp import prepare_qsa_visible_lengths_triton
+
+        def visible(positions, lengths, requests, output, rows):
+            assert rows == len(indices)
+            output[:rows].copy_(positions[:rows] + 1)
+
+        monkeypatch.setattr(prepare_qsa_visible_lengths_triton, "prepare_qsa_visible_lengths", visible)
+        layer = SimpleNamespace(indexer=SimpleNamespace(compressed_key_cache=SimpleNamespace(prefix="indexer")))
+        config.compilation_config = SimpleNamespace(static_forward_context={"main": layer})
+        main.prepare_step_metadata({"main": main_view, "indexer": read}, ["main"], len(slots), set())
+        _, _, view = main_view.qsa_dcp_batches[0].views[0]
+        (prepared,) = view.qsa_request_plan.prepared_union_batches
+        torch.testing.assert_close(prepared.block_table, view.block_table)
+        torch.testing.assert_close(prepared.visible_lengths, read.logical_positions + 1, check_dtype=False)
+        torch.testing.assert_close(prepared.seq_lens, read.seq_lens)
+    else:
+        assert not main_view.qsa_dcp_prefill_views
 
 
 def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
