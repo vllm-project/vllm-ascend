@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import queue
@@ -20,6 +21,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import pytest
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
@@ -40,6 +42,7 @@ from tests.e2e.common.multi_node.external_dp.runtime import (
 )
 from tests.e2e.common.multi_node.external_dp.utils import read_log_tail, start_logged_process
 from tests.e2e.pull_request.kv_pool_watch import (
+    AB_THROUGHPUT_LIMIT,
     DELAYED_BLOCKS_METRIC,
     HITS_METRIC,
     LOAD_KEYS_METRIC,
@@ -129,6 +132,21 @@ class PoolABCase:
     # Drop the highest and lowest per-wave throughput before averaging; the
     # default keeps the aggregate of the last five waves.
     trim_perf_waves: bool = False
+    # --- Tier-3 (DRAM + SSD) supplement, PR #24542's pattern ----------------
+    # Distinct cold prompts decoded between R1 and R2 push the oldest pages -
+    # the shared prefix - past the pool's eviction watermark and down to the
+    # storage tier, so R2/R3 keep the full expected hit count only when the
+    # storage tier serves the spilled pages back. 0 keeps the plain two-tier
+    # sequence; the prompts are built on the driver from distinct secrets.
+    pressure_prompts: int = 0
+    # Settle window after the pressure prompts for asynchronously offloading
+    # backends (mooncake queues its SSD writes off the put path); 0 keeps the
+    # sequence tight for synchronous tiers.
+    pressure_settle_seconds: float = 0.0
+    # Looser A/B throughput gate for tier-3 legs: spilled pages reload through
+    # the storage tier, which costs throughput without being a pool defect.
+    # None keeps the DRAM-only AB_THROUGHPUT_LIMIT.
+    throughput_limit: float | None = None
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -627,6 +645,87 @@ def _run_follower_legs(
         channel.close()
 
 
+def _mooncake_ssd_offload_enabled(config: ExternalDPConfig) -> bool:
+    """True when the case's mooncake pool carries the SSD offload storage tier."""
+    kv_pool = config.kv_pool
+    return kv_pool is not None and kv_pool.type == "mooncake" and bool(kv_pool.config.get("enable_ssd_offload"))
+
+
+def _require_mooncake_ssd_offload(config: ExternalDPConfig) -> None:
+    """Skip a tier-3 mooncake case whose runner cannot serve the SSD tier.
+
+    Runs on the driver *after* the follower nodes have connected, so the skip
+    exits both nodes cleanly instead of leaving a follower blocked on the
+    control port until its readiness timeout. The two capability gates mirror
+    ``vllm_ascend/.../mooncake_backend.py``: ``enable_ssd_offload`` /
+    ``ssd_offload_path`` in ``MooncakeDistributedStore.setup()`` (Mooncake
+    >= 0.3.11; the master side additionally needs ``--enable_offload=true``
+    via ``master_extra_args`` or every worker's disk-segment mount fails with
+    UNABLE_OFFLOAD), and the SSD -> DRAM prefetch on exists checks
+    (``ExistOptions.prefetch_to_memory``, kvcache-ai/Mooncake#4272) - without
+    the prefetch the SSD read path is unusable and the tier-3 leg would be a
+    false coverage entry rather than a protection case.
+    """
+    if not _mooncake_ssd_offload_enabled(config):
+        return
+    try:
+        from mooncake.store import ExistOptions, MooncakeDistributedStore  # type: ignore
+    except ImportError as exc:
+        pytest.skip(f"mooncake tier-3 needs the mooncake python package importable by the driver: {exc}")
+    setup = MooncakeDistributedStore.setup
+    try:
+        setup_has_ssd = "enable_ssd_offload" in inspect.signature(setup).parameters
+    except (TypeError, ValueError):
+        # pybind11 overloaded bindings often reject inspect.signature.
+        setup_has_ssd = "enable_ssd_offload" in (setup.__doc__ or "")
+    if not setup_has_ssd:
+        pytest.skip(
+            "mooncake tier-3 needs Mooncake >= 0.3.11 (enable_ssd_offload/ssd_offload_path in "
+            "MooncakeDistributedStore.setup); upgrade the runner image or drop the *_ssd nightly entry"
+        )
+    try:
+        has_prefetch = hasattr(ExistOptions(), "prefetch_to_memory")
+    except (TypeError, AttributeError):
+        has_prefetch = False
+    if not has_prefetch:
+        pytest.skip(
+            "mooncake tier-3 needs the SSD -> DRAM prefetch on exists checks "
+            "(ExistOptions.prefetch_to_memory, kvcache-ai/Mooncake#4272); without it the SSD read "
+            "path is unusable"
+        )
+
+
+def _report_ssd_offload_usage(config: ExternalDPConfig, *, tag: str) -> None:
+    """Report the driver node's mooncake SSD offload footprint after the hit phase.
+
+    Evidence only, never a gate: the follower node's offload root is not
+    visible from the driver, and the master/worker logs carry the authoritative
+    "Mem Storage / SSD Storage" lines. A near-zero footprint after a pressure
+    run means the DRAM segment never crossed its eviction watermark - the
+    tier stayed armed but idle and the segment sizing needs recalibration from
+    that run's storage lines.
+    """
+    kv_pool = config.kv_pool
+    if kv_pool is None or kv_pool.type != "mooncake":
+        return
+    root = kv_pool.config.get("ssd_offload_path")
+    if not root:
+        return
+    total_bytes = 0
+    files = 0
+    for dirpath, _dirnames, filenames in os.walk(str(root)):
+        for filename in filenames:
+            try:
+                total_bytes += os.path.getsize(os.path.join(dirpath, filename))
+                files += 1
+            except OSError:
+                continue
+    print(
+        f"[kv_pool_ssd] {tag} offload dir (driver node) {root}: {files} files, {total_bytes / 1024 / 1024:.1f} MiB",
+        flush=True,
+    )
+
+
 def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     """Run the pool A/B watch for one PD deployment config."""
     ranks = RankResolver(config).resolve()
@@ -645,6 +744,18 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
     max_model_len = _max_model_len(config)
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(config.model), trust_remote_code=True)
     prefix = build_pool_accuracy_prompt(tokenizer, case.prompt_tokens, max_model_len, secret=case.secret)
+    # Tier-3 pressure prompts (PR #24542's pattern): distinct cold payloads of
+    # the same shape as the shared prefix. The secret fact sentence repeats
+    # throughout build_pool_accuracy_prompt, so a different secret changes the
+    # tokens in every region of the prefix - every lcm block hashes
+    # differently and each pressure round is a real cold write. The pool leg
+    # decodes them between R1 and R2 to push the shared prefix past the pool's
+    # eviction watermark into the storage tier; their answers are never checked.
+    pressure_secrets = ("5501", "5602", "5703", "5804")[: max(0, case.pressure_prompts)]
+    pressure_ids = [
+        build_pool_accuracy_prompt(tokenizer, case.prompt_tokens, max_model_len, secret=secret)
+        for secret in pressure_secrets
+    ]
     prefill_ranks = _http_prefill_ranks(ranks)
     decode_ranks = _ranks_by_role(ranks, "decoder")
     print(
@@ -677,12 +788,21 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             answer_secret=case.secret,
             # DSpark cold/hit generation is not bit-identical; skip H3 for it.
             check_output=case.check_output,
+            pressure_prompts=pressure_ids or None,
+            pressure_settle_seconds=case.pressure_settle_seconds,
             tag=case.case_name,
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]
+        # Driver-node SSD footprint evidence: the storage tier must have
+        # received the pressure spills for the R2/R3 hits to mean anything.
+        _report_ssd_offload_usage(config, tag=case.case_name)
         return summary
 
     with _ControlServer(case.control_port, expected_clients=config.num_nodes - 1) as control:
+        # After the followers are connected a skip exits both nodes cleanly
+        # (the context exit broadcasts the follower exit) instead of leaving
+        # them blocked on the control port until the readiness timeout.
+        _require_mooncake_ssd_offload(config)
 
         def build_leg(use_pool: bool, case_name: str):
             return _driver_leg(
@@ -709,4 +829,8 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             perf_seed_block_tokens=case.perf_seed_block_tokens,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
             trim_perf_waves=case.trim_perf_waves,
+            # Tier-3 legs loosen the throughput gate: spilled pages reload
+            # through the storage tier, which costs throughput without being a
+            # pool defect (TIER3_THROUGHPUT_LIMIT in kv_pool_watch).
+            throughput_limit=AB_THROUGHPUT_LIMIT if case.throughput_limit is None else case.throughput_limit,
         )

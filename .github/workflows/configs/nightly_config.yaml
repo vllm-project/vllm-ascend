@@ -153,6 +153,17 @@ a3:
       - name: glm53-flash-pd-mooncake-128k
         tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k
         size: 2
+      # Tier-3 (DRAM + SSD) counterpart of the PD mooncake case above: same
+      # engines and oracles, mooncake SSD offload storage tier plus two
+      # distinct 130K pressure prompts between the cold write and the hit
+      # rounds (PR #24542's tier-3 way). The offload root defaults to
+      # /tmp/kv_pool_pd_mooncake_ssd on each node - provision it on fast
+      # local storage with space for the spilled working set, and the runner
+      # image needs Mooncake >= 0.3.11 plus the SSD prefetch
+      # (kvcache-ai/Mooncake#4272); older images skip the case cleanly.
+      - name: glm53-flash-pd-mooncake-128k-ssd
+        tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k_ssd
+        size: 2
   single_node:
     test_config:
       - name: dsv41-memcache-colocation-64k

@@ -307,6 +307,35 @@ def _reset_local_prefix_cache(runner: Any) -> bool:
     return False
 
 
+def assert_distinct_prompts(
+    reference: Sequence[int],
+    samples: Sequence[Sequence[int]],
+    *,
+    tag: str = "",
+) -> None:
+    """Each pressure prompt must be an independent payload, not a repeat of the cold write.
+
+    A pressure prompt that repeats the cold-write token sequence reuses the same
+    external keys after the local cache reset, so it adds no KV payload and never
+    grows the working set the eviction watermark relies on.
+    """
+    reference_ids = list(reference)
+    for index, sample in enumerate(samples):
+        assert list(sample) != reference_ids, (
+            f"[{tag}] pressure prompt {index} repeats the cold-write token sequence; "
+            "it reuses the same external keys and cannot grow the working set"
+        )
+    for left in range(len(samples)):
+        for right in range(left + 1, len(samples)):
+            assert list(samples[left]) != list(samples[right]), (
+                f"[{tag}] pressure prompts {left} and {right} are identical"
+            )
+    print(
+        f"[kv_pool_ssd] {tag} {len(samples)} pressure prompts are distinct from the cold write",
+        flush=True,
+    )
+
+
 def run_pool_hit_sequence(
     runner: Any,
     *,
@@ -321,6 +350,8 @@ def run_pool_hit_sequence(
     reset_local_cache: bool = False,
     check_output: bool = True,
     answer_secret: str | None = None,
+    pressure_prompts: list[list[int]] | None = None,
+    pressure_settle_seconds: float = 0.0,
     tolerance: float = 0.9,
     tag: str = "",
 ) -> dict[str, Any]:
@@ -330,7 +361,16 @@ def run_pool_hit_sequence(
     ``answer_secret`` asserts the cold and hit answers. ``replicas`` scales with
     DP size. ``lcm_block_size`` / ``expected_hit_tokens`` enable exact hit-token
     checks. ``reset_local_cache`` is for hybrid cases. ``check_output=False``
-    skips H3 (DSpark and dummy-weight cases).
+    skips H3 (DSpark and dummy-weight cases). ``pressure_prompts`` are distinct
+    cold prompts decoded between R1 and R2: tier-3 (DRAM+SSD) cases use them to
+    push the oldest pages - the shared prefix - past the pool's eviction
+    watermark and down to the storage tier, so R2/R3 keep the full expected
+    hit count only when the storage tier serves the spilled pages back. They
+    must be independent payloads, which ``assert_distinct_prompts`` enforces:
+    a prompt that repeats the cold write reuses its external keys and never
+    grows the working set. ``pressure_settle_seconds`` lets an asynchronously
+    offloading backend finish its write-back before the hit rounds read the
+    prefix back (0 keeps the sequence tight for synchronous tiers).
     """
     prompt_a = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     prompt_b = build_pool_prompts(prompt_tokens)[1]
@@ -378,8 +418,23 @@ def run_pool_hit_sequence(
         )
 
     # R1: cold start writes the pool; writes are visible when generate() returns.
+    if pressure_prompts:
+        assert_distinct_prompts(prompt_a, pressure_prompts, tag=tag)
     cold, cold_texts = _generate(prompt_a)
     snap1 = snapshot_metrics(runner)
+
+    # Tier-3 pressure (optional): distinct cold prompts between R1 and R2 push
+    # the DRAM tier past its eviction watermark, spilling the oldest pages -
+    # the shared prefix - down to the storage tier. The pressure prompts are
+    # disjoint content, so they add no external hits to the R1->R2 delta.
+    for index, pressure_ids in enumerate(pressure_prompts or []):
+        _generate(pressure_ids)
+        print(
+            f"[kv_pool_pressure] {tag} {index + 1}/{len(pressure_prompts)} tokens={len(pressure_ids)}",
+            flush=True,
+        )
+    if pressure_prompts and pressure_settle_seconds > 0:
+        time.sleep(pressure_settle_seconds)
 
     # R2: first hit
     hit_1, hit_1_texts = _generate(prompt_a)
@@ -435,6 +490,13 @@ def run_pool_hit_sequence(
 # --- A/B runner -------------------------------------------------------------
 
 AB_THROUGHPUT_LIMIT = 0.85
+# The three-tier cases pass this instead: spilled pages reload through the
+# storage tier, which costs throughput without being a pool defect. The nightly
+# runs measured so far put the A/B ratio between 0.880 and 0.976 (deltas -2.4%
+# to -12.0%), so 0.80 still leaves room for the storage tier while failing a
+# pool that gives up more than a fifth of the control leg. The DRAM-only cases
+# keep the tighter 0.85 default.
+TIER3_THROUGHPUT_LIMIT = 0.80
 # 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests. The
 # first 3 waves are discarded because pool write-back and scheduler state take
 # longer than one wave to settle, so only waves 4-8 (80 requests) are timed.
@@ -750,6 +812,7 @@ def run_pool_ab(
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
     trim_perf_waves: bool = False,
+    throughput_limit: float = AB_THROUGHPUT_LIMIT,
 ) -> PoolABReport:
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
@@ -847,9 +910,7 @@ def run_pool_ab(
             flush=True,
         )
     perf_bad = (not perf_invalid) and (
-        a.result is not None
-        and b.result is not None
-        and a_result.throughput < b_result.throughput * AB_THROUGHPUT_LIMIT
+        a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_limit
     )
     if token_diff:
         _report_token_diff(a_result, b_result)
