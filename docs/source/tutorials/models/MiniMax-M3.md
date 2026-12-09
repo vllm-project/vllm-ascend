@@ -47,6 +47,8 @@ For multi-node deployment, verify the communication environment by following [Ve
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 You can use the official all-in-one Docker image. For the available image tags and published versions, refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 **Step 1:** Download the latest Docker image
@@ -2966,7 +2968,7 @@ Use the following adjustments as starting points for the target workload. Rechec
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter only covers issues specific to MiniMax-M3.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers issues specific to MiniMax-M3 and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: How can I reinstall vLLM Ascend?**
 
@@ -2989,3 +2991,7 @@ For common environment, installation, and general parameter issues, please refer
     }
   }
   ```
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

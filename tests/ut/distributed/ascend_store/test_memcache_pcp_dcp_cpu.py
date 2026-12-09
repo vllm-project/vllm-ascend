@@ -84,7 +84,7 @@ def _load_production():
         {"get_group_layer_layouts", "get_group_layout", "get_group_physical_specs", "get_dcp_pool_storage_formats"},
     )
     load(str(_ROOT / "vllm_ascend/core/kv_cache_config_builder.py"), {"_attach_transfer_and_speculation_metadata"})
-    load("metadata.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
+    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
     constants: list[ast.stmt] = [

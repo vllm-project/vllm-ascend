@@ -428,6 +428,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     input_batch = SimpleNamespace(
         num_reqs=2,
         num_reqs_after_padding=4,
+        mamba_prefill_checkpoints=None,
         num_tokens=2 * (num_spec + 1),
         num_tokens_after_padding=4 * (num_spec + 1),
         is_prefilling_np=np.array([False, False, False, False]),
@@ -497,6 +498,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
     input_batch = SimpleNamespace(
         num_reqs=3,
         num_reqs_after_padding=3,
+        mamba_prefill_checkpoints=None,
         num_tokens=6 + 2 * num_draft_tokens,
         num_tokens_after_padding=6 + 2 * num_draft_tokens,
         is_prefilling_np=np.array([True, True, False]),
@@ -687,6 +689,7 @@ def test_mamba_padding_is_independent_of_pcp_context(
     batch = SimpleNamespace(
         num_reqs=1,
         num_reqs_after_padding=2,
+        mamba_prefill_checkpoints=None,
         num_tokens=3,
         num_tokens_after_padding=8,
         is_dummy=False,
@@ -1482,6 +1485,7 @@ def test_prepare_attn_uses_promised_varlen_capture_bound(mock_build_attn_metadat
     input_batch = SimpleNamespace(
         num_reqs=16,
         num_reqs_after_padding=16,
+        mamba_prefill_checkpoints=None,
         num_tokens=16,
         num_tokens_after_padding=16,
         is_prefilling_np=np.zeros(16, dtype=bool),
@@ -1537,6 +1541,7 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     batch = SimpleNamespace(
         num_reqs=4,
         num_reqs_after_padding=6,
+        mamba_prefill_checkpoints=None,
         num_tokens=9,
         num_tokens_after_padding=12,
         is_prefilling_np=np.array([False, True, True, False]),
