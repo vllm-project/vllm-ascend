@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import replace
 
 import torch
@@ -23,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -41,7 +43,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 
 def _make_int8_block_view(
@@ -338,6 +340,42 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
         )
 
 
+def prepare_hisparse_offloading_kv_cache_config(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+) -> KVCacheConfig:
+    """Recompute ``kv_tp_replicas`` over only offloaded HiSparse groups.
+
+    On vLLM v0.34.0, HiSparse's resident/hot groups are raw page pools with
+    no TP metadata, so the whole-model ``kv_tp_replicas`` collapses to 1 and
+    disables single-copy CPU offloading on TP > 1. Evaluate replicas over
+    ``get_offloading_group_ids(kv_cache_config)`` without mutating the
+    caller's config.
+    """
+    if (
+        getattr(kv_cache_config, "num_blocks", 0) <= 0
+        or getattr(kv_cache_config, "hisparse_host_num_blocks", None) is None
+    ):
+        return kv_cache_config
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if parallel_config is None:
+        return kv_cache_config
+    selected_group_ids = get_offloading_group_ids(kv_cache_config)
+    if not selected_group_ids:
+        return kv_cache_config
+    selected_groups = [kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids]
+    selected_tp_replicas = kv_cache_groups_tp_replicas(
+        selected_groups,
+        parallel_config.tensor_parallel_size,
+        parallel_config.decode_context_parallel_size,
+    )
+    if selected_tp_replicas == getattr(kv_cache_config, "kv_tp_replicas", None):
+        return kv_cache_config
+    prepared = copy(kv_cache_config)
+    prepared.kv_tp_replicas = selected_tp_replicas
+    return prepared
+
+
 class AscendOffloadingConnector(OffloadingConnector):
     """vLLM OffloadingConnector with an Ascend layout adapter."""
 
@@ -349,7 +387,13 @@ class AscendOffloadingConnector(OffloadingConnector):
         role: KVConnectorRole,
         kv_cache_config: KVCacheConfig,
     ) -> None:
-        super().__init__(vllm_config, role, kv_cache_config)
+        prepared_config = (
+            prepare_hisparse_offloading_kv_cache_config(vllm_config, kv_cache_config)
+            if vllm_version_is("0.34.0")
+            else kv_cache_config
+        )
+        super().__init__(vllm_config, role, prepared_config)
+        self._kv_cache_config = kv_cache_config
         connector_worker = self.connector_worker
         if connector_worker is not None:
             self.connector_worker = AscendOffloadingConnectorWorker(
