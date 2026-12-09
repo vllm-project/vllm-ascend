@@ -979,6 +979,8 @@ Expected output: MetaService starts successfully with no errors.
 
     `use_layerwise` can be set to `true` to enable per-layer KV access, supported by both the Mooncake and Memcache backends. Decode nodes can use it with `save_decode_cache` to save generated KV. Set `enable_lookup: true` separately if Decode should load from the pool.
 
+    With Memcache, `use_layerwise=true` and `--enforce-eager`, ordinary single-group attention waits for loaded KV on the NPU stream, allowing the host to continue dispatching layers while GET runs. This applies when layers have independent KV buffers, with no HBM slot reuse, recurrent state, shared KV sources, KVPP, or companion draft caches. These other layouts and graph execution retain their existing load synchronization. Failed loads still report invalid blocks for recomputation; unexpected GET exceptions are reported before this step's transfer results are returned. Failures in the NPU load event protocol terminate the worker to avoid leaving inference or shutdown waiting indefinitely.
+
     To start proxy_server and run inference, refer to the corresponding sub-steps in "PD Disaggregation Scenario" of [Scenario 1: Mooncake Backend](#scenario-1-mooncake-backend).
 
     Expected output: Same as Mooncake scenario, returns OpenAI Completions API JSON response.
