@@ -46,7 +46,8 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
     cache = copy(vllm_config.cache_config)
     # Core can rewrite CacheConfig.block_size after workers are spawned.
     # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
+    groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, groups))
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)
@@ -58,7 +59,7 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
         str(model.model),
         str(getattr(revision, "resolved", revision)),
         str(getattr(model, "code_revision", None)),
-        hash_config(model),
+        getattr(model, "_ascend_cp_pool_model_hash", None) or hash_config(model),
         hash_config(cache),
         hash_config(speculative) if speculative is not None else None,
         hash_config(load_config) if load_config is not None else None,

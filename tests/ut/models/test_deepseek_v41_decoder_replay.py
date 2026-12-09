@@ -13,11 +13,13 @@ from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
 
 
-@pytest.mark.parametrize(("pcp_size", "prefix_caching"), [(1, True), (2, True), (2, False)])
+@pytest.mark.parametrize(
+    ("pcp_size", "dcp_size", "prefix_caching"), [(1, 1, True), (2, 1, True), (2, 1, False), (2, 2, False)]
+)
 @pytest.mark.parametrize("dp_size", [1, 2])
 @pytest.mark.parametrize("pp_size", [1, 2])
 @pytest.mark.parametrize("sequence_parallel", [False, True])
-def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size, pp_size, sequence_parallel):
+def test_decoder_replay_with_parallel_layouts(pcp_size, dcp_size, prefix_caching, dp_size, pp_size, sequence_parallel):
     model = SimpleNamespace(
         config=SimpleNamespace(kv_source_layer_ids=[0], sliding_window=2, engram_layer_ids=[]),
         end_layer=3,
@@ -35,15 +37,20 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
             pipeline_parallel_size=pp_size,
             prefill_context_parallel_size=pcp_size,
             data_parallel_size=dp_size,
-            decode_context_parallel_size=1,
+            tensor_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
             use_ubatching=False,
         ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True),
+        model_config=SimpleNamespace(enforce_eager=True),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE if dcp_size > 1 else CUDAGraphMode.FULL_DECODE_ONLY
+        ),
         speculative_config=None,
         lora_config=None,
     )
     replay = replay_mod.make_decoder_replay(model, config)
-    if sequence_parallel:
+    if sequence_parallel or (dcp_size > 1 and pp_size > 1):
         assert replay is None
         assert model.decoder_replay_start == model.end_layer
         return

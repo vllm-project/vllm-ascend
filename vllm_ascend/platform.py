@@ -919,6 +919,19 @@ class NPUPlatform(Platform):
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
+        # V4.1 weight loading updates the HF config on workers only. Freeze the
+        # pool model identity while the scheduler and workers still share it.
+        if (
+            vllm_config.model_config.architecture == "DeepseekV41ForCausalLM"
+            and vllm_config.parallel_config.decode_context_parallel_size > 1
+            and vllm_config.kv_transfer_config is not None
+            and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            and not hasattr(vllm_config.model_config, "_ascend_cp_pool_model_hash")
+        ):
+            from vllm.config.utils import hash_config
+
+            vllm_config.model_config._ascend_cp_pool_model_hash = hash_config(vllm_config.model_config)
+
     @classmethod
     def set_additional_forward_context(
         cls,
