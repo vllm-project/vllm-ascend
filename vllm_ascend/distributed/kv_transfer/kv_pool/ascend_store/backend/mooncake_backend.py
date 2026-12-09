@@ -321,6 +321,16 @@ class MooncakeBackend(Backend):
     layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
 
+    @staticmethod
+    def require_standalone_pool() -> None:
+        config = MooncakeStoreConfig.load_from_env()
+        if config.global_segment_size != 0:
+            raise AssertionError(
+                "Mooncake KV pooling requires a standalone pool: set "
+                "global_segment_size=0 in MOONCAKE_CONFIG_PATH (or "
+                "MOONCAKE_GLOBAL_SEGMENT_SIZE=0) and start separate mooncake_client holders."
+            )
+
     @classmethod
     def bind_layerwise_keys(
         cls,

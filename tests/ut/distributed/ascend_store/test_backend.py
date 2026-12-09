@@ -28,6 +28,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
     get_backend_class,
+    require_standalone_pool,
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import base as backend_base
@@ -82,6 +83,37 @@ class _FakeTextFile:
 
     def __iter__(self):
         return iter(self._lines)
+
+
+class TestStandalonePoolGuard(unittest.TestCase):
+    def test_memcache_requires_zero_client_dram(self):
+        with (
+            tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as config_file,
+            patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": config_file.name}),
+        ):
+            for size in ("0GB", "0 MB", "1GB"):
+                config_file.seek(0)
+                config_file.truncate()
+                config_file.write(f"ock.mmc.local_service.dram.size = {size}\n")
+                config_file.flush()
+                if size == "1GB":
+                    with self.assertRaisesRegex(AssertionError, "standalone pool"):
+                        require_standalone_pool("memcache")
+                else:
+                    require_standalone_pool("memcache")
+
+    def test_mooncake_respects_effective_segment_size(self):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as config_file:
+            json.dump({"global_segment_size": "1GB"}, config_file)
+            config_file.flush()
+            with patch.dict(os.environ, {"MOONCAKE_CONFIG_PATH": config_file.name}, clear=False):
+                with patch.dict(os.environ, {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "0"}):
+                    require_standalone_pool("mooncake")
+                with (
+                    patch.dict(os.environ, {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "1GB"}),
+                    self.assertRaisesRegex(AssertionError, "standalone pool"),
+                ):
+                    require_standalone_pool("mooncake")
 
 
 # =========================================================================

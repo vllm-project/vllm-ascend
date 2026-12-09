@@ -34,6 +34,7 @@ from vllm.v1.request import Request
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
+    require_standalone_pool,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
@@ -206,6 +207,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
         self.backend_name = extra_config.get("backend", "mooncake").lower()
+        require_standalone_pool(self.backend_name)
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
             if self.use_layerwise or self.kv_role != "kv_both":

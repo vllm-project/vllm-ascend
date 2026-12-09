@@ -39,6 +39,15 @@ from vllm_ascend.utils import vllm_version_is
 SLAB_ALIGNMENT = 2 * 1024 * 1024
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_connector_config(monkeypatch):
+    # These connector fixtures omit the deployment's MemCache config file.
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.require_standalone_pool",
+        lambda backend: None,
+    )
+
+
 def _checkpoint(model, revision=None, *, model_weights=""):
     return SimpleNamespace(
         model=model,

@@ -43,6 +43,14 @@ def get_backend_class(backend_name: str) -> type[Any] | None:
     return _load_backend_class(backend_name.strip().lower())
 
 
+def require_standalone_pool(backend_name: str) -> None:
+    """Reject in-process pool ownership for the supported external stores."""
+    if backend_name in {"memcache", "mooncake"}:
+        backend_class = get_backend_class(backend_name)
+        assert backend_class is not None
+        backend_class.require_standalone_pool()
+
+
 def resolve_backend(extra_config: Mapping[str, Any]) -> tuple[str, type[Any] | None]:
     """Resolve the configured name and class, preserving strict whitespace validation."""
     backend_name = str(extra_config.get("backend", "mooncake")).lower()

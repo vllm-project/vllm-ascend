@@ -278,6 +278,14 @@ class TestLookupKeyServer(unittest.TestCase):
 
 
 class TestAscendStoreConnector(unittest.TestCase):
+    def setUp(self):
+        # Connector tests use synthetic configs without backend config files.
+        self._standalone_guard = patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.require_standalone_pool"
+        )
+        self._standalone_guard.start()
+        self.addCleanup(self._standalone_guard.stop)
+
     def test_sleep_wake_reaches_worker_store(self):
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
         connector.connector_worker = MagicMock()
@@ -853,6 +861,11 @@ class TestAscendStoreConnectorLayerwise(unittest.TestCase):
     """Test connector methods that are specific to layerwise mode."""
 
     connector_mod: types.ModuleType
+
+    def setUp(self):
+        self._standalone_guard = patch.object(self.connector_mod, "require_standalone_pool")
+        self._standalone_guard.start()
+        self.addCleanup(self._standalone_guard.stop)
 
     @classmethod
     def setUpClass(cls):

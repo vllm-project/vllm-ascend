@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from copy import copy
@@ -232,6 +233,31 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+
+    @staticmethod
+    def require_standalone_pool() -> None:
+        config_path = os.getenv("MMC_LOCAL_CONFIG_PATH")
+        if not config_path:
+            raise AssertionError("MemCache KV pooling requires MMC_LOCAL_CONFIG_PATH for a standalone pool client.")
+        dram_size = None
+        with open(config_path, encoding="utf-8") as config_file:
+            for line in config_file:
+                line = line.strip()
+                if not line or line.startswith(("#", ";")):
+                    continue
+                key, separator, value = line.partition("=")
+                if separator and key.strip() == "ock.mmc.local_service.dram.size":
+                    if dram_size is not None:
+                        raise AssertionError(
+                            "MemCache KV pooling has duplicate dram.size entries in MMC_LOCAL_CONFIG_PATH."
+                        )
+                    dram_size = value.split("#", 1)[0].strip()
+        if dram_size is None or re.fullmatch(r"0+(?:\.0+)?\s*(?:[KMGT]?B)?", dram_size, re.I) is None:
+            raise AssertionError(
+                "MemCache KV pooling requires a standalone pool: set "
+                "ock.mmc.local_service.dram.size=0GB in the vLLM MMC_LOCAL_CONFIG_PATH "
+                "and start a separate MemCache process with nonzero DRAM."
+            )
 
     @classmethod
     def bind_layerwise_keys(
