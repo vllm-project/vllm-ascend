@@ -20,7 +20,8 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -80,6 +81,24 @@ class Incident:
 
 MANUAL_TRIGGER_REQ_ID = "__manual_trigger__"
 MANUAL_TRIGGER_TYPE = "manual_trigger"
+
+
+def batch_row_by_id(batch: Any, req_id: str) -> int | None:
+    mapping = getattr(batch, "req_id_to_index", None)
+    ids = getattr(batch, "req_ids", None)
+    if isinstance(mapping, dict):
+        idx = mapping.get(req_id)
+        if idx is None or idx < 0:
+            return None
+        if isinstance(ids, (list, tuple)) and (idx >= len(ids) or ids[idx] != req_id):
+            return None
+        return idx
+    if isinstance(ids, (list, tuple)):
+        try:
+            return ids.index(req_id)
+        except ValueError:
+            pass
+    return None
 
 
 def iter_local_request_rows(
@@ -381,6 +400,16 @@ class RequestGuardStore:
         with self._lock:
             return self._by_req.get(str(req_id))
 
+    @contextmanager
+    def read_states(self) -> Iterator[Mapping[str, RequestGuardState]]:
+        """Borrow current rows to copy a CPU batch under one Store lock."""
+        with self._lock:
+            yield self._by_req
+
+    def has_finished(self) -> bool:
+        with self._lock:
+            return bool(self._finished)
+
     def get_or_create(self, req_id: str) -> RequestGuardState:
         """Return existing state, or create once for a live request.
 
@@ -593,12 +622,14 @@ class RequestGuardStore:
 
     # ---- IO helpers -------------------------------------------------------
 
-    def append_output_ids(self, req_id: str, token_ids: list[int]) -> None:
+    def append_output_ids(self, req_id: str, token_ids: list[int], *, expected_state=None) -> None:
         if not req_id or not token_ids:
             return
         rid = str(req_id)
         with self._lock:
             state = self._by_req.get(rid)
+            if expected_state is not None and (state is None or state is not expected_state()):
+                return
             if state is None:
                 # New live request, or post-reap late async append (zombie).
                 state = RequestGuardState(req_id=rid)

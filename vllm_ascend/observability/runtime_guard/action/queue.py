@@ -20,15 +20,46 @@ from __future__ import annotations
 import queue
 import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_config._defaults import ACTION_QUEUE_MAX_SIZE
 
 logger = init_logger_ascend(__name__)
 
-# Sentinel to stop the worker loop.
-_STOP = object()
+
+class _QueuedJob(NamedTuple):
+    run: Callable[[], None] | None
+    reap: bool = False
+    on_discard: Callable[[], None] | None = None
+
+
+_STOP = _QueuedJob(None)
+
+
+class _JobQueue(queue.Queue[_QueuedJob]):
+    """One FIFO with independent limits for waiting ordinary jobs and reaps."""
+
+    def __init__(self, capacity: int) -> None:
+        super().__init__(maxsize=capacity + 1 if capacity > 0 else 0)
+        self._ordinary_capacity = capacity
+        self._reap_waiting = False
+
+    # Queue calls both hooks under its mutex, including when stop() drains it.
+    def _put(self, item: _QueuedJob) -> None:
+        if item.reap:
+            if self._reap_waiting:
+                raise queue.Full
+            self._reap_waiting = True
+        elif 0 < self._ordinary_capacity <= self._qsize() - int(self._reap_waiting):
+            raise queue.Full
+        super()._put(item)
+
+    def _get(self) -> _QueuedJob:
+        item = super()._get()
+        if item.reap:
+            self._reap_waiting = False
+        return item
 
 
 class ActionQueue:
@@ -55,7 +86,7 @@ class ActionQueue:
             maxsize = ACTION_QUEUE_MAX_SIZE
         self._maxsize = maxsize
         # One additional slot for the processor's single in-flight reap.
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=maxsize + 1 if maxsize > 0 else maxsize)
+        self._queue = _JobQueue(maxsize)
         self._name = name
         self._thread: threading.Thread | None = None
         self._started = False
@@ -84,6 +115,7 @@ class ActionQueue:
         )
 
     def stop(self, *, timeout: float = 2.0) -> None:
+        callbacks = []
         with self._lock:
             if not self._started:
                 return
@@ -93,7 +125,9 @@ class ActionQueue:
             dropped = 0
             while True:
                 try:
-                    self._queue.get_nowait()
+                    on_discard = self._queue.get_nowait().on_discard
+                    if on_discard is not None:
+                        callbacks.append(on_discard)
                     self._queue.task_done()
                     dropped += 1
                 except queue.Empty:
@@ -111,6 +145,11 @@ class ActionQueue:
             thread = self._thread
             self._thread = None
             self._started = False
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.exception("[runtime_guard] discarded job cleanup failed")
         if thread is not None:
             thread.join(timeout=timeout)
         with self._lock:
@@ -123,6 +162,7 @@ class ActionQueue:
         heavy: bool = False,
         dedupe_key: Any | None = None,
         reserve_reap_slot: bool = False,
+        on_discard: Callable[[], None] | None = None,
     ) -> bool:
         """Enqueue ``job``. Return True if queued or run; False if dropped.
 
@@ -132,6 +172,7 @@ class ActionQueue:
 
         ``dedupe_key``: if another job with the same key is already queued or
         running, return False without enqueueing.
+        ``on_discard`` runs if stop() removes an accepted job before execution.
         """
         drop = heavy or reserve_reap_slot
         run_inline = False
@@ -169,9 +210,7 @@ class ActionQueue:
                             self._pending_keys.discard(_key)
 
             try:
-                if not reserve_reap_slot and 0 < self._maxsize <= self._queue.qsize():
-                    raise queue.Full
-                self._queue.put_nowait(_wrapped)
+                self._queue.put_nowait(_QueuedJob(_wrapped, reserve_reap_slot, on_discard))
                 return True
             except queue.Full:
                 if dedupe_key is not None:
@@ -199,9 +238,9 @@ class ActionQueue:
         while True:
             item = self._queue.get()
             try:
-                if item is _STOP:
+                if item.run is None:
                     return
-                item()
+                item.run()
             except Exception:
                 logger.exception("[runtime_guard] async sink job failed")
             finally:

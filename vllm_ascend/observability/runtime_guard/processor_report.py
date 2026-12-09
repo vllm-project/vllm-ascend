@@ -153,12 +153,18 @@ class RuntimeGuardReportMixin:
     ) -> None:
         if not write_report and action_override is None:
             return
+        # Both queued token_repeat batches and terminal drains can outlive a
+        # runner batch. Resolve IO and blocks by live request identity.
+        batch = self._last_input_batch
+        if alert.incident_type == "token_repeat":
+            alert.req_idx = None
+            batch = None
         if alert.block_ids is None or not alert.block_ids:
             alert.block_ids = block_ids_for_request(
                 self.runner,
                 alert.req_id,
                 alert.req_idx,
-                input_batch=self._last_input_batch,
+                input_batch=batch,
             )
         if arm_wave is not None:
             alert.wave = arm_wave
@@ -180,11 +186,10 @@ class RuntimeGuardReportMixin:
             scheduler_output=self._scheduler_output_for_step,
         )
         detail = io_mgr.merge_into_detail(detail, snap)
-        detail = self._enrich_detail_with_block_meta(
-            detail,
-            alert.req_id,
-            alert.req_idx,
-        )
+        if alert.incident_type == "token_repeat":
+            detail["block_ids"] = list(alert.block_ids)
+        else:
+            detail = self._enrich_detail_with_block_meta(detail, alert.req_id, alert.req_idx)
         self.action_executor.handle(
             alert,
             detail=detail,

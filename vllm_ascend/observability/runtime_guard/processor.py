@@ -86,7 +86,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
     _lock: ClassVar[threading.Lock] = threading.Lock()
     # Terminal-reap job in flight (see _reap_finished_requests). Class-level
     # default keeps bare test stand-ins (no _init_from_runner) working.
-    _reap_job_inflight: ClassVar[bool] = False
+    _reap_job_inflight: bool = False
 
     def __new__(cls, runner: Any | None = None):
         # ``RuntimeGuardProcessor(runner)`` is an alias of :meth:`bind`.
@@ -416,21 +416,26 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         Submit at most one reap to the worker using its reserved queue slot.
         Only test doubles without the ActionQueue contract run inline.
         """
+        if not RequestGuardStore.get().has_finished():
+            return
         with self._reap_lock:
             if self._reap_job_inflight:
                 return  # the queued job lists reapable state at run time
             self._reap_job_inflight = True
         try:
             queue = self.action_executor.action_queue
-            ok = queue.submit(self._reap_job, reserve_reap_slot=True)
+            ok = queue.submit(self._reap_job, reserve_reap_slot=True, on_discard=self._reap_discarded)
         except Exception:
             ok = None
         if ok is True:
             return  # queued; _reap_job clears the flag in its finally
-        with self._reap_lock:
-            self._reap_job_inflight = False
+        self._reap_discarded()
         if ok is not False:
             self._run_reap_locked()
+
+    def _reap_discarded(self) -> None:
+        with self._reap_lock:
+            self._reap_job_inflight = False
 
     def _reap_job(self) -> None:
         retained: list[Any] = []

@@ -35,6 +35,7 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     runner_pp_rank,
     runner_tp_rank,
 )
+from vllm_ascend.observability.runtime_guard.state import batch_row_by_id
 
 logger = init_logger_ascend(__name__)
 
@@ -249,22 +250,22 @@ def block_ids_for_request(
                 return parsed
 
     if input_batch is None:
+        # For ID-only lookups the persistent MRV2 owner is authoritative.
+        # A batch can still refer to a slot that has since been reassigned.
+        if req_idx is None and isinstance(getattr(getattr(runner, "req_states", None), "req_id_to_index", None), dict):
+            idx = _state_idx_from_req_states(runner, req_id)
+            blocks = _block_ids_from_v2_block_tables(
+                runner,
+                state_idx=idx,
+                kv_cache_group=kv_cache_group,
+            )
+            return blocks if idx == _state_idx_from_req_states(runner, req_id) else []
         # V2: runner.input_batch stays None; prefer execute_model_state batch
         # while it still exists (pre-sample / mid-execute).
         input_batch = _runner_input_batch(runner)
 
     if input_batch is not None:
-        idx = req_idx
-        if idx is None:
-            mapping = getattr(input_batch, "req_id_to_index", None)
-            if isinstance(mapping, dict) and req_id in mapping:
-                idx = int(mapping[req_id])
-            else:
-                req_ids = list(getattr(input_batch, "req_ids", None) or [])
-                try:
-                    idx = req_ids.index(req_id)
-                except ValueError:
-                    idx = None
+        idx = req_idx if req_idx is not None else batch_row_by_id(input_batch, req_id)
         if idx is not None:
             idx = int(idx)
             table = _block_table_for_group(input_batch, kv_cache_group)
@@ -274,7 +275,8 @@ def block_ids_for_request(
                     if num_blocks <= 0:
                         return []
                     row = table.block_table.np[idx, :num_blocks]
-                    return [int(x) for x in row.tolist()]
+                    blocks = [int(x) for x in row.tolist()]
+                    return blocks if req_idx is not None or batch_row_by_id(input_batch, req_id) == idx else []
                 except Exception:
                     # Not a host-mirrored v1 table (e.g. wrong idx); try v2 paths.
                     pass

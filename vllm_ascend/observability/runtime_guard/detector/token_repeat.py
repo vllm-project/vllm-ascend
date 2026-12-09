@@ -124,19 +124,17 @@ class TokenRepeatDetector(ConfigBackedDetector):
         # (see warmup) so a hot-reload enable cannot stall the engine
         # thread's lock-free epoch snapshot.
         with self._lock:
-            self._pending_warmup = False
             super().refresh_from_config()
             pending_warmup = self._pending_warmup
+            self._pending_warmup = False
         if pending_warmup:
             self.warmup()
 
     def _enable_pattern(self) -> None:
         # Re-enable/config changes begin a new monitored suffix. Shared IO may
         # still contain history retained for other enabled detectors.
-        store = RequestGuardStore.get()
-        for rid in store.list_req_ids():
-            state = store.get_state(rid)
-            if state is not None:
+        with RequestGuardStore.get().read_states() as live:
+            for rid, state in live.items():
                 self._consumed_len[rid] = len(state.output_token_ids)
                 self._owners[rid] = ref(state)
         # Built outside the detector lock by refresh_from_config → warmup().
@@ -151,8 +149,6 @@ class TokenRepeatDetector(ConfigBackedDetector):
         super()._apply_detector_section(candidate)
         if was_enabled and not self.enabled and epoch == self._epoch:
             self.on_disabled()
-        if not self.enabled:
-            self._warmup_failed.clear()
         if self.enabled and (not was_enabled or epoch != self._epoch):
             self._enable_pattern()
 
@@ -171,22 +167,26 @@ class TokenRepeatDetector(ConfigBackedDetector):
         from vllm_ascend.observability.runtime_guard.detector.pattern_backend import load_pattern_backend
         from vllm_ascend.observability.runtime_guard.rank_gate import should_run_anomaly_check_on_rank
 
-        if self._runner is not None and not should_run_anomaly_check_on_rank(self._runner):
-            return
         for _ in range(_WARMUP_REBUILD_LIMIT):
             with self._lock:
                 if self._warming or self._backend is not None or not self.enabled or self.warmup_failed:
                     return
+                runner, think_end, epoch = self._runner, self._think_end, self._epoch
+                if runner is not None and not should_run_anomaly_check_on_rank(runner):
+                    return
                 self._warming = True
-                epoch = self._epoch
             try:
-                backend = load_pattern_backend(self._runner, self._think_end)
+                backend = load_pattern_backend(runner, think_end)
             except Exception as exc:
                 # Optional detection must not break model initialization or the bus.
                 # Latch off enqueue (see manager.token_repeat_enabled) until disable/re-enable.
                 with self._lock:
                     self._warming = False
-                self._warmup_failed.set()
+                    if not self.enabled:
+                        return
+                    if self._epoch != epoch:
+                        continue
+                    self._warmup_failed.set()
                 logger.warning(
                     "[runtime_guard: token_repeat] pattern warmup failed; latching off CPU detect until "
                     "detector.token_repeat.enabled is turned off then on again: %s",
@@ -201,6 +201,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 if not self.enabled or self.warmup_failed or self._backend is not None:
                     return
             # Epoch moved while the build ran: drop these tables, rebuild.
+        with self._lock:
+            self._pending_warmup = self.enabled and self._backend is None and not self.warmup_failed
         logger.warning(
             "[runtime_guard: token_repeat] pattern warmup rebuilt %d times without settling; "
             "retrying on the next config refresh",
@@ -211,7 +213,6 @@ class TokenRepeatDetector(ConfigBackedDetector):
         with self._lock:
             self.on_disabled()
             self._enabled = False
-            self._warmup_failed.clear()  # new runner may fix a prior warmup failure
             super().rebind_runner(runner, runtime_config=runtime_config)
 
     def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
@@ -252,6 +253,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self._fail_counts.clear()
             self._failure_logged.clear()
             self._backend = None
+            self._warmup_failed.clear()
+            self._pending_warmup = False
 
     def check_all(
         self,
@@ -266,34 +269,14 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self.refresh_from_config()
             if expected_epoch is not None and expected_epoch != self._epoch:
                 return []
-            if expected_states is not None:
-                req_ids = [
-                    rid
-                    for rid in req_ids
-                    if (expected := expected_states.get(rid)) is not None
-                    and (owner := expected()) is not None
-                    and RequestGuardStore.get().get_state(rid) is owner
-                ]
-            return self._check_all_locked(sampled_token_ids, req_ids, skip_req_ids)
-
-    def _check_all_locked(
-        self,
-        sampled_token_ids: list[list[int]] | None,
-        req_ids: list[str] | None = None,
-        skip_req_ids: set[str] | None = None,
-    ) -> list[Incident]:
-        if not self.enabled:
-            return []
-
-        req_ids = resolve_batch_req_ids(self._runner, req_ids)
-        if not req_ids:
-            return []
-
-        io_mgr = RequestIoSnapshotManager.get()
-        if sampled_token_ids is not None:
-            io_mgr.append_batch(req_ids, sampled_token_ids)
-
-        return self._check_pattern(req_ids, skip_req_ids)
+            if not self.enabled:
+                return []
+            req_ids = resolve_batch_req_ids(self._runner, req_ids)
+            if not req_ids:
+                return []
+            if sampled_token_ids is not None:
+                RequestIoSnapshotManager.get().append_batch(req_ids, sampled_token_ids, expected_states=expected_states)
+            return self._check_pattern(req_ids, skip_req_ids, expected_states)
 
     def _incident(self, rid, idx, fired_at, reason, rule="", finish=False):
         self._alerted.add(rid)
@@ -342,38 +325,42 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 rid,
             )
 
-    def _check_pattern(self, req_ids, skip_req_ids):
+    def _snapshot_output(self, req_ids, skip_req_ids, expected_states):
+        rows = []
+        seen: set[str] = set()
+        with RequestGuardStore.get().read_states() as live:
+            for idx, rid in enumerate(req_ids):
+                if not rid or rid in seen:
+                    continue
+                seen.add(rid)
+                owner = live.get(rid)
+                if owner is None:
+                    continue
+                if expected_states is not None and (
+                    (expected := expected_states.get(rid)) is None or expected() is not owner
+                ):
+                    continue
+                total = len(owner.output_token_ids)
+                cursor = self._consumed_len.get(rid, 0)
+                previous = self._owners.get(rid)
+                reset = cursor > total or (previous is not None and previous() is not owner)
+                if not reset and previous is not None and (cursor == total or rid in self._failed):
+                    continue
+                skip = bool(skip_req_ids and rid in skip_req_ids) or (not reset and rid in self._alerted)
+                suffix = [] if skip else owner.output_token_ids[0 if reset else cursor :]
+                rows.append((idx, rid, owner, reset, total, skip, suffix))
+        return rows
+
+    def _check_pattern(self, req_ids, skip_req_ids, expected_states):
         backend = self._backend
         if backend is None or self.warmup_failed:
             return []  # Warmup failed or not ready; enqueue is gated by token_repeat_enabled().
         keys, states, inputs, indices = [], [], [], []
-        seen: set[str] = set()
-        io = RequestIoSnapshotManager.get()
-        for idx, rid in enumerate(req_ids):
-            if not rid or rid in seen:
-                continue
-            seen.add(rid)
-            owner = RequestGuardStore.get().get_state(rid)
-            if owner is None:
-                continue
-            if rid in self._owners and self._owners[rid]() is not owner:
+        for idx, rid, owner, reset, total, skip, ids in self._snapshot_output(req_ids, skip_req_ids, expected_states):
+            if reset:
                 self.clear_finished(rid)
             self._owners[rid] = ref(owner)
-            consumed = self._consumed_len.get(rid, 0)
-            # Avoid copying an ever-growing unread suffix for a quarantined
-            # request. A shorter buffer still takes the reset path below.
-            if rid in self._failed:
-                if consumed <= len(owner.output_token_ids):
-                    continue
-                self.clear_finished(rid)
-                self._owners[rid] = ref(owner)
-                consumed = 0
-            total, ids = io.cumulative_output_since(rid, consumed)
-            if consumed > total:
-                self.clear_finished(rid)
-                self._owners[rid] = ref(owner)
-                total, ids = io.cumulative_output_since(rid, 0)
-            if rid in self._alerted or (skip_req_ids and rid in skip_req_ids):
+            if skip:
                 self._consumed_len[rid] = total
                 continue
             if not ids:
@@ -381,7 +368,6 @@ class TokenRepeatDetector(ConfigBackedDetector):
             state = self._states.get(rid)
             if state is None:
                 state = self._states[rid] = backend.start()
-                self._owners[rid] = ref(owner)
                 self._start_offset[rid] = self._consumed_len.get(rid, 0)
             keys.append(rid)
             states.append(state)
@@ -422,58 +408,75 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self._incident(keys[slot], indices[slot], fired_at, reason, rule) for slot, fired_at, reason, rule in events
         ]
 
+    def _drain_terminal_output(self, pending, skipped, alerts):
+        while pending and self._backend is not None:
+            previous = [self._consumed_len.get(rid, 0) for rid in pending]
+            self._retry_armed = False
+            alerts.extend(self.check_all(None, pending, skipped))
+            next_pending = []
+            with RequestGuardStore.get().read_states() as live:
+                for rid in pending:
+                    owner = live.get(rid)
+                    if owner is None or rid in skipped or rid in self._alerted or rid in self._failed:
+                        continue
+                    if self._consumed_len.get(rid, 0) < len(owner.output_token_ids):
+                        next_pending.append(rid)
+            if (
+                next_pending == pending
+                and not self._retry_armed
+                and all(self._consumed_len.get(rid, 0) == cursor for rid, cursor in zip(pending, previous))
+            ):
+                self._failed.update(pending)
+                logger.error(
+                    "[runtime_guard: token_repeat] terminal pattern drain stalled for requests: %s",
+                    pending,
+                )
+                break
+            pending = next_pending
+
+    def _finish_tail(self, backend, rid, state, alerts) -> bool:
+        """Return whether this request needs a fresh state and one more drain."""
+        try:
+            result = backend.finish(state)
+        except Exception:
+            logger.exception("[runtime_guard: token_repeat] pattern finish failed req=%s", rid)
+            try:
+                receipt = backend.progress(state)
+                if receipt is not None:
+                    received, _, fired_at, reason, *rules = receipt
+                    consumed = self._consumed_len[rid] - self._start_offset[rid]
+                    if reason and 0 < fired_at <= received == consumed:
+                        alerts.append(self._incident(rid, None, fired_at, reason, rules[0] if rules else "", True))
+                        return False
+            except Exception:
+                logger.exception("[runtime_guard: token_repeat] pattern finish receipt unavailable req=%s", rid)
+            self._note_pattern_failure(rid)
+            return rid not in self._failed
+        if result.is_ill:
+            alerts.append(self._incident(rid, None, result.fired_at, result.reason, getattr(result, "rule", ""), True))
+        return False
+
     def finish_requests(self, req_ids):
-        """Drain unread output and flush tails BEFORE shared IO is removed."""
+        """Drain unread output, retrying a failed tail before the Store is reaped."""
         with self._lock:
             if not self.enabled:
                 return []
             skipped = RequestGuardStore.get().stopped_req_ids()
             alerts: list[Incident] = []
-            pending = list(req_ids)
-            # Keep folding until every cursor catches up (or backend is gone).
-            while pending and self._backend is not None:
-                # A first-strike retry intentionally rewinds a cursor (no
-                # progress this pass); give it one more pass before flagging.
-                self._retry_armed = False
-                alerts.extend(self.check_all(None, pending, skipped))
-                next_pending = []
-                for rid in pending:
-                    if rid in skipped or rid in self._alerted or rid in self._failed:
-                        continue
-                    owner = RequestGuardStore.get().get_state(rid)
-                    if owner is None:
-                        continue
-                    if self._consumed_len.get(rid, 0) < len(owner.output_token_ids):
-                        next_pending.append(rid)
-                if next_pending == pending and not self._retry_armed:
-                    self._failed.update(pending)
-                    logger.error(
-                        "[runtime_guard: token_repeat] terminal pattern drain could not consume requests: %s",
-                        pending,
-                    )
+            pending = list(dict.fromkeys(req_ids))
+            for _ in range(_MAX_PATTERN_FAILURES_PER_REQUEST):
+                if not pending:
                     break
-                pending = next_pending
-            backend = self._backend
-            if backend is None:
-                return alerts
-            for rid in req_ids:
-                state = self._states.get(rid)
-                if state is None or rid in skipped or rid in self._alerted or rid in self._failed:
-                    continue
-                try:
-                    result = backend.finish(state)
-                    if result.is_ill:
-                        alerts.append(
-                            self._incident(rid, None, result.fired_at, result.reason, getattr(result, "rule", ""), True)
-                        )
-                except Exception:
-                    self._note_pattern_failure(rid)
-                    logger.exception("[runtime_guard: token_repeat] pattern finish failed req=%s", rid)
-                    try:
-                        receipt = backend.progress(state)
-                        if receipt is not None and receipt[3]:
-                            rule = receipt[4] if len(receipt) > 4 else ""
-                            alerts.append(self._incident(rid, None, receipt[2], receipt[3], rule, True))
-                    except Exception:
-                        logger.exception("[runtime_guard: token_repeat] pattern finish receipt unavailable req=%s", rid)
+                self._drain_terminal_output(pending, skipped, alerts)
+                backend = self._backend
+                if backend is None:
+                    break
+                retry = []
+                for rid in pending:
+                    state = self._states.get(rid)
+                    if state is None or rid in skipped or rid in self._alerted or rid in self._failed:
+                        continue
+                    if self._finish_tail(backend, rid, state, alerts):
+                        retry.append(rid)
+                pending = retry
             return alerts
