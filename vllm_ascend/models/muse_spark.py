@@ -53,8 +53,8 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-import torch_npu
 import torch.nn.functional as F
+import torch_npu
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
@@ -104,9 +104,7 @@ class AscendMuseSpark1xAttention(MuseSpark1xAttention):
         self, qkv: torch.Tensor, positions: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if self.use_o_gate:
-            q, k, v, og = qkv.split(
-                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
-            )
+            q, k, v, og = qkv.split([self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1)
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             og = None
@@ -114,12 +112,8 @@ class AscendMuseSpark1xAttention(MuseSpark1xAttention):
         # Like the upstream kernel, norm and rotate in fp32 and round once at
         # the end; rounding the norm output before RoPE would round twice.
         if self.qk_norm is not None:
-            q = self.qk_norm(
-                q.reshape(-1, self.head_dim), out_dtype=torch.float32
-            ).reshape(-1, self.q_size)
-            k = self.qk_norm(
-                k.reshape(-1, self.head_dim), out_dtype=torch.float32
-            ).reshape(-1, self.kv_size)
+            q = self.qk_norm(q.reshape(-1, self.head_dim), out_dtype=torch.float32).reshape(-1, self.q_size)
+            k = self.qk_norm(k.reshape(-1, self.head_dim), out_dtype=torch.float32).reshape(-1, self.kv_size)
 
         if self.use_attn_temperature_tuning:
             q = q * self._get_attn_temperature_scale(positions)
@@ -140,9 +134,7 @@ class AscendMuseSpark1xAttention(MuseSpark1xAttention):
             q, k = self.rotary_emb(positions, q.float(), k.float())
         return q.to(v.dtype), k.to(v.dtype), v, og
 
-    def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
-    ) -> torch.Tensor:
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if not self.fuse_o_norm_gate:
             # The unfused output norm and gate upstream are plain PyTorch.
             return super().forward(positions, hidden_states)
@@ -266,14 +258,10 @@ def adopt_post_expert_norm(method: Any) -> Any:
     # up again, so the wrapper cannot find itself if this ever runs twice.
     inner = target.apply_gmm2
 
-    def apply_gmm2(
-        mlp_compute_input, hidden_states, act_out_scale, _owner=target, _inner=inner
-    ):
+    def apply_gmm2(mlp_compute_input, hidden_states, act_out_scale, _owner=target, _inner=inner):
         routed_rows = _inner(mlp_compute_input, hidden_states, act_out_scale)
         if _owner.post_expert_norm_fn is None:
-            raise RuntimeError(
-                "Muse Spark routed experts ran without their post-expert norm."
-            )
+            raise RuntimeError("Muse Spark routed experts ran without their post-expert norm.")
         if _owner.pre_norm_all_reduce:
             routed_rows = tensor_model_parallel_all_reduce(routed_rows)
         return _owner.post_expert_norm_fn(routed_rows, out_dtype=routed_rows.dtype)
@@ -292,9 +280,7 @@ def adopt_post_expert_norm(method: Any) -> Any:
     return target
 
 
-class AscendMuseSparkRoutedExperts(
-    MuseSparkConsolidatedRoutedExperts, AscendRoutedExperts
-):
+class AscendMuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts, AscendRoutedExperts):
     """Routed experts whose MLP stage ends in the Muse Spark per-route norm.
 
     The checkpoint stores each layer's experts as two stacked tensors,
@@ -363,10 +349,7 @@ class AscendMuseSparkMoERunner(AscendMoERunner):
 
     @property
     def _fused_output_is_reduced(self) -> bool:
-        return (
-            needs_pre_norm_all_reduce(self.moe_config)
-            or super()._fused_output_is_reduced
-        )
+        return needs_pre_norm_all_reduce(self.moe_config) or super()._fused_output_is_reduced
 
     def _maybe_reduce_final_output(
         self,
@@ -375,9 +358,7 @@ class AscendMuseSparkMoERunner(AscendMoERunner):
         output_is_reduced: bool | None = None,
     ) -> torch.Tensor:
         if not needs_pre_norm_all_reduce(self.moe_config):
-            return super()._maybe_reduce_final_output(
-                states, trunc_size, output_is_reduced
-            )
+            return super()._maybe_reduce_final_output(states, trunc_size, output_is_reduced)
         if trunc_size is not None and trunc_size > 0:
             return states[..., :trunc_size]
         return states
@@ -410,15 +391,11 @@ class MuseSparkReferenceExperts(nn.Module):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.w13_weight = nn.Parameter(
-            torch.empty(
-                num_experts, 2 * intermediate_size, hidden_size, dtype=params_dtype
-            ),
+            torch.empty(num_experts, 2 * intermediate_size, hidden_size, dtype=params_dtype),
             requires_grad=False,
         )
         self.w2_weight = nn.Parameter(
-            torch.empty(
-                num_experts, hidden_size, intermediate_size, dtype=params_dtype
-            ),
+            torch.empty(num_experts, hidden_size, intermediate_size, dtype=params_dtype),
             requires_grad=False,
         )
 
@@ -430,24 +407,16 @@ class MuseSparkReferenceExperts(nn.Module):
         post_expert_norm: MuseSpark1xRMSNorm,
     ) -> torch.Tensor:
         # hidden_states [T, D], topk_weights/topk_ids [T, K]; D is the expert width.
-        gate_up = torch.einsum(
-            "td,eod->teo", hidden_states, self.w13_weight
-        )  # [T, E, 2I]
+        gate_up = torch.einsum("td,eod->teo", hidden_states, self.w13_weight)  # [T, E, 2I]
         gate, up = gate_up.chunk(2, dim=-1)
-        activated = (F.silu(gate.float()) * up.float()).to(
-            hidden_states.dtype
-        )  # [T, E, I]
-        expert_rows = torch.einsum(
-            "tei,edi->ted", activated, self.w2_weight
-        )  # [T, E, D]
+        activated = (F.silu(gate.float()) * up.float()).to(hidden_states.dtype)  # [T, E, I]
+        expert_rows = torch.einsum("tei,edi->ted", activated, self.w2_weight)  # [T, E, D]
 
         route_index = topk_ids.long().unsqueeze(-1).expand(-1, -1, self.hidden_size)
         route_rows = expert_rows.gather(1, route_index)  # [T, K, D]
         # Normalize each route's output before the weighted sum.
         normalized = post_expert_norm(route_rows, out_dtype=torch.float32)
-        combined = (normalized * topk_weights.float().unsqueeze(-1)).sum(
-            dim=1
-        )  # [T, D]
+        combined = (normalized * topk_weights.float().unsqueeze(-1)).sum(dim=1)  # [T, D]
         return combined.to(hidden_states.dtype)
 
 
@@ -497,18 +466,14 @@ class AscendMuseSpark1xMoE(MuseSpark1xMoE):
     upstream names, so checkpoints map onto the same keys.
     """
 
-    def __init__(
-        self, vllm_config: VllmConfig, layer_idx: int, prefix: str = ""
-    ) -> None:
+    def __init__(self, vllm_config: VllmConfig, layer_idx: int, prefix: str = "") -> None:
         nn.Module.__init__(self)
 
         config = vllm_config.model_config.hf_text_config
         parallel_config = vllm_config.parallel_config
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
         if self.is_sequence_parallel:
-            raise NotImplementedError(
-                "Muse Spark on Ascend does not support sequence-parallel MoE yet."
-            )
+            raise NotImplementedError("Muse Spark on Ascend does not support sequence-parallel MoE yet.")
         # The per-route norm lives at the end of the MLP stage, which the fused
         # dispatch/MLP/combine operator does not expose. Until that norm can run
         # inside the fused kernel, the fused path would silently drop it.
@@ -533,8 +498,7 @@ class AscendMuseSpark1xMoE(MuseSpark1xMoE):
         # but the rows are summed before the norm over TP only, as upstream's
         # are; upstream rejects DP and PCP here too.
         if not self.use_ep and (
-            parallel_config.data_parallel_size > 1
-            or parallel_config.prefill_context_parallel_size > 1
+            parallel_config.data_parallel_size > 1 or parallel_config.prefill_context_parallel_size > 1
         ):
             raise NotImplementedError(
                 "Muse Spark on Ascend needs expert parallelism under data or prefill context parallelism."
@@ -555,9 +519,7 @@ class AscendMuseSpark1xMoE(MuseSpark1xMoE):
             )
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-        self.physical_expert_end = (
-            self.physical_expert_start + self.n_local_physical_experts
-        )
+        self.physical_expert_end = self.physical_expert_start + self.n_local_physical_experts
         self.n_shared_experts = config.num_shared_experts
 
         self.router_dtype = ROUTER_DTYPE
@@ -653,9 +615,7 @@ class AscendMuseSpark1xMoE(MuseSpark1xMoE):
             routed_experts_cls=AscendMuseSparkRoutedExperts,
             runner_cls=AscendMuseSparkMoERunner,
         )
-        self.experts.routed_experts.attach_post_expert_norm(
-            self.post_expert_norm.forward
-        )
+        self.experts.routed_experts.attach_post_expert_norm(self.post_expert_norm.forward)
 
     def _pool(self, hidden_states: torch.Tensor) -> torch.Tensor:
         pooled, _ = self.pooler(hidden_states)
@@ -701,10 +661,7 @@ class AscendMuseSpark1xForCausalLM(MuseSpark1xForCausalLM):
         layer_type: type[MuseSpark1xDecoderLayer] | None = None,
     ) -> None:
         quant_config = vllm_config.quant_config
-        if (
-            quant_config is not None
-            and quant_config.get_name() != ASCEND_QUANTIZATION_METHOD
-        ):
+        if quant_config is not None and quant_config.get_name() != ASCEND_QUANTIZATION_METHOD:
             # ModelSlim checkpoints are the only quantized ones wired up: the
             # per-route norm is mixed into whichever Ascend MoE scheme the
             # description selects (see adopt_post_expert_norm), and the
@@ -720,9 +677,7 @@ class AscendMuseSpark1xForCausalLM(MuseSpark1xForCausalLM):
 
 
 @register_omni_processor
-class AscendMuseSparkForConditionalGeneration(
-    MuseSpark1xOmniMixin, AscendMuseSpark1xForCausalLM, SupportsMultiModal
-):
+class AscendMuseSparkForConditionalGeneration(MuseSpark1xOmniMixin, AscendMuseSpark1xForCausalLM, SupportsMultiModal):
     """Muse Spark Omni: the upstream vision and audio towers over the Ascend text stack."""
 
     hf_to_vllm_mapper = MuseSpark1xForCausalLM.hf_to_vllm_mapper | OMNI_WEIGHTS_MAPPER

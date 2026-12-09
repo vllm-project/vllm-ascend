@@ -129,7 +129,8 @@ def precopy_mamba_align_fused_kernel(
     num_reqs,
     COPY_BLOCK_SIZE: tl.constexpr,
     CONV_STATE_DIM_FIRST: tl.constexpr,
-    HAS_IDX_MAPPING: tl.constexpr,
+    HAS_IDX_MAPPING: tl.constexpr = True,
+    ZERO_TEMPORAL_TOKEN_BIAS: tl.constexpr = False,
     TEMPORAL_TILES: tl.constexpr = 1,
 ):
     batch_idx = tl.program_id(0)
@@ -154,10 +155,13 @@ def precopy_mamba_align_fused_kernel(
         return
 
     token_bias = tl.load(token_bias_ptr + req_idx)
+    if ZERO_TEMPORAL_TOKEN_BIAS:
+        conv_width = tl.load(state_conv_widths_ptr + state_idx)
+        token_bias = tl.where(conv_width > 0, token_bias, 0)
 
     _copy_mamba_state_block(
         state_idx,
-        batch_idx,
+        req_idx,
         src_col,
         dst_col,
         token_bias,

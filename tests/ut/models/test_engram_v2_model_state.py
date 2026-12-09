@@ -7,11 +7,16 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from vllm.compilation import breakable_cudagraph
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend import ascend_config
+from vllm_ascend.device import device_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
+from vllm_ascend.patch.worker import patch_v2_static_kernel as static_kernel_patch
 
 
 @pytest.fixture
@@ -56,6 +61,16 @@ def runtime(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: calls.append(("retain", stream.name)))
     monkeypatch.setattr(model_mod, "is_forward_context_available", lambda: context_available[0])
     monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    )
+    # Breakable graph segments are patched to consult the Ascend config, which
+    # these tests never initialize. Super kernel stays off so captures end eagerly.
+    monkeypatch.setattr(
+        static_kernel_patch,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False)),
+    )
     return calls, context, aux, context_available
 
 
@@ -264,6 +279,7 @@ def test_forward_only_waits_external_events_on_full_runs(runtime, monkeypatch, m
             return hidden[:, 0]
 
     model.layers = [Layer(1), Layer(2)]
+    model.start_layer, model.end_layer = 0, len(model.layers)
     model.forward(
         torch.arange(4),
         torch.arange(4),
@@ -290,6 +306,7 @@ def make_state(model, monkeypatch):
     state.rope_state = None
     state.supports_mm_inputs = False
     state.prompt_embeds_state = None
+    state.decoder_replay_state = None
     state.model = model
     state.lookback_token_ids = torch.full((4, 2), -1, dtype=torch.int32)
     state._cg_mode = CUDAGraphMode.FULL
@@ -360,9 +377,11 @@ def test_state_without_engram_window_is_passthrough(runtime, monkeypatch):
 
 
 @pytest.mark.parametrize("dummy", [False, True])
-def test_graph_producer_stages_fixed_coordinates_without_external_submission(runtime, monkeypatch, dummy):
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+def test_graph_producer_stages_fixed_coordinates_without_external_submission(runtime, monkeypatch, dummy, mode):
     model = make_model()
     state = make_state(model, monkeypatch)
+    state._cg_mode = mode
     query = torch.full((5,), -99, dtype=torch.int32)
     valid = torch.tensor([-99], dtype=torch.int32)
     state._engram_graph_inputs = dict(engram_query_start_loc=query, engram_valid_token_count=valid)
@@ -500,38 +519,84 @@ def test_pcp_global_history_feeds_local_padded_lookup_buffers(runtime, monkeypat
 
 
 @pytest.mark.parametrize("failure", [None, "producer", "consumer"])
-def test_graph_producer_is_inside_forward_and_always_joins(runtime, failure):
-    calls, _, aux, _ = runtime
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypatch, failure, mode):
+    calls, context, aux, _ = runtime
+    context.cudagraph_runtime_mode = mode
+    # CPU graph doubles exercise stream ordering with super-kernel optimization disabled.
+    monkeypatch.setattr(
+        ascend_config,
+        "_ASCEND_CONFIG",
+        SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False), eplb_config=None),
+    )
+    monkeypatch.setattr(breakable_cudagraph, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(breakable_cudagraph, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        breakable_cudagraph,
+        "weak_ref_tensor",
+        lambda value: value.detach() if isinstance(value, torch.Tensor) else value,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "CUDAGraph",
+        lambda: SimpleNamespace(capture_begin=lambda: None, capture_end=lambda: None, replay=lambda: None),
+    )
     model = make_model()
     valid = torch.tensor([0], dtype=torch.int32)
+    input_ids, positions, lookback, query = torch.arange(4), torch.arange(4), torch.full((4, 2), -1), torch.zeros(5)
+    capture = BreakableCUDAGraphCapture()
+    phases: list[tuple[str, bool]] = []
+    main = torch.npu.current_stream()
+    original_join = main.wait_stream
+    original_wait = main.wait_event
+
+    def join(stream):
+        phases.append(("join", capture._capturing))
+        original_join(stream)
+
+    def wait(event):
+        phases.append(("wait", capture._capturing))
+        original_wait(event)
+
+    monkeypatch.setattr(main, "wait_stream", join)
+    monkeypatch.setattr(main, "wait_event", wait)
 
     def produce(*args, **kwargs):
+        phases.append(("producer", capture._capturing))
         assert torch.npu.current_stream() is aux
-        assert kwargs["valid_token_count"] is valid
-        assert not kwargs.get("force_dummy", False)
-        calls.append(("producer",))
         if failure == "producer":
             raise RuntimeError("producer")
+        kwargs["mask_output_buffer"].copy_(torch.arange(8) < kwargs["valid_token_count"])
+        kwargs["mask_ready_event"].record(aux)
+        for event in kwargs["ready_events"].values():
+            event.record(aux)
 
     model.prepare_engram = Mock(side_effect=produce)
 
     def run():
-        with model.captured_engram_inputs(
-            torch.arange(4), torch.arange(4), torch.full((4, 2), -1), torch.zeros(5), valid
-        ) as inputs:
-            assert torch.npu.current_stream().name == "main"
-            assert "engram_graph_events" not in inputs  # ordinary in-graph events
-            calls.append(("consumer",))
+        with capture, model.captured_engram_inputs(input_ids, positions, lookback, query, valid) as inputs:
+            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_mask_ready_event"])
+            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_pending"][1])
             if failure == "consumer":
                 raise RuntimeError("consumer")
+            model_mod.AscendParallelEngramEmbedding.wait_lookup(inputs["engram_pending"][2])
 
     if failure:
         with pytest.raises(RuntimeError, match=failure):
             run()
     else:
         run()
+    in_graph = mode == CUDAGraphMode.FULL
+    waits = 0 if failure == "producer" else 2 if failure == "consumer" else 3
+    assert phases == [("producer", in_graph)] + [("wait", in_graph)] * waits + [("join", in_graph)]
     assert calls[0] == ("reuse", "main") and calls[-1] == ("join", "aux")
-    assert model._engram_graph_events == {}
+    if failure is None and not in_graph:
+        valid.fill_(3)
+        phases.clear()
+        capture.replay()
+        assert phases == [("producer", False), *[("wait", False)] * 3, ("join", False)]
+        _, mask = model._get_engram_input_buffers()
+        assert mask.tolist() == [True, True, True, False, False, False, False, False]
 
 
 @pytest.mark.parametrize(
@@ -563,8 +628,15 @@ def test_graph_producer_device_count_masks_padding_and_idle_ranks(runtime, monke
     assert state.call_args.args[3].tolist() == [not value for value in expected]
 
 
-def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, monkeypatch):
+@pytest.mark.parametrize("device_type", ["A2", "A3", "A5"])
+def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, monkeypatch, device_type):
+    monkeypatch.setattr(
+        device_config,
+        "get_device_config",
+        lambda: device_config.DeviceConfig(_device_type=getattr(device_config.AscendDeviceType, device_type)),
+    )
     model = make_model()
+    model.engram_offload_pool = None
     model.use_sequence_parallel = False
     model.engram_hash = SimpleNamespace(use_slot_cache=False)
     group = SimpleNamespace(world_size=1)
@@ -572,6 +644,9 @@ def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, 
     for layer in model.layers:
         layer.engram.embed_tokens.dp_size = layer.engram.embed_tokens.tp_size = 1
     assert model.can_capture_engram_producer()
+    model._engram_remote_reader = object()
+    assert not model.can_capture_engram_producer()
+    model._engram_remote_reader = None
     for owner, field, disabled_value in (
         (model, "has_engram", False),
         (model, "_engram_overlap_enabled", False),
@@ -585,6 +660,16 @@ def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, 
         setattr(owner, field, disabled_value)
         assert not model.can_capture_engram_producer(), field
         setattr(owner, field, old)
+    model.engram_offload_pool = object()
+    model.layers[1].engram.embed_tokens.tp_size = 4
+    assert model.can_capture_engram_producer()
+    model.engram_offload_pool = None
+    for layer in model.layers:
+        layer.engram.embed_tokens.tp_size = 4
+        layer.engram.embed_tokens._codes_uva = object()
+    assert not model.can_capture_engram_producer()
+    model.layers[1].engram.embed_tokens._codes_uva = None
+    assert not model.can_capture_engram_producer()
 
 
 def test_mask_wait_is_delayed_past_early_layer_compute(runtime):
@@ -610,6 +695,7 @@ def test_mask_wait_is_delayed_past_early_layer_compute(runtime):
             return hidden[:, 0]
 
     model.layers = [Layer(0), Layer(1), Layer(2)]
+    model.start_layer, model.end_layer = 0, len(model.layers)
     model.forward(
         torch.arange(4),
         torch.arange(4),

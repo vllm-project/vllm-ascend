@@ -15,10 +15,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
-import torch
-from vllm.forward_context import BatchDescriptor, create_forward_context, override_forward_context
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, tl_rand32
+from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
@@ -80,23 +78,24 @@ def _selector_walk_kernel_ascend(
         )
 
         if effective_temp == 0.0:
-            best = tl.max(scores, axis=0)
-            index = tl.min(tl.where(scores == best, offsets, BLOCK_K), axis=0)
+            # torch.argmax picks the first NaN even when another candidate is +inf.
+            is_nan = scores != scores
+            choice_scores = tl.where(tl.max(is_nan.to(tl.int32), axis=0) != 0, is_nan.to(tl.float32), scores)
         else:
             # Verification uses a probability-ratio test, so draft and target
             # draws must use independent noise streams, as in Ascend's sampler.
             position = tl.load(sample_pos_ptr + flat) - 1 + _DRAFT_NOISE_SALT
-            # triton-ascend's philox requires int32 seed/offset operands
-            # (int64 counters lower to 64-bit multiplies whose runtime
-            # helper, __multi3, is unavailable); seeds, token ids and
-            # positions all fit int32.
-            gumbel_seed = tl.randint(seed.to(tl.int32), position.to(tl.int32))
+            # Int32 offsets select the 32-bit Philox counter path, which
+            # consumes both halves of the seed.
+            step_seed = spec_step_seed(seed, step)
+            gumbel_seed = tl.randint(step_seed, position.to(tl.int32))
             uniform = tl_rand32(gumbel_seed, candidates.to(tl.int32), includes_zero=False)
             noise = -tl.log(-_log1p_neg_stable(uniform))
-            sampled_scores = tl.where(mask, scores / effective_temp + noise, -float("inf"))
-            best = tl.max(sampled_scores, axis=0)
-            index = tl.min(tl.where(sampled_scores == best, offsets, BLOCK_K), axis=0)
+            sampled_scores = scores / effective_temp + noise
+            # An all-NaN proposal ties at -inf and selects the first candidate.
+            choice_scores = tl.where(sampled_scores == sampled_scores, sampled_scores, -float("inf"))
 
+        _, index = tl.max(tl.where(mask, choice_scores, -float("inf")), axis=0, return_indices=True)
         tl.store(
             realized_scores_ptr + candidate_base + offsets,
             scores,
@@ -118,31 +117,12 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     ``_generate_draft`` override win: the
     candidate top-k, selector scoring, sequential path walk, and draft-logits
     scatter run instead of plain DFlash drafting -- including inside the
-    aclgraph capture, which captures ``self._generate_draft``. Only selector
-    scoring receives a local compilation context after the model forward exits.
+    aclgraph capture, which captures ``self._generate_draft``. Selector scoring
+    inherits the upstream context-free call: any internal ACLGraphWrapper
+    bypasses its own capture/replay, while device operations still participate
+    in an active outer draft capture.
     """
 
-    # _generate_draft -> get_top_k_tokens samples on the vocab-sharded head
-    # outside sample_draft; reject lmhead TP at construction (as DSpark).
-    _lmhead_tp_sample_draft_supported = False
-
-    def _score_candidates(
-        self,
-        candidate_ids: torch.Tensor,
-        unary_logits: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        # Upstream closes _run_model's context before scoring. The selector's
-        # compiled graph wrapper still needs one, even though it has no
-        # attention or distributed layers. Its dynamic axis counts requests,
-        # not the flattened draft tokens used by the backbone.
-        forward_context = create_forward_context(
-            None,
-            self.vllm_config,
-            batch_descriptor=BatchDescriptor(num_tokens=candidate_ids.shape[0]),
-        )
-        # Keep the inner graph mode NONE: the outer DFlash ACL graph captures
-        # the compiled selector. Creating the context directly also avoids
-        # target-MoE DP synchronization or attention metadata in this local head.
-        with override_forward_context(forward_context):
-            return super()._score_candidates(candidate_ids, unary_logits, hidden_states)
+    # The model's compute_candidates aligns DP rows and exchanges TopK
+    # candidates directly, without going through sample_draft.
+    _lmhead_tp_sample_draft_supported = True

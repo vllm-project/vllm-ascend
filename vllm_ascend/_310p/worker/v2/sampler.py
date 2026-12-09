@@ -4,9 +4,8 @@
 
 """Triton-free MRV2 sampler for Ascend 310P.
 
-Aligns temperature / top-k / top-p post-processing with MRV1's
-``AscendSampler310`` (inverse-CDF random sampling) while keeping the MRV2
-``sampling_states`` surface required by MTP draft ``propose()``.
+Applies temperature, top-k, and top-p on the logits device and exposes the
+sampling states required by MTP draft ``propose()``.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import _MAX_TEMP, SamplingParams
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
@@ -33,17 +32,17 @@ from vllm_ascend._310p.worker.v2.sample.penalties import (
     build_penalty_token_tensors,
     use_penalty,
 )
-from vllm_ascend._310p.worker.v2.sample_utils import (
-    _random_sample_310p,
-)
+from vllm_ascend._310p.worker.v2.sample.random_sample import random_sample
 
 _NP_INT64_MIN = np.iinfo(np.int64).min
 _NP_INT64_MAX = np.iinfo(np.int64).max
 _SAMPLING_EPS = 1e-5
+_ALL_LOGPROBS = -1
+_NO_LOGPROBS = -2
 
 
 class Ascend310PSampler:
-    """Triton-free sampler for 310P MRV2 with MRV1-aligned temperature sampling.
+    """Triton-free sampler for 310P MRV2.
 
     Exposes ``sampling_states.temperature/seeds/top_k/top_p/min_p`` so MTP draft
     ``propose()`` (and ``_dummy_run``) can read device buffers without UVA
@@ -56,6 +55,7 @@ class Ascend310PSampler:
         device: torch.device | str | None = None,
         vocab_size: int | None = None,
         req_states: Any | None = None,
+        draft_temperature_scale: float | None = None,
     ) -> None:
         register_sampling_kernel_overrides()
         # Keep attribute for upstream post_update compatibility (no persistent bins).
@@ -107,6 +107,12 @@ class Ascend310PSampler:
             presence_penalty=SimpleNamespace(gpu=presence_gpu),
             vocab_size=self.vocab_size,
         )
+        self.draft_temperature_scale = 1.0 if draft_temperature_scale is None else draft_temperature_scale
+        self.draft_temperature_cpu = self.temperature_cpu
+        self.sampling_states.draft_temperature = self.sampling_states.temperature
+        if self.draft_temperature_scale != 1.0:
+            self.draft_temperature_cpu = torch.zeros_like(self.temperature_cpu)
+            self.sampling_states.draft_temperature = SimpleNamespace(gpu=torch.zeros_like(temperature_gpu))
         self._temperature_np = np.zeros(max_num_reqs, dtype=np.float32)
         self._top_k_np = np.full(max_num_reqs, fill_value=max(self.vocab_size, 1), dtype=np.int32)
         self._top_p_np = np.ones(max_num_reqs, dtype=np.float32)
@@ -122,9 +128,9 @@ class Ascend310PSampler:
         self._logit_bias: dict[int, dict[int, float]] = {}
         self._use_bad_words = np.zeros(max_num_reqs, dtype=bool)
         self._bad_words_token_ids: dict[int, list[list[int]]] = {}
-        self._num_logprobs = np.full(max_num_reqs, fill_value=-1, dtype=np.int32)
+        self._num_logprobs = np.full(max_num_reqs, fill_value=_NO_LOGPROBS, dtype=np.int32)
         self._seeds_set = np.zeros(max_num_reqs, dtype=bool)
-        # Source generators keyed by req_idx (MRV1 CPU RNG cache semantics).
+        # Source generators keyed by req_idx (request-owned device RNG).
         self._source_generators: dict[int, torch.Generator] = {}
 
     def add_request(
@@ -168,6 +174,12 @@ class Ascend310PSampler:
         self._top_p_np[req_idx] = top_p
         self._top_k_np[req_idx] = top_k
         self.temperature_cpu[req_idx] = temperature
+        if self.draft_temperature_cpu is not self.temperature_cpu:
+            self.draft_temperature_cpu[req_idx] = (
+                max(temperature * self.draft_temperature_scale, _MAX_TEMP)
+                if temperature != 0.0 and self.draft_temperature_scale != 0.0
+                else 0.0
+            )
         self.top_p_cpu[req_idx] = top_p
         self.top_k_cpu[req_idx] = top_k
         self._stage_postprocess_params(req_idx, sampling_params)
@@ -197,7 +209,7 @@ class Ascend310PSampler:
             self._use_bad_words[req_idx] = False
 
         logprobs = sampling_params.logprobs
-        self._num_logprobs[req_idx] = -1 if logprobs is None else int(logprobs)
+        self._num_logprobs[req_idx] = _NO_LOGPROBS if logprobs is None else int(logprobs)
 
         seed = getattr(sampling_params, "seed", None)
         self._seeds_set[req_idx] = seed is not None
@@ -207,7 +219,7 @@ class Ascend310PSampler:
         self._sampling_state_dirty = True
 
         if self._seeds_set[req_idx]:
-            source = torch.Generator(device="cpu")
+            source = torch.Generator(device=self.device)
             source.manual_seed(int(seed))
             self._source_generators[req_idx] = source
         else:
@@ -231,6 +243,8 @@ class Ascend310PSampler:
         # MTP proposer is first device consumer. Bulk H2D copies replace
         # per-request scalar assignments.
         self.sampling_states.temperature.gpu.copy_(self.temperature_cpu, non_blocking=True)
+        if self.draft_temperature_cpu is not self.temperature_cpu:
+            self.sampling_states.draft_temperature.gpu.copy_(self.draft_temperature_cpu, non_blocking=True)
         self.sampling_states.seeds.gpu.copy_(self.seeds_cpu, non_blocking=True)
         self.sampling_states.top_k.gpu.copy_(self.top_k_cpu, non_blocking=True)
         self.sampling_states.top_p.gpu.copy_(self.top_p_cpu, non_blocking=True)
@@ -247,6 +261,9 @@ class Ascend310PSampler:
         self._top_k_np[unset] = self.vocab_size
         self.top_k_cpu[unset] = self.vocab_size
         self.sampling_states.top_k.gpu[unset] = self.vocab_size
+
+    def needs_cpu_token_history(self, idx_mapping_np: np.ndarray) -> bool:
+        return bool(np.any(self._use_penalty[idx_mapping_np]) or np.any(self._use_bad_words[idx_mapping_np]))
 
     def _batch_needs_logits_processing(self, idx_mapping_np: np.ndarray) -> bool:
         temp = self._temperature_np[idx_mapping_np]
@@ -266,10 +283,10 @@ class Ascend310PSampler:
 
     def _batch_max_num_logprobs(self, idx_mapping_np: np.ndarray) -> int | None:
         vals = self._num_logprobs[idx_mapping_np]
-        active = vals[vals >= 0]
-        if active.size == 0:
-            return None
-        return int(active.max())
+        if np.any(vals == _ALL_LOGPROBS):
+            return self.vocab_size
+        max_num_logprobs = int(vals.max(initial=_NO_LOGPROBS))
+        return None if max_num_logprobs == _NO_LOGPROBS else max_num_logprobs
 
     def _apply_penalties(
         self,
@@ -368,7 +385,7 @@ class Ascend310PSampler:
         """FP32 copy + post-process for MTP rejection verify.
 
         Mirrors upstream ``Sampler.apply_sampling_params`` so
-        ``RejectionSampler310V2`` matches MRV1 tempered verify.
+        ``RejectionSampler310V2`` verifies drafts with the filtered logits.
         """
         self._maybe_bind_vocab_size(logits.shape[-1])
         processed = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
@@ -386,7 +403,7 @@ class Ascend310PSampler:
         self,
         expanded_idx_mapping_np: np.ndarray,
     ) -> dict[int, torch.Generator]:
-        """Map logit-row index → CPU generator for seeded random requests."""
+        """Map logit-row index → device generator for seeded random requests."""
         sources: dict[int, torch.Generator] = {}
         for row_idx, req_idx in enumerate(expanded_idx_mapping_np.tolist()):
             if req_idx < 0:
@@ -442,12 +459,12 @@ class Ascend310PSampler:
         if not self._any_random(idx_mapping_np):
             sampled = processed.argmax(dim=-1).to(torch.int32)
         else:
-            # Greedy rows keep argmax; random rows use MRV1 inverse-CDF sampling.
+            # Greedy rows keep argmax; random rows use device sampling.
             greedy = processed.argmax(dim=-1)
             probs = processed.softmax(dim=-1, dtype=torch.float32)
-            expanded_np = expanded_idx_mapping.detach().to("cpu").numpy()
+            expanded_np = np.repeat(idx_mapping_np, np.diff(input_batch.cu_num_logits_np[: num_reqs + 1]))
             generators = self._build_row_generators(expanded_np)
-            random_sampled = _random_sample_310p(probs, generators)
+            random_sampled = random_sample(probs, generators)
             is_random = self.sampling_states.temperature.gpu[expanded_idx_mapping] >= _SAMPLING_EPS
             sampled = torch.where(is_random, random_sampled, greedy).to(torch.int32)
 

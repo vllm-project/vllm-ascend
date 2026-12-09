@@ -61,7 +61,9 @@ def test_modelslim_resolves_muse_packed_modules(adapter, model_type):
         "experts.0.down_proj",
     ]
     for prefix in (f"{attention}.qkv_proj", f"{mlp}.experts"):
-        assert get_quant_type_for_layer(config.quant_description, prefix, config.packed_modules_mapping) == "W4A8_DYNAMIC"
+        assert (
+            get_quant_type_for_layer(config.quant_description, prefix, config.packed_modules_mapping) == "W4A8_DYNAMIC"
+        )
 
 
 NUM_TOKENS = 5
