@@ -2180,7 +2180,9 @@ This high-throughput PD configuration uses one four-host Prefill instance and on
 
 Both Prefill and Decode use `--max-model-len 1048576` for 1M context. This limit includes input and output tokens; reserve space for the generated response.
 
-Prepare the model environment and W4A8_MXFP target and compatible DSpark draft checkpoints as described in [Section 3](#3-prerequisites) and [Section 4](#4-installation). This Decode configuration receives KV through `MooncakeConnectorV2` and uses `PreemptOffloadConnector` with the recompute scheduler, following the [fine-grained TP requirements](../../user_guide/feature_guide/Fine_grained_TP.md#preconditions-for-o_proj-mlp-tp). See the [preempt offload guide](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory) for host memory and container shared-memory sizing.
+Prepare the model environment and W4A8_MXFP target and compatible DSpark draft checkpoints as described in [Section 3](#3-prerequisites) and [Section 4](#4-installation). The Decode template uses `MooncakeConnectorV2` to receive KV and enables the recompute scheduler.
+
+To preserve preempted KV on the Decode node, optionally wrap `MooncakeConnectorV2` and `PreemptOffloadConnector` in `MultiConnector`, with `kv_role` set to `kv_consumer` at both levels. If CPU offload is unavailable or fails, Decode aborts the preempted request to avoid a lossy KV recomputation on Prefill. See the [fine-grained TP requirements](../../user_guide/feature_guide/Fine_grained_TP.md#preconditions-for-o_proj-mlp-tp) and the [preempt offload guide](../../user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory).
 
 #### 5.4.1 Create the Engine Templates {: #541-create-the-engine-templates}
 
@@ -2418,36 +2420,24 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
             }
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MultiConnector",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_consumer",
+            "kv_port": 30300,
             "kv_connector_extra_config": {
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_role": "kv_consumer",
-                        "kv_port": "30300",
-                        "kv_connector_extra_config": {
-                            "prefill": {
-                                "dp_size": 1,
-                                "tp_size": 1,
-                                "pp_size": 4,
-                                "pcp_size": 8,
-                                "dcp_size": 8
-                            },
-                            "decode": {
-                                "dp_size": 64,
-                                "tp_size": 1,
-                                "pp_size": 1,
-                                "pcp_size": 1,
-                                "dcp_size": 1
-                            }
-                        }
-                    },
-                    {
-                        "kv_connector": "PreemptOffloadConnector",
-                        "kv_role": "kv_consumer"
-                    }
-                ]
+                "prefill": {
+                    "dp_size": 1,
+                    "tp_size": 1,
+                    "pp_size": 4,
+                    "pcp_size": 8,
+                    "dcp_size": 8
+                },
+                "decode": {
+                    "dp_size": 64,
+                    "tp_size": 1,
+                    "pp_size": 1,
+                    "pcp_size": 1,
+                    "dcp_size": 1
+                }
             }
         }'
     ```

@@ -1585,9 +1585,11 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     # with per-child copies that cannot see sibling connectors.
     kv_transfer_config = vllm_config.kv_transfer_config
     offload_missing = kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector")
-    # Only a real split (size > 1) needs the offload guarantee, mirroring the runner gate.
     ftpc = ascend_config.finegrained_tp_config
-    if offload_missing and ftpc.requires_graph(vllm_config):
+    hf_config = getattr(vllm_config.model_config, "hf_config", None)
+    # Kimi K3.1 can run without CPU offload. The recompute scheduler still
+    # aborts preempted requests whose KV cannot be saved, avoiding a return to P.
+    if offload_missing and ftpc.requires_graph(vllm_config) and getattr(hf_config, "model_type", None) != "kimi_k31":
         raise AssertionError(
             "Fine-grained projection / MLP TP require PreemptOffloadConnector "
             "(via MultiConnector): a preempted request must not return to the prefill node, "

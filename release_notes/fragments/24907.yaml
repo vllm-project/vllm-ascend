@@ -1,0 +1,7 @@
+pr: 24907
+entries:
+  - category: feature
+    text: >-
+      Kimi K3.1 PD Decode can enable all seven fine-grained TP splits with only a PD transfer
+      connector. Keep the recompute scheduler enabled. Add `PreemptOffloadConnector` if
+      preempted requests need to resume on Decode after successful KV offload.

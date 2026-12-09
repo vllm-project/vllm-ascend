@@ -1448,6 +1448,48 @@ class TestNPUPlatform(TestBase):
                 setattr(ascend_config.finegrained_tp_config, field, 1)
                 _check_ascend_config(vllm_config, ascend_config)
 
+    @patch("vllm_ascend.core.recompute_scheduler.RecomputeSchedulerConfig.initialize_from_config")
+    def test_kimi_k31_all_finegrained_tp_with_optional_preempt_offload(self, mock_init_recompute):
+        from vllm_ascend.ascend_config import FinegrainedTPConfig
+        from vllm_ascend.platform import _check_ascend_config
+
+        mooncake = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"}
+        preempt = {"kv_connector": "PreemptOffloadConnector", "kv_role": "kv_consumer"}
+        for kv_config in (
+            mooncake,
+            {
+                "kv_connector": "MultiConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {"connectors": [mooncake]},
+            },
+            {
+                "kv_connector": "MultiConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {"connectors": [mooncake, preempt]},
+            },
+        ):
+            with self.subTest(kv_config=kv_config):
+                vllm_config = self.mock_vllm_config()
+                vllm_config.model_config.hf_config = SimpleNamespace(model_type="kimi_k31")
+                vllm_config.model_config.hf_text_config = SimpleNamespace(
+                    model_type="kimi_linear", linear_attn_config={"num_heads": 96}
+                )
+                vllm_config.kv_transfer_config = KVTransferConfig(**kv_config)
+                ascend_config = self.mock_vllm_ascend_config()
+                ascend_config.scheduler_config.recompute_scheduler_enable = True
+                ascend_config.finegrained_tp_config = FinegrainedTPConfig(
+                    qkv_iproj_tensor_parallel_size=8,
+                    gproj_tensor_parallel_size=8,
+                    oproj_tensor_parallel_size=8,
+                    mlp_tensor_parallel_size=8,
+                    embedding_tensor_parallel_size=8,
+                    lmhead_tensor_parallel_size=8,
+                    shared_expert_tensor_parallel_size=8,
+                )
+
+                _check_ascend_config(vllm_config, ascend_config)
+                self.assertIs(vllm_config.scheduler_config, mock_init_recompute.return_value)
+
     def test_glm_qkv_tp_does_not_require_graph_offload(self):
         from vllm_ascend.platform import _check_ascend_config
 
