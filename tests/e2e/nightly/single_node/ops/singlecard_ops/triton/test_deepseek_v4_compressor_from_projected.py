@@ -6,6 +6,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.triton.compressor.dsv4_compressor import compressor_from_projected
+from vllm_ascend.utils import enable_custom_op
 
 
 def projected_reference(kv, scores, state, ape, norm, sin, cos, table, cumulative, starts, ratio, dtype):
@@ -124,6 +125,74 @@ def test_projected_compressor_paged_chunks(ratio, head_dim, dtype, use_graph, pr
     torch.testing.assert_close(device_state.cpu(), expected_state, rtol=0, atol=0)
     torch.testing.assert_close(device_backing[:, page_elements:].cpu(), backing[:, page_elements:], rtol=0, atol=0)
     torch.testing.assert_close(device_state[0].cpu(), state[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("ratio,head_dim", [(4, 128), (128, 512)])
+@torch.inference_mode()
+def test_projected_compressor_history_on_page_zero_matches_native(ratio, head_dim):
+    enable_custom_op()
+    coefficient = 2 if ratio == 4 else 1
+    width = coefficient * head_dim
+    block_size = ratio // 2
+    # The last token completes the second group. The first half of this group
+    # reads history from page zero; the incoming token belongs to page three.
+    table = torch.tensor([[1, 2, 0, 3]], dtype=torch.int32, device="npu")
+    cumulative = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+    start = torch.tensor([2 * ratio - 1], dtype=torch.int32, device="npu")
+    state = torch.zeros(4, block_size, 2 * width, device="npu")
+    state[:, :, :width] = 1
+    # Distinct KV values and large gate logits make dropping or zeroing the
+    # historical rows observable even after RMSNorm.
+    state[0, :, :width:2] = -1
+    state[0, :, width:] = 16
+    projected_state = state.clone()
+    page_zero = state[0].clone()
+    hidden = torch.zeros(1, 1024, dtype=torch.bfloat16, device="npu")
+    weight = hidden.new_zeros((width, hidden.shape[1]))
+    projections = torch.zeros(1, width, device="npu")
+    ape = torch.zeros(ratio, width, device="npu")
+    norm = torch.ones(head_dim, device="npu")
+    sin = torch.zeros(1, 64, device="npu")
+    cos = torch.ones_like(sin)
+    native = torch.ops._C_ascend.compressor(
+        hidden,
+        weight,
+        weight,
+        state,
+        ape,
+        norm,
+        sin,
+        cos,
+        state_block_table=table,
+        cu_seqlens=cumulative,
+        seqused=None,
+        start_pos=start,
+        rope_head_dim=64,
+        cmp_ratio=ratio,
+        coff=coefficient,
+        norm_eps=1e-6,
+        rotary_mode=2,
+        cache_mode=1,
+    )
+    projected = compressor_from_projected(
+        projections,
+        projections,
+        projected_state,
+        ape,
+        norm,
+        sin,
+        cos,
+        state_block_table=table,
+        cu_seqlens=cumulative,
+        start_pos=start,
+        compress_ratio=ratio,
+        norm_eps=1e-6,
+        output_dtype=hidden.dtype,
+    )
+    torch.testing.assert_close(projected, native, rtol=2**-6, atol=2**-6)
+    torch.testing.assert_close(native[0, ::2], -torch.ones_like(native[0, ::2]), rtol=0, atol=2**-6)
+    torch.testing.assert_close(projected_state[0], page_zero, rtol=0, atol=0)
+    torch.testing.assert_close(state[0], page_zero, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("head_dim", [128, 512])

@@ -46,8 +46,9 @@ rows comes from the RoPE metadata, as in the fused compressor. Metadata must
 cover every completed group and every referenced logical page.
 
 Query offsets are monotonic and bounded by the projection rows. A zero-length
-query or negative start denotes padding. Page IDs refer to allocated state;
-page zero denotes absent state and is never written. Existing history scores
+query or negative start denotes padding. Historical rows read KV and scores from the physical
+page named by the block table, including page zero, as in the fused compressor.
+A zero entry suppresses writes for incoming rows. Existing history scores
 already include APE. State writes store `[kv, scores + APE]` in FP32 and modify
 only current query rows with nonzero page IDs. Other pages and page padding are
 unchanged. Pooling never transfers device metadata to the CPU.
@@ -76,11 +77,12 @@ may compile additional variants.
 The independent CPU reference explicitly gathers each compression group,
 applies PyTorch softmax, RMSNorm and RoPE, and updates a separate state copy.
 Cases cover all three production shapes, BF16/FP16 outputs, chunk boundaries,
-leading history, padded requests, absent pages, padded page strides, empty
+leading history, padded requests, skipped state writes, padded page strides, empty
 inputs, C4 prefill with 384 tokens to cover multiple programs per core, and
 ACLGraph replay after changing projection values. State updates and
 untouched page padding are compared exactly. BF16 output uses `rtol=atol=2^-6`;
-FP16 output uses `rtol=atol=2^-9`.
+FP16 output uses `rtol=atol=2^-9`. A separate C4/C128 case compares with the
+native compressor using distinct historical KV and gate values in page zero.
 
 The compressor integration test uses actual LoRA wrappers and NPU Punica,
 mixes two nonzero adapters with a base request, and checks both projections of
