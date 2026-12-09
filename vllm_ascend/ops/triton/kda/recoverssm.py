@@ -574,7 +574,11 @@ def kda_recoverssm_verify(
         key_dim,
     ):
         raise ValueError("KDA RecoverSSM checkpoint shape is incompatible")
+    if state_indices.ndim != 1:
+        raise ValueError("KDA RecoverSSM state indices must have shape [batch]")
     batch = state_indices.shape[0]
+    if query_start_loc.ndim != 1 or query_start_loc.numel() != batch + 1:
+        raise ValueError("KDA RecoverSSM query offsets must have shape [batch + 1]")
     if correction_cache.ndim != 4 or correction_cache.shape[0] < batch:
         raise ValueError("KDA RecoverSSM records must cover every speculative request")
     record_capacity = correction_cache.shape[0]
@@ -605,8 +609,6 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM gate parameters are incompatible")
     if not A_log.is_contiguous() or not dt_bias.is_contiguous():
         raise ValueError("KDA RecoverSSM gate parameters must be contiguous")
-    if query_start_loc.shape[0] != batch + 1:
-        raise ValueError("KDA RecoverSSM query metadata is incompatible")
     if total_tokens > batch * spec_query_len:
         raise ValueError("KDA RecoverSSM speculative decode input exceeds its activation capacity")
     if out is None:
@@ -662,6 +664,7 @@ def kda_recoverssm_verify(
             state_indices,
             out,
             block_workspace,
+            batch=batch,
         )
         return out
 

@@ -498,20 +498,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
         self.recoverssm_records: AscendKDARecords | None = None
-        self.block_verify_workspace: KDABlockVerifyWorkspace | None = None
         if self.use_recoverssm:
             # Importing Kimi's package can load FLA and initialize an NPU.
             # Defer it until the worker has selected its device.
             from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
 
-            self.recoverssm_records = KDARecords.allocate(
-                vllm_config.scheduler_config.max_num_seqs,
-                self.local_num_heads,
-                self.num_spec + 1,
-                self.head_dim,
-                vllm_config.model_config.dtype,
-                self.A_log.device,
-            )
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            block_workspace = None
             if (
                 get_ascend_config().enable_kda_recoverssm_block_verify
                 and self.num_spec + 1 == BLOCK_VERIFY_WINDOW
@@ -520,10 +513,20 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 and self.get_state_dtype()[1] == torch.bfloat16
                 and get_current_hardware_profile().supports(HardwareCapability.KDA_RECOVERSSM_BLOCK_VERIFY)
             ):
-                self.block_verify_workspace = KDABlockVerifyWorkspace.for_worker(
-                    vllm_config.scheduler_config.max_num_seqs, self.local_num_heads, self.A_log.device
+                block_workspace = KDABlockVerifyWorkspace.for_worker(
+                    max_num_seqs, self.local_num_heads, self.A_log.device
                 )
-                logger.info_once("Enabled the A3 KDA RecoverSSM six-token block verify experiment.")
+                if block_workspace is not None:
+                    logger.info_once("Enabled the A3 KDA RecoverSSM six-token block verify experiment.")
+            self.recoverssm_records = KDARecords.allocate(
+                max_num_seqs,
+                self.local_num_heads,
+                self.num_spec + 1,
+                self.head_dim,
+                vllm_config.model_config.dtype,
+                self.A_log.device,
+                block_workspace=block_workspace,
+            )
 
         self.g_b_proj = column_linear(
             self.head_dim,
@@ -879,7 +882,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    block_workspace=self.block_verify_workspace,
+                    block_workspace=records.block_workspace,
                 )
             else:
                 spec_output = recurrent_kda(

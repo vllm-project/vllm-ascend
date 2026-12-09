@@ -217,7 +217,9 @@ class KDABlockVerifyWorkspace:
         )
 
     @classmethod
-    def for_worker(cls, max_requests: int, heads: int, device: torch.device) -> "KDABlockVerifyWorkspace":
+    def for_worker(cls, max_requests: int, heads: int, device: torch.device) -> "KDABlockVerifyWorkspace | None":
+        if max_requests * heads < BLOCK_VERIFY_MIN_REQUEST_HEADS:
+            return None
         # Keep graph-visible addresses stable and share one allocation across KDA layers.
         return current_workspace_manager().get_persistent_resource(
             (cls, max_requests, heads),
@@ -265,8 +267,10 @@ def launch_kda_block_verify(
     pages: torch.Tensor,
     out: torch.Tensor,
     workspace: KDABlockVerifyWorkspace,
+    *,
+    batch: int,
 ) -> None:
-    grid = (pages.numel() * workspace.heads,)
+    grid = (batch * workspace.heads,)
     heads = workspace.heads
     dim = BLOCK_VERIFY_HEAD_DIM
     window = BLOCK_VERIFY_WINDOW

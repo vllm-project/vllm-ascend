@@ -125,6 +125,7 @@ def test_kda_block_verify_preserves_ragged_records_and_commit(
     manager = WorkspaceManager(q.device)
     monkeypatch.setattr(block_verify, "current_workspace_manager", lambda: manager)
     workspace = KDABlockVerifyWorkspace.for_worker(batch, heads, q.device)
+    assert workspace is not None
     assert workspace.max_requests == batch
     assert KDABlockVerifyWorkspace.for_worker(batch, heads, q.device) is workspace
 
@@ -227,3 +228,24 @@ def test_kda_block_verify_falls_back_on_unqualified_shape(batch, heads, capacity
     torch.testing.assert_close(result.out, reference.out, atol=0, rtol=0)
     torch.testing.assert_close(result.correction, reference.correction, atol=0, rtol=0, equal_nan=True)
     torch.testing.assert_close(result.key_gate, reference.key_gate, atol=0, rtol=0, equal_nan=True)
+
+
+def test_kda_block_verify_skips_unreachable_workspace(monkeypatch):
+    def unexpected_manager():
+        pytest.fail("a worker below the dispatch threshold should not access the workspace manager")
+
+    monkeypatch.setattr(block_verify, "current_workspace_manager", unexpected_manager)
+    assert KDABlockVerifyWorkspace.for_worker(8, 8, torch.device("cpu")) is None
+
+
+@pytest.mark.parametrize("index,error", [(8, "query offsets"), (9, "state indices")])
+@torch.inference_mode()
+def test_kda_block_verify_rejects_nonvector_metadata(index, error):
+    _requires_a3()
+    batch, heads = 2, 64
+    inputs = list(_make_inputs((WINDOW,) * batch, heads))
+    records = _records(inputs[0], batch, heads)
+    workspace = KDABlockVerifyWorkspace.allocate(batch, heads, inputs[0].device)
+    inputs[index] = inputs[index].unsqueeze(-1)
+    with pytest.raises(ValueError, match=error):
+        _verify(inputs, records, workspace)
