@@ -1,3 +1,4 @@
+import importlib
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -12,7 +13,12 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import vllm_version_is
+
+
+kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
@@ -337,6 +343,176 @@ class TestNPUWorkerV2(TestBase):
         self.assertIs(result, pooling_output)
         worker.model_runner.execute_model.assert_called_once()
         worker.model_runner.pool.assert_called_once_with()
+
+    @patch("vllm_ascend.worker.worker.set_random_seed")
+    @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
+    @patch("vllm_ascend.worker.worker.CUDAGraphMode")
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    @patch("vllm_ascend.worker.worker.logger")
+    @patch("vllm_ascend.worker.worker.NPUWorker._warm_up_atb")
+    def test_compile_or_warm_up_model_skips_v2_warmup_with_lmhead_tp(
+        self,
+        mock_warm_up_atb,
+        mock_logger,
+        mock_get_ascend_config,
+        mock_cudagraph_mode,
+        mock_get_ascend_device_type,
+        mock_set_random_seed,
+    ):
+        """V2 Triton warmup must be skipped when lmhead TP is enabled.
+
+        The upstream warmup sampler asks for prompt_logprobs, which
+        NPUModelRunner.sample_tokens does not implement yet.
+        """
+        mock_ascend_config = MagicMock()
+        mock_ascend_config.ascend_compilation_config = MagicMock()
+        mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
+        mock_ascend_config.enable_cpu_binding = False
+        mock_get_ascend_config.return_value = mock_ascend_config
+        mock_get_ascend_device_type.return_value = get_hardware_profile(AscendDeviceType.A2)
+        mock_cudagraph_mode.NONE = mock_cudagraph_mode.NONE
+        from vllm_ascend.worker.worker import NPUWorker
+
+        with (
+            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+            patch.object(kw_module, "kernel_warmup"),
+            patch("vllm.triton_utils.HAS_TRITON", True),
+            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=True),
+            patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as mock_warmup_kernels,
+        ):
+            worker = NPUWorker()
+            worker.model_runner = MagicMock()
+            worker.model_runner.supports_v2_triton_warmup.return_value = False
+            worker.model_runner._finegrained_tp_requires_graph = False
+            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.kernel_config = MagicMock()
+            worker.vllm_config.kernel_config.enable_jit_warmup = True
+            worker.model_config = MagicMock()
+            worker.model_config.enforce_eager = True
+            worker.model_config.seed = 12345
+            worker.cache_config = MagicMock()
+            worker.cache_config.kv_cache_memory_bytes = 1024
+            worker.vllm_config.compilation_config = MagicMock()
+            worker.vllm_config.compilation_config.compile_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_mode = mock_cudagraph_mode.NONE
+            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+
+            worker.compile_or_warm_up_model()
+
+            mock_warmup_kernels.assert_not_called()
+    @patch("vllm_ascend.worker.worker.set_random_seed")
+    @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
+    @patch("vllm_ascend.worker.worker.CUDAGraphMode")
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    @patch("vllm_ascend.worker.worker.logger")
+    @patch("vllm_ascend.worker.worker.NPUWorker._warm_up_atb")
+    def test_compile_or_warm_up_model_skips_v2_warmup_with_finegrained_tp_graph(
+        self,
+        mock_warm_up_atb,
+        mock_logger,
+        mock_get_ascend_config,
+        mock_cudagraph_mode,
+        mock_get_ascend_device_type,
+        mock_set_random_seed,
+    ):
+        """V2 Triton warmup must be skipped when fine-grained TP needs graphs.
+
+        The warmup runs before capture_model(), so dispatch falls back to
+        CUDAGraphMode.NONE and _check_finegrained_tp_graph_step raises.
+        """
+        mock_ascend_config = MagicMock()
+        mock_ascend_config.ascend_compilation_config = MagicMock()
+        mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
+        mock_ascend_config.enable_cpu_binding = False
+        mock_get_ascend_config.return_value = mock_ascend_config
+        mock_get_ascend_device_type.return_value = get_hardware_profile(AscendDeviceType.A2)
+        mock_cudagraph_mode.NONE = mock_cudagraph_mode.NONE
+        from vllm_ascend.worker.worker import NPUWorker
+
+        with (
+            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+            patch.object(kw_module, "kernel_warmup"),
+            patch("vllm.triton_utils.HAS_TRITON", True),
+            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
+            patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as mock_warmup_kernels,
+        ):
+            worker = NPUWorker()
+            worker.model_runner = MagicMock()
+            worker.model_runner.supports_v2_triton_warmup.return_value = False
+            worker.model_runner._finegrained_tp_requires_graph = True
+            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.kernel_config = MagicMock()
+            worker.vllm_config.kernel_config.enable_jit_warmup = True
+            worker.model_config = MagicMock()
+            worker.model_config.enforce_eager = True
+            worker.model_config.seed = 12345
+            worker.cache_config = MagicMock()
+            worker.cache_config.kv_cache_memory_bytes = 1024
+            worker.vllm_config.compilation_config = MagicMock()
+            worker.vllm_config.compilation_config.compile_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_mode = mock_cudagraph_mode.NONE
+            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+
+            worker.compile_or_warm_up_model()
+
+            mock_warmup_kernels.assert_not_called()
+    @patch("vllm_ascend.worker.worker.set_random_seed")
+    @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
+    @patch("vllm_ascend.worker.worker.CUDAGraphMode")
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    @patch("vllm_ascend.worker.worker.logger")
+    @patch("vllm_ascend.worker.worker.NPUWorker._warm_up_atb")
+    def test_compile_or_warm_up_model_runs_v2_warmup_when_supported(
+        self,
+        mock_warm_up_atb,
+        mock_logger,
+        mock_get_ascend_config,
+        mock_cudagraph_mode,
+        mock_get_ascend_device_type,
+        mock_set_random_seed,
+    ):
+        """V2 Triton warmup runs when neither skip condition applies."""
+        mock_ascend_config = MagicMock()
+        mock_ascend_config.ascend_compilation_config = MagicMock()
+        mock_ascend_config.ascend_compilation_config.enable_npugraph_ex = False
+        mock_ascend_config.enable_cpu_binding = False
+        mock_get_ascend_config.return_value = mock_ascend_config
+        mock_get_ascend_device_type.return_value = get_hardware_profile(AscendDeviceType.A2)
+        mock_cudagraph_mode.NONE = mock_cudagraph_mode.NONE
+        from vllm_ascend.worker.worker import NPUWorker
+
+        with (
+            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+            patch.object(kw_module, "kernel_warmup"),
+            patch("vllm.triton_utils.HAS_TRITON", True),
+            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
+            patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as mock_warmup_kernels,
+        ):
+            worker = NPUWorker()
+            worker.model_runner = MagicMock()
+            worker.model_runner.supports_v2_triton_warmup.return_value = True
+            worker.model_runner._finegrained_tp_requires_graph = False
+            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.kernel_config = MagicMock()
+            worker.vllm_config.kernel_config.enable_jit_warmup = True
+            worker.model_config = MagicMock()
+            worker.model_config.enforce_eager = True
+            worker.model_config.seed = 12345
+            worker.cache_config = MagicMock()
+            worker.cache_config.kv_cache_memory_bytes = 1024
+            worker.vllm_config.compilation_config = MagicMock()
+            worker.vllm_config.compilation_config.compile_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_mode = mock_cudagraph_mode.NONE
+            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+
+            worker.compile_or_warm_up_model()
+
+            mock_warmup_kernels.assert_called_once_with(
+                worker.model_runner, worker.execute_model, worker.sample_tokens
+            )
 
 
 class TestNPUWorkerV2WeightUpdate(TestBase):
