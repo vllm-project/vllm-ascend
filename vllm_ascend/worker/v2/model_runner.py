@@ -897,6 +897,21 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
+    def load_lora_model(
+        self,
+        model: torch.nn.Module,
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> torch.nn.Module:
+        # Install a load-time guard rejecting routed-expert adapters when MoE
+        # LoRA wrapping was skipped under DP > 1; no-op when DP == 1 or LoRA is off.
+        model = super().load_lora_model(model, vllm_config, device)
+        if getattr(self, "lora_manager", None) is not None:
+            from vllm_ascend.lora.utils import install_dp_moe_lora_load_guard
+
+            install_dp_moe_lora_load_guard(self.lora_manager)
+        return model
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""

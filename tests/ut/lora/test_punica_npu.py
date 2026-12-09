@@ -166,8 +166,10 @@ def test_prefill_shrink_and_expand_skip_when_no_lora() -> None:
     weights = torch.ones(2, 8, 4)
     wrapper._apply_shrink(y, x, weights, 1.0)
     wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper.add_lora_embedding(y, x, weights)
     wrapper.sgmv_shrink.assert_not_called()
     wrapper.sgmv_expand_slice.assert_not_called()
+    wrapper.sgmv_expand.assert_not_called()
 
 
 def test_decode_always_invokes_bgmv() -> None:
@@ -476,3 +478,115 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+@pytest.mark.parametrize(
+    ("act_dtype", "weight_dtype"),
+    [(torch.float32, torch.bfloat16), (torch.float16, torch.bfloat16), (torch.bfloat16, torch.float16)],
+)
+def test_dtype_guard_aligns_shrink_expand_embedding_and_logits(
+    is_prefill: bool, act_dtype: torch.dtype, weight_dtype: torch.dtype
+) -> None:
+    wrapper = _make_wrapper(is_prefill=is_prefill, no_lora=False, device_type=AscendDeviceType.A3)
+    seen: list[tuple[torch.dtype, torch.dtype]] = []
+
+    def _shrink(inp, w, out, *a, **k) -> None:
+        assert inp.dtype == w.dtype and out.dtype == torch.float32
+        seen.append((inp.dtype, w.dtype))
+        out.fill_(2.0)
+
+    def _expand(inp, w, out, *a, **k) -> None:
+        assert inp.dtype == torch.float32 and out.dtype == w.dtype
+        seen.append((out.dtype, w.dtype))
+        out += 1.5
+
+    def _expand_s(inp, w, out, *a, **k) -> None:
+        assert inp.dtype == torch.float32 and out.dtype == w.dtype
+        seen.append((out.dtype, w.dtype))
+        out[:, a[-3] : a[-3] + a[-2]] += 1.5
+
+    for p in ("sgmv", "bgmv"):
+        setattr(wrapper, f"{p}_shrink", Mock(side_effect=_shrink))
+        setattr(wrapper, f"{p}_expand", Mock(side_effect=_expand))
+        setattr(wrapper, f"{p}_expand_slice", Mock(side_effect=_expand_s))
+
+    buf, x, w_a = (
+        torch.zeros(2, 4, dtype=torch.float32),
+        torch.ones(2, 8, dtype=act_dtype),
+        torch.ones(2, 4, 8, dtype=weight_dtype),
+    )
+    wrapper._apply_shrink(buf, x, w_a, 0.5)
+    for add_in in (True, False):
+        y, exp = torch.full((2, 6), 2.0, dtype=act_dtype), torch.full((2, 6), 2.0, dtype=act_dtype)
+        wrapper._apply_expand(y, buf, torch.ones(2, 4, 4, dtype=weight_dtype), 1, 4, add_inputs=add_in)
+        exp[:, 1:5] = 3.5 if add_in else 1.5
+        assert y.dtype == act_dtype and torch.allclose(y, exp)
+
+    for fn, args in (
+        (wrapper.add_lora_embedding, (torch.ones(2, 4, dtype=act_dtype), torch.ones(2, 8, 4, dtype=weight_dtype))),
+        (wrapper.add_lora_logits, (x, w_a, torch.ones(2, 8, 4, dtype=weight_dtype), 0.5)),
+    ):
+        out_y = torch.ones(2, 8, dtype=act_dtype)
+        fn(out_y, *args)
+        torch.testing.assert_close(out_y, torch.full((2, 8), 2.5, dtype=act_dtype))
+    assert seen == [(weight_dtype, weight_dtype)] * 6
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_lora_linear_and_fused_moe_cross_dtype_math(is_prefill: bool) -> None:
+    from vllm.lora.ops import torch_ops
+
+    wrapper = _make_wrapper(is_prefill=is_prefill, no_lora=False, device_type=AscendDeviceType.A3)
+    wrapper.__dict__.update(
+        _single_lora_slot=False,
+        _single_lora_mask=None,
+        _lora_shrink_buffers={},
+        _lora_triton_workspaces={},
+        _max_num_batched_tokens=8,
+        batch_size=3,
+        max_length=2,
+        token_nums=4,
+        indices_len=[4, 4, 3, 3],
+        _seq_start_locs=torch.tensor([0, 2, 3, 4], dtype=torch.int32),
+        _seq_lengths=torch.tensor([2, 1, 1], dtype=torch.int32),
+        _lora_indices_per_batch=torch.tensor([0, -1, 1], dtype=torch.int32),
+        _token_lora_indices=torch.tensor([0, 0, -1, 1], dtype=torch.int64),
+    )
+
+    def _checked(fn, idx: int):
+        def _call(*args, **kwargs):
+            assert args[idx].dtype in (torch.half, torch.bfloat16)
+            return fn(*args, **kwargs)
+
+        return _call
+
+    for p in ("bgmv", "sgmv"):
+        setattr(wrapper, f"{p}_shrink", _checked(getattr(torch_ops, f"{p}_shrink"), 0))
+        setattr(wrapper, f"{p}_expand_slice", _checked(getattr(torch_ops, f"{p}_expand_slice"), 2))
+
+    torch.manual_seed(42)
+    x = torch.randn(4, 8, dtype=torch.bfloat16)
+    a, b = torch.randn(2, 1, 4, 8, dtype=torch.bfloat16), torch.randn(2, 1, 6, 4, dtype=torch.bfloat16)
+    y_base = torch.randn(4, 6, dtype=torch.float32)
+    y, y_ref = y_base.clone(), y_base.clone()
+    wrapper._lora_linear_kernel(y, x, (a,), (b,), 0.5, (6,))
+    for row, slot in enumerate(wrapper._token_lora_indices.tolist()):
+        if slot >= 0:
+            y_ref[row] += (((x[row].float() @ a[slot, 0].float().T) * 0.5) @ b[slot, 0].float().T).bfloat16().float()
+    assert y.dtype == torch.float32
+    torch.testing.assert_close(y, y_ref, atol=2e-2, rtol=2e-2)
+
+    if not is_prefill:
+        am, bm = torch.randn(2, 2, 4, 4, dtype=torch.bfloat16), torch.randn(2, 2, 6, 4, dtype=torch.bfloat16)
+        xm, ym_base = torch.randn(4, 4, dtype=torch.float16), torch.randn(4, 6, dtype=torch.float16)
+        ym, eids, mp = ym_base.clone(), torch.tensor([0, 1, 0, 1]), torch.tensor([0, 1, -1, 0])
+        wrapper.add_lora_fused_moe(
+            ym, xm, (am,), (bm,), expert_ids=eids, adapter_enabled=torch.tensor([1, 1]), token_lora_mapping=mp
+        )
+        ym_ref = ym_base.float()
+        for r in range(4):
+            if mp[r] >= 0:
+                ym_ref[r] += (xm[r].bfloat16().float() @ am[mp[r], eids[r]].float().T) @ bm[mp[r], eids[r]].float().T
+        assert ym.dtype == torch.float16
+        torch.testing.assert_close(ym.float(), ym_ref, atol=2e-2, rtol=2e-2)

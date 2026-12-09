@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 
 from abc import ABC, abstractmethod
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -36,7 +37,14 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.lora.fused_moe import prepare_lora_indices
+from vllm_ascend.lora.fused_moe import (
+    assert_moe_lora_dp1_supported,
+    prepare_lora_indices,
+    should_exchange_all2all_lora_indices,
+    should_gather_allgather_lora_indices,
+    should_use_unfused_quant_moe_for_lora,
+    slice_local_lora_indices,
+)
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
@@ -44,6 +52,33 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
+
+
+def _slice_ep_sp_lora_indices(
+    lora_context,
+    local_sp_tokens: int,
+    tp_size: int,
+    tp_rank: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Slice local SP-shard per-token LoRA indices respecting uneven EP SP layouts."""
+    total_sp_tokens, sp_offset = local_sp_tokens * tp_size, tp_rank * local_sp_tokens
+    if tp_size > 1 and is_forward_context_available():
+        dp_metadata = get_forward_context().dp_metadata
+        if dp_metadata is not None:
+            from vllm_ascend.ops.register_custom_ops import _get_ep_local_sizes
+
+            ep_group = get_ep_group()
+            local_sizes = _get_ep_local_sizes(dp_metadata, ep_group)
+            if local_sizes is not None:
+                group_start = (ep_group.rank_in_group // tp_size) * tp_size
+                sp_sizes = local_sizes[group_start : group_start + tp_size]
+                if len(sp_sizes) == tp_size and 0 <= tp_rank < tp_size and sp_sizes[tp_rank] == local_sp_tokens:
+                    total_sp_tokens, sp_offset = sum(sp_sizes), sum(sp_sizes[:tp_rank])
+    lora_indices = slice_local_lora_indices(lora_context, num_tokens=total_sp_tokens, device=device)
+    if tp_size > 1:
+        lora_indices = lora_indices[sp_offset : sp_offset + local_sp_tokens]
+    return lora_indices.contiguous()
 
 
 class PrepareAndFinalize(ABC):
@@ -60,7 +95,7 @@ class PrepareAndFinalize(ABC):
 
     def __init__(self, moe_config: FusedMoEConfig):
         self.moe_config = moe_config
-        self.lora_context = None
+        self.lora_context: Any = None
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg()
 
     def set_lora_context(self, lora_context) -> None:
@@ -154,12 +189,19 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
             MoEPrepareOutput where `mc2_mask` is None for All2All path.
         """
         self.replace_allreduce = replace_allreduce
+        if self.lora_context is not None:
+            assert_moe_lora_dp1_supported(self.moe_config.dp_size)
 
         padded_hidden_states_shape = hidden_states.shape
-        if not self.replace_allreduce:
+        if self.replace_allreduce:
+            if should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type):
+                self.lora_context.split_lora_indices = _slice_ep_sp_lora_indices(
+                    self.lora_context, hidden_states.shape[0], self.tp_size, self.tp_rank, hidden_states.device
+                )
+        else:
             self.num_tokens, _ = hidden_states.shape
             pad_size = self.tp_size - self.num_tokens  # Pad to TP size (cyclic)
-            if self.lora_context is not None:
+            if should_exchange_all2all_lora_indices(self.lora_context, quant_type=quant_type):
                 prepare_lora_indices(
                     self.lora_context,
                     num_tokens=self.num_tokens,
@@ -510,21 +552,26 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     def _prepare_with_ep_group(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
     ) -> MoEPrepareOutput:
+        if self.lora_context is not None:
+            assert_moe_lora_dp1_supported(self.moe_config.dp_size)
+        local_sp_tokens = hidden_states.shape[0]
+        device = hidden_states.device
         pertoken_scale = None
-        if quant_type == QuantType.W8A8:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-        elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                hidden_states,
-                dst_type=torch.float8_e4m3fn,
-                scale_alg=self.dynamic_mx_quant_scale_alg,
-            )
-        elif quant_type == QuantType.W4A4MXFP:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                hidden_states,
-                dst_type=torch_npu.float4_e2m1fn_x2,
-                round_mode="round",
-            )
+        if not should_use_unfused_quant_moe_for_lora(self.lora_context, quant_type):
+            if quant_type == QuantType.W8A8:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+            elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states,
+                    dst_type=torch.float8_e4m3fn,
+                    scale_alg=self.dynamic_mx_quant_scale_alg,
+                )
+            elif quant_type == QuantType.W4A4MXFP:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states,
+                    dst_type=torch_npu.float4_e2m1fn_x2,
+                    round_mode="round",
+                )
 
         hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states)
         router_logits = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(router_logits)
@@ -533,6 +580,16 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
 
         if pertoken_scale is not None:
             pertoken_scale = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(pertoken_scale)
+
+        if should_gather_allgather_lora_indices(self.lora_context):
+            lora_indices = _slice_ep_sp_lora_indices(
+                self.lora_context,
+                local_sp_tokens,
+                get_tensor_model_parallel_world_size(),
+                get_tensor_model_parallel_rank(),
+                device,
+            )
+            self.lora_context.gathered_lora_indices = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(lora_indices)
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,
@@ -558,6 +615,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        if self.lora_context is not None:
+            assert_moe_lora_dp1_supported(self.moe_config.dp_size)
         # With TP=1, DP and PCP together partition the EP group. Gather in
         # EP rank order and reduce-scatter in that same order, avoiding two
         # serial collectives. IDs and masks must use this layout as well.
@@ -565,6 +624,15 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # LoRA owns metadata aligned with the hierarchical layout.
         # Preserve PCP pre-gather quantization for the existing 8-bit paths.
         self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
+        lora_indices: torch.Tensor | None = (
+            slice_local_lora_indices(
+                self.lora_context,
+                num_tokens=hidden_states.shape[0],
+                device=hidden_states.device,
+            )
+            if self.moe_config.pcp_size > 1 and should_gather_allgather_lora_indices(self.lora_context)
+            else None
+        )
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
@@ -587,6 +655,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             if pad_size > 0:
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+                if lora_indices is not None:
+                    lora_indices = nn.functional.pad(lora_indices, (0, pad_size), value=-1)
 
             # Quantize each token on its owner before replicating it across
             # PCP. Dispatch reuses the INT8 per-token or MXFP8 block scales.
@@ -610,6 +680,12 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             )
             if pertoken_scale is not None:
                 pertoken_scale = get_pcp_group().all_gather(pertoken_scale, dim=0)
+            if lora_indices is not None:
+                lora_indices = get_pcp_group().all_gather(lora_indices.contiguous(), dim=0)
+
+        if lora_indices is not None:
+            assert self.lora_context is not None
+            self.lora_context.gathered_lora_indices = lora_indices
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,

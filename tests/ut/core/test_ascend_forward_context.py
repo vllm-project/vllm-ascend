@@ -28,6 +28,7 @@ def _make_vllm_config(
     *,
     enable_expert_parallel: bool = True,
     world_size: int = 8,
+    data_parallel_size: int = 1,
     pipeline_parallel_size: int = 1,
     tensor_parallel_size: int = 1,
     num_experts: int = 128,
@@ -57,6 +58,7 @@ def _make_vllm_config(
     parallel_config = SimpleNamespace(
         enable_expert_parallel=enable_expert_parallel,
         world_size_across_dp=world_size,
+        data_parallel_size=data_parallel_size,
         pipeline_parallel_size=pipeline_parallel_size,
         tensor_parallel_size=tensor_parallel_size,
         prefill_context_parallel_size=1,
@@ -897,3 +899,23 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "dp_size", "expected"),
+    [
+        ("NONE", 1, MoECommType.ALLTOALL),
+        ("PIECEWISE", 1, MoECommType.ALLGATHER),
+        ("FULL_DECODE_ONLY", 1, MoECommType.ALLGATHER),
+        ("NONE", 2, MoECommType.MC2),
+    ],
+)
+def test_select_moe_comm_method_lora_ep_follows_cudagraph_and_dp(monkeypatch, cudagraph_mode, dp_size, expected):
+    from vllm.config.compilation import CUDAGraphMode
+
+    assert afc._lora_ep_keeps_alltoall(SimpleNamespace()) is True
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, capacity=128, ep_world_size=8)
+    vllm_config = _make_vllm_config(enable_expert_parallel=True, data_parallel_size=dp_size)
+    vllm_config.lora_config = SimpleNamespace(max_loras=1)
+    vllm_config.compilation_config.cudagraph_mode = getattr(CUDAGraphMode, cudagraph_mode)
+    assert afc.select_moe_comm_method(16, vllm_config) == expected

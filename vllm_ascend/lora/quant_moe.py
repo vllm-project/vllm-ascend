@@ -36,6 +36,7 @@ from vllm_ascend.lora.fused_moe import (
     _recover_moe_lora_routing_allgather,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
+    reset_lora_indices,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -44,6 +45,12 @@ if TYPE_CHECKING:
 
 QuantMoELoRAApply: TypeAlias = Callable[["MoEMlpComputeInput", Any], tuple[torch.Tensor, "torch.npu.Event | None"]]
 QuantMoELoRAActivationValidator: TypeAlias = Callable[[torch.Tensor, torch.Tensor | None], None]
+
+
+def _maybe_record_event() -> torch.npu.Event | None:
+    from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
+
+    return maybe_record_event()
 
 
 @dataclass(frozen=True)
@@ -72,6 +79,11 @@ def register_quant_moe_lora_impl(
         return apply
 
     return decorator
+
+
+def has_quant_moe_lora_impl(quant_type: QuantType) -> bool:
+    """Return whether ``quant_type`` has a registered quantized MoE LoRA backend."""
+    return quant_type in _QUANT_MOE_LORA_IMPLS
 
 
 def _get_quant_moe_lora_impl(quant_type: QuantType) -> QuantMoELoRAImpl:
@@ -112,9 +124,20 @@ def _apply_moe_activation(
     swiglu_limit: float,
     swiglu_alpha: float,
     swiglu_beta: float,
+    *,
+    activation_situ_beta: float | None = None,
+    activation_situ_linear_beta: float | None = None,
 ) -> torch.Tensor:
     """Match the activation semantics of the common unquantized MoE path."""
     act_name = getattr(activation, "value", activation)
+    if activation == MoEActivation.SITU:
+        from vllm_ascend.ops.fused_moe.moe_mlp import _apply_situ
+
+        return _apply_situ(
+            gate_up_out,
+            beta=1.0 if activation_situ_beta is None else activation_situ_beta,
+            linear_beta=activation_situ_linear_beta,
+        )
     if activation == MoEActivation.SWIGLUOAI:
         from vllm_ascend.ops.activation import AscendSwigluOAIAndMul
 
@@ -151,15 +174,13 @@ def _validate_dynamic_int8_activations(
         raise NotImplementedError("Dynamic INT8 MoE LoRA requires unquantized activations before expert routing.")
 
 
-@register_quant_moe_lora_impl(
-    QuantType.W8A8,
-    validate_activation_input=_validate_dynamic_int8_activations,
-)
-def _apply_dynamic_int8_moe_lora(
+def _run_dynamic_int8_act_moe_lora(
     mlp_compute_input: MoEMlpComputeInput,
-    quant_method=None,
+    quant_method,
+    *,
+    is_w4a8: bool,
 ) -> tuple[torch.Tensor, torch.npu.Event | None]:
-    """Run INT8 base experts and inject LoRA at BF16/FP16 boundaries."""
+    """Run INT8/INT4 base experts with dynamic INT8 activations and BF16/FP16 LoRA boundaries."""
     comm_type = _EXTRA_CTX.moe_comm_type
     if comm_type not in {MoECommType.ALLGATHER, MoECommType.ALLTOALL}:
         raise NotImplementedError(
@@ -182,21 +203,40 @@ def _apply_dynamic_int8_moe_lora(
     ):
         raise AssertionError("Quantized MoE LoRA requires AllGather routing metadata (expanded_row_idx and topk_ids).")
     if hidden_states.shape[0] == 0:
-        # An EP rank may receive no routed tokens. Keep participating in the
-        # surrounding AlltoAll collectives, but avoid empty-tensor NPU kernels.
-        # Shared activation still needs a milestone for this empty GMM2 stage.
-        return hidden_states, torch.npu.current_stream().record_event()
+        # Empty EP rank: skip NPU kernels while preserving shared-activation milestone.
+        if lora_context is not None:
+            reset_lora_indices(lora_context)
+        return hidden_states, _maybe_record_event()
 
     from vllm_ascend.device.device_op import DeviceOperator
 
-    # Weights are carried by the routed-expert layer since the MoE MLP refactor;
-    # fall back to the payload for direct callers/tests that still build it.
-    if quant_method is not None and mlp_compute_input.layer is not None:
-        weights = quant_method.get_mlp_weights(mlp_compute_input.layer)
+    if is_w4a8:
+        if quant_method is None:
+            raise NotImplementedError("INT4 MoE LoRA requires the quantization method that owns the expert weights.")
+        if not mlp_compute_input.quant.is_per_channel_weight:
+            raise ValueError(
+                "INT4 MoE LoRA only supports per-channel W4A8 weights; per-group scale layouts are not supported."
+            )
+        if mlp_compute_input.layer is None:
+            raise AssertionError("INT4 MoE LoRA requires the routed-expert layer to resolve its weights.")
+        get_mlp_weights = getattr(quant_method, "get_mlp_weights", None)
+        get_mlp_group_list = getattr(quant_method, "get_mlp_group_list", None)
+        if get_mlp_weights is None or get_mlp_group_list is None:
+            raise NotImplementedError(
+                "INT4 MoE LoRA requires a quant method exposing get_mlp_weights/get_mlp_group_list."
+            )
+        weights = get_mlp_weights(mlp_compute_input.layer)
+        group_list, group_list_type = get_mlp_group_list(mlp_compute_input)
     else:
-        weights = mlp_compute_input.weights
-    if weights.w1_scale_bias is not None or weights.w2_scale_bias is not None:
-        raise NotImplementedError("Quantized MoE LoRA does not support fused scale-bias.")
+        weights = (
+            quant_method.get_mlp_weights(mlp_compute_input.layer)
+            if quant_method is not None and mlp_compute_input.layer is not None
+            else mlp_compute_input.weights
+        )
+        if weights.w1_scale_bias is not None or weights.w2_scale_bias is not None:
+            raise NotImplementedError("Quantized MoE LoRA does not support fused scale-bias.")
+        group_list, group_list_type = mlp_compute_input.group_list, mlp_compute_input.group_list_type
+
     if weights.w1_offset is not None or weights.w2_offset is not None:
         raise NotImplementedError("Quantized MoE LoRA does not support antiquant offsets.")
     if weights.w1_scale is None or weights.w2_scale is None:
@@ -208,6 +248,8 @@ def _apply_dynamic_int8_moe_lora(
     w2_scale = weights.w2_scale if isinstance(weights.w2_scale, list) else [weights.w2_scale]
     if not all(len(values) == 1 for values in (w1, w2, w1_scale, w2_scale)):
         raise NotImplementedError("Quantized MoE LoRA does not support per-expert tensor lists.")
+    if w1_scale[0] is None or w2_scale[0] is None:
+        raise AssertionError("Quantized MoE LoRA requires w1 and w2 weight scales.")
 
     input_dtype = hidden_states.dtype
     quantized_input, input_scale = DeviceOperator.npu_dynamic_quant(
@@ -216,17 +258,24 @@ def _apply_dynamic_int8_moe_lora(
         act_quant_type=torch.int8,
         use_mxfp_quant=False,
     )
-    gate_up_out = torch_npu.npu_grouped_matmul(
-        x=[quantized_input],
-        weight=w1,
-        scale=[w1_scale[0].to(w2_scale[0].dtype)],
-        per_token_scale=[input_scale],
-        split_item=2,
-        group_type=0,
-        group_list=mlp_compute_input.group_list,
-        group_list_type=mlp_compute_input.group_list_type,
-        output_dtype=input_dtype,
-    )[0]
+    # Per-channel W4A8 loader squeezes w13 scale to [E, N]; unsqueeze(-2) restores [E, 1, N] for A8W4 GMM.
+    w1_scale_t = w1_scale[0].to(w2_scale[0].dtype)
+    if is_w4a8:
+        w1_scale_t = w1_scale_t.unsqueeze(-2)
+    gmm1_kwargs: dict[str, Any] = {
+        "x": [quantized_input],
+        "weight": w1,
+        "scale": [w1_scale_t],
+        "per_token_scale": [input_scale],
+        "split_item": 2,
+        "group_type": 0,
+        "group_list": group_list,
+        "group_list_type": group_list_type,
+        "output_dtype": input_dtype,
+    }
+    if is_w4a8:
+        gmm1_kwargs["bias"] = weights.w1_scale_bias
+    gate_up_out = torch_npu.npu_grouped_matmul(**gmm1_kwargs)[0]
 
     if comm_type == MoECommType.ALLGATHER:
         lora_routing = _recover_moe_lora_routing_allgather(
@@ -252,6 +301,8 @@ def _apply_dynamic_int8_moe_lora(
         mlp_compute_input.swiglu_limit,
         mlp_compute_input.swiglu_alpha,
         mlp_compute_input.swiglu_beta,
+        activation_situ_beta=mlp_compute_input.activation_situ_beta,
+        activation_situ_linear_beta=mlp_compute_input.activation_situ_linear_beta,
     )
     if mlp_compute_input.topk_scales is not None:
         activated *= mlp_compute_input.topk_scales
@@ -262,25 +313,39 @@ def _apply_dynamic_int8_moe_lora(
         act_quant_type=torch.int8,
         use_mxfp_quant=False,
     )
-    before_gmm2_evt = torch.npu.current_stream().record_event()
-    down_out = DeviceOperator.npu_grouped_matmul_gmm2(
-        hidden_states=quantized_activated,
-        weight=w2,
-        weight_scale=w2_scale,
-        per_token_scale=activated_scale,
-        group_list=mlp_compute_input.group_list,
-        group_list_type=mlp_compute_input.group_list_type,
-        input_dtype=input_dtype,
-        act_quant_type=torch.int8,
-        weight_quant_type=None,
-        scale_type=None,
-        per_token_scale_type=None,
-        use_bf16=input_dtype == torch.bfloat16,
-        use_mxfp_quant=False,
-        bias=None,
-        fallback_output_dtype=w2_scale[0].dtype,
-        mxfp_quant_dtype=None,
-    )
+    before_gmm2_evt = _maybe_record_event()
+    if is_w4a8:
+        down_out = torch_npu.npu_grouped_matmul(
+            x=[quantized_activated],
+            weight=w2,
+            scale=w2_scale,
+            bias=weights.w2_scale_bias,
+            per_token_scale=[activated_scale],
+            split_item=2,
+            group_type=0,
+            group_list=group_list,
+            group_list_type=group_list_type,
+            output_dtype=input_dtype,
+        )[0]
+    else:
+        down_out = DeviceOperator.npu_grouped_matmul_gmm2(
+            hidden_states=quantized_activated,
+            weight=w2,
+            weight_scale=w2_scale,
+            per_token_scale=activated_scale,
+            group_list=group_list,
+            group_list_type=group_list_type,
+            input_dtype=input_dtype,
+            act_quant_type=torch.int8,
+            weight_quant_type=None,
+            scale_type=None,
+            per_token_scale_type=None,
+            use_bf16=input_dtype == torch.bfloat16,
+            use_mxfp_quant=False,
+            bias=None,
+            fallback_output_dtype=input_dtype,
+            mxfp_quant_dtype=None,
+        )
     moe_lora_apply_w2(
         lora_context,
         down_out=down_out,
@@ -290,7 +355,30 @@ def _apply_dynamic_int8_moe_lora(
     return down_out, before_gmm2_evt
 
 
+@register_quant_moe_lora_impl(
+    QuantType.W8A8,
+    validate_activation_input=_validate_dynamic_int8_activations,
+)
+def _apply_dynamic_int8_moe_lora(
+    mlp_compute_input: MoEMlpComputeInput,
+    quant_method=None,
+) -> tuple[torch.Tensor, torch.npu.Event | None]:
+    return _run_dynamic_int8_act_moe_lora(mlp_compute_input, quant_method, is_w4a8=False)
+
+
+@register_quant_moe_lora_impl(
+    QuantType.W4A8,
+    validate_activation_input=_validate_dynamic_int8_activations,
+)
+def _apply_w4a8_moe_lora(
+    mlp_compute_input: MoEMlpComputeInput,
+    quant_method=None,
+) -> tuple[torch.Tensor, torch.npu.Event | None]:
+    return _run_dynamic_int8_act_moe_lora(mlp_compute_input, quant_method, is_w4a8=True)
+
+
 __all__ = [
+    "has_quant_moe_lora_impl",
     "quant_apply_mlp_with_moe_lora",
     "register_quant_moe_lora_impl",
     "validate_quant_moe_lora_activation_input",
