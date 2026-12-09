@@ -51,9 +51,16 @@ def resolve_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> int:
     return interleave
 
 
+def _compressed_interleave(parallel, ratio: int) -> int:
+    interleave = parallel.cp_kv_cache_interleave_size
+    if interleave <= 0 or interleave % ratio:
+        raise ValueError(f"QSA DCP interleave ({interleave}) must be divisible by compression ratio {ratio}")
+    return interleave // ratio
+
+
 def _page_budget(config, page: int, ratio: int) -> int:
     parallel = config.parallel_config
-    alignment = lcm(parallel.cp_kv_cache_interleave_size // ratio, page)
+    alignment = lcm(_compressed_interleave(parallel, ratio), page)
     return cdiv(config.model_config.max_model_len, parallel.decode_context_parallel_size * alignment * ratio) * (
         alignment // page
     )
@@ -91,7 +98,7 @@ def reserve_qsa_gather_workspace(layer) -> None:
         _workspace(
             budget,
             parallel.decode_context_parallel_size,
-            parallel.cp_kv_cache_interleave_size // ratio,
+            _compressed_interleave(parallel, ratio),
             page,
             components,
             heads,
@@ -161,7 +168,7 @@ def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> l
 
     parallel = config.parallel_config
     world = parallel.decode_context_parallel_size
-    unit = parallel.cp_kv_cache_interleave_size // ratio
+    unit = _compressed_interleave(parallel, ratio)
     context = common.pcp_context
     if context is None:
         table = common.block_table_tensor
