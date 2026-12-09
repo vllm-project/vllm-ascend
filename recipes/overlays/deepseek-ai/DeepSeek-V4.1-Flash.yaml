@@ -42,7 +42,7 @@ hardware_notes:
       Use the vLLM Ascend `v0.34.0rc1-a5` image shown in the Docker tab.
       Mount the checkpoint at the same absolute path on both nodes and use
       that path in both serving commands. Check the required driver and verify
-      that `cann_ops_transformer` and `fastokens>=0.3.5` are available in
+      that `cann_ops_transformer` and `fastokens>=0.3.6` are available in
       both worker containers.
     link:
       label: vLLM Ascend v0.34 RC Docker setup
