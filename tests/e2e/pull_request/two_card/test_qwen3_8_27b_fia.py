@@ -21,6 +21,7 @@ from vllm.assets.image import ImageAsset
 from tests.e2e.conftest import VllmRunner, qwen_prompt, wait_until_npu_memory_free
 
 MODEL = "Qwen/Qwen3.8-27B"
+TENSOR_PARALLEL_SIZE = 2
 
 
 def _get_test_images():
@@ -46,7 +47,7 @@ def test_qwen3_8_27b_multimodel_fia_eager():
     with VllmRunner(
         MODEL,
         max_model_len=4096,
-        tensor_parallel_size=2,
+        tensor_parallel_size=TENSOR_PARALLEL_SIZE,
         language_model_only=False,
         gpu_memory_utilization=0.9,
         limit_mm_per_prompt={"image": 1},
@@ -87,7 +88,7 @@ def test_qwen3_8_27b_multimodel_encoder_acl_graph_mrv2():
     with VllmRunner(
         MODEL,
         max_model_len=4096,
-        tensor_parallel_size=2,
+        tensor_parallel_size=TENSOR_PARALLEL_SIZE,
         language_model_only=False,
         gpu_memory_utilization=0.9,
         limit_mm_per_prompt={"image": 1},
@@ -117,7 +118,7 @@ def test_qwen3_8_27b_multimodel_encoder_acl_graph_mrv2():
 
     assert len(outputs) == len(prompts)
     assert all(text for _, text in outputs)
-    assert len(graph_stats_before) == len(graph_stats_after) == 2
+    assert len(graph_stats_before) == len(graph_stats_after) == TENSOR_PARALLEL_SIZE
     assert all(stats is not None for stats in graph_stats_before + graph_stats_after)
     assert all(stats["manager"] == "EncoderAclGraphManager" for stats in graph_stats_after)
     assert all(stats["captured"] for stats in graph_stats_after)

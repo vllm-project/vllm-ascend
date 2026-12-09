@@ -25,6 +25,7 @@ from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, assert_valid_gener
 from vllm_ascend.utils import vllm_version_is
 
 QWEN38_DENSE_MODEL = "Qwen/Qwen3.8-27B"
+TENSOR_PARALLEL_SIZE = 2
 QWEN38_DENSE_EXPECTED_ACCEPTANCE_LENGTH = 2.742979
 ACCEPTANCE_LENGTH_RTOL = 0.10
 NUM_SPECULATIVE_TOKENS = 3
@@ -51,7 +52,7 @@ def _run_mtp_case(model_name: str, use_replayssm: bool) -> tuple[int, int]:
     with VllmRunner(
         model_name,
         dtype="bfloat16",
-        tensor_parallel_size=2,
+        tensor_parallel_size=TENSOR_PARALLEL_SIZE,
         distributed_executor_backend="mp",
         max_model_len=MAX_MODEL_LEN,
         max_num_seqs=len(SPEC_DECODE_PROMPTS),
@@ -129,6 +130,10 @@ def test_qwen3_8_mtp_acceptance_tp2(use_replayssm: bool) -> None:
     assert num_accepted_tokens > 0, f"{QWEN38_DENSE_MODEL}, use_replayssm={use_replayssm}: no accepted drafts"
 
     if not use_replayssm:
+        assert num_drafts > 0, (
+            f"{QWEN38_DENSE_MODEL}, use_replayssm={use_replayssm}: "
+            f"cannot compute acceptance_length with zero drafts"
+        )
         acceptance_length = 1 + num_accepted_tokens / num_drafts
         print(f"{QWEN38_DENSE_MODEL}: acceptance_length={acceptance_length:.6f}", flush=True)
         relative_error = (
