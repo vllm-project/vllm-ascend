@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""[Role] Fuse Engram gate and residual injection for rotated A3 checkpoints.
+"""[Role] Fuse Engram gate and residual injection for rotated A2/A3 checkpoints.
 [Invariants] Gate reads inverse-rotated FP32 hidden; residual keeps its basis.
 [Timeouts & Locks] Current-stream asynchronous work; no host waits or locks.
 [Side-Effect Policy] Return a new hidden tensor without mutating inputs.
 
 Keep block32 inverse rotation as a separate MatMul. Chunked row reductions
-follow Triton-Ascend's LayerNorm pattern and bound A3's live UB working set:
+follow Triton-Ascend's LayerNorm pattern and bound the live UB working set:
 https://github.com/triton-lang/triton-ascend/blob/main/docs/en/examples/03_layer_norm_example.md
 """
 
