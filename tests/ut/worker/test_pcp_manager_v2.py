@@ -36,6 +36,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, split_decodes_and_prefills
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.platform import _setup_worker_and_scheduler
@@ -109,6 +110,45 @@ def _partition_batch(manager, batch, *, padded_num_tokens=None, batch_desc=None)
             None,
         )
     return manager.partition_batch(batch, batch_desc)
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("entrypoint", ["prepare_pcp_batch_req_state", "prepare_mla_batch_req_state"])
+def test_profile_request_state_does_not_require_bound_pcp_config(dcp_size, entrypoint):
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager.dcp_world_size = dcp_size
+    assert not hasattr(manager, "vllm_config")
+
+    assert getattr(manager, entrypoint)(None) is None
+
+    assert not hasattr(manager, "vllm_config")
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("uniform_token_count", [1, 6])
+def test_profile_gather_preserves_dummy_dispatch_before_pcp_config_binding(dcp_size, uniform_token_count):
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager.dcp_world_size = dcp_size
+    manager._dispatch_prefill_runs_as_decode_np = np.array([True])
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.pcp_manager = manager
+    runner.dcp_size = dcp_size
+    scheduler_output = SimpleNamespace()
+
+    with (
+        patch.object(
+            vllm_model_runner.GPUModelRunner,
+            "gather_batch_req_state",
+            return_value=(None, uniform_token_count),
+        ) as parent,
+        patch("vllm_ascend.worker.v2.model_runner.expert_offload.prepare_batch") as prepare_offload,
+    ):
+        assert runner.gather_batch_req_state(scheduler_output, True) == (None, uniform_token_count)
+
+    parent.assert_called_once_with(scheduler_output, True)
+    prepare_offload.assert_called_once_with(runner, None)
+    assert manager._dispatch_prefill_runs_as_decode_np is None
+    assert not hasattr(manager, "vllm_config")
 
 
 @pytest.mark.parametrize(
@@ -716,56 +756,71 @@ def test_partition_batch_refreshes_local_ascend_input_batch_metadata():
     np.testing.assert_array_equal(args[4], result.num_scheduled_tokens)
 
 
-@pytest.mark.parametrize("pcp_rank,expected_num_tokens", [(0, 1), (1, 0)])
-def test_partition_batch_assigns_mla_short_prefill_as_sharded_decode(pcp_rank, expected_num_tokens):
+@pytest.mark.parametrize("dcp_size,full_graph", [(1, False), (2, False), (2, True)])
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+@pytest.mark.parametrize("computed", [0, 127])
+def test_partition_batch_assigns_short_prefill_decode_ownership(dcp_size, full_graph, pcp_rank, computed):
     global_batch = _make_global_pcp_batch()
     global_batch.num_scheduled_tokens = np.array([1], dtype=np.int32)
     global_batch.num_tokens = 1
-    global_batch.num_tokens_after_padding = 1
-    global_batch.query_start_loc_np = np.array([0, 1], dtype=np.int32)
-    global_batch.query_start_loc[:2].copy_(torch.tensor([0, 1], dtype=torch.int32))
-    global_batch.num_computed_tokens_np = np.array([127], dtype=np.int32)
-    global_batch.prefill_len_np = np.array([128], dtype=np.int32)
-    global_batch.num_computed_prefill_tokens_np = np.array([127], dtype=np.int32)
+    padded_reqs = 2 if full_graph else 1
+    global_batch.num_tokens_after_padding = padded_reqs
+    global_batch.num_reqs_after_padding = padded_reqs
+    global_batch.query_start_loc_np = np.arange(padded_reqs + 1, dtype=np.int32)
+    global_batch.query_start_loc = torch.from_numpy(global_batch.query_start_loc_np)
+    global_batch.num_computed_tokens_np = np.array([computed], dtype=np.int32)
+    global_batch.prefill_len_np = np.array([computed + 1], dtype=np.int32)
+    global_batch.num_computed_prefill_tokens_np = np.array([computed], dtype=np.int32)
     global_batch.is_prefilling_np = np.array([True])
     global_batch.has_prefill = True
     global_batch.prefill_runs_as_decode_np = np.array([True])
     global_batch.decode_graph_eligible = True
-    global_batch.seq_lens[:1].fill_(128)
-    global_batch.seq_lens_cpu_upper_bound = torch.tensor([128], dtype=torch.int32)
-    global_batch.seq_lens_np = np.array([128], dtype=np.int32)
-    global_batch.positions[:1].fill_(127)
+    global_batch.seq_lens[:1].fill_(computed + 1)
+    global_batch.seq_lens_cpu_upper_bound = torch.tensor([computed + 1], dtype=torch.int32)
+    global_batch.seq_lens_np = np.array([computed + 1], dtype=np.int32)
+    global_batch.positions[:1].fill_(computed)
     global_batch.attn_state = "global-decode-state"
 
     manager = AscendPCPManager(
         pcp_world_size=2,
         pcp_rank=pcp_rank,
         device=torch.device("cpu"),
-        shard_decode_requests=True,
+        shard_decode_requests=dcp_size == 1,
+        dcp_world_size=dcp_size,
         max_num_reqs=1,
         max_num_tokens=4,
     )
-    manager.vllm_config = _make_pcp_config(CUDAGraphMode.NONE)
+    manager.vllm_config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY if full_graph else CUDAGraphMode.NONE)
+    manager.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    batch_desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, padded_reqs, padded_reqs, 1) if full_graph else None
 
     with (
         patch(
             "vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d",
             side_effect=_mock_async_copy_to_cpu,
         ),
+        patch("vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu", side_effect=_mock_async_copy_to_cpu),
         patch(
             "vllm_ascend.worker.v2.pcp_manager.build_attn_state",
             side_effect=AssertionError("decode-only short prefill must retain the global attention state"),
         ),
     ):
-        local_batch = _partition_batch(manager, global_batch)
+        local_batch = _partition_batch(manager, global_batch, batch_desc=batch_desc)
 
     assert manager.global_batch is global_batch
     assert global_batch.is_prefilling_np.tolist() == [True]
-    assert local_batch.num_tokens == expected_num_tokens
-    assert local_batch.is_prefilling_np.tolist() == [True]
-    assert local_batch.prefill_runs_as_decode_np.tolist() == [True]
+    assert local_batch.num_tokens == int(pcp_rank == 0 or dcp_size > 1)
+    assert local_batch.is_prefilling_np.tolist() == ([True, False] if full_graph else [True])
+    assert local_batch.prefill_runs_as_decode_np.tolist() == ([True, False] if full_graph else [True])
     assert local_batch.decode_graph_eligible is True
     assert local_batch.attn_state == "global-decode-state"
+    if dcp_size > 1:
+        assert local_batch.positions.tolist() == ([computed, 0] if full_graph else [computed])
+        assert local_batch.seq_lens_np.tolist() == ([computed + 1, 0] if full_graph else [computed + 1])
+        assert local_batch.pcp.dcp_local_seq_lens_cpu_upper_bound.tolist() == (
+            [(computed + 2) // 2, 0] if full_graph else [(computed + 2) // 2]
+        )
+        assert manager._gathered_kv_write_mask.tolist() == [True] + [False] * (2 * padded_reqs - 1)
 
 
 def test_full_decode_request_layout_is_token_sized_only_without_drafts():
@@ -1983,10 +2038,12 @@ def test_short_prefill_uses_decode_request_ownership(num_prefill_tokens, kpool):
     assert manager.get_num_tokens_for_dispatch(counts, prefilling) == max(4, num_prefill_tokens)
 
 
-@pytest.mark.parametrize("next_step", ["dummy", "decode", "fresh", "dcp"])
-def test_pcp_short_prefill_dispatch_mask_does_not_leak_between_steps(next_step):
-    manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("next_step", ["dummy", "decode", "fresh"])
+def test_pcp_short_prefill_dispatch_mask_does_not_leak_between_steps(dcp_size, next_step):
+    manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=dcp_size == 1, dcp_world_size=dcp_size)
     manager.vllm_config = _make_pcp_config(CUDAGraphMode.NONE)
+    manager.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
     batch_state = vllm_model_runner.BatchReqState(
         req_ids=["tail", "decode"],
         num_scheduled_tokens=np.array([1, 1], dtype=np.int32),
@@ -2012,8 +2069,6 @@ def test_pcp_short_prefill_dispatch_mask_does_not_leak_between_steps(next_step):
         batch_state = batch_state._replace(is_prefilling_np=np.array([False, False]), has_prefill=False)
     elif next_step == "fresh":
         batch_state = batch_state._replace(num_computed_prefill_tokens_np=np.array([0, 128], dtype=np.int32))
-    elif next_step == "dcp":
-        manager.vllm_config.parallel_config.decode_context_parallel_size = 2
 
     result = manager.prepare_pcp_batch_req_state(batch_state)
     assert result is batch_state
@@ -2291,3 +2346,92 @@ def test_local_request_capacity_comes_from_pcp_input_buffers(capacity):
     manager = AscendPCPManager.__new__(AscendPCPManager)
     manager._input_buffers = SimpleNamespace(max_num_reqs=capacity)
     assert manager.max_num_local_reqs == capacity
+
+
+@pytest.mark.parametrize("dcp_size", [1, 16])
+@pytest.mark.parametrize("draft_tokens", [0, 3, 5])
+@pytest.mark.parametrize("batch_kind", ["isolated", "decode", "prefill"])
+def test_fresh_one_token_phase_survives_pcp_partition(dcp_size, draft_tokens, batch_kind):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=max(1, dcp_size // 2),
+        prefill_context_parallel_size=2,
+        decode_context_parallel_size=dcp_size,
+    )
+    query_len = 1 + draft_tokens
+    counts, computed, prompt_lens, drafts = [query_len], [0], [1], [draft_tokens]
+    if batch_kind != "isolated":
+        counts.append(query_len)
+        computed.append(128)
+        prompt_lens.append(128)
+        drafts.append(draft_tokens)
+    if batch_kind == "prefill":
+        counts.append(32)
+        computed.append(0)
+        prompt_lens.append(32)
+        drafts.append(0)
+    lifecycle = np.array(computed) < np.array(prompt_lens)
+    state = vllm_model_runner.BatchReqState(
+        req_ids=[f"req-{i}" for i in range(len(counts))],
+        num_scheduled_tokens=np.array(counts, dtype=np.int32),
+        num_tokens=sum(counts),
+        num_draft_tokens_np=np.array(drafts, dtype=np.int32) if draft_tokens else None,
+        idx_mapping_np=np.arange(len(counts), dtype=np.intp),
+        prefill_len_np=np.array(prompt_lens, dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array(computed, dtype=np.int32),
+        is_prefilling_np=lifecycle,
+        has_prefill=True,
+        max_seq_len_np=None,
+        prefill_runs_as_decode_np=None,
+        decode_graph_eligible=False,
+    )
+    fresh_owners = []
+    for rank in range(2):
+        manager = _make_factory_pcp_manager(config, rank)
+        classified = manager.prepare_pcp_batch_req_state(state)
+        batch = _make_policy_batch(counts, lifecycle)
+        batch.num_computed_tokens_np = np.array(computed, dtype=np.int32)
+        batch.prefill_len_np = state.prefill_len_np
+        batch.num_computed_prefill_tokens_np = state.num_computed_prefill_tokens_np
+        batch.prefill_runs_as_decode_np = classified.prefill_runs_as_decode_np
+        batch.decode_graph_eligible = classified.decode_graph_eligible
+        batch.num_draft_tokens_per_req = np.array(drafts, dtype=np.int32)
+        batch.num_draft_tokens = sum(drafts)
+        batch.seq_lens_np = np.array(counts, dtype=np.int32) + batch.num_computed_tokens_np
+        batch.seq_lens.copy_(torch.from_numpy(batch.seq_lens_np))
+        batch.seq_lens_cpu_upper_bound = torch.from_numpy(batch.seq_lens_np)
+        batch.positions.copy_(torch.from_numpy(np.concatenate([np.arange(n) + c for n, c in zip(counts, computed)])))
+
+        local = _partition_batch(manager, batch)
+
+        assert manager.global_batch is batch
+        np.testing.assert_array_equal(batch.is_prefilling_np, lifecycle)
+        np.testing.assert_array_equal(state.is_prefilling_np, lifecycle)
+        effective = apply_prefill_as_decode_mask(local.is_prefilling_np, local.prefill_runs_as_decode_np)
+        starts = local.query_start_loc_np
+        for row in range(local.num_reqs):
+            if starts[row] == starts[row + 1]:
+                continue
+            global_row = int(local.idx_mapping_np[row])
+            assert bool(effective[row]) is (batch_kind == "prefill" and global_row == 2)
+            if global_row == 0:
+                fresh_owners.append(rank)
+                assert local.is_prefilling_np[row]
+                assert local.positions[starts[row] : starts[row + 1]].tolist() == list(range(query_len))
+        if dcp_size > 1:
+            # Both PCP ranks must put the full real+draft query in the same
+            # decode prefix consumed by SFA and indexer cache gathering.
+            common = SimpleNamespace(
+                num_reqs=local.num_reqs,
+                num_actual_tokens=local.num_tokens,
+                max_query_len=int(local.num_scheduled_tokens.max()),
+                query_start_loc_cpu=torch.from_numpy(starts),
+                is_prefilling=torch.from_numpy(effective),
+            )
+            num_decodes, _, decode_tokens, prefill_tokens = split_decodes_and_prefills(
+                common, query_len, treat_short_extends_as_decodes=False
+            )
+            assert num_decodes == 1 + int(batch_kind != "isolated")
+            assert decode_tokens == num_decodes * query_len
+            assert prefill_tokens == (16 if batch_kind == "prefill" else 0)
+    assert fresh_owners == ([0, 1] if dcp_size > 1 else [0])

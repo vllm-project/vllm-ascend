@@ -18,7 +18,7 @@
 #
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import numpy as np
 import torch
@@ -32,6 +32,9 @@ from vllm_ascend.utils import vllm_version_is
 if not vllm_version_is("0.34.0"):
     from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
+
 
 class _MambaPrefillCheckpointFields(TypedDict, total=False):
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None
@@ -44,6 +47,37 @@ def mamba_prefill_checkpoint_fields(
         return {}
     checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
     return {"mamba_prefill_checkpoints": checkpoints}
+
+
+def prepare_cp_batch_req_state(batch_state: "BatchReqState | None") -> "BatchReqState | None":
+    """Classify a single real prompt token before CP dispatch and partitioning.
+
+    Every attention backend consumes the resulting execution mask. A computed
+    prefix or a complete prompt makes the one-token query eligible; the first
+    token of a longer uncached prompt remains prefill. Existing-prefix chunks
+    need not be the final prompt chunk. Keep lifecycle flags intact and exclude
+    speculative lookahead slots from the real prompt-token count.
+    """
+    if batch_state is None or not batch_state.has_prefill:
+        return batch_state
+
+    num_prompt_tokens = batch_state.num_scheduled_tokens
+    num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
+    if num_draft_tokens is not None:
+        num_prompt_tokens = num_prompt_tokens - num_draft_tokens
+    has_computed_prefix = batch_state.num_computed_prefill_tokens_np > 0
+    is_complete_prompt = num_prompt_tokens == batch_state.prefill_len_np
+    prefill_runs_as_decode = (
+        batch_state.is_prefilling_np & (num_prompt_tokens == 1) & (has_computed_prefix | is_complete_prompt)
+    )
+    if not prefill_runs_as_decode.any():
+        return batch_state
+    if batch_state.prefill_runs_as_decode_np is not None:
+        prefill_runs_as_decode |= batch_state.prefill_runs_as_decode_np
+    return batch_state._replace(
+        prefill_runs_as_decode_np=prefill_runs_as_decode,
+        decode_graph_eligible=bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all()),
+    )
 
 
 class AscendInputBuffers(InputBuffers):

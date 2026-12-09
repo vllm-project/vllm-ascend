@@ -78,6 +78,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import has_initial_prefill
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -148,7 +149,12 @@ if not vllm_version_is("0.34.0"):
 
     from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
+from vllm_ascend.worker.v2.input_batch import (
+    AscendInputBatch,
+    AscendInputBuffers,
+    mamba_prefill_checkpoint_fields,
+    prepare_cp_batch_req_state,
+)
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -209,6 +215,7 @@ class NPUModelRunner(GPUModelRunner):
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
         self._target_uses_flashmla = False
+        self._requires_initial_prefill_full_projection = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
         # FusedMoE can be constructed by the parent initializer and reads this
@@ -569,6 +576,15 @@ class NPUModelRunner(GPUModelRunner):
             for group in groups
         )
 
+    def _has_target_initial_prefill_projection(self) -> bool:
+        draft_layer_names = getattr(self.speculator, "draft_attn_layer_names", ())
+        return any(
+            any(name not in draft_layer_names for name in group.layer_names)
+            and getattr(group.get_metadata_builder(0), "requires_initial_prefill_full_projection", False)
+            for groups in self.attn_groups
+            for group in groups
+        )
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -624,6 +640,7 @@ class NPUModelRunner(GPUModelRunner):
                 [table.gpu.shape[1] for table in self.block_tables.block_tables],
             )
             self._target_uses_flashmla = self._has_target_flashmla_attention()
+            self._requires_initial_prefill_full_projection = self._has_target_initial_prefill_projection()
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
@@ -1018,10 +1035,17 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
-        if self.pcp_manager is not None:
-            batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
+        if self.pcp_manager is not None or self.dcp_size > 1:
+            if self.pcp_manager is not None:
+                batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
+            else:
+                batch_state = prepare_cp_batch_req_state(batch_state)
 
             if batch_state is not None and batch_state.prefill_runs_as_decode_np is not None:
+                if self._requires_initial_prefill_full_projection and has_initial_prefill(batch_state):
+                    # A decode graph would replay its captured local-weight
+                    # O-projection instead of the initial prompt's full weights.
+                    batch_state = batch_state._replace(decode_graph_eligible=False)
                 max_query_len = int(batch_state.num_scheduled_tokens.max())
                 uniform_token_count = get_uniform_decode_token_count(
                     len(batch_state.req_ids),
@@ -1029,9 +1053,14 @@ class NPUModelRunner(GPUModelRunner):
                     max_query_len,
                     batch_state.decode_graph_eligible,
                 )
-        if self._target_uses_flashmla and batch_state is not None:
-            # The backend order must precede derived inputs and graph dispatch.
-            batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+        if batch_state is not None:
+            # Standalone DCP builders also need effective decodes before real
+            # prefills when equal-length requests tie in upstream's ordering.
+            # PCP establishes this order while partitioning the batch.
+            if self._target_uses_flashmla or (
+                self.dcp_size > 1 and self.pcp_manager is None and batch_state.has_prefill
+            ):
+                batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
@@ -1099,6 +1128,8 @@ class NPUModelRunner(GPUModelRunner):
             num_scheduled_tokens_np,
             num_valid_tokens,
             kv_cache_config=self.kv_cache_config,
+            is_prefilling=batch_req_state.is_prefilling_np,
+            prefill_runs_as_decode=batch_req_state.prefill_runs_as_decode_np,
         )
 
         if num_draft_tokens_per_req is None:

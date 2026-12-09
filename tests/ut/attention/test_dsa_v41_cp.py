@@ -493,6 +493,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         seq_lens_np=seq_lens.numpy().copy(),
         seq_lens_cpu_upper_bound=seq_lens + 1000,
         num_computed_tokens_np=np.array(computed, dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array(computed, dtype=np.int32),
         num_scheduled_tokens=np.array(lengths, dtype=np.int32),
         is_prefilling_np=np.array(flags),
         positions=padded_positions,

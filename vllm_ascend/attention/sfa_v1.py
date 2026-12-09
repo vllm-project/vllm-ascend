@@ -49,6 +49,7 @@ from vllm_ascend.attention.utils import (
     get_sfa_qsfa_packed_head_dim,
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
+    has_initial_prefill,
     has_requests_to_run_as_prefill,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
@@ -571,6 +572,8 @@ class AscendSFAMetadata:
     pcp_prolog_global_slots: torch.Tensor | None = None
     # All PCP ranks must join prefill KV gathers even when a rank has only padding.
     pcp_has_global_prefill: bool = False
+    # Projection follows the original prompt phase even when attention uses decode.
+    pcp_has_initial_prefill: bool = False
     # The dimension of the attention heads
     head_dim: int | None = None
     attn_mask: torch.Tensor = None
@@ -666,6 +669,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        # Full decode graphs capture local-weight projection. Fresh prompts retain
+        # the full projection to preserve prefill quantization and reduction.
+        self.requires_initial_prefill_full_projection = self.use_pcp and enable_pcp_o_proj_weight_sharding()
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
@@ -812,6 +818,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             pcp_has_global_prefill=bool(
                 pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch)
             ),
+            pcp_has_initial_prefill=bool(pcp_context is not None and has_initial_prefill(pcp_context.global_batch)),
             head_dim=self.model_config.get_head_size(),
             attn_mask=self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config),
             attn_state=common_attn_metadata.attn_state,
@@ -2102,6 +2109,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # global prefill decision so every PCP rank selects the same mode.
         has_prefill = attn_metadata is not None and (
             attn_metadata.pcp_has_global_prefill
+            or getattr(attn_metadata, "pcp_has_initial_prefill", False)
             or attn_metadata.attn_state
             not in {
                 AscendAttentionState.DecodeOnly,

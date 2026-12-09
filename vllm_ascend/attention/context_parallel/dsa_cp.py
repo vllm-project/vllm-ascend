@@ -25,6 +25,7 @@ from vllm_ascend.attention.dsa_v1 import (
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     apply_prefill_as_decode_mask,
+    has_initial_prefill,
     has_requests_to_run_as_prefill,
     uses_pcp_sharded_layout,
 )
@@ -78,6 +79,7 @@ class AscendDSAPCPMetadata(AscendDSAMetadata):
             hidden_restore_idx=hidden_restore_idx,
             global_dsa_metadata=global_dsa_metadata,
             pcp_has_global_prefill=pcp_has_global_prefill,
+            pcp_has_initial_prefill=local_metadata.pcp_has_initial_prefill,
         )
 
 
@@ -110,6 +112,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         )
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.use_pcp = self._pcp_world_size > 1
+        self.requires_initial_prefill_full_projection = self.use_pcp and enable_pcp_o_proj_weight_sharding()
         self._pcp_rank = get_pcp_group().rank_in_group
         self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._hidden_restore_idx_buffer = torch.empty(
@@ -469,6 +472,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         # Replicated decode tokens stay in scheduler order on every PCP rank.
         # The local metadata therefore describes the canonical cache update
         # directly and can use the ordinary non-PCP DSA execution path.
+        local_dsa_metadata.pcp_has_initial_prefill = has_initial_prefill(pcp_context.global_batch)
         if not needs_global_metadata:
             return local_dsa_metadata
 
@@ -567,10 +571,13 @@ class AscendDSAPCPImpl(AscendDSAImpl):
         assert output is not None, "Output tensor must be provided."
         metadata = next(iter(attn_metadata.values())) if attn_metadata is not None else None
         pcp_metadata = metadata if isinstance(metadata, AscendDSAPCPMetadata) else None
-        # Global prefill must select the same collectives on every rank;
-        # a one-token prefill shard can look like DecodeOnly locally.
-        has_prefill = pcp_metadata is not None and pcp_metadata.pcp_has_global_prefill
-        with self._parallel_o_proj.batch(needs_global_metadata=pcp_metadata is not None, has_prefill=has_prefill):
+        # Initial prompts keep the full projection even when their one-token
+        # attention runs as decode. Use global state so idle ranks agree too.
+        has_initial = metadata is not None and metadata.pcp_has_initial_prefill
+        has_prefill = has_initial or (pcp_metadata is not None and pcp_metadata.pcp_has_global_prefill)
+        with self._parallel_o_proj.batch(
+            needs_global_metadata=pcp_metadata is not None or has_initial, has_prefill=has_prefill
+        ):
             result = super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
             # V4 returns after cache preparation on empty query ranks. They
             # still project other owners' requests with their resident O groups.
@@ -592,7 +599,11 @@ class AscendDSAPCPImpl(AscendDSAImpl):
         """Prepare global PCP caches and overlap the local prefill Q projection."""
         pcp_metadata = next(iter(attn_metadata.values()))
         if not isinstance(pcp_metadata, AscendDSAPCPMetadata):
-            return super()._prepare_caches_and_query(layer_name, hidden_states, kv_cache, attn_metadata, layer_metadata)
+            prepared = super()._prepare_caches_and_query(
+                layer_name, hidden_states, kv_cache, attn_metadata, layer_metadata
+            )
+            self._parallel_o_proj.all_gather_weights()
+            return prepared
 
         common = layer_metadata.attention
         if common is None:
