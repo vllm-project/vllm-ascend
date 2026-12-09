@@ -92,27 +92,31 @@ class PoolPDScheduler:
             self.pool.update_state_after_alloc(request, blocks, num_external_tokens)
             return
         local = self.matches.pop(request.request_id)
+        receive = self._request(request, blocks.get_block_ids(), local)
+        remote_tp = receive.store_tp
+        if type(remote_tp) is not int or remote_tp < self.local_tp or remote_tp % self.local_tp:
+            receive.load_error = f"Incompatible pool PD Store TP: producer {remote_tp!r}, consumer TP {self.local_tp}"
+        elif self.handoff_schema is not None:
+            # Schemas include Store TP. A different producer topology must be
+            # checked by the worker against its corresponding registered view.
+            if (receive.handoff_schema is None and remote_tp != self.local_tp) or (
+                remote_tp == self.store_tp
+                and receive.handoff_schema is not None
+                and receive.handoff_schema != self.handoff_schema
+            ):
+                receive.load_error = (
+                    "Incompatible pool PD cache schema: check block size, hash granularity, "
+                    "model epoch and layer layouts"
+                )
         if num_external_tokens:
-            receive = self._request(request, blocks.get_block_ids(), local)
-            remote_tp = request.kv_transfer_params.get("pool_pd_store_tp", self.local_tp)
-            if type(remote_tp) is not int or remote_tp != self.store_tp:
-                receive.load_error = f"Incompatible pool PD Store TP: producer {remote_tp!r}, consumer {self.store_tp}"
-            elif self.handoff_schema is not None:
-                remote_schema = request.kv_transfer_params.get("pool_pd_schema")
-                if remote_schema != self.handoff_schema and (
-                    remote_schema is not None or self.store_tp != self.local_tp
-                ):
-                    receive.load_error = (
-                        "Incompatible pool PD cache schema: check block size, hash granularity, "
-                        "model epoch and layer layouts"
-                    )
             receive.unhashed_block_ids = blocks.get_unhashed_block_ids_all_groups()
             self.receives[request.request_id] = receive
         else:
-            self.releases[request.request_id] = self._request(request, blocks.get_block_ids(), local)
+            self.releases[request.request_id] = receive
         # The validated handoff covers P's computed prompt, including locally
         # matched blocks. A failed restore clears this hint before recompute.
-        self.published_prompt_ends[request.request_id] = self._cache_tokens(len(request.prompt_token_ids))
+        if not receive.load_error:
+            self.published_prompt_ends[request.request_id] = self._cache_tokens(len(request.prompt_token_ids))
         self.pool.update_state_after_alloc(request, blocks, 0)
         request.kv_transfer_params["do_remote_prefill"] = False
 
@@ -149,6 +153,12 @@ class PoolPDScheduler:
                 if (request.kv_transfer_params or {}).get("do_remote_decode")
                 else (request.kv_transfer_params or {}).get("pool_pd_handoff_id")
             ),
+            store_tp=(
+                self.store_tp
+                if (request.kv_transfer_params or {}).get("do_remote_decode")
+                else (request.kv_transfer_params or {}).get("pool_pd_store_tp", self.local_tp)
+            ),
+            handoff_schema=(request.kv_transfer_params or {}).get("pool_pd_schema"),
         )
 
     def build_connector_meta(self, output):
@@ -167,6 +177,10 @@ class PoolPDScheduler:
         pool_meta = self.pool.build_connector_meta(output, writeback_starts=self.published_prompt_ends)
         for req in pool_meta.requests:
             req.published_prompt_end = self.published_prompt_ends.get(req.req_id, 0)
+            req.store_tp = None
+            if req.published_prompt_end:
+                params = self.requests[req.req_id].kv_transfer_params or {}
+                req.store_tp = params.get("pool_pd_store_tp", self.local_tp)
             if self.transfer_mtp:
                 req.draft_key_suffixes = draft_key_suffixes(
                     self.requests[req.req_id], self.pool.hash_block_size, self.pool.shared_mtp_lookahead

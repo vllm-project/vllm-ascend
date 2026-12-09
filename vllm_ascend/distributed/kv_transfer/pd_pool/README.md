@@ -126,8 +126,9 @@ speculative algorithm or Flash recurrent-state recovery here.
    read by ordinary pooling, including D full-block writeback reused by P.
 3. Matching MTP configuration, accepted/rejected-token writeback, the four
    bulk/layerwise combinations and cancellation/concurrency/preemption.
-4. Divisible P TP ≥ D TP with P TP as the configured Store TP on both
-   endpoints. Match block and hash granularity. PCP/DCP and additional
+4. Divisible P TP ≥ D TP with P TP carried in each request's handoff. One D
+   replica must handle requests from different compatible P TP sizes without
+   restarting. Match block and hash granularity. PCP/DCP and additional
    quantized KV formats have separate validation requirements.
 
 Test the facade and lifecycle separately from component byte recovery. Include
@@ -168,6 +169,7 @@ flowchart TD
 
 The response envelope contains `do_remote_prefill`, `do_remote_decode`,
 `pool_pd_protocol`, `remote_num_prompt_tokens`, `pool_pd_handoff_id`,
+`pool_pd_store_tp`, `pool_pd_schema`,
 and, for stateful or speculative
 handoffs, `pool_pd_mtp_tokens`. The last field checks the configured draft
 width. The envelope contains no object keys,
@@ -176,8 +178,8 @@ request's committed prefix hashes. `prompt_digest` uses upstream extra-hash
 identity (salt, LoRA, multimodal content and embeddings) plus the entire prompt;
 the common layout adds schema, logical shard and valid tail length.
 
-Both connectors require `backend=memcache`, an explicit shared `cache_prefix`
-and compatible `store_tp_size`. P normally uses `kv_producer`; D uses
+Both connectors require `backend=memcache` and an explicit shared `cache_prefix`.
+`LayerwisePoolConnector` defaults `store_tp_size` to its own TP. P normally uses `kv_producer`; D uses
 `kv_consumer` and may set `save_decode_cache=true`. Both use MRV2 with PP=PCP=DCP=1. P uses layerwise callbacks in eager mode
 when `use_layerwise` is enabled. D supports FULL_DECODE_ONLY. Each consumer
 rank uses one background thread for PD reads. The scheduler admits the new
@@ -186,6 +188,19 @@ copies. A cancelled request retains its destination until any running copy
 returns. Set `background_pd_receive=false` to run PD reads on the step thread.
 Decode cache writes still complete through the step's normal save path. The ordinary pool
 prefix path still supports either read timing.
+
+D does not need P's TP in its launch configuration. P returns its Store TP
+in `kv_transfer_params.pool_pd_store_tp`; the proxy forwards the complete
+envelope unchanged. D selects the corresponding layout per request, validates
+`pool_pd_schema` against that layout before reading or releasing references,
+and uses the same topology for decode writeback. Layouts for different producer
+TP sizes coexist without changing the ordinary pool's configured lookup layout.
+P TP must still be a positive multiple of D TP; PP=PCP=DCP=1 remains required.
+An explicit P `store_tp_size` must equal P TP. An explicit D `store_tp_size`
+only selects its ordinary pool layout, not the topology of incoming handoffs.
+For ordinary `AscendStoreConnector` interoperability, continue to configure
+`store_tp_size` to match the objects to be looked up. Legacy handoffs without
+`pool_pd_store_tp` are interpreted as same-TP transfers.
 
 Producer tail-allocation and handoff soft-pin failures propagate as worker
 exceptions after cleanup. They are not converted into per-request handoff
