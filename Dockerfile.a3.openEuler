@@ -356,18 +356,15 @@ RUN set -e; \
         echo "--- 出错算子统计（按 op 目录聚合）---"; \
         grep -iE ': error:' "$LOG" | grep -v 'ld\.lld' \
             | sed -nE 's#.*/src/([^/]+)/.*#\1#p' | sort | uniq -c | sort -rn | head -n 10 || true; \
-        echo "--- 生成的 tiling 头文件 ---"; \
-        find /vllm-workspace/vllm-ascend/csrc/build -name 'kernel_tiling.h' 2>/dev/null | head -n 6 || true; \
-        find /vllm-workspace/vllm-ascend/csrc/build -name '*_tiling_data.h' 2>/dev/null | head -n 6 || true; \
-        echo "--- 生成的编译脚本 ---"; \
-        ls /vllm-workspace/vllm-ascend/csrc/build/binary/ascend910_93/gen/ 2>/dev/null | head -n 8 || true; \
-        S=$(ls /vllm-workspace/vllm-ascend/csrc/build/binary/ascend910_93/gen/*add_rms_norm_bias*.sh 2>/dev/null | head -n 1); \
-        echo "SCRIPT=${S:-<none>}"; \
-        if [ -n "$S" ]; then head -n 40 "$S" | cut -c1-200 || true; fi; \
-        echo "--- CANN tiling 相关 ---"; \
-        AH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-9.2.1}"; \
-        ls -d "$AH"/aarch64-linux/tikcpp/ascendc_kernel_cmake 2>/dev/null || echo "<no ascendc_kernel_cmake>"; \
-        find "$AH" -name 'kernel_tiling.h' 2>/dev/null | head -n 6 || true; \
+        echo "--- 每个出错算子的前 3 条错误（放最后，避免被日志截断）---"; \
+        for op in $(grep -iE ': error:' "$LOG" | grep -v 'ld\.lld' \
+                | sed -nE 's#.*/src/([^/]+)/.*#\1#p' | sort -u | head -n 6); do \
+            echo "[$op]"; \
+            grep -iE ': error:' "$LOG" | grep -v 'ld\.lld' | grep "/$op/" \
+                | head -n 3 | cut -c1-300; \
+        done || true; \
+        echo "--- 日志最后 3 行 ---"; \
+        tail -n 3 "$LOG" | cut -c1-300 || true; \
         exit 1; \
     fi; \
     python3 -m pip cache purge || true; \

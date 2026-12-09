@@ -12,6 +12,8 @@
  * \file add_rms_norm_bias.cpp
  * \brief
  */
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
 #include "add_rms_norm_bias_tiling_data.h"
 #include "add_rms_norm_bias.h"
 #include "add_rms_norm_bias_split_d.h"
