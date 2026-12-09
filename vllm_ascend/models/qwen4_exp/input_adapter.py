@@ -20,6 +20,7 @@ from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_m
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
+from .int8_c8_backend import prepare_int8_qli_schedule
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
@@ -42,6 +43,8 @@ def _layer_indexer_format(layer: Any) -> QSAIndexerFormat:
     dtype = getattr(compressed_cache, "dtype", None)
     if dtype == torch.uint8:
         return QSAIndexerFormat.FP8_E4M3
+    if dtype == torch.int8 or getattr(layer.indexer, "c8_enabled", False):
+        return QSAIndexerFormat.INT8_DYNAMIC
     return QSAIndexerFormat.BF16
 
 
@@ -247,6 +250,7 @@ class Qwen4ExpPreparedInputAdapter:
             self._prepare_lightning(
                 layer,
                 compressed,
+                full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
@@ -284,9 +288,19 @@ class Qwen4ExpPreparedInputAdapter:
         layer: Any,
         metadata: Any,
         *,
+        full_graph: bool = True,
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
         indexer_format = _layer_indexer_format(layer)
+        if indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+            prepare_int8_qli_schedule(
+                layer,
+                metadata,
+                full_graph=full_graph,
+                prepared_this_step=prepared_this_step,
+                persist_metadata=self._persistent_metadata,
+            )
+            return
         rows = metadata.num_actual_tokens
         requests = metadata.seq_lens.shape[0]
         lengths = metadata.seq_lens[:requests]
@@ -361,14 +375,18 @@ class Qwen4ExpPreparedInputAdapter:
             # Sharded PCP can leave a rank without local query rows.
             main.qsa_gbsa_metadata = None
             main.qsa_mxfp8_gbsa_metadata = None
+            main.qsa_c8_gbsa_metadata = None
             return
         requests = int(raw.seq_lens.shape[0])
         token_to_req = raw.token_to_req[:rows]
         positions = raw.logical_positions[:rows]
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         is_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
-        field = "qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_gbsa_metadata"
-        quant_mode = int(GBSAQuantMode.MXFP8) if is_mxfp8 else 0
+        is_int8 = kv_format is QSAKVCacheFormat.INT8_C8
+        field = "qsa_c8_gbsa_metadata" if is_int8 else ("qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_gbsa_metadata")
+        quant_mode = (
+            int(GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC) if is_int8 else (int(GBSAQuantMode.MXFP8) if is_mxfp8 else 0)
+        )
 
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
         graph_cu_q: torch.Tensor | None = None
@@ -398,7 +416,7 @@ class Qwen4ExpPreparedInputAdapter:
             main.qsa_request_cu_q = None
         cu_q: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
         request_layout = cu_q is not None
-        if is_mxfp8 and getattr(layer.indexer, "skip_topk", False):
+        if (is_mxfp8 or is_int8) and getattr(layer.indexer, "skip_topk", False):
             # The saved LI-v2 selection determines the draft step's schedule.
             # Populate persistent offsets before leaving the prepared path.
             if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
@@ -426,15 +444,20 @@ class Qwen4ExpPreparedInputAdapter:
         prepared = prepared_this_step.get(signature)
         if prepared is not None:
             setattr(main, field, prepared)
+            if is_int8:
+                main.qsa_c8_gbsa_rows = rows
+                main.qsa_c8_used_q = prepared_this_step.get(("gbsa_used_q", *signature))
+                main.qsa_c8_has_visible = prepared_this_step.get(("gbsa_has_visible", *signature))
             return
         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
             graph_cu_q.copy_(graph_offsets)
         # Match both Python indexing and the Triton preparation kernel: a
         # negative request index addresses from the end, so graph-padding -1
         # rows use the final request rather than request zero.
+        req_i64 = token_to_req.to(torch.int64)
         visible = torch.minimum(
             positions.add(1).clamp_min(0),
-            raw.seq_lens[token_to_req.to(torch.int64)],
+            raw.seq_lens[req_i64],
         ).to(torch.int32)
         counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
         counts = counts.clamp_max(max_groups)
@@ -451,7 +474,9 @@ class Qwen4ExpPreparedInputAdapter:
             kv_lengths = raw.seq_lens
         # FULL graph slots can reserve more queries than a padded request has KV.
         # Keep storage offsets for indexing and pass the usable causal span separately.
-        used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_mxfp8 and request_layout else None
+        used_q = (
+            torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if (is_mxfp8 or is_int8) and request_layout else None
+        )
         common = dict(
             seqused_q=used_q,
             cu_seqlens_q=cu_q,
@@ -477,10 +502,44 @@ class Qwen4ExpPreparedInputAdapter:
             **common,
         )
         # Eager prefill lengths vary per step; only graph replay needs persistent storage.
-        prepared = (
-            generated if request_layout and graph_cu_q is None else self._persistent_metadata(signature, generated)
-        )
+        if request_layout and graph_cu_q is None:
+            prepared = generated
+        elif is_int8 and full_graph:
+            buf_key = (
+                "gbsa",
+                field,
+                layout_kv,
+                max_query_len if graph_cu_q is None else None,
+                int(layer.num_heads),
+                num_kv_heads,
+                int(layer.head_dim),
+                max_groups,
+                rows,
+                int(main.block_table.shape[1]),
+            )
+            prepared = self._persistent_metadata(buf_key, generated)
+        else:
+            prepared = self._persistent_metadata(signature, generated)
         setattr(main, field, prepared)
+        if is_int8:
+            main.qsa_c8_gbsa_rows = rows
+            cached_used_q = (
+                self._persistent_metadata(("gbsa_used_q", rows, requests), used_q)
+                if (full_graph and used_q is not None)
+                else used_q
+            )
+            if request_layout:
+                req_idx = torch.where(req_i64 < 0, req_i64 + requests, req_i64)
+                has_visible = ((positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
+            else:
+                has_visible = (visible > 0).view(-1, 1, 1)
+            cached_has_visible = (
+                self._persistent_metadata(("gbsa_has_visible", rows), has_visible) if full_graph else has_visible
+            )
+            main.qsa_c8_used_q = cached_used_q
+            main.qsa_c8_has_visible = cached_has_visible
+            prepared_this_step[("gbsa_used_q", *signature)] = cached_used_q
+            prepared_this_step[("gbsa_has_visible", *signature)] = cached_has_visible
         prepared_this_step[signature] = prepared
 
 

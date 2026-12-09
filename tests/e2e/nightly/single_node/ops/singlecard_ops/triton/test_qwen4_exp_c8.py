@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-card A2/A3 INT8 C8 operator tests for Qwen4Exp QSA."""
+
+import math
+
+import pytest
+import torch
+import torch_npu  # noqa: F401
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
+
+bootstrap_custom_op_env(include_vendor_lib=True)
+import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: E402,F401
+
+enable_custom_op()
+
+from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
+    qsa_int8_c8_indexer_cache_views,
+    quantize_qsa_rows,
+    quantize_qsa_values,
+)
+from vllm_ascend.models.qwen4_exp.int8_c8_backend import qsa_int8_c8_attention  # noqa: E402
+from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_quantized  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.c8 import (  # noqa: E402
+    prepare_qli_query,
+    qli_padded_query_heads,
+    store_qsa_c8_kv_rows,
+    store_qsa_c8_rows,
+)
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    not get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION),
+    reason="Requires Ascend A2/A3 INT8 sparse attention hardware support",
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _initialize_triton():
+    init_device_properties_triton()
+
+
+@torch.inference_mode()
+def test_c8_store_rounding_strides_and_invalid_slots():
+    torch.manual_seed(1)
+    backing = torch.full((4, 2, 128, 1, 256), 19, dtype=torch.int8, device="npu")
+    k_cache, v_cache = backing[:, 0], backing[:, 1]
+    k_scales = torch.full((4, 1, 128), 0.25, dtype=torch.float32, device="npu")
+    v_scale = torch.rand(1, 256, device="npu") * 0.1 + 0.01
+    k_rows = torch.randn(6, 1, 256, dtype=torch.bfloat16, device="npu")
+    v_rows = torch.randn(6, 1, 256, dtype=torch.bfloat16, device="npu") * 100
+    slots = torch.tensor([0, 127, 128, 511, -1, 512], dtype=torch.int64, device="npu")
+    store_qsa_c8_kv_rows(k_cache, v_cache, k_scales, slots, k_rows, v_rows, v_scale)
+    ref_k_codes, ref_k_scales = quantize_qsa_rows(k_rows)
+    ref_v_codes = quantize_qsa_values(v_rows, v_scale)
+    for row, slot in enumerate((0, 127, 128, 511)):
+        page, off = divmod(slot, 128)
+        torch.testing.assert_close(k_cache[page, off].cpu(), ref_k_codes[row].cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(v_cache[page, off].cpu(), ref_v_codes[row].cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(k_scales[page, :, off].cpu(), ref_k_scales[row].cpu())
+    assert (k_cache[2].cpu() == 19).all() and (v_cache[2].cpu() == 19).all()
+
+    idx_raw = torch.full((4, 2, 32, 1, 132), 19, dtype=torch.int8, device="npu")
+    idx_cache = idx_raw[:, 1]
+    idx_rows = torch.randn(4, 1, 128, dtype=torch.bfloat16, device="npu")
+    idx_slots = torch.tensor([0, 31, 32, -1], dtype=torch.int64, device="npu")
+    store_qsa_c8_rows(idx_cache, idx_slots, idx_rows, indexer=True)
+    idx_codes, idx_scales = qsa_int8_c8_indexer_cache_views(idx_cache)
+    ref_idx_codes, ref_idx_scales = quantize_qsa_rows(idx_rows)
+    for row, slot in enumerate((0, 31, 32)):
+        page, off = divmod(slot, 32)
+        torch.testing.assert_close(idx_codes[page, off].cpu(), ref_idx_codes[row].cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(idx_scales[page, off].cpu(), ref_idx_scales[row].half().cpu())
+
+
+def _dense_reference(query, key_cache, value_cache, key_scales, table, lengths, v_scale):
+    codes_q, scales_q = quantize_qsa_rows(query.cpu())
+    q = codes_q.float() * scales_q.unsqueeze(-1)
+    kc, vc = key_cache.cpu(), value_cache.cpu()
+    ks = key_scales.cpu().transpose(1, 2)
+    expected = torch.zeros_like(q)
+    repeats = query.shape[1] // kc.shape[2]
+    for row, length in enumerate(lengths):
+        token = torch.arange(length)
+        page = table[row, token // 128].long().cpu()
+        keys = (kc[page, token % 128].float() * ks[page, token % 128].unsqueeze(-1)).repeat_interleave(repeats, 1)
+        values = (vc[page, token % 128].float() * v_scale.cpu()).repeat_interleave(repeats, 1)
+        score = torch.einsum("hd,shd->hs", q[row], keys) / query.shape[-1] ** 0.5
+        exp = (score - score.amax(-1, keepdim=True)).exp()
+        expected[row] = torch.einsum("hs,shd->hd", (exp * 127).round() / 127, values) / exp.sum(-1, keepdim=True)
+    return expected
+
+
+@torch.inference_mode()
+def test_c8_attention_eager_and_graph_replay():
+    torch.manual_seed(2)
+    row_count, kv_heads, query_heads, dim = 4, 1, 4, 256
+    query = torch.randn(row_count, query_heads, dim, dtype=torch.bfloat16, device="npu")
+    backing = torch.zeros(4, 2, 128, kv_heads, dim, dtype=torch.int8, device="npu")
+    key_cache, value_cache = backing[:, 0], backing[:, 1]
+    key_scales = torch.empty(4, kv_heads, 128, dtype=torch.float32, device="npu")
+    v_scale = torch.rand(kv_heads, dim, device="npu") * 0.01 + 0.01
+    p_scale = torch.tensor([127.0], device="npu")
+    store_qsa_c8_kv_rows(
+        key_cache,
+        value_cache,
+        key_scales,
+        torch.arange(512, dtype=torch.int64, device="npu"),
+        torch.randn(512, kv_heads, dim, dtype=torch.bfloat16, device="npu"),
+        torch.randn(512, kv_heads, dim, dtype=torch.bfloat16, device="npu"),
+        v_scale,
+    )
+    row_indices = torch.arange(row_count, dtype=torch.int32, device="npu")
+    table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu")[row_indices.long() % 2]
+    initial_lengths = [131 + row for row in range(row_count)]
+    lengths = torch.tensor(initial_lengths, dtype=torch.int32, device="npu")
+    positions = lengths - 1
+    compact = torch.full((row_count, 515), -1, dtype=torch.int32, device="npu")
+    compact[:, :34] = torch.arange(34, dtype=torch.int32, device="npu")
+    output = torch.empty_like(query)
+
+    def run():
+        return qsa_int8_c8_attention(
+            query,
+            key_cache,
+            value_cache,
+            compact,
+            table,
+            row_indices,
+            positions,
+            lengths,
+            output,
+            v_scale,
+            p_scale,
+            key_scales=key_scales,
+        )
+
+    torch.testing.assert_close(
+        run().float().cpu(),
+        _dense_reference(query, key_cache, value_cache, key_scales, table, initial_lengths, v_scale),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    run()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run()
+    query.mul_(0.75)
+    replay_lengths = [129 + row for row in range(row_count)]
+    lengths.copy_(torch.tensor(replay_lengths, dtype=torch.int32, device="npu"))
+    positions.copy_(lengths - 1)
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(
+        output.float().cpu(),
+        _dense_reference(query, key_cache, value_cache, key_scales, table, replay_lengths, v_scale),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+
+@torch.inference_mode()
+def test_c8_qli_query_and_selection():
+    query = torch.randn(2, 128, 4, dtype=torch.bfloat16, device="npu").transpose(1, 2)
+    codes, scales, weights = prepare_qli_query(query)
+    ref_codes, ref_scales = quantize_qsa_rows(query)
+    assert codes.shape == (2, qli_padded_query_heads(4), 128)
+    torch.testing.assert_close(codes, ref_codes, rtol=0, atol=0)
+    torch.testing.assert_close(scales, ref_scales.half(), rtol=0, atol=0)
+    torch.testing.assert_close(weights, torch.full_like(ref_scales.half(), 1 / math.sqrt(128)))
+
+    cache = torch.zeros(4, 32, 1, 132, dtype=torch.int8, device="npu")
+    store_qsa_c8_rows(
+        cache,
+        torch.arange(128, dtype=torch.int64, device="npu"),
+        torch.randn(128, 1, 128, dtype=torch.bfloat16, device="npu"),
+        indexer=True,
+    )
+    selected = qsa_select_paged_tokens_quantized(
+        query,
+        cache,
+        torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu"),
+        torch.tensor([0, 1], dtype=torch.int32, device="npu"),
+        torch.tensor([130, 136], dtype=torch.int32, device="npu"),
+        torch.tensor([131, 137], dtype=torch.int32, device="npu"),
+        torch.tensor([0, 1, 2], dtype=torch.int32, device="npu"),
+        2048,
+        4,
+    ).cpu()
+    for row, groups in enumerate((32, 34)):
+        torch.testing.assert_close(selected[row, :groups].sort().values, torch.arange(groups, dtype=torch.int32))
+        assert (selected[row, groups:512] == -1).all()
+
+
+@torch.inference_mode()
+def test_c8_union_page_materialization():
+    pages, page_size, heads, dim = 4, 128, 1, 256
+    generator = torch.Generator().manual_seed(19)
+    backing = torch.randint(-128, 128, (pages, 2, page_size, heads, dim), generator=generator, dtype=torch.int8).npu()
+    key, value = backing.unbind(dim=1)
+    k_scale = torch.rand(pages, heads, page_size, generator=generator).mul_(0.1).npu()
+    v_scale = torch.rand(heads, dim, generator=generator).mul_(0.1).npu()
+    fresh = torch.randn(4, 2, heads, dim, generator=generator, dtype=torch.bfloat16).npu()
+    current_kv = fresh.unbind(1)
+    selection = torch.tensor([0, 3], device="npu")
+    destinations = torch.tensor([page_size + 19, page_size - 1, 0, -1], dtype=torch.int32, device="npu")
+
+    unified_k, unified_v = materialize_prepared_pages(
+        (key, value, k_scale), current_kv, selection, destinations, v_scale=v_scale
+    )
+    expected_k = (key[selection].float() * k_scale[selection].transpose(1, 2).unsqueeze(-1)).bfloat16()
+    expected_v = (value[selection].float() * v_scale).bfloat16()
+    valid = destinations[:3].long()
+    expected_k.flatten(0, 1)[valid] = current_kv[0][:3]
+    expected_v.flatten(0, 1)[valid] = current_kv[1][:3]
+    torch.testing.assert_close(unified_k, expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(unified_v, expected_v, rtol=0, atol=0)

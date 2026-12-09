@@ -1,0 +1,74 @@
+# Qwen4 Exp A2/A3 INT8 C8 query preparation and cache writes
+
+## Description
+
+On Ascend A2 and A3, Qwen3.8-Flash-Next (`Qwen4Exp`) ModelSlim INT8 C8
+checkpoints store main QSA attention K/V in 128-token NHD INT8 kernel pages
+with dynamic FP32 K scales (`[P, H, 128]`) and calibrated per-channel FP32 V
+scales (`[H, D]`), while `QuantLightningIndexerV2` (`quant_mode=2`) stores
+compressed 128-channel INT8 keys and FP16 scales in `[P, 32, 1, 132]` pages.
+The kernels in [c8.py](../qwen4_exp/c8.py) quantize GBSA and indexer queries,
+prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
+
+## Parameters
+
+### `quantize_qsa_query(query)`
+
+| Parameter | Direction | Shape and dtype | Meaning |
+| --- | --- | --- | --- |
+| `query` | Input | BF16 `[N, H, D]` | Main QSA query (`D` in `{128, 256}`) |
+| `codes` | Output | INT8 `[N, H, D]` | Symmetric per-token/head quantized query |
+| `scales` | Output | FP32 `[N, H]` | `max(abs(x)) / 127` clamped to `eps` |
+
+### `prepare_qli_query(query)` and `prepare_qli_metadata_inputs(...)`
+
+| Parameter | Direction | Shape and dtype | Meaning |
+| --- | --- | --- | --- |
+| `query` | Input | BF16 `[N, H_q, 128]` | Indexer query (`0 < H_q <= 64`) |
+| `padded_codes` | Output | INT8 `[N, H_pad, 128]` | Quantized query padded to `{4, 8, 16, 32, 64}` |
+| `padded_scales`, `weights` | Output | FP16 `[N, H_pad]` each | Per-head FP16 scales (`1.0` on pad) and `1 / sqrt(128)` weights (`0.0` on pad) |
+
+`prepare_qli_metadata_inputs(block_table, token_to_req, query_positions, sequence_lengths, compress_ratio)`
+materializes `cu_query`, `visible_groups` and row-major `row_table` for the
+per-token TND QLI fallback.
+
+### `store_qsa_c8_kv_rows(...)` and `store_qsa_c8_rows(...)`
+
+| Parameter | Direction | Shape and dtype | Meaning |
+| --- | --- | --- | --- |
+| `key_cache`, `value_cache` | In-place output | INT8 `[P, 128, H, D]` each | Strided 128-token NHD K/V views |
+| `key_scales` | In-place output | FP32 `[P, H, 128]` | Head-major dynamic K scales |
+| `slots` | Input | Integer `[S]` | Physical token slots; slots outside `[0, 128 * P)` are skipped |
+| `keys`, `values` | Input | BF16 `[N, H, D]` each | Normalized/rotated K and projected V |
+| `v_scale` | Input | FP32 `[H, D]` | Static per-channel V scale |
+
+`store_qsa_c8_rows` also writes strided `[P, 32, 1, 132]` indexer pages when
+`indexer=True` (when not already fused into `qsa_compress_groups_with_ratio`).
+
+## Constraints
+
+- Supported on Ascend A2 and A3 (`910B` / `910C`), with a deterministic PyTorch
+  CPU fallback when `device.type != "npu"` or Triton is unavailable.
+- Runtime INT8 C8 execution requires a `cann_ops_transformer` operator package
+  supporting GBSA `quant_mode=7` (`INT8_QK_DYNAMIC_V_STATIC`) and
+  `quant_lightning_indexer` / `quant_lightning_indexer_metadata` `quant_mode=2`
+  (`num_heads_q` in `[1, 64]`).
+- Both `quantize_qsa_query` and `prepare_qli_query` use `tl.div_rn` and
+  `nearbyint` in FP32 so halfway values match PyTorch round-to-nearest-even.
+- Valid destination slots within one cache-store launch must be distinct;
+  negative or out-of-range graph-padding slots leave cache memory untouched.
+- Graph capture and replay are supported for fixed tensor shapes and strides.
+
+## Origin and differences
+
+Developed for vLLM-Ascend Qwen4Exp A2/A3 INT8 C8 execution alongside
+[qsa.md](qsa.md) and [union_cache.md](union_cache.md). Unlike the legacy
+32-head-minimum padding, `prepare_qli_query` tiles `H_pad` to `{4, 8, 16, 32, 64}`
+so TP-sharded 4-head and 8-head indexers avoid redundant Cube/Vector work.
+
+## Test cases
+
+```bash
+pytest -q tests/ut/models/qwen4_exp/test_c8_quantization.py tests/ut/models/qwen4_exp/test_c8_attention.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
+```

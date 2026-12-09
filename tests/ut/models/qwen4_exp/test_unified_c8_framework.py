@@ -19,8 +19,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import Moon
 from vllm_ascend.models.qwen4_exp import qsa, union_layout
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
+    QSAInt8C8Spec,
     QSAKVCacheFormat,
     QSAMXFP8Spec,
+    qsa_int8_c8_indexer_cache_views,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
 )
@@ -32,7 +34,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
-def test_int8_recipe_is_recognized_but_rejected_before_allocation():
+def test_int8_recipe_is_recognized_and_validated():
     prefix = "model.layers.0.self_attn"
     quant = SimpleNamespace(
         quant_description={
@@ -40,13 +42,11 @@ def test_int8_recipe_is_recognized_but_rejected_before_allocation():
             f"{prefix}.indexer.quant_type": "QK_INT8_DYNAMIC",
         }
     )
-    config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]))
     fmt = resolve_qsa_kv_cache_format(quant, prefix, effective_cache_dtype="auto")
     indexer = resolve_qsa_indexer_format(quant, prefix, main_format=fmt)
     assert fmt is QSAKVCacheFormat.INT8_C8
     assert indexer is QSAIndexerFormat.INT8_DYNAMIC
-    with pytest.raises(NotImplementedError, match="A2/A3 INT8"):
-        qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
+    qsa.validate_qsa_format_hardware_support(fmt, indexer)
 
 
 def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
@@ -123,7 +123,9 @@ def test_qsa_cache_planning_with_bf16_draft(monkeypatch):
 
 def _three_block_config(groups):
     cache = SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
-    budget = 3 * get_qwen4_exp_pool_bytes_per_block(groups)
+    per_block = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert per_block is not None
+    budget = 3 * per_block
     config = get_qwen4_exp_kv_cache_config(SimpleNamespace(cache_config=cache), groups, budget)
     assert config is not None and config.num_blocks == 3
     return config
@@ -169,6 +171,53 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
                 ctypes.memmove(int(dst_addr), int(src_addr), int(length))
         assert torch.all(dst[4:6].view(torch.uint8) == tag)
     assert layout.region("qsa_k_scale").page_size_bytes == 256 * 8
+
+
+def test_a2_a3_int8_c8_layout_and_mixed_bf16_hnd_draft(monkeypatch) -> None:
+    groups = _groups()
+    int8_spec = QSAInt8C8Spec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=256,
+        head_size_v=256,
+        dtype=torch.int8,
+    )
+    groups[0].kv_cache_spec = int8_spec
+    groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, dtype=torch.int8, head_size=132)
+    groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
+    config = _three_block_config(groups)
+    _, caches, all_int8_layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    for name in groups[0].layer_names:
+        k, v, ks = caches[name]
+        assert k.dtype == v.dtype == torch.int8
+        assert k.shape[1:3] == (128, 1)
+        assert ks.dtype == torch.float32 and ks.shape == (6, 1, 128)
+        int8_spec.validate_head_major_scale_page(ks)
+    for name in groups[2].layer_names:
+        codes, scales = qsa_int8_c8_indexer_cache_views(caches[name])
+        assert codes.shape == (6, 32, 1, 128) and codes.dtype == torch.int8
+        assert scales.shape == (6, 32, 1) and scales.dtype == torch.float16
+
+    # Verify mixed INT8 C8 target (NHD) + skipped BF16 draft (HND) keeps C8 stride.
+    mixed_groups = _groups()
+    mixed_groups[3].kv_cache_spec = replace(mixed_groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
+    main = mixed_groups[0]
+    bf16 = replace(main.kv_cache_spec, head_size=256, head_size_v=256)
+    specs: dict[str, Any] = dict.fromkeys(main.layer_names, int8_spec)
+    for name in main.layer_names[1:]:
+        specs[name] = bf16
+    mixed_groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
+    mixed_groups[2].kv_cache_spec = replace(mixed_groups[2].kv_cache_spec, dtype=torch.int8, head_size=132)
+    mixed_cfg = _three_block_config(mixed_groups)
+    monkeypatch.setattr(mixed_cfg, "kv_cache_layout", "HND", raising=False)
+    _, mixed_caches, mixed_layout = _allocate_mrv2_kv_cache(mixed_cfg, monkeypatch)
+    assert mixed_layout.slot_backing_size == all_int8_layout.slot_backing_size
+    assert len(mixed_caches[main.layer_names[0]]) == 3
+    assert mixed_caches[main.layer_names[0]][0].shape[1:3] == (128, 1)
+    for name in main.layer_names[1:]:
+        key, value = mixed_caches[name]
+        assert key.shape[2] == value.shape[2] == 128
+        assert key.dtype == value.dtype == torch.bfloat16
 
 
 def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> None:
