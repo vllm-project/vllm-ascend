@@ -221,7 +221,7 @@ def phase(tmp_path, history, pr, agent, monkeypatch):
     "body,actor,allowed,feedback",
     [
         ("/ai-review F001 fixed", "pilot-triager", True, "⏳ **Review requested**"),
-        ("/ai-review", "author", False, "🔒 **Permission denied**"),
+        ("/ai-review", "author", True, "⏳ **Review requested**"),
         ("/ai-review", "writer", False, "🔒 **Permission denied**"),
         ("/ai-review-stop", "author", False, "🔒 **Permission denied**"),
         ("/ai-review-stop", "pilot-triager", True, "⏳ **Stop requested**"),
@@ -231,9 +231,10 @@ def phase(tmp_path, history, pr, agent, monkeypatch):
     ],
 )
 def test_command_permissions(pr, phase, body, actor, allowed, feedback):
+    pr.seed(round=1, total=1)
     event = pr.command(body, actor)
     assert phase("authorize", event) == ({"authorized": "true"} if allowed else {})
-    [comment] = pr.comments.values()
+    comment = pr.comments[event["comment"]["id"]]
     if feedback is None:
         assert comment["body"] == body
     else:
@@ -246,7 +247,15 @@ def test_command_permissions(pr, phase, body, actor, allowed, feedback):
         assert "allowlist.txt" in comment["body"] and pr.labels == {"ai-review"}
 
 
-@pytest.mark.parametrize("actor", ["writer", "unlisted-triager"])
+def test_author_cannot_start_first_review_while_label_authorization_is_pending(pr, phase):
+    event = pr.command(actor="author")
+    assert phase("authorize", event) == {}
+    assert "**Waiting for the first review**" in pr.comments[event["comment"]["id"]]["body"]
+    assert pr.labels == {"ai-review"}
+    assert not pr.summaries()
+
+
+@pytest.mark.parametrize("actor", ["author", "writer", "unlisted-triager"])
 def test_label_checks_the_reviewer_and_removes_it_when_denied(pr, phase, actor):
     assert phase("authorize", pr.label_event(actor=actor)) == {}
     [notice] = pr.comments.values()
@@ -276,7 +285,8 @@ def test_bot_command_is_ignored_even_when_allowlisted(pr, phase):
 
 @pytest.mark.parametrize("change,notice", [("closed", "**PR closed**"), ("unlabeled", "**Review not enabled**")])
 def test_request_rechecks_live_pr_after_queue(pr, phase, agent, change, notice):
-    event = pr.command()
+    summary = pr.seed(round=1, total=1).copy()
+    event = pr.command(actor="author")
     assert phase("authorize", event) == {"authorized": "true"}
     if change == "closed":
         pr.pull["state"] = "closed"
@@ -288,8 +298,10 @@ def test_request_rechecks_live_pr_after_queue(pr, phase, agent, change, notice):
     assert "Edited while waiting." in original["body"] and notice in original["body"]
     assert original["body"].count("[🤖 AI review bot]:") == 1
     assert "**Review requested**" not in original["body"]
-    assert phase("authorize", pr.command()) == {}
-    assert not pr.summaries()
+    new_request = pr.command(actor="author")
+    assert phase("authorize", new_request) == {}
+    assert notice in pr.comments[new_request["comment"]["id"]]["body"]
+    assert pr.summaries() == [summary]
     agent.assert_not_called()
 
 
@@ -309,6 +321,13 @@ def test_request_rechecks_live_pr_after_queue(pr, phase, agent, change, notice):
         (["tests/ut/ops/test_triton_layout.py"], {"ci", "triton"}),
         (["tests/ut/ops/test_mrope_vit_setup.py"], {"ci", "triton"}),
         (["tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_rmsnorm_mrope.py"], {"ci", "triton"}),
+        (["vllm_ascend/ops/tilelang/docs/example.md"], {"doc-quality", "tilelang"}),
+        (["vllm_ascend/ops/tilelang/ascend_jit_warmup.py"], {"tilelang"}),
+        (["vllm_ascend/model_executor/warmup/kernel_warmup.py"], {"tilelang"}),
+        (["tests/ut/ops/tilelang/test_rms_norm.py"], {"ci", "triton", "tilelang"}),
+        (["tests/ut/model_executor/warmup/test_ascend_tilelang_jit_warmup.py"], {"ci", "tilelang"}),
+        (["tests/e2e/pull_request/one_card/test_tilelang_integration.py"], {"ci", "tilelang"}),
+        (["tests/e2e/nightly/single_node/ops/tilelang/test_example.py"], {"ci", "tilelang"}),
         (["docs/source/locale/zh_CN/LC_MESSAGES/user_guide/getting_started.po"], {"doc-quality"}),
         (["docs/source/locale/de/LC_MESSAGES/guide.po", "examples/README.md"], set()),
         ([".github/agent-review/instructions.md"], {"ci"}),
@@ -402,7 +421,7 @@ def test_label_then_manual_review_of_all_changes(pr, phase, agent, history):
     assert pr.statuses == [(history.head, "pending"), (history.head, "failure")]
 
     reply = "/ai-review\nF001 fixed in the first commit.\nF002 fixed in the second."
-    command = pr.command(reply)
+    command = pr.command(reply, actor="author")
     assert phase("authorize", command) == {"authorized": "true"}
     phase("prepare", command)
     agent.return_value = result(

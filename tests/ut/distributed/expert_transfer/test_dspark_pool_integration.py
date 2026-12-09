@@ -233,7 +233,7 @@ def test_moe_routing_keeps_the_common_router_entry_and_postprocessing(load_hook_
     moe = load_hook_class(
         "vllm_ascend/ops/fused_moe/routed_experts.py",
         "AscendRoutedExperts",
-        {"_select_experts"},
+        {"_select_experts", "_postprocess_experts"},
         object,
         {
             "torch": torch,
@@ -245,21 +245,18 @@ def test_moe_routing_keeps_the_common_router_entry_and_postprocessing(load_hook_
     weights, ids = torch.full((1, 6), 0.5), torch.tensor([[10, 11, 12, 13, 14, 15]])
     router = SimpleNamespace(_select_experts=Mock(return_value=(weights, ids)))
     binding = SimpleNamespace(select_experts=Mock(side_effect=AssertionError("dispatch belongs inside the router")))
-    layer = SimpleNamespace(
-        router=router,
-        _expert_offload_binding=binding,
-        log2phy=torch.arange(20) + 10,
-        n_shared_experts=0,
-        moe_config=SimpleNamespace(num_experts=8),
-        global_redundant_expert_num=0,
-    )
+    layer = moe()
+    layer.router = router
+    layer._expert_offload_binding = binding
+    layer.log2phy = torch.arange(20) + 10
+    layer.n_shared_experts = 0
+    layer.moe_config = SimpleNamespace(num_experts=8)
+    layer.global_redundant_expert_num = 0
     if force_balance:
         monkeypatch.setattr(torch, "rand", lambda *a, **k: torch.tensor([[7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0]]))
     hidden_states, router_logits = torch.zeros(1, 16), torch.zeros(1, 8)
     input_ids = torch.tensor([123])
-    actual_weights, actual_ids = moe._select_experts(
-        layer, hidden_states, router_logits, force_balance, input_ids=input_ids
-    )
+    actual_weights, actual_ids = layer._select_experts(hidden_states, router_logits, force_balance, input_ids=input_ids)
     router._select_experts.assert_called_once_with(
         hidden_states=hidden_states, router_logits=router_logits, input_ids=input_ids
     )
@@ -275,7 +272,7 @@ def test_lifecycle_hooks_reset_and_prepare_roles_without_a_pool_reference(has_ma
     model = torch.nn.Module()
     if has_manager:
         model._expert_offload_manager = manager
-    runner = SimpleNamespace(model=model)
+    runner = SimpleNamespace(model=model, model_state=SimpleNamespace(kvpp_is_dummy_run=False))
     batch = SimpleNamespace(
         num_reqs=2,
         num_tokens=12,

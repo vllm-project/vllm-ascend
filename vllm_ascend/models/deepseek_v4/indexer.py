@@ -551,8 +551,8 @@ class DeepseekV4Indexer(nn.Module):
 
         # Aux: kv_quant + scatter_k_cache (parallel with main matmul + rope)
         if kv is not None:
+            aux_stream.wait_event(e_kv_ready)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_kv_ready)
                 kv, kv_scale = self.ops.quantize_key_and_update_cache(
                     kv,
                     indexer_k_cache,
@@ -598,8 +598,8 @@ class DeepseekV4Indexer(nn.Module):
         # and scale_cache in one fused operation, so Part3 is skipped
         # (kv_scale is None on A5 from indexer_quant_scatter_part1).
         if kv is not None and kv_scale is not None:
+            aux_stream.wait_event(e_rope_done)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_rope_done)
                 self.ops.update_scale_cache(
                     kv_scale,
                     indexer_scale_cache,
@@ -632,8 +632,8 @@ class DeepseekV4Indexer(nn.Module):
         """Overlap Indexer selection inputs with caller-provided main-stream work."""
         main_stream = torch.npu.current_stream()
         weights_proj_start = main_stream.record_event()
+        aux_stream.wait_event(weights_proj_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(weights_proj_start)
             weights_proj_output = self.weights_proj(hidden_states)
             weights_proj_done = torch.npu.current_stream().record_event()
 

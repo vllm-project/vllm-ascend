@@ -1,9 +1,0 @@
-pr: 24400
-entries:
-  - category: bugfix
-    text: >-
-      Reverted the QuaRot fallback introduced in #23439, which could run draft
-      alignment with an undefined rotation configuration. DSpark and DFlash2
-      now fail at startup when a quantized target checkpoint has an optional
-      directory but its quant_model_description.json lacks
-      optional.quarot.rotation_map.global_rotation.

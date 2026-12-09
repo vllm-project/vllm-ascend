@@ -83,3 +83,39 @@ def test_ascend_rotary_embedding_310_drafting_flag():
     assert AscendRotaryEmbedding310._is_drafting_update_enabled is True
     AscendRotaryEmbedding310.set_rope_position_flag_310p(False)
     assert AscendRotaryEmbedding310._is_drafting_update_enabled is False
+
+
+def test_apply_rotary_pos_emb_310p_returns_fresh_contiguous_outputs(monkeypatch):
+    def fake_npu_apply_rotary_pos_emb(query, key, cos, sin, rotary_mode="half"):
+        assert query.is_contiguous()
+        assert key.is_contiguous()
+        assert rotary_mode == "interleave"
+        query.add_(cos)
+        key.add_(sin)
+        return query, key
+
+    monkeypatch.setattr(rotary_310.torch_npu, "npu_apply_rotary_pos_emb", fake_npu_apply_rotary_pos_emb, raising=False)
+
+    q_base = torch.randn(1, 4, 2, 16)
+    k_base = torch.randn(1, 4, 2, 16)
+    query = q_base[..., :8]
+    key = k_base[..., :8]
+    q_orig = query.clone()
+    k_orig = key.clone()
+    cos = torch.randn(1, 4, 1, 8)
+    sin = torch.randn(1, 4, 1, 8)
+
+    q_out, k_out = rotary_310._apply_rotary_pos_emb_310p_impl(query, key, cos, sin, rotary_mode="interleave")
+    assert torch.equal(query, q_orig)
+    assert torch.equal(key, k_orig)
+    assert q_out.is_contiguous() and k_out.is_contiguous()
+    assert q_out.data_ptr() != query.data_ptr()
+    assert k_out.data_ptr() != key.data_ptr()
+    assert torch.allclose(q_out, q_orig + cos)
+    assert torch.allclose(k_out, k_orig + sin)
+
+    q_fake, k_fake = rotary_310._apply_rotary_pos_emb_310p_fake(query, key, cos, sin, rotary_mode="interleave")
+    assert q_fake.shape == query.shape and k_fake.shape == key.shape
+    assert q_fake.is_contiguous() and k_fake.is_contiguous()
+    assert q_fake.data_ptr() != query.data_ptr()
+    assert k_fake.data_ptr() != key.data_ptr()

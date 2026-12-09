@@ -54,7 +54,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         ]
         self.quant = QuantType
         self.activation_cls = type("AscendSiluAndMul", (), {})
-        self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
+        self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {"input_quant_key": lambda self: None})
         scheme_module = ModuleType("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8")
         setattr(scheme_module, self.scheme_cls.__name__, self.scheme_cls)
         patcher = patch.dict("sys.modules", {scheme_module.__name__: scheme_module})
@@ -81,6 +81,8 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "AscendSiluAndMul": self.activation_cls,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
+            "as_quantized_activation": lambda x, key: None,
+            "kMxfp8Dynamic": object(),
         }
         self.load_ast(source, [paths, *constants, *methods])
         self.paths = self.namespace["SharedExpertMLPPath"]

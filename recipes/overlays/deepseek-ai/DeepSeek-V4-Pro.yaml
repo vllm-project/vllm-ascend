@@ -153,6 +153,7 @@ variants:
         install:
           pip: false
   ascend_w4a8:
+    hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
     label: W4A8 (ASCEND A2)
     precision: int4
@@ -258,6 +259,7 @@ variants:
           pip: false
 
   ascend_w4a8_mtp:
+    hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp
     precision: int4
     label: W4A8-MTP (ASCEND)
@@ -306,7 +308,6 @@ variants:
       - '--additional-config'
       - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding": true,"enable_flashcomm1": true,"multistream_overlap_shared_expert":true}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       HCCL_OP_EXPANSION_MODE: AIV
       HCCL_BUFFSIZE: '2048'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True

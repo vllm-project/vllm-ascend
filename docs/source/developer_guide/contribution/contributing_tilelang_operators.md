@@ -6,10 +6,11 @@ for the TileLang integration roadmap.
 
 ## Deliverables checklist
 
-- [ ] PR description.
+- [ ] PR description covering the changes, integration path and validation results.
 - [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`.
 - [ ] Markdown operator document: `vllm_ascend/ops/tilelang/docs/<operator>.md`, covering functionality, algorithm, parameters, constraints, origin and test entry points.
-- [ ] Operator tests (single-card operator tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/` or PR integration tests under `tests/e2e/pull_request/one_card/`); warmup unit tests, when applicable: `tests/ut/model_executor/warmup/`.
+- [ ] Single-card NPU operator tests: `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend the operator's existing test file for additional cases.
+- [ ] CPU unit tests, when applicable: `tests/ut/ops/tilelang/test_<operator>.py` for host-side wrapper or dispatch logic and `tests/ut/model_executor/warmup/` for warmup logic. Name warmup test files after the component they exercise.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
 ## Overall objectives
@@ -31,7 +32,7 @@ Contributors must provide the following content in the deliverables before merge
     - [ ] Functionality, inputs and outputs, production callers, and whether the operator is framework-wide or model-specific.
     - [ ] Motivation, such as model support, a bug fix, performance optimization, or temporary compatibility. Temporary implementations include a replacement and removal plan.
     - [ ] Cross-device compatibility and actual validation results. Device-specific optimization preserves functionality and correctness on other applicable devices through supported dispatch or an existing fallback.
-- [ ] The Markdown document describes functionality, algorithm, parameters, constraints, origin and differences, and test entry points.
+- [ ] The Markdown document follows `vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`, describing functionality, algorithm, parameters, constraints, origin and differences, and test entry points.
 - [ ] The implementation matches the documented inputs, outputs and behavior, including dispatch conditions for hardware, dtype, shape, strides and configuration.
 - [ ] The operator is integrated into the corresponding model or shared operator call path through an existing CustomOp or attention entry point.
 - [ ] The integration provides the operator schema, FakeTensor implementation and mutation declarations required by `torch.compile`.
@@ -65,7 +66,7 @@ For non-performance PRs, avoid unjustified performance regressions. New function
 
 - [ ] Source files meet these requirements:
     - [ ] Clear responsibility boundaries, reasonable reuse, and comments explaining important design choices. See [coding guidelines](#tilelang-operator-coding-guidelines).
-    - [ ] Clear naming consistent with surrounding code. Operator documents are named after the operator.
+    - [ ] Clear naming consistent with surrounding code. Operator documents are named after the operator and follow the layout and inventory in `vllm_ascend/ops/tilelang/README.md`.
     - [ ] No silent changes to caller-visible dtype, layout, contents or external state. Permitted in-place behavior is documented and tested.
     - [ ] Compilation and execution errors retain their diagnostics.
 - [ ] The PR description includes a recompilation risk assessment based on [JIT specialization and recompilation](#jit-specialization-and-recompilation):
@@ -77,11 +78,11 @@ For non-performance PRs, avoid unjustified performance regressions. New function
     - [ ] Test files cover key space, registration windows and runtime coverage.
     - [ ] The Markdown document describes warmup scope and related configuration.
 
-Reduce unnecessary specialization before warming up required variants. Follow the upstream [vLLM JIT kernel warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/) and the TileLang [operator integration](#operator-integration) requirements below.
+Reduce unnecessary specialization before warming up required variants. Follow the upstream [vLLM JIT kernel warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/), [TileLang JIT warmup on Ascend](../Design_Documents/tilelang_jit_warmup.md), and the [operator integration](#operator-integration) summary below.
 
 ## Appendix
 
-### Reference accuracy criteria
+### Reference accuracy criteria { #reference-accuracy-criteria }
 
 - **Absolute tolerance (`atol`)**: a fixed error allowance, including when the reference is near zero.
 - **Relative tolerance (`rtol`)**: an error allowance proportional to the absolute reference value.
@@ -105,7 +106,7 @@ Both conditions must hold:
 
 The maximum-error rule is $\max\left(\mathrm{fixed\_limit},\;32\cdot\mathrm{ULP}_{1.0}\right)$, where $\mathrm{ULP}_{1.0}$ is the unit in the last place at 1.0 for the output dtype; use the explicit limits in the table.
 
-### TileLang operator coding guidelines
+### TileLang operator coding guidelines { #tilelang-operator-coding-guidelines }
 
 #### Naming
 
@@ -141,7 +142,18 @@ class YourOp:
 
 Call `register_warmup(...)` during the active registry window, then use the same component's public entry point for runtime calls.
 
-### JIT specialization and recompilation
+#### 950PR&950DT Products kernel design
+
+- Start with TileLang's high-level Python DSL (`tilelang.ascend.language`). If it cannot express the required computation, use TileLang Ascend primitives such as `T.simd.*` in a `T.SimdVF` region, explicit data transfers, or synchronization and scheduling primitives.
+- Use embedded Ascend C or patch generated `kernel_source` only when profiling demonstrates the need. Report missing DSL capabilities upstream in TileLang and document the workaround and its migration or removal plan in the PR description and operator document.
+- Document how `T.Kernel` distributes work across blocks and how each block owns its output tiles. Test partial tiles, padding and the write boundaries of any in-place updates.
+- Describe the Cube and Vector split, including why Vector work uses SIMT (`T.SimtVF`) or SIMD (`T.SimdVF`) regions, as `T.Parallel` inside `T.SimtVF` does not auto-tensorize to SIMD instructions. By default, TileLang handles AIC/AIV assignment and Cube/Vector synchronization within one `T.Kernel`; explain any explicit synchronization and verify buffer reuse across iterations when using `T.Pipelined`.
+- For mixed Cube/Vector kernels, state whether Cube results pass directly from L0C to paired AIV UB via `T.dual_copy` or stage through global memory/workspace. Document the corresponding 1:2 AIC/AIV tile split, UB capacity limits, or workspace memory costs.
+- Record on-chip buffer layouts, accumulator dtype, alignment or tile-size constraints, and the target-shape assumptions behind any custom cache hints (such as `l2_cache_ctrl`).
+
+See [Writing Ascend Kernels](https://github.com/tile-ai/tilelang/blob/v0.1.15/tilelang/ascend/README.md#writing-ascend-kernels) for the Ascend dialect and scheduling model.
+
+### JIT specialization and recompilation { #jit-specialization-and-recompilation }
 
 `AscendTileLangJitKernel` reuses the upstream `VllmTileLangJitKernel`. An immutable compile key deduplicates warmup work; TileLang's native specialization keys control runtime cache reuse. Include every input or option that changes the PrimFunc or compilation settings:
 
@@ -154,9 +166,13 @@ Call `register_warmup(...)` during the active registry window, then use the same
 
 Do not add launch-time tensor contents or full addresses to the key unless the implementation embeds them into the compiled program. Source, compiler, target and cache-state changes can also affect TileLang's persistent artifact reuse; a wrapper cache hit and a persistent-cache load are distinct from compilation.
 
+Keep request counts and token rows as runtime inputs when the operator and backend support them. If they must affect code generation, document the bounded set of compile keys, how inputs map to them, and what happens outside that set.
+
 Validate key coverage against observed production inputs. After reducing variants, repeat accuracy and performance checks, then warm the required keys. Verify cold compilation and reuse from a second process with the same persistent cache when changing the compiler integration or dependencies.
 
-### Operator integration
+### Operator integration { #operator-integration }
+
+See [TileLang JIT warmup on Ascend](../Design_Documents/tilelang_jit_warmup.md) for the full startup flow, component registration windows, worked example, and troubleshooting guide.
 
 #### Implement the JIT wrapper
 
@@ -189,18 +205,20 @@ Use the pinned TileLang and TVM FFI wheels from `Dockerfile.a5`, `Dockerfile.a5.
 
 Keep the CANN environment, BiSheng compiler, CCE-capable linker, headers and runtime libraries available for worker-side JIT compilation. SHMEM communication support is tracked separately in the RFC.
 
-### Testing
+### Testing { #testing }
 
-Run the wrapper and warmup unit tests:
+From the repository root, run the wrapper and warmup unit tests:
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_jit_warmup_tilelang.py tests/ut/model_executor/warmup/test_kernel_warmup.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_ascend_tilelang_jit_warmup.py tests/ut/model_executor/warmup/test_kernel_warmup.py
 ```
 
 In a 950PR&950DT Products image with a visible NPU, run the infrastructure smoke test:
 
 ```bash
-pytest -q tests/e2e/pull_request/one_card/test_tilelang_a5.py
+pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
 ```
 
-These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. Each production operator also requires the operator and model coverage described above; follow the [PR testing requirements](testing.md#pr-testing-requirements) and [PR selective testing](testing.md#pr-selective-testing-ci) for validation and runner selection.
+These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. The smoke test in the PR suite uses example kernels to exercise the infrastructure. Validate each production operator with its own single-card accuracy tests and the model coverage described above.
+
+Keep TileLang accuracy tests in `tests/e2e/nightly/single_node/ops/tilelang/`, outside the shared `singlecard_ops/` directory collected by both A3 and A5 jobs. Register the directory as an A5-only nightly target when the first operator test is added. Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture so pytest can collect the module when the package is unavailable. See [Testing](testing.md) for PR coverage requirements and runner selection.
