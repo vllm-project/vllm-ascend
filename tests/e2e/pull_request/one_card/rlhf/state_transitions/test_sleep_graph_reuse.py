@@ -5,6 +5,7 @@
 import gc
 import json
 import os
+import time
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,28 @@ class SleepGraphReuseProbe:
             "free_bytes": torch.npu.mem_get_info()[0],
         }
 
+    def sleep_graph_reuse_observe_shutdown(self, report_path: str) -> None:
+        allocator = CaMemAllocator.get_instance()
+        release_pools = type(allocator).release_pools
+        allocator_ref = ref(allocator)
+
+        def snapshot(instance):
+            allocations = [data for data in instance.pointer_to_data.values() if data.tag == "cudagraph"]
+            return {
+                "allocations": len(allocations),
+                "pool_bytes": sum(data.handle[1] for data in allocations),
+                "free_bytes": torch.npu.mem_get_info()[0],
+            }
+
+        def observe_release():
+            instance = allocator_ref()
+            before = snapshot(instance)
+            release_pools(instance)
+            after = snapshot(instance)
+            Path(report_path).write_text(json.dumps({"before": before, "after": after}), encoding="utf-8")
+
+        allocator.release_pools = observe_release
+
 
 def _generate(model: LLM, size: int, sampling: SamplingParams):
     results = model.generate(["Explain how a computer stores information."] * size, sampling, use_tqdm=False)
@@ -102,9 +125,12 @@ def _make_model(monkeypatch, *, capture_sizes=(1, 2, 4, 8)):
 
 
 @pytest.mark.parametrize("level", [1, 2])
-def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
+def test_mrv2_reuses_graphs_after_sleep(monkeypatch, tmp_path, level):
     model = _make_model(monkeypatch)
     sampling = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
+    engine_core = model.llm_engine.engine_core
+    (process,) = engine_core.resources.engine_manager.processes
+    report_path = tmp_path / "graph-pool-release.json"
 
     try:
         model.collective_rpc("sleep_graph_reuse_install_probe")
@@ -133,10 +159,30 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
             print(
                 "SLEEP_GRAPH_REGRESSION", json.dumps({"level": level, "cycle": cycle, "before": before, "after": after})
             )
+        model.collective_rpc("sleep_graph_reuse_observe_shutdown", args=(str(report_path),))
     finally:
-        model.llm_engine.engine_core.shutdown()
+        # Allow the NPU runtime to finish process teardown after releasing the pools.
+        shutdown_start = time.monotonic()
+        engine_core.shutdown(timeout=20)
+        shutdown_seconds = time.monotonic() - shutdown_start
         del model
         gc.collect()
+
+    release = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else None
+    print(
+        "SLEEP_GRAPH_SHUTDOWN",
+        json.dumps(
+            {
+                "pid": process.pid,
+                "exitcode": process.exitcode,
+                "seconds": shutdown_seconds,
+                "release": release,
+            }
+        ),
+    )
+    assert process.exitcode == 0
+    assert release is not None
+    assert release["after"]["allocations"] == 0 and release["after"]["pool_bytes"] == 0
 
 
 def test_mrv2_unsupported_capture_sizes_keep_graphs_resident(monkeypatch):

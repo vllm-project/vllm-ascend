@@ -249,9 +249,9 @@ TITLES = {
     },
     "user_guide/feature_guide/kvpp.md": {"en": "KVPP", "zh": "KVPP"},
     "user_guide/feature_guide/large_scale_ep.md": {"en": "Large Scale EP", "zh": "大规模 EP"},
-    "user_guide/feature_guide/lmcache_ascend_deployment.md": {
-        "en": "LMCache Ascend Deployment",
-        "zh": "LMCache Ascend 部署",
+    "user_guide/feature_guide/lmcache_deployment.md": {
+        "en": "LMCache Deployment",
+        "zh": "LMCache 部署",
     },
     "user_guide/feature_guide/lora.md": {"en": "LoRA", "zh": "LoRA"},
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},

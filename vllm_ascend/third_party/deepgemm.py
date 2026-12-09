@@ -1,48 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Load the bundled DeepGEMM-Ascend extension on demand."""
+"""Discover the optional DeepGEMM-Ascend runtime."""
 
-import importlib
-import importlib.util
-import os
-import sys
 from functools import cache
-from pathlib import Path
+from importlib import import_module
+from types import ModuleType
 
+import torch
 from vllm.logger import logger
 
-_BUNDLED = "vllm_ascend.third_party.deep_gemm"
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 
 @cache
-def has_bundled_deepgemm() -> bool:
-    """Check optional runtime packages without registering a native extension."""
-    return importlib.util.find_spec(_BUNDLED) is not None and importlib.util.find_spec("tilelang") is not None
-
-
-@cache
-def load_deepgemm():
-    """Load once per worker; the build pins the native API and JIT headers."""
-    import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
-    from vllm import envs as vllm_envs
-
-    # Both forks register global pybind11 types. Do not load two extensions
-    # into one process, even if the other package also targets NPU.
-    if "deep_gemm" in sys.modules:
-        raise RuntimeError("An external deep_gemm is already loaded; the bundled Ascend backend is required")
-    if not os.environ.get("DG_JIT_CACHE_DIR") and not os.environ.get("DJ_JIT_CACHE_DIR"):
-        cache_dir = Path(vllm_envs.VLLM_CACHE_ROOT) / "deep_gemm" / "ascend"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        os.environ["DG_JIT_CACHE_DIR"] = str(cache_dir)
+def _get_deepgemm() -> ModuleType | None:
+    """Resolve the external package once per worker."""
     try:
-        module = importlib.import_module(_BUNDLED)
-    except ModuleNotFoundError as exc:
-        if exc.name == "tilelang":
-            raise RuntimeError("Install vllm-ascend[deepgemm] to provide DeepGEMM's TileLang dependency.") from exc
-        if exc.name is None or not _BUNDLED.startswith(exc.name):
-            raise
-        raise RuntimeError(
-            "Ascend DeepGEMM was not built. Reinstall vLLM Ascend with its Ascend 950 native backend."
-        ) from exc
-    logger.info("Loaded bundled NPU DeepGEMM %s from %s", module.__version__, module.__file__)
+        module = import_module("deep_gemm")
+    except (ImportError, OSError, RuntimeError) as exc:
+        if not isinstance(exc, ModuleNotFoundError) or exc.name != "deep_gemm":
+            logger.warning("Could not import DeepGEMM-Ascend. Using the standard hyper-connection path. %s", exc)
+        return None
+    if not callable(getattr(module, "mega_mhc", None)):
+        return None
+    return module
+
+
+def supports_deepgemm_mega_mhc() -> bool:
+    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
+        return False
+    properties = torch.npu.get_device_properties(torch.npu.current_device())
+    return getattr(properties, "cube_core_num", None) == 32 and _get_deepgemm() is not None
+
+
+def load_deepgemm() -> ModuleType:
+    module = _get_deepgemm()
+    if module is None:
+        raise RuntimeError("MegaMHC requires an installed DeepGEMM-Ascend package exporting deep_gemm.mega_mhc")
     return module
