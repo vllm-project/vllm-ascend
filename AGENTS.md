@@ -86,7 +86,7 @@ For a **new environment variable** (exceptional), the PR must show a strong reas
 
 Run tests appropriate to the change and complete required checks. Broaden or repeat testing when new changes, failures, or unresolved risks justify it.
 
-When preparing or reviewing a PR, read the [PR testing requirements](docs/source/developer_guide/contribution/testing.md#pr-testing-requirements) for coverage, hardware evidence, and validation reporting. Use the other sections of the same guide for environment setup and test commands as needed.
+When preparing or reviewing a PR, read the [Choose coverage for your change](docs/source/developer_guide/contribution/testing.md#choose-coverage-for-your-change) and [Write the PR description](docs/source/developer_guide/contribution/pull_requests.md#write-the-pr-description) for coverage, hardware evidence, and validation reporting. Use the other sections of the same guide for environment setup and test commands as needed.
 
 **What you can verify without NPU hardware:**
 
@@ -97,7 +97,7 @@ When preparing or reviewing a PR, read the [PR testing requirements](docs/source
 
 **Adding a test file — update the CI metadata in the same PR:**
 
-- Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](.github/workflows/scripts/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. An unlisted file silently falls back to 600s and unbalances the partitions.
+- Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](.github/workflows/scripts/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
 - A test that only runs on A5 (Ascend 950) needs two entries in [`.github/workflows/scripts/test_config.yaml`](.github/workflows/scripts/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
     - a `runner_mapping` rule for the file with `default: a5-4`, with a comment stating why it needs A5. Without it the test is scheduled on the wrong hardware.
     - the file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
@@ -353,7 +353,7 @@ git commit -s -m "<type>: <summary>" -m "<body - explaining what changed and why
 
 The `type:` prefix is a convention; CI does not check commit messages. The sign-off (DCO) is required: `-s` adds it, and the local pre-commit hook adds it if you forget.
 
-Follow the [commit message content guidelines](docs/source/developer_guide/contribution/index.md#commit-message-content) for the problem, fix, and validation.
+Follow the [commit message guidelines](docs/source/developer_guide/contribution/pull_requests.md#commit-messages-and-dco) for the problem, fix, and validation.
 
 ### Pull Request Title Format
 
@@ -378,7 +378,7 @@ When creating a PR, please follow the template in `.github/PULL_REQUEST_TEMPLATE
 
     **Only report test runs you actually performed.** Without NPU hardware, write "CI testing only" and let CI produce the hardware evidence — never claim NPU or performance results that were not produced.
 
-If the change renames or deletes files, update `.github/CODEOWNERS` in the same PR; entries pointing at removed paths fail the CI gate for everyone (see the [CODEOWNERS approval gate](docs/source/developer_guide/contribution/testing.md#codeowners-approval-gate)).
+If the change renames or deletes files, update `.github/CODEOWNERS` in the same PR; entries pointing at removed paths fail the CI gate for everyone (see the [CODEOWNERS approval gate](docs/source/developer_guide/contribution/pull_requests.md#codeowners-approval-gate)).
 
 Document public APIs and reflect user-facing behavior changes in the project docs.
 
@@ -386,7 +386,7 @@ Document public APIs and reflect user-facing behavior changes in the project doc
 
 ## Quick Start for Contributors
 
-For environment setup, use the [contribution guide](docs/source/developer_guide/contribution/index.md#building-and-testing) as needed.
+For environment setup, use the [contribution guide](docs/source/developer_guide/contribution/setup.md) as needed.
 
 Before pushing, run the required checks for all file types, including Markdown:
 

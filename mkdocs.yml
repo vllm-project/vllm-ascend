@@ -347,14 +347,20 @@ nav:
     - developer_guide/index.md
     - Contribution:
         - developer_guide/contribution/index.md
+        - developer_guide/contribution/setup.md
+        - developer_guide/contribution/code_style.md
+        - developer_guide/contribution/pull_requests.md
         - developer_guide/contribution/testing.md
-        - developer_guide/contribution/doc_writing.md
-        - developer_guide/contribution/multi_node_test.md
-        - developer_guide/contribution/nightly_ci_test.md
+        - developer_guide/contribution/ci.md
         - developer_guide/contribution/e2e_ci_test.md
-        - developer_guide/contribution/dependency_version_management.md
+        - developer_guide/contribution/nightly_ci_test.md
+        - developer_guide/contribution/multi_node_test.md
+        - developer_guide/contribution/ci_profiling.md
+        - developer_guide/contribution/operator_quality_bar.md
         - developer_guide/contribution/triton_operators.md
         - developer_guide/contribution/contributing_tilelang_operators.md
+        - developer_guide/contribution/doc_writing.md
+        - developer_guide/contribution/dependency_version_management.md
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md

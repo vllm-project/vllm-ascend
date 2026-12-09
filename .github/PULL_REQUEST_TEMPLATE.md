@@ -1,6 +1,6 @@
 <!--  Thanks for sending a pull request!
 
-BEFORE SUBMITTING, PLEASE READ https://docs.vllm.ai/en/latest/contributing/overview.html
+BEFORE SUBMITTING, PLEASE READ https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/contribution/
 
 -->
 ### What this PR does / why we need it?
