@@ -6,6 +6,14 @@ LoRA serves a frozen base model together with low-rank adapters. The client sele
 
 Argument semantics and adapter file layout follow the [vLLM LoRA guide](https://docs.vllm.ai/en/latest/features/lora/). In the launch command, `...` stands for the other flags of that deployment.
 
+## Kimi K3.1 text adapters
+
+Use the `language_model` path for text adapters. On the unquantized KDA layout,
+the packed projection uses the checkpoint order `q_proj`, `k_proj`, `v_proj`,
+`g_proj`, `f_a_proj`, `b_proj`. Kimi expert projections use `w1` (gate),
+`w2` (down) and `w3` (up). Loading a checkpoint that omits expert factors also
+requires sparse expert packing support in the paired vLLM version.
+
 ## Supported Hardware
 
 LoRA on vLLM-Ascend is supported on Atlas 300I Duo, Atlas A2, and Atlas A3.

@@ -43,11 +43,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MLAAttention
-from vllm.model_executor.models.interfaces import MixtureOfExperts
+from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsLoRA
 from vllm.model_executor.models.kimi_k25_vit import (
     KimiK25MultiModalProjector,
     MoonViT3dPretrainedModel,
 )
+from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     init_vllm_registered_model,
@@ -768,6 +769,94 @@ class AscendKimiDSAAttention(AscendKimiMLAAttention):
             self.impl.g_proj = self.g_proj
 
 
+def _attn_res_with_projection(
+    prefix,
+    addend,
+    bank,
+    projection,
+    norm_weight,
+    norm_eps,
+    valid_blocks,
+    output_norm=None,
+    output_norm_eps=0.0,
+    write_idx=-1,
+    return_materialized=False,
+    optimize_prefill=False,
+):
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+
+    if not isinstance(projection, BaseLayerWithLoRA) or not valid_blocks:
+        return torch.ops._C_ascend.attn_res_fwd(
+            prefix,
+            addend,
+            bank,
+            projection.weight,
+            norm_weight,
+            norm_eps,
+            valid_blocks,
+            output_norm,
+            output_norm_eps,
+            write_idx,
+            return_materialized,
+            optimize_prefill=optimize_prefill,
+        )
+    raw = prefix if addend is None else prefix + addend
+    # Call the live projection once per source block. Each row then retains
+    # its original token's adapter slot under both eager execution and replay.
+    values = torch.cat((bank[:, :valid_blocks], raw.unsqueeze(1)), dim=1).float()
+    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + norm_eps)
+    normalized = normalized * norm_weight.float()
+    scores = []
+    changed = []
+    for block in normalized.unbind(dim=1):
+        x = (
+            block.contiguous()
+            if getattr(projection, "residual_effective", None) is not None
+            else block.to(raw.dtype).contiguous()
+        )
+        score = projection(x)
+        base_score = (
+            (x * projection.weight.float()).sum(-1, keepdim=True)
+            if x.dtype == torch.float32
+            else projection.base_layer(x)
+        )
+        if isinstance(score, tuple):
+            score = score[0]
+        if isinstance(base_score, tuple):
+            base_score = base_score[0]
+        scores.append(score.float())
+        changed.append(score != base_score)
+    probabilities = torch.cat(scores, dim=-1).softmax(-1)
+    materialized = (probabilities.unsqueeze(-1) * values).sum(1).to(raw.dtype)
+    output = materialized
+    if output_norm is not None:
+        v = materialized.float()
+        output = (v * torch.rsqrt(v.square().mean(-1, keepdim=True) + output_norm_eps) * output_norm.float()).to(
+            raw.dtype
+        )
+    # Keep the original kernel's rounding and bank update for rows with zero
+    # projection delta, including base requests sharing an adapter batch.
+    native, prefix_out, native_materialized = torch.ops._C_ascend.attn_res_fwd(
+        prefix,
+        addend,
+        bank,
+        projection.weight,
+        norm_weight,
+        norm_eps,
+        valid_blocks,
+        output_norm,
+        output_norm_eps,
+        write_idx,
+        return_materialized,
+        optimize_prefill=optimize_prefill,
+    )
+    active = torch.cat(changed, dim=-1).any(dim=-1, keepdim=True)
+    output = torch.where(active, output, native)
+    if return_materialized:
+        materialized = torch.where(active, materialized, native_materialized)
+    return output, prefix_out, materialized if return_materialized else None
+
+
 class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
     """Upstream Kimi decoder structure with Ascend attention backends."""
 
@@ -946,11 +1035,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The previous MLP add is rounded to BF16 before it becomes either a
         # DSpark raw prefix or an AttnRes input. A block boundary stores that
         # same prefix, while the mixture reads only the older valid slots.
-        return torch.ops._C_ascend.attn_res_fwd(
+        return _attn_res_with_projection(
             prefix_sum,
             addend,
             block_residual,
-            self.self_attention_res_proj.weight,
+            self.self_attention_res_proj,
             self.self_attention_res_norm.weight,
             self.self_attention_res_norm.variance_epsilon,
             self.prev_valid_blocks,
@@ -978,11 +1067,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The fused op returns the new prefix (`prefix + delta`) as its
         # second result, whereas upstream's `_apply_attn_res` mutates
         # `prefix_sum` in place; capture it explicitly to mirror upstream.
-        hidden_states, prefix_sum, _ = torch.ops._C_ascend.attn_res_fwd(
+        hidden_states, prefix_sum, _ = _attn_res_with_projection(
             hidden_states,
             prefix_delta,
             block_residual,
-            self.self_attention_res_proj.weight,
+            self.self_attention_res_proj,
             self.self_attention_res_norm.weight,
             self.self_attention_res_norm.variance_epsilon,
             self.prev_valid_blocks,
@@ -1229,7 +1318,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         weights: Iterable[tuple[str, torch.Tensor] | tuple[str, torch.Tensor, dict[str, Any]]],
     ) -> set[str]:
         """Load standalone gates before upstream packed mappings and EPLB."""
-        params_dict = dict(self.named_parameters())
+        params_dict = dict(self.named_parameters(remove_duplicate=False))
         standalone_gate_params: set[str] = set()
         gate_mapping = (
             (".indexer.wk.", ".indexer.wk_weights_proj.", 0),
@@ -1378,11 +1467,11 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                 # on the residual state.
                 prefix_input = hidden_states + prefix_delta if prefix_delta is not None else hidden_states
                 aux_hidden_states.append(
-                    torch.ops._C_ascend.attn_res_fwd(
+                    _attn_res_with_projection(
                         prefix_input,
                         None,
                         residual,
-                        layer.self_attention_res_proj.weight,
+                        layer.self_attention_res_proj,
                         layer.self_attention_res_norm.weight,
                         layer.self_attention_res_norm.variance_epsilon,
                         layer.prev_valid_blocks,
@@ -1498,7 +1587,7 @@ class KimiMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
-class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfExperts):
+class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfExperts, SupportsLoRA):
     """Causal-LM wrapper retaining vLLM 0.27 state/cache interfaces."""
 
     supports_replayssm: ClassVar[Literal[True]] = True
@@ -1599,8 +1688,24 @@ class AscendKimiK3MultiModalProjector(KimiK25MultiModalProjector):
     info=KimiK3ProcessingInfo,
     dummy_inputs=KimiK3DummyInputsBuilder,
 )
-class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneration):
+class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneration, SupportsLoRA):
     """Upstream Kimi K3 multimodal wrapper with Ascend text/projector layers."""
+
+    packed_modules_mapping = AscendKimiLinearModel.packed_modules_mapping
+
+    def get_expert_mapping(self):
+        return fused_moe_make_expert_params_mapping(
+            self.language_model.model,
+            ckpt_gate_proj_name="w1",
+            ckpt_down_proj_name="w2",
+            ckpt_up_proj_name="w3",
+            num_experts=self.config.text_config.num_experts,
+        )
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        return MultiModelKeys.from_string_field(
+            language_model="language_model", connector="mm_projector", tower_model="vision_tower"
+        )
 
     supports_replayssm: ClassVar[Literal[True]] = True
 
@@ -1676,6 +1781,23 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
+        if vllm_config.lora_config is not None and vllm_config.quant_config is None:
+            for layer in self.language_model.model.layers:
+                proj = getattr(getattr(layer, "self_attn", None), "in_proj_qkvgfab", None)
+                if proj is None or getattr(proj, "replicated_shard_id", None) != 4:
+                    continue
+                if len(proj.output_sizes) == 6 and not proj.padding_size:
+                    self.packed_modules_mapping = dict(self.packed_modules_mapping)
+                    self.packed_modules_mapping.pop("fused_bfg_proj", None)
+                    self.packed_modules_mapping["in_proj_qkvgfab"] = [
+                        "q_proj",
+                        "k_proj",
+                        "v_proj",
+                        "g_proj",
+                        "f_a_proj",
+                        "b_proj",
+                    ]
+                break
         self.media_placeholder = self.config.media_placeholder_token_id
 
     def get_language_model(self) -> AscendKimiLinearForCausalLM:

@@ -212,3 +212,46 @@ def test_dsa_indexer_weights_load_into_ascend_indexer_params():
     torch.testing.assert_close(indexer.wq_b.weight.float(), torch.full((4, 4), 3.0))
     torch.testing.assert_close(indexer.k_norm.weight, torch.full((4,), 4.0))
     torch.testing.assert_close(indexer.k_norm.bias, torch.full((4,), 5.0))
+
+
+def test_text_lora_contract_and_expert_names(monkeypatch):
+    from vllm_ascend.models.kimi_k3 import kimi_k3
+
+    cls = kimi_k3.AscendKimiK3ForConditionalGeneration
+    assert cls.supports_lora
+    assert kimi_k3.AscendKimiLinearForCausalLM.supports_lora
+    model = SimpleNamespace(
+        language_model=SimpleNamespace(model=object()),
+        config=SimpleNamespace(text_config=SimpleNamespace(num_experts=8)),
+    )
+    monkeypatch.setattr(kimi_k3, "fused_moe_make_expert_params_mapping", lambda model, **names: names)
+    assert cls.get_expert_mapping(model) == dict(
+        ckpt_gate_proj_name="w1", ckpt_down_proj_name="w2", ckpt_up_proj_name="w3", num_experts=8
+    )
+    assert cls.get_mm_mapping(model).language_model == ["language_model"]
+
+
+def test_attn_res_keeps_inactive_rows_and_uses_adapter_scores(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+
+    from vllm_ascend.models.kimi_k3.kimi_k3 import _attn_res_with_projection
+
+    prefix = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+    bank = torch.tensor([[[0.0, 1.0]], [[0.0, 1.0]]])
+    native = torch.full_like(prefix, -5)
+    projection = MagicMock(spec=BaseLayerWithLoRA)
+    projection.residual_effective = None
+    projection.weight = torch.zeros(1, 2)
+    projection.base_layer = lambda x: x @ projection.weight.T
+    projection.side_effect = lambda x: x[:, :1] * torch.tensor([[1.0], [0.0]])
+    monkeypatch.setattr(torch.ops._C_ascend, "attn_res_fwd", lambda *a, **kw: (native, prefix, native), raising=False)
+    actual, returned_prefix, materialized = _attn_res_with_projection(
+        prefix, None, bank, projection, torch.ones(2), 0.0, 1, return_materialized=True
+    )
+    expected = torch.softmax(torch.tensor([2.0**0.5, 0.0]), dim=0)
+    torch.testing.assert_close(actual[0], expected)
+    torch.testing.assert_close(actual[1], native[1])
+    torch.testing.assert_close(materialized, actual)
+    assert returned_prefix is prefix
