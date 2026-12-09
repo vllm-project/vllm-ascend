@@ -146,6 +146,7 @@ jobs:
       src: ${{ steps.filter.outputs.src }}
       ci_pipeline_logic: ${{ steps.filter.outputs.ci_pipeline_logic }}
       ci_pipeline_config: ${{ steps.filter.outputs.ci_pipeline_config }}
+      dsv41_pp: ${{ steps.filter.outputs.dsv41_pp }}
       # Paths the coverage recommender does not map onto CPU UT, plus csrc/.
       # A hit appends the cpu-ut alias to the recommendation, and selection
       # runs that suite the same way it runs any recommended UT target.
@@ -269,6 +270,16 @@ jobs:
           # Make negated patterns final so Markdown-only changes do not match src.
           predicate-quantifier: some-with-excludes
           filters: |
+            dsv41_pp:
+              - 'vllm_ascend/models/deepseek_v41/**/*.py'
+              - 'vllm_ascend/attention/dsa_v41.py'
+              - 'vllm_ascend/attention/context_parallel/dsa_v41_cp.py'
+              - 'vllm_ascend/worker/v2/model_runner.py'
+              - 'vllm_ascend/worker/v2/pp_transport.py'
+              - 'vllm_ascend/worker/v2/pcp_manager.py'
+              - 'vllm_ascend/worker/v2/spec_decode/dspark/**/*.py'
+              - 'vllm_ascend/patch/worker/patch_dspark.py'
+              - 'tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v41_pp_dspark_a5.py'
             lint_tracker:
               - 'requirements.txt'
               - 'requirements-dev.txt'
@@ -666,8 +677,8 @@ jobs:
       base_sha: ${{ steps.source-snapshot.outputs.base_sha }}
       # source reports which path produced the tests: "recommended", "all", or "none".
       source: ${{ steps.decide.outputs.mode }}
-      has_tests_a5: ${{ steps.scope-a5.outputs.has_tests || steps.noop-a5.outputs.has_tests }}
-      test_groups_a5: ${{ steps.scope-a5.outputs.test_groups || steps.noop-a5.outputs.test_groups }}
+      has_tests_a5: ${{ steps.scope-a5.outputs.has_tests || 'false' }}
+      test_groups_a5: ${{ steps.scope-a5.outputs.test_groups || '[]' }}
     steps:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
@@ -820,23 +831,22 @@ jobs:
 
       - name: Select A5 tests
         id: scope-a5
-        # Temporarily keep A5 allocation opt-in while runner capacity is limited.
-        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true'
+        if: >-
+          (contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true') ||
+          (needs.pre-commit.outputs.dsv41_pp == 'true' &&
+           (contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
+            contains(github.event.pull_request.labels.*.name, 'main2main')))
+        env:
+          FULL_A5: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
         run: |
           git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
           pip install regex
-          python3 .github/workflows/scripts/select_tests.py \
-            --curated a5 \
-            --runner-label-override linux-aarch64-a5-4
-
-      - name: Set no-tests output for A5 when not requested or source paths unchanged
-        id: noop-a5
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || needs.pre-commit.outputs.src != 'true' }}
-        run: |
-          {
-            echo "has_tests=false"
-            echo "test_groups=[]"
-          } >> "$GITHUB_OUTPUT"
+          if [ "$FULL_A5" = "true" ]; then
+            python3 .github/workflows/scripts/select_tests.py --curated a5 --runner-label-override linux-aarch64-a5-4
+          else
+            python3 .github/workflows/scripts/select_tests.py --explicit-e2e-tests \
+              tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v41_pp_dspark_a5.py
+          fi
 
       - name: Add upstream test cache target
         id: cache-targets
@@ -979,8 +989,7 @@ jobs:
           needs.select-tests.outputs.has_ut != 'true' ||
           needs.cpu-ut.result == 'success'
         ) &&
-        needs.select-tests.outputs.has_tests_a5 == 'true' &&
-        contains(github.event.pull_request.labels.*.name, 'ready-a5')
+        needs.select-tests.outputs.has_tests_a5 == 'true'
       }}
     name: run-selected-tests-a5 (vllm@${{ matrix.vllm_version }})
     strategy:
@@ -1284,12 +1293,12 @@ jobs:
                   fi
                 fi
 
-                if [ "${HAS_TESTS_A5}" = "true" ]; then
+                if [ "${{ needs.pre-commit.outputs.dsv41_pp }}" = "true" ] && [ "${HAS_TESTS_A5}" != "true" ]; then
+                  add "The required DeepSeek V4.1 PP accuracy test was not selected."
+                elif [ "${HAS_TESTS_A5}" = "true" ]; then
                   TESTS_A5_RESULT="${{ needs.run-selected-tests-a5.result }}"
                   echo "run-selected-tests-a5: ${TESTS_A5_RESULT}"
-                  if [ "${TESTS_A5_RESULT}" = "skipped" ] && [ "${HAS_READY_A5_LABEL}" != "true" ]; then
-                    echo "::notice::run-selected-tests-a5 was skipped because ready-a5 is not set"
-                  elif [ "${TESTS_A5_RESULT}" != "success" ]; then
+                  if [ "${TESTS_A5_RESULT}" != "success" ]; then
                     add "The A5 test suite ended as '${TESTS_A5_RESULT}', expected 'success' ('cancelled' means a job timed out or was cancelled). Open the run-selected-tests-a5 job above for details."
                   fi
                 fi
