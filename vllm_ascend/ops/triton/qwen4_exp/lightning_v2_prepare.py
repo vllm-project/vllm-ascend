@@ -2,16 +2,25 @@
 """Prepare request-batched QSA inputs for native LightningIndexerV2."""
 
 import math
+from dataclasses import dataclass
 
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 _HEAD_DIM = 128
 # Preserve the old BF16 weight, promoted to the FP32 input required by V2.
 _WEIGHT_FRACTION_BITS = 11
+_BLOCK_SIZE = 256
 
 
-@triton.jit
+def _score_weight() -> float:
+    return math.ldexp(round(math.ldexp(1.0 / math.sqrt(_HEAD_DIM), _WEIGHT_FRACTION_BITS)), -_WEIGHT_FRACTION_BITS)
+
+
+@triton.jit(do_not_specialize=["rows", "requests", "weight_elements"])
 def _prepare_qsa_lightning_v2_inputs_kernel(
     lengths_ptr,
     starts_ptr,
@@ -69,15 +78,13 @@ def prepare_qsa_lightning_v2_inputs(
     cu_query = torch.empty((requests + 1,), dtype=query_start_loc.dtype, device=query.device)
     compressed = torch.empty((requests,), dtype=sequence_lengths.dtype, device=query.device)
     residual = torch.empty_like(compressed)
-    score_weight = math.ldexp(
-        round(math.ldexp(1.0 / math.sqrt(_HEAD_DIM), _WEIGHT_FRACTION_BITS)), -_WEIGHT_FRACTION_BITS
-    )
+    score_weight = _score_weight()
     # One flat offset tile serves all four outputs. cu_query spans requests + 1
     # boundaries, weights spans rows * heads (token, head) elements, and the
     # length outputs span requests. Each store has its own bounds mask, so
     # covering the longest range is sufficient to initialize every output.
     # BLOCK_SIZE controls vector tiling, independently of the compression ratio.
-    block_size = 256
+    block_size = _BLOCK_SIZE
     grid = (triton.cdiv(max(requests + 1, weights.numel()), block_size),)
     _prepare_qsa_lightning_v2_inputs_kernel[grid](
         sequence_lengths,
@@ -96,3 +103,56 @@ def prepare_qsa_lightning_v2_inputs(
         BLOCK_SIZE=block_size,
     )
     return weights, cu_query, compressed, residual
+
+
+class PrepareQSALightningV2InputsKernel(AscendTritonJitKernel["PrepareQSALightningV2InputsKernel.CompileKey"]):
+    """JIT warmup owner for ``_prepare_qsa_lightning_v2_inputs_kernel``."""
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        compress_ratio: int
+        length_dtype: torch.dtype
+        start_dtype: torch.dtype
+
+    kernel = _prepare_qsa_lightning_v2_inputs_kernel
+
+    def get_warmup_keys(self, compress_ratio: int) -> list[CompileKey]:
+        return [
+            self.CompileKey(compress_ratio, length_dtype, start_dtype)
+            for length_dtype in (torch.int32, torch.int64)
+            for start_dtype in (torch.int32, torch.int64)
+        ]
+
+    def warmup_inputs(self, key: CompileKey) -> dict[str, dict[str, object]]:
+        return {
+            "launch_kwargs": {
+                "lengths_ptr": TritonWarmupTensor(key.length_dtype, (1,), (1,)),
+                "starts_ptr": TritonWarmupTensor(key.start_dtype, (2,), (1,)),
+                "weights_ptr": TritonWarmupTensor(torch.float32, (1, 1), (1, 1)),
+                "cu_query_ptr": TritonWarmupTensor(key.start_dtype, (2,), (1,)),
+                "compressed_ptr": TritonWarmupTensor(key.length_dtype, (1,), (1,)),
+                "residual_ptr": TritonWarmupTensor(key.length_dtype, (1,), (1,)),
+                "rows": 2,
+                "requests": 2,
+                "weight_elements": 2,
+                "length_stride": 1,
+                "start_stride": 1,
+                "COMPRESS_RATIO": key.compress_ratio,
+                "SCORE_WEIGHT": _score_weight(),
+                "BLOCK_SIZE": _BLOCK_SIZE,
+            }
+        }
+
+    def __call__(self, launch_kwargs: dict[str, object]):
+        return self.launch(((1,), launch_kwargs), {})
+
+
+_PREPARE_QSA_LIGHTNING_V2_INPUTS_KERNEL = PrepareQSALightningV2InputsKernel()
+
+
+def register_qsa_lightning_v2_warmup(compress_ratio: int) -> bool:
+    """Register ``_prepare_qsa_lightning_v2_inputs_kernel`` for JIT warmup."""
+    if isinstance(compress_ratio, bool) or not isinstance(compress_ratio, int) or compress_ratio <= 0:
+        return False
+    _PREPARE_QSA_LIGHTNING_V2_INPUTS_KERNEL.register_warmup(compress_ratio)
+    return True
