@@ -38,9 +38,13 @@ def _make_speculator(**attrs):
         (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY),
     ],
 )
-def test_init_cudagraph_manager_uses_versioned_query_shapes(mode, expected_mode):
-    query_shapes = {4: 8}
-    config = SimpleNamespace(get_decode_cudagraph_query_lens=MagicMock(return_value=query_shapes))
+@pytest.mark.parametrize("query_len", [4, 1])
+def test_init_cudagraph_manager_uses_target_query_shapes(mode, expected_mode, query_len):
+    query_shapes = {query_len: 8}
+    config = SimpleNamespace(
+        uniform_decode_query_len=query_len,
+        get_decode_cudagraph_query_lens=MagicMock(return_value=query_shapes),
+    )
     speculator = _make_speculator(
         vllm_config=config,
         device="cpu",
@@ -56,8 +60,8 @@ def test_init_cudagraph_manager_uses_versioned_query_shapes(mode, expected_mode)
     ):
         speculator.init_cudagraph_manager(mode)
 
-    mock_manager.assert_called_once_with(config, "cpu", expected_mode, query_shapes)
-    config.get_decode_cudagraph_query_lens.assert_called_once_with(4)
+    mock_manager.assert_called_once_with(config, "cpu", expected_mode, query_shapes, is_draft_model_prefill=True)
+    config.get_decode_cudagraph_query_lens.assert_called_once_with(query_len)
     assert mock_manager.call_args.args[3] is query_shapes
     assert speculator.cudagraph_manager is mock_manager.return_value
     assert speculator.cudagraph_manager.speculator is speculator

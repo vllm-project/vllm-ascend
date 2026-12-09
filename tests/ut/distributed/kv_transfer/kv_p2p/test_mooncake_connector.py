@@ -1889,6 +1889,7 @@ def wire_transfer_contract(monkeypatch, request):
     """
     module = sys.modules[MooncakeConnectorWorker.__module__]
     config = MockVllmConfig()
+    config.parallel_config.enable_fault_tolerance = False
     config.parallel_config.tensor_parallel_size = 1
     config.model_config.hf_text_config.num_key_value_heads = 1
     config.model_config.hf_text_config.num_hidden_layers = 1

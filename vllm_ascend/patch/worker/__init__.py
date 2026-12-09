@@ -63,19 +63,6 @@ import vllm_ascend.patch.worker.patch_eagle_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dspark  # noqa
 
-# 310P: draft FULL must use AutoRegressiveAclGraphManager310 (no FIA graph_task).
-# patch_eagle_speculator above installs the 910 manager; re-override here.
-if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-    from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as _shared_ar_spec
-    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as _ar_spec
-
-    from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import (
-        AutoRegressiveAclGraphManager310,
-    )
-
-    _ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
-    _shared_ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
-
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa
