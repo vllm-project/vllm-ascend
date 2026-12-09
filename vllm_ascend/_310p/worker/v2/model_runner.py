@@ -65,6 +65,7 @@ from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     get_kv_cache_tensor_layers,
     shared_experts_calculation_stream,
+    vllm_version_is,
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
@@ -230,7 +231,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                     f"Speculative decoding is only supported via MTP on 310P model runner v2, got {method!r}."
                 )
             if (
-                not vllm_version_is("0.34.0")
+                not vllm_version_is("0.35.0")
                 and spec.draft_temperature_scale is not None
                 and spec.draft_temperature_scale > 0
             ):
