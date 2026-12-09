@@ -26,22 +26,9 @@ class TestTorchNPUProfilerWrapper(TestBase):
             self.assertIs(wrapper.profiler, second)
             wrapper.stop()
 
-    def test_start_stop_delegate_to_underlying_profiler(self):
-        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-
-        profiler_config = ProfilerConfig(
-            profiler="torch",
-            torch_profiler_dir="/path/to/traces",
-        )
-        mock_profiler = MagicMock()
-
-        with patch.object(TorchNPUProfilerWrapper, "_create_profiler", return_value=mock_profiler):
-            wrapper = TorchNPUProfilerWrapper(profiler_config, "trace_name")
-            wrapper.start()
-            wrapper.stop()
-
-        mock_profiler.start.assert_called_once()
-        mock_profiler.stop.assert_called_once()
+        for native_profiler in (first, second):
+            native_profiler.start.assert_called_once()
+            native_profiler.stop.assert_called_once()
 
     @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
     @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler._ExperimentalConfig", create=True)
@@ -120,57 +107,6 @@ class TestTorchNPUProfilerWrapper(TestBase):
         self.assertEqual(profile_kwargs["on_trace_ready"], mock_trace_handler_instance)
         self.assertIs(wrapper.profiler, mock_profiler_instance)
         wrapper.stop()
-
-    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler._ExperimentalConfig", create=True)
-    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.profile", create=True)
-    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.tensorboard_trace_handler", create=True)
-    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.ExportType", create=True)
-    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.ProfilerLevel", create=True)
-    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.AiCMetrics", create=True)
-    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler.ProfilerActivity", create=True)
-    @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
-    def test_create_profiler_op_stack_is_opt_in(
-        self,
-        mock_get_ascend_config,
-        mock_profiler_activity,
-        mock_aic_metrics,
-        mock_profiler_level,
-        mock_export_type,
-        mock_trace_handler,
-        mock_profile,
-        mock_experimental_config,
-    ):
-        """torch_npu's with_stack needs both the profiler flag and the Ascend opt-in."""
-        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-
-        # (torch_profiler_with_stack, torch_npu_profiler_with_stack) -> (with_modules, with_stack)
-        cases = [
-            (True, False, True, False),
-            (True, True, True, True),
-            (False, True, False, False),
-            (False, False, False, False),
-        ]
-        for profiler_with_stack, ascend_opt_in, expected_modules, expected_stack in cases:
-            with self.subTest(profiler_with_stack=profiler_with_stack, ascend_opt_in=ascend_opt_in):
-                mock_profile.reset_mock()
-                mock_get_ascend_config.return_value = MagicMock(
-                    msmonitor_use_daemon=False,
-                    torch_npu_profiler_with_stack=ascend_opt_in,
-                )
-                profiler_config = ProfilerConfig(
-                    profiler="torch",
-                    torch_profiler_dir="/path/to/traces",
-                    torch_profiler_with_stack=profiler_with_stack,
-                )
-
-                wrapper = TorchNPUProfilerWrapper(profiler_config, "test_trace")
-                wrapper.start()
-                wrapper.stop()
-
-                mock_profile.assert_called_once()
-                profile_kwargs = mock_profile.call_args.kwargs
-                self.assertIs(profile_kwargs["with_modules"], expected_modules)
-                self.assertIs(profile_kwargs["with_stack"], expected_stack)
 
     def test_create_profiler_disabled(self):
         from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
@@ -343,12 +279,14 @@ class TestTorchNPUProfilerWrapper(TestBase):
     def test_session_override_restores_startup_stack_without_changing_modules(self, native, get_ascend_config):
         from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 
-        for modules, default, override in ((True, False, True), (True, True, False), (False, False, True)):
-            with self.subTest(modules=modules, default=default, override=override):
+        # Upstream stack flag, Ascend stack flag, expected default for operator stacks.
+        cases = [(False, False, False), (False, True, False), (True, False, False), (True, True, True)]
+        for modules, ascend_stack, default in cases:
+            with self.subTest(modules=modules, ascend_stack=ascend_stack):
                 native.profile.reset_mock()
                 get_ascend_config.return_value = MagicMock(
                     msmonitor_use_daemon=False,
-                    torch_npu_profiler_with_stack=default,
+                    torch_npu_profiler_with_stack=ascend_stack,
                 )
                 config = ProfilerConfig(
                     profiler="torch",
@@ -357,7 +295,7 @@ class TestTorchNPUProfilerWrapper(TestBase):
                 )
                 wrapper = TorchNPUProfilerWrapper(config, "trace_name")
 
-                for kwargs in ({"with_stack": override}, None):
+                for kwargs in (None, {"with_stack": not default}, None):
                     wrapper.set_profiler_kwargs(kwargs)
                     wrapper.start()
                     wrapper.stop()
@@ -365,7 +303,7 @@ class TestTorchNPUProfilerWrapper(TestBase):
                 effective = [
                     (call.kwargs["with_stack"], call.kwargs["with_modules"]) for call in native.profile.call_args_list
                 ]
-                self.assertEqual(effective, [(override, modules), (default, modules)])
+                self.assertEqual(effective, [(default, modules), (not default, modules), (default, modules)])
 
     def test_rejected_override_leaves_profiler_inactive(self):
         from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
