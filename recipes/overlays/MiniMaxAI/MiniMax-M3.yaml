@@ -448,7 +448,10 @@ presets:
     select:
       nodes: 2
       features: {reasoning: true, tool_calling: false}
+    env:
+      HCCL_BUFFSIZE: '1024'
     args:
+      - --disable-hybrid-kv-cache-manager
       - --speculative-config
       - *ascend_a3_dspark
       - --host
@@ -477,7 +480,10 @@ presets:
     select:
       nodes: 2
       features: {reasoning: true, tool_calling: false}
+    env:
+      HCCL_BUFFSIZE: '1024'
     args:
+      - --disable-hybrid-kv-cache-manager
       - --speculative-config
       - *ascend_a3_dspark
       - --host
