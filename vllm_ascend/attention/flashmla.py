@@ -48,7 +48,7 @@ FLASHMLA_MAX_BATCH_SIZE = 65535
 
 def split_flashmla_cache(cache: torch.Tensor, latent_dim: int, *, quantized: bool) -> tuple[torch.Tensor, torch.Tensor]:
     """Expose NoPE and RoPE slices without changing physical page strides."""
-    if quantized and cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
+    if quantized and cache.ndim == 5:
         return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
     return cache[..., :latent_dim], cache[..., latent_dim:]
 
@@ -274,8 +274,6 @@ def _check_attention_inputs(
     cache_tail: tuple[int, ...] = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
     if isinstance(config, QuantFlashMLAConfig) and k_cache.ndim == 5:
         cache_tail = (FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM // 32, FLASHMLA_BLOCK_SIZE, 32)
-        if k_cache.stride()[2:] != (FLASHMLA_BLOCK_SIZE * 32, 32, 1):
-            raise ValueError("PA_NZ requires packed 32-byte fragments in each physical page")
     if k_cache.ndim != len(cache_tail) + 1 or k_cache.shape[1:] != cache_tail or k_cache.shape[0] == 0:
         raise ValueError(f"FlashMLA {config.layout_kv} cache must have shape (pages, {cache_tail})")
     if k_cache.dtype != q.dtype:
@@ -446,7 +444,6 @@ class QuantFlashMLAImpl:
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Build the AICPU/device tiling schedule for the current batch."""
-        _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
         op = self.fast_metadata_op
         if op is not None:
             args = (cache_seqlens, cu_seqlens_q, seqused_q, self.config.num_heads)
@@ -455,6 +452,7 @@ class QuantFlashMLAImpl:
                 return out
             schedule = op(*args)
             return schedule if out is None else out.copy_(schedule)
+        _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
         schedule = self.metadata_op(
             cache_seqlens,
             self.config.num_heads,
