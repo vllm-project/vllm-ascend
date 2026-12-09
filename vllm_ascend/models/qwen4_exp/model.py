@@ -126,20 +126,28 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
+        head_parallel_group = None
         if use_pcp:
             if parallel.decode_context_parallel_size != 1:
                 raise NotImplementedError("Qwen4Exp PCP requires DCP=1")
 
-            from vllm_ascend.ops.head_parallel import get_head_parallel_size
+            from vllm_ascend.ops.head_parallel import create_head_parallel_group, get_head_parallel_size
 
             text_config = vllm_config.model_config.hf_text_config
             head_shards = get_head_parallel_size(parallel)
             if text_config.linear_num_key_heads % head_shards or text_config.linear_num_value_heads % head_shards:
                 raise ValueError("Qwen4Exp GDN key and value heads must be divisible by TP * PCP")
+            # Every PP stage uses the full layer list and creates groups before
+            # constructing its own layers, including stages with no GDN.
+            if upstream_model.is_hc_sequence_parallel_enabled(vllm_config) and (
+                "linear_attention" in text_config.layer_types
+            ):
+                head_parallel_group = create_head_parallel_group()
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
@@ -153,7 +161,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
             for layer in model_layers:
                 if hasattr(layer, "linear_attn"):
-                    shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+                    shard_gdn_heads_over_pcp(layer.linear_attn, parallel, head_parallel_group=self._head_parallel_group)
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

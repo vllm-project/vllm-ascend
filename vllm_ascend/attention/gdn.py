@@ -29,6 +29,7 @@ from fla_npu.ops.ascendc import (
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
@@ -197,7 +198,9 @@ def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
     return _get_base_conv1d(layer).get_parameter(_PACKED_CONV_WEIGHT_NAME)
 
 
-def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
+def shard_gdn_heads_over_pcp(
+    layer: nn.Module, parallel_config, *, head_parallel_group: GroupCoordinator | None = None
+) -> None:
     """Configure the Qwen4Exp GDN layer before checkpoint weights are loaded."""
     from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 
@@ -249,6 +252,7 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         reduce_results=layer.out_proj.reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
+        head_parallel_group=head_parallel_group,
     )
 
 

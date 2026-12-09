@@ -20,14 +20,9 @@ from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention, KimiKDAHostMeta
 
 @contextmanager
 def parallel_groups(tp, pcp):
-    combined = SimpleNamespace(
-        world_size=tp.world_size * pcp.world_size,
-        rank_in_group=tp.rank_in_group * pcp.world_size + pcp.rank_in_group,
-    )
     with (
         patch.object(head_parallel, "get_tp_group", return_value=tp),
         patch.object(head_parallel, "get_pcp_group", return_value=pcp),
-        patch.object(head_parallel, "get_head_parallel_group", return_value=combined),
         patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=tp.rank_in_group),
         patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=tp.world_size),
     ):
@@ -171,6 +166,7 @@ def test_kda_pcp_reduction_is_required_when_tp_reduction_is_deferred(reduce_resu
     pcp = SimpleNamespace(world_size=2, rank_in_group=0, all_reduce=reduce_pcp)
     with parallel_groups(tp, pcp):
         projection = head_parallel.HeadParallelRowLinear(64, 8, bias=False, reduce_results=reduce_results)
+    assert projection.head_parallel_group is None
     projection.weight.data.fill_(1)
     output = projection(torch.ones(3, 8))[0]
     torch.testing.assert_close(output, torch.full((3, 8), 64.0 if reduce_results else 16.0))
