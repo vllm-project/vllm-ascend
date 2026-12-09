@@ -213,6 +213,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         if graph.fia_replay is not None:
+            # NPUGraph.replay() uses the current NPU stream, which orders it after prepare().
             graph.fia_replay.prepare(attn_metadata)
             return super().run_fullgraph(desc)
         resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
@@ -290,9 +291,13 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     if not capture_fia_replay:
                         return
                     torch.npu.synchronize()
-                    if all(graph.bind_fia_replay() for graph in self.graphs.values()):
+                    for desc in self.graphs:
+                        if not self.graphs[desc].bind_fia_replay():
+                            break
+                    else:
                         return
-                    logger.warning("FIA launch arguments did not match. Recapturing with task updates.")
+                    # Discard the whole capture, including any graphs already rebound.
+                    logger.warning("FIA graph binding declined. Recapturing with task updates.")
                     self.release_graphs()
                     capture_fia_replay = False
         finally:

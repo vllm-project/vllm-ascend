@@ -46,10 +46,12 @@ class FIAReplay:
     def bind(cls, model: int, tasks: list["GraphUpdateTask"]) -> "FIAReplay | None":
         if _native is None or not tasks:
             return None
-        layer_name = getattr(tasks[0].provider, "layer_name", None)
-        if not isinstance(layer_name, str):
+        fia_operation = torch_npu.npu_fused_infer_attention_score.out
+        first_task = tasks[0]
+        layer_name = getattr(first_task.provider, "layer_name", None)
+        if first_task.operation != fia_operation or not isinstance(layer_name, str):
             return None
-        first = tasks[0].kwargs
+        first = first_task.kwargs
         table = first.get("block_table")
         lengths = first.get("actual_seq_lengths_kv")
         if table is None or not lengths or table.shape[0] != len(lengths):
@@ -59,7 +61,7 @@ class FIAReplay:
         for task in tasks:
             kwargs = task.kwargs
             if (
-                task.operation != torch_npu.npu_fused_infer_attention_score.out
+                task.operation != fia_operation
                 or kwargs["input_layout"] != "TND"
                 or kwargs["sparse_mode"] != 0
                 or kwargs["query"].dtype != torch.bfloat16
@@ -95,4 +97,6 @@ class FIAReplay:
             or seq_lens.shape != self.lengths.shape
         ):
             raise RuntimeError("Shared FIA graph replay requires the captured single-token batch shape.")
+        # The runner provides int32 lengths, and the captured FIA kernel reads int64.
+        # copy_ converts directly into the fixed-address buffer on the replay stream.
         self.lengths.copy_(seq_lens, non_blocking=True)

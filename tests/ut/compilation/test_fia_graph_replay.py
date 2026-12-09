@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,6 +11,7 @@ import torch
 import torch_npu
 
 from vllm_ascend.compilation import fia_graph_replay
+from vllm_ascend.worker.v2 import aclgraph_utils
 
 
 def make_task(block_table, name):
@@ -44,12 +47,15 @@ def test_replay_shares_one_device_length_buffer(monkeypatch):
         replay.launch_args.data_ptr(),
     )
 
-    metadata = SimpleNamespace(block_tables=table, seq_lens_gpu=torch.tensor([129, 0]), max_query_len=1)
+    metadata = SimpleNamespace(
+        block_tables=table, seq_lens_gpu=torch.tensor([129, 0], dtype=torch.int32), max_query_len=1
+    )
     length_pointer = replay.lengths.data_ptr()
     replay.prepare({"first": metadata})
     metadata.seq_lens_gpu[0] += 1
     replay.prepare({"first": metadata})
     assert replay.lengths.tolist() == [130, 0]
+    assert replay.lengths.dtype == torch.int64
     assert replay.lengths.data_ptr() == length_pointer
 
     metadata.block_tables = table.clone()
@@ -75,6 +81,55 @@ def test_rebind_leaves_unnamed_provider_on_original_update_path(monkeypatch):
 
     assert fia_graph_replay.FIAReplay.bind(42, [task]) is None
     native.bind_lengths.assert_not_called()
+
+
+def test_rebind_rejects_non_fia_task_before_reading_lengths(monkeypatch):
+    native = MagicMock(ARGS_CAPACITY=4096)
+    monkeypatch.setattr(fia_graph_replay, "_native", native)
+    task = make_task(torch.zeros((2, 4), dtype=torch.int32), "first")
+    task.operation = object()
+    task.kwargs["actual_seq_lengths_kv"] = torch.tensor([1, 1])
+
+    assert fia_graph_replay.FIAReplay.bind(42, [task]) is None
+    native.bind_lengths.assert_not_called()
+
+
+def test_capture_discards_partially_bound_graphs_before_recapture(monkeypatch):
+    native = MagicMock(ARGS_CAPACITY=4096)
+    native.bind_lengths.side_effect = [True, False]
+    monkeypatch.setattr(fia_graph_replay, "_native", native)
+    monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
+    monkeypatch.setattr(torch.npu, "synchronize", MagicMock())
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.graphs = {}
+    manager.breakable_cg_runner = None
+    monkeypatch.setattr(manager, "_can_capture_fia_replay", lambda *_: True)
+    table = torch.zeros((2, 4), dtype=torch.int32)
+
+    def make_graph(model_handle):
+        graph = SimpleNamespace(fia_capture_model=model_handle, fia_replay=None, tasks=[make_task(table, "layer")])
+        graph.bind_fia_replay = partial(aclgraph_utils.UpdatableGraph.bind_fia_replay, graph)
+        return graph
+
+    attempted_graphs = {1: make_graph(1), 2: make_graph(2)}
+    fallback_graphs = {1: make_graph(0), 2: make_graph(0)}
+    capture_modes = []
+
+    def capture(self, *args, **kwargs):
+        assert not self.graphs
+        use_fia_replay = fia_graph_replay.CAPTURE_FIA_REPLAY.get()
+        capture_modes.append(use_fia_replay)
+        self.graphs.update(attempted_graphs if use_fia_replay else fallback_graphs)
+
+    monkeypatch.setattr(aclgraph_utils.ModelCudaGraphManager, "capture", capture)
+    manager.capture(torch.nn.Identity(), object(), None, None, None, [], None)
+
+    assert capture_modes == [True, False]
+    assert native.bind_lengths.call_count == 2
+    assert attempted_graphs[1].fia_replay is not None
+    assert not attempted_graphs[1].tasks
+    assert manager.graphs == fallback_graphs
+    assert all(graph.fia_replay is None and graph.tasks for graph in manager.graphs.values())
 
 
 @pytest.mark.parametrize("missing", ["metadata", "block_tables", "seq_lens_gpu"])
