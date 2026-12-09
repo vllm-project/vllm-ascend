@@ -36,6 +36,45 @@ class TestAscendEPLBController(unittest.TestCase):
         assert state.allgather_record_tensor.item() == -1
         assert not state._has_fresh_recorded_load
 
+    def test_a2_a3_default_policy_marks_fresh_load_and_syncs_gate(self):
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
+            with self.subTest(device_type=device_type):
+                controller = self._make_controller(policy="default")
+                controller.load_collection_phase = "prefill"
+                controller.set_batch_phase(batch_has_prefill=False)
+                state = MagicMock()
+                state.uses_custom_load_stats = False
+                state.should_record_tensor = torch.tensor(True)
+                state._should_record_value = None
+                state._has_fresh_recorded_load = False
+                controller.state = state
+                config = SimpleNamespace()
+                with patch(
+                    "vllm_ascend.worker.v2.eplb.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device_type),
+                ):
+                    state._should_record_current_step.return_value = False
+                    controller.prepare_forward(config, 3)
+                    self.assertFalse(state.should_record_tensor.item())
+                    self.assertIs(state._should_record_value, False)
+                    self.assertFalse(state._has_fresh_recorded_load)
+
+                    state._should_record_current_step.return_value = True
+                    with controller.suppress():
+                        controller.prepare_forward(config, 3)
+                        self.assertFalse(state.should_record_tensor.item())
+                        self.assertFalse(state._has_fresh_recorded_load)
+                    with controller.idle_dummy_recording(), controller.suppress():
+                        controller.prepare_forward(config, 3)
+                        self.assertTrue(state.should_record_tensor.item())
+                        self.assertIs(state._should_record_value, True)
+                        self.assertFalse(state._has_fresh_recorded_load)
+                    controller.prepare_forward(config, 0)
+                    self.assertFalse(state._has_fresh_recorded_load)
+                    controller.prepare_forward(config, 3)
+                    self.assertTrue(state._has_fresh_recorded_load)
+                self.assertEqual(state.prepare_forward.call_count, 5)
+
     @staticmethod
     def _make_controller(*, enable_eplb=True, log_balancedness=False, policy="stair"):
         parallel_config = SimpleNamespace(
