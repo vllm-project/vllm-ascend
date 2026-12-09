@@ -15,6 +15,7 @@ from vllm_ascend.models.deepseek_v4.compressor import (
     AscendCompressorStateCache,
     Compressor,
 )
+from vllm_ascend.ops.triton.compressor.dsv4_compressor import compressor_from_projected
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 
 
@@ -203,6 +204,27 @@ class TestCompressorForward:
 
 
 class TestCompressorStateCache:
+    @pytest.mark.parametrize("shape", [(8, 512), (2, 8, 2, 512)])
+    def test_projected_compressor_rejects_invalid_state_rank(self, shape):
+        projection = torch.empty(0, 256)
+        rope = torch.empty(0, 64)
+        with pytest.raises(ValueError, match="pages, block_size, state_width"):
+            compressor_from_projected(
+                projection,
+                projection,
+                torch.empty(shape),
+                torch.empty(4, 256),
+                torch.ones(128),
+                rope,
+                rope,
+                state_block_table=torch.ones(1, 1, dtype=torch.int32),
+                cu_seqlens=torch.zeros(2, dtype=torch.int32),
+                start_pos=torch.zeros(1, dtype=torch.int32),
+                compress_ratio=4,
+                norm_eps=1e-6,
+                output_dtype=torch.bfloat16,
+            )
+
     @pytest.mark.parametrize(
         ("state_dim", "compress_ratio", "padding_index"),
         [(2 * 256, 4, 0), (2 * 1024, 4, 1), (2 * 512, 128, 1)],

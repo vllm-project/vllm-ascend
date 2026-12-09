@@ -79,6 +79,7 @@ def _pool_projected(
             + head_offsets[:, None]
             + columns[None, :]
         )
+        # Native paged history reads include physical page zero. Only writes skip it.
         history_kv = tl.load(state_ptr + state_offsets, (valid & ~current)[:, None], 0)
         history_scores = tl.load(state_ptr + state_offsets + width, (valid & ~current)[:, None], 0)
         kv = tl.where(current[:, None], kv, history_kv)
@@ -195,6 +196,8 @@ def compressor_from_projected(
         raise ValueError("KV and score projections must have matching shapes and FP32 dtype")
     if not kv.is_contiguous() or not scores.is_contiguous():
         raise ValueError("KV and score projections must be contiguous")
+    if state_cache.ndim != 3:
+        raise ValueError("Compressor state must have shape [pages, block_size, state_width]")
     if state_cache.dtype != torch.float32 or state_cache.shape[-1] != 2 * coefficient * head_dim:
         raise ValueError("Compressor state must contain FP32 KV and score planes")
     if state_cache.stride(-1) != 1 or state_cache.stride(-2) != state_cache.shape[-1]:
