@@ -189,6 +189,22 @@ def build_replay_swa_visible_lens(
 
 
 @dataclass
+class _DCPLongKVSnapshot:
+    source: str
+    pages: torch.Tensor
+    layout: PackedPageReadLayout | None = None
+    packed: torch.Tensor | None = None
+
+    def read(self, layout):
+        if layout is None:
+            return self.pages
+        if self.layout is not layout:
+            self.packed = layout.gather(self.pages)
+            self.layout = layout
+        return self.packed
+
+
+@dataclass
 class AscendDSAV41Metadata(AttentionMetadata):
     """Scheduler and cache-plane contract for one V4.1 cache resource.
 
@@ -210,7 +226,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     dcp_read_layout: DCPReadLayout | None = None
     reuse_dcp_long_kv: bool = False
     # Scoped to this batch's source metadata; kernels still use each consumer's page table.
-    dcp_long_kv_snapshot: tuple[str, torch.Tensor] | None = None
+    dcp_long_kv_snapshot: _DCPLongKVSnapshot | None = None
     packed_read_layout: PackedPageReadLayout | None = None
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
@@ -780,36 +796,39 @@ class AscendDSAV41Impl:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
         return shared.topk_indices[:num_tokens]
 
-    def _read_dcp_long_kv(self, attention, source_cache):
+    def _read_dcp_long_kv(self, attention, source_cache, ordered=None):
         layout = attention.dcp_read_layout
         if not getattr(attention, "reuse_dcp_long_kv", False):
-            return layout.gather(source_cache, get_dcp_group())
+            pages = layout.gather(source_cache, get_dcp_group())
+            return ordered.gather(pages) if ordered is not None else pages
 
         # Source layers have just finished writing this chunk. Always refresh
         # there, even if a previous execution using this metadata was interrupted.
         if self.last_dcp_consumer is None:
             self.last_dcp_consumer = self.topology.kv_consumers(self.role.kv_source_layer)[-1]
         snapshot = attention.dcp_long_kv_snapshot
-        if self.role.is_kv_source or snapshot is None or snapshot[0] != self.long_kv_source_prefix:
+        if self.role.is_kv_source or snapshot is None or snapshot.source != self.long_kv_source_prefix:
             pages = layout.gather(source_cache, get_dcp_group())
-        else:
-            pages = snapshot[1]
+            snapshot = _DCPLongKVSnapshot(self.long_kv_source_prefix, pages)
 
         if self.role.layer_idx == self.last_dcp_consumer:
             attention.dcp_long_kv_snapshot = None
         else:
-            attention.dcp_long_kv_snapshot = (self.long_kv_source_prefix, pages)
-        return pages
+            attention.dcp_long_kv_snapshot = snapshot
+        return snapshot.read(ordered)
 
     def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
         """Run SparseFlashMla with the same PA metadata for both operator stages."""
         if source_cache is None and self.role.has_long_context:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
         attention = metadata.attention
-        if attention is not None and (layout := attention.dcp_read_layout) is not None:
-            source_cache = self._read_dcp_long_kv(attention, source_cache)
-            metadata = replace(metadata, attention=replace(attention, block_table=layout.block_table))
         backend = getattr(attn, "packed_cache_ops", None)
+        ordered_long = getattr(attention, "packed_read_layout", None) if backend is not None else None
+        if attention is not None and (layout := attention.dcp_read_layout) is not None:
+            source_cache = self._read_dcp_long_kv(attention, source_cache, ordered_long)
+            table = ordered_long.block_table if ordered_long is not None else layout.block_table
+            metadata = replace(metadata, attention=replace(attention, block_table=table))
+            ordered_long = None
         if backend is not None:
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
@@ -818,9 +837,9 @@ class AscendDSAV41Impl:
             if (ordered := getattr(metadata.swa, "packed_read_layout", None)) is not None:
                 swa_cache = ordered.gather(swa_cache)
                 metadata = replace(metadata, swa=replace(metadata.swa, block_table=ordered.block_table))
-            if attention is not None and (ordered := getattr(attention, "packed_read_layout", None)) is not None:
-                source_cache = ordered.gather(source_cache)
-                metadata = replace(metadata, attention=replace(attention, block_table=ordered.block_table))
+            if ordered_long is not None:
+                source_cache = ordered_long.gather(source_cache)
+                metadata = replace(metadata, attention=replace(attention, block_table=ordered_long.block_table))
             return backend.qsmla(
                 q,
                 swa_cache,
