@@ -130,6 +130,8 @@ class HardwareCapability(Enum):
     MINIMAX_M3_INT8_SPARSE_ATTENTION = auto()
     # Select the compatibility grouped-top-k router used by the fused-MoE path.
     FUSED_MOE_COMPATIBILITY = auto()
+    # Allow CANN key-value group lists for BF16 MoE routing and matmuls.
+    BF16_MOE_KEY_VALUE_GROUPS = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
@@ -417,6 +419,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.BF16_MOE_KEY_VALUE_GROUPS,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,

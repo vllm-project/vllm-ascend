@@ -545,11 +545,25 @@ def test_process_weights_after_loading_uses_new_storage_before_non_fused_nz_cast
         torch.testing.assert_close(weight, checkpoint_weight.transpose(1, 2))
 
 
-@pytest.mark.parametrize("moe_comm_type", [MoECommType.ALLGATHER, MoECommType.FUSED_MC2])
-def test_unquantized_apply_builds_current_fused_experts_input(monkeypatch, moe_comm_type):
+@pytest.mark.parametrize(
+    "moe_comm_type,dtype,has_quant_config,allow_key_value_groups",
+    [
+        (MoECommType.ALLGATHER, torch.float16, False, False),
+        (MoECommType.FUSED_MC2, torch.float16, False, False),
+        (MoECommType.ALLGATHER, torch.bfloat16, False, True),
+        (MoECommType.ALLGATHER, torch.bfloat16, True, False),
+    ],
+)
+def test_unquantized_apply_builds_current_fused_experts_input(
+    monkeypatch, moe_comm_type, dtype, has_quant_config, allow_key_value_groups
+):
     method = _build_unquantized_method()
+    method._key_value_groups_enabled = True
+    method.moe.use_ep = moe_comm_type == MoECommType.FUSED_MC2
     layer = _build_apply_layer()
-    hidden_states = torch.randn(2, 3, dtype=torch.float16)
+    layer.quant_config = object() if has_quant_config else None
+    layer.router = SimpleNamespace(eplb_state=None)
+    hidden_states = torch.randn(2, 3, dtype=dtype)
     topk_weights = torch.tensor([[0.25, 0.75], [0.6, 0.4]], dtype=torch.float32)
     topk_ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
     routed_out = torch.ones_like(hidden_states)
@@ -578,6 +592,7 @@ def test_unquantized_apply_builds_current_fused_experts_input(monkeypatch, moe_c
     assert fused_input.topk_weights.dtype == torch.float32
     assert torch.equal(fused_input.topk_ids, topk_ids)
     assert fused_input.routing.apply_router_weight_on_input
+    assert fused_input.routing.allow_key_value_groups is allow_key_value_groups
     assert fused_input.activation == "gelu"
     assert fused_input.quant.quant_type == QuantType.NONE
     # Weights are carried by the routed-expert layer after the MLP refactor.

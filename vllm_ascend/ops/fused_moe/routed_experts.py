@@ -19,6 +19,7 @@ from functools import lru_cache
 
 import torch
 import torch_npu
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
@@ -84,6 +85,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         super().__init__(moe=moe)
         self.lora_context = None
         self._lora_routing = None
+        self._key_value_groups_enabled = not envs.VLLM_BATCH_INVARIANT and get_current_hardware_profile().supports(
+            HardwareCapability.BF16_MOE_KEY_VALUE_GROUPS
+        )
 
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
@@ -180,6 +184,8 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             activation = "swigluoai_uninterleave"
 
         moe_comm_method = _EXTRA_CTX.moe_comm_method
+        lora_context = getattr(layer, "_ascend_moe_lora_context", None)
+        router = getattr(layer, "router", None)
         return moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=x,
@@ -193,7 +199,18 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
                 pertoken_scale=layer.ascend_pertoken_scale,
                 activation=activation,
-                lora_context=getattr(layer, "_ascend_moe_lora_context", None),
+                lora_context=lora_context,
+                allow_key_value_groups=(
+                    self._key_value_groups_enabled
+                    and x.dtype == torch.bfloat16
+                    # Quantized checkpoints can delegate to this method after resolving BF16 weights.
+                    and layer.quant_config is None
+                    and not self.moe.use_ep
+                    and not self.moe.has_bias
+                    and lora_context is None
+                    and router is not None
+                    and router.eplb_state is None
+                ),
             ),
             quant_method=self,
         )

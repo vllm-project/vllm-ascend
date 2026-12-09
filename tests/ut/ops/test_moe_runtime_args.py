@@ -16,10 +16,12 @@
 #
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
@@ -27,6 +29,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoETokenDispatchOutput,
     build_token_dispatch_input,
 )
+from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithAllGather
 from vllm_ascend.quantization.quant_type import QuantType
 
 MXFP4_TEST_DTYPE = getattr(torch, "float4_e2m1fn_x2", torch.float16)
@@ -44,6 +47,47 @@ def _get_test_mxfp_dtype(quant_type: QuantType) -> torch.dtype | None:
 
 
 class TestMoERuntimeArgs(unittest.TestCase):
+    def test_allgather_key_value_groups_require_eligible_sparse_routing(self):
+        for experts, tokens, allow_key_value_groups, redundant_experts, expected_mode in (
+            (128, 0, True, 0, 1),
+            (128, 1, True, 0, 2),
+            (128, 4, True, 0, 2),
+            (128, 5, True, 0, 1),
+            (128, 32, True, 0, 1),
+            (128, 1, False, 0, 1),
+            (128, 1, True, 1, 1),
+            (1024, 1, True, 0, 2),
+            (1025, 1, True, 0, 1),
+        ):
+            with self.subTest(
+                experts=experts, tokens=tokens, allowed=allow_key_value_groups, redundant=redundant_experts
+            ):
+                dispatcher = TokenDispatcherWithAllGather(top_k=8, num_experts=experts, num_local_experts=experts)
+                hidden = torch.empty(tokens, 32, dtype=torch.bfloat16)
+                topk_ids = torch.zeros(tokens, 8, dtype=torch.int32)
+                topk_weights = torch.ones(tokens, 8)
+                groups = torch.empty((experts, 2) if expected_mode == 2 else (experts,), dtype=torch.int64)
+                rows = torch.arange(tokens * 8, dtype=torch.int32)
+                routed = hidden.repeat_interleave(8, dim=0)
+                fused_input = build_fused_experts_input(
+                    hidden_states=hidden,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    quant_type=QuantType.NONE,
+                    global_redundant_expert_num=redundant_experts,
+                    allow_key_value_groups=allow_key_value_groups,
+                )
+                with patch.object(
+                    DeviceOperator, "npu_moe_init_routing", return_value=(routed, rows, groups, None)
+                ) as route:
+                    output = dispatcher.token_dispatch(build_token_dispatch_input(fused_experts_input=fused_input))
+                self.assertEqual(route.call_args.kwargs["expert_tokens_num_type"], expected_mode)
+                self.assertEqual(route.call_args.kwargs["active_num"], tokens * 8)
+                self.assertEqual(output.group_list_type, expected_mode)
+                self.assertIs(output.group_list, groups)
+                self.assertIs(output.combine_metadata.expanded_row_idx, rows)
+                self.assertIs(output.combine_metadata.topk_weights, topk_weights)
+
     def test_build_mlp_compute_input_preserves_situ_parameters(self):
         fused_experts_input = build_fused_experts_input(
             hidden_states=torch.randn(2, 4),
