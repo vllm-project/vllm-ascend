@@ -480,9 +480,9 @@ class TestDenseSpFusedColumnOp:
     @pytest.fixture(autouse=True)
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
-        # The op constructors resolve the TP group from the patch module;
-        # the moved runtime impls resolve it from sequence_parallel.
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: _make_fake_tp_group(2))
+        # The op constructors and the moved runtime impls both resolve the
+        # TP group from sequence_parallel.
+        monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(2))
         monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(2))
         monkeypatch.setattr(sequence_parallel, "DeviceOperator", _FakeDeviceOperator)
         monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
@@ -544,7 +544,6 @@ class TestDenseSpFusedRowOp:
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
         fake_group = _make_fake_tp_group(2)
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: fake_group)
         # CustomLinearOp.tp_rank resolves the group from linear_op's module.
         monkeypatch.setattr(linear_op, "get_tp_group", lambda: fake_group)
@@ -619,7 +618,7 @@ class TestDenseSpFusedRowOp:
 class TestInstallDenseSpFusedOps:
     @pytest.fixture(autouse=True)
     def _install_env(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: _make_fake_tp_group(2))
+        monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(2))
 
     def _eligible_proj(self, **overrides):
         weight = torch.randn(4, 6, dtype=torch.bfloat16)
@@ -629,36 +628,36 @@ class TestInstallDenseSpFusedOps:
 
     def test_installs_fused_row_op_on_eligible_projection(self):
         proj = self._eligible_proj()
-        assert patch_qwen3_5._install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is True
+        assert patch_qwen3_5.install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is True
         assert isinstance(proj.custom_op, patch_qwen3_5.DenseSpMmReduceScatterOp)
 
     def test_skips_for_unsupported_tp_size(self, monkeypatch):
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: _make_fake_tp_group(16))
+        monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(16))
         proj = self._eligible_proj()
-        assert patch_qwen3_5._install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is False
+        assert patch_qwen3_5.install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is False
         assert proj.custom_op is None
 
     def test_skips_for_quantized_projection(self):
         proj = self._eligible_proj(quant_method=_FakeQuantMethod(torch.randn(4, 6, dtype=torch.bfloat16)))
-        assert patch_qwen3_5._install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is False
+        assert patch_qwen3_5.install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is False
         assert proj.custom_op is None
 
     def test_skips_when_a_custom_op_is_already_installed(self):
         proj = self._eligible_proj()
         proj.custom_op = object()
-        assert patch_qwen3_5._install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is False
+        assert patch_qwen3_5.install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is False
 
     def test_skips_column_projection_with_gather_output(self):
         weight = torch.randn(4, 6, dtype=torch.bfloat16)
         proj = _make_column_proj(weight, quant_method=UnquantizedLinearMethod())
         proj.gather_output = True
-        assert patch_qwen3_5._install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpAllGatherMmOp) is False
+        assert patch_qwen3_5.install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpAllGatherMmOp) is False
 
 
 class TestDenseSpLayerInitFusedOps:
     @pytest.fixture(autouse=True)
     def _init_env(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: _make_fake_tp_group(2))
+        monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(2))
         monkeypatch.setattr(patch_qwen3_5, "enable_dense_sp", lambda vllm_config=None: True)
 
     def _make_layer_with_fusable_projections(self, layer_type: str):
@@ -722,7 +721,6 @@ class TestFusedDecoderFlow:
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
         fake_group = _make_fake_tp_group(2)
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(linear_op, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(sequence_parallel, "DeviceOperator", _FakeDeviceOperator)

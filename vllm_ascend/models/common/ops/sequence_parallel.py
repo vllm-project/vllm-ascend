@@ -10,10 +10,12 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.ops.linear_op import CustomColumnParallelOp, CustomRowParallelOp
 
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
@@ -311,3 +313,106 @@ def sp_padding_mask(
     assert is_padding.shape[0] == num_tokens
 
     return torch.ops.vllm.ascend_sp_padding_mask_impl(is_padding)
+
+
+# ---------------------------------------------------------------------------
+# Fused matmul-collective custom-op wrappers
+#
+# ``DenseSpAllGatherMmOp`` / ``DenseSpMmReduceScatterOp`` wrap the registered
+# ``dense_sp_*`` custom ops above in the CustomColumn/RowParallelOp protocol
+# (vllm_ascend.ops.linear_op). Model patches pick which projections carry
+# them via ``install_dense_sp_fused_op``; the op classes themselves are model
+# agnostic and live here next to the kernels they dispatch to.
+# ---------------------------------------------------------------------------
+
+
+def _get_hcom_and_tp_size() -> tuple[str, int]:
+    tp_group = get_tp_group()
+    backend = tp_group.device_group._get_backend(torch.device("npu"))
+    hcom = backend.get_hccl_comm_name(tp_group.rank_in_group)
+    return hcom, tp_group.world_size
+
+
+class DenseSpAllGatherMmOp(CustomColumnParallelOp):
+    """Fused AllGather + Matmul for a dense-SP column projection.
+
+    The branch decision lives inside the registered custom op's runtime
+    implementation so torch.compile only sees the fake (shape) impl during
+    tracing.  The structural guard (token-count threshold) directs prefill
+    and mixed batches to the fused kernel and pure decode to the unfused
+    path, captured and replayed in FULL_DECODE_ONLY.
+    """
+
+    def __init__(self, layer):
+        super().__init__(layer)
+        self.update_attrs()
+        self.hcom, self.fused_tp_size = _get_hcom_and_tp_size()
+
+    def apply_impl(self, input_):
+        bias = self.bias if not self.skip_bias_add else None
+        output = torch.ops.vllm.dense_sp_all_gather_mm(
+            input_,
+            self.layer.weight,
+            bias,
+            self.fused_tp_size,
+        )
+        output_bias = self.bias if self.skip_bias_add else None
+        return output, output_bias
+
+
+class DenseSpMmReduceScatterOp(CustomRowParallelOp):
+    """Fused Matmul + ReduceScatter for a dense-SP row projection.
+
+    Same custom-op dispatch pattern as the column projection: the branch
+    decision lives in the runtime implementation, not in ``apply_impl``.
+    The token-count threshold keeps prefill/mixed on the fused path and
+    pure decode on the unfused path.
+    """
+
+    def __init__(self, layer):
+        super().__init__(layer)
+        self.update_attrs()
+        self.hcom, self.fused_tp_size = _get_hcom_and_tp_size()
+
+    def apply_impl(self, input_):
+        input_parallel = self.get_input_parallel(input_)
+        bias = self.bias
+        output = torch.ops.vllm.dense_sp_mm_reduce_scatter(
+            input_parallel,
+            self.layer.weight,
+            bias,
+            self.skip_bias_add,
+            self.fused_tp_size,
+        )
+        output_bias = self.bias if self.skip_bias_add else None
+        return output, output_bias
+
+
+def owns_sequence_collective(proj, op_cls) -> bool:
+    """Whether ``proj`` carries the fused custom op that owns its boundary collective."""
+    return isinstance(getattr(proj, "custom_op", None), op_cls)
+
+
+def install_dense_sp_fused_op(proj, op_cls) -> bool:
+    """Attach a fused matmul-collective custom op to ``proj`` when eligible.
+
+    Construction-time guards cover the configuration that cannot change
+    after the layer is built (an already-installed custom op, TP size,
+    quantization, weight layout); the per-forward dtype / shape guards
+    live in the custom op's runtime implementation and are purely
+    structural so the same fused path runs in every phase.
+    """
+    if getattr(proj, "custom_op", None) is not None:
+        return False
+    if not isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod):
+        return False
+    if get_tp_group().world_size not in DENSE_SP_FUSED_TP_SIZES:
+        return False
+    if op_cls is DenseSpAllGatherMmOp and getattr(proj, "gather_output", False):
+        # The fused path has no separate output to gather.
+        return False
+    weight = getattr(proj, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.dtype not in _DENSE_SP_FUSED_DTYPES:
+        return False
+    proj.custom_op = op_cls(proj)
+    return True

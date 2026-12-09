@@ -22,9 +22,8 @@ from functools import wraps
 
 import torch
 from vllm.config import VllmConfig
-from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
@@ -40,8 +39,10 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
-    _DENSE_SP_FUSED_DTYPES,
-    DENSE_SP_FUSED_TP_SIZES,
+    DenseSpAllGatherMmOp,
+    DenseSpMmReduceScatterOp,
+    install_dense_sp_fused_op,
+    owns_sequence_collective,
     sp_all_gather,
     sp_reduce_scatter,
 )
@@ -51,101 +52,9 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
-from vllm_ascend.ops.linear_op import CustomColumnParallelOp, CustomRowParallelOp
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
-
-
-class DenseSpAllGatherMmOp(CustomColumnParallelOp):
-    """Fused AllGather + Matmul for a dense-SP column projection.
-
-    The branch decision lives inside the registered custom op's runtime
-    implementation so torch.compile only sees the fake (shape) impl during
-    tracing.  The structural guard (token-count threshold) directs prefill
-    and mixed batches to the fused kernel and pure decode to the unfused
-    path, captured and replayed in FULL_DECODE_ONLY.
-    """
-
-    def __init__(self, layer):
-        super().__init__(layer)
-        self.update_attrs()
-        tp_group = get_tp_group()
-        backend = tp_group.device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(tp_group.rank_in_group)
-        self.fused_tp_size = tp_group.world_size
-
-    def apply_impl(self, input_):
-        bias = self.bias if not self.skip_bias_add else None
-        output = torch.ops.vllm.dense_sp_all_gather_mm(
-            input_,
-            self.layer.weight,
-            bias,
-            self.fused_tp_size,
-        )
-        output_bias = self.bias if self.skip_bias_add else None
-        return output, output_bias
-
-
-class DenseSpMmReduceScatterOp(CustomRowParallelOp):
-    """Fused Matmul + ReduceScatter for a dense-SP row projection.
-
-    Same custom-op dispatch pattern as the column projection: the branch
-    decision lives in the runtime implementation, not in ``apply_impl``.
-    The token-count threshold keeps prefill/mixed on the fused path and
-    pure decode on the unfused path.
-    """
-
-    def __init__(self, layer):
-        super().__init__(layer)
-        self.update_attrs()
-        tp_group = get_tp_group()
-        backend = tp_group.device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(tp_group.rank_in_group)
-        self.fused_tp_size = tp_group.world_size
-
-    def apply_impl(self, input_):
-        input_parallel = self.get_input_parallel(input_)
-        bias = self.bias
-        output = torch.ops.vllm.dense_sp_mm_reduce_scatter(
-            input_parallel,
-            self.layer.weight,
-            bias,
-            self.skip_bias_add,
-            self.fused_tp_size,
-        )
-        output_bias = self.bias if self.skip_bias_add else None
-        return output, output_bias
-
-
-def _owns_sequence_collective(proj, op_cls) -> bool:
-    """Whether ``proj`` carries the fused custom op that owns its boundary collective."""
-    return isinstance(getattr(proj, "custom_op", None), op_cls)
-
-
-def _install_dense_sp_fused_op(proj, op_cls) -> bool:
-    """Attach a fused matmul-collective custom op to ``proj`` when eligible.
-
-    Construction-time guards cover the configuration that cannot change
-    after the layer is built (an already-installed custom op, TP size,
-    quantization, weight layout); the per-forward dtype / shape guards
-    live in the custom op's runtime implementation and are purely
-    structural so the same fused path runs in every phase.
-    """
-    if getattr(proj, "custom_op", None) is not None:
-        return False
-    if not isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod):
-        return False
-    if get_tp_group().world_size not in DENSE_SP_FUSED_TP_SIZES:
-        return False
-    if op_cls is DenseSpAllGatherMmOp and getattr(proj, "gather_output", False):
-        # The fused path has no separate output to gather.
-        return False
-    weight = getattr(proj, "weight", None)
-    if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.dtype not in _DENSE_SP_FUSED_DTYPES:
-        return False
-    proj.custom_op = op_cls(proj)
-    return True
 
 
 def _flashcomm_switch_enabled(vllm_config) -> bool:
@@ -231,7 +140,7 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor, output: torch.Tensor = None):
         qkv, _ = self.qkv_proj(hidden_states)
-        if _owns_sequence_collective(self.qkv_proj, DenseSpAllGatherMmOp):
+        if owns_sequence_collective(self.qkv_proj, DenseSpAllGatherMmOp):
             # The projection owns the sequence all-gather (fused into its
             # GEMM, or the unfused fallback inside the same custom op), so
             # it returns the padded full-token rows; trim back to the real
@@ -300,7 +209,7 @@ def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: to
     collective lives inside its projection and this helper reduces to the
     plain GEMM chain on the padded full-token rows.
     """
-    if _owns_sequence_collective(mlp.down_proj, DenseSpMmReduceScatterOp):
+    if owns_sequence_collective(mlp.down_proj, DenseSpMmReduceScatterOp):
         gate_up, _ = mlp.gate_up_proj(hidden_states)
         hidden_states = mlp.act_fn(gate_up)
         hidden_states, _ = mlp.down_proj(hidden_states)
@@ -351,7 +260,7 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             # patched attention trims the padded rows the op returns). The
             # GDN in-projections consume the gathered activation in several
             # places inside the mixer core, so GDN layers always gather here.
-            qkv_gathers = self.layer_type == "full_attention" and _owns_sequence_collective(
+            qkv_gathers = self.layer_type == "full_attention" and owns_sequence_collective(
                 self.self_attn.qkv_proj, DenseSpAllGatherMmOp
             )
             if not qkv_gathers:
@@ -378,7 +287,7 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             # op completes the TP partial sums itself and returns the
             # rank-local shard, so the decoder skips its reduce-scatter.
             out_proj = self.linear_attn.out_proj if self.layer_type == "linear_attention" else self.self_attn.o_proj
-            if not _owns_sequence_collective(out_proj, DenseSpMmReduceScatterOp):
+            if not owns_sequence_collective(out_proj, DenseSpMmReduceScatterOp):
                 hidden_states = sp_reduce_scatter(hidden_states)
 
         # Fully Connected
@@ -439,13 +348,13 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     # GDN in-projections are deliberately left stock (their gather feeds
     # several consumers inside the mixer core).
     if layer_type == "linear_attention":
-        _install_dense_sp_fused_op(self.linear_attn.out_proj, DenseSpMmReduceScatterOp)
+        install_dense_sp_fused_op(self.linear_attn.out_proj, DenseSpMmReduceScatterOp)
     else:
-        _install_dense_sp_fused_op(self.self_attn.qkv_proj, DenseSpAllGatherMmOp)
-        _install_dense_sp_fused_op(self.self_attn.o_proj, DenseSpMmReduceScatterOp)
+        install_dense_sp_fused_op(self.self_attn.qkv_proj, DenseSpAllGatherMmOp)
+        install_dense_sp_fused_op(self.self_attn.o_proj, DenseSpMmReduceScatterOp)
     if not isinstance(self.mlp, Qwen3NextSparseMoeBlock):
-        gate_up_installed = _install_dense_sp_fused_op(self.mlp.gate_up_proj, DenseSpAllGatherMmOp)
-        down_installed = _install_dense_sp_fused_op(self.mlp.down_proj, DenseSpMmReduceScatterOp)
+        gate_up_installed = install_dense_sp_fused_op(self.mlp.gate_up_proj, DenseSpAllGatherMmOp)
+        down_installed = install_dense_sp_fused_op(self.mlp.down_proj, DenseSpMmReduceScatterOp)
         if gate_up_installed != down_installed:
             # The dense-MLP helper assumes the pair either both own their
             # collective or neither does; unwind a half-installed pair.
