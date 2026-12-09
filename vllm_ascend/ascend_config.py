@@ -195,7 +195,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Select fused operator implementations.
+    """Configuration for controlling whether to use a fused operator gmmswigluquant.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -203,7 +203,6 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
-    enable_native_kda_recoverssm_verify: bool = False
 
 
 @config(config=ConfigDict(frozen=True))

@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
@@ -685,7 +686,10 @@ def kda_recoverssm_verify(
     store_raw_gate: bool = True,
     allow_a3_fused: bool = False,
 ) -> torch.Tensor:
-    """Verify a KDA speculative window without modifying its checkpoint."""
+    """Verify a KDA speculative window without modifying its checkpoint.
+
+    Callers supporting the A3 raw-record contract can allow native dispatch.
+    """
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
@@ -783,6 +787,7 @@ def kda_recoverssm_verify(
             tensor.is_contiguous()
             for tensor in (raw_g, out, checkpoint_state, correction_cache, kg_cache, query_start_loc)
         )
+        and get_current_hardware_profile().supports(HardwareCapability.KDA_NATIVE_RECOVERSSM_VERIFY)
         and hasattr(torch.ops._C_ascend, "a3_kda_verify")
     ):
         torch.ops._C_ascend.a3_kda_verify(

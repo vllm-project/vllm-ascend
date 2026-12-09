@@ -28,7 +28,6 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
@@ -266,10 +265,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )(f"{prefix}.in_proj_qkvgfab")
         )
         super().__init__(config, vllm_config, prefix)
-        self.enable_native_recoverssm_verify = (
-            self.recoverssm_records is not None
-            and get_ascend_config().ascend_fusion_config.enable_native_kda_recoverssm_verify
-        )
         parallel_config = getattr(vllm_config, "parallel_config", None)
         self.pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
@@ -983,7 +978,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
                     store_raw_gate=records.decay_cache is None,
-                    allow_a3_fused=self.enable_native_recoverssm_verify,
+                    allow_a3_fused=True,
                 )
             else:
                 core_spec = self._run_recurrent(

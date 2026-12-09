@@ -2,5 +2,5 @@ pr: 25338
 entries:
   - category: performance
     text: >-
-      Adds an opt-in fused RecoverSSM Verify path for eligible Kimi speculative decoding batches on Atlas A3.
-      Set `ascend_fusion_config.enable_native_kda_recoverssm_verify` to `true` in `--additional-config` to try it.
+      Accelerates Kimi speculative decoding on Atlas A3 by automatically using a
+      fused RecoverSSM Verify kernel for eligible four-token batches.

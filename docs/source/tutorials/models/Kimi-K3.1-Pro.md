@@ -420,18 +420,20 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
 
         **Native RecoverSSM Verify on A3**
 
-        For an A/B test, use the same wheel and DSpark settings for both runs. Keep the
-        Prefill configuration fixed and add
-        `"ascend_fusion_config":{"enable_native_kda_recoverssm_verify":true}` to the Decode
-        `--additional-config` JSON for the enabled run. The flag defaults to `false`.
+        Decode workers automatically select the native kernel when the A3 build provides
+        it and Verify has four-token capacity per request, 10 to 32 request
+        rows, six local heads of width 128, BF16 activations, and an FP32 checkpoint
+        with supported layouts. Other batches use the existing Triton Verify path.
 
         Include a Decode graph capture size of 64 tokens and exercise a batch with 16
         requests in Verify (four tokens per request). If setting `cudagraph_capture_sizes`
         explicitly, include the other capture sizes needed by your workload. Confirm
         `PagedRawVerify` or `A3KDAVerify` in the Decode trace using the
         [service profiling guide](../../developer_guide/performance_and_debug/service_profiling_guide.md).
-        Run the performance comparison with profiling disabled and compare generated tokens,
-        DSpark acceptance, output-token throughput, and inter-token latency.
+        For a performance A/B test, compare against a Triton-only reference build with
+        the same Prefill and DSpark settings and disable profiling for both measurements.
+        Compare generated tokens, DSpark acceptance, output-token throughput, and
+        inter-token latency.
 
 === "950DT Products"
 
