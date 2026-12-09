@@ -20,6 +20,7 @@ import torch
 import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -1670,16 +1671,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 
     @contextmanager
     def captured_engram_inputs(self, input_ids, positions, lookback_token_ids, query_start_loc, valid_token_count):
-        """Capture producer, consumer waits and stream join in the same graph.
-
-        Unlike the graph-external protocol, replay only stages fixed-address
-        request coordinates; Python does not submit hashing/lookup before the
-        main graph. Eager and unsupported parallel layouts keep their existing
-        preparation path. Both streams are joined before any buffer reuse.
-        """
+        """Produce Engram inputs on the auxiliary stream for fixed-address replay."""
         buffers, mask_buffer = self._get_engram_input_buffers()
-        num_tokens = positions.shape[0]
-        if not num_tokens <= self._engram_max_tokens:
+        if positions.shape[0] > self._engram_max_tokens:
             raise ValueError("Engram token count exceeds the output buffer capacity")
         if self._engram_capture_stream is None:
             self._engram_capture_stream = torch.npu.Stream(device=positions.device)
@@ -1687,25 +1681,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 torch.npu.Event(),
                 {layer: torch.npu.Event() for layer in self.local_engram_layer_ids},
             )
-        stream = self._engram_capture_stream
         assert self._engram_capture_events is not None
         mask_ready, events = self._engram_capture_events
-        main = torch.npu.current_stream()
-        stream.wait_stream(main)
         try:
-            with torch.npu.stream(stream):
-                self.prepare_engram(
-                    input_ids,
-                    positions,
-                    lookback_token_ids,
-                    query_start_loc,
-                    output_buffers=buffers,
-                    ready_events=events,
-                    output_tokens=num_tokens,
-                    mask_output_buffer=mask_buffer,
-                    mask_ready_event=mask_ready,
-                    valid_token_count=valid_token_count,
-                )
+            self._start_captured_engram(input_ids, positions, lookback_token_ids, query_start_loc, valid_token_count)
             yield {
                 "engram_lookups": buffers,
                 "engram_mask": mask_buffer,
@@ -1713,9 +1692,42 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 "engram_mask_ready_event": mask_ready,
             }
         finally:
-            # Also join if a producer/consumer raises or skips an Engram layer.
-            # On capture this closes the auxiliary branch inside the graph.
-            main.wait_stream(stream)
+            self._join_captured_engram_stream(self._engram_capture_stream)
+
+    @eager_break_during_capture
+    def _start_captured_engram(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        lookback_token_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        valid_token_count: torch.Tensor,
+    ) -> None:
+        # Runner-owned input storage and model-owned output storage outlive replay.
+        # Lookup intermediates are allocated and consumed on the auxiliary stream.
+        buffers, mask_buffer = self._get_engram_input_buffers()
+        stream = self._engram_capture_stream
+        assert stream is not None and self._engram_capture_events is not None
+        mask_ready, events = self._engram_capture_events
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            self.prepare_engram(
+                input_ids,
+                positions,
+                lookback_token_ids,
+                query_start_loc,
+                output_buffers=buffers,
+                ready_events=events,
+                output_tokens=positions.shape[0],
+                mask_output_buffer=mask_buffer,
+                mask_ready_event=mask_ready,
+                valid_token_count=valid_token_count,
+            )
+
+    @staticmethod
+    @eager_break_during_capture
+    def _join_captured_engram_stream(stream: torch.npu.Stream) -> None:
+        torch.npu.current_stream().wait_stream(stream)
 
     def retire_engram_lookups(self, *, reset_events=False):
         """Join preparation before input reuse, including skipped consumers."""
