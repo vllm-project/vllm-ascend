@@ -43,28 +43,28 @@ a2:
       # KV-pool A/B protection for DeepSeek-V4.1-Flash W4A8 on one 8-NPU
       # node (TP8). The mooncake case needs no hugepages.
       - name: kv-pool-deepseek-v41-flash-a2-tp8-ab
-        os: linux-aarch64-a2b3-8
+        os: linux-aarch64-a2b3-karc-fed-8
         tests: tests/SIT/cases/features/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py
 
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
-        os: linux-aarch64-a2b3-4
+        os: linux-aarch64-a2b3-karc-fed-4
         config_file_path: Qwen3-VL-32B-Instruct-W8A8.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.5-397B-A17B-w4a8-mtp
-        os: linux-aarch64-a2b3-8
+        os: linux-aarch64-a2b3-karc-fed-8
         config_file_path: Qwen3.5-397B-A17B-w4a8-mtp-A2.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: gemma4
-        os: linux-aarch64-a2b3-4
+        os: linux-aarch64-a2b3-karc-fed-4
         config_file_path: Gemma4.yaml
         config_base_path: tests/SIT/cases/models/configs/Gemma
       - name: gemma4-31b-dense
-        os: linux-aarch64-a2b3-4
+        os: linux-aarch64-a2b3-karc-fed-4
         config_file_path: Gemma4-31B-Dense.yaml
         config_base_path: tests/SIT/cases/models/configs/Gemma
       - name: Qwen3.8-27B-w8a8-A2
-        os: linux-aarch64-a2b3-2
+        os: linux-aarch64-a2b3-karc-fed-2
         config_file_path: Qwen3.8-27B-w8a8-A2.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
   multi_node:
