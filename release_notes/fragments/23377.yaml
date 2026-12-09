@@ -5,3 +5,8 @@ entries:
       DeepSeek V4.1 Flash eager MRV2 PD producers on Ascend 950 can shard long-context
       and index caches across DCP ranks, including with prefill context parallelism, using whole-block interleave.
       TP2 requires an A5 attention operator path supporting 32 local query heads.
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash eager prefill on Ascend 950 can return the first token
+      sooner with combined PCP and DCP by reusing packed long-context KV pages
+      across attention layers.

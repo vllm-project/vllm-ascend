@@ -150,3 +150,41 @@ def test_dcp_long_kv_reuse_is_scoped_to_source_write_and_last_consumer(monkeypat
             assert impl._read_dcp_long_kv(plane, cache).tolist() == [value, value + 100]
         assert plane.dcp_long_kv_snapshot is None
     assert len(calls) == 2
+
+
+def test_packed_long_kv_reuse_checks_layout_and_source_writes(monkeypatch):
+    from vllm_ascend.attention import dsa_v41
+
+    layout = DCPReadLayout.build(torch.tensor([[1]]), torch.tensor([2]), 2, 1, 2)
+    plane = SimpleNamespace(dcp_read_layout=layout, reuse_dcp_long_kv=True, dcp_long_kv_snapshot=None)
+    cache = torch.tensor([0, 10])
+    packed_calls = []
+
+    class Pair:
+        def all_gather(self, local, dim):
+            return torch.cat((local, local + 100), dim=dim)
+
+    class Ordered:
+        def __init__(self, ids):
+            self.ids = ids
+
+        def gather(self, pages):
+            packed_calls.append(self)
+            return pages[self.ids]
+
+    first = Ordered([1, 0])
+    second = Ordered([0, 1])
+    impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+    impl.long_kv_source_prefix = "source"
+    impl.last_dcp_consumer = 4
+    monkeypatch.setattr(dsa_v41, "get_dcp_group", Pair)
+    for value in (10, 20):
+        cache[1] = value
+        # Empty-query ranks request the raw view. Other consumers may use different layouts.
+        for layer, order in enumerate((None, first, first, second, second)):
+            impl.role = SimpleNamespace(layer_idx=layer, is_kv_source=layer == 0)
+            actual = impl._read_dcp_long_kv(plane, cache, order)
+            raw = torch.tensor([value, value + 100])
+            assert torch.equal(actual, raw if order is None else raw[order.ids])
+        assert plane.dcp_long_kv_snapshot is None
+    assert packed_calls == [first, second, first, second]
