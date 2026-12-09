@@ -120,6 +120,7 @@ from vllm.v1.worker.utils import (
 )
 
 # yapf: enable
+import vllm_ascend.envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -373,6 +374,8 @@ class NPUModelRunner(GPUModelRunner):
     # standardized backing allocation. The default runner preserves that
     # contract for its layer/block-compact Attention+Mamba path.
     supports_standardized_shared_kv_backing = True
+    _async_mamba_defer_enabled: bool = False
+    _deferred_mamba_align_in_flight: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Must be set before super().__init__() because parent init may call
@@ -386,6 +389,8 @@ class NPUModelRunner(GPUModelRunner):
         with _torch_cuda_wrapper():
             super().__init__(vllm_config, device)
         self.lookback_token_ids: CpuGpuBuffer | None = None
+        self._async_mamba_defer_enabled = ascend_envs.VLLM_ASCEND_ASYNC_MAMBA_DEFER
+        self._deferred_mamba_align_in_flight = False
 
         self.device_metadata_executor: DeviceMetadataExecutor | None = None
         self.device_metadata_providers: dict[int, DeviceMetadataTaskProvider] | None = None
@@ -1055,6 +1060,67 @@ class NPUModelRunner(GPUModelRunner):
             accepted[:num_reqs].fill(1)
         self.input_batch.num_accepted_tokens_cpu[:num_reqs] = accepted[:num_reqs]
 
+    def _can_defer_mamba_align(
+        self,
+        scheduler_output: "SchedulerOutput",
+        prev_req_id_to_index: dict[str, int] | None,
+    ) -> bool:
+        """Check whether steady-state decode can defer Mamba align sync past model forward.
+
+        Safe iff step t+1's ``preprocess_mamba`` is guaranteed to perform zero block
+        copies and every pre-forward CPU consumer (``is_prefilling``,
+        ``num_decode_draft_tokens``, ``kvpp``) is invariant across the entire
+        accepted-token range ``[opt_computed - prev_drafts, opt_computed]``.
+        """
+        if (
+            not self.use_async_spec_decode
+            or self.cache_config.mamba_cache_mode != "align"
+            or self.use_compress
+            or self.with_prefill
+            or self.is_pooling_model
+            or self.sparse_kv_offload_enabled
+            or not get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)
+            or not get_pp_group().is_last_rank
+            or not prev_req_id_to_index
+            or self.valid_sampled_token_count_gpu is None
+            or self.input_batch.prev_sampled_token_ids is None
+        ):
+            return False
+        mamba_bufs = self._get_mamba_bufs()
+        post_ctx = mamba_bufs.postprocess_align
+        if post_ctx is None or not post_ctx.is_initialized:
+            return False
+        from vllm_ascend.patch.worker.patch_mamba_utils import (
+            calc_mamba_running_state_idx,
+            iter_invalidated_mamba_req_ids,
+        )
+
+        block_size = mamba_bufs.preprocess.mamba_spec.block_size
+        blocked_ids = set(iter_invalidated_mamba_req_ids(scheduler_output))
+        num_prompt_tokens = self.input_batch.num_prompt_tokens
+        for req_idx, req_id in enumerate(self.input_batch.req_ids):
+            if req_id in blocked_ids:
+                return False
+            prev_state_idx = self.mamba_state_idx.get(req_id)
+            if prev_state_idx is None:
+                return False
+            prev_idx = prev_req_id_to_index.get(req_id)
+            if prev_idx is None:
+                return False
+            num_sched = scheduler_output.num_scheduled_tokens[req_id]
+            opt_computed = self.requests[req_id].num_computed_tokens
+            prev_drafts = int(self.prev_num_draft_tokens.np[prev_idx])
+            if prev_drafts <= 0:
+                return False
+            min_computed = opt_computed - prev_drafts
+            if min_computed <= 0 or min_computed < int(num_prompt_tokens[req_idx]):
+                return False
+            min_curr_idx = calc_mamba_running_state_idx(min_computed, num_sched, block_size)
+            max_curr_idx = calc_mamba_running_state_idx(opt_computed, num_sched, block_size)
+            if min_curr_idx != prev_state_idx or max_curr_idx != prev_state_idx:
+                return False
+        return True
+
     def _pad_query_start_loc_for_fia(
         self,
         query_start_loc: torch.Tensor,
@@ -1117,6 +1183,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.cached.setdefault(cur_hash, set()).add(new_req_data.req_id)
 
     def _on_request_state_removed(self, req_id: str, req_state: Any | None) -> None:
+        if self._async_mamba_defer_enabled:
+            self.mamba_state_idx.pop(req_id, None)
         if self._offload_request_states is not None:
             self._offload_request_states.remove_request(req_id)
         if req_state is None:
@@ -1489,16 +1557,21 @@ class NPUModelRunner(GPUModelRunner):
 
         # Sync num_accepted_tokens from CPU (set by
         # _update_states_after_model_execute for hybrid models).
-        if self.num_accepted_tokens_event is not None:
-            self.num_accepted_tokens_event.synchronize()
-            self._sync_num_accepted_tokens(
-                num_reqs, has_prev_mapping=bool(prev_req_id_to_index)
-            )
-            self.num_accepted_tokens.np[num_reqs:].fill(1)
-            self.num_accepted_tokens.copy_to_gpu()
-        else:
-            self.num_accepted_tokens.np.fill(1)
-            self.num_accepted_tokens.gpu.fill_(1)
+        defer_mamba_align = (
+            self._async_mamba_defer_enabled
+            and self._can_defer_mamba_align(scheduler_output, prev_req_id_to_index)
+        )
+        if not defer_mamba_align:
+            if self.num_accepted_tokens_event is not None:
+                self.num_accepted_tokens_event.synchronize()
+                self._sync_num_accepted_tokens(
+                    num_reqs, has_prev_mapping=bool(prev_req_id_to_index)
+                )
+                self.num_accepted_tokens.np[num_reqs:].fill(1)
+                self.num_accepted_tokens.copy_to_gpu()
+            else:
+                self.num_accepted_tokens.np.fill(1)
+                self.num_accepted_tokens.gpu.fill_(1)
 
         # Update num_computed_tokens on GPU. In async spec decode,
         # CPU values are optimistic (all drafts accepted). The kernel
@@ -1506,9 +1579,26 @@ class NPUModelRunner(GPUModelRunner):
         # valid_sampled_token_count_gpu. Otherwise, just copy from CPU.
         valid_sampled_token_count_gpu = self.valid_sampled_token_count_gpu
         if self.use_async_spec_decode:
-            computed_token_tensor_cpu = self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs].to(
-                device=self.device, non_blocking=True
-            )
+            if defer_mamba_align:
+                if not self.uses_mrope:
+                    # Every row in a deferred step has prev_idx >= 0 and prev_drafts > 0,
+                    # so update_num_computed_tokens_for_batch_change ignores the CPU fallback
+                    # argument; avoid per-step pinned clone + Event allocation on the hot path.
+                    computed_token_tensor_cpu = self.num_computed_tokens[:num_reqs]
+                else:
+                    # Snapshot optimistic CPU counts before deferred_state_corrections_fn()
+                    # mutates num_computed_tokens_cpu_tensor in place during deferred M-RoPE
+                    # drift calculation without pinned DMA races.
+                    computed_snapshot = self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs].clone()
+                    if PIN_MEMORY:
+                        computed_snapshot = computed_snapshot.pin_memory()
+                    computed_token_tensor_cpu = self._copy_spec_decode_metadata_to_device(
+                        (computed_snapshot,)
+                    )[0]
+            else:
+                computed_token_tensor_cpu = self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs].to(
+                    device=self.device, non_blocking=True
+                )
         if (
             self.use_async_spec_decode
             and valid_sampled_token_count_gpu is not None
@@ -1525,6 +1615,13 @@ class NPUModelRunner(GPUModelRunner):
                 self.prev_num_draft_tokens.gpu,
                 computed_token_tensor_cpu,
             )
+            if defer_mamba_align:
+                post_out = self._get_mamba_bufs().postprocess_align.num_accepted_tokens_out
+                self._deferred_mamba_align_in_flight = True
+                self.num_accepted_tokens.gpu[:num_reqs].copy_(
+                    post_out[self.prev_positions.gpu[:num_reqs]]
+                )
+                self.num_accepted_tokens.gpu[num_reqs:].fill_(1)
         else:
             self.num_computed_tokens[:num_reqs].copy_(
                 self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
@@ -2274,6 +2371,16 @@ class NPUModelRunner(GPUModelRunner):
                     ),
                 )
 
+        if (
+            self._async_mamba_defer_enabled
+            and self.cache_config.mamba_cache_mode == "align"
+            and self.num_accepted_tokens_event is not None
+        ):
+            # Order current stream after prior step's global_stream()
+            # postprocess_mamba_align_gpu before preemptions, KV/Mamba
+            # zero/copy, or device block_table commit can overwrite state it reads.
+            torch.npu.current_stream().wait_event(self.num_accepted_tokens_event)
+
         if has_kv_transfer_group():
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
@@ -2282,398 +2389,454 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
-        with record_function_or_nullcontext("prepare input"):
-            with self.synchronize_input_prep():
-                # Fix up prev_req_id_to_index for requests that were discarded
-                # in the previous sample_tokens step. If a request has
-                # prev_num_draft_len > 0 but is missing from
-                # prev_req_id_to_index, the parent _update_states would
-                # hit a KeyError. Reset prev_num_draft_len to 0 for such
-                # requests so they fall through safely.
-                if (
-                    self.use_async_scheduling
-                    and self.num_spec_tokens
-                    and self.input_batch.prev_req_id_to_index is not None
-                ):
-                    for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
-                        if (
-                            req_id not in self.input_batch.prev_req_id_to_index
-                            and (req_state := self.requests.get(req_id)) is not None
-                            and req_state.prev_num_draft_len
-                        ):
-                            req_state.prev_num_draft_len = 0
-
-                # Update persistent batch states.
-                deferred_state_corrections_fn = self._update_states(
-                    scheduler_output
-                )
-
-                if has_ec_transfer() and not get_ec_transfer().is_consumer:
-                    self._start_dump_data(scheduled_tokens = scheduler_output.num_scheduled_tokens)
-                    with self.maybe_get_ec_connector_output(
-                        scheduler_output,
-                        encoder_cache=self.encoder_cache,
-                    ) as ec_connector_output:
-                        self._execute_mm_encoder(scheduler_output)
-                        self._finalize_dump_data()
-                        return make_empty_encoder_model_runner_output(scheduler_output)
-
-                if not num_scheduled_tokens:
+        deferred_state_corrections_fn = None
+        defer_mamba_align = False
+        if self._async_mamba_defer_enabled:
+            self._deferred_mamba_align_in_flight = False
+        try:
+            with record_function_or_nullcontext("prepare input"):
+                with self.synchronize_input_prep():
+                    # Fix up prev_req_id_to_index for requests that were discarded
+                    # in the previous sample_tokens step. If a request has
+                    # prev_num_draft_len > 0 but is missing from
+                    # prev_req_id_to_index, the parent _update_states would
+                    # hit a KeyError. Reset prev_num_draft_len to 0 for such
+                    # requests so they fall through safely.
                     if (
-                        self.parallel_config.distributed_executor_backend == "external_launcher"
-                        and self.parallel_config.data_parallel_size > 1
+                        self.use_async_scheduling
+                        and self.num_spec_tokens
+                        and self.input_batch.prev_req_id_to_index is not None
                     ):
-                        # this is a corner case when both external launcher
-                        # and DP are enabled, num_scheduled_tokens could be
-                        # 0, and has_unfinished_requests in the outer loop
-                        # returns True. before returning early here we call
-                        # dummy run to ensure coordinate_batch_across_dp
-                        # is called into to avoid out of sync issues.
-                        self._dummy_run(1, skip_gdn_state_update=True)
-                    if not has_kv_transfer_group():
-                        # Return empty ModelRunnerOutput if no work to do.
-                        return EMPTY_MODEL_RUNNER_OUTPUT
-                    return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
-                if self.cache_config.kv_sharing_fast_prefill:
-                    assert not self.num_prompt_logprobs, (
-                        "--kv-sharing-fast-prefill produces incorrect "
-                        "logprobs for prompt tokens, tokens, please disable "
-                        "it when the requests need prompt logprobs"
+                        for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
+                            if (
+                                req_id not in self.input_batch.prev_req_id_to_index
+                                and (req_state := self.requests.get(req_id)) is not None
+                                and req_state.prev_num_draft_len
+                            ):
+                                req_state.prev_num_draft_len = 0
+
+                    # Update persistent batch states.
+                    deferred_state_corrections_fn = self._update_states(
+                        scheduler_output
                     )
 
-                num_reqs = self.input_batch.num_reqs
-                req_ids = self.input_batch.req_ids
-                tokens = [scheduler_output.num_scheduled_tokens[i] for i in req_ids]
-                if (scheduler_output.total_num_scheduled_tokens <= 0
-                        or not tokens or sum(tokens) == 0):
-                    if not has_kv_transfer_group():
-                        return EMPTY_MODEL_RUNNER_OUTPUT
-                    return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
-                self._start_dump_data(scheduled_tokens = scheduler_output.num_scheduled_tokens)
-                num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
-                max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
-                (
-                    logits_indices,
-                    spec_decode_metadata,
-                    total_num_scheduled_tokens,
-                ) = self._prepare_inputs(
-                    scheduler_output,
-                    num_scheduled_tokens_np,
-                )
+                    if has_ec_transfer() and not get_ec_transfer().is_consumer:
+                        self._start_dump_data(scheduled_tokens = scheduler_output.num_scheduled_tokens)
+                        with self.maybe_get_ec_connector_output(
+                            scheduler_output,
+                            encoder_cache=self.encoder_cache,
+                        ) as ec_connector_output:
+                            self._execute_mm_encoder(scheduler_output)
+                            self._finalize_dump_data()
+                            return make_empty_encoder_model_runner_output(scheduler_output)
 
-                num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
-                cascade_attn_prefix_lens = None
-                # Disable cascade attention when using microbatching (DBO)
-                if self.cascade_attn_enabled and not self.parallel_config.enable_dbo:
-                    # Pre-compute cascade attention prefix lengths
-                    cascade_attn_prefix_lens = self._compute_cascade_attn_prefix_lens(
+                    if not num_scheduled_tokens:
+                        if (
+                            self.parallel_config.distributed_executor_backend == "external_launcher"
+                            and self.parallel_config.data_parallel_size > 1
+                        ):
+                            # this is a corner case when both external launcher
+                            # and DP are enabled, num_scheduled_tokens could be
+                            # 0, and has_unfinished_requests in the outer loop
+                            # returns True. before returning early here we call
+                            # dummy run to ensure coordinate_batch_across_dp
+                            # is called into to avoid out of sync issues.
+                            self._dummy_run(1, skip_gdn_state_update=True)
+                        if not has_kv_transfer_group():
+                            # Return empty ModelRunnerOutput if no work to do.
+                            return EMPTY_MODEL_RUNNER_OUTPUT
+                        return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+                    if self.cache_config.kv_sharing_fast_prefill:
+                        assert not self.num_prompt_logprobs, (
+                            "--kv-sharing-fast-prefill produces incorrect "
+                            "logprobs for prompt tokens, tokens, please disable "
+                            "it when the requests need prompt logprobs"
+                        )
+
+                    num_reqs = self.input_batch.num_reqs
+                    req_ids = self.input_batch.req_ids
+                    tokens = [scheduler_output.num_scheduled_tokens[i] for i in req_ids]
+                    if (scheduler_output.total_num_scheduled_tokens <= 0
+                            or not tokens or sum(tokens) == 0):
+                        if not has_kv_transfer_group():
+                            return EMPTY_MODEL_RUNNER_OUTPUT
+                        return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+                    self._start_dump_data(scheduled_tokens = scheduler_output.num_scheduled_tokens)
+                    num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
+                    max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
+                    (
+                        logits_indices,
+                        spec_decode_metadata,
+                        total_num_scheduled_tokens,
+                    ) = self._prepare_inputs(
+                        scheduler_output,
                         num_scheduled_tokens_np,
-                        self.input_batch.num_computed_tokens_cpu[:num_reqs],
-                        scheduler_output.num_common_prefix_blocks,
+                    )
+                    defer_mamba_align = (
+                        self._async_mamba_defer_enabled
+                        and self._deferred_mamba_align_in_flight
                     )
 
-                (
-                    cudagraph_mode,
-                    batch_desc,
-                    should_ubatch,
-                    num_tokens_across_dp,
-                    cudagraph_stats,
-                ) = self._determine_batch_execution_and_padding(
-                    num_tokens=num_tokens_unpadded,
-                    num_reqs=num_reqs,
-                    num_scheduled_tokens_np=num_scheduled_tokens_np,
-                    max_num_scheduled_tokens=max_num_scheduled_tokens,
-                    use_cascade_attn=cascade_attn_prefix_lens is not None,
-                    force_eager=self.model_config.enforce_eager,
-                    num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
-                )
+                    num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
+                    cascade_attn_prefix_lens = None
+                    # Disable cascade attention when using microbatching (DBO)
+                    if self.cascade_attn_enabled and not self.parallel_config.enable_dbo:
+                        # Pre-compute cascade attention prefix lengths
+                        cascade_attn_prefix_lens = self._compute_cascade_attn_prefix_lens(
+                            num_scheduled_tokens_np,
+                            self.input_batch.num_computed_tokens_cpu[:num_reqs],
+                            scheduler_output.num_common_prefix_blocks,
+                        )
 
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        "Running batch with cudagraph_mode: %s, batch_descriptor: %s, "
-                        "should_ubatch: %s, num_tokens_across_dp: %s",
+                    (
                         cudagraph_mode,
                         batch_desc,
                         should_ubatch,
                         num_tokens_across_dp,
+                        cudagraph_stats,
+                    ) = self._determine_batch_execution_and_padding(
+                        num_tokens=num_tokens_unpadded,
+                        num_reqs=num_reqs,
+                        num_scheduled_tokens_np=num_scheduled_tokens_np,
+                        max_num_scheduled_tokens=max_num_scheduled_tokens,
+                        use_cascade_attn=cascade_attn_prefix_lens is not None,
+                        force_eager=self.model_config.enforce_eager,
+                        num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
                     )
 
-                num_tokens_padded = batch_desc.num_tokens
-                num_reqs_padded = batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
-                ubatch_slices, ubatch_slices_padded = maybe_create_ubatch_slices(
-                    should_ubatch,
-                    num_scheduled_tokens_np,
-                    num_tokens_padded,
-                    num_reqs_padded,
-                    self.parallel_config.num_ubatches,
-                )
-
-                if self.dynamic_eplb:
-                    self.update_eplb_heat_collection_status(num_tokens_padded, num_tokens_across_dp)
-
-                pad_attn = cudagraph_mode == CUDAGraphMode.FULL
-
-                # postprocess_mamba runs later in _update_states_after_model_execute.
-                if self.cache_config.mamba_cache_mode == "align":
-                    # preprocess_mamba reads req_state.num_computed_tokens (CPU)
-                    # to decide copy operations, so we must apply deferred
-                    # corrections before it runs.
-                    if deferred_state_corrections_fn:
-                        deferred_state_corrections_fn()
-                        deferred_state_corrections_fn = None
-                    mamba_bufs = self._get_mamba_bufs()
-                    preprocess_bufs = mamba_bufs.preprocess
-                    mamba_utils.preprocess_mamba(
-                        scheduler_output,
-                        self.kv_cache_config,
-                        self.cache_config,
-                        self.mamba_state_idx,
-                        self.input_batch,
-                        self.requests,
-                        self.compilation_config.static_forward_context,
-                        self._get_ascend_mamba_state_copy_funcs(),
-                        preprocess_bufs,
-                    )
-                    # preprocess_mamba resets num_accepted_tokens_cpu to 1
-                    # for requests whose state was copied to a new block.
-                    # Re-sync to GPU so the mamba kernel reads from the
-                    # correct initial state slot (init_token_idx = 0).
-                    self.num_accepted_tokens.np[:num_reqs] = (
-                        self.input_batch.num_accepted_tokens_cpu[:num_reqs]
-                    )
-                    self.num_accepted_tokens.copy_to_gpu(num_reqs)
-
-                    if mamba_bufs.postprocess_align is not None:
-                        mamba_utils.stage_postprocess_inputs_to_gpu(
-                            mamba_bufs.postprocess_align,
-                            scheduler_output,
-                            self.input_batch.req_ids,
-                            num_reqs,
-                            self.requests,
-                            self.mamba_state_idx,
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(
+                            "Running batch with cudagraph_mode: %s, batch_descriptor: %s, "
+                            "should_ubatch: %s, num_tokens_across_dp: %s",
+                            cudagraph_mode,
+                            batch_desc,
+                            should_ubatch,
+                            num_tokens_across_dp,
                         )
 
-                if self.use_compress:
-                    if deferred_state_corrections_fn:
-                        deferred_state_corrections_fn()
-                        deferred_state_corrections_fn = None
-                    num_reqs = self.input_batch.num_reqs
-                    req_indices = np.repeat(
-                        self.arange_np[:num_reqs], num_scheduled_tokens_np
-                    )
-                    dsa_positions_np = self._dsa_positions_np_buf[
-                        :total_num_scheduled_tokens
-                    ]
-                    np.add(
-                        self.input_batch.num_computed_tokens_cpu[req_indices],
-                        self.query_pos.np[:total_num_scheduled_tokens],
-                        out=dsa_positions_np,
-                    )
-
-                use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
-                ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
-
-                if (
-                    cudagraph_mode == CUDAGraphMode.FULL
-                    or (enable_sp() and not self.model_config.use_mla)
-                    and self.dcp_size == 1
-                ):
-                    # Currently, Graph Mode and SP will both pad num_tokens,
-                    # Another possible condition is num_tokens_padded != num_tokens_unpadded
-                    # but this scope is way too big and the consequences are unpredictable
-                    num_reqs_padded = self._pad_query_start_loc_for_fia(
-                        self.query_start_loc,
+                    num_tokens_padded = batch_desc.num_tokens
+                    num_reqs_padded = batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
+                    ubatch_slices, ubatch_slices_padded = maybe_create_ubatch_slices(
+                        should_ubatch,
+                        num_scheduled_tokens_np,
                         num_tokens_padded,
                         num_reqs_padded,
-                        num_reqs,
-                        cudagraph_mode,
-                        batch_desc.num_reqs,
+                        self.parallel_config.num_ubatches,
                     )
 
-                (attn_metadata, spec_decode_common_attn_metadata) = self._build_attention_metadata(
-                    num_tokens=num_tokens_unpadded,
-                    num_tokens_padded=num_tokens_padded,
-                    num_reqs=num_reqs,
-                    num_reqs_padded=num_reqs_padded,
-                    max_query_len=max_num_scheduled_tokens,
-                    ubatch_slices=ubatch_slices_attn,
-                    logits_indices=logits_indices,
-                    use_spec_decode=use_spec_decode,
-                    num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
-                    num_scheduled_tokens_np=num_scheduled_tokens_np,
-                    cascade_attn_prefix_lens=cascade_attn_prefix_lens,
-                    cudagraph_runtime_mode=cudagraph_mode,
-                    batch_descriptor=batch_desc,
-                )
+                    if self.dynamic_eplb:
+                        self.update_eplb_heat_collection_status(num_tokens_padded, num_tokens_across_dp)
 
-                self._sanitize_placeholder_input_ids_for_forward(
+                    pad_attn = cudagraph_mode == CUDAGraphMode.FULL
+
+                    # postprocess_mamba runs later in _update_states_after_model_execute.
+                    mamba_bufs = None
+                    if self.cache_config.mamba_cache_mode == "align":
+                        mamba_bufs = self._get_mamba_bufs()
+                        preprocess_bufs = mamba_bufs.preprocess
+                        if defer_mamba_align:
+                            from vllm_ascend.patch.worker.patch_mamba_utils import (
+                                _reset_layerwise_copy_meta,
+                                invalidate_mamba_state_indices,
+                            )
+
+                            invalidate_mamba_state_indices(scheduler_output, self.mamba_state_idx)
+                            preprocess_bufs.offset = 0
+                            _reset_layerwise_copy_meta(preprocess_bufs)
+                        else:
+                            # preprocess_mamba reads req_state.num_computed_tokens (CPU)
+                            # to decide copy operations, so we must apply deferred
+                            # corrections before it runs.
+                            if deferred_state_corrections_fn is not None:
+                                fn, deferred_state_corrections_fn = deferred_state_corrections_fn, None
+                                fn()
+                            mamba_utils.preprocess_mamba(
+                                scheduler_output,
+                                self.kv_cache_config,
+                                self.cache_config,
+                                self.mamba_state_idx,
+                                self.input_batch,
+                                self.requests,
+                                self.compilation_config.static_forward_context,
+                                self._get_ascend_mamba_state_copy_funcs(),
+                                preprocess_bufs,
+                            )
+                            # preprocess_mamba resets num_accepted_tokens_cpu to 1
+                            # for requests whose state was copied to a new block.
+                            # Re-sync to GPU so the mamba kernel reads from the
+                            # correct initial state slot (init_token_idx = 0).
+                            self.num_accepted_tokens.np[:num_reqs] = (
+                                self.input_batch.num_accepted_tokens_cpu[:num_reqs]
+                            )
+                            self.num_accepted_tokens.copy_to_gpu(num_reqs)
+
+                            if mamba_bufs.postprocess_align is not None:
+                                mamba_utils.stage_postprocess_inputs_to_gpu(
+                                    mamba_bufs.postprocess_align,
+                                    scheduler_output,
+                                    self.input_batch.req_ids,
+                                    num_reqs,
+                                    self.requests,
+                                    self.mamba_state_idx,
+                                )
+
+                    if self.use_compress:
+                        if deferred_state_corrections_fn is not None:
+                            fn, deferred_state_corrections_fn = deferred_state_corrections_fn, None
+                            fn()
+                        num_reqs = self.input_batch.num_reqs
+                        req_indices = np.repeat(
+                            self.arange_np[:num_reqs], num_scheduled_tokens_np
+                        )
+                        dsa_positions_np = self._dsa_positions_np_buf[
+                            :total_num_scheduled_tokens
+                        ]
+                        np.add(
+                            self.input_batch.num_computed_tokens_cpu[req_indices],
+                            self.query_pos.np[:total_num_scheduled_tokens],
+                            out=dsa_positions_np,
+                        )
+
+                    use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
+                    ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
+
+                    if (
+                        cudagraph_mode == CUDAGraphMode.FULL
+                        or (enable_sp() and not self.model_config.use_mla)
+                        and self.dcp_size == 1
+                    ):
+                        # Currently, Graph Mode and SP will both pad num_tokens,
+                        # Another possible condition is num_tokens_padded != num_tokens_unpadded
+                        # but this scope is way too big and the consequences are unpredictable
+                        num_reqs_padded = self._pad_query_start_loc_for_fia(
+                            self.query_start_loc,
+                            num_tokens_padded,
+                            num_reqs_padded,
+                            num_reqs,
+                            cudagraph_mode,
+                            batch_desc.num_reqs,
+                        )
+
+                    (attn_metadata, spec_decode_common_attn_metadata) = self._build_attention_metadata(
+                        num_tokens=num_tokens_unpadded,
+                        num_tokens_padded=num_tokens_padded,
+                        num_reqs=num_reqs,
+                        num_reqs_padded=num_reqs_padded,
+                        max_query_len=max_num_scheduled_tokens,
+                        ubatch_slices=ubatch_slices_attn,
+                        logits_indices=logits_indices,
+                        use_spec_decode=use_spec_decode,
+                        num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
+                        num_scheduled_tokens_np=num_scheduled_tokens_np,
+                        cascade_attn_prefix_lens=cascade_attn_prefix_lens,
+                        cudagraph_runtime_mode=cudagraph_mode,
+                        batch_descriptor=batch_desc,
+                    )
+
+                    self._sanitize_placeholder_input_ids_for_forward(
+                        scheduler_output,
+                        num_tokens_padded,
+                    )
+
+                (
+                    input_ids,
+                    inputs_embeds,
+                    positions,
+                    intermediate_tensors,
+                    model_kwargs,
+                    ec_connector_output,
+                ) = self._preprocess(
                     scheduler_output,
                     num_tokens_padded,
+                    intermediate_tensors,
                 )
 
-            (
-                input_ids,
-                inputs_embeds,
-                positions,
-                intermediate_tensors,
-                model_kwargs,
-                ec_connector_output,
-            ) = self._preprocess(
-                scheduler_output,
-                num_tokens_padded,
-                intermediate_tensors,
+                # update global cos, sin
+                update_cos_sin(positions)
+
+            if self.kvpp.scheduler is not None:
+                self.kvpp.prepare_forward(bool(np.any(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)))
+
+            if self.dynamic_eplb:
+                self.eplb_updator.forward_before()
+
+            # Encoder-decoder models and raw-token multimodal models can only
+            # compile pure decode steps where no encoder inputs are present. The
+            # DeepSeek-V4 vision router needs raw sentinel ids during image
+            # prefill, so keep that pass eager.
+            num_encoder_reqs = len(scheduler_output.scheduled_encoder_inputs)
+            has_encoder_input = num_encoder_reqs > 0 and (
+                self.model_config.is_encoder_decoder
+                or self.model_config.requires_raw_input_tokens
             )
-
-            # update global cos, sin
-            update_cos_sin(positions)
-
-        if self.kvpp.scheduler is not None:
-            self.kvpp.prepare_forward(bool(np.any(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)))
-
-        if self.dynamic_eplb:
-            self.eplb_updator.forward_before()
-
-        # Encoder-decoder models and raw-token multimodal models can only
-        # compile pure decode steps where no encoder inputs are present. The
-        # DeepSeek-V4 vision router needs raw sentinel ids during image
-        # prefill, so keep that pass eager.
-        num_encoder_reqs = len(scheduler_output.scheduled_encoder_inputs)
-        has_encoder_input = num_encoder_reqs > 0 and (
-            self.model_config.is_encoder_decoder
-            or self.model_config.requires_raw_input_tokens
-        )
-        # Run forward pass
-        defer_kv_connector_finalize = self.speculative_config is not None and (
-            get_pp_group().is_last_rank or self.broadcast_pp_output
-        )
-        active_device_metadata_executor = self._prepare_device_metadata_for_forward(cudagraph_mode)
-        with (
-            record_function_or_nullcontext("forward"),
-            set_ascend_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens_padded,
-                num_tokens_across_dp=num_tokens_across_dp,
-                aclgraph_runtime_mode=cudagraph_mode,
-                batch_descriptor=batch_desc,
-                num_actual_tokens=scheduler_output.total_num_scheduled_tokens,
-                model_instance=self.model,
-                device_metadata_executor=active_device_metadata_executor,
-                skip_compiled=has_encoder_input,
-                has_sinks=self._has_sinks,
-                eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
-            ),
-            self.maybe_get_kv_connector_output(
-                scheduler_output,
-                **(
-                    {"defer_finalize": defer_kv_connector_finalize}
+            # Run forward pass
+            defer_kv_connector_finalize = self.speculative_config is not None and (
+                get_pp_group().is_last_rank or self.broadcast_pp_output
+            )
+            active_device_metadata_executor = self._prepare_device_metadata_for_forward(cudagraph_mode)
+            with (
+                record_function_or_nullcontext("forward"),
+                set_ascend_forward_context(
+                    attn_metadata,
+                    self.vllm_config,
+                    num_tokens=num_tokens_padded,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    aclgraph_runtime_mode=cudagraph_mode,
+                    batch_descriptor=batch_desc,
+                    num_actual_tokens=scheduler_output.total_num_scheduled_tokens,
+                    model_instance=self.model,
+                    device_metadata_executor=active_device_metadata_executor,
+                    skip_compiled=has_encoder_input,
+                    has_sinks=self._has_sinks,
+                    eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
                 ),
-            ) as kv_connector_output,
-        ):
-            # Mamba state copy must run AFTER the KV transfer load finishes,
-            # otherwise the copy would race with in-flight layerwise loads and
-            # read half-loaded state. With a layerwise-capable connector we
-            # defer the copy: prepare_mamba_state_copy stages per-layer copy
-            # metadata here, and each layer's copy is executed right after its
-            # own KV load completes (wait_for_layer_load), overlapping the copy
-            # with the remaining layers' loads. Non-layerwise connectors keep
-            # the batched copy after all loads finish (do_mamba_copy_block).
-            mamba_copy_connector = None
-            if self.cache_config.mamba_cache_mode == "align":
-                if has_kv_transfer_group():
-                    connector = get_kv_transfer_group()
-                    prepare_mamba_state_copy = getattr(
-                        connector,
-                        "prepare_mamba_state_copy",
-                        None,
-                    )
-                    if callable(prepare_mamba_state_copy) and prepare_mamba_state_copy(preprocess_bufs):
-                        mamba_copy_connector = connector
-                if mamba_copy_connector is None:
-                    mamba_utils.do_mamba_copy_block(preprocess_bufs)
-            self._restore_c8_mxfp_loaded_v_scales(scheduler_output)
-            hidden_states = self._model_forward(
-                num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
-            )
-            self._cpp_execution_time_ms = _finish_profiling_chunk_timing(
-                profiling_chunk_config,
-                execution_start_time,
-            )
-            # Verify every scheduled layer executed its deferred copy.
-            if self.cache_config.mamba_cache_mode == "align" and mamba_copy_connector is not None:
-                mamba_copy_connector.finish_mamba_state_copy()
-        if active_device_metadata_executor is not None and active_device_metadata_executor.submission_in_flight:
-            active_device_metadata_executor.release()
-        self.kvpp.complete_forward()
+                self.maybe_get_kv_connector_output(
+                    scheduler_output,
+                    **(
+                        {"defer_finalize": defer_kv_connector_finalize}
+                    ),
+                ) as kv_connector_output,
+            ):
+                # Mamba state copy must run AFTER the KV transfer load finishes,
+                # otherwise the copy would race with in-flight layerwise loads and
+                # read half-loaded state. With a layerwise-capable connector we
+                # defer the copy: prepare_mamba_state_copy stages per-layer copy
+                # metadata here, and each layer's copy is executed right after its
+                # own KV load completes (wait_for_layer_load), overlapping the copy
+                # with the remaining layers' loads. Non-layerwise connectors keep
+                # the batched copy after all loads finish (do_mamba_copy_block).
+                mamba_copy_connector = None
+                if self.cache_config.mamba_cache_mode == "align":
+                    if has_kv_transfer_group():
+                        connector = get_kv_transfer_group()
+                        prepare_mamba_state_copy = getattr(
+                            connector,
+                            "prepare_mamba_state_copy",
+                            None,
+                        )
+                        if callable(prepare_mamba_state_copy) and prepare_mamba_state_copy(preprocess_bufs):
+                            mamba_copy_connector = connector
+                    if mamba_copy_connector is None:
+                        mamba_utils.do_mamba_copy_block(preprocess_bufs)
+                self._restore_c8_mxfp_loaded_v_scales(scheduler_output)
+                hidden_states = self._model_forward(
+                    num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
+                )
+                self._cpp_execution_time_ms = _finish_profiling_chunk_timing(
+                    profiling_chunk_config,
+                    execution_start_time,
+                )
+                # Verify every scheduled layer executed its deferred copy.
+                if self.cache_config.mamba_cache_mode == "align" and mamba_copy_connector is not None:
+                    mamba_copy_connector.finish_mamba_state_copy()
+            if active_device_metadata_executor is not None and active_device_metadata_executor.submission_in_flight:
+                active_device_metadata_executor.release()
+            self.kvpp.complete_forward()
 
-        with record_function_or_nullcontext("post process"):
-            aux_hidden_states = None
-            if self.use_aux_hidden_state_outputs:
-                hidden_states, aux_hidden_states = hidden_states
-            if not self.broadcast_pp_output:
-                # Common case.
-                if not get_pp_group().is_last_rank:
-                    # Return the intermediate tensors.
-                    assert isinstance(hidden_states, IntermediateTensors)
-                    hidden_states.kv_connector_output = kv_connector_output
-                    self.kv_connector_output = kv_connector_output
-                    self._finalize_dump_data()
-                    if self.dynamic_eplb:
-                        self.eplb_updator.forward_end(self.eplb_heat_collection_status)
-                    return hidden_states
-                if self.is_pooling_model:
-                    # Return the pooling output.
-                    output = self._pool(
-                        hidden_states, num_scheduled_tokens, num_scheduled_tokens_np, kv_connector_output
-                    )
-                    output.kv_connector_output = kv_connector_output
-                    self._finalize_dump_data()
-                    return output
+            with record_function_or_nullcontext("post process"):
+                aux_hidden_states = None
+                if self.use_aux_hidden_state_outputs:
+                    hidden_states, aux_hidden_states = hidden_states
+                if not self.broadcast_pp_output:
+                    # Common case.
+                    if not get_pp_group().is_last_rank:
+                        # Return the intermediate tensors.
+                        assert isinstance(hidden_states, IntermediateTensors)
+                        hidden_states.kv_connector_output = kv_connector_output
+                        self.kv_connector_output = kv_connector_output
+                        self._finalize_dump_data()
+                        if self.dynamic_eplb:
+                            self.eplb_updator.forward_end(self.eplb_heat_collection_status)
+                        return hidden_states
+                    if self.is_pooling_model:
+                        # Return the pooling output.
+                        output = self._pool(
+                            hidden_states, num_scheduled_tokens, num_scheduled_tokens_np, kv_connector_output
+                        )
+                        output.kv_connector_output = kv_connector_output
+                        self._finalize_dump_data()
+                        return output
 
-                sample_hidden_states = hidden_states[logits_indices]
-                logits = self.model.compute_logits(sample_hidden_states)
-            else:
-                # Rare case.
-                assert not self.is_pooling_model
-
-                if not get_pp_group().is_last_rank:
-                    sample_hidden_states = hidden_states[logits_indices]
-                    get_pp_group().send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
-                    logits = None
-                else:
                     sample_hidden_states = hidden_states[logits_indices]
                     logits = self.model.compute_logits(sample_hidden_states)
+                else:
+                    # Rare case.
+                    assert not self.is_pooling_model
 
-                model_output_broadcast_data: dict[str, Any] = {}
-                if logits is not None:
-                    model_output_broadcast_data["logits"] = logits.contiguous()
-                broadcasted = get_pp_group().broadcast_tensor_dict(
-                    model_output_broadcast_data, src=len(get_pp_group().ranks) - 1
+                    if not get_pp_group().is_last_rank:
+                        sample_hidden_states = hidden_states[logits_indices]
+                        get_pp_group().send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
+                        logits = None
+                    else:
+                        sample_hidden_states = hidden_states[logits_indices]
+                        logits = self.model.compute_logits(sample_hidden_states)
+
+                    model_output_broadcast_data: dict[str, Any] = {}
+                    if logits is not None:
+                        model_output_broadcast_data["logits"] = logits.contiguous()
+                    broadcasted = get_pp_group().broadcast_tensor_dict(
+                        model_output_broadcast_data, src=len(get_pp_group().ranks) - 1
+                    )
+                    assert broadcasted is not None
+                    logits = broadcasted["logits"]
+
+            # Now the batch has been launched we can wait for corrections from the
+            # previous model forward without breaking async scheduling.
+            # Complete deferred corrections and postprocess staging BEFORE publishing
+            # execute_model_state so an exception never leaves partial state behind.
+            if deferred_state_corrections_fn is not None:
+                fn, deferred_state_corrections_fn = deferred_state_corrections_fn, None
+                fn()
+            if defer_mamba_align:
+                self.num_accepted_tokens_event.synchronize()
+                self._sync_num_accepted_tokens(num_reqs, has_prev_mapping=True)
+                self.num_accepted_tokens.np[num_reqs:].fill(1)
+                mamba_utils.stage_postprocess_inputs_to_gpu(
+                    mamba_bufs.postprocess_align,
+                    scheduler_output,
+                    self.input_batch.req_ids,
+                    num_reqs,
+                    self.requests,
+                    self.mamba_state_idx,
                 )
-                assert broadcasted is not None
-                logits = broadcasted["logits"]
+                self._deferred_mamba_align_in_flight = False
+        except Exception:
+            if deferred_state_corrections_fn is not None:
+                fn, deferred_state_corrections_fn = deferred_state_corrections_fn, None
+                try:
+                    fn()
+                except Exception:
+                    logger.exception(
+                        "Failed to run deferred state corrections during execute_model cleanup."
+                    )
+            if defer_mamba_align or (
+                self._async_mamba_defer_enabled and self._deferred_mamba_align_in_flight
+            ):
+                self._deferred_mamba_align_in_flight = False
+                try:
+                    torch.npu.current_stream().synchronize()
+                except Exception:
+                    logger.exception(
+                        "Failed to synchronize NPU stream during deferred Mamba align cleanup."
+                    )
+            raise
 
-            # Apply structured output bitmasks if present
-            self.execute_model_state = ExecuteModelState(
-                scheduler_output,
-                logits,
-                spec_decode_metadata,
-                spec_decode_common_attn_metadata,
-                hidden_states,
-                sample_hidden_states,
-                aux_hidden_states,
-                attn_metadata,
-                positions,
-                ec_connector_output,
-                cudagraph_stats,
-                batch_desc,
-            )
-            self.kv_connector_output = kv_connector_output
-
-        # Now the batch has been launched we can wait for corrections from the
-        # previous model forward without breaking async scheduling.
-        if deferred_state_corrections_fn:
-            deferred_state_corrections_fn()
+        # Apply structured output bitmasks if present
+        self.execute_model_state = ExecuteModelState(
+            scheduler_output,
+            logits,
+            spec_decode_metadata,
+            spec_decode_common_attn_metadata,
+            hidden_states,
+            sample_hidden_states,
+            aux_hidden_states,
+            attn_metadata,
+            positions,
+            ec_connector_output,
+            cudagraph_stats,
+            batch_desc,
+        )
+        self.kv_connector_output = kv_connector_output
         return None
 
     def _num_drafter_query_tokens(self) -> int:
