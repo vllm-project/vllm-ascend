@@ -86,34 +86,18 @@ class _FakeTextFile:
 
 
 class TestStandalonePoolGuard(unittest.TestCase):
-    def test_memcache_requires_zero_client_dram(self):
-        with (
-            tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as config_file,
-            patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": config_file.name}),
-        ):
-            for size in ("0GB", "0 MB", "1GB"):
-                config_file.seek(0)
-                config_file.truncate()
-                config_file.write(f"ock.mmc.local_service.dram.size = {size}\n")
-                config_file.flush()
-                if size == "1GB":
-                    with self.assertRaisesRegex(AssertionError, "standalone pool"):
-                        require_standalone_pool("memcache")
-                else:
-                    require_standalone_pool("memcache")
-
-    def test_mooncake_respects_effective_segment_size(self):
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as config_file:
-            json.dump({"global_segment_size": "1GB"}, config_file)
-            config_file.flush()
-            with patch.dict(os.environ, {"MOONCAKE_CONFIG_PATH": config_file.name}, clear=False):
-                with patch.dict(os.environ, {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "0"}):
-                    require_standalone_pool("mooncake")
+    def test_requires_explicit_true_for_memcache_and_mooncake(self):
+        for backend in ("memcache", "mooncake"):
+            for options in ({}, {"standalone": False}, {"standalone": 1}, {"standalone": "true"}):
                 with (
-                    patch.dict(os.environ, {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "1GB"}),
-                    self.assertRaisesRegex(AssertionError, "standalone pool"),
+                    self.subTest(backend=backend, options=options),
+                    self.assertRaisesRegex(AssertionError, "standalone=true"),
                 ):
-                    require_standalone_pool("mooncake")
+                    require_standalone_pool(backend, options)
+            require_standalone_pool(backend, {"standalone": True})
+
+    def test_unrelated_backends_do_not_require_standalone(self):
+        require_standalone_pool("yuanrong", {})
 
 
 # =========================================================================

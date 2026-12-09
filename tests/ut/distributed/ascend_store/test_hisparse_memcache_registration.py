@@ -44,7 +44,7 @@ def _synthetic_connector_config(monkeypatch):
     # These connector fixtures omit the deployment's MemCache config file.
     monkeypatch.setattr(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.require_standalone_pool",
-        lambda backend: None,
+        lambda backend, extra_config: None,
     )
 
 

@@ -277,6 +277,20 @@ class TestLookupKeyServer(unittest.TestCase):
         thread.join.assert_called_once_with()
 
 
+class TestAscendStoreStandaloneStartup(unittest.TestCase):
+    def test_missing_standalone_fails_before_pool_construction(self):
+        for backend in ("memcache", "mooncake"):
+            config = MagicMock()
+            config.kv_transfer_config.kv_role = "kv_both"
+            config.kv_transfer_config.kv_connector_extra_config = {"backend": backend}
+            with (
+                self.subTest(backend=backend),
+                patch.object(AscendStoreConnector.__mro__[1], "__init__", return_value=None),
+                self.assertRaisesRegex(AssertionError, "standalone=true"),
+            ):
+                AscendStoreConnector(config, KVConnectorRole.WORKER)
+
+
 class TestAscendStoreConnector(unittest.TestCase):
     def setUp(self):
         # Connector tests use synthetic configs without backend config files.

@@ -144,9 +144,10 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     }
     ```
 
-    AscendStore requires a standalone Mooncake pool. Start the separate
-    `mooncake_client` holders before vLLM; the vLLM client must contribute no
-    global segment. `MOONCAKE_GLOBAL_SEGMENT_SIZE` overrides the JSON value.
+    Set `standalone: true` in the AscendStore `kv_connector_extra_config` to
+    declare a standalone Mooncake pool. Start the separate `mooncake_client`
+    holders before vLLM. The zero global segment in this example keeps pool
+    memory in those holders; `MOONCAKE_GLOBAL_SEGMENT_SIZE` overrides the JSON value.
 
     <details markdown="1">
     <summary>mooncake.json Parameters</summary>
@@ -368,6 +369,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
                 "kv_role": "'$KV_ROLE'",
                 "kv_connector_extra_config": {
                   "backend": "mooncake",
+                  "standalone": true,
                   "lookup_rpc_port": "'$LOOKUP_RPC_PORT'"
                 }
               }
@@ -416,6 +418,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
             "kv_connector_extra_config": {
                 "lookup_rpc_port": "'$LOOKUP_RPC_PORT'",
                 "backend": "mooncake",
+                "standalone": true,
                 "save_decode_cache": true,
                 "prefill_pp_size": 2,
                 "prefill_pp_layer_partition": "30,31"
@@ -484,6 +487,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
       "kv_role": "kv_both",
       "kv_connector_extra_config": {
         "backend": "mooncake",
+        "standalone": true,
         "lookup_rpc_port": "0"
         }
     }'
@@ -671,9 +675,10 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
-AscendStore requires a standalone MemCache pool. Start the separate MemCache
-processes before vLLM and set `ock.mmc.local_service.dram.size = 0GB` in the
-vLLM client's `MMC_LOCAL_CONFIG_PATH`. See [Memcache and vLLM Separated
+Set `standalone: true` in the AscendStore `kv_connector_extra_config` to
+declare a standalone MemCache pool. Start the separate MemCache processes
+before vLLM. The zero DRAM size in this example keeps pool memory in those
+processes. See [Memcache and vLLM Separated
 Deployment](#Memcache-and-vLLM-Separated-Deployment).
 
 With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
@@ -958,6 +963,7 @@ Expected output: MetaService starts successfully with no errors.
             "kv_role": "'$KV_ROLE'",
             "kv_connector_extra_config": {
               "backend": "memcache",
+              "standalone": true,
               "lookup_rpc_port": "'$LOOKUP_RPC_PORT'",
               "use_layerwise": false
             }
@@ -1052,6 +1058,7 @@ Expected output: MetaService starts successfully with no errors.
       "kv_role": "kv_both",
       "kv_connector_extra_config": {
         "backend": "memcache",
+        "standalone": true,
         "lookup_rpc_port": "0",
         "use_layerwise": false
       }
@@ -1675,6 +1682,7 @@ QoS can be configured through `kv_connector_extra_config`, which is injected int
         "qos_priority": 1,
         "lookup_rpc_port": "1",
         "backend": "mooncake",
+        "standalone": true,
         "use_layerwise": false
     }
 }
@@ -1683,6 +1691,7 @@ QoS can be configured through `kv_connector_extra_config`, which is injected int
 | Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
+| `standalone` | bool | Unset | Yes for MemCache and Mooncake | `true` | Declares an externally managed KV pool. AscendStore rejects missing or non-boolean true values for these backends. Start pool holders separately before vLLM. |
 
 Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). Configuring `qos_priority` creates `ASCEND_GLOBAL_RESOURCE_CONFIG` if it is absent. For Memcache, an explicit `qos_priority` sets `MF_DEVICE_UB_QOS`.
 

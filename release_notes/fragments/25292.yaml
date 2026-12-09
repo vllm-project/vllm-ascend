@@ -1,4 +1,4 @@
 pr: 25292
 entries:
   - category: breaking
-    text: AscendStore KV pooling with MemCache or Mooncake now requires a standalone pool. Set the vLLM MemCache client dram.size to 0GB or the Mooncake global_segment_size to 0, and start separate pool holders before vLLM.
+    text: AscendStore KV pooling with MemCache or Mooncake now requires kv_connector_extra_config.standalone=true. Set this flag and start the external pool processes before vLLM.

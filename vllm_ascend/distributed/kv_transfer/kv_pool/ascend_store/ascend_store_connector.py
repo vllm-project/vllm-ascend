@@ -191,6 +191,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("consumer_is_to_put has been replaced by save_decode_cache")
         if "consumer_is_to_load" in extra_config:
             raise ValueError("consumer_is_to_load has been replaced by enable_lookup")
+        self.backend_name = extra_config.get("backend", "mooncake").lower()
+        require_standalone_pool(self.backend_name, extra_config)
         self.shared_pool_enabled = "store_tp_size" in extra_config
         if self.shared_pool_enabled:
             # Import only for the opt-in format; legacy paths do not acquire a
@@ -206,8 +208,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
-        self.backend_name = extra_config.get("backend", "mooncake").lower()
-        require_standalone_pool(self.backend_name)
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
             if self.use_layerwise or self.kv_role != "kv_both":
