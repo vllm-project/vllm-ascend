@@ -189,13 +189,35 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
-    def _expands_only_video_token(self, hf_processor) -> bool:
-        # Qwen3.5 keeps the full vision wrapper in the prompt. Replace the
-        # complete placeholder for EVS because get_video_repl emits frame
-        # wrappers. Preserve upstream behavior for the normal video path.
-        if self.info.ctx.get_mm_config().get_video_pruning_spec() is not None:
-            return False
-        return super()._expands_only_video_token(hf_processor)
+    def _get_prompt_updates(
+        self,
+        mm_items,
+        hf_processor_mm_kwargs,
+        out_mm_kwargs,
+    ):
+        # Upstream vLLM changed _expands_only_video_token from a method to a
+        # class attribute (Version(transformers.__version__).release < (5, 25)).
+        # Our method override is now shadowed by the class attribute. Override
+        # _get_prompt_updates to ensure the full vision wrapper is used as the
+        # video target when EVS/VidCom2 is enabled, because get_video_repl
+        # emits frame wrappers that need the complete placeholder.
+        pruning_spec = self.info.ctx.get_mm_config().get_video_pruning_spec()
+        use_wrapper = pruning_spec is not None
+
+        # Temporarily patch the class attribute so the upstream logic uses the
+        # wrapper target when EVS is enabled.
+        orig_attr = getattr(type(self), "_expands_only_video_token", None)
+        try:
+            if use_wrapper:
+                # Force wrapper target: _expands_only_video_token=False
+                type(self)._expands_only_video_token = False
+            return super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs)
+        finally:
+            if use_wrapper:
+                if orig_attr is not None:
+                    type(self)._expands_only_video_token = orig_attr
+                else:
+                    delattr(type(self), "_expands_only_video_token")
 
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         config = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
