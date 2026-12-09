@@ -353,6 +353,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
 
         rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
         rope = get_cos_and_sin_dsa(context_positions, layer_names=rope_layers)
+        if all_kv.shape[0] in (128, 256) and all_kv.shape[1:] == (3, 512):
+            from vllm_ascend.ops.triton.dspark_context_kv import try_store_context_kv
+
+            if try_store_context_kv(all_kv, self.layers.values(), rope, context_slot_mapping):
+                return
         for layer_idx, (layer, kv) in enumerate(zip(self.layers.values(), all_kv.unbind(1), strict=True)):
             layer_context_slot_mapping = context_slot_mapping[layer_idx]
             if layer_context_slot_mapping is None:

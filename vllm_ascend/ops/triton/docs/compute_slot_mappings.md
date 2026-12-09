@@ -90,3 +90,19 @@ caller's preallocated `out` buffer and its padded tail.
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_slot_mapping.py
 ```
+
+### V4.1 packed metadata
+
+During V2 worker initialization, compatible A5 SWA, long-KV, and index groups bind the
+existing builder-owned coordinate `int32[T,2]` and flat-slot `int64[T]` buffers to the
+block-table producer. The group-indexed descriptor supplies both addresses, page shift,
+and compression ratio. Graph replay keeps the original addresses. Each program first
+computes the ordinary slot, then writes both packed representations for that same group;
+C2 requires odd logical position and odd raw slot. Graph padding, dummy requests, disabled
+groups, and DCP tokens owned by other ranks write -1. Writes stop at the visible padded
+token count. The raw slot output and public cache contracts are unchanged.
+
+`WRITE_PACKED` specializes once for the producer variant. Descriptor values and
+`packed_rows` are runtime arguments. The normal builder still handles PCP, microbatches,
+other speculators, unsupported group geometry, a different input carrier, or a skipped C2
+ring update. DSpark renews its own descriptors when it overwrites the draft query mapping.

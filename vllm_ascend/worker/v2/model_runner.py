@@ -147,13 +147,16 @@ if not vllm_version_is("0.34.0"):
     from vllm.distributed.pp_transport import NcclBroadcast
 
     from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
+from vllm_ascend.worker.v2.block_table import AscendBlockTables
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
+from vllm_ascend.worker.v2.packed_slots import PackedSlotPlan
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -622,6 +625,19 @@ class NPUModelRunner(GPUModelRunner):
                 max_metadata_reqs,
                 [table.gpu.shape[1] for table in self.block_tables.block_tables],
             )
+            if (
+                self.pcp_manager is None
+                and getattr(self, "ubatch_runner", None) is None
+                and isinstance(self.block_tables, AscendBlockTables)
+                and (self.speculator is None or isinstance(self.speculator, AscendDSparkSpeculator))
+            ):
+                raw_slots = self.block_tables.slot_mappings
+                self.block_tables.packed_slots = PackedSlotPlan.bind(self.attn_groups, raw_slots)
+                if self.speculator is not None:
+                    draft_slots = PackedSlotPlan.bind(self.speculator.attn_groups, raw_slots, draft=True)
+                    self.block_tables.draft_packed_slots = draft_slots
+                    self.speculator.input_buffers.v41_draft_packed_slots = draft_slots
+                    self.speculator.input_buffers.v41_target_packed_slots = self.block_tables.packed_slots
             self._target_uses_flashmla = self._has_target_flashmla_attention()
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
