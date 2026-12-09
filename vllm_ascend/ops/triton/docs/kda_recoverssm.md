@@ -91,7 +91,7 @@ An optional argument's default is part of its description.
 | `layers` | Input | Nonempty sequence of layer objects exposing the fields below | Python sequence | N/A |
 | `spec_query_len` | Attribute | `Q`, shared by the local layers | Python int | Positive scalar |
 | `max_num_reqs` | Attribute | Capacity of the reusable commit-plan arrays | Python int | Positive scalar |
-| Returned context | Output | Retains references to layer-owned pages, stacks gate parameters and allocates address/stride tables and plan arrays | Context object | N/A |
+| Returned context | Output | Retains references to layer-owned pages and record buffers and allocates address/stride tables and plan arrays | Context object | N/A |
 
 Required layer fields:
 
@@ -99,11 +99,11 @@ Required layer fields:
 | --- | --- | --- | --- | --- |
 | `kv_cache[0]` | Input/Output | Convolution state; normalized view `[P, C, Q + W - 1]` | BF16 in validated callers | Paged ND; channel-first or token-first physical layout |
 | `kv_cache[1]` | Input/Output | Recurrent checkpoint `[P, H, V, K]` | FP32 / BF16 | Paged ND |
-| `recoverssm_records` | Input | Correction, key/gate, and decay/normalized-key record buffers with `R >= max_num_reqs` | FP32, BF16 and activation dtype | Request-indexed ND |
-| `A_log` | Input | Decay parameter with `H` elements, stacked as `[L, H]` internally | FP32 in validated callers | ND |
-| `dt_bias` | Input | Gate bias with `H * K` elements, stacked as `[L, H, K]` internally | FP32 in validated callers | ND |
-| `gate_lower_bound` | Attribute | Shared `lower_bound` across layers | Python float / `None` | Scalar / N/A |
-| `local_num_heads`, `head_dim` | Attribute | `H` and `K`, used to view gate parameters | Python int | Positive scalars |
+| `recoverssm_records` | Input | Correction, key/gate, and decay/normalized-key record buffers with `R >= max_num_reqs`; the decay and normalized-key buffers must be contiguous BF16 `[R, H, Q, K]` | FP32, BF16 and activation dtype | Request-indexed ND |
+
+`create` reads only `kv_cache` and `recoverssm_records`. `A_log`, `dt_bias` and
+`gate_lower_bound` remain inputs to `kda_recoverssm_verify` and are not required
+on the layer objects passed to `create`.
 
 Each context uses two cache tensors plus request-indexed `recoverssm_records`.
 
@@ -167,7 +167,14 @@ for single-layer calls; it does not introduce a layer-count constexpr.
   bytes per layer. The model commit context always carries a complete decay
   address table. Verify writes only the key half of the key/gate record: the
   gate half retains its prior contents, and its allocation and strides are
-  preserved.
+  preserved. No Ascend kernel reads either half of that record: commit
+  consumes the normalized-key and decay records instead. The field stays
+  because `key_gate` is a required field of the upstream vLLM
+  `KDARecoverSSMRecords` contract, which vLLM's own RecoverSSM paths read, and
+  `AscendKDARecords.allocate` reuses that allocation (`2 * K` per token). On
+  this path the buffer costs
+  `4 * capacity * H * Q * K` bytes per layer, and verify still writes the key
+  half, `2 * B * H * Q * K` bytes per layer per step.
   Input/output buffers must not alias these write regions unexpectedly.
 - `block_table`, `num_computed_tokens` and `mamba_block_size` must either all be
   absent or all be supplied. Low-level align can additionally write a boundary
