@@ -420,6 +420,238 @@ def test_gate_accepts_distinct_rotation_blocks():
     assert torch.equal(result[1], hidden[1])
 
 
+def _dense_block_diag_engram_gate_ref(
+    hidden: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    channel_weight: torch.Tensor,
+    dense_rotation: torch.Tensor,
+    token_mask: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    dim = hidden.shape[-1]
+    original = hidden.float() @ dense_rotation.float().T
+    key_f = key.float()
+    rstd = torch.rsqrt(original.square().mean(-1) + eps) * torch.rsqrt(key_f.square().mean(-1) + eps)
+    dot = (original * channel_weight.float() * key_f).sum(-1) * rstd * dim**-0.5
+    magnitude = dot.abs().clamp_min(1e-6).sqrt()
+    gate = torch.sigmoid(torch.where(torch.signbit(dot), -magnitude, magnitude))
+    gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
+    return (hidden.float() + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(hidden.dtype)
+
+
+class _FakeNpuTensor(torch.Tensor):
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+    @property
+    def device(self):
+        return SimpleNamespace(type="npu")
+
+
+def _make_ascend_engram(dim: int, hc_mult: int, kv_tensor: torch.Tensor):
+    from vllm_ascend.models.deepseek_v41.engram.layer import AscendEngram
+
+    layer = object.__new__(AscendEngram)
+    torch.nn.Module.__init__(layer)
+    layer.dim = dim
+    layer.hc_mult = hc_mult
+    layer.eps = 1e-6
+    layer.wkv = lambda _rows: kv_tensor
+    layer.q_weight = torch.nn.Parameter(torch.linspace(0.5, 1.5, hc_mult * dim).reshape(hc_mult, dim).bfloat16())
+    layer.k_weight = torch.nn.Parameter(torch.linspace(0.75, 1.25, hc_mult * dim).reshape(hc_mult, dim).bfloat16())
+    return layer
+
+
+def test_loader_3d_rotation_routes_through_a3_fallback_and_matches_dense_matmul(tmp_path, monkeypatch):
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.deepseek_v41.engram import layer as layer_mod
+
+    torch.manual_seed(0)
+    dim, hc_mult, tokens = 64, 3, 4
+    first = torch.linalg.qr(torch.randn(32, 32)).Q
+    second = torch.linalg.qr(torch.randn(32, 32)).Q
+    assert not torch.equal(first, second)
+    dense_rotation = torch.block_diag(first, second)
+    rotation_path = tmp_path / "quarot.safetensors"
+    save_file({"global_rotation": dense_rotation}, rotation_path)
+
+    rotation = load_engram_rotation_block(str(tmp_path), dim, rotation_path)
+    assert rotation.shape == (2, 32, 32)
+
+    hidden = torch.randn(tokens, hc_mult, dim, dtype=torch.bfloat16)
+    kv = torch.randn(tokens, (hc_mult + 1) * dim, dtype=torch.bfloat16)
+    mask = torch.tensor([True, False, True, True])
+    layer = _make_ascend_engram(dim, hc_mult, kv)
+
+    fused_mock = Mock(side_effect=AssertionError("3D rotation must not dispatch to fused_engram_gate_a3"))
+    monkeypatch.setattr(layer_mod, "fused_engram_gate_a3", fused_mock)
+    monkeypatch.setattr(
+        layer_mod,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda cap: cap == HardwareCapability.ENGRAM_ROTATED_GATE),
+    )
+
+    out = layer.forward(_FakeNpuTensor(hidden), torch.zeros(tokens, 1), mask, rotation)
+    fused_mock.assert_not_called()
+
+    key, value = kv.split([hc_mult * dim, dim], -1)
+    expected = _dense_block_diag_engram_gate_ref(
+        hidden,
+        key.view(tokens, hc_mult, dim),
+        value,
+        layer.q_weight.float() * layer.k_weight.float(),
+        dense_rotation,
+        mask,
+        layer.eps,
+    )
+    torch.testing.assert_close(out.as_subclass(torch.Tensor), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("block_size,num_blocks", [(16, 4), (64, 2)])
+def test_engram_gate_3d_dynamic_block_width_matches_dense_matmul(block_size, num_blocks):
+    torch.manual_seed(block_size)
+    dim, hc_mult, tokens = num_blocks * block_size, 2, 3
+    blocks = torch.stack([torch.linalg.qr(torch.randn(block_size, block_size)).Q for _ in range(num_blocks)])
+    dense_rotation = torch.block_diag(*list(blocks))
+    hidden = torch.randn(tokens, hc_mult, dim, dtype=torch.bfloat16)
+    key = torch.randn(tokens, hc_mult, dim, dtype=torch.bfloat16)
+    value = torch.randn(tokens, dim, dtype=torch.bfloat16)
+    channel_weight = torch.randn(hc_mult, dim)
+    mask = torch.tensor([True, False, True])
+
+    out = engram_gate(hidden, key, value, channel_weight, blocks, mask, 1e-6)
+    expected = _dense_block_diag_engram_gate_ref(hidden, key, value, channel_weight, dense_rotation, mask, 1e-6)
+    torch.testing.assert_close(out.as_subclass(torch.Tensor), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("non_contig_target", ["hidden", "kv"])
+def test_a3_dispatch_routes_non_contiguous_inputs_to_reference_fallback(monkeypatch, non_contig_target):
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.deepseek_v41.engram import layer as layer_mod
+
+    torch.manual_seed(7)
+    dim, hc_mult, tokens = 64, 2, 3
+    rot_2d = torch.linalg.qr(torch.randn(32, 32)).Q
+    hidden_contig = torch.randn(tokens, hc_mult, dim, dtype=torch.bfloat16)
+    kv_contig = torch.randn(tokens, (hc_mult + 1) * dim, dtype=torch.bfloat16)
+    mask = torch.tensor([True, True, False])
+
+    if non_contig_target == "hidden":
+        hidden_in = torch.stack((hidden_contig, torch.zeros_like(hidden_contig)), dim=-1)[..., 0]
+        assert hidden_in.stride(-1) != 1
+        kv_in = kv_contig
+    else:
+        hidden_in = hidden_contig
+        kv_in = torch.stack((kv_contig, torch.zeros_like(kv_contig)), dim=-1)[..., 0]
+        assert kv_in.stride(-1) != 1
+
+    layer = _make_ascend_engram(dim, hc_mult, kv_in)
+    fused_mock = Mock(side_effect=AssertionError("non-contiguous input must not dispatch to fused_engram_gate_a3"))
+    monkeypatch.setattr(layer_mod, "fused_engram_gate_a3", fused_mock)
+    monkeypatch.setattr(
+        layer_mod,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda cap: cap == HardwareCapability.ENGRAM_ROTATED_GATE),
+    )
+
+    out = layer.forward(_FakeNpuTensor(hidden_in), torch.zeros(tokens, 1), mask, rot_2d)
+    fused_mock.assert_not_called()
+
+    key, value = kv_contig.split([hc_mult * dim, dim], -1)
+    expected = engram_gate(
+        hidden_contig,
+        key.view(tokens, hc_mult, dim),
+        value,
+        layer.q_weight.float() * layer.k_weight.float(),
+        rot_2d,
+        mask,
+        layer.eps,
+    )
+    torch.testing.assert_close(out.as_subclass(torch.Tensor), expected, rtol=0, atol=0)
+
+
+def test_a3_dispatch_keeps_contiguous_2d_rotation_on_fused_kernel(monkeypatch):
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.deepseek_v41.engram import layer as layer_mod
+
+    dim, hc_mult, tokens = 64, 2, 3
+    rot_2d = torch.eye(32)
+    hidden = torch.randn(tokens, hc_mult, dim, dtype=torch.bfloat16)
+    kv = torch.randn(tokens, (hc_mult + 1) * dim, dtype=torch.bfloat16)
+    mask = torch.tensor([True, True, False])
+    layer = _make_ascend_engram(dim, hc_mult, kv)
+    sentinel = torch.zeros_like(hidden)
+    fused_mock = Mock(return_value=sentinel)
+    monkeypatch.setattr(layer_mod, "fused_engram_gate_a3", fused_mock)
+    monkeypatch.setattr(
+        layer_mod,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda cap: cap == HardwareCapability.ENGRAM_ROTATED_GATE),
+    )
+
+    out = layer.forward(_FakeNpuTensor(hidden), torch.zeros(tokens, 1), mask, rot_2d)
+    assert out is sentinel
+    fused_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "bad_shape",
+    [
+        (16, 32),  # non-square 2D
+        (0, 0),  # zero-width 2D
+        (48, 48),  # non-divisible 2D for dim=64
+        (2, 16, 32),  # non-square 3D
+        (3, 32, 32),  # num_blocks * block_size != dim
+        (2, 0, 0),  # zero-width 3D
+        (32,),  # 1D
+        (1, 2, 32, 32),  # 4D
+    ],
+)
+def test_engram_gate_and_a3_forward_reject_illegal_rotation_shapes(monkeypatch, bad_shape):
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.deepseek_v41.engram import layer as layer_mod
+
+    dim, hc_mult, tokens = 64, 2, 2
+    hidden = torch.randn(tokens, hc_mult, dim, dtype=torch.bfloat16)
+    kv = torch.randn(tokens, (hc_mult + 1) * dim, dtype=torch.bfloat16)
+    mask = torch.tensor([True, True])
+    bad_rot = torch.zeros(bad_shape)
+    layer = _make_ascend_engram(dim, hc_mult, kv)
+
+    fused_mock = Mock(side_effect=AssertionError("illegal rotation must not dispatch to fused_engram_gate_a3"))
+    monkeypatch.setattr(layer_mod, "fused_engram_gate_a3", fused_mock)
+    monkeypatch.setattr(
+        layer_mod,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda cap: cap == HardwareCapability.ENGRAM_ROTATED_GATE),
+    )
+
+    with pytest.raises(ValueError, match="rotation_block"):
+        layer.forward(_FakeNpuTensor(hidden), torch.zeros(tokens, 1), mask, bad_rot)
+    fused_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_engram_gate_handles_noncontiguous_fp32_hidden(ndim):
+    torch.manual_seed(17 + ndim)
+    tokens, hc_mult, dim, block_size = 3, 2, 64, 32
+    hidden_backing = torch.randn(tokens, hc_mult, dim * 2, dtype=torch.float32)
+    hidden_noncontig = hidden_backing[..., ::2]
+    assert not hidden_noncontig.is_contiguous()
+    assert hidden_noncontig.dtype == torch.float32
+    key = torch.randn(tokens, hc_mult, dim, dtype=torch.float32)
+    value = torch.randn(tokens, dim, dtype=torch.float32)
+    channel_weight = torch.randn(dim, dtype=torch.float32)
+    mask = torch.tensor([True, True, False])
+    rot = torch.randn(block_size, block_size) if ndim == 2 else torch.randn(dim // block_size, block_size, block_size)
+
+    actual = engram_gate(hidden_noncontig, key, value, channel_weight, rot, mask, 1e-6)
+    expected = engram_gate(hidden_noncontig.contiguous(), key, value, channel_weight, rot, mask, 1e-6)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_loader_applies_mxfp8_checkpoint_scales(tmp_path):
     key = "layers.1.engram.embed.weight"
     scale_key = "layers.1.engram.embed.scale"

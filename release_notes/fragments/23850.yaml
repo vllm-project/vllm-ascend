@@ -1,0 +1,6 @@
+pr: 23850
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an Ascend A3 Engram forward-pass crash when a checkpoint uses
+      different 32x32 diagonal rotation blocks.
