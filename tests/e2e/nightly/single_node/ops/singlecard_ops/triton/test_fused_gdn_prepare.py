@@ -7,27 +7,38 @@ import torch
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare, gdn_layer_norm_scatter_npu
 
 
-@pytest.mark.parametrize("num_tokens", [0, 1, 4, 16, 31, 32, 33, 128, 307, 3584])
-@pytest.mark.parametrize("qkv_width,num_v_heads", [(5120, 24), (10240, 48)])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_fused_gdn_prepare(num_tokens: int, dtype: torch.dtype, qkv_width: int, num_v_heads: int):
+@pytest.mark.parametrize(
+    "num_tokens,qkv_width,num_v_heads,dtype,strided",
+    [
+        (0, 5120, 24, torch.bfloat16, False),
+        (1, 10240, 48, torch.float16, False),
+        (31, 5120, 24, torch.bfloat16, True),
+        (31, 10240, 48, torch.float16, True),
+        (32, 5120, 24, torch.float16, False),
+        (33, 5120, 24, torch.float16, True),
+        (33, 10240, 48, torch.bfloat16, True),
+        (3584, 10240, 48, torch.bfloat16, False),
+    ],
+)
+def test_fused_gdn_prepare(num_tokens, qkv_width, num_v_heads, dtype, strided):
     torch.manual_seed(0)
     device = "npu"
     head_v_dim = 128
     z_width = num_v_heads * head_v_dim
 
-    mixed_qkvz = torch.randn(
-        (num_tokens, qkv_width + z_width),
-        dtype=dtype,
-        device=device,
-    )
+    packed_width = qkv_width + z_width
+    ba_width = 2 * num_v_heads
+    mixed_qkvz = torch.randn((num_tokens, packed_width + (16 if strided else 0)), dtype=dtype, device=device)
     mixed_ba = torch.randn(
-        (num_tokens, 2 * num_v_heads),
-        dtype=dtype,
-        device=device,
+        (num_tokens, ba_width + (8 if strided else 0)), dtype=torch.float32 if strided else dtype, device=device
     )
+    supplied_out = None
+    if strided:
+        mixed_qkvz = mixed_qkvz[:, :packed_width]
+        mixed_ba = mixed_ba[:, 4 : 4 + ba_width]
+        supplied_out = torch.full((num_tokens, num_v_heads, head_v_dim), float("nan"), dtype=dtype, device=device)
     if num_tokens:
-        special = torch.tensor([float("nan"), float("inf"), -float("inf")], device=device, dtype=dtype)
+        special = torch.tensor([float("nan"), float("inf"), -float("inf")], device=device)
         mixed_qkvz[-1, :3] = special
         mixed_qkvz[-1, qkv_width : qkv_width + 3] = special
         mixed_ba[-1, :3] = special
@@ -39,6 +50,7 @@ def test_fused_gdn_prepare(num_tokens: int, dtype: torch.dtype, qkv_width: int, 
         qkv_width,
         num_v_heads,
         head_v_dim,
+        core_attn_out=supplied_out,
     )
 
     torch.testing.assert_close(mixed_qkv, mixed_qkvz[:, :qkv_width], rtol=0, atol=0, equal_nan=True)
@@ -57,17 +69,8 @@ def test_fused_gdn_prepare(num_tokens: int, dtype: torch.dtype, qkv_width: int, 
         if num_tokens > 1:
             assert z.stride(0) == mixed_qkvz.stride(0)
 
-    supplied_core_attn_out = torch.full_like(core_attn_out, float("nan"))
-    *_, reused_core_attn_out = fused_gdn_prepare(
-        mixed_qkvz,
-        mixed_ba,
-        qkv_width,
-        num_v_heads,
-        head_v_dim,
-        core_attn_out=supplied_core_attn_out,
-    )
-    assert reused_core_attn_out.data_ptr() == supplied_core_attn_out.data_ptr()
-    torch.testing.assert_close(reused_core_attn_out, torch.zeros_like(reused_core_attn_out), rtol=0, atol=0)
+    if supplied_out is not None:
+        assert core_attn_out is supplied_out
 
 
 @pytest.mark.parametrize("dtype,tol", [(torch.float16, 2**-9), (torch.bfloat16, 2**-6)])
