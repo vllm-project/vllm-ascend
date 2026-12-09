@@ -32,32 +32,30 @@ To preview the documentation site locally, follow the [documentation build instr
 
 ## Run CI locally
 
-CI installs vLLM at the commit that the branch is verified against. Do the same when you need the same lint and mypy results as CI, for example after changing Python code:
+CI installs vLLM at the commit that the branch is verified against. Do the same when you need the same lint and mypy results as CI, for example after changing Python code. Run the commands from the root of your vLLM Ascend checkout. They put vLLM next to it, in a sibling directory:
 
 ```bash
-# Create a working directory that holds both repositories.
-mkdir -p ~/vllm-project && cd ~/vllm-project
+# Read the verified vLLM commit.
+VLLM_COMMIT=$(tr -d '[:space:]' < .github/vllm-main-verified.commit)
 
-# Install vLLM at the verified commit, without its CUDA kernels.
-VLLM_COMMIT=$(tr -d '[:space:]' < vllm-ascend/.github/vllm-main-verified.commit)
-git init vllm
-git -C vllm fetch --depth 1 https://github.com/vllm-project/vllm.git "$VLLM_COMMIT"
-git -C vllm checkout --detach FETCH_HEAD
-cd vllm
-VLLM_TARGET_DEVICE="empty" python3 -m pip install .
+# Fetch that commit into a sibling directory and check it out.
+mkdir -p ../vllm
+git -C ../vllm init
+git -C ../vllm fetch --depth 1 https://github.com/vllm-project/vllm.git "$VLLM_COMMIT"
+git -C ../vllm checkout --detach FETCH_HEAD
+
+# Install vLLM without its CUDA kernels.
+VLLM_TARGET_DEVICE="empty" python3 -m pip install ../vllm
 
 # Install the development requirements of vLLM Ascend.
-cd ../vllm-ascend
 python3 -m pip install -r requirements-dev.txt
 ```
 
-On a non-Linux system, install the packages line by line instead, because some requirements in `requirements-dev.txt` are Linux only:
+On a non-Linux system, install the development requirements line by line instead, because some of them are Linux only:
 
 ```bash
 cat requirements-dev.txt | grep -Ev '^#|^--|^$|^-r' | while read PACKAGE; do python3 -m pip install "$PACKAGE"; done
 ```
-
-The commands above assume the repositories are in `~/vllm-project/`. If yours are elsewhere, start from that directory and read the commit file from your vLLM Ascend checkout.
 
 Then run the checks:
 

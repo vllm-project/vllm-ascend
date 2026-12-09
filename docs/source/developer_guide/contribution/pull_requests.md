@@ -111,7 +111,7 @@ A pull request is reviewed by maintainers and by bots. The bots tell you what to
 
 CI runs when the pull request is opened. Pushing a new commit does not start it again, so that intermediate commits do not occupy the NPU runners. Comment on the pull request to run it:
 
-- `/run` runs the full gate on the latest commit. Do this after each push.
+- `/run` runs the PR gate on the latest commit, with the test scope that the labels of the pull request select. Do this after each push.
 - `/rerun` reruns only the failed jobs, for example after a flaky failure.
 - `/e2e <test path>` runs only the named E2E tests while you are iterating on one of them. See [Run E2E tests on a PR](./e2e_ci_test.md).
 
@@ -134,7 +134,7 @@ A pull request that changes source code cannot merge until a labeled run has pas
 
 - Resolve merge conflicts when the bot adds the `merge-conflicts` label.
 - If you rename or delete a file, update [`.github/CODEOWNERS`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/CODEOWNERS) in the same pull request. An entry that points to a removed path fails the gate for every pull request.
-- If a reviewer requests changes, push the fixes and reply to the comment. The owner does not need to approve again after every push, because approvals survive pushes.
+- If a reviewer requests changes, push the fixes and reply. That review blocks the merge until the same owner reviews again. An approval, on the other hand, survives pushes, so an owner does not approve again after every commit.
 
 ## CODEOWNERS approval gate
 
@@ -142,7 +142,8 @@ Alongside the DCO and the CI gate, every changed file must be approved by at lea
 
 - Any owner listed in `.github/CODEOWNERS` counts as an approver, regardless of their repository role. Owners without org membership are intentional.
 - The pull request author never counts as an approver, even when listed as an owner.
-- A pending "changes requested" review from any owner of a changed file blocks the merge even if another owner has approved. Address the feedback, then ask the owner to re-review. They can approve, or withdraw their objection by requesting changes again. Dismissing a review does not revoke a previous approval.
+- A pending "changes requested" review from any owner of a changed file blocks the merge even if another owner has approved. Address the feedback, then ask that owner to review again and approve.
+- An approval stays in place until its owner withdraws it. To withdraw an approval, the owner submits a new review that requests changes. Dismissing the review does not revoke it.
 - Approvals survive pushes. The repository dismisses reviews on every push, but the gate ignores dismissals, so owners do not need to approve again after each commit. An owner's latest approve or request-changes review is what counts.
 - Files whose only owner is the pull request author do not need an additional approval, because a sole owner cannot approve their own change. The failure comment lists such files, so the module can gain a co-owner over time.
 - Owners are cumulative down the directory tree. When a parent directory and a child directory have separate owners, for example `/vllm_ascend/model_loader` and `/vllm_ascend/model_loader/rfork/`, a change in the child needs one approval from either owner, and a "changes requested" from either owner blocks it. A more specific rule adds owners for the subtree. It does not transfer ownership away from the parent owner.
