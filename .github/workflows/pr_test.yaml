@@ -74,6 +74,14 @@ permissions:
   pull-requests: read
 
 jobs:
+  lint-image:
+    # Main and development branches use lint-main without allocating a resolver runner.
+    if: >-
+      startsWith(github.base_ref, 'releases/') && github.event.pull_request.state == 'open' &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
+    uses: ./.github/workflows/_resolve_lint_image.yaml
+
   check-revert-waiver:
     if: >-
       (github.event.action != 'labeled' ||
@@ -118,18 +126,20 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    needs: check-revert-waiver
+    needs: [check-revert-waiver, lint-image]
     # Every test entry point requires this job to succeed. Unrelated labels
     # skip CI; an ineligible or failed waiver falls back to regular CI.
     if: >-
       ${{ !cancelled() && github.event.pull_request.state == 'open' &&
           (github.event.action != 'labeled' ||
            contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+          (!startsWith(github.base_ref, 'releases/') ||
+           (needs.lint-image.result == 'success' && needs.lint-image.outputs.image != '')) &&
           (needs.check-revert-waiver.result != 'success' ||
            needs.check-revert-waiver.outputs.verified_label_event == '') }}
     runs-on: linux-amd64-cpu-8-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ needs.lint-image.outputs.image || 'quay.io/atlas-ci/vllm-ascend-ci:lint-main' }}
     outputs:
       # Primary vLLM ref for this branch: main / *-dev use the verified vLLM
       # main commit, releases/v* use the pinned release tag.
@@ -489,6 +499,8 @@ jobs:
       contents: read
       pull-requests: read
     runs-on: linux-amd64-cpu-4-hk
+    container:
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       coverage_paths: ${{ steps.export-paths.outputs.coverage_paths }}
     env:
@@ -553,13 +565,6 @@ jobs:
       - name: Recommend tests for current PR
         run: |
           set -euo pipefail
-          if ! python3 -c "import regex" >/dev/null 2>&1; then
-            echo "regex not found for $(python3 -V); bootstrapping pip and installing regex"
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-            python3 get-pip.py --break-system-packages
-            python3 -m pip install --break-system-packages regex
-          fi
-          python3 -c "import regex; print('regex ok:', regex.__file__)"
           PR_SPEC="${{ github.repository }}#${{ github.event.pull_request.number }}"
           echo "Selecting tests for PR: ${PR_SPEC}"
           python3 .github/workflows/scripts/test_selector.py \
@@ -579,12 +584,6 @@ jobs:
           if [ -z "${EXTRA_OBJECT}" ]; then
             echo "PR target is not main or the supported release coverage branch; skip extra tests"
             exit 0
-          fi
-          if ! python3 -c "import yaml" >/dev/null 2>&1; then
-            echo "yaml not found for $(python3 -V); bootstrapping pip and installing pyyaml"
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-            python3 get-pip.py --break-system-packages
-            python3 -m pip install --break-system-packages pyyaml
           fi
           OBS_EXTRA_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test/${EXTRA_OBJECT}"
           http_code=$(curl -sSL --retry 3 --retry-delay 5 -o extra_recommended_tests.obs.yaml -w "%{http_code}" "${OBS_EXTRA_URL}" || echo "000")
@@ -655,7 +654,7 @@ jobs:
       }}
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.noop.outputs.has_tests }}
       test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.noop.outputs.test_groups }}
@@ -709,7 +708,6 @@ jobs:
 
       - name: Validate test coverage config
         run: |
-          pip install pyyaml
           python3 .github/workflows/scripts/coverage.py
 
       - name: Decide test selection mode
@@ -784,7 +782,6 @@ jobs:
           COVERAGE_PATHS: ${{ steps.decide.outputs.coverage_paths }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex pyyaml -q
           LIST_FILE="$RUNNER_TEMP/recommended_from_coverage.txt"
           printf '%s\n' "${COVERAGE_PATHS}" > "$LIST_FILE"
           echo "Recommended paths from coverage:"
@@ -799,7 +796,6 @@ jobs:
         if: steps.decide.outputs.mode == 'all'
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --all-tests \
             --separate-cpu-ut \
@@ -824,7 +820,6 @@ jobs:
         if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true'
         run: |
           git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
-          pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --curated a5 \
             --runner-label-override linux-aarch64-a5-4
@@ -1028,9 +1023,9 @@ jobs:
     # a different check name so they cannot replace the actual gate verdict.
     # Keep the job ID distinct too: skipped job names may remain unexpanded.
     name: >-
-      ${{ needs.pre-commit.result == 'skipped' &&
+      ${{ needs.pre-commit.result == 'skipped' && needs.lint-image.result == 'skipped' &&
           needs.check-revert-waiver.outputs.verified_label_event == '' && 'ci-ignored' || 'ci-gate' }}
-    needs: [check-revert-waiver, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
+    needs: [check-revert-waiver, lint-image, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
     # The only producer of the required `ci-gate` check. Review events
     # re-evaluate the gate by re-running this job inside the original
     # pull_request run (see pr_refresh_ci_gate.yaml), so the required check
@@ -1049,7 +1044,7 @@ jobs:
     # A verified waiver skips pre-commit but still needs the required gate to
     # confirm its authorization and report the result for this commit.
     if: >-
-      ${{ !cancelled() && (needs.pre-commit.result != 'skipped' ||
+      ${{ !cancelled() && (needs.pre-commit.result != 'skipped' || needs.lint-image.result != 'skipped' ||
           (needs.check-revert-waiver.result == 'success' &&
            needs.check-revert-waiver.outputs.verified_label_event != '')) }}
     runs-on: linux-amd64-cpu-2-hk
@@ -1199,7 +1194,9 @@ jobs:
             echo "matched_modules: ${MATCHED_MODULES}"
           fi
 
-          if [ "${PRE_COMMIT_RESULT}" != "success" ]; then
+          if [ "${PRE_COMMIT_RESULT}" = "skipped" ]; then
+            add "The release lint image could not be resolved. See the lint-image job."
+          elif [ "${PRE_COMMIT_RESULT}" != "success" ]; then
             add "pre-commit failed (lint / markdownlint / mypy / gitleaks). Open the failed 'pre-commit' job above, fix the reported issues in your PR, and push again. No test label is needed for this failure."
           fi
 

@@ -36,7 +36,7 @@ jobs:
     name: Check user authorization
     runs-on: linux-amd64-cpu-4-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     outputs:
       test_cases: ${{ steps.resolve.outputs.test_cases }}
       branch: ${{ steps.resolve.outputs.branch }}
@@ -61,15 +61,6 @@ jobs:
       vllm_ref: ${{ steps.resolve.outputs.vllm_ref }}
       dispatch_matrix: ${{ steps.dispatch_targets.outputs.matrix }}
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -213,10 +204,6 @@ jobs:
           body: |
             [Bot]: `/${{ steps.block_window.outputs.command }}` is temporarily disabled during the maintenance window (Beijing time `${{ steps.block_window.outputs.window }}`). Please retry after the window ends.
           reactions: confused
-
-      - name: Install Python dependencies
-        if: steps.auth.outputs.is_authorized == 'true' && steps.block_window.outputs.blocked != 'true'
-        run: pip3 install pyyaml -q
 
       - name: Resolve test cases and branch
         id: resolve
@@ -643,7 +630,7 @@ jobs:
     if: needs.authorize.outputs.is_authorized == 'true' && needs.authorize.outputs.blocked != 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -658,15 +645,6 @@ jobs:
       PROFILE_OPTIONS_JSON: ${{ needs.authorize.outputs.profile_options_json }}
       VLLM_REF: ${{ needs.authorize.outputs.vllm_ref }}
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch target workflow
         run: |
           REPO='${{ github.event.client_payload.github.payload.repository.full_name }}'
