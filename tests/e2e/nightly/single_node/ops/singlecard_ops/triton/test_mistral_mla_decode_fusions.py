@@ -74,10 +74,12 @@ MLA_CASES = [
     (8, 64, torch.float32, False),
     (1, 1, torch.float32, False),
     (2, 16, torch.bfloat16, False),
+    (12, 16, torch.bfloat16, False),
+    (16, 64, torch.float32, True),
 ]
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 8, 9])
+@pytest.mark.parametrize("tokens", [1, 4, 8, 9, 12, 16, 17])
 def test_mistral_mla_decode_fusions_match_reference(tokens):
     ssmax = pytest.importorskip("vllm.models.mistral.amd.ssmax")
     torch.manual_seed(1024)
@@ -95,7 +97,7 @@ def test_mistral_mla_decode_fusions_match_reference(tokens):
 
     actual_query = try_ssmax_split_rope(query, log_positions, scaling.s, scaling.b, cos, sin)
     actual_key = try_slice_k_rope(kv, cos, sin)
-    if tokens == 9:
+    if tokens == 17:
         assert actual_query is None
         assert actual_key is None
         return
@@ -143,7 +145,7 @@ def test_mla_layouts_and_input_immutability(tokens, heads, scalar_dtype, padded)
 )
 def test_mla_query_fallback_preserves_inputs(kind):
     query, _, logs, slope, bias, cosine, sine = mla_inputs(
-        9 if kind == "too_many_tokens" else 3, 8, torch.float32, False
+        17 if kind == "too_many_tokens" else 3, 8, torch.float32, False
     )
     if kind == "empty":
         query = query[:0]
@@ -170,7 +172,7 @@ def test_mla_query_fallback_preserves_inputs(kind):
 
 @pytest.mark.parametrize("kind", ["empty", "too_many_tokens", "dtype", "kv_layout", "rope_dtype"])
 def test_mla_key_fallback_preserves_inputs(kind):
-    _, kv, _, _, _, cosine, sine = mla_inputs(9 if kind == "too_many_tokens" else 3, 8, torch.float32, False)
+    _, kv, _, _, _, cosine, sine = mla_inputs(17 if kind == "too_many_tokens" else 3, 8, torch.float32, False)
     if kind == "empty":
         kv = kv[:0]
     elif kind == "dtype":
@@ -186,7 +188,7 @@ def test_mla_key_fallback_preserves_inputs(kind):
         torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tokens", [1, 8])
+@pytest.mark.parametrize("tokens", [1, 8, 12, 16])
 def test_query_and_key_graph_replay_reads_updated_inputs(tokens):
     query, kv, logs, slope, bias, cosine, sine = mla_inputs(tokens, 8, torch.float32, False)
     for _ in range(2):
