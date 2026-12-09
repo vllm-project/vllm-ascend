@@ -109,7 +109,8 @@
 /vllm_ascend/device_allocator @weijinqian0 @Ronald1995
 
 # distributed
-/vllm_ascend/distributed @LCAIZJ @zzzzwwjj @weijinqian0
+/vllm_ascend/distributed @LCAIZJ @weijinqian0
+/vllm_ascend/distributed/device_communicators @zzzzwwjj
 /vllm_ascend/distributed/ec_transfer @weijinqian0
 /vllm_ascend/distributed/eplb @freyfwt
 /vllm_ascend/distributed/expert_transfer/ @LookAround0301 @florian0125 @gjc0824 @xuanbozzz
@@ -119,6 +120,8 @@
 /vllm_ascend/distributed/kv_transfer/kv_pool @weijinqian0 @HF-001
 /vllm_ascend/distributed/kv_transfer/kv_p2p @wangxiaoteng888 @nwpu-zxr
 /vllm_ascend/distributed/kv_transfer/sparse_kv_offload @weiguihua2 @zhangsicheng5 @zhenwenqi2024 @pisceskkk @weijinqian0
+/vllm_ascend/distributed/parallel_state.py @zzzzwwjj
+/vllm_ascend/distributed/utils.py @zzzzwwjj
 
 # lora
 /vllm_ascend/lora @paulyu12 @voidvelocity
