@@ -208,6 +208,20 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 for idx in range(self.num_dspark_layers)
             }
         )
+        context_tables: dict[int, torch.Tensor] = {}
+        for layer in self.layers.values():
+            attn = layer.self_attn
+            if not getattr(attn, "is_native_flashmla_draft", False):
+                continue
+            rotary = attn.rotary_emb
+            table = getattr(rotary, "flashmla_rope_table", None)
+            if table is None:
+                continue
+            key = id(table)
+            if key not in context_tables:
+                # The original CANN rotary op rounds its coefficients to the KV dtype.
+                context_tables[key] = table.to(torch.bfloat16).to(torch.float32)
+            rotary.register_buffer("flashmla_draft_context_rope_table", context_tables[key], persistent=False)
         self._oproj_buffer_pool = OProjBufferPool()
         for layer in self.layers.values():
             impl = layer.self_attn.dsa_attn.dsa_attn.impl
@@ -377,13 +391,27 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         if context_slot_mapping is None:
             return
 
-        rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
-        rope = get_cos_and_sin_dsa(context_positions, layer_names=rope_layers)
+        rope = None
         for layer_idx, (layer, kv) in enumerate(zip(self.layers.values(), all_kv.unbind(1), strict=True)):
             layer_context_slot_mapping = context_slot_mapping[layer_idx]
             if layer_context_slot_mapping is None:
                 continue
             attn = layer.self_attn
+            context_table = getattr(attn.rotary_emb, "flashmla_draft_context_rope_table", None)
+            if context_table is not None and kv.dtype == torch.bfloat16:
+                from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import rope_write
+
+                rope_write(
+                    attn.dsa_attn.swa_cache_layer.kv_cache,
+                    layer_context_slot_mapping,
+                    attn.kv_norm(kv),
+                    context_positions,
+                    context_table,
+                )
+                continue
+            if rope is None:
+                rope_layers = [item.self_attn.rotary_emb.layername for item in self.layers.values()]
+                rope = get_cos_and_sin_dsa(context_positions, layer_names=rope_layers)
             shared_kv = self._project_shared_kv(kv, context_positions, attn, rope=rope)
             self._store_standard_swa_kv(shared_kv, layer_context_slot_mapping, attn)
 
