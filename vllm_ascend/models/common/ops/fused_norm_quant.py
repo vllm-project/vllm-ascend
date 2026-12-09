@@ -16,7 +16,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm
-from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
 def _add_rms_norm_quant(
@@ -162,12 +161,34 @@ def get_ascend_input_quant_key(
     return key() if callable(key) else key
 
 
+def _rms_norm_dynamic_quant(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    linear: LinearBase,
+) -> QuantizedActivation | None:
+    if (
+        hidden_states.dtype not in (torch.bfloat16, torch.float16)
+        or weight.dtype != hidden_states.dtype
+        or hidden_states.numel() == 0
+    ):
+        return None
+    quantized, scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(hidden_states, weight, epsilon=epsilon)
+    return QuantizedActivation(
+        data=quantized,
+        scale=scale,
+        orig_dtype=hidden_states.dtype,
+        orig_shape=hidden_states.shape,
+        quant_key=kInt8DynamicTokenSym,
+    )
+
+
 def _rms_norm_dynamic_mx_quant(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
     epsilon: float,
     linear: LinearBase,
-) -> PreparedLinearInput | None:
+) -> QuantizedActivation | None:
     scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
     if (
         getattr(scheme, "group_size", None) != 32
@@ -184,7 +205,13 @@ def _rms_norm_dynamic_mx_quant(
         dst_type=torch.float8_e4m3fn,
         scale_alg=scheme.dynamic_mx_quant_scale_alg,
     )
-    return PreparedLinearInput(quantized, scale, hidden_states.dtype)
+    return QuantizedActivation(
+        data=quantized,
+        scale=scale,
+        orig_dtype=hidden_states.dtype,
+        orig_shape=hidden_states.shape,
+        quant_key=kMxfp8Dynamic,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -198,6 +225,10 @@ def _fused_norm_quant_producers():
         and compilation_config.fuse_norm_quant
         and not envs.VLLM_BATCH_INVARIANT
     ):
+        if profile.supports(HardwareCapability.RMS_NORM_DYNAMIC_QUANT) and hasattr(
+            torch.ops._C_ascend, "npu_rms_norm_dynamic_quant"
+        ):
+            producers[kInt8DynamicTokenSym] = _rms_norm_dynamic_quant
         if profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION):
             producers[kMxfp8Dynamic] = _rms_norm_dynamic_mx_quant
     return MappingProxyType(producers)
@@ -209,7 +240,7 @@ def fused_norm_quant(
     weight: torch.Tensor,
     epsilon: float,
     linear: LinearBase,
-) -> PreparedLinearInput | None:
+) -> QuantizedActivation | None:
     producer = _fused_norm_quant_producers().get(key)
     if producer is None:
         return None
