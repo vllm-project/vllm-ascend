@@ -64,6 +64,54 @@ def test_qualified_class_name_resolves_score_manager():
     assert is_score_encoder_cache_manager(SimpleNamespace(ec_manager_config=config))
 
 
+def test_planned_cpu_eviction_can_be_restored_after_pending_load_cancellation():
+    manager = _build_manager(cpu_cache_size=4)
+    old = _build_request("old-request", "old", 4)
+    new = _build_request("new-request", "new", 4)
+    manager.allocate(old, 0)
+    manager.free_encoder_input(old, 0)
+    old_entry = manager.cpu_cache["old"]
+
+    with manager.plan_evictions() as evictions:
+        assert manager.can_allocate(new, 0, 4, 0, pending_evictions=evictions)
+        assert evictions == [("old", 4)]
+        assert "old" not in manager.cpu_cache
+        assert manager.cpu_freed == []
+
+    assert manager.cpu_cache["old"] is old_entry
+    manager.commit_evictions(evictions)
+    assert manager.cpu_freed == ["old"]
+    manager.allocate(new, 0)
+    assert manager.try_rollback_allocations(new, [0], invalidate=False)
+    assert manager.cpu_freed == ["old"]
+    manager.restore_unused_evictions(dict(evictions))
+
+    assert manager.cpu_freed == []
+    assert manager.cpu_cache == {"old": old_entry}
+    manager._check_invariant()
+
+
+def test_cpu_eviction_does_not_discard_a_new_reference_to_the_npu_copy():
+    manager = _build_manager(npu_cache_size=4, cpu_cache_size=4)
+    old = _build_request("old-request", "old", 4)
+    hit = _build_request("hit-request", "old", 4)
+    new = _build_request("new-request", "new", 4)
+    manager.allocate(old, 0)
+    manager.free_encoder_input(old, 0)
+    assert manager.check_and_update_cache(old, 0)
+    manager.free_encoder_input(old, 0)
+
+    with manager.plan_evictions() as evictions:
+        assert manager.can_allocate(new, 0, 4, 0, pending_evictions=evictions)
+        assert manager.check_and_update_cache(hit, 0)
+
+    manager.commit_evictions(evictions)
+    assert "old" not in manager.cpu_cache
+    assert "old" in manager.npu_cache
+    assert manager.cached["old"] == {"hit-request"}
+    manager._check_invariant()
+
+
 def test_other_managers_do_not_enable_score_cache():
     vllm_config = SimpleNamespace(
         ec_manager_config=SimpleNamespace(get_encoder_cache_manager_obj=lambda: EncoderCacheManager)
