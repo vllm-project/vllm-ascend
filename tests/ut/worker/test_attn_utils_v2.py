@@ -826,7 +826,6 @@ def test_v2_zeroer_constructs_component_zeroers(monkeypatch):
         kernel_block_sizes=[4],
         static_forward_context=context,
         num_blocks=2,
-        cache_dtype="auto",
     )
 
     assert len(RecordingZeroer.calls) == 2
@@ -893,7 +892,6 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
         "kernel_block_sizes": [4],
         "static_forward_context": {},
         "num_blocks": 2,
-        "cache_dtype": "auto",
         "excluded_cache_components": set(),
     }
 
@@ -932,7 +930,6 @@ def test_v2_zeroer_covers_each_mla_component_view():
         kernel_block_sizes=[128],
         static_forward_context={"layer": SimpleNamespace(kv_cache=(nope, rope))},
         num_blocks=2,
-        cache_dtype="auto",
     )
 
     assert len(zeroer._zeroers) == 2
@@ -941,6 +938,8 @@ def test_v2_zeroer_covers_each_mla_component_view():
 
 
 def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
+    from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
+
     heads, k_dim, v_dim, block = 2, 64, 64, 512
     num_blocks = 3
     k_bytes = heads * block * k_dim
@@ -951,6 +950,9 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     raw = torch.full((128 + num_blocks * pitch + 128,), 37, dtype=torch.int8)
     views = mxfp_paged_cache_views(raw[128:-128], num_blocks, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
     spec = mxfp_cache_spec(_plain_full_attention_spec())
+    layer = torch.nn.Module()
+    layer.num_kv_heads, layer.head_size_v, layer.kv_cache = heads, v_dim, views
+    AscendC8MXFPKVCacheAttentionMethod({}, "attn").create_weights(layer)
     zeroer = AscendV2KVBlockZeroer(
         torch.device("cpu"),
         attn_groups_iter=[
@@ -962,12 +964,11 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
             )
         ],
         kernel_block_sizes=[512],
-        static_forward_context={"attn": SimpleNamespace(kv_cache=views)},
+        static_forward_context={"attn": layer},
         num_blocks=num_blocks,
-        cache_dtype="mxfp8",
     )
 
-    # The 4-tuple is truncated: only k, v and k_scale components are zeroed.
+    # Only K, V and the dynamic K scale participate in block reuse.
     assert len(zeroer._zeroers) == 3
 
     # CPU runners cannot launch the Triton kernel; replay its segment-table
