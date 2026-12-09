@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -32,6 +33,10 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend.ops.direct_meta_aiv import (
+    is_direct_meta_aiv_enabled,
+    try_direct_gdn_spec_meta,
+)
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -743,6 +748,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     num_spec_decodes,
                 )
 
+        direct_meta_enabled = is_direct_meta_aiv_enabled()
         if spec_sequence_masks is None:
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
                 m,
@@ -760,7 +766,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             non_spec_query_start_loc_cpu = query_start_loc_cpu
             num_accepted_tokens = None
         else:
-            query_lens = query_start_loc[1:] - query_start_loc[:-1]
+            query_lens: torch.Tensor | None = None
+            if not direct_meta_enabled:
+                query_lens = query_start_loc[1:] - query_start_loc[:-1]
             query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
             assert spec_sequence_masks_cpu is not None
             assert spec_sequence_indices is not None
@@ -805,6 +813,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
             else:
+                if query_lens is None:
+                    query_lens = query_start_loc[1:] - query_start_loc[:-1]
                 spec_token_masks = torch.repeat_interleave(
                     spec_sequence_masks,
                     query_lens,
@@ -1020,3 +1030,259 @@ class AscendGDNFusedAttentionBackend(AscendGDNAttentionBackend):
         if get_pcp_group().world_size == 1 and AscendGatedDeltaNetAttention._supports_host_metadata_prefill():
             return AscendGDNHostMetadataBuilder
         return AscendGDNAttentionMetadataBuilder
+
+
+_GDN_SHARED_SPEC_BUFFER_ATTRS = (
+    "spec_sequence_masks",
+    "spec_token_indx",
+    "non_spec_token_indx",
+    "spec_query_start_loc",
+    "num_accepted_tokens",
+    "spec_actual_seq_lengths",
+)
+
+
+def _is_gdn_fused_spec_builder_eligible(builder: object) -> bool:
+    if not isinstance(builder, AscendGDNAttentionMetadataBuilder):
+        return False
+    if not (
+        builder.use_full_cuda_graph
+        and builder.use_spec_decode
+        and builder._USE_COMMON_KERNEL_METADATA
+        and builder._SPEC_GRAPH_PAD_SLOT_ID == NULL_BLOCK_ID
+        and builder.spec_actual_seq_lengths is not None
+    ):
+        return False
+    if builder.vllm_config.cache_config.mamba_cache_mode != "align":
+        return False
+    kv_spec = getattr(builder, "kv_cache_spec", None)
+    if kv_spec is None or getattr(kv_spec, "block_size", 0) <= 0:
+        return False
+    num_gather_cols = 1 + int(getattr(kv_spec, "num_speculative_blocks", -1))
+    state_width = builder.num_spec + 1
+    if num_gather_cols != 1 and num_gather_cols < state_width:
+        return False
+    state_buf = getattr(builder, "spec_state_indices_tensor", None)
+    return state_buf is not None and state_buf.ndim == 2 and state_buf.size(1) == state_width
+
+
+def share_gdn_spec_graph_buffers(
+    builders: Sequence[AscendGDNAttentionMetadataBuilder],
+) -> bool:
+    """Share group-invariant spec-decode graph buffers across GDN builders.
+
+    Each builder keeps its own ``spec_state_indices_tensor`` while sharing the six group-invariant
+    graph tensors so capture and single-launch vector-core replay bind
+    identical tensor addresses.
+    """
+    if not (1 <= len(builders) <= 4):
+        return False
+    if not all(_is_gdn_fused_spec_builder_eligible(b) for b in builders):
+        return False
+    owner = builders[0]
+    owner_dev = owner.spec_query_start_loc.device
+    for b in builders[1:]:
+        if (
+            b.spec_query_start_loc.device != owner_dev
+            or b.num_spec != owner.num_spec
+            or b.decode_cudagraph_max_bs != owner.decode_cudagraph_max_bs
+            or b.kv_cache_spec.block_size != owner.kv_cache_spec.block_size
+            or b.kv_cache_spec.num_speculative_blocks != owner.kv_cache_spec.num_speculative_blocks
+        ):
+            return False
+    for b in builders[1:]:
+        for attr in _GDN_SHARED_SPEC_BUFFER_ATTRS:
+            setattr(b, attr, getattr(owner, attr))
+    return True
+
+
+def _as_1d_cpu_int_np(t: object):
+    if isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.ndim == 1 and t.dtype in (torch.int32, torch.int64):
+        return t.detach().numpy()
+    return None
+
+
+def try_build_fused_gdn_spec_decode_metadata(
+    builders: Sequence[AscendGDNAttentionMetadataBuilder],
+    block_tables: Sequence[torch.Tensor],
+    common_attn_metadata: CommonAttentionMetadata,
+    num_accepted_tokens: torch.Tensor | None,
+    num_decode_draft_tokens_cpu: torch.Tensor | None,
+    num_actual_reqs: int | None,
+) -> list[GDNAttentionMetadata] | None:
+    """Build pure spec-decode FULL-graph GDN metadata for 1..4 groups in 1 vector launch.
+
+    Returns ``None`` on any ineligible input so the caller falls back cleanly
+    to per-group ``builder.build()``.
+    """
+    if not is_direct_meta_aiv_enabled():
+        return None
+    num_groups = len(builders)
+    if num_groups < 1 or num_groups > 4 or num_groups != len(block_tables):
+        return None
+    if num_accepted_tokens is None or num_decode_draft_tokens_cpu is None:
+        return None
+    if not all(_is_gdn_fused_spec_builder_eligible(b) for b in builders):
+        return None
+
+    owner = builders[0]
+    owner_dev = owner.spec_query_start_loc.device
+    state_width = owner.num_spec + 1
+    block_size = int(owner.kv_cache_spec.block_size)
+    num_gather_cols = 1 + int(owner.kv_cache_spec.num_speculative_blocks)
+    broadcast_single_col = num_gather_cols == 1
+    for b in builders[1:]:
+        if (
+            b.spec_state_indices_tensor.device != owner_dev
+            or b.num_spec != owner.num_spec
+            or b.decode_cudagraph_max_bs != owner.decode_cudagraph_max_bs
+            or b.kv_cache_spec.block_size != block_size
+            or b.kv_cache_spec.num_speculative_blocks != owner.kv_cache_spec.num_speculative_blocks
+        ):
+            return None
+        for attr in _GDN_SHARED_SPEC_BUFFER_ATTRS:
+            if getattr(b, attr) is not getattr(owner, attr):
+                return None
+
+    graph_request_count = common_attn_metadata.num_reqs
+    actual_reqs = graph_request_count if num_actual_reqs is None else num_actual_reqs
+    if actual_reqs <= 0 or actual_reqs > graph_request_count:
+        return None
+    if graph_request_count > owner.decode_cudagraph_max_bs:
+        return None
+    if num_decode_draft_tokens_cpu.numel() < graph_request_count:
+        return None
+
+    draft_np_full = _as_1d_cpu_int_np(num_decode_draft_tokens_cpu)
+    draft_np = draft_np_full[:graph_request_count] if draft_np_full is not None else None
+    if draft_np is not None:
+        if actual_reqs == 1:
+            if int(draft_np[0]) <= 0:
+                return None
+        else:
+            draft_live_np = draft_np[:actual_reqs]
+            if not bool((draft_live_np >= 0).all()) or not bool((draft_live_np > 0).any()):
+                return None
+    else:
+        draft_all = num_decode_draft_tokens_cpu[:graph_request_count]
+        draft_live = draft_all[:actual_reqs]
+        if not bool(torch.all(draft_live >= 0).item()) or not bool(torch.any(draft_live > 0).item()):
+            return None
+
+    seq_lens_ub = common_attn_metadata.seq_lens_cpu_upper_bound
+    ub_np = _as_1d_cpu_int_np(seq_lens_ub)
+    if actual_reqs < graph_request_count and seq_lens_ub is not None:
+        if seq_lens_ub.numel() < graph_request_count:
+            return None
+        if ub_np is not None and draft_np is not None:
+            inactive_np = (ub_np[:graph_request_count] == 0) & (draft_np < 0)
+            if bool(inactive_np[:actual_reqs].any()) or not bool(inactive_np[actual_reqs:].all()):
+                return None
+        else:
+            draft_all = num_decode_draft_tokens_cpu[:graph_request_count]
+            inactive = (seq_lens_ub[:graph_request_count] == 0) & (draft_all < 0)
+            if bool(torch.any(inactive[:actual_reqs]).item()) or not bool(torch.all(inactive[actual_reqs:]).item()):
+                return None
+
+    query_start_loc = common_attn_metadata.query_start_loc
+    query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+    seq_lens = common_attn_metadata.seq_lens
+    if query_start_loc_cpu.numel() < actual_reqs + 1:
+        return None
+    qsl_np = _as_1d_cpu_int_np(query_start_loc_cpu)
+    if qsl_np is not None:
+        if int(qsl_np[0]) != 0:
+            return None
+        num_spec_decode_tokens = int(qsl_np[actual_reqs])
+    else:
+        if int(query_start_loc_cpu[0].item()) != 0:
+            return None
+        num_spec_decode_tokens = int(query_start_loc_cpu[actual_reqs].item())
+    if num_spec_decode_tokens <= 0:
+        return None
+    if (seq_lens_ub is None or actual_reqs == graph_request_count) and (
+        num_spec_decode_tokens != int(common_attn_metadata.num_actual_tokens)
+    ):
+        return None
+    if not owner._can_pad_spec_decode(graph_request_count, num_spec_decode_tokens):
+        return None
+
+    spec_token_size = min(actual_reqs * state_width, num_spec_decode_tokens)
+    max_seq_len_ub = int(common_attn_metadata.max_seq_len)
+    if seq_lens_ub is not None and seq_lens_ub.numel() >= actual_reqs:
+        if ub_np is not None:
+            ub_max = int(ub_np[0]) if actual_reqs == 1 else int(ub_np[:actual_reqs].max())
+        else:
+            ub_max = int(seq_lens_ub[:actual_reqs].max().item())
+        max_seq_len_ub = max(max_seq_len_ub, ub_max)
+
+    out_state_indices = [b.spec_state_indices_tensor for b in builders]
+
+    if not try_direct_gdn_spec_meta(
+        qsl_in=query_start_loc,
+        seq_lens=seq_lens,
+        nat_in=num_accepted_tokens,
+        block_tables=block_tables,
+        out_qsl=owner.spec_query_start_loc,
+        out_asl=owner.spec_actual_seq_lengths,
+        out_nat=owner.num_accepted_tokens,
+        out_mask=owner.spec_sequence_masks,
+        out_tok_idx=owner.spec_token_indx,
+        out_state_indices=out_state_indices,
+        actual_reqs=actual_reqs,
+        graph_reqs=graph_request_count,
+        spec_token_size=spec_token_size,
+        state_width=state_width,
+        block_size=block_size,
+        broadcast_single_col=broadcast_single_col,
+        pad_slot_id=int(owner._SPEC_GRAPH_PAD_SLOT_ID),
+        dummy_accepted=int(_GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT),
+        max_seq_len=max_seq_len_ub,
+    ):
+        return None
+
+    shared_qsl = owner.spec_query_start_loc[: graph_request_count + 1]
+    shared_asl = owner.spec_actual_seq_lengths[: graph_request_count + 1]
+    shared_nat = owner.num_accepted_tokens[:graph_request_count]
+    shared_mask = owner.spec_sequence_masks[:graph_request_count]
+    shared_spec_tok_idx = owner.spec_token_indx[:spec_token_size]
+    shared_non_spec_tok_idx = owner.non_spec_token_indx[:0]
+
+    results: list[GDNAttentionMetadata] = []
+    for b in builders:
+        state_slice = b.spec_state_indices_tensor[:graph_request_count]
+        meta = GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=actual_reqs,
+            num_spec_decode_tokens=num_spec_decode_tokens,
+            num_actual_tokens=num_spec_decode_tokens,
+            has_initial_state=None,
+            chunk_indices=None,
+            chunk_offsets=None,
+            prefill_query_start_loc=None,
+            prefill_state_indices=None,
+            prefill_has_initial_state=None,
+            spec_query_start_loc=shared_qsl,
+            non_spec_query_start_loc=None,
+            spec_state_indices_tensor=state_slice,
+            non_spec_state_indices_tensor=None,
+            spec_sequence_masks=shared_mask,
+            spec_token_indx=shared_spec_tok_idx,
+            non_spec_token_indx=shared_non_spec_tok_idx,
+            num_accepted_tokens=shared_nat,
+        )
+        meta.non_spec_prefill_metadata = None
+        meta.non_spec_decode_metadata = None
+        meta.spec_decode_metadata = GDNSpecDecodeMetadata(
+            spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
+                query_start_loc=shared_qsl,
+                cache_indices=state_slice,
+                num_accepted_tokens=shared_nat,
+            ),
+            actual_seq_lengths=shared_asl,
+        )
+        results.append(meta)
+    return results
