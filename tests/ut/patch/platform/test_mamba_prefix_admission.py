@@ -116,6 +116,8 @@ def test_external_extension_of_partial_local_hit_keeps_extra_reservation():
         num_local_computed_tokens=768,
         num_tokens_main_model=1025,
     )
+    if not vllm_version_is("0.34.0"):
+        kwargs.update(num_prompt_tokens=1536, retention_interval=0)
     base = upstream_reservation(manager, **kwargs)
     assert manager.get_num_blocks_to_allocate(**kwargs) == base + 1
 

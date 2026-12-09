@@ -1,10 +1,10 @@
-from typing import cast
+from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
 from vllm_ascend.patch.worker import patch_bind_kv_cache
 
 
@@ -42,7 +42,7 @@ def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
 
     patch_bind_kv_cache.bind_kv_cache_to_layers(
         {layer_name: allocated},
-        {layer_name: cast(AttentionLayerBase, layer)},
+        {layer_name: layer},
     )
 
     assert layer.bind_called is False
@@ -58,15 +58,12 @@ def test_bind_kv_cache_accepts_materialized_mamba_states(
     conv_state = torch.zeros(5, 2, 3, dtype=torch.bfloat16)
     temporal_state = torch.zeros(5, 4, dtype=torch.float32)
     allocated = container_type((conv_state, temporal_state))
-    runner_caches: list[object] = []
 
-    patch_bind_kv_cache.bind_kv_cache(
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
         {layer_name: allocated},
         {layer_name: layer},
-        runner_caches,
     )
 
-    assert runner_caches == [allocated]
     assert layer.kv_cache is allocated
     assert layer.kv_cache[0].is_contiguous()
     assert layer.kv_cache[1].is_contiguous()
@@ -74,40 +71,30 @@ def test_bind_kv_cache_accepts_materialized_mamba_states(
     assert layer.kv_cache[1].data_ptr() == temporal_state.data_ptr()
 
 
-@pytest.mark.parametrize("runner_binding", [False, True])
-def test_binding_retains_tuple_layout(runner_binding):
-    name = "model.layers.0.self_attn"
-    layer = _TensorOnlyAttentionLayer()
-    allocated = (torch.zeros(2, 16, 1, 8), torch.zeros(2, 16, 1, 8))
-    context = {name: layer}
+def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> None:
+    vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    unpacking_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn", object())
+    recorded: list[object] = []
+    monkeypatch.setattr(unpacking_layer, "bind_kv_cache", recorded.append)
+    plain_layer = _TensorOnlyAttentionLayer()
 
-    runner_caches: list[object] = []
-    if runner_binding:
-        patch_bind_kv_cache.bind_kv_cache({name: allocated}, context, runner_caches)
-        assert runner_caches[0] is allocated
-    else:
-        patch_bind_kv_cache.bind_kv_cache_to_layers({name: allocated}, context)
-
-    assert layer.kv_cache is allocated
-    assert not layer.bind_called
-
-
-def test_binding_keeps_scheduler_storage_separate_from_kernel_view():
-    name = "model.layers.0.self_attn"
-    storage = torch.arange(32).reshape(4, 8)
-    kernel_view = storage.reshape(8, 4)
-    layer = _TensorOnlyAttentionLayer()
-    runner_caches: list[torch.Tensor] = []
-
-    patch_bind_kv_cache.bind_kv_cache(
-        {name: storage}, {name: layer}, runner_caches, layer_kv_caches={name: kernel_view}
+    unpacking_cache = (torch.zeros(2, 4), torch.zeros(2, 4))
+    plain_cache = (torch.zeros(2, 4), torch.zeros(2, 4))
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
+        {
+            "model.layers.0.self_attn": unpacking_cache,
+            "model.layers.1.self_attn": plain_cache,
+        },
+        {
+            "model.layers.0.self_attn": unpacking_layer,
+            "model.layers.1.self_attn": plain_layer,
+        },
     )
 
-    assert runner_caches[0] is storage
-    assert layer.kv_cache is kernel_view
-    bound_cache = cast(torch.Tensor, layer.kv_cache)
-    assert runner_caches[0].shape == (4, 8)
-    assert bound_cache.shape == (8, 4)
-    assert bound_cache.data_ptr() == storage.data_ptr()
-    storage[0, 0] = 99
-    assert bound_cache[0, 0] == 99
+    assert recorded == [unpacking_cache]
+    assert plain_layer.bind_called is False
+    assert plain_layer.kv_cache is plain_cache
+
+
+def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:
+    assert not hasattr(patch_bind_kv_cache, "bind_kv_cache")
