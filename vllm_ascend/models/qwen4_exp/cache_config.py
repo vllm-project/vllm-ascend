@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import groupby
-from typing import Final
+from typing import Any, Final
 
 import regex as re
 import torch
@@ -111,6 +111,7 @@ class Qwen4KVCacheLayout:
         selected_kernel_block_size: int,
         *,
         layerwise_reuse: bool,
+        kv_cache_layout: Any = None,
     ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor | None:
         """Bind model-owned views. Hidden states use the standard worker layout."""
         owner = self.owner(layer_name)
@@ -123,6 +124,7 @@ class Qwen4KVCacheLayout:
                 owner,
                 kernel_block_size,
                 layerwise_reuse=layerwise_reuse,
+                kv_cache_layout=kv_cache_layout,
             )
         if owner.role not in (PLE, HIDDEN):
             slot_offset, region = self.owner_region(owner)
@@ -222,6 +224,7 @@ class Qwen4KVCacheLayout:
         kernel_block_size: int,
         *,
         layerwise_reuse: bool,
+        kv_cache_layout: Any = None,
     ) -> tuple[torch.Tensor, ...]:
         """Bind format-appropriate QSA K/V and scale views for ``owner``."""
         spec = owner.spec
@@ -239,6 +242,9 @@ class Qwen4KVCacheLayout:
             head_size_v=spec.head_size_v,
             storage_offset=storage_offset,
             block_stride=region.block_stride,
+            # Single-head C8 has identical physical ordering in both layouts.
+            # Keep the token-major view expected by fused stores and scale consumers.
+            kv_cache_layout="NHD" if isinstance(spec, QSAMXFP8Spec) else kv_cache_layout,
         )
         if isinstance(spec, QSAMXFP8Spec):
             return (*views, *make_qsa_mxfp_scale_views(backing, spec, self, base, self.num_blocks, kernel_block_size))

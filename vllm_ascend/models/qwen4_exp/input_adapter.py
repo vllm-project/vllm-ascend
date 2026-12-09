@@ -19,6 +19,7 @@ import torch
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
+from .cache_config import use_hnd_kv_cache_layout
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
 
 
@@ -406,9 +407,10 @@ class Qwen4ExpPreparedInputAdapter:
                 graph_cu_q.copy_(graph_offsets)
             return
         max_query_len = max(int(main.max_query_len), 1) if request_layout else 1
-        layout_kv = "PA_BNBD" if use_hnd_kv_cache_layout() else "PA_BBND"
+        layout_kv = "PA_BNBD" if not is_mxfp8 and use_hnd_kv_cache_layout() else "PA_BBND"
         signature = (
             field,
+            layout_kv,
             max_query_len if graph_cu_q is None else None,
             _tensor_storage_signature(cu_q) if cu_q is not None else None,
             int(layer.num_heads),

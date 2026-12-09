@@ -1798,6 +1798,7 @@ def _reshape_kv_cache_v2(
                     kernel_block_size,
                     selected_kernel_block_size,
                     layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
+                    kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
                 )
                 if views is not None:
                     kv_caches[layer_name] = views

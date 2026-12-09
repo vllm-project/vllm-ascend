@@ -71,7 +71,7 @@ from .c8_formats import (
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
-from .gbsa import GBSA_PAGE_SIZE, MXFP8_HEAD_DIM, qsa_gbsa_attention
+from .gbsa import GBSA_PAGE_SIZE, MXFP8_HEAD_DIM, qsa_gbsa_attention, resolve_qsa_kv_layout
 from .lightning_indexer import (
     QSAIndexerMetadataProtocol,
     indexer_cache_views,
@@ -141,7 +141,7 @@ def _store_qsa_cache_rows(
     if cache.dtype == torch.float8_e4m3fn:
         cache = cache.view(torch.uint8)
         rows = rows.view(torch.uint8)
-    qsa_store_cache_rows(cache, flat_slots, rows)
+    qsa_store_cache_rows(cache, flat_slots, rows, is_hnd=is_hnd)
 
 
 def _qsa_cache_is_bound(kv_cache: QSAKVCache) -> bool:
@@ -591,8 +591,9 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             key_scale = key_scale.view(torch.uint8).flatten(-2)
             store_qsa_mxfp8_kv(key, value, key_scale, key_cache, value_cache, kv_cache[2], slot_mapping)
             return
-        _store_qsa_cache_rows(key_cache, slot_mapping, key)
-        _store_qsa_cache_rows(value_cache, slot_mapping, value)
+        is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
+        _store_qsa_cache_rows(key_cache, slot_mapping, key, is_hnd=is_hnd)
+        _store_qsa_cache_rows(value_cache, slot_mapping, value, is_hnd=is_hnd)
 
     def forward(  # type: ignore[misc]
         self,

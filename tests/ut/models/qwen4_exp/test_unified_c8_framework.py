@@ -184,11 +184,14 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
         specs[name] = bf16
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
     config = _three_block_config(groups)
+    monkeypatch.setattr(config, "kv_cache_layout", "HND", raising=False)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    assert caches[main.layer_names[0]][0].shape[1:3] == (128, 1)
     assert layout.slot_backing_size == all_c8.slot_backing_size
     assert len(caches[main.layer_names[0]]) == 4
     for name in main.layer_names[1:]:
         key, value = caches[name]
+        assert key.shape[2] == value.shape[2] == 128
         assert key.dtype == value.dtype == torch.bfloat16
 
     monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: object())

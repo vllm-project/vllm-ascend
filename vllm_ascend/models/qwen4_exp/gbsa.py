@@ -53,7 +53,7 @@ def qsa_gbsa_attention(
     # The table width counts logical kernel pages; pool rows also include
     # packed gaps and therefore do not describe the sequence-length bound.
     logical_max_seqlen_kv = block_table.shape[1] * GBSA_PAGE_SIZE
-    num_kv_heads = key_cache.shape[2]
+    num_kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
     is_mxfp8 = q_scale is not None
     if q_scale is not None:
         if query.dtype != torch.float8_e4m3fn or query.shape[-1] != MXFP8_HEAD_DIM:
@@ -180,4 +180,11 @@ def qsa_gbsa_attention(
     return output
 
 
-__all__ = ["GBSA_COMPRESS_RATIO", "GBSA_PAGE_SIZE", "GBSA_RESIDUAL_TOKENS", "MXFP8_HEAD_DIM", "qsa_gbsa_attention"]
+__all__ = [
+    "GBSA_COMPRESS_RATIO",
+    "GBSA_PAGE_SIZE",
+    "GBSA_RESIDUAL_TOKENS",
+    "MXFP8_HEAD_DIM",
+    "qsa_gbsa_attention",
+    "resolve_qsa_kv_layout",
+]
