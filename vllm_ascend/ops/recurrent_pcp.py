@@ -10,12 +10,23 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.attention.backend import AttentionMetadataBuilder as _RecurrentMetadataBuilder
 else:
     # The concrete metadata builder comes next in the mixin's runtime MRO.
     _RecurrentMetadataBuilder = object
+
+
+def _is_profile_run(context) -> bool:
+    # Model Runner V2 stores platform extras in additional_kwargs. The older
+    # runner sets attributes directly on the forward context.
+    return bool(
+        getattr(context, "in_profile_run", False)
+        or (getattr(context, "additional_kwargs", None) or {}).get("in_profile_run", False)
+    )
 
 
 def prepare_recurrent_pcp_config(vllm_config: "VllmConfig") -> "VllmConfig":
@@ -113,6 +124,45 @@ def pcp_scatter_tokens_fake(output: torch.Tensor, pcp_size: int, layer_name: str
     return output.new_empty((output.shape[0] // pcp_size, output.shape[1]))
 
 
+def pcp_block_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    """Gather the HC residual and restore token order once on block entry."""
+    context = get_forward_context()
+    group = get_pcp_group()
+    # All ranks must participate before inspecting rank-local metadata. An
+    # inference error is fatal; it must never silently preserve the wrong layout.
+    gathered = group.all_gather(hidden_states.contiguous(), dim=0)
+    metadata = (context.attn_metadata or {}).get(layer_name)
+    if metadata is None:
+        if _is_profile_run(context):
+            # Shape-only memory profiling has no token ownership to convert.
+            return gathered
+        raise ValueError("PCP block relayout requires recurrent metadata outside profile runs")
+    return pcp_index_mask(gathered, metadata.pcp_restore_idx, metadata.pcp_restore_mask)
+
+
+def pcp_block_gather_tokens_fake(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    return hidden_states.new_empty((hidden_states.shape[0] * pcp_size, hidden_states.shape[1]))
+
+
+def pcp_block_scatter_tokens(hidden_states: torch.Tensor, local_tokens: int, layer_name: str) -> torch.Tensor:
+    """Select original PCP owners once on exit, without another collective."""
+    context = get_forward_context()
+    metadata = (context.attn_metadata or {}).get(layer_name)
+    if metadata is None:
+        if not _is_profile_run(context):
+            raise ValueError("PCP block scatter requires recurrent metadata outside profile runs")
+        return hidden_states[:local_tokens].clone()
+    if hidden_states.shape[0] == 0:
+        return hidden_states.new_zeros((local_tokens, hidden_states.shape[1]))
+    # The block drops padding on entry. Invalid local indices may therefore
+    # exceed the live extent, so the fused mask must suppress their reads.
+    return pcp_index_mask(hidden_states, metadata.pcp_local_idx, metadata.pcp_local_mask)
+
+
+def pcp_block_scatter_tokens_fake(hidden_states: torch.Tensor, local_tokens: int, layer_name: str) -> torch.Tensor:
+    return hidden_states.new_empty((local_tokens, hidden_states.shape[1]))
+
+
 # Fake shapes depend only on input shapes and configured parallel size. Python
 # request metadata stays outside Dynamo; tensor permutations and collectives
 # remain capturable in PIECEWISE/FULL graphs. Builders refresh stable buffers.
@@ -127,4 +177,17 @@ direct_register_custom_op(
     op_func=pcp_scatter_tokens,
     mutates_args=[],
     fake_impl=pcp_scatter_tokens_fake,
+)
+
+direct_register_custom_op(
+    op_name="pcp_block_gather_tokens",
+    op_func=pcp_block_gather_tokens,
+    mutates_args=[],
+    fake_impl=pcp_block_gather_tokens_fake,
+)
+direct_register_custom_op(
+    op_name="pcp_block_scatter_tokens",
+    op_func=pcp_block_scatter_tokens,
+    mutates_args=[],
+    fake_impl=pcp_block_scatter_tokens_fake,
 )

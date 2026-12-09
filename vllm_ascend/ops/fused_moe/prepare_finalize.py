@@ -38,6 +38,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
+from vllm_ascend.ops.recurrent_pcp_context import is_pcp_block_replicated
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 
@@ -453,6 +454,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        if is_pcp_block_replicated() and self._use_ep_sequence_parallel():
+            raise ValueError("Replicated PCP blocks do not support sequence-parallel MoE")
         if self._use_ep_sequence_parallel():
             return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
@@ -509,8 +512,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        replicated_pcp = is_pcp_block_replicated()
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
+            if replicated_pcp:
+                # Runner budgets count local PCP rows. This block holds the
+                # complete live token axis, so DP peers need the full budget.
+                max_tokens_across_dp *= self.moe_config.pcp_size
 
             self.num_tokens = hidden_states.shape[0]
             pad_size = max_tokens_across_dp - self.num_tokens
@@ -523,7 +531,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
 
         pertoken_scale = None
-        if self.moe_config.pcp_size > 1:
+        if self.moe_config.pcp_size > 1 and not replicated_pcp:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
 
             self.num_tokens_pcp = hidden_states.shape[0]
@@ -571,6 +579,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         as hidden states and router logits. Other inputs follow the DP-then-PCP
         communication layout.
         """
+        if is_pcp_block_replicated():
+            raise ValueError("Replicated PCP blocks do not support token-id based MoE routing")
         if self._use_ep_sequence_parallel():
             return torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_ids)
 
@@ -639,8 +649,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             Tensor with shape [original_local_num_tokens, hidden_size]
         """
         if self.moe_config.pcp_size > 1:
-            hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
-            hidden_states = hidden_states[: self.num_tokens_pcp]
+            if is_pcp_block_replicated():
+                # Sum expert contributions without changing token ownership.
+                # The following DP reduction returns this DP rank's full axis.
+                hidden_states = get_pcp_group().all_reduce(hidden_states)
+            else:
+                hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
+                hidden_states = hidden_states[: self.num_tokens_pcp]
 
         if self.moe_config.dp_size > 1:
             hidden_states = get_dp_group().reduce_scatter(hidden_states, 0)
