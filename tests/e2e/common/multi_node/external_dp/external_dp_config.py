@@ -23,6 +23,13 @@ logger = logging.getLogger(__name__)
 ROUTING_DISAGGREGATED_PREFILL = "disaggregated_prefill"
 PROXY_BACKEND_TOY = "toy_proxy"
 PROXY_BACKEND_MOTOR = "motor"
+TEST_CONTENT_CHAT_COMPLETION = "chat_completion"
+TEST_CONTENT_SPEC_DECODE_ACCEPTANCE = "spec_decode_acceptance"
+TEST_CONTENT_RESPONSES = "responses"
+TEST_CONTENT_MESSAGES = "messages"
+SUPPORTED_TEST_CONTENT = frozenset(
+    {TEST_CONTENT_CHAT_COMPLETION, TEST_CONTENT_SPEC_DECODE_ACCEPTANCE, TEST_CONTENT_RESPONSES, TEST_CONTENT_MESSAGES}
+)
 PROXY_SCRIPT_BY_ROUTING_TYPE = {
     ROUTING_DISAGGREGATED_PREFILL: "examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py",
 }
@@ -233,6 +240,7 @@ class ExternalDPConfigLoader:
         nodes = cls._parse_nodes(raw_config, resolved_cluster_ips)
         launch_templates = cls._parse_templates(raw_config)
         benchmark_cases = cls._parse_benchmarks(raw_config)
+        test_content = cls._parse_test_content(raw_config.get("test_content", []), has_benchmarks=bool(benchmark_cases))
         kv_pool = cls._parse_kv_pool(raw_config)
 
         config = ExternalDPConfig(
@@ -248,7 +256,7 @@ class ExternalDPConfigLoader:
             benchmark_cases=benchmark_cases,
             special_dependencies=dict(raw_config.get("special_dependencies", {})),
             kv_pool=kv_pool,
-            test_content=list(raw_config.get("test_content", [])),
+            test_content=test_content,
             chat_prompts=list(raw_config.get("chat_prompts", [])),
             acceptance_rate=dict(raw_config.get("acceptance_rate", {})),
             api_keyword_args=raw_config.get("api_keyword_args"),
@@ -395,6 +403,17 @@ class ExternalDPConfigLoader:
             case_with_name["benchmark_artifact_name"] = f"{raw_config.get('test_name', 'external_dp_test')}__{name}"
             benchmark_cases.append(case_with_name)
         return benchmark_cases
+
+    @staticmethod
+    def _parse_test_content(value: Any, *, has_benchmarks: bool) -> list[str]:
+        if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+            raise ValueError("test_content must be a list of strings")
+        unknown = sorted(set(value) - SUPPORTED_TEST_CONTENT)
+        if unknown:
+            raise ValueError(f"Unknown test_content entries: {unknown}. Supported: {sorted(SUPPORTED_TEST_CONTENT)}")
+        if not value and not has_benchmarks:
+            raise ValueError("External DP config must define at least one test_content entry or benchmark")
+        return list(value)
 
     @staticmethod
     def _parse_kv_pool(raw_config: dict[str, Any]) -> KVPoolConfig | None:
