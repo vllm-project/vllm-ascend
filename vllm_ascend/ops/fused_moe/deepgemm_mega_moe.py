@@ -71,6 +71,12 @@ def deepgemm_device_supported(group):
             _SUPPORTED_DEEPGEMM_CUBE_COUNTS,
             tuple(counts),
         )
+    elif group.rank_in_group == 0 and any(n is None or n <= 0 for n in counts):
+        logger.warning_once(
+            "Could not verify the Cube core count on every EP rank. "
+            "Continuing with DeepGEMM MegaMoE. Counts by EP rank: %s.",
+            tuple(counts),
+        )
     group._deepgemm_supported = supported
     return supported
 
@@ -146,12 +152,6 @@ class DeepGemmExperts:
             group._deepgemm_mega_moe_buffers = buffers
         if key not in buffers:
             base = next(iter(buffers.values()), None)
-            if base is None:
-                # Initialize the HCCL device group before DeepGEMM registers
-                # symmetric memory. Later target and draft views reuse it.
-                probe = torch.ones(1, dtype=torch.float32, device=w2[0].device)
-                torch.distributed.all_reduce(probe, group=group.device_group)
-                torch.npu.synchronize()
             buffer = deep_gemm.SymmBuffer(
                 group.device_group,
                 self.num_experts,

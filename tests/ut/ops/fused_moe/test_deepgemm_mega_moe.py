@@ -233,15 +233,13 @@ def test_target_draft_share_one_allocation_and_keep_layouts(context):
     backend, _, group, dependency = context
     allocate = dependency.SymmBuffer.side_effect
 
-    def allocate_after_collective(*args, **kwargs):
-        torch.distributed.all_reduce.assert_called_once()
-        (probe,) = torch.distributed.all_reduce.call_args.args
-        assert torch.distributed.all_reduce.call_args.kwargs == {"group": group.device_group}
-        torch.testing.assert_close(probe, torch.ones(1, dtype=torch.float32))
-        assert torch.npu.synchronize.called
+    def allocate_without_probe(*args, **kwargs):
+        torch.distributed.all_reduce.assert_not_called()
+        if kwargs["base"] is None:
+            torch.npu.synchronize.assert_not_called()
         return allocate(*args, **kwargs)
 
-    dependency.SymmBuffer.side_effect = allocate_after_collective
+    dependency.SymmBuffer.side_effect = allocate_without_probe
     main = backend.DeepGemmExperts(layer())
     second_layer = backend.DeepGemmExperts(layer())
     draft = backend.DeepGemmExperts(layer(128, 3))
@@ -253,6 +251,7 @@ def test_target_draft_share_one_allocation_and_keep_layouts(context):
     assert all(c.args[0].shape[0] == 0 for c in dependency.fp8_fp4_mega_moe.call_args_list)
     assert dependency._C.set_dry_run.call_args_list == [call(True), call(False)] * 2
     assert torch.distributed.barrier.call_args_list == [call(group=group.cpu_group)] * 2
+    assert torch.npu.synchronize.call_count == 2
 
 
 @pytest.mark.parametrize("previous_dry_run", [False, True])
@@ -332,27 +331,43 @@ def test_v41_variants_use_same_kernel(context, model_type):
 
 
 @pytest.mark.parametrize(
-    ("counts", "fallback"),
-    [([32, 32], False), ([32, None], False), ([None, None], False), ([32, 24], True), ([40, 32], True)],
+    ("counts", "rank", "fallback", "warning_prefix"),
+    [
+        ([32, 36], 0, False, None),
+        ([32, None], 0, False, "Could not verify"),
+        ([32, None], 1, False, None),
+        ([None, None], 0, False, "Could not verify"),
+        ([0, 32], 0, False, "Could not verify"),
+        ([32, 24], 0, True, "Disabling"),
+        ([40, None], 0, True, "Disabling"),
+    ],
 )
-def test_device_support_is_resolved_for_the_ep_group(context, counts, fallback):
+def test_device_support_is_resolved_for_the_ep_group(context, counts, rank, fallback, warning_prefix):
     backend, _, group, _ = context
     group.world_size = len(counts)
+    group.rank_in_group = rank
 
     def collect(peers, local, group):
-        assert local == counts[0]
+        assert local == counts[rank]
         peers[:] = counts
 
     with (
         patch.object(
-            torch.npu, "get_device_properties", return_value=SimpleNamespace(cube_core_num=counts[0]), create=True
+            torch.npu, "get_device_properties", return_value=SimpleNamespace(cube_core_num=counts[rank]), create=True
         ),
         patch.object(torch.npu, "current_device", return_value=0, create=True),
         patch.object(torch.distributed, "all_gather_object", side_effect=collect) as gather,
+        patch.object(backend.logger, "warning_once") as warning,
     ):
         assert backend.deepgemm_device_supported(group) is not fallback
         assert backend.deepgemm_device_supported(group) is not fallback
         gather.assert_called_once()
+        if warning_prefix is None:
+            warning.assert_not_called()
+        else:
+            warning.assert_called_once()
+            assert warning.call_args.args[0].startswith(warning_prefix)
+            assert warning.call_args.args[-1] == tuple(counts)
 
 
 @pytest.mark.parametrize("ep_size", [4, 16])
