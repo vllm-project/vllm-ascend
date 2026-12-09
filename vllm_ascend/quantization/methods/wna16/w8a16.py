@@ -32,9 +32,11 @@ _INT8_VALUES_PER_INT32 = 4
 def _packed_weight_shape_is_compatible(
     layer: torch.nn.Module,
     actual_shape: tuple[int, int],
-    source_shape: tuple[int, int],
+    source_shape: tuple[int, ...],
 ) -> bool:
     """Check a packed checkpoint shard against the allocated linear weight."""
+    if len(source_shape) != 2:
+        return False
     partition_shape = (
         getattr(layer, "output_size_per_partition", None),
         getattr(layer, "input_size_per_partition", None),
@@ -43,7 +45,7 @@ def _packed_weight_shape_is_compatible(
         return actual_shape == partition_shape
 
     actual_output, actual_input = actual_shape
-    source_output, source_input = source_shape
+    source_output, source_input = int(source_shape[0]), int(source_shape[1])
     output_compatible = source_output % actual_output == 0 or actual_output % source_output == 0
     input_compatible = source_input % actual_input == 0 or actual_input % source_input == 0
 
