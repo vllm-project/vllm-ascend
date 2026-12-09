@@ -38,7 +38,7 @@ def _validate_inputs(
     token_indices=None,
     out_indices=None,
 ):
-    """Full input validation (fast path runs this once per specialization)."""
+    """Validate the tensor metadata required by the kernel."""
     assert (
         query.dtype == torch.bfloat16
         and key.dtype == torch.bfloat16
@@ -50,7 +50,7 @@ def _validate_inputs(
     assert init_state_indices.dtype == torch.int32
     assert state.dtype in (torch.float32, torch.bfloat16)
     if g is not None:
-        assert g.dtype == torch.float32
+        assert g.dtype == torch.float32, "gate must be FP32"
     # Require dense, non-overlapping state pages.
     assert state.dim() == 4
     assert (
@@ -307,6 +307,21 @@ def npu_recurrent_gated_delta_rule_tree_triton(
     if B == 0:
         return out
 
+    # A cached binary does not validate the current call's tensor metadata.
+    _validate_inputs(
+        query,
+        key,
+        value,
+        state,
+        beta,
+        g,
+        actual_seq_lengths,
+        ssm_state_indices,
+        init_state_indices,
+        token_indices,
+        out_indices,
+    )
+
     # Host shapes only: packed ragged rows are bounded by the whole table,
     # not by total/B. The scan itself masks every lane outside the live row.
     BLOCK_K = triton.next_power_of_2(DK)
@@ -361,19 +376,6 @@ def npu_recurrent_gated_delta_rule_tree_triton(
 
     ck = _CK_CACHE.get(spec_key)
     if ck is None:
-        _validate_inputs(
-            query,
-            key,
-            value,
-            state,
-            beta,
-            g,
-            actual_seq_lengths,
-            ssm_state_indices,
-            init_state_indices,
-            token_indices,
-            out_indices,
-        )
         ck = recurrent_gated_delta_rule_tree_kernel.warmup(
             *args,
             grid=grid,

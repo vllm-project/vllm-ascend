@@ -183,6 +183,12 @@ def _tree_conv_kernel(
             mask=channel,
             other=0.0,
         ).to(tl.float32)
+    if width > 4:
+        weight_4 = tl.load(
+            weight_ptr + lane.to(tl.int64) * stride_weight_dim + 4 * stride_weight_column,
+            mask=channel,
+            other=0.0,
+        ).to(tl.float32)
     if has_bias:
         bias = tl.load(bias_ptr + lane, mask=channel, other=0.0).to(tl.float32)
 
@@ -228,8 +234,10 @@ def _tree_conv_kernel(
                 weight = weight_1
             elif tap == 2:
                 weight = weight_2
-            else:
+            elif tap == 3:
                 weight = weight_3
+            else:
+                weight = weight_4
             acc += tl.where(committed, staged, activation).to(tl.float32) * weight
         if has_bias:
             acc += bias

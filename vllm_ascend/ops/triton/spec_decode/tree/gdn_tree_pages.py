@@ -52,9 +52,6 @@ class GDNTreePagePointers:
 class GDNTreePageBatch:
     """One complete verification row; finish page writes before graph replay."""
 
-    # Only the 32-node tree plus root has been validated for this fast path.
-    SLOTS = 33
-
     def __init__(self, pointers: GDNTreePagePointers):
         self.pointers = pointers
         self.rows = []
@@ -63,15 +60,17 @@ class GDNTreePageBatch:
     def add(self, columns, src, builder: "AscendGDNHostMetadataBuilder", metadata: "GDNAttentionMetadata") -> bool:
         dst = metadata.spec_state_indices_tensor
         init = metadata.spec_decode_metadata.init_state_indices
+        slots = columns.numel()
         if (
             src.device.type != "npu"
             or not (src.device == columns.device == dst.device == init.device)
             or not (src.dtype == dst.dtype == init.dtype == torch.int32)
             or columns.dtype not in (torch.int64, torch.int32)
-            or not (columns.shape == dst.shape == init.shape == (1, self.SLOTS))
+            or slots < 2
+            or not (columns.shape == dst.shape == init.shape == (1, slots))
             or src.ndim != 2
             or src.shape[0] != 1
-            or src.shape[1] < self.SLOTS
+            or src.shape[1] < slots
             or not (src.stride(1) == columns.stride(1) == dst.stride(1) == init.stride(1) == 1)
         ):
             return False
