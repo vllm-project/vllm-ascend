@@ -626,6 +626,11 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 loaded_params.add(name)
 
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
+        from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
+
+        for module in self.modules():
+            if isinstance(module, DeepseekV41Compressor) and module.decode_weight is not None:
+                module.refresh_packed_c2()
         return loaded_params
 
     def _remap_checkpoint_name(self, name: str) -> str | None:
