@@ -44,6 +44,25 @@ def copy_kv_cache_blocks_inplace(
     independent_copies = source_ids.isdisjoint(destination_ids) and all(
         0 <= block_id < num_blocks for block_id in source_ids | destination_ids
     )
+    for blocks in prepare_kv_cache_copy_pages(kv_caches, num_blocks):
+        if independent_copies:
+            # The strided view may have holes within the page. Check its
+            # entire address span before reading directly from any source.
+            page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
+            if page_span <= blocks.stride(0):
+                for copy in kv_cache_block_copies:
+                    blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+                continue
+        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
+        for index, copy in enumerate(kv_cache_block_copies):
+            blocks[copy.dst_block_id].copy_(source_blocks[index])
+
+
+def prepare_kv_cache_copy_pages(
+    kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
+    num_blocks: int,
+) -> list[torch.Tensor]:
+    """Resolve aliases and prepare logical page views without copying data."""
     cache_tensors: list[torch.Tensor] = []
     seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
     for entry in kv_caches:
@@ -66,7 +85,7 @@ def copy_kv_cache_blocks_inplace(
             cache_tensors.append(tensor)
 
     if not cache_tensors:
-        return
+        return []
 
     # A paired hybrid slot exposes a contiguous main-page view and strided
     # recurrent component views of the same storage. Copying both can replay a
@@ -102,6 +121,7 @@ def copy_kv_cache_blocks_inplace(
             selected.append(tensor)
     cache_tensors = selected
 
+    views = []
     device = cache_tensors[0].device
     for tensor in cache_tensors:
         assert tensor.device == device
@@ -120,17 +140,8 @@ def copy_kv_cache_blocks_inplace(
             stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
             storage_offset=tensor.storage_offset(),
         )
-        if independent_copies:
-            # The strided view may have holes within the page. Check its
-            # entire address span before reading directly from any source.
-            page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
-            if page_span <= blocks.stride(0):
-                for copy in kv_cache_block_copies:
-                    blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
-                continue
-        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
-        for index, copy in enumerate(kv_cache_block_copies):
-            blocks[copy.dst_block_id].copy_(source_blocks[index])
+        views.append(blocks)
+    return views
 
 
 def _group_tensor_strides(
