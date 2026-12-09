@@ -9,7 +9,7 @@ import torch_npu
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops
 from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
 bootstrap_custom_op_env(include_vendor_lib=True)
@@ -308,8 +308,7 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
         mask_mode=3,
         cmp_ratio=ratio,
     )
-    qsli, qsli_metadata = get_cann_qsli_ops()
-    metadata = qsli_metadata(
+    metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
         heads,
         1,
         width,
@@ -318,10 +317,9 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
         batch_size=1,
         max_seqlen_k=kv_len,
         candidate_block_length=candidate_lengths,
-        candidate_block_size=8,
         **common,
     )
-    selected, _ = qsli(
+    selected, _, _, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
         query,
         key,
         weights,
@@ -331,8 +329,9 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
         2,
         block_table=table,
         metadata=metadata,
-        candidate_block_indices=candidates,
+        candidate_topk_index=candidates,
         candidate_block_length=candidate_lengths,
+        candidate_mode=2,
         candidate_block_size=8,
         **common,
     )
@@ -383,11 +382,11 @@ def _check_qli_candidate_vector_repeats(queries, context, ratio, mode, topk):
     weights = weights_cpu.npu()
     query_scale = query_scale_cpu.npu()
     if mode == 2:
-        qsli, qsli_metadata = get_cann_qsli_ops()
         candidate_lengths = torch.full((queries, 1), min(context // 8, 2048), dtype=torch.int32, device="npu")
-        candidate_args = dict(candidate_block_length=candidate_lengths, candidate_block_size=8)
-        metadata = qsli_metadata(heads, 1, width, topk, 2, **candidate_args, **metadata_args)
-        selected, _ = qsli(
+        metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
+            heads, 1, width, topk, 2, candidate_block_length=candidate_lengths, **metadata_args
+        )
+        selected, _, _, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
             query,
             key,
             weights,
@@ -396,8 +395,10 @@ def _check_qli_candidate_vector_repeats(queries, context, ratio, mode, topk):
             topk,
             2,
             metadata=metadata,
-            candidate_block_indices=candidates,
-            **candidate_args,
+            candidate_topk_index=candidates,
+            candidate_block_length=candidate_lengths,
+            candidate_mode=2,
+            candidate_block_size=8,
             **run_args,
         )
         candidate_output = None

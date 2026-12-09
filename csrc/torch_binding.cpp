@@ -1365,6 +1365,7 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
     constexpr int64_t candidate_block_size = 8;
     const c10::optional<at::Tensor> no_candidate_input = c10::nullopt;
     at::Tensor candidate_topk_index_out = at::empty({0}, query.options().dtype(at::kInt));
+    at::Tensor candidate_block_length_out = at::empty({0}, query.options().dtype(at::kInt));
     char *query_layout_ptr = query_layout_str.data();
     char *key_layout_ptr = key_layout_str.data();
     int64_t key_stride0 = key.stride(0);
@@ -1372,10 +1373,10 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
 
     EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2, query, key, weights, query_dequant_scale, key_dequant_scale,
         cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, block_table, output_idx_offset,
-        metadata, no_candidate_input, causal_seqlens_kv_global, topk, quant_mode,
+        metadata, no_candidate_input, no_candidate_input, causal_seqlens_kv_global, topk, quant_mode,
         max_seqlen_q, query_layout_ptr, key_layout_ptr, mask_mode, cmp_ratio, return_value, candidate_mode,
         candidate_topk_blocks, candidate_block_size, key_stride0, key_scale_stride0, enable_dcp, cp_world, cp_rank,
-        cp_interleave, sparse_indices_out, sparse_values_out, candidate_topk_index_out);
+        cp_interleave, sparse_indices_out, sparse_values_out, candidate_topk_index_out, candidate_block_length_out);
 
     return {sparse_indices_out, sparse_values_out};
 }
@@ -3234,6 +3235,24 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &vllm_ascend::qli_v2::QuantLightningIndexerLocalCandidates);
     ops.impl("npu_quant_lightning_indexer_local_candidates", torch::kMeta,
              &vllm_ascend::qli_v2::QuantLightningIndexerLocalCandidates);
+
+    ops.def(
+        "npu_quant_lightning_indexer_v3(Tensor query, Tensor key, Tensor weights, "
+        "Tensor query_dequant_scale, Tensor key_dequant_scale, int topk, int quant_mode, *, "
+        "Tensor? candidate_topk_index=None, Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, "
+        "Tensor? seqused_q=None, Tensor? seqused_k=None, Tensor? cmp_residual_k=None, "
+        "Tensor? block_table=None, Tensor? output_idx_offset=None, Tensor? metadata=None, "
+        "int max_seqlen_q=-1, str layout_q='TND', str layout_k='PA_BBND', int mask_mode=3, "
+        "int cmp_ratio=1, int candidate_mode=3, int candidate_topk_blocks=2048, "
+        "int candidate_block_size=8, bool enable_dcp=False, int cp_world=1, int cp_rank=0, "
+        "int cp_kv_cache_interleave_size=1, Tensor? causal_seqlens_kv_global=None, "
+        "Tensor? candidate_block_length=None, int return_value=0)"
+        " -> (Tensor, Tensor, Tensor, Tensor)"
+    );
+    ops.impl("npu_quant_lightning_indexer_v3", torch::kPrivateUse1,
+             &vllm_ascend::qli_v2::QuantLightningIndexerCandidate);
+    ops.impl("npu_quant_lightning_indexer_v3", torch::kMeta,
+             &vllm_ascend::qli_v2::QuantLightningIndexerCandidate);
 
     ops.def(
         "npu_sparse_flash_mla_metadata(int num_heads_q, int num_heads_kv, int head_dim, *, "
