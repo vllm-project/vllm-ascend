@@ -382,6 +382,24 @@ class TestTorchNPUProfilerWrapper(TestBase):
         self.assertFalse(wrapper.is_running)
         self.assertIsNone(wrapper.profiler)
 
+    @patch("vllm.platforms.current_platform")
+    def test_executor_checks_with_stack_before_worker_dispatch(self, platform):
+        from vllm.v1.executor.abstract import Executor
+
+        platform.device_type = "npu"
+        executor = MagicMock(spec=Executor)
+        executor.vllm_config = MagicMock()
+        executor.vllm_config.parallel_config.worker_cls = "vllm_ascend.worker.worker.NPUWorker"
+        with self.assertRaisesRegex(ValueError, r"profiler_kwargs\.with_stack must be a boolean"):
+            Executor.profile(executor, profiler_kwargs={"with_stack": "false"})
+        executor.collective_rpc.assert_not_called()
+
+        kwargs = {"with_stack": False}
+        Executor.profile(executor, profiler_kwargs=kwargs)
+        executor.collective_rpc.assert_called_once_with(
+            "profile", args=(True, None), kwargs={"profiler_kwargs": kwargs}
+        )
+
     @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
     @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
     def test_delayed_session_keeps_accepted_override_and_cancels_cleanly(self, native, get_ascend_config):
@@ -450,7 +468,7 @@ class TestTorchNPUProfilerWrapper(TestBase):
         wrapper.stop()
 
     @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
-    def test_delayed_creation_failure_does_not_interrupt_worker_step(self, native):
+    def test_delayed_creation_failure_allows_new_session_without_stop(self, native):
         from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 
         config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces", delay_iterations=1)
@@ -458,12 +476,13 @@ class TestTorchNPUProfilerWrapper(TestBase):
         recovered = MagicMock()
         native.profile.side_effect = [RuntimeError("native creation failed"), recovered]
 
+        wrapper.set_profiler_kwargs({"with_stack": True})
         wrapper.start()
         wrapper.step()
         self.assertIsNone(wrapper.profiler)
         self.assertFalse(wrapper.is_running)
-        wrapper.stop()
         wrapper.start()
         wrapper.step()
         recovered.start.assert_called_once()
+        self.assertIs(native.profile.call_args.kwargs["with_stack"], False)
         wrapper.stop()

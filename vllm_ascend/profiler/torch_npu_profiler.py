@@ -26,6 +26,15 @@ from vllm.profiler.wrapper import WorkerProfiler
 from vllm_ascend.ascend_config import get_ascend_config
 
 
+def get_with_stack_override(profiler_kwargs: dict | None) -> bool | None:
+    if profiler_kwargs is None or "with_stack" not in profiler_kwargs:
+        return None
+    with_stack = profiler_kwargs["with_stack"]
+    if not isinstance(with_stack, bool):
+        raise ValueError("profiler_kwargs.with_stack must be a boolean.")
+    return with_stack
+
+
 class TorchNPUProfilerWrapper(WorkerProfiler):
     """Subclass of vLLM ``WorkerProfiler`` that wires in ``torch_npu.profiler``."""
 
@@ -53,14 +62,8 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
 
     def set_profiler_kwargs(self, profiler_kwargs: dict | None) -> None:
         # An accepted session is active even before its delayed start.
-        if self._active:
-            return
-        self._with_stack_override = None
-        if profiler_kwargs is not None and "with_stack" in profiler_kwargs:
-            with_stack = profiler_kwargs["with_stack"]
-            if not isinstance(with_stack, bool):
-                raise ValueError("profiler_kwargs.with_stack must be a boolean.")
-            self._with_stack_override = with_stack
+        if not self._active:
+            self._with_stack_override = get_with_stack_override(profiler_kwargs)
 
     def _create_profiler(self, with_stack: bool) -> Any:
         profiler_config = self._profiler_config
@@ -106,8 +109,10 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
 
     def _call_start(self) -> None:
         if self._delay_iters:
-            # Delayed starts run from the worker step. Keep the upstream error handling there.
+            # The worker step logs start failures and continues inference.
             super()._call_start()
+            if not self.is_running:
+                self.stop()
             return
         try:
             self._start()
