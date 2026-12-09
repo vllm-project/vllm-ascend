@@ -275,7 +275,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             cos_sin=cache,
             positions=positions,
             eps=norm.variance_epsilon,
-            mrope_section=list(self.rotary_emb.mrope_section) if positions.ndim == 2 else [],
+            mrope_section=list(getattr(self.rotary_emb, "mrope_section", None) or []) if positions.ndim == 2 else [],
             rope_dim=self.rotary_emb.rotary_dim,
         )
 
@@ -1043,8 +1043,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             eps=self.q_norm.variance_epsilon,
-            mrope_section=list(self.rotary_emb.mrope_section),
-            is_interleaved=self.rotary_emb.mrope_interleaved,
+            mrope_section=list(getattr(self.rotary_emb, "mrope_section", None) or []),
+            is_interleaved=getattr(self.rotary_emb, "mrope_interleaved", False),
             rope_dim=self.rotary_emb.rotary_dim,
             has_gate=True,
         )
