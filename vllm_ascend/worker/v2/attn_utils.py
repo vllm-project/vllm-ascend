@@ -535,6 +535,7 @@ def build_attn_metadata(
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=seq_lens[:num_reqs],
             num_reqs=num_reqs,
+            num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
             block_table_tensor=block_table,
@@ -2236,6 +2237,7 @@ def build_attn_metadata_factory(
     attn_state=None,
     parallel_config=None,
     offload_kwargs=None,
+    num_computed_tokens_cpu=None,
 ):
     """Wrap build_attn_metadata with Ascend draft-model context.
 
@@ -2254,6 +2256,8 @@ def build_attn_metadata_factory(
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
+        if num_computed_tokens_cpu is not None:
+            kwargs["num_computed_tokens_cpu"] = num_computed_tokens_cpu
         if offload_kwargs is not None:
             kwargs.update(offload_kwargs)
         return raw(*args, **kwargs)

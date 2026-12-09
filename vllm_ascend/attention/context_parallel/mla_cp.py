@@ -62,7 +62,10 @@ class MLADCPParamProvider:
         query_lens = decode.actual_seq_lengths_q
         assert query_lens is not None
         if self.attention_kind == CPKVScope.HISTORY:
-            kv_lens, block_table = decode.cp_history_seq_len, decode.block_table
+            kv_lens = getattr(decode, "cp_window_history_seq_len", None)
+            block_table = getattr(decode, "cp_window_block_table", None)
+            if kv_lens is None:
+                kv_lens, block_table = decode.cp_history_seq_len, decode.block_table
         else:
             kv_lens, block_table = query_lens, None
         assert kv_lens is not None
@@ -93,6 +96,50 @@ class AscendMLADCPDecodeMetadata(AscendMLADecodeMetadata):
     cp_seq_len: list[int] | None = None
     dcp_mtp_attn_mask: torch.Tensor = None
     cp_history_seq_len: list[int] | None = None
+    cp_window_history_seq_len: list[int] | None = None
+    cp_window_block_table: torch.Tensor | None = None
+
+    def update_dcp_window(
+        self,
+        history_lens_cpu: torch.Tensor,
+        *,
+        sliding_window: int,
+        block_size: int,
+        max_window_blocks: int,
+        dcp_size: int,
+        dcp_rank: int,
+        cp_kv_cache_interleave_size: int,
+    ) -> None:
+        """Crop local pages to the first query's window and retain exact lengths."""
+        num_rows = self.block_table.shape[0]
+        history_lens = history_lens_cpu[:num_rows].to(torch.int32)
+        if history_lens.numel() < num_rows:
+            history_lens = torch.cat([history_lens, torch.zeros(num_rows - history_lens.numel(), dtype=torch.int32)])
+        window_starts = (history_lens - sliding_window + 1).clamp(min=0)
+        local_starts = get_dcp_local_seq_lens(
+            window_starts,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
+            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+        )
+        base_blocks = local_starts // block_size
+        local_ends = get_dcp_local_seq_lens(
+            history_lens,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
+            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+        )
+        local_lens = (local_ends - base_blocks * block_size).clamp(min=0)
+        table_width = self.block_table.shape[1]
+        num_blocks = min(max_window_blocks, table_width)
+        column_offsets = torch.arange(num_blocks, dtype=torch.int32)
+        gather_indices = (base_blocks.unsqueeze(1) + column_offsets).clamp(max=table_width - 1)
+        self.cp_window_history_seq_len = local_lens.tolist()
+        self.cp_window_block_table = torch.gather(
+            self.block_table,
+            1,
+            gather_indices.to(device=self.block_table.device, dtype=torch.int64),
+        )
 
     def update_dcp_seq_lens_cpu(
         self,
@@ -148,6 +195,22 @@ class AscendMlaDCPMetadataBuilder(
         workspace_size = cdiv(workspace_size, alignment) * alignment
         return workspace_size
 
+    @staticmethod
+    def _get_dcp_window_max_blocks(
+        sliding_window: int,
+        decode_threshold: int,
+        block_size: int,
+        dcp_size: int,
+        cp_kv_cache_interleave_size: int,
+    ) -> int:
+        window_bound = sliding_window + decode_threshold - 1
+        virtual_block_size = dcp_size * cp_kv_cache_interleave_size
+        full_cycles, remainder = divmod(window_bound, virtual_block_size)
+        # A window can start at any rank offset. Bound the largest local shard
+        # over every alignment rather than only a zero-based shard.
+        local_bound = full_cycles * cp_kv_cache_interleave_size + min(remainder, cp_kv_cache_interleave_size)
+        return cdiv(local_bound + block_size - 1, block_size)
+
     def __init__(
         self,
         kv_cache_spec: AscendMLAAttentionSpec,
@@ -160,6 +223,20 @@ class AscendMlaDCPMetadataBuilder(
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls, supports_dcp_with_varlen)
         self.cp_local_block_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
         self.cp_virtual_block_size = self.cp_local_block_size * self.dcp_size
+        sliding_window = getattr(kv_cache_spec, "sliding_window", None)
+        self.dcp_sliding_window = (
+            sliding_window if kv_cache_spec.is_draft and sliding_window is not None and sliding_window > 0 else None
+        )
+        self.dcp_window_block_size = kv_cache_spec.block_table_block_size or kv_cache_spec.block_size
+        self.dcp_window_max_blocks = 0
+        if self.dcp_sliding_window is not None:
+            self.dcp_window_max_blocks = self._get_dcp_window_max_blocks(
+                self.dcp_sliding_window,
+                self.decode_threshold,
+                self.dcp_window_block_size,
+                self.dcp_size,
+                self.cp_local_block_size,
+            )
         self.block_size = (self.block_size * self.cp_virtual_block_size) // np.gcd(
             self.block_size,
             self.cp_virtual_block_size,
@@ -313,8 +390,71 @@ class AscendMlaDCPMetadataBuilder(
             dcp_rank=self.dcp_rank,
             cp_kv_cache_interleave_size=self.cp_local_block_size,
         )
+        if getattr(self, "dcp_sliding_window", None) is not None:
+            history_lens_cpu = common_attn_metadata.num_computed_tokens_cpu
+            if history_lens_cpu is None:
+                history_lens_cpu = seq_lens_cpu - self.query_lens[: seq_lens_cpu.shape[0]]
+            decode_metadata.update_dcp_window(
+                history_lens_cpu,
+                sliding_window=self.dcp_sliding_window,
+                block_size=self.dcp_window_block_size,
+                max_window_blocks=self.dcp_window_max_blocks,
+                dcp_size=self.dcp_size,
+                dcp_rank=self.dcp_rank,
+                cp_kv_cache_interleave_size=self.cp_local_block_size,
+            )
         decode_metadata.dcp_mtp_attn_mask = None
         return decode_metadata
+
+
+def build_dcp_window_attention_mask(
+    input_positions: torch.Tensor,
+    num_tokens: int,
+    window_block_table: torch.Tensor,
+    *,
+    sliding_window: int,
+    block_size: int,
+    dcp_size: int,
+    dcp_rank: int,
+    cp_kv_cache_interleave_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map local paged columns back to global positions for each draft query."""
+    num_reqs = window_block_table.shape[0]
+    assert num_tokens == num_reqs * (num_tokens // num_reqs)
+    query_positions = input_positions[:num_tokens].view(num_reqs, -1)
+    history_ends = query_positions[:, 0]
+    window_starts = (history_ends - sliding_window + 1).clamp(min=0)
+    local_starts = get_dcp_local_seq_lens(
+        window_starts,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+        cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+    )
+    base_blocks = local_starts // block_size
+    local_ends = get_dcp_local_seq_lens(
+        history_ends,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+        cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+    )
+    local_lens = (local_ends - base_blocks * block_size).clamp(min=0)
+    local_columns = torch.arange(
+        window_block_table.shape[1] * block_size,
+        dtype=torch.int32,
+        device=input_positions.device,
+    )
+    local_indices = base_blocks.unsqueeze(1) * block_size + local_columns
+    global_positions = (
+        local_indices // cp_kv_cache_interleave_size * (dcp_size * cp_kv_cache_interleave_size)
+        + dcp_rank * cp_kv_cache_interleave_size
+        + local_indices % cp_kv_cache_interleave_size
+    )
+    visible = (
+        (global_positions.unsqueeze(1) >= query_positions.unsqueeze(-1) - sliding_window + 1)
+        & (global_positions.unsqueeze(1) < history_ends.view(-1, 1, 1))
+        & (local_columns.view(1, 1, -1) < local_lens.view(-1, 1, 1))
+    )
+    return (~visible).unsqueeze(1), visible.any(dim=-1).reshape(-1)
 
 
 class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
@@ -568,6 +708,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         actual_seq_lengths: list[int],
         actual_seq_lengths_kv: list[int],
         attention_kind: CPKVScope,
+        pre_tokens: int | None = None,
+        next_tokens: int | None = None,
+        inner_precise: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         num_tokens = q_nope.size(0)
         num_heads = q_nope.size(1)
@@ -587,6 +730,12 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         if block_table is not None:
             common_kwargs["block_table"] = block_table
             common_kwargs["block_size"] = block_size
+        if pre_tokens is not None:
+            common_kwargs["pre_tokens"] = pre_tokens
+        if next_tokens is not None:
+            common_kwargs["next_tokens"] = next_tokens
+        if inner_precise is not None:
+            common_kwargs["inner_precise"] = inner_precise
 
         if not _EXTRA_CTX.capturing:
             return torch_npu.npu_fused_infer_attention_score_v2(
@@ -669,19 +818,43 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             assert decode_meta.actual_seq_lengths_q is not None
             assert decode_meta.cp_history_seq_len is not None
             assert history_k_pe is not None
+            history_mask = None
+            history_valid = None
+            history_block_table = decode_meta.block_table
+            history_seq_len = decode_meta.cp_history_seq_len
+            if decode_meta.cp_window_block_table is not None:
+                assert self.sliding_window is not None
+                assert decode_meta.cp_window_history_seq_len is not None
+                history_block_table = decode_meta.cp_window_block_table
+                history_seq_len = decode_meta.cp_window_history_seq_len
+                history_mask, history_valid = build_dcp_window_attention_mask(
+                    decode_meta.input_positions,
+                    num_tokens,
+                    history_block_table,
+                    sliding_window=self.sliding_window,
+                    block_size=block_size,
+                    dcp_size=self.dcp_size,
+                    dcp_rank=self.dcp_rank,
+                    cp_kv_cache_interleave_size=self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
+                )
             history_output, history_lse = self._run_dcp_mtp_split_attention_op(
                 q_nope,
                 q_pe,
                 history_k_nope,
                 history_k_pe,
-                attn_mask=None,
+                attn_mask=history_mask,
                 sparse_mode=0,
-                block_table=decode_meta.block_table,
+                block_table=history_block_table,
                 block_size=block_size,
                 actual_seq_lengths=decode_meta.actual_seq_lengths_q,
-                actual_seq_lengths_kv=decode_meta.cp_history_seq_len,
+                actual_seq_lengths_kv=history_seq_len,
                 attention_kind=CPKVScope.HISTORY,
+                inner_precise=2 if history_mask is not None else None,
             )
+            if history_valid is not None:
+                history_valid = history_valid.view(num_tokens, 1, 1)
+                history_output = torch.where(history_valid, history_output, 0)
+                history_lse = torch.where(history_valid, history_lse, -torch.inf)
         else:
             history_output, history_lse = self._run_dcp_flashmla_attention(
                 flash,
@@ -738,18 +911,21 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 if flash is None:
                     assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
                     assert decode_meta.actual_seq_lengths_q is not None
+                    windowed_current = decode_meta.cp_window_block_table is not None
                     current_output, current_lse = self._run_dcp_mtp_split_attention_op(
                         current_q_nope,
                         current_q_pe,
                         current_k_nope,
                         current_k_pe,
                         attn_mask=decode_meta.attn_mask,
-                        sparse_mode=3,
+                        sparse_mode=4 if windowed_current else 3,
                         block_table=None,
                         block_size=0,
                         actual_seq_lengths=decode_meta.actual_seq_lengths_q,
                         actual_seq_lengths_kv=decode_meta.actual_seq_lengths_q,
                         attention_kind=CPKVScope.CURRENT,
+                        pre_tokens=self.sliding_window - 1 if windowed_current else None,
+                        next_tokens=0 if windowed_current else None,
                     )
                 else:
                     current_output, current_lse = self._run_dcp_flashmla_attention(

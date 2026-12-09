@@ -1,5 +1,5 @@
 pr: 24943
 entries:
   - category: performance
-    text: Kimi K3.1 DFlash2 inference with target decode context parallelism now reuses device-side sequence lengths on supported configurations, avoiding unnecessary CPU synchronization. The sliding-window draft continues to run without DCP.
+    text: Kimi K3.1 DFlash2 inference now supports decode context parallelism for both the target and sliding-window draft on supported FIA configurations, including MooncakeConnectorV2 decode consumers, while avoiding unnecessary CPU synchronization and redundant draft metadata construction before FULL-graph replay. FlashMLA, A3 sink, and PCP draft combinations remain unsupported.
     model: Kimi-K3.1

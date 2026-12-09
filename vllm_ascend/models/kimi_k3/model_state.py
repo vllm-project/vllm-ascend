@@ -62,11 +62,25 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             if any(name not in draft_layer_names for name in group.layer_names)
             for builder in group.metadata_builders
         }
-        return bool(target_builders) and target_builders <= supported
+        if not target_builders or not target_builders <= supported:
+            return False
+        sfa_builders = target_builders & {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder}
+        expected_sfa_builder = (
+            AscendSFADCPMetadataBuilder
+            if runner.parallel_config.decode_context_parallel_size > 1
+            else AscendSFAMetadataBuilder
+        )
+        return sfa_builders == {expected_sfa_builder}
 
     @classmethod
     def _dflash2_uses_device_lengths(cls, runner: "NPUModelRunner") -> bool:
-        if runner.vllm_config.kv_transfer_config is not None:
+        transfer = runner.vllm_config.kv_transfer_config
+        if transfer is not None and (
+            getattr(transfer, "kv_connector", None) != "MooncakeConnectorV2"
+            or not getattr(transfer, "is_kv_consumer", False)
+        ):
+            # Only the Mooncake decode consumer has the same device-length
+            # consumers as standalone decoding. Keep other PD topologies safe.
             return False
 
         from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend

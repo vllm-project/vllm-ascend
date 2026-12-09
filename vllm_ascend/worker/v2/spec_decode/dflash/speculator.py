@@ -21,12 +21,14 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
+from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
     active_draft_request_count,
     draft_metadata_request_count,
@@ -122,6 +124,7 @@ def _prepare_dflash_inputs_with_block_stride(
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
+    _windowed_dcp_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
 
     if not vllm_version_is("0.33.0"):
@@ -152,19 +155,34 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL, num_tokens=num_tokens_padded, num_reqs=num_reqs_padded
         )
-        attn_metadata = super()._build_uniform_attn_metadata(
-            num_reqs=num_reqs,
-            batch_desc=batch_desc,
-            num_query_per_req=self.num_query_per_req,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            step=self.num_query_per_req,
-            causal=self._group_causal,
-        )
+        previous = getattr(self, "_building_replay_metadata", False)
+        self._building_replay_metadata = True
+        try:
+            attn_metadata = super()._build_uniform_attn_metadata(
+                num_reqs=num_reqs,
+                batch_desc=batch_desc,
+                num_query_per_req=self.num_query_per_req,
+                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                step=self.num_query_per_req,
+                causal=self._group_causal,
+            )
+        finally:
+            self._building_replay_metadata = previous
         return [attn_metadata]
 
     def _build_uniform_attn_metadata(self, batch_desc: BatchExecutionDescriptor, *args, **kwargs):
+        if batch_desc.cg_mode != CUDAGraphMode.FULL:
+            return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
         # The FULL graph manager refreshes the captured A3 schedule exactly once.
-        if self.use_a3_mla_sink and batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if self.use_a3_mla_sink:
+            return None
+        manager = getattr(self, "query_cudagraph_manager", None)
+        rebuilds_on_replay = (
+            isinstance(manager, DFlashAclGraphManager)
+            and bool(self.attn_backends)
+            and not all(backend is AscendFlashAttentionBackend for backend in self.attn_backends.values())
+        )
+        if rebuilds_on_replay and not getattr(self, "_building_replay_metadata", False):
             return None
         return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
 
@@ -195,12 +213,21 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         use_band = self.attn_architecture == "MLA" and bool(self._windowed_flashmla_builders)
         valid_queries = None
         seq_lens_cpu = None
+        history_lens_cpu = None
         with build_attn_metadata_wrapper(), ExitStack() as stack:
             if use_fia:
-                capped_fia = self._windowed_fia_layers and self.draft_max_seq_len == self.max_model_len
+                windowed_fia = self._windowed_fia_layers or self._windowed_dcp_fia_layers
+                capped_fia = windowed_fia and self.draft_max_seq_len == self.max_model_len
                 seq_lens_cpu, valid_queries = prepare_draft_fia_lengths(
                     self, num_reqs, num_reqs_padded, window_step=step if capped_fia else None
                 )
+                if self._windowed_dcp_fia_layers:
+                    history_lens_cpu = (seq_lens_cpu - step).clamp(min=0)
+                    if valid_queries is not None:
+                        history_lens_cpu[:num_reqs] = seq_lens_cpu[:num_reqs] - torch.tensor(
+                            valid_queries, dtype=torch.int32
+                        )
+                        history_lens_cpu.clamp_(min=0)
             if use_band and self.draft_max_seq_len == self.max_model_len:
                 # Both DFlash sampling layouts store first Q position + 1 in the first sample slot.
                 stride = self.num_speculative_steps
@@ -216,6 +243,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                         seq_lens_cpu=seq_lens_cpu,
                         attn_state=AscendAttentionState.ChunkedPrefill,
                         parallel_config=self.attn_vllm_config.parallel_config,
+                        num_computed_tokens_cpu=history_lens_cpu,
                     )
                 )
             attn_metadata = super()._build_attn_metadata(
@@ -315,6 +343,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # Causality belongs to the model layer even when several layers share a KV group.
         draft_causal = dict(zip(get_layer_names(), get_causal())) if get_layer_names and get_causal else {}
         windowed_fia_layers: list[str] = []
+        windowed_dcp_fia_layers: list[str] = []
         windowed_flashmla_layers: set[str] = set()
         active_layer_names = self.draft_attn_layer_names
         for kv_cache_group_spec in kv_cache_config.kv_cache_groups:
@@ -334,7 +363,13 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 if not draft_causal[layer_name]:
                     raise ValueError(f"Windowed MLA draft layers must be causal (layer {layer_name}).")
                 if isinstance(impl, AscendMlaDCPImpl):
-                    raise ValueError(f"Windowed MLA draft layer {layer_name} cannot use decode context parallelism.")
+                    if impl.use_flashmla or getattr(impl, "use_a3_mla_sink", False) or getattr(impl, "use_pcp", False):
+                        raise ValueError(
+                            f"Windowed MLA draft layer {layer_name} cannot use this attention backend "
+                            "with decode context parallelism."
+                        )
+                    windowed_dcp_fia_layers.append(layer_name)
+                    continue
                 if impl.use_flashmla or getattr(impl, "use_a3_mla_sink", False):
                     windowed_flashmla_layers.add(layer_name)
                 else:
@@ -342,6 +377,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
+        self._windowed_dcp_fia_layers = tuple(windowed_dcp_fia_layers)
         # vLLM main skips draft metadata builders on context-KV-only prefill.
         inspect_mla_builders = vllm_version_is("0.34.0") or not self.context_kv_only
         self._windowed_flashmla_builders = ()

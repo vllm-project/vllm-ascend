@@ -2838,6 +2838,7 @@ def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend, dcp_size):
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "dcp_target_builder",
+        "non_dcp_target_builder",
         "kv_transfer",
         "sparse_offload",
         "adaptive",
@@ -2860,12 +2861,48 @@ def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
         setattr(runner.parallel_config, unsupported, 2)
     elif unsupported == "dcp_target_builder":
         runner.parallel_config.decode_context_parallel_size = 2
+    elif unsupported == "non_dcp_target_builder":
+        from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
+
+        runner.attn_groups[1][0].metadata_builders = [object.__new__(AscendSFADCPMetadataBuilder)]
     elif unsupported == "kv_transfer":
         runner.vllm_config.kv_transfer_config = object()
     elif unsupported == "sparse_offload":
         runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported == "adaptive":
         runner.speculative_config.enable_adaptive_verification = True
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
+@pytest.mark.parametrize("mooncake_consumer", [False, True])
+def test_kimi_dflash2_device_lengths_skip_cpu_sync_for_supported_pd(mooncake_consumer):
+    runner = _kimi_dflash_device_length_runner(dcp_size=2)
+    if mooncake_consumer:
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_consumer=True)
+    runner.initialize_spec_cpu_length_sync()
+    runner.num_computed_tokens_event = MagicMock()
+
+    runner._copy_num_computed_tokens_to_cpu()
+    empty_output = SimpleNamespace(num_scheduled_tokens={}, scheduled_cached_reqs=SimpleNamespace(req_ids=[]))
+    runner._update_seq_lens_cpu(empty_output, [])
+
+    assert runner._can_skip_spec_cpu_length_sync() is True
+    runner.num_computed_tokens_event.record.assert_not_called()
+    runner.num_computed_tokens_event.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_consumer=False),
+        SimpleNamespace(kv_connector="MultiConnector", is_kv_consumer=True),
+        SimpleNamespace(kv_connector="OtherConnector", is_kv_consumer=True),
+    ],
+)
+def test_kimi_dflash2_device_lengths_keep_cpu_sync_for_other_pd(transfer):
+    runner = _kimi_dflash_device_length_runner(dcp_size=2)
+    runner.vllm_config.kv_transfer_config = transfer
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is False
 

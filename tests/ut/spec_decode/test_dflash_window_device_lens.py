@@ -36,7 +36,9 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
         (AscendMLAImpl, True, False, None),
         (AscendMLAImpl, True, True, None),
         (AscendMLAImpl, False, False, "must be causal"),
-        (AscendMlaDCPImpl, True, False, "decode context parallelism"),
+        (AscendMlaDCPImpl, True, False, None),
+        (AscendMlaDCPImpl, True, True, "decode context parallelism"),
+        (AscendMlaDCPImpl, False, False, "must be causal"),
     ],
 )
 def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
@@ -78,7 +80,9 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
             spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
     else:
         spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
-        assert spec._windowed_fia_layers == (() if band else ("window",))
+        is_dcp_fia = impl_cls is AscendMlaDCPImpl and not band
+        assert spec._windowed_fia_layers == (() if band or is_dcp_fia else ("window",))
+        assert spec._windowed_dcp_fia_layers == (("window",) if is_dcp_fia else ())
         assert spec._windowed_flashmla_builders == ((states["window"],) if band else ())
 
 
@@ -145,6 +149,79 @@ def test_mla_draft_eager_and_acl_get_exact_lengths(monkeypatch):
             assert lengths.device.type == "cpu" and lengths.dtype == torch.int32
             assert lengths.tolist() == kv_lens
         supplied.clear()
+
+
+def test_full_proposal_skips_only_metadata_rebuilt_on_replay(monkeypatch):
+    spec = _spec([1034, 1040, 0, 0])
+    spec.query_cudagraph_manager = dflash_speculator_module.DFlashAclGraphManager.__new__(
+        dflash_speculator_module.DFlashAclGraphManager
+    )
+    built = {"draft.0": SimpleNamespace(decode=SimpleNamespace(actual_seq_lengths_q=[]))}
+    calls = []
+
+    def upstream_build(*args, **kwargs):
+        calls.append(kwargs["batch_desc"].cg_mode)
+        return built
+
+    monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", upstream_build)
+    _capture_factory(monkeypatch, [])
+    full_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4)
+    eager_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=16, num_reqs=2)
+
+    def build(desc):
+        return spec._build_uniform_attn_metadata(
+            num_reqs=2,
+            batch_desc=desc,
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=spec.input_buffers.seq_lens,
+            step=8,
+            causal=True,
+        )
+
+    with draft_metadata_request_count(spec, 2):
+        assert build(full_desc) is None
+        assert calls == []
+        assert spec.build_draft_attn_metadatas(4, spec.input_buffers.seq_lens) == [built]
+        assert calls == [CUDAGraphMode.FULL]
+        assert spec._building_replay_metadata is False
+        assert build(eager_desc) is built
+        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE]
+
+        spec.attn_backends = {"draft.0": dflash_speculator_module.AscendFlashAttentionBackend}
+        assert build(full_desc) is built
+        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL]
+
+        spec.attn_backends = {"draft.0": AscendMLABackend}
+        spec.use_a3_mla_sink = True
+        assert build(full_desc) is None
+        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL]
+
+
+def test_dcp_window_uses_first_query_history_at_model_limit(monkeypatch):
+    spec = _spec([4096, 2048])
+    spec._windowed_dcp_fia_layers = ("window",)
+    spec.draft_max_seq_len = 4096
+    spec.num_speculative_steps = 7
+    spec.sample_pos = torch.tensor([4093, 0, 0, 0, 0, 0, 0, 2041, 0, 0, 0, 0, 0, 0])
+    supplied = []
+    monkeypatch.setattr(AscendDFlashSpeculator, "max_model_len", 4096, raising=False)
+    monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    _capture_factory(monkeypatch, supplied)
+    monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", lambda *args, **kwargs: {})
+
+    with draft_metadata_request_count(spec, 2):
+        spec._build_uniform_attn_metadata(
+            num_reqs=2,
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=16, num_reqs=2),
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=spec.input_buffers.seq_lens,
+            step=8,
+            causal=True,
+        )
+
+    assert supplied[0]["seq_lens_cpu"].tolist() == [4096, 2048]
+    assert supplied[0]["num_computed_tokens_cpu"].tolist() == [4092, 2040]
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
