@@ -67,6 +67,7 @@ class TestMoECommMethod(TestBase):
         comm_impl.token_dispatcher.max_num_tokens_per_rank = 128
         comm_impl.token_dispatcher.ep_world_size = 8
         comm_impl.token_dispatcher.ep_rank_id = 0
+        comm_impl.token_dispatcher.fault_tolerance_enabled = False
         comm_impl.get_symm_buffer_for_mega_moe = MagicMock(return_value="symm_buffer")
         comm_impl.mega_moe_symm_buffer = None
         return comm_impl
@@ -116,6 +117,9 @@ class TestMoECommMethod(TestBase):
     @patch("vllm_ascend.ops.fused_moe.moe_comm_method.logger.warning_once")
     @patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_mc2_group")
     def test_mega_moe_symm_buffer_uses_safe_capacity_for_d_node(self, mock_get_mc2_group, mock_warning_once):
+        # Node roles no longer gate the capacity: a configured mega_moe_max_tokens
+        # (32768) is clamped to the absolute safe upper bound (1024) on every
+        # node, decode-only included, with a warning explaining the clamp.
         self.mock_ascend_config.mega_moe_max_tokens = 32768
         mock_mc2_group = MagicMock()
         mock_mc2_group.device_group = "mc2_group"
@@ -126,7 +130,8 @@ class TestMoECommMethod(TestBase):
 
         call_args = comm_impl.get_symm_buffer_for_mega_moe.call_args
         self.assertEqual(call_args.kwargs["max_recv_token_num"], 1024)
-        mock_warning_once.assert_not_called()
+        mock_warning_once.assert_called_once()
+        self.assertIn("mega_moe_max_tokens", mock_warning_once.call_args.args[0])
 
     def test_apply_cann_mega_moe_passes_oai_kwargs_when_supported(self):
         captured = {}
@@ -471,7 +476,6 @@ class TestMoECommMethod(TestBase):
                 ),
                 activation="silu",
                 need_trans=False,
-                dynamic_eplb=False,
                 quant=MoEQuantParams(),
             ),
             quant_method=quant_method,

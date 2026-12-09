@@ -1,10 +1,15 @@
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from vllm.config.ec_manager_config import EncoderCacheManagerMetadata
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.request import Request
+
+# This is Ascend's local policy payload; inheriting object does not add
+# native MRv2 transport.
+_ScoreMetadataBase = object
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -21,7 +26,7 @@ class CacheEntry:
 
 
 @dataclass
-class ScoreEncoderCacheManagerMetadata(EncoderCacheManagerMetadata):
+class ScoreEncoderCacheManagerMetadata(_ScoreMetadataBase):
     promoting_mm_hashes: list[str]
     cpu_get_encoder_mm_hashes: list[str]
     npu_freed: list[str]
@@ -108,6 +113,9 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
 
     def __init__(self, cache_size: int, vllm_config: "VllmConfig"):
         super().__init__(cache_size)
+        # vLLM main keeps per-mm_hash refcounts for a request's cached
+        # inputs; the pinned release tree tracks only the input ids.
+        self.request_hash_refs: dict[str, dict[str, int]] = {}
 
         config = ScoreEncoderCacheConfig.from_dict(vllm_config.ec_manager_config.manager_config)
         # ---------------- NPU cache ----------------
@@ -147,6 +155,8 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
         self.cpu_get_encoder_mm_hashes: list[str] = []  # mm_hashes whose embeddings need to be prefetched from CPU
         self.npu_freed: list[str] = []
         self.cpu_freed: list[str] = []
+        self._planned_cpu_evictions: dict[str, CacheEntry] = {}
+        self._committed_cpu_evictions: dict[str, CacheEntry] = {}
 
         # ---------------- Load model config (used to estimate theoretical compute cost) ----------------
         vision_config = vllm_config.model_config.hf_config.vision_config
@@ -300,7 +310,11 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
             if mm_hash in self.npu_cache:
                 ent.clock = self.max_clock
 
-        self.request_cached_ids.setdefault(request.request_id, set()).add(input_id)
+        cached_ids = self.request_cached_ids.setdefault(request.request_id, set())
+        if input_id not in cached_ids:
+            cached_ids.add(input_id)
+            hash_refs = self.request_hash_refs.setdefault(request.request_id, {})
+            hash_refs[mm_hash] = hash_refs.get(mm_hash, 0) + 1
         return True
 
     def on_request(self):
@@ -315,6 +329,8 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
         input_id: int,
         encoder_compute_budget: int,
         num_embeds_to_schedule: int,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> bool:
         """
         Determine whether CPU cache space can be allocated for the current input.
@@ -346,14 +362,70 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
             return False
 
         while num_embeds > self.cpu_num_free_slots:
-            mm_hash, ent = self.cpu_freeable.popitem(last=False)
-            del self.cpu_cache[mm_hash]
-            if mm_hash not in self.npu_cache:
-                self.cached.pop(mm_hash, None)
-            self.cpu_freed.append(mm_hash)
-            self.cpu_num_free_slots += ent.num_embeds
+            mm_hash = next(iter(self.cpu_freeable))
+            ent = self._evict_cpu(mm_hash, report=pending_evictions is None)
+            if pending_evictions is not None:
+                self._planned_cpu_evictions[mm_hash] = ent
+                pending_evictions.append((mm_hash, ent.num_embeds))
 
         return True
+
+    def _evict_cpu(self, mm_hash: str, *, report: bool) -> CacheEntry:
+        ent = self.cpu_cache[mm_hash]
+        if mm_hash in self.cpu_freeable:
+            del self.cpu_freeable[mm_hash]
+        else:
+            # A hit on the surviving NPU copy can acquire a reference while
+            # the CPU copy is hidden during planning.
+            assert mm_hash in self.npu_cache and self.cached[mm_hash]
+            self.cpu_num_freeable_slots += ent.num_embeds
+        del self.cpu_cache[mm_hash]
+        if mm_hash not in self.npu_cache:
+            self.cached.pop(mm_hash, None)
+        self.cpu_num_free_slots += ent.num_embeds
+        if report:
+            self.cpu_freed.append(mm_hash)
+        return ent
+
+    def _restore_cpu_entry(self, ent: CacheEntry) -> None:
+        mm_hash = ent.mm_hash
+        self.cpu_cache[mm_hash] = ent
+        self.cpu_num_free_slots -= ent.num_embeds
+        if self.cached.setdefault(mm_hash, set()):
+            self.cpu_num_freeable_slots -= ent.num_embeds
+        else:
+            self.cpu_freeable[mm_hash] = ent
+            self.cpu_freeable.move_to_end(mm_hash, last=False)
+
+    @contextmanager
+    def plan_evictions(self) -> Iterator[list[tuple[str, int]]]:
+        """Temporarily hide CPU eviction candidates while planning an input."""
+        evictions: list[tuple[str, int]] = []
+        try:
+            yield evictions
+        finally:
+            for mm_hash, _ in reversed(evictions):
+                self._restore_cpu_entry(self._planned_cpu_evictions.pop(mm_hash))
+
+    def commit_evictions(self, evictions: list[tuple[str, int]]) -> None:
+        for mm_hash, _ in evictions:
+            self._committed_cpu_evictions[mm_hash] = self._evict_cpu(mm_hash, report=True)
+
+    def restore_unused_evictions(self, evictions: dict[str, int]) -> None:
+        restored = set()
+        for mm_hash in reversed(self.cpu_freed):
+            entry = self._committed_cpu_evictions.get(mm_hash)
+            if (
+                entry is not None
+                and mm_hash not in self.cpu_cache
+                and evictions.get(mm_hash) == entry.num_embeds
+                and entry.num_embeds <= self.cpu_num_free_slots
+            ):
+                self._restore_cpu_entry(entry)
+                restored.add(mm_hash)
+        if restored:
+            self.cpu_freed = [mm_hash for mm_hash in self.cpu_freed if mm_hash not in restored]
+        self._committed_cpu_evictions.clear()
 
     def cal_theory_cost_storage_cost(self, seq_len: int) -> float:
         """
@@ -408,18 +480,35 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
         self.cpu_cache[mm_hash] = cache_entry
 
         self.cached[mm_hash].add(request_id)
-        self.request_cached_ids.setdefault(request_id, set()).add(input_id)
+        cached_ids = self.request_cached_ids.setdefault(request_id, set())
+        if input_id not in cached_ids:
+            cached_ids.add(input_id)
+            hash_refs = self.request_hash_refs.setdefault(request_id, {})
+            hash_refs[mm_hash] = hash_refs.get(mm_hash, 0) + 1
 
     def free_encoder_input(self, request: Request, input_id: int) -> None:
         req_id = request.request_id
         mm_hash = request.mm_features[input_id].identifier
-        if req_id in self.request_cached_ids:
-            self.request_cached_ids[req_id].discard(input_id)
-            if not self.request_cached_ids[req_id]:
+        cached_ids = self.request_cached_ids.get(req_id)
+        if cached_ids is not None and input_id in cached_ids:
+            cached_ids.remove(input_id)
+            hash_refs = self.request_hash_refs.setdefault(req_id, {})
+            refs = hash_refs.get(mm_hash, 0)
+            if refs <= 1:
+                hash_refs.pop(mm_hash, None)
+            else:
+                hash_refs[mm_hash] = refs - 1
+            if not cached_ids:
                 del self.request_cached_ids[req_id]
+            if not hash_refs:
+                self.request_hash_refs.pop(req_id, None)
 
         # The mm_hash not in cache or the req_id set is empty
         if not self.cached.get(mm_hash, None):
+            return
+        # A request that still holds another input with the same mm_hash
+        # keeps the entry alive (vLLM main's refcounted release fix).
+        if mm_hash in self.request_hash_refs.get(req_id, ()):
             return
         self.cached[mm_hash].discard(req_id)
         if self.cached[mm_hash]:
@@ -430,6 +519,25 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
         if mm_hash in self.npu_cache and mm_hash not in self.npu_freeable:
             self.npu_freeable[mm_hash] = self.npu_cache[mm_hash]
             self.npu_num_freeable_slots += self.npu_cache[mm_hash].num_embeds
+
+    def try_rollback_allocations(self, request: Request, input_ids: list[int], *, invalidate: bool = True) -> bool:
+        """Release unexecuted CPU allocations when no other request needs them."""
+        cancelled = dict.fromkeys(request.mm_features[i].identifier for i in input_ids)
+        if any(len(self.cached[mm_hash]) > 1 for mm_hash in cancelled):
+            return False
+
+        for input_id in list(self.get_cached_input_ids(request)):
+            if request.mm_features[input_id].identifier in cancelled:
+                self.free_encoder_input(request, input_id)
+        for mm_hash in cancelled:
+            # New score-cache allocations live on the CPU. Once their last
+            # reference is released, the slots are already counted as freeable.
+            self.cpu_num_free_slots += self.cpu_freeable.pop(mm_hash).num_embeds
+            del self.cpu_cache[mm_hash]
+            del self.cached[mm_hash]
+            if invalidate and mm_hash not in self.cpu_freed:
+                self.cpu_freed.append(mm_hash)
+        return True
 
     def get_manager_metadata(self) -> "ScoreEncoderCacheManagerMetadata":
         promoting = self.promoting
@@ -514,11 +622,14 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
         """
         self.cached.clear()
         self.request_cached_ids.clear()
+        self.request_hash_refs.clear()
         self.freeable.clear()
         self.promoting.clear()
         self.cpu_get_encoder_mm_hashes.clear()
         self.npu_freed.clear()
         self.cpu_freed.clear()
+        self._planned_cpu_evictions.clear()
+        self._committed_cpu_evictions.clear()
 
         self.npu_num_free_slots = self.cache_size
         self.npu_num_freeable_slots = self.cache_size

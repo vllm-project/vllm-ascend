@@ -8,18 +8,23 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
-from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 
 
 @pytest.mark.parametrize("graph_mode", [False, True])
-def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatch, graph_mode):
+@pytest.mark.parametrize("use_pcp", [False, True])
+def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatch, graph_mode, use_pcp):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="align"))
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True, mamba_cache_mode="align", use_replayssm=False),
+        num_speculative_tokens=1,
+        num_spec_tokens_for_verification=1,
+    )
     builder.use_full_cuda_graph = graph_mode
-    builder.kv_cache_spec = MambaSpec(
+    builder.kv_cache_spec = LegacyMambaSpec(
         block_size=8,
         shapes=((3, 4), (2, 2)),
         dtypes=(torch.bfloat16, torch.float32),
@@ -30,6 +35,7 @@ def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatc
     original = table.clone()
     starts = torch.tensor([0, 6, 12, 18, 24], dtype=torch.int32)
     expected = None
+    pcp_context = object() if use_pcp else None
 
     def parent_build(self, prefix, common, accepted, draft_counts, fast_build):
         assert not self.use_full_cuda_graph
@@ -49,9 +55,17 @@ def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatc
             query_start_loc_cpu=starts,
             seq_lens=torch.tensor(lengths, dtype=torch.int32),
             block_table_tensor=table,
+            pcp_context=pcp_context,
         )
-        common.replace = lambda common=common, **updates: SimpleNamespace(**(vars(common) | updates))
-        builder.build(0, common, num_actual_reqs=3 if graph_mode else None)
+
+        def replace_common(common=common, **updates):
+            # Dataclass replacement does not retain dynamically attached PCP context.
+            values = {name: value for name, value in vars(common).items() if name != "pcp_context"}
+            return SimpleNamespace(**(values | updates))
+
+        common.replace = replace_common
+        metadata = builder.build(0, common, num_actual_reqs=3 if graph_mode else None)
+        assert metadata.pcp_context is pcp_context
         assert builder.use_full_cuda_graph is graph_mode
         torch.testing.assert_close(table, original, atol=0, rtol=0)
 
@@ -64,7 +78,7 @@ def test_upstream_context_creation_uses_ascend_patch_and_caches(monkeypatch):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
     builder.recoverssm_context = None
     builder.layer_names = ["layer0", "layer1"]
-    layers = [object(), object()]
+    layers = [SimpleNamespace(recoverssm_backend="triton") for _ in builder.layer_names]
     builder.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm5_next")),
         cache_config=SimpleNamespace(use_replayssm=True),
@@ -79,7 +93,13 @@ def test_upstream_context_creation_uses_ascend_patch_and_caches(monkeypatch):
     monkeypatch.setattr(KDARecoverSSMCommitContext, "create", create)
     assert builder._get_recoverssm_context() is context
     assert builder._get_recoverssm_context() is context
-    create.assert_called_once_with(layers, spec_query_len=6, max_num_reqs=12)
+    create.assert_called_once()
+    args, kwargs = create.call_args
+    assert args == (layers,)
+    assert kwargs["spec_query_len"] == 6
+    assert kwargs["max_num_reqs"] == 12
+    # Both supported versions use the Triton commit backend.
+    assert kwargs.get("backend", "triton") == "triton"
 
 
 @pytest.mark.parametrize("model_type", ["glm5_next", "glm5_next_text", "kimi_k3", None])
@@ -102,7 +122,9 @@ def test_context_patch_is_limited_to_enabled_glm(monkeypatch, model_type, enable
 
 def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="none"))
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
+    )
     builder.use_full_cuda_graph = True
     starts = torch.tensor([0, 6, 12, 18, 24], dtype=torch.int32)
     drafts = torch.full((4,), 5, dtype=torch.int32)
@@ -205,7 +227,9 @@ def test_eager_fallback_keeps_metadata_when_graph_staging_does_not_fit(batch, co
 @pytest.mark.parametrize("actual_reqs", [0, 1, 2, 3])
 def test_padding_offsets_stay_on_device_without_host_copy(monkeypatch, actual_reqs):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="none"))
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
+    )
     builder.use_full_cuda_graph = True
     cpu_starts = torch.tensor([0, 1, 5, 11, 17], dtype=torch.int32)
     device_starts = cpu_starts.clone()

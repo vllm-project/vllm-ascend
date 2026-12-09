@@ -102,7 +102,6 @@ function(op_add_subdirectory OP_LIST OP_DIR_LIST)
         )
         if(BUILD_OPEN_PROJECT AND (NOT BUILD_OPS_RTY_KERNEL))
             file(GLOB CANNDEV_OPS_HOST_CMAKE_FILES
-                "${CMAKE_CURRENT_SOURCE_DIR}/mla_preprocess/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/posembedding/**/op_host/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/moe/**/op_host/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ffn/**/op_host/CMakeLists.txt"
@@ -700,8 +699,16 @@ function(add_bin_compile_target)
                 TILINGKEY_PAR_COMPILE=1
                 BIN_FILENAME_HASHED=1
             )
+            set(_CACHE_COMMAND_ENV)
             if (ENABLE_OPS_HOST OR ENABLE_HOST_TILING)
-                list(APPEND _CACHE_SET_ENV ASCEND_CUSTOM_OPP_PATH=${CUSTOM_DIR})
+                # Normalize the generated OPP root with the command. Its host
+                # definitions are already covered by the operator source hash.
+                set(_CACHE_COMMAND_ENV env ASCEND_CUSTOM_OPP_PATH=${CUSTOM_DIR})
+            endif()
+
+            set(_CACHE_EXCLUDES "*.md" "*.rst" "README" "docs" "docs/**")
+            if (NOT ENABLE_TEST AND NOT BENCHMARK)
+                list(APPEND _CACHE_EXCLUDES "tests" "tests/**")
             endif()
 
             # Compile every action into a private directory. Multiple
@@ -737,9 +744,10 @@ function(add_bin_compile_target)
                 RECIPE_FILE ${bin_script}
                 ENVIRONMENT_PROFILE ascendc
                 ENVIRONMENT_FILE ${_CACHE_ENVIRONMENT_FILES}
-                NORMALIZE_PATH ${ASCEND_CANN_PACKAGE_PATH}
+                NORMALIZE_PATH ${ASCEND_CANN_PACKAGE_PATH} ${CUSTOM_DIR}
+                EXCLUDE ${_CACHE_EXCLUDES}
                 SET_ENV ${_CACHE_SET_ENV}
-                COMMAND bash ${bin_script} ${OP_SRC_OUT_DIR}/${op_type}.py ${_CACHE_ACTION_STAGE_DIR}
+                COMMAND ${_CACHE_COMMAND_ENV} bash ${bin_script} ${OP_SRC_OUT_DIR}/${op_type}.py ${_CACHE_ACTION_STAGE_DIR}
             )
 
             if(CMAKE_GENERATOR MATCHES "Unix Makefiles")

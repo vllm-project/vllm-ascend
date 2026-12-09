@@ -35,18 +35,21 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
         raw_key_cache = SimpleNamespace(prefix="raw")
         output_width = 4
 
-        def __call__(self, *args):
+        def __call__(self, *args, **kwargs):
             order.append("indexer_update")
-            return torch.zeros(2, self.output_width, dtype=torch.int32)
+            selected = torch.zeros(2, self.output_width, dtype=torch.int32)
+            return selected, None
 
     owner = SimpleNamespace(
         layer_name="main",
+        hisparse_cache=None,
         kv_cache=(torch.zeros(1), torch.zeros(1)),
         indexer=Indexer(),
         topk_indices_buffer=torch.zeros(2, 4, dtype=torch.int32),
         impl=SimpleNamespace(
             do_kv_cache_update=lambda *args: order.append("main_kv_update"),
             forward_qsa=lambda *args, **kwargs: order.append("attention"),
+            forward=lambda *args, **kwargs: order.append("attention"),
         ),
     )
     value = torch.zeros(2, 4)

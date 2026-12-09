@@ -7,16 +7,19 @@
   then reconstruct only the accepted recurrent state after sampling. Commit also
   compacts the convolution history prepared by the caller. This supports GLM
   speculative decoding without keeping a full recurrent checkpoint per draft.
-- **Formula**: For one head, let `S` have shape `[V, K]`, and normalize nonzero
-  query/key vectors to unit L2 norm; zero vectors remain zero. Scale the normalized
-  query by `K**-0.5`. With `a = exp(A_log)` and `x = raw_g + dt_bias`:
+  Kimi K3/K3.1 and GLM use request-indexed temporary records.
+- **Formula**: For one head, let `S` have shape `[V, K]`. Normalize each query/key
+  vector `z` as `z / sqrt(sum(z * z))` over its `K` components. A zero vector stays
+  zero. Scale the normalized query by `K**-0.5`. With `a = exp(A_log)` and
+  `x = raw_g + dt_bias`:
 
   ```text
   g = lower_bound * sigmoid(a * x)       if lower_bound is not None
       -a * softplus(x)                  otherwise
   decay = exp(g)
   decayed_state = S * decay[None, :]
-  correction = sigmoid(raw_beta) * (v - decayed_state @ normalized_k)
+  beta = sigmoid(raw_beta)
+  correction = beta * (v - decayed_state @ normalized_k)
   next_state = decayed_state + correction[:, None] * normalized_k[None, :]
   output = next_state @ normalized_scaled_q
   ```
@@ -29,33 +32,35 @@
      register-held recurrence, writes outputs and compact records, and leaves the
      persistent checkpoint unchanged. Null-page rows produce zero output and do
      not write records.
-  2. `_prepare_commit_plan_kernel` maps speculative rows to sampler rows, clamps
-     accepted lengths to the query length and window capacity, and prepares final
-     and optional boundary destinations. Null pages and zero accepted lengths
-     become no-op plan entries.
-  3. `_compact_conv_state_kernel` copies the accepted convolution history to its
-     destination. For history length `W` and accepted length `c > 0`, the source
-     interval is `[c - 1, c - 1 + W)` and the destination interval is `[0, W)`.
+  2. The shared [`prepare_commit_plan()`](prepare_commit_plan.md) wrapper maps
+     speculative rows to sampler rows, clamps accepted lengths to the query
+     length and window capacity, and prepares final and optional boundary
+     destinations. Null pages and zero accepted lengths become no-op plan
+     entries.
+  3. The shared [`compact_conv_state()`](compact_conv_state.md) wrapper copies
+     the accepted convolution history to the final and optional boundary pages
+     selected by the plan. For history length `W` and accepted length `c > 0`,
+     the source interval is `[c - 1, c - 1 + W)` and the destination interval is
+     `[0, W)`.
   4. `_commit_kda_state_kernel` traverses the accepted records backwards,
      accumulates decay/products and correction outer products, and writes the
-     reconstructed recurrent checkpoint. `_commit_kda_state_grouped_kernel`
-     performs the same operation for two adjacent heads per program on its A5
-     fast path. All aligned contexts use two disjoint on-device request filters
+     reconstructed recurrent checkpoint. All aligned contexts use two disjoint on-device request filters
      to separate commits with and without a boundary snapshot. Non-crossing
      requests use two matrix buffers; crossing requests retain the existing
-     six-buffer recovery path. A5 uses grouped heads for FP32 `H32/H64`,
-     `K=V=128`; other layouts use the ordinary kernel with UB-bounded value tiles.
+     six-buffer recovery path. A5 distributes single-head value tiles across vector cores.
 - **Supported modes**: Atlas A3 and Ascend 950DT (A5), inference only, eager and
   NPU graph execution. Atlas A2 and 950PR are not validated by these tests.
   Operator validation is separate from model/worker integration. Serving
-  configuration and restrictions are documented in the GLM RecoverSSM feature
-  guide; low-level align arguments alone do not establish model support.
+  configuration and restrictions are documented in the model-specific
+  RecoverSSM feature guide; low-level align arguments alone do not establish
+  model support.
 
 ## Parameters
 
 Notation: `B` speculative requests, `T` flattened tokens, `H` local heads,
 `K/V` key/value widths, `P` cache pages, `Q` speculative-window capacity,
-`L` local KDA layers, `C` convolution channels, `W` convolution history length.
+`L` local KDA layers, `C` convolution channels, `W` convolution history length,
+`R` temporary record slots (`R >= B`).
 An optional argument's default is part of its description.
 
 ### `kda_recoverssm_verify`
@@ -64,13 +69,13 @@ An optional argument's default is part of its description.
 | --- | --- | --- | --- | --- |
 | `q`, `k`, `raw_g` | Input | Query, raw key, raw gate, each `[1, T, H, K]` | BF16 / FP16 | ND; token-strided views allowed |
 | `v` | Input | Values `[1, T, H, V]` | Same activation dtype | ND |
-| `raw_beta` | Input | Raw update gate `[1, T, H]`; sigmoid is applied internally | Same activation dtype | ND |
+| `raw_beta` | Input | Update gate `[1, T, H]`; sigmoid is applied internally | Activation dtype / FP32 | ND |
 | `A_log` | Input | Per-head log decay scale `[H]` | FP32 in validated callers | Contiguous ND |
 | `dt_bias` | Input | Gate bias with `H * K` elements | FP32 in validated callers | Contiguous ND |
 | `lower_bound` | Attribute | Gate lower bound; `None` selects negative softplus instead of bounded sigmoid | Python float / `None` | Scalar / N/A |
 | `checkpoint_state` | Input | Persistent recurrent state `[P, H, V, K]`, read-only during verification | FP32 / BF16 | Paged ND, explicit strides |
-| `correction_cache` | Output | Per-token correction records `[P, H, Q, V]` | FP32 | Paged ND, explicit strides |
-| `kg_cache` | Output | Raw key and raw gate concatenated on the last axis, `[P, H, Q, 2 * K]` | Same dtype as `k` | Paged ND, explicit strides |
+| `correction_cache` | Output | Per-token correction records `[R, H, Q, V]` indexed by request | FP32 | ND, explicit strides |
+| `kg_cache` | Output | Raw key and gate, `[R, H, Q, 2 * K]` indexed by request | Same dtype as `k` | ND, explicit strides |
 | `query_start_loc` | Input | Nondecreasing token offsets `[B + 1]` | INT32 / INT64 | Strided 1D |
 | `state_indices` | Input | Source page per speculative row `[B]`; values at or below `NULL_BLOCK_ID` select null rows | INT32 | Strided 1D |
 | `spec_query_len` | Attribute | `Q`, normally `num_speculative_tokens + 1` | Python int | Positive scalar |
@@ -91,12 +96,13 @@ Required layer fields:
 | --- | --- | --- | --- | --- |
 | `kv_cache[0]` | Input/Output | Convolution state; normalized view `[P, C, Q + W - 1]` | BF16 in validated callers | Paged ND; channel-first or token-first physical layout |
 | `kv_cache[1]` | Input/Output | Recurrent checkpoint `[P, H, V, K]` | FP32 / BF16 | Paged ND |
-| `kv_cache[2]` | Input | Correction records from verification `[P, H, Q, V]` | FP32 | Paged ND |
-| `kv_cache[3]` | Input | Key/gate records from verification `[P, H, Q, 2 * K]` | BF16 / FP16 | Paged ND |
+| `recoverssm_records` | Input | Correction and key/gate scratch buffers with `R >= max_num_reqs` | FP32 and activation dtype | Request-indexed ND |
 | `A_log` | Input | Decay parameter with `H` elements, stacked as `[L, H]` internally | FP32 in validated callers | ND |
 | `dt_bias` | Input | Gate bias with `H * K` elements, stacked as `[L, H, K]` internally | FP32 in validated callers | ND |
 | `gate_lower_bound` | Attribute | Shared `lower_bound` across layers | Python float / `None` | Scalar / N/A |
 | `local_num_heads`, `head_dim` | Attribute | `H` and `K`, used to view gate parameters | Python int | Positive scalars |
+
+Each context uses two cache tensors plus request-indexed `recoverssm_records`.
 
 ### `KDARecoverSSMCommitContext.commit`
 
@@ -114,9 +120,8 @@ Required layer fields:
 
 Internal kernel arguments consist of the tensors above, INT64 base-address and
 per-layer stride tables, element-stride scalars, `NULL_BLOCK_ID` and shape/tile
-attributes. `K`, `V`, `BK`, `BV`, `NUM_HEADS`, `SPEC_QUERY_LEN`, `UNROLL_COMMIT`, gate/align flags,
-`BLOCK_D`, `BLOCK_HISTORY`, `DIM_STRIDE`, `USE_1D_CHANNEL_GATHER` and grouped-head tile
-`BH` specialize their respective kernels. The plan's `HAS_REQUEST_INDICES` and `ALIGN_MODE` are derived
+attributes. `K`, `V`, `BK`, `BV`, `NUM_HEADS`, `SPEC_QUERY_LEN`, gate/align flags,
+`BLOCK_D`, `BLOCK_HISTORY`, `DIM_STRIDE`, `USE_1D_CHANNEL_GATHER` specialize their respective kernels. The plan's `HAS_REQUEST_INDICES` and `ALIGN_MODE` are derived
 from optional pointer presence by `triton.heuristics`. Address tables and context
 buffers are implementation-owned, not user outputs to replace between replays.
 The existing plan kernel also produces two predicated accepted-length arrays:
@@ -151,30 +156,38 @@ for single-layer calls; it does not introduce a layer-count constexpr.
   persistent state/history. Rejected suffix records are not read by commit.
 - The caller prepares convolution state before commit. Commit writes only the
   accepted checkpoint destinations and the first `W` convolution positions;
-  verification writes only `out` and the valid correction/key/gate record spans.
+  verification writes `out` and the valid correction/key/gate record spans.
+  On A5 the Kimi and GLM5Next integration also supplies two contiguous BF16
+  buffers of shape `[capacity, H, Q, K]` per layer. Verify stores the decay
+  and normalized key once per valid record. Commit loads both into FP32 for state updates. Together
+  the buffers require `4 * capacity * H * Q * K` bytes per layer. Callers
+  that omit these optional buffers can still commit from the raw records.
+  When the A5 model commit context has a complete decay address table, verify leaves the raw gate half of the
+  key/gate record untouched. Its allocation and strides are preserved. The standalone verify default writes both halves.
   Input/output buffers must not alias these write regions unexpectedly.
 - `block_table`, `num_computed_tokens` and `mamba_block_size` must either all be
   absent or all be supplied. Low-level align can additionally write a boundary
   checkpoint/history; full align commit is not covered by the GLM `none`-mode
   serving validation. Compact's align copy path has separate exact-copy tests.
+  In `align` mode, the final checkpoint is written to the page containing the
+  last accepted token. If that token ends exactly at a page boundary, commit
+  writes the current page even when the next page has not been allocated.
 - Normalization and nonlinear arithmetic operate on FP32 values after existing
   load-time conversions. Output is stored in the activation dtype; checkpoints
   retain their storage dtype. This does not change caller tensor dtype/layout.
   Finite, non-overflowing inputs/intermediates are the validated numerical domain.
 - A3 verification/commit use value tiles no larger than 64. A5 can select 128
-  where its occupancy/layout rules permit. Grouped commit requires A5, FP32 state,
-  `K = V = 128` and `H` in `{32, 64}`; an align table is supported through the
-  disjoint request filters.
-  The window is supplied by
-  the caller rather than restricted to six tokens. Other supported cases use
-  ordinary commit. A3 strided convolution compaction uses 256-channel
+  where its occupancy/layout rules permit. The caller supplies the window. A3 strided convolution compaction uses 256-channel
   tiles; A5 and contiguous-channel compaction retain 4096-channel tiles.
-  Ordinary and aligned grouped commit cap their value tiles using the existing
+  State and boundary commit cap their value tiles using the existing
   `triton_utils.get_ub_size_bytes()` result, the key tile and align buffers.
   A3 iterates accepted records at runtime to avoid compiler-expanded matrix
-  lifetimes; A5 retains static unrolling for both ordinary and grouped commit.
+  lifetimes. Ordinary A5 non-boundary launches use one program per reported
+  vector core and one buffer stage. Tiles are ordered by request, layer, head and value tile. Each program
+  starts at its own index and advances by the number of programs. The kernel unrolls the configured
+  window and applies the update only to steps in each request's accepted prefix.
   The estimate covers two matrix buffers without boundary reconstruction and
-  six per head for the ordinary or grouped boundary recovery path.
+  six per head for the boundary recovery path.
   Non-crossing aligned requests do not reserve boundary matrices.
   Two rows' worth of vector temporaries
   are reserved before rounding down to a power of two. Context creation initializes
@@ -196,9 +209,9 @@ for single-layer calls; it does not introduce a layer-count constexpr.
   in `vllm_ascend/ops/triton/kda/recoverssm.py`. It implements the paged verify and
   accepted-state commit contracts for Ascend GLM KDA.
 - **Differences**:
-    - Q/K normalization follows AscendC KDA: no squared-norm epsilon is added to
-    nonzero vectors, and zero vectors normalize to zero.
-    - FP32 recurrent arithmetic, explicit strided paged records and batched
+    - Verify and both commit paths use guarded unit L2 normalization for Q/K.
+      The squared norm uses FP32 reduction.
+    - FP32 recurrent arithmetic, explicit strided request records and batched
     multi-layer commit are used for Ascend. Persistent state is not advanced
     during verification.
     - Verify avoids the final unnecessary full-state update. A3 ordinary commit
@@ -212,8 +225,9 @@ for single-layer calls; it does not introduce a layer-count constexpr.
 
 The NPU test file uses an independent CPU FP64 forward recurrence for verify
 outputs, FP32 correction records and accepted states. Raw key/gate records and
-convolution compaction are compared exactly. AscendC is an additional reference
-for zero/small-norm inputs, rather than the only mathematical reference.
+convolution compaction are compared exactly. The same FP64 recurrence covers
+zero and small-norm inputs, including the state after each selected accepted
+prefix.
 
 Each arithmetic comparison uses the **actual output storage dtype**, computes
 errors on CPU in FP64, and enforces both criteria:
@@ -228,7 +242,7 @@ At least 99% of elements must satisfy
 `abs(actual - golden) <= atol + rtol * abs(golden)`, and **all** elements must have
 absolute error at most `max(fixed_limit, 32 * ULP_1.0(output_dtype))`. Non-finite
 results/references fail. Pure data movement and unchanged regions require exact
-agreement. The small-norm AscendC tests also retain their stronger regression
+agreement. The small-norm FP64 tests also retain their stronger regression
 tolerances. JUnit properties record each comparison's dtype, element counts,
 tolerances, pass ratio, maximum error and error limit; comparisons are not pooled
 to conceal a failed output.
@@ -239,23 +253,30 @@ multi-step recovery, sampler-row mappings, page/head padding, metadata strides,
 null/empty rows, rejected-all and rejected-suffix records, ragged tiles,
 sigmoid/softplus gates, both convolution layouts and exact untouched regions.
 The same test file also covers full align commit across/exactly at/before a page
-boundary, mixed per-layer convolution layouts, and ordinary/grouped commit with
+boundary, mixed per-layer convolution layouts, and state commit with
 the model's B11/B12 and L11/L12 pool strides. The L34 cases are capacity stress
 tests: actual GLM contexts split the 34 KDA layers into groups of 11/11/12.
 Pool-stride cases retain the recorded strides with B+2 pages and independent
 per-layer allocations; they do not reproduce every shared-pool address alias.
 The criteria themselves test the 99% boundary and independently failing the
 ratio or maximum-error gate.
-Window regressions explicitly check the selected ordinary/grouped path for
+The request-indexed regression
+`test_request_records_recover_permuted_pages_and_sampler_rows` permutes physical
+cache pages and sampler rows independently of speculative request rows. It
+checks that verify and commit use the same request's scratch records, including
+rejected suffixes filled with NaNs, null pages, and eager/graph execution.
+`test_multilayer_paged_commit_maps_sampler_rows_and_compacts_conv` additionally
+checks sampler-row mapping and convolution compaction across layers.
+
+Window regressions explicitly check the selected commit path for
 Q1/Q2/Q4/Q6/Q8, both local head counts and eager/graph execution, with additional
-FP16 and unbounded-gate cases. This prevents a fixed-window fallback from masking
-missing grouped-kernel coverage.
+FP16 and unbounded-gate cases.
 
 Aligned-routing tests cover H8/H16/H32/H64, FP32/BF16 states, K=V=128 and
 masked/non-square K/V dimensions, mixed boundary membership, strided metadata,
 in-place/out-of-place destinations and eager/NPU graph execution.
 They check that the disjoint accepted-length arrays sum to the full commit lengths
-and that ordinary/grouped dispatch preserves boundary snapshots and untouched pages.
+and that state commit preserves boundary snapshots and untouched pages.
 
 ```bash
 pytest -sv -o junit_family=xunit1 \
@@ -317,6 +338,27 @@ result for the tested configuration, not a guarantee for arbitrary shapes or
 low-level align serving. Explicit specialization attributes are listed above;
 runtime strides may still trigger Triton type/alignment specialization.
 
+### A5 verify and state commit latency with FP32 vector records
+
+Measured on one Ascend950DT with main at `7844c21` and the raw-gate store change at `c08a320`. BF16 activations and FP32 state. Each value is the median of 12 paired samples with 16 graph replays per sample. Each graph includes one verify per layer and the first state commit. State reset, plan and convolution are outside the timed interval. Full means every request accepts Q tokens. The mixed ramp cycles through lengths 0 to Q; the alternating and clustered cases contain equal numbers of zero- and full-acceptance requests.
+
+| B / L / H / K / V / Q | Acceptance per request | main (µs) | FP32 records at `c08a320` (µs) |
+|---|---|---:|---:|
+| 30 / 23 / 12 / 128 / 128 / 4 | full | 1395.09 | 1318.14 |
+| 30 / 23 / 12 / 128 / 128 / 4 | mixed ramp | 1299.83 | 1250.26 |
+| 30 / 23 / 12 / 128 / 128 / 4 | 0/full alternating | 1263.42 | 1215.07 |
+| 30 / 23 / 12 / 128 / 128 / 4 | 0/full clustered | 1394.67 | 1316.90 |
+| 12 / 11 / 32 / 128 / 128 / 6 | full | 901.24 | 867.65 |
+| 12 / 11 / 32 / 128 / 128 / 6 | mixed ramp | 834.46 | 818.86 |
+| 12 / 11 / 32 / 128 / 128 / 6 | 0/full alternating | 827.20 | 807.53 |
+| 12 / 11 / 32 / 128 / 128 / 6 | 0/full clustered | 901.42 | 867.74 |
+| 12 / 11 / 64 / 128 / 128 / 6 | full | 1741.84 | 1678.88 |
+| 12 / 11 / 64 / 128 / 128 / 6 | mixed ramp | 1612.64 | 1585.68 |
+| 12 / 11 / 64 / 128 / 128 / 6 | 0/full alternating | 1587.73 | 1547.29 |
+| 12 / 11 / 64 / 128 / 128 / 6 | 0/full clustered | 1741.89 | 1677.84 |
+
+Across all 12 cases, verify outputs matched main elementwise. Raw keys matched their inputs and all tested raw-gate slots retained the NaN sentinel on the optimized path. Direct and context commit state checks and adjacent page guards passed. Maximum absolute checkpoint difference from main was 1.49e-08. The sampled FP64 recurrence had maximum absolute error 1.77e-08.
+
 ### Extracted-source validation
 
 This split preserves the latest operator and tests from PR #19133 at
@@ -334,19 +376,16 @@ evidence; the operator-only split does not enable or revalidate serving.
 
 ### Configured-window regression
 
-Both commit kernels require the caller's `SPEC_QUERY_LEN`; neither supplies a
-six-token default. Grouped dispatch and compilation have no six-token-only
-condition. The configured positive window bounds A3 runtime iteration
-and controls A5 `tl.static_range`.
+The caller supplies the window. A3 iterates over the accepted prefix at runtime.
+A5 ordinary commit unrolls the window and guards each step by the accepted length.
 The 30 path cases check Q1/Q2/Q4/Q6/Q8, H16/H32/H64, eager/graph execution,
 FP16/BF16 activations, bounded/unbounded gates, null/zero-acceptance rows,
 accepted-prefix recovery, and the actual selected kernel.
 
-For the original Q6 configuration, six A5 B11/B12 and accepted-length 1/3/6
+Historically, for the original Q6 configuration, six A5 B11/B12 and accepted-length 1/3/6
 cases were measured against `b7ec33b35` using the same alternating graph
 microbenchmark. Committed checkpoints were identical; grouped commit latency
-changes ranged from -0.52% to +0.21%. The arithmetic bodies and Q6
-dispatch are unchanged; the source comparison is recorded with the tests.
+changes ranged from -0.52% to +0.21%. The tests record that historical comparison.
 
 ### UB compatibility regression
 
@@ -388,6 +427,6 @@ device-property cache and does not create a new per-iteration compilation parame
 The multi-layer and multi-step cases in
 `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kda_recoverssm_npu.py`
 show how to allocate page views, call `kda_recoverssm_verify`, construct a commit
-context and commit accepted prefixes. Model activation and configuration will be
-provided by the framework follow-up. This operator test does not establish
-model dataset accuracy or serving performance.
+context and commit accepted prefixes. Model activation and configuration are
+described in the model-specific feature guide. The operator test does not
+establish model dataset accuracy or serving performance.
