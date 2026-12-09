@@ -1203,7 +1203,7 @@ def test_greedy_bonus_multiblock_all_neginf_nan_and_ties(dtype):
     # Row 2: equal max in block 0 and block 1 (tl.argmax tie-breaks to lowest block)
     target_logits[2, 33] = 4.0
     target_logits[2, _RESAMPLE_BLOCK_SIZE + 5] = 4.0
-    # Row 3: all NaN across every block (exercises NaN->-inf sanitization and block-0 clamp)
+    # Row 3: all NaN across every block (exercises NaN->-inf sanitization and num_blocks - 1 clamp)
     target_logits[3, :] = float("nan")
 
     sampled = torch.full((4, 1), -1, dtype=torch.int64, device=DEVICE)
@@ -1272,3 +1272,83 @@ def test_greedy_bonus_business_vocab_matches_pytorch_argmax(dtype):
 
     assert num_sampled.cpu().tolist() == [1] * num_reqs
     assert torch.equal(sampled[:, 0], expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_mixed_greedy_and_stochastic_high_u_and_draft_temp():
+    """Mixed greedy/stochastic batch preserves draft_temperature scaling and high-u finalization."""
+    vocab_size = 5 * _RESAMPLE_BLOCK_SIZE  # 5 blocks (< PADDED_NUM_BLOCKS=8)
+    lengths = [2, 2, 2, 2]
+    target_logits = torch.full((8, vocab_size), float("-inf"), dtype=torch.float32, device=DEVICE)
+    # Req 0: greedy bonus (row 1) with full-NaN block 0 and argmax in block 4.
+    target_logits[1, :_RESAMPLE_BLOCK_SIZE] = float("nan")
+    target_logits[1, 4 * _RESAMPLE_BLOCK_SIZE + 99] = 18.0
+    # Req 1: greedy non-bonus rejection (row 2) preserves pre-filled verification token.
+    target_logits[2, 123] = 10.0
+    # Req 2: stochastic full-draft residual (row 4) with draft_temperature != temperature and high u.
+    # Suppressing both block 0 (776) and block 3 (3 * _RESAMPLE_BLOCK_SIZE + 42) under draft_temperature=0.5
+    # leaves only token 777 with positive residual mass; ignoring draft_temperature in either kernel
+    # deterministically changes the sampled token away from 777.
+    target_logits[4, 776] = 0.1
+    target_logits[4, 777] = 0.0
+    target_logits[4, 3 * _RESAMPLE_BLOCK_SIZE + 42] = 0.0
+    # Req 3: stochastic bonus (row 7) with high u=1-2^-24 and draft_temperature=0.0.
+    # Putting 2^-22 mass in block 4 makes u * total_mass > 1.0 = block_prefix[0], deterministically
+    # crossing into block 4 (whereas lower u selects token 19 in block 0).
+    target_logits[7, 19] = 0.0
+    target_logits[7, 4 * _RESAMPLE_BLOCK_SIZE + 42] = float(torch.log(torch.tensor(2**-22)).item())
+
+    draft_logits = torch.full((4, 1, vocab_size), -15.0, dtype=torch.bfloat16, device=DEVICE)
+    draft_logits[2, 0, 776] = 10.0
+    draft_logits[2, 0, 3 * _RESAMPLE_BLOCK_SIZE + 42] = 10.0
+
+    sampled = torch.full((4, 2), -1, dtype=torch.int64, device=DEVICE)
+    sampled[1, 0] = 777
+    num_sampled = torch.tensor([1, 0, 0, 1], dtype=torch.int32, device=DEVICE)
+    temperature = torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.float32, device=DEVICE)
+    draft_temperature = torch.tensor([0.0, 0.0, 0.5, 0.0], dtype=torch.float32, device=DEVICE)
+    target_lse = torch.tensor(
+        [0.0, 0.0, torch.logsumexp(target_logits[4:5], dim=-1).item(), 0.0],
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    draft_lse = torch.tensor(
+        [0.0, 0.0, torch.logsumexp(draft_logits[2, 0:1].float() / 0.5, dim=-1).item(), 0.0],
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed = torch.full((4,), 42, dtype=torch.int64, device=DEVICE)
+    pos = torch.tensor([1, 2, 3, 4, 3811159, 3811160, 5, 13740194], dtype=torch.int32, device=DEVICE)
+    draft_sampled = torch.tensor([-1, 10, -1, 11, -1, 0, -1, 12], dtype=torch.int64, device=DEVICE)
+
+    resample(
+        sampled=sampled,
+        num_sampled=num_sampled,
+        target_logits=target_logits,
+        target_rejected_logsumexp=target_lse,
+        draft_logits=draft_logits,
+        draft_rejected_logsumexp=draft_lse,
+        cu_num_logits=_cu_num_logits(lengths),
+        expanded_idx_mapping=_expanded_mapping(lengths),
+        draft_sampled=draft_sampled,
+        temperature=temperature,
+        seed=seed,
+        pos=pos,
+        has_draft_logits=True,
+        draft_temperature=draft_temperature,
+    )
+    torch.npu.synchronize()
+
+    assert num_sampled.cpu().tolist() == [2, 1, 1, 2]
+    assert int(sampled[0, 0].item()) == -1
+    assert int(sampled[0, 1].item()) == 4 * _RESAMPLE_BLOCK_SIZE + 99
+    assert int(sampled[1, 0].item()) == 777
+    assert int(sampled[1, 1].item()) == -1
+    assert int(sampled[2, 0].item()) == 777
+    assert int(sampled[2, 1].item()) == -1
+    assert int(sampled[3, 0].item()) == -1
+    assert int(sampled[3, 1].item()) == 4 * _RESAMPLE_BLOCK_SIZE + 42
