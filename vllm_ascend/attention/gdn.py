@@ -667,6 +667,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 device=hidden_states.device,
             )
             if use_combined_scatter:
+                assert metadata is not None
                 scattered_core_attn_out = torch.empty(
                     (
                         metadata.pcp_scatter_idx.numel(),
@@ -725,6 +726,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if input_is_scatter_ordered:
             out, _ = self.out_proj(core_attn_out, input_is_scatter_ordered=True)
         elif use_combined_scatter:
+            assert metadata is not None
             out, _ = self.out_proj(
                 core_attn_out,
                 scatter_idx=metadata.pcp_scatter_idx,
