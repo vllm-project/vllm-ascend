@@ -225,3 +225,10 @@ benchmarks:
     request_rate: 2.5
     baseline: 2251.5954
     threshold: 0.95
+
+test_content:
+  - spec_decode_acceptance
+acceptance_rate:
+  baseline: [0.730, 0.522, 0.364, 0.247, 0.164]
+  tolerance: 0.05
+  benchmark: acc_gpqa

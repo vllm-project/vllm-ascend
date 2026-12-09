@@ -236,5 +236,6 @@ test_content:
   - spec_decode_acceptance
 
 acceptance_rate:
-  baseline: 0.690996
+  baseline: [0.627, 0.395, 0.247, 0.152, 0.094]
   tolerance: 0.05
+  benchmark: acc-gpqa

@@ -182,3 +182,10 @@ benchmarks:
     batch_size: 32
     baseline: 90
     threshold: 10
+
+test_content:
+  - spec_decode_acceptance
+acceptance_rate:
+  baseline: [0.755, 0.464, 0.198]
+  tolerance: 0.05
+  benchmark: acc_aime2025
