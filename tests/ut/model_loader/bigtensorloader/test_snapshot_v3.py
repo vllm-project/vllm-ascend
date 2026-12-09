@@ -29,6 +29,11 @@ from unittest.mock import patch
 import torch
 import torch_npu  # noqa: F401
 from vllm.config import LoadConfig
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.model_loader.reload.direct import direct_reload_active, direct_reload_enabled
+from vllm.model_executor.model_loader.reload.layerwise import record_metadata_for_reloading
+from vllm.model_executor.model_loader.reload.lifecycle import finish_reload, start_reload
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import (
     get_live_param,
     kernel_parameters,
@@ -891,6 +896,137 @@ class TestSnapshotParamLifecycle(unittest.TestCase):
         for model in (fallback, restored):
             self.assertIs(model.linear.weight, model.linear.weight_packed)
             self.assertTrue(torch.equal(model.linear.weight_packed.data, packed))
+
+    @patch("torch.distributed.get_world_size", return_value=1)
+    @patch("torch.distributed.get_rank", return_value=0)
+    def test_v3_rebuild_followed_by_two_production_refits_with_retired_and_alias(self, _r, _w):
+        cpu = torch.device("cpu")
+        btl = "vllm_ascend.model_loader.bigtensorloader.bigtensorloader"
+        processed: list[torch.nn.Module] = []
+
+        class _Method(QuantizeMethodBase):
+            def create_weights(self, layer, *weight_args, **extra_weight_attrs):
+                pass
+
+            def apply(self, layer, *args, **kwargs):
+                return layer.weight
+
+            def process_weights_after_loading(self, layer):
+                processed.append(layer)
+                replace_parameter(layer, "weight", layer.weight.data * layer.absorbed_scale_inv.data[:, None])
+                retire_parameter(layer, "absorbed_scale_inv")
+                move_parameter(layer, "weight_scale_inv", "weight_scale")
+                set_kernel_parameter(layer, "weight_scale", layer.weight_scale_inv.data.t().contiguous().clone())
+
+        quant_method = _Method()
+
+        class _Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layer = torch.nn.Module()
+                self.layer.quant_method = quant_method
+                for name, shape in (("weight", (2, 4)), ("absorbed_scale_inv", (2,)), ("weight_scale_inv", (2, 3))):
+                    p = torch.nn.Parameter(torch.zeros(shape, dtype=torch.float32), requires_grad=False)
+                    p.weight_loader = default_weight_loader
+                    self.layer.register_parameter(name, p)
+
+            def load_weights(self, weights):
+                params = dict(self.named_parameters(remove_duplicate=False))
+                for name, tensor in weights:
+                    params[name].weight_loader(params[name], tensor)
+                return {name for name, _ in weights}
+
+        ckpt_a, ckpt_b, ckpt_c = (
+            {
+                "layer.weight": torch.arange(8, dtype=torch.float32).reshape(2, 4) + base,
+                "layer.absorbed_scale_inv": torch.tensor([s, s + 1.0], dtype=torch.float32),
+                "layer.weight_scale_inv": torch.arange(6, dtype=torch.float32).reshape(2, 3) + inv,
+            }
+            for base, s, inv in ((1.0, 2.0, 10.0), (100.0, 4.0, 20.0), (200.0, 6.0, 30.0))
+        )
+
+        def assert_state(model, ckpt, orig_scale=None, orig_ptr=None):
+            ly = model.layer
+            self.assertIs(ly.weight_scale_inv, ly.weight_scale)
+            self.assertIs(ly.weight_scale if orig_scale is None else orig_scale, ly.weight_scale)
+            self.assertEqual(ly.weight_scale.data_ptr(), ly.weight_scale.data_ptr() if orig_ptr is None else orig_ptr)
+            self.assertIs(ly.weight_scale_inv.weight_loader, default_weight_loader)
+            self.assertEqual(
+                (ly.weight_scale.runtime_name, getattr(ly.absorbed_scale_inv, "retired", False)), ("weight_scale", True)
+            )
+            self.assertIsNone(get_live_param(ly, "absorbed_scale_inv"))
+            self.assertEqual(set(kernel_parameters(ly)), {"weight", "weight_scale"})
+            self.assertTrue(torch.equal(ly.weight_scale.data, ckpt["layer.weight_scale_inv"].t().contiguous()))
+            self.assertTrue(
+                torch.equal(ly.weight.data, ckpt["layer.weight"] * ckpt["layer.absorbed_scale_inv"][:, None])
+            )
+
+        def refit_twice(model, model_config, expect_direct: bool):
+            orig_scale, orig_ptr = model.layer.weight_scale, model.layer.weight_scale.data_ptr()
+            snaps = []
+            for ckpt in (ckpt_b, ckpt_c):
+                start_reload(model)
+                self.assertEqual(direct_reload_active(model), expect_direct)
+                model.load_weights(list(ckpt.items()))
+                finish_reload(model, model_config, cpu)
+                assert_state(model, ckpt, orig_scale, orig_ptr)
+                snaps.append((model.layer.weight.data.clone(), model.layer.weight_scale.data.clone()))
+            self.assertFalse(torch.equal(snaps[0][0], snaps[1][0]))
+            self.assertFalse(torch.equal(snaps[0][1], snaps[1][1]))
+
+        def init_model(**_):
+            m = _Model()
+            record_metadata_for_reloading(m)
+            return m
+
+        for mode in ("layerwise", "direct"):
+            is_direct = mode == "direct"
+            with self.subTest(reload_mode=mode), tempfile.TemporaryDirectory() as mode_dir:
+                processed.clear()
+                vc, mc, fp = self._flatquant_configs(f"retired-alias-{mode}")
+                mc.word_embeddings_untied_by_checkpoint = False
+                self.loader._config = BigTensorConfig(
+                    fast_restore=True, checkpoint_path=mode_dir, bulk_h2d=True, bulk_chunk_mb=1
+                )
+                legacy = _Model()
+                legacy.load_weights(list(ckpt_a.items()))
+                del legacy.layer.absorbed_scale_inv, legacy.layer.weight_scale_inv
+                legacy.layer.register_parameter(
+                    "weight_scale", torch.nn.Parameter(ckpt_a["layer.weight_scale_inv"].t().contiguous(), False)
+                )
+                self.loader._save_snapshot_async(
+                    legacy, fingerprint=fp, removed_params=["layer.absorbed_scale_inv", "layer.weight_scale_inv"]
+                )
+                mp = os.path.join(mode_dir, "0.json")
+                with open(mp, "r+") as f:
+                    manifest = {**json.load(f), "schema_version": 3}
+                    f.seek(0)
+                    json.dump(manifest, f)
+                    f.truncate()
+                with (
+                    patch.dict(os.environ, {"VLLM_RELOAD_MODE": mode}),
+                    patch(f"{btl}.initialize_model", side_effect=init_model),
+                    patch.object(
+                        BigTensorLoader, "load_weights", side_effect=lambda m, _: m.load_weights(list(ckpt_a.items()))
+                    ),
+                ):
+                    self.assertEqual(direct_reload_enabled(), is_direct)
+                    fallback = self.loader.load_model(vc, mc)
+                    deadline = time.monotonic() + 10
+                    while not os.path.exists(mp) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    with open(mp) as f:
+                        self.assertEqual(json.load(f)["schema_version"], 4)
+                    restored = self.loader.load_model(vc, mc)
+                    self.assertEqual(processed, [fallback.layer])
+                    assert_state(fallback, ckpt_a)
+                    assert_state(restored, ckpt_a)
+                    self.assertEqual(hasattr(fallback, "_ckpt_param_names"), is_direct)
+                    self.assertEqual(hasattr(fallback.layer.weight_scale_inv, "_ckpt"), is_direct)
+                    refit_twice(fallback, mc, is_direct)
+                    # Fast restore skips PWAL and omits direct-reload checkpoint layouts.
+                    if not is_direct:
+                        refit_twice(restored, mc, False)
 
 
 if __name__ == "__main__":
