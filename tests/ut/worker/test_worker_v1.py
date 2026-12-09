@@ -1831,6 +1831,7 @@ class TestNPUWorker(TestBase):
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
+            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
@@ -1897,6 +1898,7 @@ class TestNPUWorker(TestBase):
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
+            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
@@ -1947,6 +1949,7 @@ class TestNPUWorker(TestBase):
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
+            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
             patch("vllm_ascend.worker.worker.maybe_save_startup_plan") as mock_save_startup_plan,
             patch("vllm_ascend.worker.worker.get_ascend_config") as mock_get_ascend_config,
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as mock_get_hardware_profile,
