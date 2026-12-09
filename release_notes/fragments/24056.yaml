@@ -1,0 +1,10 @@
+pr: 24056
+entries:
+  - category: config
+    hardware: [A3, A5]
+    text: >-
+      Native CPU binding on Ascend A3/A5 is deprecated and will be removed in a
+      future release. It remains enabled by default and now emits a one-time startup
+      warning when active. To try MindStudio Boost (msboost), set
+      `enable_cpu_binding` to `false` and follow the example in the CPU Binding
+      guide.
