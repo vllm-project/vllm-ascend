@@ -1,31 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import importlib
+import importlib.util
+import sys
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 import torch._inductor.pattern_matcher as pm
 from torch._subclasses.fake_tensor import FakeTensorMode
 from vllm.config.compilation import Range
 
-from vllm_ascend.compilation.passes.act_quant_fusion_pass import (
-    ActivationQuantFusionPass,
-    QuantMatmulDequantSwigluQuantPattern,
-)
+
+@pytest.fixture(scope="module")
+def pass_module():
+    # base_pattern imports npugraph_ex (or torchair) at module import time. The
+    # CPU CI image intentionally has neither, but constructing the pass does
+    # not need either package.
+    stubbed = importlib.util.find_spec("npugraph_ex") is None and importlib.util.find_spec("torchair") is None
+    if stubbed:
+        sys.modules["npugraph_ex"] = MagicMock()
+    try:
+        return importlib.import_module("vllm_ascend.compilation.passes.act_quant_fusion_pass")
+    finally:
+        if stubbed:
+            del sys.modules["npugraph_ex"]
 
 
-def test_registers_pattern_once():
+def test_registers_pattern_once(pass_module):
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
-    with patch.object(QuantMatmulDequantSwigluQuantPattern, "register", autospec=True) as register:
-        ActivationQuantFusionPass(config)
+    with patch.object(pass_module.QuantMatmulDequantSwigluQuantPattern, "register", autospec=True) as register:
+        pass_module.ActivationQuantFusionPass(config)
     register.assert_called_once()
 
 
-def test_fuses_dense_w8a8_decode_chain():
+def test_fuses_dense_w8a8_decode_chain(pass_module):
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
-    pattern = QuantMatmulDequantSwigluQuantPattern(config)
+    pattern = pass_module.QuantMatmulDequantSwigluQuantPattern(config)
     matcher = pm.PatternMatcherPass()
     pattern.register(matcher)
 
@@ -53,9 +67,9 @@ def test_fuses_dense_w8a8_decode_chain():
     assert torch.ops.npu.npu_dynamic_quant.default not in targets
 
 
-def test_only_applies_to_decode_range():
-    with patch.object(QuantMatmulDequantSwigluQuantPattern, "register"):
-        pass_ = ActivationQuantFusionPass(MagicMock(model_config=MagicMock(dtype=torch.bfloat16)))
+def test_only_applies_to_decode_range(pass_module):
+    with patch.object(pass_module.QuantMatmulDequantSwigluQuantPattern, "register"):
+        pass_ = pass_module.ActivationQuantFusionPass(MagicMock(model_config=MagicMock(dtype=torch.bfloat16)))
 
     assert pass_.is_applicable_for_range(Range(1, 128))
     assert not pass_.is_applicable_for_range(Range(1, 129))

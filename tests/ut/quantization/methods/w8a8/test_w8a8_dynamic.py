@@ -56,10 +56,11 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
         self.assertEqual(output.shape, (32, 1, 1, 256))
 
     def test_process_weights_after_loading(self):
-        layer = MagicMock()
-        layer.weight.data = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
-        layer.weight_scale.data = torch.randn(256, 1, dtype=torch.bfloat16)
-        layer.weight_offset.data = torch.randn(256, 1, dtype=torch.bfloat16)
+        layer = SimpleNamespace(
+            weight=torch.nn.Parameter(torch.randint(-128, 127, (128, 256), dtype=torch.int8)),
+            weight_scale=torch.nn.Parameter(torch.randn(256, 1, dtype=torch.bfloat16)),
+            weight_offset=torch.nn.Parameter(torch.randn(256, 1, dtype=torch.bfloat16)),
+        )
         with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x):
             self.method.process_weights_after_loading(layer)
         self.assertEqual(layer.weight_scale_fp32.dtype, torch.float32)
