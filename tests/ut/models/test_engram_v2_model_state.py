@@ -800,3 +800,24 @@ def test_idle_ssd_publishes_empty_rows_and_layer_events(runtime, layerwise, skip
     else:
         expected.insert(0, mask_event)
     assert [entry[1] for entry in calls if entry[0] == "record"] == expected
+
+
+def test_failed_ssd_prefill_drains_and_falls_back(monkeypatch):
+    from contextlib import nullcontext
+
+    model = make_model()
+    model.engram_hash = Mock(lookback_depth=3, return_value=torch.zeros((2, 2, 4), dtype=torch.int32))
+    chunk = SimpleNamespace(key=(1, 2, 0, 2, 0), token_history=torch.tensor([5, 6]),
+                            segments=[slice(0, 2)], padded_tokens=2)
+    calls = Mock()
+    model._engram_prepare_stream = calls.stream
+    model.engram_ssd_runtime = calls.runtime
+    calls.runtime.queue_prefill.side_effect = ValueError("injected staging failure")
+    monkeypatch.setattr(torch.npu, "device", lambda *_: nullcontext())
+    monkeypatch.setattr(torch.npu, "stream", lambda *_: nullcontext())
+
+    model._stage_engram_prefill(chunk, torch.device("cpu"), object())
+
+    calls.runtime.queue_prefill.assert_called_once()
+    assert [c[0] for c in calls.mock_calls][-2:] == ["stream.synchronize", "runtime.queue_failed_prefill"]
+    calls.runtime.queue_failed_prefill.assert_called_once_with(chunk.key)

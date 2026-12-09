@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ctypes
 import operator
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -162,6 +163,7 @@ class SSDFillEngine:
         paths = (ctypes.c_char_p * len(table_paths))(*(str(path).encode() for path in table_paths))
         cpu = np.array([cpu_base, cpu_base if cpu_base_second is None else cpu_base_second], dtype=np.int32)
         io_nr = 2 * qd if io_nr is None else io_nr
+        self._owner_pid = os.getpid()
         self._lib = load_native()
         err = _CError()
         self._h = self._lib.ssdf_open_files(paths, len(paths), np.asarray(bounds, np.uint64), len(layer_rows),
@@ -250,6 +252,11 @@ class SSDFillEngine:
             if h:
                 self._lib.ssdf_close(h)
                 self._h = None
+
+    def __del__(self) -> None:
+        # Only the process that opened the reader owns its native worker threads.
+        if getattr(self, "_h", None) and self._owner_pid == os.getpid():
+            self.close()
 
     def __enter__(self) -> SSDFillEngine:
         return self

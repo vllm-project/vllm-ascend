@@ -99,6 +99,31 @@ def test_shared_budget_charges_actual_reader_and_bank_shapes(tmp_path):
     assert limited.regular_slots < base.regular_slots
 
 
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_prepare_with_unavailable_meminfo(tmp_path, error):
+    vc, artifact = launch(tmp_path, 1, 96_000_000)
+    with (
+        patch("vllm_ascend.model_loader.engram_ssd_prepare.Path") as path,
+        patch("vllm_ascend.model_loader.engram_ssd_prepare.prepare_artifact", return_value=artifact),
+    ):
+        path.return_value.read_text.side_effect = error("/proc/meminfo")
+        prepare_ssd_config(vc)
+    assert vc.load_config.load_format == "ascend_engram_ssd"
+    assert vc.additional_config["engram_ssd"]["total_host_budget_bytes"] == 96_000_000
+
+
+def test_low_available_memory_rejects_layout_before_packing(tmp_path):
+    vc, _ = launch(tmp_path, 1, 96_000_000)
+    with (
+        patch("vllm_ascend.model_loader.engram_ssd_prepare.Path") as path,
+        patch("vllm_ascend.model_loader.engram_ssd_prepare.prepare_artifact") as packing,
+    ):
+        path.return_value.read_text.return_value = "MemAvailable: 1 kB\n"
+        with pytest.raises(ValueError, match="Insufficient host DDR"):
+            prepare_ssd_config(vc)
+    packing.assert_not_called()
+
+
 def test_shared_rejects_unusable_budget_before_packing(tmp_path):
     vc, artifact = launch(tmp_path, 1, 1024)
     with patch("vllm_ascend.model_loader.engram_ssd_prepare.prepare_artifact", return_value=artifact) as packing:

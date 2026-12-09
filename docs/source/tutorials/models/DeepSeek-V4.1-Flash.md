@@ -3489,3 +3489,59 @@ For common environment, installation, and parameter issues, refer to the
   not complete.
 - On 950DT, verify external prefix hits on Prefill for the selected pool backend:
   [Memcache](#5314-start-the-proxy-and-verify-pooling) or [Mooncake Store](#deepseek-v41-950dt-mooncake-pool).
+
+## Engram SSD offload on A5
+
+Use an A5-compatible checkpoint with native FP8 Engram weights. For the
+validated DeepSeek-V4.1-Flash-1017 checkpoint, select
+`--quantization deepseek_v4_fp8` and set `enable_fused_mc2` to `0`.
+This eight-NPU pure-Prefill configuration was used for the A5 validation.
+Set your checkpoint and local SSD paths. Setting `engram_ssd.path` selects
+the `ascend_engram_ssd` loader automatically with the default load format.
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+export HCCL_BUFFSIZE=1024
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+export HCCL_ALGO=level0:fullmesh
+export HCCL_DETERMINISTIC=true
+
+vllm serve /path/to/DeepSeek-V4.1-Flash-1017 \
+    --quantization deepseek_v4_fp8 \
+    --tokenizer-mode deepseek_v41 --api-server-count 1 \
+    --tensor-parallel-size 1 --pipeline-parallel-size 1 \
+    --prefill-context-parallel-size 8 \
+    --data-parallel-size 1 --data-parallel-size-local 1 \
+    --enable-expert-parallel --max-model-len 139264 \
+    --max-num-batched-tokens 8192 --max-num-seqs 32 \
+    --block-size 128 --gpu-memory-utilization 0.90 \
+    --safetensors-load-strategy lazy --enforce-eager \
+    --compilation-config '{"cudagraph_mode":"NONE"}' \
+    --no-enable-prefix-caching \
+    --additional-config '{
+        "enable_cpu_binding": true,
+        "enable_fused_mc2": 0,
+        "enable_flashcomm1": false,
+        "enable_shared_expert_dp": true,
+        "multistream_engram_overlap": false,
+        "enable_force_eplb": false,
+        "engram_ssd": {
+            "path": "/local/ssd/engram",
+            "host_memory_bytes": 32000000000,
+            "threads_per_disk": 16,
+            "queue_depth": 128,
+            "io_setup_events": 1280,
+            "layerwise_overlap": true,
+            "prefill_lookahead": true
+        }
+    }'
+```
+
+No manually generated table is needed. The SSD path must have space for the
+packed checkpoint (approximately 189 GiB for this checkpoint) and temporary
+preparation overhead. `host_memory_bytes` budgets host DDR memory, not HBM.
+Normal caching is used unless explicit experiment overrides are supplied.
+The communication environment above describes the tested A5 deployment, not
+new library defaults.

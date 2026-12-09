@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks for physical O_DIRECT row reads in the packaged library."""
+import gc
 import importlib.util
 import os
 import tempfile
@@ -90,6 +91,17 @@ class TestPhysicalReader(unittest.TestCase):
             self.assertFalse(first.is_alive() or second.is_alive())
             self.assertEqual(len(calls), 1)
             self.assertEqual(reader.stats(), {})
+
+    def test_garbage_collection_closes_native_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "table"
+            path.write_bytes(bytes(4096))
+            reader = engine.SSDFillEngine([path], layer_rows=[1], layer_bases=[0], threads_per_disk=1, qd=2)
+            fds = [fd for fd in Path("/proc/self/fd").iterdir() if fd.resolve() == path]
+            self.assertEqual(len(fds), 1)
+            del reader
+            gc.collect()
+            self.assertNotEqual(fds[0].resolve(), path)
 
     def test_first_split_file_keeps_packed_prefix(self):
         with tempfile.TemporaryDirectory() as directory:

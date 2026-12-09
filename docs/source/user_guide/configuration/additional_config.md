@@ -634,7 +634,7 @@ measures the share of the host budget devoted to resident row values.
 | `queue_depth` | Calibrated in path mode | Maximum outstanding reads per reader. An explicit value fixes the depth across candidates. |
 | `io_setup_events` | At least 256 in path mode | AIO event slots per reader. When omitted, path mode raises this to cover the chosen queue depth. An explicit value must cover an explicit queue depth. |
 | `io_cpu_list` | Automatic in path mode | Node-wide distinct CPU IDs in reader-pool, disk and thread order. Pools follow TP position order. An explicit empty list inherits process affinity. |
-| `layerwise_overlap` | Automatic | TP1 publishes each layer independently. Omit the option for automatic topology selection. Explicit `true` requires TP1. |
+| `layerwise_overlap` | Automatic | SSD publishes each layer independently; `false` is unsupported. Omit the option for automatic topology selection. Explicit `true` requires TP1. |
 | `prefill_lookahead` | Automatic | On supported TP1 eager prompt steps, prefetch an eligible next chunk into the second bank. Set to `false` to disable this optimization. |
 
 Setting all three of `threads_per_disk`, `queue_depth` and `io_cpu_list`

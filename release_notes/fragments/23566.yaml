@@ -1,0 +1,7 @@
+pr: 23566
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 can offload Engram embedding tables to local SSD with a
+      bounded host cache. Set `engram_ssd.path` in `--additional-config` to
+      prepare and reuse the tables with the `ascend_engram_ssd` loader.

@@ -26,11 +26,14 @@ def shared_backing(group, create):
         try:
             yield name
         except Exception as exc:
-            error = repr(exc)
+            error = f"{type(exc).__name__}: {exc}"
         errors = [error]
         if group is not None:
             errors = [None] * group.world_size
             dist.all_gather_object(errors, error, group=pg)
         if any(errors):
-            failures = "; ".join(f"rank {dist.get_global_rank(pg, i) if group is not None else i}: {err}" for i, err in enumerate(errors) if err is not None)
+            failures = "; ".join(
+                f"rank {dist.get_global_rank(pg, i) if group is not None else i}: {err}"
+                for i, err in enumerate(errors) if err is not None
+            )
             raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")

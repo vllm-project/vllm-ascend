@@ -171,3 +171,16 @@ def test_discarded_prediction_reports_shared_reader_failure():
     with pytest.raises(RuntimeError, match="shared reader failed"):
         rt.take_prefill(("new_request", 0))
     assert rt._pending is None
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf")])
+def test_activation_timeout_is_finite_before_contacting_workers(monkeypatch, timeout):
+    from vllm_ascend import engram_ssd_activation as activation
+
+    barrier = Mock()
+    executor = Mock()
+    monkeypatch.setattr(activation.dist, "barrier", barrier)
+    with pytest.raises(ValueError, match="finite"):
+        activation.activate_workers(executor, dp_group=object(), worker_count=1, timeout_s=timeout)
+    barrier.assert_not_called()
+    executor.collective_rpc.assert_not_called()

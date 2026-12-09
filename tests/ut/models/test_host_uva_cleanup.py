@@ -39,10 +39,10 @@ def shared_buffer_factory(monkeypatch):
     monkeypatch.setattr(npu, "_host_library", lambda: lib)
     monkeypatch.setattr(npu.DeviceOperator, "host_register_flags", lambda: 0)
     monkeypatch.setattr(npu.shared_memory, "SharedMemory", make_shm)
-    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: (1, 3)[rank])
-    monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda *a, **kw: None)
-    monkeypatch.setattr(npu.dist, "barrier", lambda **kw: None)
-    monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: (1, 3)[rank])
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda **kw: None)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
 
     def construct(buffer_name="shared", checkpoint_layer_id=None):
@@ -121,7 +121,7 @@ def test_shared_registration_skips_disabled_diagnostics(shared_buffer_factory, m
     rank_lookup = Mock(return_value=0)
     monkeypatch.setattr(npu, "monotonic", clock)
     monkeypatch.setattr(npu.logger, "info", info)
-    monkeypatch.setattr(npu.dist, "get_global_rank", rank_lookup)
+    monkeypatch.setattr(torch.distributed, "get_global_rank", rank_lookup)
 
     construct("_codes_uva", layer).close()
 

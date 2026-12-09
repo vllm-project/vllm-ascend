@@ -12,10 +12,11 @@ import torch
 import torch.distributed as dist
 
 from vllm_ascend.models.deepseek_v41.engram.npu import gather_dequantize_host_uva
+from vllm_ascend.ops.triton.engram_pack import pack_rows
+
 from .engine import SSDFillEngine
 from .planes import SSDPlanes
 from .shared_directory import SharedDirectory
-from .unified_pack import pack_rows
 
 logger = logging.getLogger(__name__)
 PARALLEL_PLAN_ROWS = 2048
