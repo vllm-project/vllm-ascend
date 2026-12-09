@@ -15,6 +15,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 import zmq
+from cachetools import LRUCache
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
@@ -47,7 +48,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
-    SizedDict,
+    REMOTE_ENGINE_CACHE_MAX_SIZE,
     ensure_zmq_recv,
     ensure_zmq_send,
     worker_rank_to_dcp_rank,
@@ -145,17 +146,23 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.decoder: msgspec.msgpack.Decoder[MooncakeTransferMetadataGroups] = msgspec.msgpack.Decoder(
             MooncakeTransferMetadataGroups
         )
-        self.remote_metadata: SizedDict[str, MooncakeTransferMetadataGroups] = SizedDict()
+        self.remote_metadata: LRUCache[str, MooncakeTransferMetadataGroups] = LRUCache(
+            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
+        )
         # Candidate producer TP ranks cached independently for each engine:
         # engine_id -> remote_pp_rank -> (local_layer_index, remote_layer_index)
         # -> candidate_groups. Each outer candidate group represents one
         # remote head/TP piece required by this local worker. With remote DCP=1,
         # ranks inside a group are interchangeable replicas and one is selected;
         # with remote DCP>1, they are the DCP shards that jointly provide it.
-        self.remote_tp_rank_groups: SizedDict[str, dict[int, dict[tuple[int, int], list[list[int]]]]] = SizedDict()
+        self.remote_tp_rank_groups: LRUCache[str, dict[int, dict[tuple[int, int], list[list[int]]]]] = LRUCache(
+            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
+        )
         # engine_id -> remote_pp_rank
         # -> [(local_layer_index, remote_layer_index), ...]
-        self.remote_layer_index_pairs: SizedDict[str, dict[int, list[tuple[int, int]]]] = SizedDict()
+        self.remote_layer_index_pairs: LRUCache[str, dict[int, list[tuple[int, int]]]] = LRUCache(
+            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
+        )
         self.request_queue: queue.Queue[tuple[str, dict[str, ReqMeta]]] = queue.Queue()
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
@@ -1500,7 +1507,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_port: int,
     ) -> MooncakeTransferMetadataGroups:
         cached_metadata = self.remote_metadata.get(remote_engine_id)
-        if cached_metadata is not None:
+        # Refresh all three LRUs together on the receiving thread. Re-fetch an
+        # incomplete entry rather than submitting a transfer without its layout.
+        if (
+            cached_metadata is not None
+            and self.remote_tp_rank_groups.get(remote_engine_id) is not None
+            and self.remote_layer_index_pairs.get(remote_engine_id) is not None
+        ):
             return cached_metadata
 
         path = make_zmq_path("tcp", remote_host, remote_port)

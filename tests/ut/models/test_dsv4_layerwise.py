@@ -252,7 +252,8 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
     handshake = MooncakeMetadataThread("127.0.0.1", 9000, remote.engine_id, {0: remote}, 1, 1, 1, 1, False, Event())
     remote_groups = msgspec.msgpack.decode(handshake.encoded_metadata, type=MooncakeTransferMetadataGroups)
     request = LayerTransferRequest("request", np.array([2], dtype=np.uint64), np.array([4], dtype=np.uint64), 0, 32)
-    batch = LayerTransferBatch(name, (0, 0, 0), remote_groups, (request,), Mock())
+    partition = producer._get_transfer_partitions(remote_groups, (0, 0, 0))[name]
+    batch = LayerTransferBatch(name, (0, 0, 0), remote_groups, (request,), Mock(), partition)
 
     def write(session, sources, destinations, lengths):
         # The Push worker coalesces the contiguous data and scale segments.

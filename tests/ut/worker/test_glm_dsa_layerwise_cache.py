@@ -205,7 +205,8 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         for value, (source, _) in enumerate(pairs, start=1):
             source.view(torch.uint8).fill_(value)
         expected_writes = [(source.data_ptr(), destination.data_ptr(), source.nbytes) for source, destination in pairs]
-        batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, (request,), ready)
+        partition = producer._get_transfer_partitions(remote, (0, 0, 0))[name]
+        batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, (request,), ready, partition)
         assert producer._execute_layer_transfer(batch) is None
         for source, destination in pairs:
             torch.testing.assert_close(source.view(torch.uint8), destination.view(torch.uint8))
