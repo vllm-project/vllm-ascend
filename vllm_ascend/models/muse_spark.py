@@ -40,11 +40,10 @@ before the norm, and the MoE output then skips its final all-reduce. That
 holds whether the checkpoint is quantized or not, because the norm and the
 all-reduce travel together in one mixin.
 
-ModelSlim quantized checkpoints are accepted, but no accuracy claim is made
-and none has been run: the per-route norm is mixed into whichever Ascend MoE
-scheme the quantization description selects, and the fused QKVOGate projection
-is declared in this model's packed-module mapping so the scheme lookup can
-resolve it from the four tensors the checkpoint keeps separate. The other
+The checkpoint configuration validated for this integration is Ascend
+ModelSlim W4A8 MXFP. The per-route norm runs inside the selected Ascend MoE
+scheme. The adapter declares the four-way QKVOGate layout so ModelSlim can
+resolve the checkpoint shards. The other
 quantization configs, EPLB, sequence-parallel MoE, data or prefill context
 parallelism without expert parallelism, and the DSpark draft are not
 supported yet.

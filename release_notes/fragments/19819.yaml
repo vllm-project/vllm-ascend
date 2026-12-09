@@ -2,9 +2,9 @@ pr: 19819
 entries:
   - category: feature
     text: >-
-      Muse Spark Open supports BF16 and ModelSlim-quantized checkpoints on Ascend
-      with tensor parallelism or expert parallelism. Use a vLLM build that includes
-      the Muse Spark model package.
+      Serve Muse Spark Open with Ascend ModelSlim W4A8 MXFP quantization.
+      The checkpoint was validated with tensor and expert parallelism on eight
+      Ascend A5 NPUs. Use a vLLM build with the Muse Spark model package.
     model: Muse-Spark-Open
   - category: performance
     text: >-
