@@ -14,7 +14,12 @@ from vllm_ascend.ops.gbsa import generic_block_sparse_attention
 def cann_python_boundary(monkeypatch):
     # Do not import/JIT-compile CANN's unrelated backward extension in CPU UT.
     module = ModuleType("cann_ops_transformer.ops.attention.generic_block_sparse_attention")
-    module.generic_block_sparse_attention = Mock(side_effect=AssertionError("out path used allocating fallback"))
+    monkeypatch.setattr(
+        module,
+        "generic_block_sparse_attention",
+        Mock(side_effect=AssertionError("out path used allocating fallback")),
+        raising=False,
+    )
     monkeypatch.setitem(sys.modules, module.__name__, module)
 
 

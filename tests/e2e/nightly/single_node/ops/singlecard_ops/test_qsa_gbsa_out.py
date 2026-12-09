@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerical and replay validation of the caller-owned QSA GBSA output."""
 
+import importlib
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
-import vllm_ascend.vllm_ascend_C  # noqa: F401
 
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
+
+importlib.import_module("vllm_ascend.vllm_ascend_C")
 
 
 @pytest.mark.parametrize("empty_selection", [False, True])
