@@ -38,7 +38,6 @@ from vllm_ascend.observability.runtime_guard.dump import (
 )
 from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
-
 # ---- _page_zero_stats ------------------------------------------------------
 
 
@@ -112,6 +111,20 @@ def test_pool_tokens_per_state_layer_override_and_missing():
     assert _pool_tokens_per_state(runner, 7) is None
     empty = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=[]))
     assert _pool_tokens_per_state(empty, 0) is None
+
+
+def test_pool_tokens_per_state_falls_back_on_zero_or_negative_ratio():
+    # A "0" string is truthy, and 0/negative ratios must never reach the
+    # state-count division (ZeroDivisionError / negative state counts).
+    # They fall through to the block-geometry derivation, or stay unknown.
+    for bad in ("0", 0, -128):
+        runner = _spec_runner([_Group(_Spec(tokens_per_state=bad, block_size=64, num_states=64))])
+        assert _pool_tokens_per_state(runner, 0) == 1
+    # No geometry to fall back to -> stays unknown, never 0 or negative.
+    runner = _spec_runner([_Group(_Spec(tokens_per_state="0"))])
+    assert _pool_tokens_per_state(runner, 0) is None
+    runner = _spec_runner([_Group(_Spec(tokens_per_state=-5))])
+    assert _pool_tokens_per_state(runner, 0) is None
 
 
 # ---- iter_request_snapshots payload fields ---------------------------------

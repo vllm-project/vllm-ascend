@@ -869,7 +869,8 @@ def _page_zero_stats(tensor: torch.Tensor) -> tuple[int, int]:
         return int(zero_rows.numel()), int((~zero_rows).sum())
     except Exception:
         try:
-            return 1, 0 if bool((tensor == 0).all()) else 1
+            all_zero = bool((tensor == 0).all())
+            return 1, 0 if all_zero else 1
         except Exception:
             return 0, 0
 
@@ -895,7 +896,9 @@ def _pool_tokens_per_state(runner: Any, kv_cache_group: int, layer_name: str | N
     tokens_per_state = getattr(spec, "tokens_per_state", None)
     try:
         if tokens_per_state:
-            return int(tokens_per_state)
+            val = int(tokens_per_state)
+            if val > 0:
+                return val
     except (TypeError, ValueError):
         tokens_per_state = None
     # Specs without an explicit ratio: derive block tokens / rows per block.
