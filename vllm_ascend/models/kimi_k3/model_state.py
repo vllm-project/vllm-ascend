@@ -39,7 +39,9 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             self._skip_spec_cpu_length_sync = True
 
     @staticmethod
-    def _target_uses_device_lengths(runner: "NPUModelRunner", draft_layer_names: set[str]) -> bool:
+    def _target_uses_device_lengths(
+        runner: "NPUModelRunner", draft_layer_names: set[str], *, require_matching_sfa: bool
+    ) -> bool:
         from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
         from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
         from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
@@ -64,6 +66,8 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         }
         if not target_builders or not target_builders <= supported:
             return False
+        if not require_matching_sfa:
+            return True
         sfa_builders = target_builders & {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder}
         expected_sfa_builder = (
             AscendSFADCPMetadataBuilder
@@ -94,7 +98,7 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         # MLA prepares exact draft lengths itself; CANN FlashAttn consumes device lengths.
         if set(draft_layers.values()) not in ({AscendMLABackend}, {AscendFlashAttentionBackend}):
             return False
-        return cls._target_uses_device_lengths(runner, set(draft_layers))
+        return cls._target_uses_device_lengths(runner, set(draft_layers), require_matching_sfa=True)
 
     def _a3_dspark_uses_device_lengths(self, runner: "NPUModelRunner") -> bool:
         draft = runner.speculator
@@ -113,7 +117,7 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         if self.recoverssm is not None and type(self.recoverssm) is not RecoverSSMState:
             return False
         # Native RecoverSSM also commits using device state indices after rejection.
-        return self._target_uses_device_lengths(runner, draft.draft_attn_layer_names)
+        return self._target_uses_device_lengths(runner, draft.draft_attn_layer_names, require_matching_sfa=False)
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         return self._skip_spec_cpu_length_sync

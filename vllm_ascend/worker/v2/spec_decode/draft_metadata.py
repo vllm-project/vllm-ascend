@@ -81,19 +81,17 @@ def update_draft_attn_metadata(speculator: Any, attn_metadata: dict[str, Any], n
             continue
         if getattr(metadata, "external_flashmla", None) is not None:
             continue
-        decode_metadata = getattr(metadata, "decode", None)
-        if decode_metadata is None:
-            decode_metadata = metadata
-        decode_metadata.actual_seq_lengths_q = query_lens_list
-        # Backend subclasses can use different metadata contracts (e.g.
-        # device-length CANN FlashAttn). Restrict KV trimming to FIA itself.
-        if speculator.attn_backends.get(layer_name) is not AscendAttentionBackend:
-            continue
-        # The builder may append a synthetic request for the padded Q tail.
-        # Uniform Q already covers that tail, so discard its extra KV row.
-        decode_metadata.seq_lens_list = decode_metadata.seq_lens_list[:num_reqs_padded]
-        decode_metadata.seq_lens = decode_metadata.seq_lens[:num_reqs_padded]
-        decode_metadata.seq_lens_cpu = decode_metadata.seq_lens_cpu[:num_reqs_padded]
-        if decode_metadata.block_tables is not None:
-            decode_metadata.block_tables = decode_metadata.block_tables[:num_reqs_padded]
+        if speculator.attn_backends.get(layer_name) is AscendAttentionBackend:
+            # FIA keeps its query and KV rows on the outer metadata. Uniform Q
+            # covers the padded tail, so discard the builder's extra KV row.
+            metadata.seq_lens_list = metadata.seq_lens_list[:num_reqs_padded]
+            metadata.seq_lens = metadata.seq_lens[:num_reqs_padded]
+            metadata.seq_lens_cpu = metadata.seq_lens_cpu[:num_reqs_padded]
+            if metadata.block_tables is not None:
+                metadata.block_tables = metadata.block_tables[:num_reqs_padded]
+        else:
+            decode = getattr(metadata, "decode", None)
+            if decode is not None:
+                metadata = decode
+        metadata.actual_seq_lengths_q = query_lens_list
     return attn_metadata
