@@ -363,6 +363,11 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
+    """Compressed indexer history with the same DCP token owners as MLA."""
+
+
+@dataclass(frozen=True, kw_only=True)
 class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
     """Attention with multiple components in each kernel cache page."""
 

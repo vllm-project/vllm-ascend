@@ -1,0 +1,4 @@
+pr: 23384
+entries:
+  - category: feature
+    text: GLM-5.3-Flash can shard sparse attention and KPool indexer history across DCP ranks and transfer the resulting KV pages with Mooncake Pull.

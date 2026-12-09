@@ -16,8 +16,8 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
-    AscendMLAAttentionSpec,
 )
 from vllm_ascend.utils import vllm_version_is
 
@@ -114,9 +114,9 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             spec = self.get_kv_cache_spec(vllm_config)
             return FullAttentionManager.layer_config(spec)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
         del vllm_config
-        return AscendMLAAttentionSpec(
+        return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,

@@ -52,6 +52,7 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 | 950PR&950DT Products | MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
 | 950PR&950DT Products | GQA | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported |
 | 950PR&950DT Products | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
+| 950DT | KDA + SFA/KPool (GLM-5.3-Flash, experimental) | Chunked Prefill | Unverified | Eager Prefill with `FULL_DECODE_ONLY` on DCP1 Decode | `MooncakeConnectorV2` Pull | MTP; ReplaySSM requires DCP1 | Prefill TP1/PCP8/DCP8 |
 | 950PR&950DT Products | KDA + MLA (Kimi-K3) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | Unverified |
 | 950PR&950DT Products | KDA + SFA (Kimi-K3.1-Pro) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility |
 
@@ -178,6 +179,8 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 - **GQA**: Decode Context Parallelism (DCP) is not supported for GQA models.
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
+
+GLM-5.3-Flash stores completed indexer pools on the same DCP rank as their attention KV. Decode merges rank-local top-k pool candidates, expands them to global token indices and appends each query's unpooled tail. Prefill gathers the active compressed pages it needs for local queries. Use the same KPool layout on both P/D endpoints.
 
 #### KV-cache Transfer
 

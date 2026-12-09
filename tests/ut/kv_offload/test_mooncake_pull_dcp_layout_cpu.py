@@ -32,6 +32,10 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     pass
 
 
+class AscendIndexerKPoolSpec(MLAAttentionSpec):
+    pass
+
+
 class MambaSpec(SimpleNamespace):
     pass
 
@@ -116,7 +120,13 @@ def worker():
             "_expand_block_ids",
             "_select_remote_tp_rank",
         },
-        dependencies={"worker_rank_to_dcp_rank": single_pcp_dcp_rank},
+        dependencies={
+            "AscendIndexerKPoolSpec": AscendIndexerKPoolSpec,
+            "worker_rank_to_dcp_rank": single_pcp_dcp_rank,
+            "get_indexer_replication_size": lambda spec: (
+                1 if isinstance(spec, AscendIndexerKPoolSpec) else getattr(spec, "sfa_dcp_replicated_indexer_size", 0)
+            ),
+        },
     )
     worker = cls()
     worker.tp_size = 4
@@ -127,6 +137,17 @@ def worker():
     worker.dcp_rank = 0
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     return worker
+
+
+@pytest.mark.parametrize("decode_dcp,prefill_dcp", [(2, 4), (1, 8)])
+def test_glm_kpool_pull_rejects_old_replicated_layout(worker, decode_dcp, prefill_dcp):
+    worker.dcp_size = decode_dcp
+    spec = AscendIndexerKPoolSpec(dcp_sharded=True)
+    remote = SimpleNamespace(dcp_sharded=[True], indexer_replication_sizes=[1])
+    assert worker._get_attention_dcp_sizes(spec, 0, remote, prefill_dcp) == (decode_dcp, prefill_dcp)
+    remote.indexer_replication_sizes[0] = prefill_dcp
+    with pytest.raises(ValueError, match="same GLM KPool cache layout"):
+        worker._get_attention_dcp_sizes(spec, 0, remote, prefill_dcp)
 
 
 @pytest.mark.parametrize("spec_type", [FullAttentionSpec, MLAAttentionSpec, SlidingWindowSpec, SlidingWindowMLASpec])
