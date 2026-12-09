@@ -188,7 +188,7 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple],
 class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAttentionMetadata]):
     # Per-request query offsets let one paged call handle mixed prefill/decode
     # and multi-token verification in the existing request order.
-    reorder_batch_threshold = None
+    reorder_batch_threshold: int | None = None
 
     def __init__(
         self,
@@ -332,6 +332,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         is_pcp_sharded = uses_pcp_sharded_layout(common, self.use_pcp)
         num_decode_tokens = 0
         if is_pcp_sharded:
+            assert self.reorder_batch_threshold is not None
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common, decode_threshold=self.reorder_batch_threshold, treat_short_extends_as_decodes=False
             )
