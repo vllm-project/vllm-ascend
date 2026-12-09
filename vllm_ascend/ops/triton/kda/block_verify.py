@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Block-form verification for the GLM KDA RecoverSSM six-token window."""
+"""Block-form verification for GLM KDA RecoverSSM."""
 
 from dataclasses import dataclass
 
@@ -9,12 +9,21 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
-BLOCK_VERIFY_WINDOW = 6
+BLOCK_VERIFY_MIN_WINDOW = 3
+BLOCK_VERIFY_MAX_WINDOW = 6
 BLOCK_VERIFY_HEAD_DIM = 128
 BLOCK_VERIFY_HEAD_COUNTS = (8, 16, 32, 64)
 BLOCK_VERIFY_MIN_REQUEST_HEADS = 128
 _TOKEN_TILE = 8
 _PROBE_WIDTH = 4 * _TOKEN_TILE
+
+
+def _supports_request_grid(batch: int, heads: int, window: int) -> bool:
+    return (
+        BLOCK_VERIFY_MIN_WINDOW <= window <= BLOCK_VERIFY_MAX_WINDOW
+        and heads in BLOCK_VERIFY_HEAD_COUNTS
+        and batch * heads >= BLOCK_VERIFY_MIN_REQUEST_HEADS
+    )
 
 
 @triton.jit
@@ -26,6 +35,9 @@ def _prepare_block_verify(
     a_log,
     bias,
     offsets,
+    pages,
+    decay_cache,
+    normalized_key_cache,
     probes,
     coefficients,
     rates_ptr,
@@ -34,12 +46,14 @@ def _prepare_block_verify(
     stride_gate: tl.constexpr,
     stride_beta: tl.constexpr,
     stride_offsets: tl.constexpr,
+    stride_pages: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
     WINDOW: tl.constexpr,
     T: tl.constexpr,
     P: tl.constexpr,
     LOWER: tl.constexpr,
+    NULL_PAGE: tl.constexpr,
 ):
     item = tl.program_id(0)
     batch = item // H
@@ -65,6 +79,11 @@ def _prepare_block_verify(
     a = tl.exp(tl.load(a_log + head))
     bias_row = tl.load(bias + head * D + d)
     log_decay = LOWER * tl.sigmoid((gate + bias_row[None, :]) * a)
+    live = tl.load(pages + batch * stride_pages) > NULL_PAGE
+    record_mask = valid[:, None] & live
+    cache_offset = (item * WINDOW + t[:, None]) * D + d[None, :]
+    tl.store(decay_cache + cache_offset, tl.exp(log_decay), record_mask)
+    tl.store(normalized_key_cache + cache_offset, key, record_mask)
     log_prefix = tl.cumsum(tl.where(valid[:, None], log_decay, 0.0), axis=0)
     prefix = tl.exp(log_prefix)
     weighted_key = key * prefix
@@ -125,7 +144,6 @@ def _project_block_verify(
 def _solve_block_verify(
     key,
     value,
-    raw_gate,
     rates_ptr,
     offsets,
     pages,
@@ -136,7 +154,6 @@ def _solve_block_verify(
     records,
     stride_k: tl.constexpr,
     stride_v: tl.constexpr,
-    stride_gate: tl.constexpr,
     stride_out: tl.constexpr,
     stride_offsets: tl.constexpr,
     stride_pages: tl.constexpr,
@@ -189,10 +206,8 @@ def _solve_block_verify(
     corr = correction + batch * stride_cb + head * stride_ch + step[:, None] * stride_ct
     tl.store(corr + d[None, :] * stride_cv, saved, valid)
     key_rows = tl.load(key + tokens[:, None] * stride_k + feature, valid, 0)
-    gate_rows = tl.load(raw_gate + tokens[:, None] * stride_gate + feature, valid, 0)
     record = records + batch * stride_rb + head * stride_rh + step[:, None] * stride_rt
     tl.store(record + d[None, :] * stride_rk, key_rows, valid)
-    tl.store(record + (d[None, :] + D) * stride_rk, gate_rows, valid)
 
 
 @dataclass(frozen=True)
@@ -217,8 +232,10 @@ class KDABlockVerifyWorkspace:
         )
 
     @classmethod
-    def for_worker(cls, max_requests: int, heads: int, device: torch.device) -> "KDABlockVerifyWorkspace | None":
-        if max_requests * heads < BLOCK_VERIFY_MIN_REQUEST_HEADS:
+    def for_worker(
+        cls, max_requests: int, heads: int, device: torch.device, *, window: int
+    ) -> "KDABlockVerifyWorkspace | None":
+        if not _supports_request_grid(max_requests, heads, window):
             return None
         # Keep graph-visible addresses stable and share one allocation across KDA layers.
         return current_workspace_manager().get_persistent_resource(
@@ -237,15 +254,13 @@ class KDABlockVerifyWorkspace:
         lower_bound: float | None,
     ) -> bool:
         return (
-            window == BLOCK_VERIFY_WINDOW
-            and self.heads in BLOCK_VERIFY_HEAD_COUNTS
+            _supports_request_grid(batch, self.heads, window)
             and q.shape[2:] == (self.heads, BLOCK_VERIFY_HEAD_DIM)
             and v.shape[-1] == BLOCK_VERIFY_HEAD_DIM
             and q.dtype == k.dtype == v.dtype == checkpoint.dtype == torch.bfloat16
             and checkpoint.shape[0] > 0
             and self.probes.device == q.device
             and batch <= self.max_requests
-            and batch * self.heads >= BLOCK_VERIFY_MIN_REQUEST_HEADS
             and lower_bound is not None
             and -5.0 <= lower_bound < 0.0
         )
@@ -269,11 +284,13 @@ def launch_kda_block_verify(
     workspace: KDABlockVerifyWorkspace,
     *,
     batch: int,
+    window: int,
+    decay_cache: torch.Tensor,
+    normalized_key_cache: torch.Tensor,
 ) -> None:
     grid = (batch * workspace.heads,)
     heads = workspace.heads
     dim = BLOCK_VERIFY_HEAD_DIM
-    window = BLOCK_VERIFY_WINDOW
     _prepare_block_verify[grid](
         q,
         k,
@@ -282,6 +299,9 @@ def launch_kda_block_verify(
         a_log,
         bias,
         offsets,
+        pages,
+        decay_cache,
+        normalized_key_cache,
         workspace.probes,
         workspace.coefficients,
         workspace.rates,
@@ -290,12 +310,14 @@ def launch_kda_block_verify(
         gate.stride(1),
         beta.stride(1),
         offsets.stride(0),
+        pages.stride(0),
         heads,
         dim,
         window,
         _TOKEN_TILE,
         _PROBE_WIDTH,
         lower_bound,
+        NULL_BLOCK_ID,
     )
     _project_block_verify[grid](
         checkpoint,
@@ -312,7 +334,6 @@ def launch_kda_block_verify(
     _solve_block_verify[grid](
         k,
         v,
-        gate,
         workspace.rates,
         offsets,
         pages,
@@ -323,7 +344,6 @@ def launch_kda_block_verify(
         records,
         k.stride(1),
         v.stride(1),
-        gate.stride(1),
         out.stride(1),
         offsets.stride(0),
         pages.stride(0),

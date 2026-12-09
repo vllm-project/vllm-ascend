@@ -643,8 +643,6 @@ def kda_recoverssm_verify(
 
     if (
         block_workspace is not None
-        and decay_cache is None
-        and normalized_key_cache is None
         and lower_bound is not None
         and block_workspace.supports(q, k, v, checkpoint_state, batch, spec_query_len, lower_bound)
     ):
@@ -665,6 +663,9 @@ def kda_recoverssm_verify(
             out,
             block_workspace,
             batch=batch,
+            window=spec_query_len,
+            decay_cache=decay_cache,
+            normalized_key_cache=normalized_key_cache,
         )
         return out
 

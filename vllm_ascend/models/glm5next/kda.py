@@ -33,18 +33,13 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
-from vllm_ascend.ops.triton.kda.block_verify import (
-    BLOCK_VERIFY_HEAD_COUNTS,
-    BLOCK_VERIFY_WINDOW,
-    KDABlockVerifyWorkspace,
-)
+from vllm_ascend.ops.triton.kda.block_verify import KDABlockVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -504,24 +499,22 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
 
             max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            spec_query_len = self.num_spec + 1
             block_workspace = None
             if (
                 get_ascend_config().enable_kda_recoverssm_block_verify
-                and self.num_spec + 1 == BLOCK_VERIFY_WINDOW
                 and self.pcp_size == 1
-                and self.local_num_heads in BLOCK_VERIFY_HEAD_COUNTS
                 and self.get_state_dtype()[1] == torch.bfloat16
-                and get_current_hardware_profile().supports(HardwareCapability.KDA_RECOVERSSM_BLOCK_VERIFY)
             ):
                 block_workspace = KDABlockVerifyWorkspace.for_worker(
-                    max_num_seqs, self.local_num_heads, self.A_log.device
+                    max_num_seqs, self.local_num_heads, self.A_log.device, window=spec_query_len
                 )
                 if block_workspace is not None:
-                    logger.info_once("Enabled the A3 KDA RecoverSSM six-token block verify experiment.")
+                    logger.info_once("Enabled KDA RecoverSSM block verification for MTP%d.", self.num_spec)
             self.recoverssm_records = KDARecords.allocate(
                 max_num_seqs,
                 self.local_num_heads,
-                self.num_spec + 1,
+                spec_query_len,
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.A_log.device,
