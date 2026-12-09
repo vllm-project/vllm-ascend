@@ -49,7 +49,6 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
-from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader, maybe_remap_kv_scale_name
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
@@ -153,6 +152,11 @@ from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
+
+if TYPE_CHECKING or not vllm_version_is("0.34.0"):
+    from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+else:
+    WeightReloadValidator = object  # v0.34.0 validates at the Ascend worker entry point.
 
 
 def _retain_local_engram_tables(model):

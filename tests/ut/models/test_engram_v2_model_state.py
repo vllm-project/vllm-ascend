@@ -18,6 +18,7 @@ from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
 from vllm_ascend.patch.worker import patch_v2_static_kernel as static_kernel_patch
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture
@@ -115,17 +116,27 @@ def test_engram_rejects_multiple_scaleup_domains_before_buffer_allocation(monkey
     allocator.assert_not_called()
 
 
-def test_hbm_engram_rejects_weight_reload_before_consuming_weights():
+@pytest.mark.parametrize("is_checkpoint_format", [True, False])
+def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint_format):
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
     model = make_model()
     model.validate_weight_reload()
     model._engram_edp_buffer = object()
     checkpoint = Mock()
-    with pytest.raises(RuntimeError, match="Cross-DP HBM Engram does not support weight reload"):
-        reload_weights(
-            SimpleNamespace(), model, weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=True
-        )
+    reload_args = dict(weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=is_checkpoint_format)
+    if vllm_version_is("0.34.0"):
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = NPUWorker.__new__(NPUWorker)
+        worker.model_runner = Mock()
+        worker.model_runner.get_model.return_value = model
+        with pytest.raises(RuntimeError, match="Cross-DP HBM Engram does not support weight reload"):
+            worker.reload_weights(**reload_args)
+        worker.model_runner.reload_weights.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match="Cross-DP HBM Engram does not support weight reload"):
+            reload_weights(SimpleNamespace(), model, **reload_args)
     assert not checkpoint.mock_calls
 
 
