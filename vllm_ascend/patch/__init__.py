@@ -1456,3 +1456,11 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+
+# ** Registration: NPUWorker calls model_loader.weight_reload.install_direct_reload_patch **
+# Target: vllm.model_executor.model_loader.reload.direct._checkpoint_views.
+# Why: NPU NZ storage cannot serve as an ND checkpoint-loader allocation.
+# How: Select Ascend-owned staging views and retain upstream ND behavior.
+# Related PR: #64336/#65281 provide direct reload, but no backend view hook.
+# Future Plan: Remove this patch when upstream exposes such a provider hook.
+# Scope: Ascend workers with fused MC2 when vLLM selects direct reload, before model load.
