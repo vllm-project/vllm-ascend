@@ -96,8 +96,15 @@ def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
     full = (torch.arange(width) % page + page + 1).tolist()
     for selections in (([page + 1, 2, page + 1, 4, page + 2], []), ([1], full)):
         ids = torch.full((2, width), -1, dtype=torch.int32)
+        resident_ids = torch.full_like(ids, -1)
         expected = torch.zeros_like(query, dtype=torch.float32)
         for row, selected in enumerate(selections):
+            if len(selected) < width // 2:
+                # Scatter a short selection around holes and an out-of-range ID.
+                resident_ids[row, 1] = cache.shape[0] * cache.shape[1]
+                resident_ids[row, : 2 * len(selected) : 2] = torch.tensor(selected, dtype=torch.int32)
+            else:
+                resident_ids[row] = torch.tensor(selected[::-1], dtype=torch.int32)
             if selected:
                 ids[row, : len(selected)] = torch.tensor(selected)
                 k, v = cache.flatten(0, 1)[selected].float().transpose(0, 1).chunk(2, dim=-1)
@@ -109,8 +116,7 @@ def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
         graph.replay()
         torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
 
-        # The resident lookup can leave holes before the valid rows.
-        _attend_resolved_rows(q, packed, physical.flip(1), num_kv_heads, output)
+        _attend_resolved_rows(q, packed, resident_ids.npu(), num_kv_heads, output)
         torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
 
 

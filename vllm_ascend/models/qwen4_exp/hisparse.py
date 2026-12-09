@@ -176,23 +176,24 @@ def _attend_resolved_rows(
     num_queries, _, dim = query.shape
     width = physical.shape[1]
     num_rows = packed_cache_row_capacity(packed)
-    if lengths is None:
-        # The eager resident lookup preserves holes. Keep the order of groups
-        # and their causal tail when moving invalid rows to the end.
-        physical = physical.masked_fill(physical >= num_rows, -1)
-        valid = physical >= 0
-        lengths = valid.sum(dim=1, dtype=torch.int32)
-        lanes = torch.arange(width, device=physical.device, dtype=torch.float32)
-        order = torch.where(valid, lanes, lanes + width).argsort(dim=1)
-        physical = physical.gather(1, order)
     rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (packed.stride(1), 2 * dim, 1))
     if query.device.type == "npu":
+        if lengths is None:
+            # Resident lookup can leave holes anywhere in the selection.
+            invalid = (physical < 0) | (physical >= num_rows)
+            mask = invalid[:, None, None, :]
+            fallback = physical.masked_fill(invalid, -1).amax(dim=1, keepdim=True)
+            empty = fallback < 0
+        else:
+            invalid = physical < 0
+            offsets = torch.arange(width, dtype=lengths.dtype, device=query.device)
+            mask = offsets[None, None, None, :] >= lengths[:, None, None, None]
+            fallback = physical[:, :1]
+            empty = lengths[:, None] == 0
+
         # Keep masked lanes away from unmapped storage, which may contain NaNs.
-        # Empty rows are cleared after attention.
-        source_indices = torch.where(physical < 0, physical[:, :1].clamp_min(0), physical)
+        source_indices = torch.where(invalid, fallback.clamp_min(0), physical)
         selected = rows.index_select(0, source_indices.long().flatten())
-        offsets = torch.arange(width, dtype=lengths.dtype, device=query.device)
-        mask = offsets[None, None, None, :] >= lengths[:, None, None, None]
         key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
 
         result, _ = torch_npu.npu_fused_infer_attention_score(
@@ -205,9 +206,17 @@ def _attend_resolved_rows(
             scale=dim**-0.5,
             atten_mask=mask,
         )
-        output.copy_(result.squeeze(2)).masked_fill_(lengths[:, None, None] == 0, 0)
+        output.copy_(result.squeeze(2)).masked_fill_(empty[:, :, None], 0)
         return
 
+    if lengths is None:
+        # GBSA expects a dense prefix in group and causal-tail order.
+        physical = physical.masked_fill(physical >= num_rows, -1)
+        valid = physical >= 0
+        lengths = valid.sum(dim=1, dtype=torch.int32)
+        lanes = torch.arange(width, device=physical.device, dtype=torch.float32)
+        order = torch.where(valid, lanes, lanes + width).argsort(dim=1)
+        physical = physical.gather(1, order)
     pages = (width + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
     indices = torch.nn.functional.pad(physical, (0, pages * GBSA_PAGE_SIZE - width), value=-1)
     selected = rows.index_select(0, indices.clamp_min(0).long().flatten())
@@ -256,13 +265,8 @@ def run_qsa_hisparse(
         else:
             logical.copy_(_expand_decode_indices(compact[decode]))
         lengths = None
-        if (
-            num_decode_tokens == num_tokens
-            and not metadata.hisparse_for_capture
-            and cache.all_context_pages_resident
-            and resident.shape[1] == GBSA_PAGE_SIZE
-        ):
-            # The resident table is indexed by persistent request state, not batch order.
+        if num_decode_tokens == num_tokens and not metadata.hisparse_for_capture and cache.all_context_pages_resident:
+            # The resident table uses persistent request state and the resident page size.
             block_table = cast(torch.Tensor, cache.block_table)
             request_states = cast(torch.Tensor, cache.runtime.request_state_indices)
             states = request_states.index_select(0, metadata.req_id_per_token[decode].long())

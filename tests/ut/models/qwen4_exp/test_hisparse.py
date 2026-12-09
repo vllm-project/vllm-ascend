@@ -270,13 +270,17 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     cache.swap_in.assert_called_once()
 
 
-@pytest.mark.parametrize("for_capture", [False, True], ids=["eager", "capture"])
-def test_resident_decode_dispatch(monkeypatch, for_capture):
+@pytest.mark.parametrize(
+    ("for_capture", "page_size"),
+    [(False, 128), (False, 64), (True, 128)],
+    ids=["eager", "eager-smaller-resident-page", "capture"],
+)
+def test_resident_decode_dispatch(monkeypatch, for_capture, page_size):
     query = torch.zeros(2, 1, 8)
     # Keep a padding row between pages and distinguish the hot and resident rows.
-    backing = torch.arange(4 * 129 * 16, dtype=torch.float32).reshape(4, 129, 16)
-    resident = backing[:, :128]
-    hot = (backing + backing.numel())[:, :128]
+    backing = torch.arange(4 * (page_size + 1) * 16, dtype=torch.float32).reshape(4, page_size + 1, 16)
+    resident = backing[:, :page_size]
+    hot = (backing + backing.numel())[:, :page_size]
     slots = torch.empty(0, dtype=torch.int64)
     cache = Mock(
         all_context_pages_resident=True,
@@ -308,7 +312,10 @@ def test_resident_decode_dispatch(monkeypatch, for_capture):
     )
     attend = Mock()
     monkeypatch.setattr(hisparse, "qsa_gbsa_attention", attend)
-    selected = torch.tensor([[31, -1, 128, 129, -1], [0, -1, 4, -1, -1]], dtype=torch.int32)
+    selected = torch.tensor(
+        [[page_size // GBSA_COMPRESS_RATIO - 1, -1, page_size, page_size + 1, -1], [0, -1, 4, -1, -1]],
+        dtype=torch.int32,
+    )
     hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, torch.empty_like(query))
 
     if for_capture:
@@ -321,5 +328,7 @@ def test_resident_decode_dispatch(monkeypatch, for_capture):
     _, keys, values, _, _, _, _, lengths, _ = attend.call_args.args
     assert lengths.tolist() == [6, 5]
     packed = torch.cat((keys, values), dim=-1)[:, :, 0]
-    torch.testing.assert_close(packed[0, :6], torch.cat((expected_cache[3, 124:128], expected_cache[2, :2])))
+    torch.testing.assert_close(
+        packed[0, :6], torch.cat((expected_cache[3, -GBSA_COMPRESS_RATIO:], expected_cache[2, :2]))
+    )
     torch.testing.assert_close(packed[1, :5], expected_cache[2, :5])
