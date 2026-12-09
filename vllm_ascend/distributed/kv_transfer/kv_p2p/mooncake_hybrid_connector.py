@@ -1255,6 +1255,7 @@ class KVCacheRecvingThread(threading.Thread):
 class MooncakeConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.requests: dict[str, ReqMeta] = {}
+        self.virtual_requests: set[str] = set()
         self.requests_to_send: dict[str, float] = {}
         self.reqs_in_batch: set[str] = set()
 
@@ -1429,6 +1430,7 @@ class MooncakeConnectorScheduler:
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[str, tuple[Request, BlockIds, int]] = {}
+        self._virtual_requests: set[str] = set()
         self._reqs_need_send: dict[str, float] = {}
         self._reqs_in_batch: set[str] = set()
 
@@ -1591,6 +1593,12 @@ class MooncakeConnectorScheduler:
             params,
         )
 
+        if params is not None and params.get("do_remote_prefill") and params.get("do_virtual", False):
+            if num_external_tokens > 0:
+                self._virtual_requests.add(request.request_id)
+            params["do_remote_prefill"] = False
+            return
+
         if params is not None and (params.get("do_remote_prefill", False) or params.get("do_remote_decode", False)):
             self._reqs_in_batch.add(request.request_id)
         if params is not None and params.get("do_remote_prefill"):
@@ -1611,6 +1619,8 @@ class MooncakeConnectorScheduler:
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         meta = MooncakeConnectorMetadata()
+        meta.virtual_requests = self._virtual_requests
+        self._virtual_requests = set()
 
         # Loop through scheduled reqs and convert to ReqMeta.
         for req_id, (req, block_ids, num_external_tokens) in self._reqs_need_recv.items():
@@ -2115,6 +2125,10 @@ class MooncakeConnectorWorker:
                 self.kv_send_thread.task_tracker.add_req_to_process(req_id)
             if self.kv_recv_thread is not None:
                 self.kv_recv_thread.task_tracker.add_req_to_process(req_id)
+
+        if self.kv_recv_thread is not None:
+            for req_id in metadata.virtual_requests:
+                self.kv_recv_thread.task_tracker.add_not_transfer_request(req_id)
 
         if self.kv_send_thread is not None:
             for req_id, delay_start_time in metadata.requests_to_send.items():

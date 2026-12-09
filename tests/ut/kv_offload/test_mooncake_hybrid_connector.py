@@ -436,6 +436,35 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
                 worker.kv_recv_thread = MagicMock()
         return worker
 
+    def test_virtual_prefill_completes_without_remote_metadata(self):
+        worker = self._make_worker(2, 2, 0, 1, 0, 0, True, "kv_consumer")
+        tracker = KVCacheTaskTracker()
+        worker.kv_recv_thread.task_tracker = tracker
+        worker.kv_recv_thread.get_and_clear_finished_requests.side_effect = tracker.get_and_clear_finished_requests
+        scheduler = MooncakeConnectorScheduler(worker.vllm_config, worker.engine_id, worker.kv_cache_config)
+        request = MockRequest(
+            "decode-probe",
+            [1, 2, 3],
+            {"do_remote_prefill": True, "do_virtual": True},
+            RequestStatus.WAITING,
+        )
+
+        external_tokens, async_load = scheduler.get_num_new_matched_tokens(request, 0)
+        self.assertEqual(external_tokens, 2)
+        self.assertTrue(async_load)
+        blocks = MagicMock()
+        scheduler.update_state_after_alloc(request, blocks, external_tokens)
+        blocks.get_unhashed_block_ids_all_groups.assert_not_called()
+        self.assertFalse(request.kv_transfer_params["do_remote_prefill"])
+
+        metadata = scheduler.build_connector_meta(MagicMock())
+        self.assertFalse(metadata.requests)
+        self.assertFalse(scheduler.build_connector_meta(MagicMock()).virtual_requests)
+        worker.start_load_kv(metadata)
+        worker.kv_recv_thread.add_request.assert_not_called()
+        self.assertEqual(worker.get_finished(), (set(), {request.request_id}))
+        self.assertEqual(worker.get_finished(), (set(), set()))
+
     def test_start_load_kv_replica_routing_and_completion(self):
         cases = [
             # PCP, P-TP, D-TP, P-DP rank, Mamba receive branch.
