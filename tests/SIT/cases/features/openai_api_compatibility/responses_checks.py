@@ -1,7 +1,7 @@
 import json
 from functools import partial
 
-from tests.SIT.cases.features.api_test_client import (
+from tests.SIT.cases.features.openai_api_compatibility.utility.api_test_client import (
     INVALID_REQUEST_STATUSES,
     UNKNOWN_MODEL,
     UNKNOWN_MODEL_STATUSES,
@@ -26,6 +26,35 @@ WEATHER_TOOL = {
     },
     "strict": True,
 }
+
+
+def responses_cases(model: str) -> list[ApiCase]:
+    """List the Responses API cases in the order used by the Motor runner."""
+    payload = {
+        "model": model,
+        "input": "Briefly explain what Python is.",
+        "max_output_tokens": TEXT_OUTPUT_BUDGET,
+        "store": False,
+        "stream": False,
+    }
+    return [
+        # Text, history, and structured output.
+        case_text(payload),
+        case_stream(payload),
+        case_history(payload),
+        case_json_object(payload),
+        # Tool calls.
+        case_tool(payload),
+        case_tool_stream(payload),
+        # Output limits and recovery.
+        case_truncated(payload),
+        case_truncated_nonstream(payload),
+        case_after_truncation(payload),
+        # Request errors and recovery.
+        case_invalid_max_output_tokens(payload),
+        case_unknown_model(payload),
+        case_after_errors(payload),
+    ]
 
 
 def completed_text(response: dict) -> str:
@@ -66,6 +95,37 @@ def assert_streamed_text(raw: bytes, content_type: str) -> None:
     assert deltas == text, (deltas, text)
 
 
+def case_text(payload: dict) -> ApiCase:
+    return ApiCase("text", payload, assert_text_response)
+
+
+def case_stream(payload: dict) -> ApiCase:
+    return ApiCase("stream", {**payload, "stream": True}, assert_streamed_text)
+
+
+def case_history(payload: dict) -> ApiCase:
+    marker = "MOTOR-924"
+    history_request = {
+        **payload,
+        "input": [
+            {"role": "user", "content": f"Remember this test code: {marker}."},
+            {"role": "assistant", "content": "I will remember the test code."},
+            {"role": "user", "content": [{"type": "input_text", "text": "What was the test code?"}]},
+        ],
+    }
+    return ApiCase("history", history_request, partial(assert_text_response, marker=marker))
+
+
+def case_json_object(payload: dict) -> ApiCase:
+    request = {
+        **payload,
+        "instructions": "Reply only with a JSON object containing the given city. Keep the original characters.",
+        "input": "Return a JSON object with the key city and the value 北京.",
+        "text": {"format": {"type": "json_object"}},
+    }
+    return ApiCase("json_object", request, assert_json_response)
+
+
 def assert_truncated_response(response: dict) -> None:
     assert response["status"] == "incomplete", response
     assert response["incomplete_details"]["reason"] == "max_output_tokens", response
@@ -78,6 +138,20 @@ def assert_truncated_json(raw: bytes, _content_type: str) -> None:
 
 def assert_truncated_stream(raw: bytes, content_type: str) -> None:
     assert_truncated_response(terminal_response(parse_sse(raw, content_type), "response.incomplete"))
+
+
+def case_truncated(payload: dict) -> ApiCase:
+    request = {**payload, "max_output_tokens": TRUNCATED_OUTPUT_BUDGET, "stream": True}
+    return ApiCase("truncated", request, assert_truncated_stream)
+
+
+def case_truncated_nonstream(payload: dict) -> ApiCase:
+    request = {**payload, "max_output_tokens": TRUNCATED_OUTPUT_BUDGET}
+    return ApiCase("truncated_nonstream", request, assert_truncated_json)
+
+
+def case_after_truncation(payload: dict) -> ApiCase:
+    return ApiCase("after_truncation", payload, assert_text_response)
 
 
 def weather_call(response: dict) -> dict:
@@ -106,52 +180,33 @@ def assert_streamed_tool(raw: bytes, content_type: str) -> None:
     assert "".join(event["delta"] for event in deltas) == arguments[-1]["arguments"] == call["arguments"], arguments
 
 
-def responses_cases(model: str) -> list[ApiCase]:
-    payload = {
-        "model": model,
-        "input": "Briefly explain what Python is.",
-        "max_output_tokens": TEXT_OUTPUT_BUDGET,
-        "store": False,
-        "stream": False,
-    }
-    marker = "MOTOR-924"
-    history_request = {
-        **payload,
-        "input": [
-            {"role": "user", "content": f"Remember this test code: {marker}."},
-            {"role": "assistant", "content": "I will remember the test code."},
-            {"role": "user", "content": [{"type": "input_text", "text": "What was the test code?"}]},
-        ],
-    }
-    json_request = {
-        **payload,
-        "instructions": "Reply only with a JSON object containing the given city. Keep the original characters.",
-        "input": "Return a JSON object with the key city and the value 北京.",
-        "text": {"format": {"type": "json_object"}},
-    }
-    tool_request = {
+def _weather_tool_request(payload: dict) -> dict:
+    return {
         **payload,
         "input": "Use the weather tool for New York.",
         "tools": [WEATHER_TOOL],
         "tool_choice": {"type": "function", "name": WEATHER_TOOL["name"]},
     }
-    truncated = {**payload, "max_output_tokens": TRUNCATED_OUTPUT_BUDGET}
-    return [
-        ApiCase("text", payload, assert_text_response),
-        ApiCase("stream", {**payload, "stream": True}, assert_streamed_text),
-        ApiCase("history", history_request, partial(assert_text_response, marker=marker)),
-        ApiCase("json_object", json_request, assert_json_response),
-        ApiCase("tool", tool_request, assert_tool_response),
-        ApiCase("tool_stream", {**tool_request, "stream": True}, assert_streamed_tool),
-        ApiCase("truncated", {**truncated, "stream": True}, assert_truncated_stream),
-        ApiCase("truncated_nonstream", truncated, assert_truncated_json),
-        ApiCase("after_truncation", payload, assert_text_response),
-        ApiCase(
-            "invalid_max_output_tokens",
-            {**payload, "max_output_tokens": -1},
-            assert_request_error,
-            INVALID_REQUEST_STATUSES,
-        ),
-        ApiCase("unknown_model", {**payload, "model": UNKNOWN_MODEL}, assert_request_error, UNKNOWN_MODEL_STATUSES),
-        ApiCase("after_errors", payload, assert_text_response),
-    ]
+
+
+def case_tool(payload: dict) -> ApiCase:
+    return ApiCase("tool", _weather_tool_request(payload), assert_tool_response)
+
+
+def case_tool_stream(payload: dict) -> ApiCase:
+    request = {**_weather_tool_request(payload), "stream": True}
+    return ApiCase("tool_stream", request, assert_streamed_tool)
+
+
+def case_invalid_max_output_tokens(payload: dict) -> ApiCase:
+    request = {**payload, "max_output_tokens": -1}
+    return ApiCase("invalid_max_output_tokens", request, assert_request_error, INVALID_REQUEST_STATUSES)
+
+
+def case_unknown_model(payload: dict) -> ApiCase:
+    request = {**payload, "model": UNKNOWN_MODEL}
+    return ApiCase("unknown_model", request, assert_request_error, UNKNOWN_MODEL_STATUSES)
+
+
+def case_after_errors(payload: dict) -> ApiCase:
+    return ApiCase("after_errors", payload, assert_text_response)
