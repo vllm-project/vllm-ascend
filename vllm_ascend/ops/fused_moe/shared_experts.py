@@ -1224,7 +1224,9 @@ class AscendSharedExperts:
             "shared_activation_overlap_start",
         )
         if self.situ_activation is not None:
-            quantized_x, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
+            from cann_ops_nn import situ_mx_quant
+
+            quantized_x, swiglu_out_scale = situ_mx_quant(
                 x=submitted_gate_up.gate_up,
                 beta=self.situ_activation.beta,
                 linear_beta=self.situ_activation.linear_beta or 0.0,

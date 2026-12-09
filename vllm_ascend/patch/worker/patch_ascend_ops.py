@@ -49,6 +49,7 @@ def _npu_causal_conv1d_update(*args, **kwargs):
         "max_query_len",
         "out",
         "metadata",
+        "enable_pdl",
     ):
         kwargs.pop(key, None)
     return _npu_causal_conv1d_update_impl(*args, **kwargs)

@@ -286,7 +286,7 @@ class EngramModelState(AscendModelState):
                 BLOCK_DEPTH=triton.next_power_of_2(depth),
             )
         model_inputs["lookback_token_ids"] = window
-        if self._engram_graph_inputs is not None and self._cg_mode == CUDAGraphMode.FULL:
+        if self._engram_graph_inputs is not None and self._cg_mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
             graph_inputs = self._engram_graph_inputs
             query = graph_inputs["engram_query_start_loc"]
             valid_tokens = 0 if dummy else batch.num_tokens
@@ -295,13 +295,8 @@ class EngramModelState(AscendModelState):
                 query[: batch.num_reqs + 1].copy_(batch.query_start_loc[: batch.num_reqs + 1])
             graph_inputs["engram_valid_token_count"].fill_(valid_tokens)
             model_inputs.update(graph_inputs)
-            # FULL replay runs its own producers. No Python-side hash/lookup
-            # and no ExternalEvent records may precede it on this route.
+            # Replay reads these buffers directly, bypassing the model pre-hook.
             return model_inputs
-        # TODO: Support breakable PIECEWISE by refreshing lookups under the
-        # forward context before replay, which bypasses the model pre-hook.
-        # Align capture bindings with that path so replay does not retain
-        # dummy graph-producer coordinates.
         # DP lookup needs the forward context, which is not established yet.
         self._engram_inputs = {
             "input_ids": batch.input_ids[: batch.num_tokens],
