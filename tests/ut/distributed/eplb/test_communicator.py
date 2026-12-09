@@ -319,7 +319,12 @@ def test_layers_whose_views_only_differ_in_stride_get_their_own_buffer():
     )
 
     assert communicator.expert_buffer_for_layer(0) is shared
-    assert communicator.expert_buffer_for_layer(1) is not shared
+    transposed = communicator.expert_buffer_for_layer(1)
+    assert transposed is not shared
+    # The replacement keeps the stride: a contiguous buffer would silently reinterpret the view.
+    assert [tuple(tensor.stride()) for tensor in transposed[0]] == [
+        tuple(tensor.stride()) for tensor in transposed_layer[0]
+    ]
 
 
 def test_layers_whose_views_only_differ_in_npu_storage_format_get_their_own_buffer(monkeypatch):

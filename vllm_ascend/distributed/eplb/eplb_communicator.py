@@ -126,7 +126,8 @@ def _group_receive_buffers(
     its expert layout reuse it when its layout matches that layer. A model
     mixing quantization formats across MoE layers exports views of other
     shapes, and each further layout gets a buffer allocated from its first
-    layer so that NZ casts and formats carry over.
+    layer so that NZ casts and formats carry over; every further layout thus
+    costs one more full set of receive buffers for all local experts.
     """
     buffers_by_layer: list[Sequence[Any]] = []
     group_buffers: list[Sequence[Any]] = []
@@ -135,10 +136,11 @@ def _group_receive_buffers(
         # No layer views describe the expected layout; the caller owns it.
         group_buffers.append(expert_buffer)
     elif expert_buffer:
-        # The upstream buffer is allocated with a per-tensor ``empty_like``,
-        # which on ACLNN-only devices can turn an internal format into ND while
-        # the buffers allocated below keep the format of their layer. Reuse it
-        # only when it really describes layer 0, and otherwise leave it unused.
+        # Upstream allocates the buffer from layer 0 with the same ``empty_like``
+        # as below, so the layouts agree in production. Reuse it only when they
+        # really do: a buffer of another layout must not receive layer 0, and
+        # the replacement allocated below keeps that layer's cast and format.
+        # The replaced buffer stays owned by the caller's model state.
         buffer_layout = tuple(_view_layout(view) for view in expert_buffer)
         first_layout = tuple(_view_layout(view) for view in all_expert_weights[0])
         if buffer_layout == first_layout:
