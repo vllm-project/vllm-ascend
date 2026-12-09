@@ -14,6 +14,7 @@ from vllm import SamplingParams
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -167,6 +168,9 @@ def cache_layout(request, speculative_method):
 
 @pytest.fixture
 def devices_and_store(monkeypatch):
+    # This fixture drives the Ascend scheduler with a fake runner. Host CPU
+    # kernel availability must not decide whether speculative steps can run.
+    monkeypatch.setattr(current_platform, "uses_standalone_cpu_model_runner", lambda: False, raising=False)
     monkeypatch.setattr(MemoryBackend, "payloads", {})
     monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)

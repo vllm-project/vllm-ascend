@@ -11,10 +11,12 @@ from vllm.compilation import breakable_cudagraph
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend import ascend_config
 from vllm_ascend.device import device_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
+from vllm_ascend.patch.worker import patch_v2_static_kernel as static_kernel_patch
 
 
 @pytest.fixture
@@ -61,6 +63,13 @@ def runtime(monkeypatch):
     monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
     monkeypatch.setattr(
         model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    )
+    # Breakable graph segments are patched to consult the Ascend config, which
+    # these tests never initialize. Super kernel stays off so captures end eagerly.
+    monkeypatch.setattr(
+        static_kernel_patch,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False)),
     )
     return calls, context, aux, context_available
 
@@ -514,6 +523,12 @@ def test_pcp_global_history_feeds_local_padded_lookup_buffers(runtime, monkeypat
 def test_graph_producer_waits_and_joins_in_the_correct_segment(runtime, monkeypatch, failure, mode):
     calls, context, aux, _ = runtime
     context.cudagraph_runtime_mode = mode
+    # CPU graph doubles exercise stream ordering with super-kernel optimization disabled.
+    monkeypatch.setattr(
+        ascend_config,
+        "_ASCEND_CONFIG",
+        SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False), eplb_config=None),
+    )
     monkeypatch.setattr(breakable_cudagraph, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(breakable_cudagraph, "get_forward_context", lambda: context)
     monkeypatch.setattr(
