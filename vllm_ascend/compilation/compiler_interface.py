@@ -40,6 +40,11 @@ from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
+try:
+    from vllm.config.compilation import decode_cudagraph_capture_shapes
+except ImportError:
+    decode_cudagraph_capture_shapes = None  # type: ignore[assignment]
+
 
 @contextmanager
 def _without_aot_autograd_cache() -> Iterator[None]:
@@ -120,9 +125,7 @@ def _compute_decode_cudagraph_batch_sizes(vllm_config: VllmConfig) -> list[int]:
         bounds = [b for b in (max_num_batched_tokens, max_decode_tokens_cfg) if b]
         decode_max_tokens = min(bounds) if bounds else None
         get_query_lens = getattr(vllm_config, "get_decode_cudagraph_query_lens", None)
-        if callable(get_query_lens) and decode_max_tokens is not None:
-            from vllm.config.compilation import decode_cudagraph_capture_shapes
-
+        if callable(get_query_lens) and callable(decode_cudagraph_capture_shapes) and decode_max_tokens is not None:
             target_shapes = decode_cudagraph_capture_shapes(
                 decode_sizes,
                 get_query_lens(uniform_decode_query_len),
