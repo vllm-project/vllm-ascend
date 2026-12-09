@@ -75,22 +75,47 @@ def _make_vllm_config(**overrides):
     return config
 
 
-def test_runner_binds_materialized_kv_cache() -> None:
-    from vllm.v1.worker import utils as worker_utils
+def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
+    from vllm_ascend.patch.worker import patch_attn_utils, patch_bind_kv_cache
 
-    from vllm_ascend.patch.worker import patch_attn_utils
+    attn_name = "model.layers.0.self_attn"
+    mamba_name = "model.layers.1.linear_attn"
+    attn_cache = (torch.zeros(2, 4), torch.zeros(2, 4))
+    mamba_cache = [torch.zeros(2, 4), torch.zeros(2, 4)]
+    caches = {attn_name: attn_cache, mamba_name: mamba_cache}
+    layers = {
+        attn_name: SimpleNamespace(kv_cache=None),
+        mamba_name: SimpleNamespace(kv_cache=None),
+    }
 
-    names = ["model.layers.2.self_attn", "model.layers.0.self_attn"]
-    caches = {name: (torch.zeros(2, 4), torch.zeros(2, 4)) for name in names}
-    layers = {name: SimpleNamespace(kv_cache=None) for name in names}
-    runner_caches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    assert model_runner_module.bind_kv_cache_to_layers is patch_bind_kv_cache.bind_kv_cache_to_layers
+    assert model_runner_module.bind_kv_cache_to_layers is patch_attn_utils.bind_kv_cache_to_layers
+    assert not hasattr(model_runner_module, "bind_kv_cache")
 
-    assert model_runner_module.bind_kv_cache is worker_utils.bind_kv_cache
-    assert model_runner_module.bind_kv_cache is patch_attn_utils.bind_kv_cache
-    model_runner_module.bind_kv_cache(caches, layers, runner_caches)
+    runner = MagicMock()
+    runner.device = torch.device("cpu")
+    runner.max_model_len = 512
+    runner.speculator = None
+    runner.compilation_config.static_forward_context = layers
+    runner._allocate_kv_cache_tensors.return_value = caches
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=256), uses_slot_mapping=True)],
+        needs_kv_cache_zeroing=False,
+    )
 
-    assert runner_caches[0] is caches[names[1]]
-    assert runner_caches[1] is caches[names[0]]
+    monkeypatch.setattr(model_runner_module, "init_attn_backend", Mock(return_value=([], MagicMock(), [128])))
+    monkeypatch.setattr(model_runner_module, "Ascend310PBlockTables", Mock())
+    monkeypatch.setattr(model_runner_module, "initialize_mamba_ssu_backend", Mock())
+    monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
+    monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
+    monkeypatch.setattr(model_runner_module, "get_shared_kv_cache_layers", Mock(return_value={}))
+    monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
+
+    NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
+
+    assert runner.kv_caches == [attn_cache, mamba_cache]
+    assert runner.kv_caches[0] is attn_cache
+    assert runner.kv_caches[1] is mamba_cache
     assert all(layers[name].kv_cache is cache for name, cache in caches.items())
 
 
@@ -727,11 +752,23 @@ def test_config_rejects_non_tp_parallelism(setting: str) -> None:
         NPUModelRunner310V2._validate_config(config)
 
 
-def test_config_accepts_mtp_and_rejects_non_mtp() -> None:
-    """310P MRv2 allows method=mtp only."""
-    NPUModelRunner310V2._validate_config(
-        _make_vllm_config(speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=1))
-    )
+@pytest.mark.parametrize("scale", [None, 0.0])
+def test_config_accepts_greedy_mtp(scale):
+    spec = SimpleNamespace(method="mtp")
+    if not model_runner_module.vllm_version_is("0.34.0"):
+        spec.draft_temperature_scale = scale
+    NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
+
+
+@pytest.mark.skipif(model_runner_module.vllm_version_is("0.34.0"), reason="release has no draft_temperature_scale")
+@pytest.mark.parametrize("scale", [0.5, 1.0])
+def test_runner_rejects_positive_mtp_draft_temperature_scale(scale):
+    spec = SimpleNamespace(method="mtp", draft_temperature_scale=scale, draft_sample_method="probabilistic")
+    with pytest.raises(NotImplementedError, match="positive draft_temperature_scale.*310P"):
+        NPUModelRunner310V2(_make_vllm_config(speculative_config=spec), torch.device("cpu"))
+
+
+def test_config_rejects_non_mtp() -> None:
     with pytest.raises(NotImplementedError, match="only supported via MTP"):
         NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=SimpleNamespace(method="eagle")))
 
@@ -771,6 +808,16 @@ def test_copy_kv_cache_blocks_flattens_mamba_lists() -> None:
     assert tensors_arg == [t0, t1]
     assert num_blocks == 4
     assert copies_arg is copies
+
+
+@pytest.mark.parametrize("scale, expected", [(None, 0.8), (0.0, 0.0), (0.5, 0.4), (0.001, 0.01)])
+def test_sampler_stages_draft_temperature(scale, expected):
+    sampler = Ascend310PSampler(max_num_reqs=2, device="cpu", vocab_size=4, draft_temperature_scale=scale)
+    _add_request(sampler, 0, 4, SamplingParams(temperature=0.0))
+    _add_request(sampler, 1, 4, SamplingParams(temperature=0.8))
+    sampler.apply_staged_writes()
+    assert sampler.sampling_states.temperature.gpu.tolist() == pytest.approx([0.0, 0.8])
+    assert sampler.sampling_states.draft_temperature.gpu.tolist() == pytest.approx([0.0, expected])
 
 
 def test_sampler_accepts_temperature_min_p_penalties_allowed_bias_logprobs() -> None:
@@ -1395,7 +1442,7 @@ def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> 
     monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
     monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
     monkeypatch.setattr(model_runner_module, "get_shared_kv_cache_layers", Mock(return_value={}))
-    monkeypatch.setattr(model_runner_module, "bind_kv_cache", Mock())
+    monkeypatch.setattr(model_runner_module, "bind_kv_cache_to_layers", Mock())
     monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
