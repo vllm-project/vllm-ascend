@@ -7,6 +7,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 import vllm.distributed as vllm_distributed
@@ -22,6 +23,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPMetadata,
     AscendSFADCPMetadataBuilder,
     AscendSFAPCPDCPMetadataBuilder,
+    DCPGatherContext,
 )
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFABackend,
@@ -30,6 +32,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     PreprocessType,
 )
+from vllm_ascend.attention.utils import split_decodes_and_prefills
 from vllm_ascend.quantization.methods import (
     AscendLinearScheme,
     AscendW8A8DynamicLinearMethod,
@@ -42,6 +45,7 @@ from vllm_ascend.weight_switch import (
     WeightSwitchMixin,
 )
 from vllm_ascend.weight_switch.o_proj import OProjectionMode, ParallelOProjection
+from vllm_ascend.worker.v2.attn_utils import build_attn_state
 
 
 @pytest.fixture(autouse=True)
@@ -756,7 +760,7 @@ def test_sfa_pcp_dcp_empty_local_prefill_joins_dcp_kv_gather() -> None:
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
     handle = Mock()
-    impl._start_dcp_gather = Mock(return_value=SimpleNamespace(handle=handle))
+    impl._start_dcp_gather = Mock(return_value=DCPGatherContext(torch.empty(0), handle, None, (4,)))
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.uses_pcp_sharded_layout = True
     metadata.num_actual_tokens = 0
@@ -1525,7 +1529,7 @@ def test_sfa_pcp_forward_selects_mode_and_gathers_weight_for_global_prefill(
         assert owner._parallel_o_proj.mode is expected_mode
         assert owner._parallel_o_proj.uses_full_weight is expected_gather
         owner.o_proj.quant_method.all_gather_weight.assert_not_called()
-        owner._start_o_proj_weight_gather()
+        owner._prefetch_o_proj_in_preprocess()
         return output
 
     hidden = torch.empty(1, 4)
@@ -2374,21 +2378,140 @@ def test_sfa_dcp_initialization_keeps_native_preprocessing():
 
 
 @pytest.mark.parametrize(
-    "pcp_enabled,prefill,global_prefill",
+    "pcp_enabled,prefill,global_prefill,expected_mode",
     [
-        (False, False, False),
-        (False, True, False),
-        (True, False, False),
-        (True, True, False),
-        (True, False, True),
+        (False, False, False, None),
+        (False, True, False, None),
+        (True, False, False, OProjectionMode.EXCHANGE_TOKENS),
+        (True, True, False, OProjectionMode.FULL_WEIGHT),
+        (True, False, True, OProjectionMode.FULL_WEIGHT),
     ],
 )
-@pytest.mark.parametrize("dcp_enabled", [False, True])
 @pytest.mark.parametrize("packed_cache", [False, True])
-def test_sfa_forward_orders_cache_writes_and_collectives(
-    pcp_enabled, prefill, global_prefill, dcp_enabled, packed_cache
+def test_sfa_without_dcp_prefetches_full_weights_in_preprocess(
+    pcp_enabled, prefill, global_prefill, expected_mode, packed_cache
 ):
-    """Exercise the public forward, with mocked device boundaries."""
+    events, mode = _run_sfa_forward(
+        pcp_enabled=pcp_enabled,
+        dcp_enabled=False,
+        packed_cache=packed_cache,
+        prefill=prefill,
+        global_prefill=global_prefill,
+    )
+    assert mode is expected_mode
+    cache_write = ["kv_preprocess", "cache_write"] if packed_cache else ["cache_write"]
+    weights = ["o_proj_gather"] if expected_mode is OProjectionMode.FULL_WEIGHT else []
+    projection = ["o_proj_forward"] if pcp_enabled else []
+    assert events == weights + cache_write + ["indexer", "attention"] + projection
+
+
+@pytest.mark.parametrize("pcp_enabled", [False, True])
+@pytest.mark.parametrize(
+    "packed_cache,cache_and_query",
+    [(False, ["cache_write", "query_gather"]), (True, ["kv_preprocess", "query_gather", "cache_write"])],
+)
+def test_sfa_dcp_decode_merges_without_gathering_weights(pcp_enabled, packed_cache, cache_and_query):
+    events, mode = _run_sfa_forward(pcp_enabled=pcp_enabled, packed_cache=packed_cache)
+    assert mode is (OProjectionMode.LOCAL_WEIGHT if pcp_enabled else None)
+    projection = ["o_proj_forward"] if pcp_enabled else []
+    assert events == cache_and_query + ["indexer", "wait", "attention", "merge"] + projection
+
+
+@pytest.mark.parametrize("packed_cache", [False, True])
+def test_sfa_dcp_only_prefill_overlaps_history_gather_with_indexer(packed_cache):
+    events, _ = _run_sfa_forward(pcp_enabled=False, prefill=True, packed_cache=packed_cache)
+    cache_write = ["kv_preprocess", "cache_write"] if packed_cache else ["cache_write"]
+    assert events == cache_write + ["kv_gather", "indexer", "wait", "attention"]
+
+
+@pytest.mark.parametrize("prefill,global_prefill", [(True, False), (False, True)])
+@pytest.mark.parametrize("packed_cache", [False, True])
+def test_sfa_pcp_dcp_prefill_gathers_weights_between_indexer_and_attention(prefill, global_prefill, packed_cache):
+    events, mode = _run_sfa_forward(prefill=prefill, global_prefill=global_prefill, packed_cache=packed_cache)
+    assert mode is OProjectionMode.FULL_WEIGHT
+    cache_write = ["kv_preprocess", "cache_write"] if packed_cache else ["cache_write"]
+    assert events == cache_write + ["kv_gather", "wait", "indexer", "o_proj_gather", "attention", "o_proj_forward"]
+
+
+@pytest.mark.parametrize(
+    "has_indexer,num_actual_tokens,after_wait",
+    [
+        (False, 2, ["o_proj_gather", "attention", "o_proj_forward"]),
+        (True, 0, ["indexer", "o_proj_gather", "o_proj_forward"]),
+        (False, 0, ["o_proj_gather", "o_proj_forward"]),
+    ],
+    ids=["shared-index", "empty-rank", "shared-index-empty-rank"],
+)
+def test_sfa_pcp_dcp_shared_index_and_empty_ranks(has_indexer, num_actual_tokens, after_wait):
+    events, mode = _run_sfa_forward(global_prefill=True, has_indexer=has_indexer, num_actual_tokens=num_actual_tokens)
+    assert mode is OProjectionMode.FULL_WEIGHT
+    assert events == ["cache_write", "kv_gather", "wait"] + after_wait
+
+
+def test_sfa_pcp_dcp_draft_verification_gathers_weights_after_merge():
+    # MRv2 verifies one draft token alongside the regular decode token.
+    scheduled = np.array([2], dtype=np.int32)
+    state = build_attn_state(
+        SimpleNamespace(model_config=SimpleNamespace(runner_type="generate")),
+        np.array([10], dtype=np.int32),
+        1,
+        scheduled,
+        scheduled - 1,
+    )
+    assert state is AscendAttentionState.ChunkedPrefill
+    common = SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=2,
+        max_query_len=2,
+        query_start_loc_cpu=torch.tensor([0, 2]),
+        is_prefilling=torch.tensor([False]),
+    )
+    _, num_prefills, _, _ = split_decodes_and_prefills(common, decode_threshold=2, treat_short_extends_as_decodes=False)
+    assert num_prefills == 0
+    events, mode = _run_sfa_forward(attn_state=state)
+    assert mode is OProjectionMode.FULL_WEIGHT
+    assert events == [
+        "cache_write",
+        "query_gather",
+        "indexer",
+        "wait",
+        "attention",
+        "merge",
+        "o_proj_gather",
+        "o_proj_forward",
+    ]
+
+
+def test_sfa_pcp_dcp_attention_failure_skips_deferred_weight_gather():
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    projection = Mock(uses_full_weight=True)
+    impl._parallel_o_proj = projection
+    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.dcp_context = SimpleNamespace(kv_gather_block_ids=None)
+    error = RuntimeError("DCP output merge failed")
+    with (
+        patch("vllm_ascend.attention.sfa_v1.attention_transfer_window") as transfer_window,
+        pytest.raises(RuntimeError) as caught,
+        impl._attention_window(metadata),
+    ):
+        raise error
+    assert caught.value is error
+    transfer_window.return_value.__exit__.assert_called_once()
+    projection.all_gather_weights.assert_not_called()
+
+
+def _run_sfa_forward(
+    *,
+    pcp_enabled=True,
+    dcp_enabled=True,
+    packed_cache=False,
+    prefill=False,
+    global_prefill=False,
+    attn_state=None,
+    has_indexer=True,
+    num_actual_tokens=2,
+):
+    """Return the device events and projection mode observed across two identical forwards."""
     impl_cls = AscendSFADCPImpl if dcp_enabled else AscendSFAImpl
     impl = impl_cls.__new__(impl_cls)
     impl._sharded_indexer = False
@@ -2404,8 +2527,9 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     impl.sfa_qsfa_packed_kv_head_dim = 3
     impl.preprocess_type = PreprocessType.NATIVE
     impl.g_proj = impl.layerwise_kv_cache_hook = None
-    impl.has_indexer = True
-    impl.skip_topk = impl.use_index_cache = False
+    impl.has_indexer = has_indexer
+    impl.skip_topk = not has_indexer
+    impl.use_index_cache = False
     impl.layer_name = "layer"
     impl._dcp_index_topk = 1
     impl._remap_sparse_indices = Mock(side_effect=lambda indices: indices)
@@ -2414,19 +2538,31 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
     tp = SimpleNamespace(world_size=2 if pcp_enabled else 1, unique_name="tp")
     impl.dcp_group, impl.dcp_size, impl.dcp_rank = dcp, dcp.world_size, 0
     events = []
+    mode = None
     if pcp_enabled:
-        impl._parallel_o_proj = MagicMock()
-        impl._parallel_o_proj.all_gather_weights.side_effect = lambda: events.append("o_proj_gather")
-        impl._parallel_o_proj.forward.side_effect = lambda value, output: output.copy_(value)
+        projection = _make_pcp_o_proj_impl(sharded_decode=not dcp_enabled)._parallel_o_proj
+        impl.is_pcp_decode_sharded = projection.decode_sharded
+        impl._parallel_o_proj = projection
+        projection.o_proj.quant_method.all_gather_weight = Mock(side_effect=lambda *_: events.append("o_proj_gather"))
+
+        def project(value, output):
+            nonlocal mode
+            mode = projection.mode
+            events.append("o_proj_forward")
+            return output.copy_(value)
+
+        projection.forward = Mock(side_effect=project)
     cache = (torch.ones(2, 2, 1, 3 if packed_cache else 1), torch.ones(2, 2, 1, 1))
-    hidden, slots, lengths = torch.ones(2, 2), torch.arange(2), torch.tensor([2])
+    hidden, slots, lengths = torch.ones(2, 2), torch.arange(2), torch.tensor([num_actual_tokens])
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.uses_pcp_sharded_layout = True
+    if attn_state is None:
+        attn_state = AscendAttentionState.ChunkedPrefill if prefill else AscendAttentionState.DecodeOnly
     vars(metadata).update(
-        num_actual_tokens=2,
+        num_actual_tokens=num_actual_tokens,
         num_input_tokens=2,
         num_prefills=int(prefill),
-        num_decode_tokens=0 if prefill else 2,
+        num_decode_tokens=0 if prefill else num_actual_tokens,
         pcp_has_global_prefill=global_prefill,
         cos=hidden[:, :1],
         sin=hidden[:, :1],
@@ -2434,7 +2570,7 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
         pcp_slot_mapping=slots,
         cum_query_lens=lengths,
         seq_lens=lengths,
-        attn_state=AscendAttentionState.ChunkedPrefill,
+        attn_state=attn_state,
         dcp_context=SimpleNamespace(
             slot_mapping=slots,
             block_table=torch.tensor([[0, 1]]),
@@ -2445,7 +2581,9 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
         ),
     )
     impl._compose_sfa_kv_cache = Mock(return_value=cache)
-    impl._get_indexer_attn_metadata = Mock(return_value=object())
+    impl._get_indexer_attn_metadata = Mock(
+        return_value=SimpleNamespace(kv_gather_block_ids=metadata.dcp_context.kv_gather_block_ids)
+    )
     impl.fused_qkv_a_proj = lambda value: (torch.ones(value.shape[0], 3),)
     impl.q_a_layernorm = lambda value: value
 
@@ -2471,7 +2609,9 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
         events.append("indexer")
         return torch.zeros(2, 1, dtype=torch.int32)
 
-    impl.indexer = Mock(side_effect=indexer)
+    impl.indexer = Mock(side_effect=indexer) if has_indexer else None
+    if not has_indexer:
+        impl._get_indexcache_topk_indices = Mock(return_value=torch.zeros(2, 1, dtype=torch.int32))
     impl._v_up_proj = lambda value: value.flatten(1)
     impl.o_proj = lambda value: (value,)
 
@@ -2517,28 +2657,16 @@ def test_sfa_forward_orders_cache_writes_and_collectives(
         patch("vllm_ascend.attention.sfa_v1.attention_transfer_window"),
         patch("vllm_ascend.attention.sfa_v1.maybe_save_kv_layer_to_connector"),
     ):
+        runs = []
         for _ in range(2):
+            mode = None
             events.clear()
             collective.reset_mock()
             output = impl.forward("layer", hidden, cache, metadata, torch.empty(2, 1))
             assert impl.exec_kv.call_args.kwargs == ({"defer_wait": True} if pcp_enabled else {})
-            expected = ["o_proj_gather"] if pcp_enabled else []
-            if packed_cache:
-                expected.append("kv_preprocess")
-                if dcp_enabled and not (prefill or global_prefill):
-                    expected.append("query_gather")
-            expected.append("cache_write")
-            if dcp_enabled and (not packed_cache or prefill or global_prefill):
-                expected.append("kv_gather" if prefill or global_prefill else "query_gather")
-            if dcp_enabled and pcp_enabled and (prefill or global_prefill):
-                expected.append("wait")
-            expected.append("indexer")
-            if dcp_enabled:
-                expected.append("wait")
-            expected.append("attention")
-            if dcp_enabled and not (prefill or global_prefill):
-                expected.append("merge")
-            assert events == expected
             assert collective.call_count == int(dcp_enabled)
             assert metadata.dcp_context.gather_context is None
-            torch.testing.assert_close(output, torch.full((2, 1), 3.0))
+            torch.testing.assert_close(output, torch.full((2, 1), 3.0 if num_actual_tokens else 0.0))
+            runs.append((events.copy(), mode))
+    assert runs[0] == runs[1]
+    return runs[0]

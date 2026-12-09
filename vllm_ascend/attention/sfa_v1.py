@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypeVar
 
@@ -1943,7 +1944,10 @@ class AscendSFAImpl(MLAAttentionImpl):
     def _before_indexer(self, attn_metadata: M) -> None:
         """Order parallel attention communication before indexer cache gathers."""
 
-    def _start_o_proj_weight_gather(self) -> None:
+    def _attention_window(self, attn_metadata: M) -> AbstractContextManager[None]:
+        return attention_transfer_window()
+
+    def _prefetch_o_proj_in_preprocess(self) -> None:
         """Prefetch PCP output weights after the cache-input collectives."""
         if self._parallel_o_proj is not None:
             self._parallel_o_proj.all_gather_weights()
@@ -2185,7 +2189,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             gate_hidden_states = hidden_states
 
         if self.preprocess_type == PreprocessType.PROLOG_V3:
-            self._start_o_proj_weight_gather()
+            self._prefetch_o_proj_in_preprocess()
             # Keep the raw hidden states for the indexer's k path: the fused
             # preprocess below returns new tensors and does not modify this
             # one in place.
@@ -2250,7 +2254,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
                 k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
-            self._start_o_proj_weight_gather()
+            self._prefetch_o_proj_in_preprocess()
             ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
             if callable(kv_outputs):
                 kv_outputs = kv_outputs()
@@ -2312,7 +2316,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Keep the attention boundary for every SFA layer. Some GLM-5.2 layers
         # reuse cached top-k indices and have no indexer, so the indexer's
         # forward cannot provide the save event or fallback load gate for them.
-        with attention_transfer_window():
+        with self._attention_window(attn_metadata):
             if has_local_query:
                 attn_output = self._execute_sparse_flash_attention_process(
                     ql_nope,

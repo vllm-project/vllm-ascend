@@ -11,6 +11,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPImpl,
     AscendSFADCPMetadata,
     AscendSFAPCPDCPMetadataBuilder,
+    DCPGatherContext,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
@@ -114,20 +115,25 @@ def test_pcp_dcp_history_view_preserves_causal_topk_and_attention(world, interle
         torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("history_gather", [False, True])
+@pytest.mark.parametrize("history_gather,sharded_indexer", [(True, False), (False, True), (False, False)])
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("pcp", [False, True])
-def test_pcp_indexer_waits_for_history_before_cache_collectives(history_gather, pending, pcp):
+def test_pcp_indexer_waits_before_cache_or_topk_collectives(history_gather, sharded_indexer, pending, pcp):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl.pcp_enabled = pcp
+    impl._sharded_indexer = sharded_indexer
     handle = Mock()
+    gather = DCPGatherContext(torch.empty(0), handle, None, ())
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.dcp_context = SimpleNamespace(
         kv_gather_block_ids=torch.arange(2) if history_gather else None,
-        gather_context=SimpleNamespace(handle=handle) if pending else None,
+        gather_context=gather if pending else None,
     )
     impl._before_indexer(metadata)
-    assert handle.wait.call_count == int(pcp and history_gather and pending)
+    assert handle.wait.call_count == int(pcp and pending and (history_gather or sharded_indexer))
+    if pending:
+        gather.wait()
+        handle.wait.assert_called_once()
 
 
 @pytest.mark.parametrize(
