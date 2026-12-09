@@ -238,15 +238,15 @@ static ge::graphStatus DispatchFFNCombineBF16TilingFuncImpl(gert::TilingContext 
     uint32_t n2 = info.K;
     uint32_t k2 = info.N / 2;
 
-    uint64_t cocWorkspace = (info.M + 256 - 1) / 256 * 256 * info.topK *sizeof(int32_t) +
-                            info.worldSize * info.worldSize * info.expertPerRank * sizeof(int32_t) * 3 +
-                            info.maxOutputSize * sizeof(float) * 2 +
-                            info.maxOutputSize * info.N * sizeof(int16_t) +
-                            info.maxOutputSize * n2 * sizeof(int16_t) +
-                            info.maxOutputSize * info.K * sizeof(int16_t) +
-                            info.maxOutputSize * k2 * sizeof(int16_t) +
-                            info.worldSize * sizeof(int32_t) * 16 +
-                            (info.expertPerRank + info.worldSize) * sizeof(int32_t) * 16;
+    uint64_t cocWorkspace = static_cast<uint64_t>((info.M + 256 - 1) / 256 * 256) * info.topK * sizeof(int32_t) +
+                            static_cast<uint64_t>(info.worldSize) * info.worldSize * info.expertPerRank * sizeof(int32_t) * 3 +
+                            static_cast<uint64_t>(info.maxOutputSize) * sizeof(float) * 2 +
+                            static_cast<uint64_t>(info.maxOutputSize) * info.N * sizeof(int16_t) +
+                            static_cast<uint64_t>(info.maxOutputSize) * n2 * sizeof(int16_t) +
+                            static_cast<uint64_t>(info.maxOutputSize) * info.K * sizeof(int16_t) +
+                            static_cast<uint64_t>(info.maxOutputSize) * k2 * sizeof(int16_t) +
+                            static_cast<uint64_t>(info.worldSize) * sizeof(int32_t) * 16 +
+                            static_cast<uint64_t>(info.expertPerRank + info.worldSize) * sizeof(int32_t) * 16;
                             // std::max(info.maxOutputSize * info.N * sizeof(int16_t), info.maxOutputSize * n2 * sizeof(int16_t)) +
                             // std::max(info.maxOutputSize * info.K * sizeof(int8_t), info.maxOutputSize * k2 * sizeof(int8_t));
 

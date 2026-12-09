@@ -306,13 +306,13 @@ static ge::graphStatus DispatchFFNCombineTilingFuncImpl(gert::TilingContext *con
     uint32_t cRowWidth = std::max(info.N, info.K);
     uint32_t aRowWidth = std::max(info.K, k2);
 
-    uint64_t cocWorkspace = (info.M + 256 - 1) / 256 * 256 * info.topK *sizeof(int32_t) +
-                            info.worldSize * info.worldSize * info.expertPerRank * sizeof(int32_t) * 2 +
-                            info.maxOutputSize * sizeof(float) * 2 +
-                            info.maxOutputSize * cRowWidth * sizeof(int16_t) +
-                            info.maxOutputSize * aRowWidth * sizeof(int8_t) +
-                            info.worldSize  * sizeof(int32_t) * 16 +
-                            (info.expertPerRank + info.worldSize) * sizeof(int32_t) * 16;
+    uint64_t cocWorkspace = static_cast<uint64_t>((info.M + 256 - 1) / 256 * 256) * info.topK * sizeof(int32_t) +
+                            static_cast<uint64_t>(info.worldSize) * info.worldSize * info.expertPerRank * sizeof(int32_t) * 2 +
+                            static_cast<uint64_t>(info.maxOutputSize) * sizeof(float) * 2 +
+                            static_cast<uint64_t>(info.maxOutputSize) * cRowWidth * sizeof(int16_t) +
+                            static_cast<uint64_t>(info.maxOutputSize) * aRowWidth * sizeof(int8_t) +
+                            static_cast<uint64_t>(info.worldSize) * sizeof(int32_t) * 16 +
+                            static_cast<uint64_t>(info.expertPerRank + info.worldSize) * sizeof(int32_t) * 16;
 
     workSpaces[0] = SYSTEM_NEED_WORKSPACE + std::max(cocWorkspace, initRoutingWorkspace);
 
