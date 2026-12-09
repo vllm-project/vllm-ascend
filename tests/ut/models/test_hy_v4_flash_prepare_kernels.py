@@ -113,41 +113,6 @@ def test_native_context_respects_packed_reader_mask(prepacked):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("mask_stop", [False, True])
-def test_prefill_argmax_matches_upstream_with_chunked_rows(mask_stop):
-    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
-
-    from vllm_ascend.models.hy_v4_flash.prefill import sample_prefill
-
-    vocab = 8201
-    logits = torch.zeros((4, vocab + 3))[:, :vocab]
-    logits[0, [5, 8194]] = 9  # Equal maxima on different tiles.
-    logits[1, 17] = float("nan")
-    logits[1, 8199] = 11
-    logits[2].fill_(float("nan"))
-    logits[3, [2, 3, 8198]] = torch.tensor([8.0, 7.0, 10.0])
-    batch = SimpleNamespace(
-        idx_mapping=torch.tensor([1, 3, 0, 2], dtype=torch.int32),
-        positions=torch.tensor([8, 15, 6, 17, 19, 7], dtype=torch.int64),
-        logits_indices=torch.tensor([2, 3, 4, 5]),
-        seq_lens=torch.tensor([7, 18, 20, 8], dtype=torch.int32),
-    )
-    lens = torch.tensor([20, 9, 8, 18], dtype=torch.int32)
-    bias = SimpleNamespace(
-        min_lens=SimpleNamespace(gpu=torch.tensor([18, 10, 10, 18])),
-        num_stop_token_ids=SimpleNamespace(gpu=torch.tensor([0, 1, 2, 1])),
-        stop_token_ids=SimpleNamespace(gpu=torch.tensor([[0, 0], [5, 0], [8198, 2], [8199, 0]])),
-    )
-    expected = logits.clone()
-    if mask_stop:
-        expected[0, 5] = -torch.inf
-        expected[3, [8198, 2]] = -torch.inf
-    token, sampled, rejected = sample_prefill(logits, batch, bias, lens, mask_stop)
-    assert torch.equal(token, greedy_argmax(expected))
-    assert sampled.tolist() == [0, 1, 1, 1] and rejected.tolist() == [0, 0, 0, 0]
-    assert logits[0, 5] == 9 and logits[3, 8198] == 10
-
-
 @pytest.mark.parametrize("with_tables", [False, True])
 def test_prefill_row_entry_preserves_prompt_state(with_tables):
     from vllm_ascend.models.hy_v4_flash.prefill import prepare_hy4_prefill_inputs
@@ -199,6 +164,7 @@ def test_prefill_row_entry_preserves_prompt_state(with_tables):
         assert slots.tolist() == [[21, 22, 23, 4, 5]]
     else:
         assert attn is None
+
 
 @pytest.mark.parametrize("queries", [1, 6])
 def test_compact_draft_c8_rows_preserves_request_order(queries):

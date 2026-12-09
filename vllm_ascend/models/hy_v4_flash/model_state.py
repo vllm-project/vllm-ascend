@@ -15,7 +15,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import enable_read_only_prefill_mc2_mask
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.logger import init_logger_ascend
@@ -807,19 +806,6 @@ class FlashModelState(AscendModelState):
         if self._defer_hc_head and hidden_states.ndim == 3:
             hidden_states = self._flash_model.finish_hidden_states(hidden_states)
         return super().compute_sample_logits(hidden_states)
-
-    def custom_sampler(self, sampler):
-        if self._use_prefill_fusions and get_ascend_config().enable_eager_prefill_greedy_sampling:
-            from vllm.v1.worker.gpu.sample.sampler import Sampler
-
-            if type(sampler) is Sampler:
-                try:
-                    from .prefill_sampling import PrefillSampler
-                except ImportError as exc:
-                    graph_logger.warning_once("HY4 Prefill sampler is incompatible with this vLLM version: %s", exc)
-                else:
-                    return PrefillSampler(sampler), None
-        return super().custom_sampler(sampler)
 
     def can_skip_decode_cpu_length_wait(self, batch, desc, manager):
         # Prompt lengths and completed-prefill state are exact scheduler data;

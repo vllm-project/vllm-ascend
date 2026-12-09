@@ -634,20 +634,3 @@ def test_catlass_dependency_is_checked_only_when_enabled(monkeypatch, enabled):
             catlass.validate_backend()
     else:
         catlass.validate_backend()
-
-
-@pytest.mark.parametrize("processor_layout", ["supported", "reordered", "unknown"])
-def test_optional_prefill_sampler_checks_processor_identity(processor_layout):
-    from vllm_ascend.models.hy_v4_flash import prefill_sampling
-
-    processors = [
-        object.__new__(prefill_sampling.LogitBiasState),
-        object.__new__(prefill_sampling.PenaltiesState),
-        object.__new__(prefill_sampling.BadWordsState),
-    ]
-    if processor_layout == "reordered":
-        processors[:2] = processors[1::-1]
-    elif processor_layout == "unknown":
-        processors[-1] = object()
-    sampler = prefill_sampling.PrefillSampler(SimpleNamespace(logits_processors=processors))
-    assert sampler._supports_logits_processors() is (processor_layout == "supported")
