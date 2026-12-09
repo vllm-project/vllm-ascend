@@ -31,5 +31,8 @@ else:
     )
 
 # The target-dependent speculator creates prefill graphs, the shared AR base creates decode graphs.
+# TODO(#25332): Remove is_draft_model_prefill once device-side tiling and
+# upstream fused decode capture/replay alignment are complete, and sharded
+# draft PCP has been verified.
 target_speculator.SpeculatorCudaGraphManager = partial(AutoRegressiveAclGraphManager, is_draft_model_prefill=True)
 ar_speculator.SpeculatorCudaGraphManager = partial(AutoRegressiveAclGraphManager, is_draft_model_prefill=False)
