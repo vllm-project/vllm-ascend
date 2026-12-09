@@ -63,7 +63,7 @@ def test_fast_metadata_refreshes_captured_buffer(heads, explicit_used):
         "vllm_ascend/attention/flashmla.py",
         "QuantFlashMLAImpl",
         "build_metadata",
-        dict(torch=torch, _check_lengths=Mock()),
+        dict(torch=torch),
     )
     impl = SimpleNamespace(config=SimpleNamespace(num_heads=heads), fast_metadata_op=operation)
     lengths = torch.tensor([128], dtype=torch.int32)

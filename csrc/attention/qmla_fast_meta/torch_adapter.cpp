@@ -18,20 +18,19 @@ int64_t scheduleCols(int64_t requests)
 }
 
 template <bool GroupRequests>
-void buildFastMetaOut(
+void launchFastMeta(
     const Tensor& lengths,
     const Tensor& cu,
     const c10::optional<Tensor>& used,
     int64_t heads,
-    Tensor& out)
+    const Tensor& out)
 {
     const auto device = lengths.device();
     const int64_t requests = lengths.numel();
-    TORCH_CHECK(lengths.scalar_type() == at::kInt && requests > 0, "qmla_fast_meta: invalid lengths");
-    TORCH_CHECK(cu.scalar_type() == at::kInt && cu.numel() == requests + 1, "qmla_fast_meta: invalid cu");
-    if (used.has_value() && used->defined()) {
-        TORCH_CHECK(used->scalar_type() == at::kInt && used->numel() == requests, "qmla_fast_meta: invalid used");
-    }
+    TORCH_CHECK(lengths.dim() == 1 && lengths.scalar_type() == at::kInt && requests > 0 && requests <= 65535,
+                "qmla_fast_meta: invalid lengths");
+    TORCH_CHECK(cu.device() == device && cu.scalar_type() == at::kInt && cu.sizes() == at::IntArrayRef({requests + 1}),
+                "qmla_fast_meta: invalid cu");
     c10_npu::NPUGuard guard(device);
     int64_t cores = 0;
     TORCH_CHECK(aclrtGetDeviceInfo(device.index(), ACL_DEV_ATTR_CUBE_CORE_NUM, &cores) == ACL_SUCCESS &&
@@ -41,13 +40,10 @@ void buildFastMetaOut(
     Tensor cuKeep = cu.contiguous();
     Tensor usedKeep;
     if (used.has_value() && used->defined()) {
+        TORCH_CHECK(used->device() == device && used->scalar_type() == at::kInt && used->sizes() == lengths.sizes(),
+                    "qmla_fast_meta: invalid used");
         usedKeep = used->contiguous();
     }
-    TORCH_CHECK(out.device() == device && out.scalar_type() == at::kInt && out.is_contiguous() &&
-                out.sizes() == at::IntArrayRef({2, scheduleCols(lengths.numel())}), "qmla_fast_meta: invalid schedule output");
-    TORCH_CHECK(cu.device() == device && (!used.has_value() || !used->defined() || used->device() == device),
-                "qmla_fast_meta: input device mismatch");
-    Tensor schedKeep = out;
     auto stream = c10_npu::getCurrentNPUStream();
 
     const uint32_t reqU = static_cast<uint32_t>(requests);
@@ -55,17 +51,17 @@ void buildFastMetaOut(
     const uint32_t sections = GroupRequests ? 0U : reqU;
     const uint32_t headsU = static_cast<uint32_t>(heads);
     const uint32_t coresU = static_cast<uint32_t>(cores);
-    const uint32_t colsU = static_cast<uint32_t>(scheduleCols(lengths.numel()));
+    const uint32_t colsU = static_cast<uint32_t>(out.size(1));
 
     at_npu::native::OpCommand::RunOpApiV2(
         "QmlaFastMeta",
-        [stream, lenKeep, cuKeep, usedKeep, schedKeep, reqU, headsU, coresU, colsU, sections]() -> int {
+        [stream, lenKeep, cuKeep, usedKeep, out, reqU, headsU, coresU, colsU, sections]() -> int {
             launch_qmla_fast_meta(
                 stream.stream(false),
                 static_cast<uint8_t*>(lenKeep.data_ptr()),
                 static_cast<uint8_t*>(cuKeep.data_ptr()),
                 usedKeep.defined() ? static_cast<uint8_t*>(usedKeep.data_ptr()) : nullptr,
-                static_cast<uint8_t*>(schedKeep.data_ptr()),
+                static_cast<uint8_t*>(out.data_ptr()),
                 reqU, headsU, coresU, colsU, sections);
             return 0;
         });
@@ -79,8 +75,17 @@ Tensor buildFastMeta(
     int64_t heads)
 {
     Tensor out = at::empty({2, scheduleCols(lengths.numel())}, lengths.options().dtype(at::kInt));
-    buildFastMetaOut<GroupRequests>(lengths, cu, used, heads, out);
+    launchFastMeta<GroupRequests>(lengths, cu, used, heads, out);
     return out;
+}
+
+template <bool GroupRequests>
+void buildFastMetaOut(
+    const Tensor& lengths, const Tensor& cu, const c10::optional<Tensor>& used, int64_t heads, Tensor& out)
+{
+    TORCH_CHECK(out.device() == lengths.device() && out.scalar_type() == at::kInt && out.is_contiguous() &&
+                out.sizes() == at::IntArrayRef({2, scheduleCols(lengths.numel())}), "qmla_fast_meta: invalid schedule output");
+    launchFastMeta<GroupRequests>(lengths, cu, used, heads, out);
 }
 
 Tensor inferSchedule(const Tensor& lengths, const Tensor&, const c10::optional<Tensor>&, int64_t)
