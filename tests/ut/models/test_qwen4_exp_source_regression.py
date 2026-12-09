@@ -80,6 +80,7 @@ def test_qwen4_exp_is_wired_only_through_mrv2() -> None:
     model = _source("vllm_ascend/models/qwen4_exp/model.py")
     model_state = _source("vllm_ascend/models/qwen4_exp/model_state.py")
     cache_config = _source("vllm_ascend/models/qwen4_exp/cache_config.py")
+    worker_utils = _source("vllm_ascend/worker/utils.py")
     v2_attn = _source("vllm_ascend/worker/v2/attn_utils.py")
     v2_speculator = _source("vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py")
 
@@ -87,7 +88,7 @@ def test_qwen4_exp_is_wired_only_through_mrv2() -> None:
     assert "AscendQwen4ExpModelState" in model
     assert "Qwen4ExpModelState" in model_state
     assert "AscendMambaHybridModelState" in model_state
-    assert "build_qwen4_kv_cache_layout" in v2_attn
+    assert "build_qwen4_kv_cache_layout" in worker_utils
     assert "prepare_qsa_group_metadata" in v2_attn
     assert "QSAMetadataBuilder" in cache_config
     assert "AscendQSABackend" in v2_speculator

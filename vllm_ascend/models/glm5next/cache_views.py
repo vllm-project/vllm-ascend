@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pooled-cache physical views for GLM-Next."""
 
+import math
 from collections.abc import Callable
 
 import torch
@@ -14,7 +15,10 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
-from vllm_ascend.worker.utils import row_major_strides
+
+
+def _row_major_strides(shape: tuple[int, ...]) -> list[int]:
+    return [math.prod(shape[d + 1 :]) for d in range(len(shape))]
 
 
 def view_kpool_tail_cache(
@@ -68,7 +72,7 @@ def view_compressed_indexer_cache(
             kv_cache_spec.head_size,
         )
     )
-    strides = list(row_major_strides(shape))
+    strides = _row_major_strides(shape)
     typed_slot = raw_single.view(kv_cache_spec.dtype)
     if kv_cache_spec.scale_dim:
         # Each kernel block holds a contiguous K region followed by scales.
@@ -77,7 +81,7 @@ def view_compressed_indexer_cache(
         page_bytes = kv_cache_spec.page_size_bytes // num_blocks_per_kv_block
         key_bytes = strides[0] * get_dtype_size(kv_cache_spec.dtype)
         scale_shape = (*shape[:-1], kv_cache_spec.scale_dim)
-        scale_strides = list(row_major_strides(scale_shape))
+        scale_strides = _row_major_strides(scale_shape)
         scale_bytes = scale_strides[0] * get_dtype_size(kv_cache_spec.scale_dtype)
         if (
             kv_cache_spec.page_size_bytes % num_blocks_per_kv_block

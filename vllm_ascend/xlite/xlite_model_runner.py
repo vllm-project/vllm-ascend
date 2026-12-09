@@ -28,7 +28,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import is_hidden_state_cache_spec
-from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
+from vllm_ascend.worker.utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
 from vllm_ascend.xlite.utils import _TensorRepr
 from vllm_ascend.xlite.xlite import XliteWrapper

@@ -570,7 +570,7 @@ def test_current_and_persistent_caches_preserve_packed_components():
     assert content.is_contiguous() and rope.is_contiguous()
     assert content.untyped_storage().data_ptr() != rope.untyped_storage().data_ptr()
     scope = {"torch": torch, "math": math, "get_dtype_size": lambda dtype: torch.empty(0, dtype=dtype).element_size()}
-    ast_symbols("vllm_ascend/worker/v2/attn_utils.py", ["_reshape_combined_mla_kv_cache"], scope)
+    ast_symbols("vllm_ascend/worker/utils.py", ["_reshape_combined_mla_kv_cache"], scope)
     page_bytes = 128 * 576 * 2 + 64
     raw = torch.full((12 * page_bytes,), 91, dtype=torch.uint8)
     content, rope = scope["_reshape_combined_mla_kv_cache"](
