@@ -717,12 +717,20 @@ jobs:
         run: |
           pip install pyyaml
           errors_file="${RUNNER_TEMP}/coverage_config_errors.txt"
+          # A PR that moves many test files can fail on hundreds of items.
+          # The gate copies them into one PR comment, so cap what is passed
+          # on; the step log still lists them.
+          max_reported_errors=20
           # The shell runs with -e, so the exit status is read here rather
           # than from $?.
           if ! python3 .github/workflows/scripts/coverage.py --errors-file "${errors_file}"; then
             {
               echo "coverage_config_errors<<__COVERAGE_CONFIG_ERRORS__"
-              cat "${errors_file}"
+              head -n "${max_reported_errors}" "${errors_file}"
+              hidden=$(( $(wc -l < "${errors_file}") - max_reported_errors ))
+              if [ "${hidden}" -gt 0 ]; then
+                echo "... and ${hidden} more; open the 'Validate test coverage config' step for the full list."
+              fi
               echo "__COVERAGE_CONFIG_ERRORS__"
             } >> "${GITHUB_OUTPUT}"
           fi
