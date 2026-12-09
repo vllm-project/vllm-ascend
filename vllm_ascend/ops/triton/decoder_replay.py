@@ -5,6 +5,8 @@ import torch
 from vllm.triton_utils import tl, triton
 
 REPLAY_BLOCK_SIZE = 1024
+# Selected on compact PCP prefill shapes. See docs/build_replay_swa_slots.md.
+REPLAY_SWA_SLOT_TILE_SIZE = 8
 
 
 @triton.jit(do_not_specialize=["num_tokens_padded"])
@@ -151,7 +153,6 @@ def build_replay_swa_slots(
     coords = global_slots.new_empty((num_groups, num_tokens, 2), dtype=torch.int32)
     flat = global_slots.new_empty((num_groups, num_tokens), dtype=torch.int64)
     if num_groups and num_tokens:
-        block = 256
         _build_replay_swa_slots_kernel.run(
             global_slots,
             group_specs,
@@ -160,8 +161,8 @@ def build_replay_swa_slots(
             num_tokens,
             global_slots.stride(0),
             global_slots.stride(1),
-            BLOCK=block,
-            grid=(num_groups, triton.cdiv(num_tokens, block)),
+            BLOCK=REPLAY_SWA_SLOT_TILE_SIZE,
+            grid=(num_groups, triton.cdiv(num_tokens, REPLAY_SWA_SLOT_TILE_SIZE)),
             warmup=warmup,
         )
     return coords, flat
