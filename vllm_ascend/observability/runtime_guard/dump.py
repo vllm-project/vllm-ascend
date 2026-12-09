@@ -388,6 +388,45 @@ def request_manager_blocks(
     ]
 
 
+def request_computed_tokens(runner: Any, req_id: str) -> int | None:
+    """KV-written token count at the dump boundary (runner-side authority).
+
+    Reads ``num_computed_tokens_cpu`` from the runner's persistent request
+    states — the engine-maintained count of tokens whose KV pages are
+    actually written at the moment of the call. Under chunked prefill the
+    scheduler caches the whole prompt up front, so this is the only value
+    that distinguishes "prompt fully cached" from "prompt fully written".
+
+    Known caveats (documented for offline consumers):
+
+    - **Timing skew vs saved rows (≤1 wave).** Dump jobs freeze their block
+      rows at trigger time, but this count is read at drain time. If the
+      request grows between trigger and drain (growing prefill/decode), the
+      count can exceed what the frozen rows can prove, so
+      ``expected_written_states`` may overestimate. Consumers should compare
+      ``min(expected_written_states, states_dumped)`` against
+      ``pages_nonzero`` rather than ``expected_written_states`` alone.
+    - **Speculative decoding is a conservative lower bound.** Draft/retract
+      accounting may over- or under-count relative to physical KV; treat the
+      value as approximate under MTP until verified live.
+    - ``None`` means "unknown" (layout drift, hot reload, request slot
+      already freed) — never interpret it as "nothing written".
+    """
+    req_states = getattr(runner, "req_states", None)
+    if not isinstance(getattr(req_states, "req_id_to_index", None), dict):
+        return None
+    idx = request_state_index(req_states, req_id)
+    if idx is None:
+        return None
+    cpu = getattr(req_states, "num_computed_tokens_cpu", None)
+    if cpu is None:
+        return None
+    try:
+        return max(0, int(cpu[idx]))
+    except Exception:
+        return None
+
+
 def _normalize_block_ids(raw: Any, *, kv_cache_group: int) -> list[int]:
     if raw is None:
         return []
@@ -1027,9 +1066,15 @@ class KvCacheReader:
         req_id: str,
         manager_block_ids_by_group: list[list[int]],
         out_dir: Path,
-        request_num_tokens: int | None = None,
+        computed_tokens_at_dump: int | None = None,
     ) -> Iterator[KvDumpSnapshot]:
         """Copy this request's frozen manager blocks using each layer's physical layout.
+
+        The dump slice is exactly the caller-supplied
+        ``manager_block_ids_by_group`` (the job's trigger-time frozen rows, or
+        their validated prefix); ``states_dumped`` records the sliced extent
+        so offline consumers can compare
+        ``min(expected_written_states, states_dumped)`` with ``pages_nonzero``.
 
         Each shard payload additionally records write provenance so offline
         consumers can classify zero pages:
@@ -1037,16 +1082,22 @@ class KvCacheReader:
         - ``content_check``: ``pages_total`` / ``pages_nonzero`` over the
           dumped states (heuristic — non-zero pages may also hold stale data
           from earlier users of a recycled block).
-        - ``write_plan``: pool geometry (``tokens_per_state``) plus the
-          request's token count at dump time and the resulting
+        - ``write_plan``: pool geometry (``tokens_per_state``) plus
+          ``computed_tokens_at_dump`` — the runner-side KV-written token
+          count at drain time (see ``request_computed_tokens`` for the
+          timing-skew and spec-decode caveats) — and the resulting
           ``expected_written_states`` (authoritative — derived from the kv
           cache spec, not from tensor content). Compressed pools only gain a
           state every ``tokens_per_state`` tokens, so a dump early in a
           request's life legitimately reads all-zero pages (issue #24607:
           DeepSeek-V4 C128 ``…self_attn.attn`` with a 128-token ratio).
-          Pages beyond the first ``expected_written_states`` are
-          allocated-but-not-yet-written; zero pages *within* that prefix are
-          the anomaly worth investigating.
+          Under chunked prefill the prompt is fully cached long before it is
+          fully written, so this boundary count — not the prompt length — is
+          the right basis. Pages beyond the first
+          ``expected_written_states`` are allocated-but-not-yet-written;
+          zero pages *within* that prefix are the anomaly worth
+          investigating. ``None`` (progress unavailable) keeps the plan
+          unknown rather than guessing.
         """
         out_dir.mkdir(parents=True, exist_ok=True)
         produced = False
@@ -1080,8 +1131,8 @@ class KvCacheReader:
             tokens_per_state = _pool_tokens_per_state(self._runner, gid, _logical_layer_name(layer_name))
             pages_total, pages_nonzero = _page_zero_stats(payload_tensor)
             expected_written_states: int | None
-            if tokens_per_state is not None and request_num_tokens is not None:
-                expected_written_states = request_num_tokens // tokens_per_state
+            if tokens_per_state is not None and computed_tokens_at_dump is not None:
+                expected_written_states = computed_tokens_at_dump // tokens_per_state
             else:
                 expected_written_states = None
             payload: dict[str, Any] = {
@@ -1103,7 +1154,7 @@ class KvCacheReader:
                 },
                 "write_plan": {
                     "tokens_per_state": tokens_per_state,
-                    "request_num_tokens": request_num_tokens,
+                    "computed_tokens_at_dump": computed_tokens_at_dump,
                     "expected_written_states": expected_written_states,
                     "states_dumped": pages_total,
                 },

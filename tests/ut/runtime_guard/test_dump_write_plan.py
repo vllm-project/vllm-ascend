@@ -35,8 +35,8 @@ from vllm_ascend.observability.runtime_guard.dump import (
     KvCacheReader,
     _page_zero_stats,
     _pool_tokens_per_state,
+    request_computed_tokens,
 )
-from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
 # ---- _page_zero_stats ------------------------------------------------------
 
@@ -146,14 +146,14 @@ def _pool_tensor(nonzero_states: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    "num_tokens,expected_states",
+    "computed_tokens,expected_states",
     [
         (70, 0),  # #24607 case: <128 tokens → no complete state yet
         (128, 1),
         (700, 5),
     ],
 )
-def test_iter_request_snapshots_records_write_plan(num_tokens, expected_states):
+def test_iter_request_snapshots_records_write_plan(computed_tokens, expected_states):
     reader = KvCacheReader(_fake_runner())
     tensor = _pool_tensor(nonzero_states=max(expected_states, 1))
     rows = [[1]]
@@ -172,20 +172,20 @@ def test_iter_request_snapshots_records_write_plan(num_tokens, expected_states):
                 req_id="cmpl-x",
                 manager_block_ids_by_group=rows,
                 out_dir=Path("/tmp/ut-dump-write-plan"),
-                request_num_tokens=num_tokens,
+                computed_tokens_at_dump=computed_tokens,
             )
         )
     assert len(snaps) == 1
     payload = snaps[0].payload
     assert payload["write_plan"]["tokens_per_state"] == 128
-    assert payload["write_plan"]["request_num_tokens"] == num_tokens
+    assert payload["write_plan"]["computed_tokens_at_dump"] == computed_tokens
     assert payload["write_plan"]["expected_written_states"] == expected_states
     assert payload["write_plan"]["states_dumped"] == 64
     assert payload["content_check"]["pages_total"] == 64
     assert payload["content_check"]["pages_nonzero"] == max(expected_states, 1)
 
 
-def test_iter_request_snapshots_write_plan_unknown_without_token_count():
+def test_iter_request_snapshots_write_plan_unknown_without_computed_tokens():
     reader = KvCacheReader(_fake_runner())
     tensor = _pool_tensor(nonzero_states=1)
     yielded = [
@@ -206,32 +206,41 @@ def test_iter_request_snapshots_write_plan_unknown_without_token_count():
             )
         )
     plan = snaps[0].payload["write_plan"]
-    assert plan["request_num_tokens"] is None
+    assert plan["computed_tokens_at_dump"] is None
     assert plan["expected_written_states"] is None
     # Content check is still recorded so consumers can fall back to it.
     assert snaps[0].payload["content_check"]["pages_nonzero"] == 1
 
 
-# ---- RequestGuardStore.request_token_count ---------------------------------
+# ---- request_computed_tokens -----------------------------------------------
 
 
-def test_request_token_count_tracks_prompt_and_output():
-    store = RequestGuardStore()
-    try:
-        store.set_prompt_token_ids("cmpl-a", list(range(62)))
-        assert store.request_token_count("cmpl-a") == 62
-        store.append_output_ids("cmpl-a", [1, 2, 3])
-        assert store.request_token_count("cmpl-a") == 65
-        assert store.request_token_count("cmpl-missing") is None
-    finally:
-        RequestGuardStore.reset_for_tests()
+def _fake_req_states_runner(index: dict[str, int] | None, computed: torch.Tensor | None) -> SimpleNamespace:
+    req_states = SimpleNamespace(
+        req_id_to_index=index if index is not None else "not-a-dict",
+        num_computed_tokens_cpu=computed,
+    )
+    return SimpleNamespace(req_states=req_states)
 
 
-def test_request_token_count_none_without_prompt_cache():
-    store = RequestGuardStore()
-    try:
-        # Row exists (output tracked) but prompt never cached → unknown.
-        store.append_output_ids("cmpl-b", [1])
-        assert store.request_token_count("cmpl-b") is None
-    finally:
-        RequestGuardStore.reset_for_tests()
+def test_request_computed_tokens_reads_boundary_progress():
+    # Slot 2 holds the request: 128 tokens whose KV is written at boundary.
+    runner = _fake_req_states_runner({"cmpl-x": 2}, torch.tensor([0, 5, 128]))
+    assert request_computed_tokens(runner, "cmpl-x") == 128
+    # Defensive clamp: a negative slot value must never leak into write_plan.
+    runner = _fake_req_states_runner({"cmpl-x": 0}, torch.tensor([-3, 5]))
+    assert request_computed_tokens(runner, "cmpl-x") == 0
+
+
+def test_request_computed_tokens_unknown_without_layout():
+    # Slot already freed (id unknown) → unknown, never 0.
+    runner = _fake_req_states_runner({}, torch.tensor([1]))
+    assert request_computed_tokens(runner, "cmpl-gone") is None
+    # Mapping not a dict (layout drift / hot reload) → unknown.
+    runner = _fake_req_states_runner(None, torch.tensor([1]))
+    assert request_computed_tokens(runner, "cmpl-x") is None
+    # Persistent tensor missing → unknown.
+    runner = SimpleNamespace(req_states=SimpleNamespace(req_id_to_index={"cmpl-x": 0}))
+    assert request_computed_tokens(runner, "cmpl-x") is None
+    # No req_states at all → unknown.
+    assert request_computed_tokens(SimpleNamespace(), "cmpl-x") is None

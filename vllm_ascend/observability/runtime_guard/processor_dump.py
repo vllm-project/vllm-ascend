@@ -28,6 +28,7 @@ from vllm_ascend.observability.runtime_guard.dump import (
     group0_pages,
     kv_dump_wave_dirname,
     parse_dump_arm_wave,
+    request_computed_tokens,
     request_manager_blocks,
     write_kv_dump_request_info,
     write_kv_dump_skipped,
@@ -369,7 +370,7 @@ class RuntimeGuardDumpMixin:
                         req_id=req_id,
                         manager_block_ids_by_group=rows,
                         out_dir=out_dir,
-                        request_num_tokens=store.request_token_count(req_id),
+                        computed_tokens_at_dump=request_computed_tokens(self.runner, req_id),
                     ):
                         produced += 1
                         # Stamp incident meta for async save failure markers.
@@ -453,7 +454,7 @@ class RuntimeGuardDumpMixin:
                                 detail={
                                     **(job.get("detail") or {}),
                                     "block_ids": pages,
-                                    "request_num_tokens": store.request_token_count(req_id),
+                                    "computed_tokens_at_dump": request_computed_tokens(self.runner, req_id),
                                 },
                                 rank_tag=rank_tag,
                                 wave=wave_i,
