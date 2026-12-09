@@ -33,6 +33,7 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import (
+    AscendLogConfig,
     KVPPConfig,
     StairConfig,
     get_ascend_config,
@@ -838,8 +839,8 @@ class NPUPlatform(Platform):
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
 
         # 1.Configure logging
-        additional_config = vllm_config.additional_config or {}
-        configure_ascend_file_logging(additional_config.get("ascend_log_path"))
+        ascend_log_cfg, old_log_dir = AscendLogConfig.from_config(vllm_config)
+        configure_ascend_file_logging(ascend_log_cfg, old_log_dir)
         configure_ascend_logging()
 
         # 2.Early exit checks and validate parallel config
