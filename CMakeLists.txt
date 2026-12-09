@@ -282,3 +282,7 @@ if(SOC_VERSION MATCHES "ascend950")
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()
+
+if(SOC_VERSION MATCHES "ascend950")
+  include(cmake/external_projects/flashmla.cmake)
+endif()
