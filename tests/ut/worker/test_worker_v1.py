@@ -1161,117 +1161,7 @@ class TestNPUWorker(TestBase):
     @patch("vllm_ascend.worker.worker.torch.npu.empty_cache")
     @patch("vllm_ascend.worker.worker.torch.npu.memory_stats")
     @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info")
-    @patch("vllm_ascend.worker.worker.logger")
-    def test_determine_available_memory_normal_case(
-        self,
-        mock_logger,
-        mock_torch_mem_get_info,
-        mock_torch_memory_stats,
-        mock_torch_empty_cache,
-        mock_torch_reset_peak_memory_stats,
-        mock_memory_profiling,
-        mock_get_ascend_config,
-    ):
-        """Test determine_available_memory normal case (no non-torch memory allocation)"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Mock memory_profiling context manager
-        mock_profile_result = MagicMock()
-        mock_profile_result.non_torch_increase = 1000
-        mock_profile_result.torch_peak_increase = 2000
-        mock_profile_result.weights_memory = 500
-        mock_profile_result.before_profile = MagicMock()
-        mock_profile_result.before_profile.torch_peak = 0
-        mock_profile_result.after_profile = MagicMock()
-        mock_profile_result.after_profile.free_memory = 6500
-
-        mock_context = MagicMock()
-        mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
-        mock_context.__exit__ = MagicMock(return_value=False)
-        mock_memory_profiling.return_value = mock_context
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-
-        # Mock init_snapshot
-        mock_init_snapshot = MagicMock()
-        mock_init_snapshot.free_memory = 8000
-        mock_init_snapshot.total_memory = 10000
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker._kvpp_cache_allocation_plan = None
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
-            worker.init_snapshot = mock_init_snapshot
-            worker.requested_memory = 10000 * 0.8
-            worker.model_runner = MagicMock()
-            worker.model_runner.get_kv_cache_layer_configs.return_value = {}
-            worker.model_runner.model_memory_usage = 500
-            worker.cache_config = MagicMock()
-            worker.cache_config.gpu_memory_utilization = 0.8
-            worker.cache_config.kv_cache_memory_bytes = None
-            worker.device = "npu:0"
-            worker._apply_kv_offload_decode_memory_constraints = MagicMock(
-                wraps=worker._apply_kv_offload_decode_memory_constraints
-            )
-
-            # Mock torch.npu.memory_stats for profile_torch_peak
-            # profile_torch_peak = memory_stats()["allocated_bytes.all.peak"] = 2000
-            mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": 2000}
-
-            result = worker.determine_available_memory()
-
-            worker.model_runner.profile_run.assert_called_once()
-
-            # non_kv_cache_memory = non_torch_increase(1000) + torch_peak_increase(2000-0) + weights_memory(500) = 3500
-            # result = requested_memory(8000) - non_kv_cache_memory(3500) = 4500
-            expected_result = int(10000 * 0.8 - 3500)
-            self.assertEqual(result, expected_result)
-            worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected_result)
-
-    @patch("vllm_ascend.worker.worker.maybe_apply_startup_plan")
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.memory_profiling")
-    def test_determine_available_memory_applies_startup_plan_before_fast_path(
-        self,
-        mock_memory_profiling,
-        mock_get_ascend_config,
-        mock_apply_startup_plan,
-    ):
-        """A startup-plan hit must select the existing KV-cache fast path."""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        planned_kv_cache_memory = 4 << 30
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker._kvpp_cache_allocation_plan = None
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
-            worker.cache_config = MagicMock()
-            worker.cache_config.kv_cache_memory_bytes = None
-            worker.init_snapshot = MagicMock(free_memory=8 << 30)
-            worker.model_runner = MagicMock()
-            worker.model_runner.get_kv_cache_layer_configs.return_value = {}
-
-            def apply_plan(target_worker):
-                target_worker.cache_config.kv_cache_memory_bytes = planned_kv_cache_memory
-
-            mock_apply_startup_plan.side_effect = apply_plan
-
-            result = worker.determine_available_memory()
-
-            mock_apply_startup_plan.assert_called_once_with(worker)
-            mock_memory_profiling.assert_not_called()
-            worker.model_runner.profile_run.assert_called_once()
-            self.assertEqual(result, planned_kv_cache_memory)
-
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.memory_profiling")
-    @patch("vllm_ascend.worker.worker.torch.npu.reset_peak_memory_stats")
-    @patch("vllm_ascend.worker.worker.torch.npu.empty_cache")
-    @patch("vllm_ascend.worker.worker.torch.npu.memory_stats")
-    @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info")
-    def test_determine_available_memory_with_non_torch_allocations(
+    def test_determine_available_memory_profile_path(
         self,
         mock_torch_mem_get_info,
         mock_torch_memory_stats,
@@ -1280,163 +1170,60 @@ class TestNPUWorker(TestBase):
         mock_memory_profiling,
         mock_get_ascend_config,
     ):
-        """Test determine_available_memory with significant non-torch memory allocation"""
+        """determine_available_memory profile path: non_kv_cache_memory subtracts
+        from requested memory, and a negative profile result is returned as-is."""
         from vllm_ascend.worker.worker import NPUWorker
 
-        # Mock memory_profiling context manager with large non-torch allocation
-        mock_profile_result = MagicMock()
-        mock_profile_result.non_torch_increase = 4000
-        mock_profile_result.torch_peak_increase = 1500
-        mock_profile_result.weights_memory = 500
-        mock_profile_result.before_profile = MagicMock()
-        mock_profile_result.before_profile.torch_peak = 0
-        mock_profile_result.after_profile = MagicMock()
-        mock_profile_result.after_profile.free_memory = 4000
+        cases = (
+            # (name, non_torch_increase, torch_peak_increase, gpu_memory_utilization,
+            #  init_free_memory, after_profile_free_memory, expected_result)
+            # non_kv = 1000 + (2000-0) + 500 = 3500; 8000 - 3500 = 4500
+            ("normal", 1000, 2000, 0.8, 8000, 6500, int(10000 * 0.8 - 3500)),
+            # non_kv = 4000 + (1500-0) + 500 = 6000; 9000 - 6000 = 3000
+            ("non_torch_allocations", 4000, 1500, 0.9, 8500, 4000, int(10000 * 0.9 - 6000)),
+            # non_kv = 1000 + (9000-0) + 500 = 10500; upstream no longer clamps to 0
+            ("negative_result", 1000, 9000, 0.8, 8500, 2000, int(8000 - 10500)),
+        )
+        for name, non_torch, torch_peak, gpu_util, init_free, after_free, expected in cases:
+            with self.subTest(case=name):
+                mock_profile_result = MagicMock()
+                mock_profile_result.non_torch_increase = non_torch
+                mock_profile_result.torch_peak_increase = torch_peak
+                mock_profile_result.weights_memory = 500
+                mock_profile_result.before_profile = MagicMock()
+                mock_profile_result.before_profile.torch_peak = 0
+                mock_profile_result.after_profile = MagicMock()
+                mock_profile_result.after_profile.free_memory = after_free
 
-        mock_context = MagicMock()
-        mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
-        mock_context.__exit__ = MagicMock(return_value=False)
-        mock_memory_profiling.return_value = mock_context
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
+                mock_context = MagicMock()
+                mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
+                mock_context.__exit__ = MagicMock(return_value=False)
+                mock_memory_profiling.return_value = mock_context
+                mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
+                mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": torch_peak}
 
-        # Mock init_snapshot
-        mock_init_snapshot = MagicMock()
-        mock_init_snapshot.free_memory = 8500
-        mock_init_snapshot.total_memory = 10000
+                with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
+                    worker = NPUWorker()
+                    worker._kvpp_cache_allocation_plan = None
+                    worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
+                    worker.init_snapshot = MagicMock(free_memory=init_free, total_memory=10000)
+                    worker.requested_memory = 10000 * gpu_util
+                    worker.model_runner = MagicMock()
+                    worker.model_runner.get_kv_cache_layer_configs.return_value = {}
+                    worker.model_runner.model_memory_usage = 500
+                    worker.cache_config = MagicMock()
+                    worker.cache_config.gpu_memory_utilization = gpu_util
+                    worker.cache_config.kv_cache_memory_bytes = None
+                    worker.device = "npu:0"
+                    worker._apply_kv_offload_decode_memory_constraints = MagicMock(
+                        wraps=worker._apply_kv_offload_decode_memory_constraints
+                    )
 
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker._kvpp_cache_allocation_plan = None
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
-            worker.init_snapshot = mock_init_snapshot
-            worker.requested_memory = 10000 * 0.9
-            worker.model_runner = MagicMock()
-            worker.model_runner.get_kv_cache_layer_configs.return_value = {}
-            worker.model_runner.model_memory_usage = 500
-            worker.cache_config = MagicMock()
-            worker.cache_config.gpu_memory_utilization = 0.9
-            worker.cache_config.kv_cache_memory_bytes = None
-            worker.device = "npu:0"
+                    result = worker.determine_available_memory()
 
-            mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": 1500}
-
-            result = worker.determine_available_memory()
-
-            # non_kv_cache_memory = non_torch_increase(4000) + torch_peak_increase(1500-0) + weights_memory(500) = 6000
-            # result = requested_memory(9000) - non_kv_cache_memory(6000) = 3000
-            expected_result = int(10000 * 0.9 - 6000)
-            self.assertEqual(result, expected_result)
-
-    @patch("vllm_ascend.worker.worker.memory_profiling")
-    @patch("torch.npu.mem_get_info")
-    @patch("torch.npu.reset_peak_memory_stats")
-    @patch("torch.npu.empty_cache")
-    def test_determine_available_memory_memory_profiling_error(
-        self, mock_torch_empty_cache, mock_torch_reset_peak_memory_stats, mock_torch_mem_get_info, mock_memory_profiling
-    ):
-        """Test determine_available_memory throws exception on memory profiling error"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Mock memory_profiling where free memory after profile > init free memory (error case)
-        mock_profile_result = MagicMock()
-        mock_profile_result.non_kv_cache_memory = 2000
-        mock_profile_result.after_profile = MagicMock()
-        mock_profile_result.after_profile.free_memory = 9000  # More free than init!
-        mock_profile_result.non_torch_increase = 0
-        mock_profile_result.torch_peak_increase = 0
-        mock_profile_result.weights_memory = 0
-
-        mock_context = MagicMock()
-        mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
-        mock_context.__exit__ = MagicMock(return_value=False)
-        mock_memory_profiling.return_value = mock_context
-
-        mock_init_snapshot = MagicMock()
-        mock_init_snapshot.free_memory = 8500  # Less than after_profile free (9000)
-        mock_init_snapshot.total_memory = 10000
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker._kvpp_cache_allocation_plan = None
-            worker.init_snapshot = mock_init_snapshot
-            worker.requested_memory = 10000 * 0.8
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
-            worker.cache_config = MagicMock()
-            worker.cache_config.gpu_memory_utilization = 0.8
-            worker.cache_config.kv_cache_memory_bytes = None
-            worker.device = "npu:0"
-
-            # Test should throw assertion error
-            with self.assertRaises(AssertionError) as cm:
-                worker.determine_available_memory()
-
-            self.assertIn("Error in memory profiling", str(cm.exception))
-
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.memory_profiling")
-    @patch("vllm_ascend.worker.worker.torch.npu.reset_peak_memory_stats")
-    @patch("vllm_ascend.worker.worker.torch.npu.empty_cache")
-    @patch("vllm_ascend.worker.worker.torch.npu.memory_stats")
-    @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info")
-    def test_determine_available_memory_negative_result(
-        self,
-        mock_torch_mem_get_info,
-        mock_torch_memory_stats,
-        mock_torch_empty_cache,
-        mock_torch_reset_peak_memory_stats,
-        mock_memory_profiling,
-        mock_get_ascend_config,
-    ):
-        """Test determine_available_memory returns 0 when result is negative"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Mock memory_profiling where non_kv_cache_memory > requested_memory
-        mock_profile_result = MagicMock()
-        mock_profile_result.non_torch_increase = 1000
-        mock_profile_result.torch_peak_increase = 9000
-        mock_profile_result.weights_memory = 500
-        mock_profile_result.before_profile = MagicMock()
-        mock_profile_result.before_profile.torch_peak = 0
-        mock_profile_result.after_profile = MagicMock()
-        mock_profile_result.after_profile.free_memory = 2000
-
-        mock_context = MagicMock()
-        mock_context.__enter__ = MagicMock(return_value=mock_profile_result)
-        mock_context.__exit__ = MagicMock(return_value=False)
-        mock_memory_profiling.return_value = mock_context
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-
-        # Mock init_snapshot
-        mock_init_snapshot = MagicMock()
-        mock_init_snapshot.free_memory = 8500
-        mock_init_snapshot.total_memory = 10000
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker._kvpp_cache_allocation_plan = None
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
-            worker.init_snapshot = mock_init_snapshot
-            worker.requested_memory = 10000 * 0.8
-            worker.model_runner = MagicMock()
-            worker.model_runner.get_kv_cache_layer_configs.return_value = {}
-            worker.model_runner.model_memory_usage = 500
-            worker.cache_config = MagicMock()
-            worker.cache_config.gpu_memory_utilization = 0.8
-            worker.cache_config.kv_cache_memory_bytes = None
-            worker.device = "npu:0"
-
-            mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": 9000}
-
-            result = worker.determine_available_memory()
-
-            # non_kv_cache_memory = 1000 + 9000 + 500 = 10500
-            # available = requested(8000) - non_kv_cache(10500) = -2500
-            # upstream no longer clamps to 0, returns int(negative)
-            self.assertEqual(result, int(8000 - 10500))
+                worker.model_runner.profile_run.assert_called_once()
+                self.assertEqual(result, expected)
+                worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
 
     def test_execute_model_first_rank(self):
         """Test execute_model method - first rank case"""

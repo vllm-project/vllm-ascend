@@ -931,49 +931,35 @@ class TestKVPoolScheduler(unittest.TestCase):
                 self.assertEqual(result, (False, None))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_request_finished_no_tracker(self, mock_client_cls):
-        config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
-        request = MagicMock()
-        request.request_id = "r1"
-        # No tracker means nothing was saved, so there is nothing to send
-        # asynchronously: free immediately => (False, None).
-        result = scheduler.request_finished(request, [1, 2])
-        self.assertEqual(result, (False, None))
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_request_finished_with_saved_tokens_frees_immediately(self, mock_client_cls):
-        config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+    def test_request_finished_frees_immediately(self, mock_client_cls):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
-        scheduler._request_trackers["r1"] = RequestTracker(
-            req_id="r1",
-            token_len=32,
-            allocated_block_ids=[0, 1],
-            num_saved_tokens=32,
+        cases = (
+            # (tracker, blocks, description): no tracker means nothing was
+            # saved, so there is nothing to send asynchronously
+            (False, [1, 2], "no_tracker"),
+            (True, [1, 2], "saved_tokens"),
+            (True, [], "empty_blocks"),
         )
-        request = MagicMock()
-        request.request_id = "r1"
-        delay, _ = scheduler.request_finished(request, [1, 2])
-        self.assertFalse(delay)
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_request_finished_empty_blocks(self, mock_client_cls):
-        config = self._make_config()
-        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
-
-        scheduler._request_trackers["r1"] = RequestTracker(
-            req_id="r1",
-            token_len=32,
-            allocated_block_ids=[0, 1],
-            num_saved_tokens=32,
-        )
-        request = MagicMock()
-        request.request_id = "r1"
-        delay, _ = scheduler.request_finished(request, [])
-        self.assertFalse(delay)
+        for with_tracker, blocks, desc in cases:
+            with self.subTest(case=desc):
+                config = self._make_config()
+                scheduler = KVPoolScheduler(
+                    config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
+                )
+                if with_tracker:
+                    scheduler._request_trackers["r1"] = RequestTracker(
+                        req_id="r1",
+                        token_len=32,
+                        allocated_block_ids=[0, 1],
+                        num_saved_tokens=32,
+                    )
+                request = MagicMock()
+                request.request_id = "r1"
+                result = scheduler.request_finished(request, blocks)
+                self.assertFalse(result[0])
+                if not with_tracker:
+                    self.assertEqual(result, (False, None))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_async(self, mock_client_cls):
