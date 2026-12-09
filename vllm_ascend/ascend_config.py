@@ -309,6 +309,41 @@ class EplbConfig:
 
 
 @config
+class RecurrentConfig:
+    """Opt-in layout optimizations for recurrent decoder blocks."""
+
+    enable_pcp_block_layout: bool = False
+
+    @classmethod
+    def from_additional_config(cls, additional_config: dict[str, Any]) -> RecurrentConfig:
+        value = additional_config.get("recurrent_config", {})
+        if not isinstance(value, dict):
+            raise ValueError("additional_config.recurrent_config must be a dict")
+        return cls(**value)
+
+    def validate_runtime(
+        self, vllm_config: VllmConfig, *, enable_fused_mc2: int = 0, use_mega_moe: bool = False
+    ) -> None:
+        if not self.enable_pcp_block_layout:
+            return
+        parallel = vllm_config.parallel_config
+        if parallel.prefill_context_parallel_size <= 1:
+            raise ValueError("recurrent_config.enable_pcp_block_layout requires PCP > 1")
+        # This is a qualification boundary, not an algorithmic need for eager:
+        # collective capture/replay and metadata reuse still need NPU coverage.
+        if parallel.use_ubatching or not vllm_config.model_config.enforce_eager:
+            raise ValueError("recurrent_config.enable_pcp_block_layout requires eager execution without ubatching")
+        if getattr(vllm_config, "lora_config", None) is not None or getattr(parallel, "enable_eplb", False):
+            raise ValueError("recurrent_config.enable_pcp_block_layout does not support LoRA or EPLB token mappings")
+        if getattr(parallel, "use_sequence_parallel_moe", False) and parallel.data_parallel_size != 1:
+            raise ValueError("recurrent_config.enable_pcp_block_layout requires DP = 1 with sequence-parallel MoE")
+        if enable_fused_mc2 and not use_mega_moe:
+            raise ValueError("recurrent_config.enable_pcp_block_layout supports fused MC2 only with CANN MegaMoE")
+        if use_mega_moe and parallel.tensor_parallel_size > 1:
+            raise ValueError("recurrent_config.enable_pcp_block_layout supports CANN MegaMoE only with TP = 1")
+
+
+@config
 class RejectionSamplerConfig:
     """Configuration for Block Verify and Entropy Verify in Rejection Sampler.
 
@@ -735,6 +770,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    recurrent_config: RecurrentConfig = dataclasses.field(default_factory=RecurrentConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)

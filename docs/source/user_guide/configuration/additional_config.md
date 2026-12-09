@@ -71,6 +71,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
+| `recurrent_config` | dict | `{}` | Experimental recurrent-block execution options. See [Recurrent block layout](#recurrent-block-layout). |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -79,6 +80,63 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
+
+<span id="recurrent-block-layout"></span>**Recurrent block layout**
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `recurrent_config.enable_pcp_block_layout` | bool | `False` | Retain the logical token layout across consecutive Qwen3.8-Flash-Next GDN layers and their HC/MoE computations. Requires PCP > 1, `--enforce-eager`, and no ubatching, DeepStack inputs, LoRA, or EPLB. Supports pipeline parallelism, TP and `enable_fused_mc2=0`; sequence-parallel MoE additionally requires DP = 1. CANN MegaMoE (`enable_fused_mc2=2`) requires TP = 1. Plain dispatch-FFN-combine is unsupported. MegaMoE dispatches disjoint source slices and gathers their outputs across PCP after each MoE; this communication remains in addition to the block boundary layout conversion. |
+
+Enable this experimental path with
+`--additional-config '{"recurrent_config":{"enable_pcp_block_layout":true}}'`.
+Existing PCP projection-sharding and sequence-parallel options do not control
+the token layout across decoder layers, so they cannot select this experiment.
+
+Each eligible run of at least two GDN layers gathers the HC residual and
+restores logical token order once at block entry. PCP ranks retain replicas of
+the logical live token axis; HC sequence parallelism may still partition that
+axis across TP. PCP padding is removed after entry, so intermediate layers need no PCP token index/mask,
+all-gather or scatter. Exit selects the original local PCP rows once, restoring
+zero padding without another all-gather.
+
+GDN heads and recurrent cache remain sharded across TP and PCP: every layer
+still reduces head contributions across both groups. With HC sequence
+parallelism, boundary TP gathers restore the physical input before PCP relayout
+and restore the logical output before selecting local PCP rows. Intermediate
+GDN layers retain their TP all-gather and reduce-scatter, with the gather trimmed
+to the block's live token count.
+Within the run, the unfused MoE path uses its AllGather backend,
+reuses the complete PCP input and keeps the PCP-reduced output replicated.
+With sequence-parallel MoE and DP = 1, only TP gathers the routing inputs; PCP
+all-reduce followed by TP reduce-scatter combines expert contributions without
+duplicating PCP routing inputs. Otherwise, the MoE runner retains its TP reduction.
+Plain fused MC2 is rejected because its
+weight layout can prevent the AllGather fallback. CANN MegaMoE supports TP = 1
+by dispatching disjoint PCP source slices and gathering their outputs after each
+MoE layer. Expert contributions are still reduced; DP
+communication is preserved, with
+padding budgets adjusted to the complete token axis. MC2/All-to-All routing is
+restored outside the run. Token-ID-based MoE routing is not supported.
+
+Block entry participates in the collective before checking metadata. Missing
+recurrent metadata raises an inference error; explicit memory profile runs may
+use a shape-only placeholder. PLE, full attention and PP stage boundaries
+terminate runs. Single GDN layers and layers containing PLE retain the original
+path. DeepStack input is rejected before execution. A trailing run on the last
+PP stage retains the original path so the final HC mixer receives its pending
+output and injection. Cache and request ownership do not change.
+
+Eager execution is a qualification limit. Graph capture/replay, collective
+ordering and metadata reuse are not qualified. Compare off/on in eager mode;
+this does not establish a benefit over a graph-enabled baseline.
+
+The full HC residual and intermediate activations now reside on every PCP rank.
+HC, routing and shared-expert work may increase; all-reduce can transfer a
+similar volume to reduce-scatter followed by all-gather. Fewer token-layout
+operations therefore do not guarantee lower latency or memory use. This option
+is disabled by default pending real-weight numerical, latency, throughput and
+peak-memory comparisons. CPU references verify layout and collective counts,
+not NPU kernels, HCCL correctness or model accuracy.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

@@ -45,6 +45,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     TokenDispatcherWithAllGather,
     TokenDispatcherWithMC2,
 )
+from vllm_ascend.ops.recurrent_pcp_context import is_pcp_block_replicated
 from vllm_ascend.quantization.quant_type import QuantType
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
@@ -549,7 +550,9 @@ class FusedMC2CommImpl(MoECommMethod):
         if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
             x_active_mask = None
         else:
-            if self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:
+            if (
+                self.token_dispatcher.global_bs == 0 or is_pcp_block_replicated()
+            ) and fused_experts_input.routing.mc2_mask is not None:
                 # A3 reserves this mask as int8 for MegaMoe. Keep the conversion
                 # for A2, legacy and alternate callers that provide the
                 # framework's bool MC2 mask.

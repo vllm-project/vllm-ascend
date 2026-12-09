@@ -26,6 +26,7 @@ from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
@@ -38,6 +39,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
+from vllm_ascend.ops.recurrent_pcp_context import is_pcp_block_replicated
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 
@@ -257,6 +259,37 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_rank = get_tensor_model_parallel_rank()
 
+    def _prepare_pcp_replicas(self, hidden_states, router_logits):
+        """Assign disjoint contiguous source rows without reordering HC tokens.
+
+        The block retains live logical rows only. The runner's MC2 mask describes
+        the original physical PCP shard, so it cannot mask this temporary slice.
+        Equal slices (including empty owners) keep the output gather collective
+        uniform inside each PCP group; EP peers may have different live counts.
+        """
+        if self.tp_size != 1 or self.replace_allreduce or not _EXTRA_CTX.use_mega_moe:
+            raise ValueError("Replicated PCP MC2 requires CANN MegaMoE, TP=1 and no sequence parallelism")
+        group = get_pcp_group()
+        self.num_tokens = hidden_states.shape[0]
+        self.pcp_source_rows = max(1, (self.num_tokens + group.world_size - 1) // group.world_size)
+        start = group.rank_in_group * self.pcp_source_rows
+        local_hidden = hidden_states[start : start + self.pcp_source_rows]
+        local_logits = router_logits[start : start + self.pcp_source_rows]
+        live_rows = local_hidden.shape[0]
+        # Retain the runner's EP-wide MC2 padding contract even when DP peers
+        # have different logical lengths. Only source rows are gathered below.
+        local_rows = max(self.pcp_source_rows, _EXTRA_CTX.padded_num_tokens)
+        hidden_states = nn.functional.pad(local_hidden, (0, 0, 0, local_rows - live_rows))
+        router_logits = nn.functional.pad(local_logits, (0, 0, 0, local_rows - live_rows))
+        mask = torch.arange(local_rows, device=hidden_states.device) < live_rows
+        return MoEPrepareOutput(
+            hidden_states=hidden_states,
+            router_logits=router_logits,
+            mc2_mask=mask,
+            padded_hidden_states_shape=torch.Size((self.pcp_source_rows * group.world_size, *hidden_states.shape[1:])),
+            pertoken_scale=None,
+        )
+
     def _mask_runner_padding(self, mc2_mask: torch.Tensor) -> torch.Tensor:
         """Also mask the graph padding rows the runner marks in ``is_padding``.
 
@@ -323,6 +356,8 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
             MoEPrepareOutput, possibly sliced/padded.
         """
         self.replace_allreduce = replace_allreduce
+        if is_pcp_block_replicated():
+            return self._prepare_pcp_replicas(hidden_states, router_logits)
         mc2_mask = _EXTRA_CTX.mc2_mask
         if self.replace_allreduce:
             # SP shards use the local token count, not the largest DP batch.
@@ -379,6 +414,11 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         reduce_results: bool,
         padded_hidden_states_shape: torch.Size | None = None,
     ) -> torch.Tensor:
+        if is_pcp_block_replicated():
+            # MegaMoE already combines expert contributions for each source.
+            # Concatenate unique source slices; summing would duplicate results.
+            source_output = hidden_states[: self.pcp_source_rows].contiguous()
+            return get_pcp_group().all_gather(source_output, dim=0)[: self.num_tokens]
         if self.replace_allreduce:
             # Return the original SP shard to the residual/shared-expert path.
             return hidden_states[: self.num_tokens]
@@ -388,6 +428,8 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         self,
         input_ids,
     ):
+        if is_pcp_block_replicated():
+            raise ValueError("Replicated PCP MegaMoE does not support token-id based routing")
         if self.replace_allreduce:
             # MoE-only SP retains full token IDs, while model-level SP may
             # already shard them. Align to the local hidden states first.
@@ -453,6 +495,21 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        if is_pcp_block_replicated() and self._use_ep_sequence_parallel():
+            # PCP replicas own the same TP shards. Gathering the complete EP
+            # group would duplicate each token once per PCP rank. Only TP
+            # reconstructs this block's logical token axis (DP=1 qualified).
+            if self.moe_config.dp_size != 1:
+                raise ValueError("Sequence-parallel PCP blocks require DP = 1")
+            hidden_states = get_tp_group().all_gather(hidden_states.contiguous(), dim=0)[: _EXTRA_CTX.num_tokens]
+            router_logits = get_tp_group().all_gather(router_logits.contiguous(), dim=0)[: _EXTRA_CTX.num_tokens]
+            return MoEPrepareOutput(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                mc2_mask=None,
+                padded_hidden_states_shape=None,
+                pertoken_scale=None,
+            )
         if self._use_ep_sequence_parallel():
             return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
@@ -509,8 +566,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        replicated_pcp = is_pcp_block_replicated()
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
+            if replicated_pcp:
+                # Runner budgets count local PCP rows. This block holds the
+                # complete live token axis, so DP peers need the full budget.
+                max_tokens_across_dp *= self.moe_config.pcp_size
 
             self.num_tokens = hidden_states.shape[0]
             pad_size = max_tokens_across_dp - self.num_tokens
@@ -523,7 +585,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
 
         pertoken_scale = None
-        if self.moe_config.pcp_size > 1:
+        if self.moe_config.pcp_size > 1 and not replicated_pcp:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
 
             self.num_tokens_pcp = hidden_states.shape[0]
@@ -571,6 +633,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         as hidden states and router logits. Other inputs follow the DP-then-PCP
         communication layout.
         """
+        if is_pcp_block_replicated():
+            raise ValueError("Replicated PCP blocks do not support token-id based MoE routing")
         if self._use_ep_sequence_parallel():
             return torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_ids)
 
@@ -609,6 +673,15 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             Tensor with shape [local_num_tokens, hidden_size]
         """
+        if is_pcp_block_replicated() and self._use_ep_sequence_parallel():
+            # Each EP rank owns disjoint experts. Sum PCP contributions, then
+            # sum TP contributions while restoring the HC/FlashComm TP shard.
+            hidden_states = get_pcp_group().all_reduce(hidden_states)
+            tp_group = get_tp_group()
+            padding = -hidden_states.shape[0] % tp_group.world_size
+            if padding:
+                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, padding))
+            return tp_group.reduce_scatter(hidden_states, dim=0)
         if self._use_ep_sequence_parallel():
             return self._finalize_with_ep_group(hidden_states)
 
@@ -639,8 +712,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             Tensor with shape [original_local_num_tokens, hidden_size]
         """
         if self.moe_config.pcp_size > 1:
-            hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
-            hidden_states = hidden_states[: self.num_tokens_pcp]
+            if is_pcp_block_replicated():
+                # Sum expert contributions without changing token ownership.
+                # The following DP reduction returns this DP rank's full axis.
+                hidden_states = get_pcp_group().all_reduce(hidden_states)
+            else:
+                hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
+                hidden_states = hidden_states[: self.num_tokens_pcp]
 
         if self.moe_config.dp_size > 1:
             hidden_states = get_dp_group().reduce_scatter(hidden_states, 0)

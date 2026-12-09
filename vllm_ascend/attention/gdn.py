@@ -572,7 +572,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
-        if pcp_group is not None:
+        pcp_block_layout = getattr(self, "pcp_block_layout", False)
+        if pcp_group is not None and not pcp_block_layout:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
@@ -636,6 +637,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             use_norm_scatter = (
                 pcp_group is not None
+                and not pcp_block_layout
                 and metadata is not None
                 and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
             )
@@ -696,6 +698,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         use_combined_scatter = (
             pcp_group is not None
+            and not pcp_block_layout
             and metadata is not None
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
@@ -709,7 +712,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         else:
             out, _ = self.out_proj(core_attn_out)
-            if pcp_group is not None:
+            if pcp_group is not None and not pcp_block_layout:
                 out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
         if output is not None:
             output[: out.shape[0]] = out
