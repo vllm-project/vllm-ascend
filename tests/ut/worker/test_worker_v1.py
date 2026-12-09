@@ -1636,6 +1636,7 @@ class TestNPUWorker(TestBase):
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.supports_v2_triton_warmup.return_value = False
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
@@ -1693,6 +1694,7 @@ class TestNPUWorker(TestBase):
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.supports_v2_triton_warmup.return_value = False
             worker.model_runner._finegrained_tp_requires_graph = True
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
@@ -1746,6 +1748,7 @@ class TestNPUWorker(TestBase):
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
@@ -2412,3 +2415,29 @@ class TestKVPPWorkerBudget(TestBase):
 
         create_plan.assert_called_once_with(worker.vllm_config, specs, 2)
         self.assertIs(worker._kvpp_cache_allocation_plan, allocation_plan)
+
+
+def test_supports_v2_triton_warmup():
+    """The two V2 Triton warmup skip conditions live on NPUModelRunner.
+
+    Moving them here keeps the pre-capture call site from reaching into the
+    runner's private ``_finegrained_tp_requires_graph`` flag.
+    """
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    runner = object.__new__(NPUModelRunner)
+    cases = (
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+    )
+    for lmhead_tp, finegrained_graph, expected in cases:
+        runner._finegrained_tp_requires_graph = finegrained_graph
+        with patch(
+            "vllm_ascend.worker.v2.model_runner.lmhead_tp_enable",
+            return_value=lmhead_tp,
+        ):
+            assert runner.supports_v2_triton_warmup() is expected, (
+                "lmhead_tp=%s finegrained_graph=%s" % (lmhead_tp, finegrained_graph)
+            )

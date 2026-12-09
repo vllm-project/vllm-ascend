@@ -1126,6 +1126,19 @@ class NPUModelRunner(GPUModelRunner):
                 "scheduled locally — a request sent directly to the decode node)."
             )
 
+    def supports_v2_triton_warmup(self) -> bool:
+        """Whether the upstream generic Triton warmup can run on this runner.
+
+        Upstream warmup requests prompt_logprobs=1, which lmhead TP cannot
+        serve, and fine-grained TP must dispatch through a captured graph, so a
+        plain dummy forward would not exercise the same path.
+        """
+        if lmhead_tp_enable():
+            return False
+        if self._finegrained_tp_requires_graph:
+            return False
+        return True
+
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
         mask = self.input_buffers.is_padding[:num_tokens_after_padding]

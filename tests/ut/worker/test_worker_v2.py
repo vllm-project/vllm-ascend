@@ -33,10 +33,10 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         ),
         # Pinned off so this test keeps measuring the kernel_warmup / capture
         # ordering instead of the V2 Triton warmup added on top of it.
-        _support_v2_triton_warmup=lambda: False,
         model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
         model_runner=SimpleNamespace(
+            supports_v2_triton_warmup=lambda: False,
             _dummy_run=lambda size: events.append(("dummy", size)),
             capture_model=lambda: events.append(("capture",)),
             # Pooling models skip the post-capture sampler warm-up, which
@@ -77,9 +77,8 @@ def test_triton_warmup_failure_prevents_capture():
         ),
         # Pinned off: this test asserts the kernel_warmup failure path, not the
         # V2 Triton warmup, which would need execute_model / sample_tokens.
-        _support_v2_triton_warmup=lambda: False,
         model_config=SimpleNamespace(enforce_eager=False),
-        model_runner=MagicMock(),
+        model_runner=MagicMock(supports_v2_triton_warmup=lambda: False),
     )
     with (
         patch(

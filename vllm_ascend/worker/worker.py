@@ -1122,25 +1122,6 @@ class NPUWorker(GPUWorker):
                 self.model_runner.get_model(),
             )
 
-    def _support_v2_triton_warmup(self) -> bool:
-        """Whether the upstream dummy prefill/decode warmup can run here.
-
-        Two Ascend fine-grained TP setups are not supported yet:
-
-        * lmhead TP: the warmup sampler requests prompt_logprobs, which
-          NPUModelRunner.sample_tokens does not implement.
-        * fine-grained TP that requires graphs: the warmup runs before
-          capture_model(), so dispatch falls back to CUDAGraphMode.NONE and
-          _check_finegrained_tp_graph_step raises.
-        """
-        from vllm_ascend.utils import lmhead_tp_enable
-
-        if lmhead_tp_enable():
-            return False
-        if getattr(self.model_runner, "_finegrained_tp_requires_graph", False):
-            return False
-        return True
-
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
@@ -1183,7 +1164,7 @@ class NPUWorker(GPUWorker):
             # Guard with HAS_TRITON: on platforms without Triton (such as
             # Ascend 310P) importing or running warmup_kernels crashes at
             # runtime, so the warmup must stay behind the capability gate.
-            if HAS_TRITON and self._support_v2_triton_warmup():
+            if HAS_TRITON and self.model_runner.supports_v2_triton_warmup():
                 from contextlib import nullcontext
 
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
