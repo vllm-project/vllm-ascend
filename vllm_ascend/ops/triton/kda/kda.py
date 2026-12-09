@@ -213,7 +213,7 @@ def layer_norm_gated_fwd_kernel(
     G_COL_STRIDE,
     D: tl.constexpr,  # number of columns in x
     H: tl.constexpr,  # number of heads per token
-    PACKED_GATE: tl.constexpr,
+    PACKED_GATE_TOKEN_STRIDE: tl.constexpr,
     STRIDED_GATE: tl.constexpr,
     STORE_RSTD: tl.constexpr,
     BT: tl.constexpr,
@@ -265,11 +265,8 @@ def layer_norm_gated_fwd_kernel(
         b_y = b_y + b_b[None, :]
 
     # swish/sigmoid output gate
-    if PACKED_GATE:
-        beta_width = H
-        gate_width = H * D
-        packed_row_width = beta_width + gate_width + gate_width
-        g_rows = (rows // H) * packed_row_width + (rows % H) * D
+    if PACKED_GATE_TOKEN_STRIDE:
+        g_rows = (rows // H) * PACKED_GATE_TOKEN_STRIDE + (rows % H) * D
         g_offsets = g_rows[:, None] + o_d[None, :]
     elif STRIDED_GATE:
         g_offsets = rows[:, None] * G_ROW_STRIDE + o_d[None, :] * G_COL_STRIDE
@@ -427,7 +424,7 @@ def layer_norm_gated_fwd(
             G_COL_STRIDE=g.stride(1),
             D=D,
             H=1,
-            PACKED_GATE=False,
+            PACKED_GATE_TOKEN_STRIDE=0,
             STRIDED_GATE=strided_gate,
             STORE_RSTD=return_stats,
             BD=BD,
@@ -461,12 +458,6 @@ def layer_norm_gated_fwd(
     return y, mean, rstd, residual_out if residual_out is not None else x
 
 
-def _packed_bfg_row_width(num_heads: int, head_dim: int) -> int:
-    # One beta value per head, followed by raw and output gate vectors.
-    gate_width = num_heads * head_dim
-    return num_heads + gate_width + gate_width
-
-
 def rms_norm_gated(
     x: torch.Tensor,
     g: torch.Tensor,
@@ -480,8 +471,8 @@ def rms_norm_gated(
     out: torch.Tensor | None = None,
 ):
     x_shape_og = x.shape
-    # K3 gates are views into the packed BFG projection. Flattening their
-    # token/head dimensions would materialize the projection gaps each layer.
+    # Kimi BFG and Muse QKVOGate have packed heads but gaps between tokens.
+    # Read the original token stride to avoid materializing a dense gate.
     if (
         residual is None
         and not prenorm
@@ -496,7 +487,7 @@ def rms_norm_gated(
             or (
                 g.stride(-1) == 1
                 and g.stride(-2) == x.shape[-1]
-                and g.stride(-3) == _packed_bfg_row_width(x.shape[-2], x.shape[-1])
+                and g.stride(-3) >= x.shape[-2] * x.shape[-1]
             )
         )
     ):
@@ -513,7 +504,7 @@ def rms_norm_gated(
         y = torch.empty_like(x) if out is None else out
         rows = x.numel() // x.shape[-1]
         if rows:
-            packed_gate = not g.is_contiguous()
+            packed_gate_token_stride = 0 if g.is_contiguous() else g.stride(-3)
             # Spread small decode batches over the vector cores, while keeping
             # the original per-program row count for chunked prefill.
             if rows <= _KIMI_NORM_SMALL_BATCH_MAX_ROWS:
@@ -540,7 +531,7 @@ def rms_norm_gated(
                 G_COL_STRIDE=1,
                 D=x.shape[-1],
                 H=x.shape[-2],
-                PACKED_GATE=packed_gate,
+                PACKED_GATE_TOKEN_STRIDE=packed_gate_token_stride,
                 STRIDED_GATE=False,
                 STORE_RSTD=False,
                 BD=next_power_of_2(x.shape[-1]),

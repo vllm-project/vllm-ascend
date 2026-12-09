@@ -142,15 +142,17 @@ def test_kimi_norm_gate_strides_and_direct_output(tokens, dtype, inplace):
 @torch.inference_mode()
 @pytest.mark.parametrize("tokens,heads", [(257, 6), (65, 12)])
 @pytest.mark.parametrize("dim", [384, 512])
-def test_kimi_norm_gate_wide_feature_tile(tokens, heads, dim):
+@pytest.mark.parametrize("gate_layout", ["bfg", "qkvogate"])
+def test_kimi_norm_gate_wide_feature_tile(tokens, heads, dim, gate_layout):
     """Keep packed-gate tiles within the A3/A5 UB limit for wide features."""
     dtype = torch.bfloat16
     x = torch.randn(1, tokens, heads, dim, dtype=dtype, device="npu")
     weight = torch.randn(dim, dtype=dtype, device="npu")
-    beta_width = heads
     gate_width = heads * dim
-    projection = torch.randn(tokens, beta_width + gate_width + gate_width, dtype=dtype, device="npu")
-    gate = projection[:, beta_width + gate_width :].view(tokens, heads, dim)
+    gate_start = heads + gate_width if gate_layout == "bfg" else gate_width + 2 * dim
+    projection = torch.randn(tokens, gate_start + gate_width, dtype=dtype, device="npu")
+    gate = projection[:, gate_start:].view(tokens, heads, dim)
+    assert not gate.is_contiguous()
 
     actual = rms_norm_gated(x, gate, weight, None, "sigmoid")
     baseline, *_ = layer_norm_gated_fwd(

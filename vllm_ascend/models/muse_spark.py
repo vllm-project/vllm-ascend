@@ -157,7 +157,7 @@ class AscendMuseSpark1xAttention(MuseSpark1xAttention):
         # head, then multiplied by sigmoid(og).
         attn_output = rms_norm_gated(
             attn_output.reshape(-1, self.num_heads, self.head_dim),
-            og.reshape(-1, self.num_heads, self.head_dim).contiguous(),
+            og.reshape(-1, self.num_heads, self.head_dim),
             None,
             None,
             ATTENTION_OUTPUT_GATE_ACTIVATION,

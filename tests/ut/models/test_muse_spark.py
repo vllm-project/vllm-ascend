@@ -592,7 +592,7 @@ def test_output_gate_uses_the_weightless_ascend_gated_norm():
     with patch.object(muse_spark, "rms_norm_gated", side_effect=recording_gated_norm):
         output = attention(torch.arange(NUM_TOKENS), hidden)
 
-    assert calls == [(None, None, "sigmoid", True)]
+    assert calls == [(None, None, "sigmoid", False)]
     q, _, _, og = attention._qk_norm_rope_kv_insert(hidden, torch.arange(NUM_TOKENS))
     assert og is not None
     shape = (NUM_TOKENS, NUM_HEADS, HEAD_DIM)
