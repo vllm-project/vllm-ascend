@@ -254,7 +254,7 @@ def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
         spec.model.compute_t1_logits.assert_not_called()
 
 
-def test_residual_draft_reads_live_page_tables_eagerly(monkeypatch):
+def test_enforce_eager_disables_both_graphs(monkeypatch):
     calls: list[CUDAGraphMode] = []
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator.init_cudagraph_manager",
@@ -262,7 +262,9 @@ def test_residual_draft_reads_live_page_tables_eagerly(monkeypatch):
     )
     speculator = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
 
+    speculator.speculative_config = SimpleNamespace(enforce_eager=True)
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert speculator.t1_graph is None
     assert calls == [CUDAGraphMode.NONE]
 
 

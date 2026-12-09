@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -32,15 +33,20 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     prepare_prefill_inputs,
 )
 
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     AscendDFlash2Speculator,
 )
+from vllm_ascend.worker.v2.spec_decode.dmtp2.aclgraph import DMTPFirstTokenGraphManager, DMTPResidualGraphManager
 
 
 class AscendDMTP2Speculator(AscendDFlash2Speculator):
     """D-MTP2 drafter: frozen-MTP first token + DFlash2 continuation."""
 
     _speculator_name = "DMTP2"
+    t1_graph: DMTPFirstTokenGraphManager | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -101,8 +107,52 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     # -- bring-up ---------------------------------------------------------
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # Eager page gathers consume the current request block tables.
-        super().init_cudagraph_manager(CUDAGraphMode.NONE)
+        self.t1_graph = None
+        if (
+            self.speculative_config.enforce_eager
+            or cudagraph_mode.decode_mode() != CUDAGraphMode.FULL
+            or self.attn_cg_support.min_cg_support.value < AttentionCGSupport.UNIFORM_BATCH.value
+        ):
+            super().init_cudagraph_manager(CUDAGraphMode.NONE)
+            return
+        self.query_cudagraph_manager = DMTPResidualGraphManager(self)
+        if not self.query_cudagraph_manager.needs_capture():
+            return
+        # The trunk rebuilds its window from persistent positions, slot
+        # mappings and device page tables inside the graph.
+        self.supports_decode_metadata_update = True
+        names = set(self.model._mtp_attn_layer_names())
+        if all(self.attn_backends.get(name) in (AscendAttentionBackend, AscendFlashAttentionBackend) for name in names):
+            self.t1_graph = DMTPFirstTokenGraphManager(self, names)
+
+    def capture(self) -> None:
+        if self.t1_graph is not None:
+            self.mtp_last_token_indices.zero_()
+            self.t1_graph.capture_t1(self)
+        super().capture()
+
+    def _prepare_graph_forward(self, num_reqs, attn_metadata):
+        # Keep upstream's hidden fusion, rejection-adjusted anchor and context
+        # KV stores. Residual attention does not consume its FIA/FA query plan.
+        super()._prepare_graph_forward(num_reqs, None)
+        for groups in self.attn_groups:
+            for group in groups:
+                table = self.block_tables.input_block_tables[group.kv_cache_group_id][:num_reqs]
+                pages = group.map_to_kernel_block_table(table)
+                for name in group.layer_names:
+                    attn_metadata[name].block_tables = pages
+
+    def _capture_t1(self, num_reqs, num_tokens, metadata, slots, num_tokens_across_dp, cg_mode):
+        self._run_t1(
+            self.input_buffers.input_ids[:num_tokens],
+            self.input_buffers.positions[:num_tokens],
+            self.hidden_states[:num_tokens],
+            self.mtp_last_token_indices[:num_reqs],
+            metadata,
+            slots,
+            cg_mode=cg_mode,
+            capture_t1=True,
+        )
 
     def load_draft_model(
         self,
@@ -180,7 +230,8 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         mtp_ids = self.input_buffers.input_ids[:num_tokens_padded]
         mtp_positions = self.input_buffers.positions[:num_tokens_padded]
 
-        batch_desc = BatchExecutionDescriptor(
+        graph_desc = self.t1_graph.match(input_batch) if self.t1_graph is not None else None
+        batch_desc = graph_desc or BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens_padded,
             num_reqs=num_reqs,
@@ -189,20 +240,32 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         # target's variable-length query layout rather than the draft's
         # uniform 1+N one.
         self.draft_max_seq_len = self.max_model_len
-        prefill_flags = self.draft_is_prefilling[:num_reqs]
-        prefill_flags.copy_(torch.as_tensor(input_batch.is_prefilling_np))
-        try:
-            mtp_attn_metadata = self._build_attn_metadata(
-                num_reqs=num_reqs,
-                batch_desc=batch_desc,
-                query_start_loc_np=input_batch.query_start_loc_np,
-                seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
-                step=0,
-                causal=True,
-            )
-        finally:
-            # DFlash builds decode metadata for its own uniform query block.
-            prefill_flags.zero_()
+        mtp_attn_metadata = None
+        if graph_desc is not None and not self.t1_graph.graphs[graph_desc].tasks:
+            # Device-only FA replans from live lengths inside the captured graph.
+            # Refresh any manager-to-kernel page mapping before replay.
+            self._map_kernel_block_tables()
+        else:
+            prefill_flags = self.draft_is_prefilling[:num_reqs]
+            prefill_flags.copy_(torch.as_tensor(input_batch.is_prefilling_np))
+            try:
+                mtp_attn_metadata = self._build_attn_metadata(
+                    num_reqs=num_reqs,
+                    batch_desc=batch_desc,
+                    query_start_loc_np=input_batch.query_start_loc_np,
+                    seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+                    step=0,
+                    causal=True,
+                )
+            finally:
+                # DFlash builds decode metadata for its own uniform query block.
+                prefill_flags.zero_()
+        if graph_desc is not None:
+            # The trunk repopulates this persistent buffer after T1 completes.
+            self.hidden_states[:num_tokens_padded].copy_(last_hidden_states[:num_tokens_padded])
+            self.t1_graph.replay_t1(graph_desc, mtp_attn_metadata)
+            return
+
         mtp_slot_mappings = build_slot_mappings_by_layer(
             self.block_tables.slot_mappings[:, :num_tokens_padded],
             self.kv_cache_config,
@@ -224,6 +287,9 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         rows: torch.Tensor,
         attn_metadata: dict[str, Any] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
+        *,
+        cg_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        capture_t1: bool = False,
     ) -> None:
         num_tokens = input_ids.shape[0]
         num_reqs = rows.shape[0]
@@ -231,10 +297,15 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
             attn_metadata,
             self.vllm_config,
             num_tokens=num_tokens,
-            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            cudagraph_runtime_mode=cg_mode,
             slot_mapping=slot_mappings,
             batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
         ):
+            if capture_t1:
+                # The native MTP entry bypasses ModelWithContext.forward.
+                _EXTRA_CTX.is_draft_model = True
+                _EXTRA_CTX.is_draft_model_prefill = True
+                _EXTRA_CTX.capturing = torch.npu.is_current_stream_capturing()
             mtp_hidden = self.model.mtp_forward(input_ids=input_ids, positions=positions, hidden_states=hidden_states)
 
         h_mtp = mtp_hidden[rows]

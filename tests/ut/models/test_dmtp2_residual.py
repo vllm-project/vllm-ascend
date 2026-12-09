@@ -210,7 +210,8 @@ def test_window_layer_reads_current_page_table_and_ignores_padded_tail(monkeypat
 @pytest.mark.parametrize("head_first", [False, True])
 @pytest.mark.parametrize("pitch", [1, 2, 3])
 @pytest.mark.parametrize("batch", [1, 4])
-def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, batch):
+@pytest.mark.parametrize("graph_mode", [False, True])
+def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, batch, graph_mode):
     """Emulate paged BNSD reads and scatter, including a rejected proposal."""
     torch.manual_seed(29)
     slots, heads, dim, page_size = 8, 2, 8, 128
@@ -273,7 +274,11 @@ def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, ba
         k, v = torch.randn(2, batch, slots, heads, dim)
         expected = anchor_window_attention(q, k, v, anchors, token_major(kp), token_major(vp), tables, window)
         before_k, before_v = kp.clone(), vp.clone()
-        actual = qwen3_dmtp2._paged_anchor_attention(q, k, v, anchors, kp, vp, meta, window, 4096, head_first, {})
+        if graph_mode:
+            meta.seq_lens_list = [slots] * batch  # stale capture-time lengths must be ignored
+        actual = qwen3_dmtp2._paged_anchor_attention(
+            q, k, v, anchors, kp, vp, meta, window, 4096, head_first, {}, graph_mode=graph_mode
+        )
         torch.testing.assert_close(actual, expected)
         for before, cache, live in ((before_k, kp, k), (before_v, vp, v)):
             token_major(before)[mapping // page_size, mapping % page_size] = live.flatten(0, 1)
