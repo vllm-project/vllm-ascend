@@ -31,6 +31,15 @@ PROMPTS = [
     "The future of AI is",
 ]
 
+# Long prompts whose prefill batch exceeds the dense-SP fusion threshold
+# (_DENSE_SP_FUSED_MIN_TOKENS = 8192), so the fused matmul-collective
+# kernels (AllGather+Matmul / Matmul+ReduceScatter) take the fused path
+# instead of the unfused fallback covered by the short-prompt cases.
+FUSED_PROMPTS = [
+    "The quick brown fox jumps over the lazy dog. " * 220,
+    "A long prefill prompt to trigger the fused matmul-collective kernels. " * 220,
+]
+
 RUNNER_KWARGS = {
     "model_name": MODEL,
     "max_model_len": 1024,
@@ -76,4 +85,24 @@ def test_qwen3_8_27b_dense_sequence_parallel_tp2_graph(monkeypatch) -> None:
             },
         },
         prompts=PROMPTS,
+    )
+
+
+@wait_until_npu_memory_free(0.7)
+def test_qwen3_8_27b_dense_sequence_parallel_tp2_fused_eager(monkeypatch) -> None:
+    monkeypatch.delenv("HCCL_OP_EXPANSION_MODE", raising=False)
+
+    # Long prefills push the total token count past the fusion threshold
+    # (_DENSE_SP_FUSED_MIN_TOKENS = 8192), so the qkv / o_proj / MLP
+    # projections run the fused AllGather+Matmul / Matmul+ReduceScatter
+    # kernels. Output must still match the plain eager baseline.
+    compare_logprobs(
+        runner_kwargs={
+            **RUNNER_KWARGS,
+            "max_model_len": 4096,
+            "max_num_seqs": 2,
+            "max_num_batched_tokens": 16384,
+            "enforce_eager": True,
+        },
+        prompts=FUSED_PROMPTS,
     )
