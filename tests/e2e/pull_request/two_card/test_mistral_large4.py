@@ -9,6 +9,7 @@ differently per layout, so there is no baseline to compare against.
 """
 
 import pytest
+from vllm.config import VllmConfig
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.one_card.test_mistral_large4 import (
@@ -32,6 +33,8 @@ NUM_EXPERTS = CONFIG["n_routed_experts"]
 
 class MistralLarge4ParallelWorker(MistralLarge4Worker):
     """The one-card checks, plus what the parallel layout did to the MoE."""
+
+    vllm_config: VllmConfig  # Supplied by the worker extension host at runtime.
 
     def check_expert_parallel_shards(self) -> bool:
         assert self.check_mistral_large4_paths()

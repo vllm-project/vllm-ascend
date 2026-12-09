@@ -22,8 +22,10 @@ The upstream model package is not in a vLLM release yet
 
 import abc
 import importlib.util
+from collections.abc import Callable
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -337,7 +339,7 @@ def test_flashcomm_constructor_selection_is_scoped(monkeypatch, enabled, moe_sp)
 
 
 def test_flashcomm_moe_preserves_routing_and_shared_expert_contract(monkeypatch):
-    calls = {}
+    calls: dict[str, Any] = {}
     monkeypatch.setattr(ml4, "GateLinear", lambda *args, **kwargs: calls.setdefault("gate", (args, kwargs)))
     monkeypatch.setattr(ml4, "MistralMLP", lambda *args, **kwargs: calls.setdefault("shared", (args, kwargs)))
     monkeypatch.setattr(ml4, "FusedMoEFactory", lambda **kwargs: calls.setdefault("experts", kwargs))
@@ -1117,7 +1119,7 @@ class _LogPositionsImpl:
     def __init__(self, observed: list[torch.Tensor | None], indexer=None):
         self._observed = observed
         self.indexer = indexer
-        self.get_log_positions = lambda: None
+        self.get_log_positions: Callable[[], torch.Tensor | None] = lambda: None
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output):
         seen = self.get_log_positions()
@@ -1146,7 +1148,7 @@ class _ML4Layer(torch.nn.Module):
     def __init__(self, impl, prefix: str, hidden_size: int):
         super().__init__()
         self.attn = _OpLayer(impl, prefix, hidden_size)
-        self._query_log_positions = None
+        self._query_log_positions: torch.Tensor | None = None
         impl.get_log_positions = lambda: self._query_log_positions
         ml4.install_log_positions_hook(self, impl)
 

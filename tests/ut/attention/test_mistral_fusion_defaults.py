@@ -181,7 +181,7 @@ def test_mistral_device_operator_dispatch(monkeypatch, adaptor_name, has_triton,
         "try_mistral_indexer_query": ("indexer_q", "try_fused_indexer_query", 7),
     }
     path = ROOT / "vllm_ascend/device/device_op.py"
-    adaptors = []
+    adaptors: list[ast.stmt] = []
     for node in ast.parse(path.read_text(encoding="utf-8")).body:
         if isinstance(node, ast.ClassDef) and node.name in (
             "BaseDeviceAdaptor",
