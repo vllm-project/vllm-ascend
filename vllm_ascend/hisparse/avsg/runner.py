@@ -82,7 +82,8 @@ def configure_direct(handles, impls, config):
         page = hot.size(1)
         if (not impl.enable_sparse_sfa_c8 or impl.preprocess_type != PreprocessType.PROLOG_V3
                 or impl.pcp_enabled or h.kv_dtype != torch.int8
-                or (config.parallel_config.tensor_parallel_size > 1 and h.host_pool.shared_region is None)
+                or (config.parallel_config.tensor_parallel_size > 1
+                    and (h.host_pool is None or h.host_pool.shared_region is None))
                 or not 0 < impl.topk <= MAX_MATCH_TOPK
                 or h.region_stride < max_queries * impl.topk or h.region_stride % page
                 or h.region_stride & (h.region_stride - 1)
