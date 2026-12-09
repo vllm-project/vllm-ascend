@@ -33,7 +33,6 @@ from vllm_ascend._310p.worker.v2.sample.penalties import (
     use_penalty,
 )
 from vllm_ascend._310p.worker.v2.sample.random_sample import random_sample
-from vllm_ascend.utils import vllm_version_is
 
 _NP_INT64_MIN = np.iinfo(np.int64).min
 _NP_INT64_MAX = np.iinfo(np.int64).max
