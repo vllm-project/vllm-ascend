@@ -371,20 +371,20 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # sharded prefill batches only.
         seq_lens_ub = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
         if common_attn_metadata._seq_lens_cpu is not None:
-            seq_lens_source = common_attn_metadata._seq_lens_cpu
+            seq_lens_cpu = common_attn_metadata._seq_lens_cpu[:num_reqs].to(dtype=torch.int64, device="cpu")
         elif common_attn_metadata.seq_lens_cpu is not None:
-            seq_lens_source = common_attn_metadata.seq_lens_cpu
+            seq_lens_cpu = common_attn_metadata.seq_lens_cpu[:num_reqs].to(dtype=torch.int64, device="cpu")
         elif (
             seq_lens_ub is not None
+            and seq_lens_ub.device.type == "cpu"
             and seq_lens_ub.shape[0] >= num_reqs
-            and bool((seq_lens_ub[:num_reqs].to(dtype=torch.int64, device="cpu") == query_lens_cpu).all())
+            and bool((seq_lens_ub[:num_reqs] == query_lens_cpu).all())
         ):
             # Since query_lens <= seq_lens <= seq_lens_ub, equality implies exact
             # fresh-prefill lengths on CPU without a blocking .cpu() D2H sync.
-            seq_lens_source = seq_lens_ub
+            seq_lens_cpu = query_lens_cpu
         else:
-            seq_lens_source = common_attn_metadata.seq_lens.cpu()
-        seq_lens_cpu = seq_lens_source[:num_reqs].to(dtype=torch.int64, device="cpu")
+            seq_lens_cpu = common_attn_metadata.seq_lens.cpu()[:num_reqs].to(dtype=torch.int64, device="cpu")
         sizes = balanced_indexer_row_shard(
             seq_lens_cpu,
             query_lens_cpu,
@@ -417,7 +417,9 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         first_active = int(active_indices[0].item())
         last_active = int(active_indices[-1].item())
         is_contiguous_active = (last_active - first_active + 1) == active_indices.numel()
-        if is_contiguous_active:
+        if is_contiguous_active and block_table.is_contiguous():
+            # Contiguous row-major slice preserves row-major strides while PyTorch's
+            # data_ptr() reflects storage_offset for both Triton and ACLNN kernels.
             block_table = block_table[first_active : last_active + 1]
             if self.device.type == "npu" and block_table.device == self.device:
                 # Avoid synchronizing with the preceding step's queued compute.
