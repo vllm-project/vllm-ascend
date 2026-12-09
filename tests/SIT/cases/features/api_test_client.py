@@ -1,5 +1,7 @@
 import asyncio
 import json
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -7,6 +9,17 @@ import httpx
 
 API_REQUEST_TIMEOUT_SECONDS = 120
 API_CONNECT_TIMEOUT_SECONDS = 5
+INVALID_REQUEST_STATUSES = (400, 422)
+UNKNOWN_MODEL_STATUSES = (400, 404)
+UNKNOWN_MODEL = "sit-motor-nonexistent-model"
+
+
+@dataclass(frozen=True)
+class ApiCase:
+    name: str
+    payload: dict
+    check: Callable[[bytes, str], None]
+    expected_statuses: tuple[int, ...] = (200,)
 
 
 async def capture_request(
@@ -16,7 +29,7 @@ async def capture_request(
     artifact_dir: Path,
     *,
     headers: dict[str, str] | None = None,
-    expected_status: int = 200,
+    expected_statuses: tuple[int, ...] = (200,),
 ) -> tuple[bytes, str]:
     """Save the request and the response bytes received even on a timeout."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -37,15 +50,27 @@ async def capture_request(
         finally:
             (artifact_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     raw = (artifact_dir / "response.raw").read_bytes()
-    assert metadata["status"] == expected_status, (path, metadata["status"], raw[:2000])
+    assert metadata["status"] in expected_statuses, (path, metadata["status"], expected_statuses, raw[:2000])
     return raw, metadata["headers"].get("content-type", "")
+
+
+def assert_request_error(raw: bytes, content_type: str) -> None:
+    assert content_type.split(";", 1)[0].strip().lower() == "application/json", content_type
+    response = json.loads(raw)
+    assert isinstance(response, dict) and "detail" not in response, response
+    error = response.get("error")
+    assert isinstance(error, dict), response
+    for field in ("type", "message"):
+        value = error.get(field)
+        assert isinstance(value, str) and value.strip(), (field, response)
 
 
 def parse_sse(raw: bytes, content_type: str) -> list[dict]:
     assert content_type.split(";", 1)[0].strip().lower() == "text/event-stream", content_type
     events = []
     data = []
-    for line in raw.decode("utf-8").splitlines():
+    text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    for line in text.removesuffix("\n").split("\n"):
         if line.startswith("data:"):
             data.append(line[5:].removeprefix(" "))
         elif not line and data:
