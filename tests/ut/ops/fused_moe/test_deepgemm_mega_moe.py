@@ -45,6 +45,7 @@ def context(backend_module):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
         parallel_config=SimpleNamespace(use_ubatching=False),
         lora_config=None,
+        rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
         kv_transfer_config=None,
     )
     group = SimpleNamespace(world_size=8, device_group=object(), cpu_group=object())
@@ -997,6 +998,20 @@ def test_rejects_incompatible_symmetric_buffer_scheduling(context, name, value):
         backend.DeepGemmExperts(layer())
     dependency.SymmBuffer.assert_not_called()
     dependency.transform_weights_for_mega_moe.assert_not_called()
+
+
+@pytest.mark.parametrize(("rl_enabled", "extra_cleanup"), [(False, True), (True, False), (True, True)])
+def test_rl_extra_sleep_cleanup_is_rejected_before_allocating(context, rl_enabled, extra_cleanup):
+    backend, config, _, dependency = context
+    config.rl_config.enabled = rl_enabled
+    config.rl_config.sleep_mode_extra_cleanup = extra_cleanup
+    if rl_enabled and extra_cleanup:
+        with pytest.raises(ValueError, match="DeepGEMM MegaMoE does not support RL sleep_mode_extra_cleanup"):
+            backend.DeepGemmExperts(layer())
+        dependency.SymmBuffer.assert_not_called()
+    else:
+        backend.DeepGemmExperts(layer())
+        dependency.SymmBuffer.assert_called_once()
 
 
 def test_shared_post_load_preserves_only_the_two_fused_linears():

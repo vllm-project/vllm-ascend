@@ -98,6 +98,9 @@ class DeepGemmExperts:
             raise ValueError("DeepGEMM symmetric scratch does not support overlapping microbatches")
         if config.lora_config is not None:
             raise ValueError("DeepGEMM fused experts do not support MoE LoRA")
+        rl_config = get_ascend_config().rl_config
+        if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
+            raise ValueError("DeepGEMM MegaMoE does not support RL sleep_mode_extra_cleanup. Disable extra cleanup.")
         if layer.apply_router_weight_on_input:
             raise ValueError("MegaMoE expects output routing weights")
         moe = layer.moe_config
