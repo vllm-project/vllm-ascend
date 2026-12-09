@@ -337,7 +337,7 @@ def test_pcp_fake_ops_keep_shapes_traceable():
 
 def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, tensor_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=4),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
     )
@@ -348,7 +348,6 @@ def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
     with (
         patch.object(AscendGDNHostMetadataBuilder, "__init__", init_metadata),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)),
-        patch.object(recurrent_pcp, "get_tp_group", return_value=SimpleNamespace(world_size=1)),
     ):
         builder = KimiKDAHostMetadataBuilder(None, [], config, torch.device("cpu"))
     assert builder.decode_cudagraph_max_bs == 8

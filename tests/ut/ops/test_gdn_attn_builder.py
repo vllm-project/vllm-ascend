@@ -2951,9 +2951,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_packed_conv_weights", lambda _: torch.empty(4, 384))
     monkeypatch.setattr(ascend_gdn, "causal_conv1d_fn", lambda x, *args, **kwargs: x.clone())
     monkeypatch.setattr(ascend_gdn, "_split_head_first_conv_output", lambda *args: (q, q, q))
-    monkeypatch.setattr(
-        ascend_gdn.DeviceOperator, "fused_gdn_gating", lambda *args: (torch.zeros(1, 4, 1), torch.ones(1, 4, 1))
-    )
+    gating = Mock(return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)))
+    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fused_gdn_gating", gating)
     monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args: initial)
     scatter = Mock()
     monkeypatch.setattr(ascend_gdn, "scatter_ssm_states_", scatter)
@@ -2966,6 +2965,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
 
     AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
 
+    gating.assert_called_once()
+    assert gating.call_args.kwargs["output_raw_beta"] is False
     backend.assert_called_once()
     assert backend.call_args.args[6] is metadata.prefill_query_start_loc
     assert backend.call_args.kwargs["checkpoint_state_dtype"] == torch.bfloat16

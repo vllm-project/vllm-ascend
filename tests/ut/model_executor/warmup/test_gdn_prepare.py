@@ -365,7 +365,6 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     monkeypatch.setattr(gdn, "initialize_packed_conv_weight", Mock())
     monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
     monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
-    monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_tp_group", lambda: SimpleNamespace(world_size=tp))
     with registry.activate():
         assert len(registry) == 0
         gdn.shard_gdn_heads_over_pcp(model, parallel)

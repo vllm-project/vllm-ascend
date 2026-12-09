@@ -6,7 +6,7 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.distributed import get_pcp_group, get_tp_group
+from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -39,9 +39,10 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_recurrent_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        parallel_config = vllm_config.parallel_config
+        self.pcp_size = parallel_config.prefill_context_parallel_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
-        self.head_parallel_size = self.pcp_size * get_tp_group().world_size
+        self.head_parallel_size = self.pcp_size * parallel_config.tensor_parallel_size
         capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, self.decode_cudagraph_max_bs)
         self._pcp_restore_idx = torch.zeros(capacity * self.pcp_size, dtype=torch.long, device=device)
         self._pcp_restore_mask = torch.zeros(capacity * self.pcp_size, dtype=torch.bool, device=device)
