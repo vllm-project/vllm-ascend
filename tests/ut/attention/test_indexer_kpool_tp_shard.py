@@ -507,3 +507,16 @@ def test_row_shard_avoids_d2h_sync_on_fresh_prefill_with_upper_bound():
         shard = _builder(tp_size=4)._build_indexer_row_shard(common, graph_capture=False)
     assert shard is not None
     assert shard.stop > shard.start
+
+
+def test_row_shard_falls_back_when_upper_bound_shorter_than_num_reqs():
+    """A short seq_lens_cpu_upper_bound falls back to device seq_lens.cpu() safely."""
+    rows = MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * 4
+    common = _common_metadata([rows * 4, rows * 4], [rows * 4, rows * 4])
+    common.seq_lens_cpu = None
+    common._seq_lens_cpu = None
+    common.seq_lens_cpu_upper_bound = torch.tensor([rows * 4], dtype=torch.int32)
+    with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=0):
+        shard = _builder(tp_size=4)._build_indexer_row_shard(common, graph_capture=False)
+    assert shard is not None
+    assert shard.stop > shard.start

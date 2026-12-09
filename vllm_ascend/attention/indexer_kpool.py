@@ -374,8 +374,10 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             seq_lens_source = common_attn_metadata._seq_lens_cpu
         elif common_attn_metadata.seq_lens_cpu is not None:
             seq_lens_source = common_attn_metadata.seq_lens_cpu
-        elif seq_lens_ub is not None and bool(
-            (seq_lens_ub[:num_reqs].to(dtype=torch.int64, device="cpu") == query_lens_cpu).all()
+        elif (
+            seq_lens_ub is not None
+            and seq_lens_ub.shape[0] >= num_reqs
+            and bool((seq_lens_ub[:num_reqs].to(dtype=torch.int64, device="cpu") == query_lens_cpu).all())
         ):
             # Since query_lens <= seq_lens <= seq_lens_ub, equality implies exact
             # fresh-prefill lengths on CPU without a blocking .cpu() D2H sync.
