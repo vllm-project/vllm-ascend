@@ -24,13 +24,9 @@ import os
 from unittest.mock import patch
 
 import pytest
-from vllm import SamplingParams
 from vllm.config import CompilationConfig
-from vllm.inputs import TokensPrompt
-from vllm.v1.metrics.reader import Counter
 
-from tests.e2e.conftest import VllmRunner
-from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS
+from tests.e2e.pull_request.utils import _run_speculative_decoding
 
 QWEN38_DENSE_MODEL = os.getenv("QWEN38_DENSE_MODEL", "Qwen/Qwen3.8-27B")
 # TODO(qwen3_8): a dedicated Qwen3.8-27B DSpark draft does not exist yet; this
@@ -45,68 +41,10 @@ GPU_MEMORY_UTILIZATION = 0.95
 NUM_SPECULATIVE_TOKENS = 7
 MAX_TOKENS = 8192
 ADDITIONAL_CONFIG = {"ascend_compilation_config": {"enable_npugraph_ex": False}}
-
-
-def _run_dspark_acceptance(model_name: str) -> None:
-    prompts = list(SPEC_DECODE_PROMPTS)
-    with VllmRunner(
-        model_name,
-        enable_expert_parallel=False,
-        disable_log_stats=False,
-        max_num_seqs=len(prompts),
-        speculative_config={
-            "method": "dspark",
-            "model": QWEN38_DSPARK_DRAFT_MODEL,
-            "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
-        },
-        tensor_parallel_size=2,
-        max_model_len=MAX_MODEL_LEN,
-        max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
-        gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-        generation_config="vllm",
-        compilation_config=CompilationConfig(cudagraph_mode="FULL_DECODE_ONLY"),
-        additional_config=ADDITIONAL_CONFIG,
-        enable_prefix_caching=False,
-        async_scheduling=True,
-    ) as vllm_model:
-        tokenizer = vllm_model.model.get_tokenizer()
-        prompt_ids = [
-            tokenizer.encode(
-                tokenizer.apply_chat_template(
-                    [{"role": "user", "content": prompt}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                ),
-                add_special_tokens=False,
-            )
-            for prompt in prompts
-        ]
-        sampling_params = SamplingParams(temperature=0, max_tokens=MAX_TOKENS)
-        vllm_model.model.generate(
-            [TokensPrompt(prompt_token_ids=ids) for ids in prompt_ids],
-            sampling_params=sampling_params,
-        )
-        metrics = vllm_model.model.get_metrics()
-
-    num_drafts = 0
-    num_accepted_tokens = 0
-    for metric in metrics:
-        if metric.name == "vllm:spec_decode_num_drafts":
-            assert isinstance(metric, Counter)
-            num_drafts += metric.value
-        elif metric.name == "vllm:spec_decode_num_accepted_tokens":
-            assert isinstance(metric, Counter)
-            num_accepted_tokens += metric.value
-
-    assert num_drafts > 0, f"{model_name}: no draft activity"
-    assert num_accepted_tokens > 0, f"{model_name}: no accepted drafts"
-
-    acceptance_length = 1 + num_accepted_tokens / num_drafts
-    print(f"Model: {model_name}, Acceptance length: {acceptance_length:.3f}", flush=True)
-    # TODO(qwen3_8): pin the acceptance-length golden once a dedicated
-    # Qwen3.8-27B DSpark draft replaces the borrowed Qwen3.6 draft; a golden
-    # measured with the borrowed draft would be invalidated by that swap, so
-    # only draft/acceptance activity is asserted for now.
+# Measured on the CI A3 two-card runner with the borrowed Qwen3.6 DSpark draft
+# (vLLM v0.34.0: 2.437, vLLM main: 2.486). A dedicated Qwen3.8 draft will move
+# this golden up; re-measure when the draft model is replaced.
+QWEN38_DSPARK_EXPECTED_ACCEPTANCE_LENGTH = 2.46
 
 
 @pytest.mark.parametrize("model_name", MODELS, ids=["qwen3_8_27b_dspark"])
@@ -125,4 +63,25 @@ def _run_dspark_acceptance(model_name: str) -> None:
     },
 )
 def test_qwen38_27b_dspark_acceptance_tp2(model_name: str) -> None:
-    _run_dspark_acceptance(model_name)
+    _run_speculative_decoding(
+        model_name=model_name,
+        speculative_config={
+            "method": "dspark",
+            "model": QWEN38_DSPARK_DRAFT_MODEL,
+            "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
+        },
+        expected_acceptance_length=QWEN38_DSPARK_EXPECTED_ACCEPTANCE_LENGTH,
+        runner_kwargs={
+            "tensor_parallel_size": 2,
+            "max_model_len": MAX_MODEL_LEN,
+            "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+            "gpu_memory_utilization": GPU_MEMORY_UTILIZATION,
+            "generation_config": "vllm",
+            "compilation_config": CompilationConfig(cudagraph_mode="FULL_DECODE_ONLY"),
+            "additional_config": ADDITIONAL_CONFIG,
+            "enable_prefix_caching": False,
+            "async_scheduling": True,
+        },
+        is_moe=False,
+        max_tokens=MAX_TOKENS,
+    )
