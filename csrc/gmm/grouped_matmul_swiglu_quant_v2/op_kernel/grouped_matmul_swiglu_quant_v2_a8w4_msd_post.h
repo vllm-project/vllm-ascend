@@ -40,7 +40,7 @@ private:
                                            WorkSpaceSplitConfig &workspaceSplitConfig, int64_t workspaceSplitLoopIdx,
                                            TPipe *pipe);
 
-    __aicore__ inline void UpdateAuxiliaryMatrix(uint32_t loopIdx, VecConfig &vecConfig);
+    __aicore__ inline bool UpdateAuxiliaryMatrix(uint32_t loopIdx, VecConfig &vecConfig);
 
     __aicore__ inline void VectorCompute(uint32_t loopIdx, VecConfig &vecConfig,
                                          WorkSpaceSplitConfig &workspaceSplitConfig);
@@ -64,6 +64,7 @@ private:
     const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParams;
     GlobalTensor<float> perTokenScaleGM;
     GlobalTensor<int64_t> groupListGM;
+    const __gm__ int64_t *groupListPtr = nullptr;
     GlobalTensor<int8_t> quantOutputGM;
     GlobalTensor<float> weightAuxiliaryMatrixGM;
     GlobalTensor<float> quantScaleOutputGM;
@@ -95,6 +96,7 @@ GMMA8W4PostProcess::Init(const GMAddrParams gmAddrParams,
         gmmSwigluQuantV2 = gmmSwigluIN;
         weightAuxiliaryMatrixGM.SetGlobalBuffer(GetTensorAddr<float>(0, gmAddrParams.weightAuxiliaryMatrixGM));
         groupListGM.SetGlobalBuffer((__gm__ int64_t *)gmAddrParams.groupListGM, gmmSwigluQuantV2->groupListLen);
+        groupListPtr = reinterpret_cast<const __gm__ int64_t *>(gmAddrParams.groupListGM);
         mmOutGM1.SetGlobalBuffer(
             (__gm__ half *)((__gm__ int8_t *)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset2));
         mmOutGM2.SetGlobalBuffer(
@@ -268,6 +270,9 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     // 第二步 计算分核
     uint32_t eachCoreTaskNum = (vecConfig.M + aivCoreNum - 1) / aivCoreNum;
     vecConfig.usedCoreNum = vecConfig.M >= aivCoreNum ? aivCoreNum : vecConfig.M;
+    if (blockIdx >= vecConfig.usedCoreNum) {
+        return;
+    }
     uint32_t tailCoreIdx = vecConfig.M - (eachCoreTaskNum - 1) * vecConfig.usedCoreNum;
     vecConfig.taskNum = blockIdx < tailCoreIdx ? eachCoreTaskNum : eachCoreTaskNum - 1;
     vecConfig.startIdx =
@@ -280,16 +285,17 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     int64_t totalTmp = 0;
     if (gmmSwigluQuantV2BaseParams->groupListType == 1) {
         for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertStartIndex; i++) {
-            totalTmp += groupListGM.GetValue(i);
+            totalTmp += groupListPtr[i];
         }
     }
+    bool foundGroup = false;
     for (uint32_t groupIdx = workspaceSplitConfig.rightMatrixExpertStartIndex;
          groupIdx <= workspaceSplitConfig.rightMatrixExpertEndIndex; groupIdx++) {
         int64_t currM = 0;
         if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-            currM = groupListGM.GetValue(groupIdx);
+            currM = groupListPtr[groupIdx];
         } else {
-            totalTmp += groupListGM.GetValue(groupIdx);
+            totalTmp += groupListPtr[groupIdx];
             currM = totalTmp;
         }
         int64_t tempM = currM - prevM;
@@ -297,8 +303,14 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
         if (curStartIdx >= 0 && curStartIdx - tempM < 0) {
             vecConfig.curGroupIdx = groupIdx;
             vecConfig.nextUpdateInterVal = tempM - curStartIdx;
+            foundGroup = true;
+            break;
         }
         curStartIdx -= tempM;
+    }
+    if (!foundGroup) {
+        vecConfig.usedCoreNum = 0;
+        return;
     }
     // 第三步 计算总数据量
     vecConfig.outLoopNum =
@@ -341,31 +353,38 @@ __aicore__ inline void GMMA8W4PostProcess::PreLoadAuxiliaryMatrix(VecConfig &vec
     weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
 }
 
-__aicore__ inline void GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopIdx, VecConfig &vecConfig)
+__aicore__ inline bool GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopIdx, VecConfig &vecConfig)
 {
     // 更新weightAuxiliaryMatrix
     if (unlikely(vecConfig.nextUpdateInterVal == 0)) {
-        int64_t loop = gmmSwigluQuantV2->groupListLen - vecConfig.curGroupIdx;
-        while (loop--) {
+        bool foundNext = false;
+        int64_t loop = static_cast<int64_t>(gmmSwigluQuantV2->groupListLen) - 1 - vecConfig.curGroupIdx;
+        while (loop-- > 0) {
             if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-                int64_t curTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t curTemp = groupListPtr[vecConfig.curGroupIdx];
                 vecConfig.curGroupIdx++;
-                int64_t nextTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t nextTemp = groupListPtr[vecConfig.curGroupIdx];
                 if (nextTemp != curTemp) {
                     vecConfig.nextUpdateInterVal = nextTemp - curTemp;
+                    foundNext = true;
                     break;
                 }
             } else {
                 vecConfig.curGroupIdx++;
-                int64_t nextUpdateInterValTmp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t nextUpdateInterValTmp = groupListPtr[vecConfig.curGroupIdx];
                 if (nextUpdateInterValTmp != 0) {
                     vecConfig.nextUpdateInterVal = nextUpdateInterValTmp;
+                    foundNext = true;
                     break;
                 }
             }
         }
+        if (!foundNext) {
+            return false;
+        }
         PreLoadAuxiliaryMatrix(vecConfig);
     }
+    return true;
 }
 
 __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspaceSplitConfig,
@@ -399,16 +418,28 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspa
                 // 1.matmul中间结果搬入 + 高四位与低四位合并
                 customDataCopyIn(outLoopIdx, mmOutGM, vecConfig, workspaceSplitConfig);
 
+                uint32_t validRows = 0;
                 for (uint32_t innerLoopIdx = 0; innerLoopIdx < vecConfig.innerLoopNum; innerLoopIdx++) {
-                    // 2.如果涉及group切换，更新辅助矩阵
-                    UpdateAuxiliaryMatrix(innerLoopIdx, vecConfig);
+                    // 2. Update auxiliary matrix on group change; stop once past sum(groupList) for padded M.
+                    if (unlikely(!UpdateAuxiliaryMatrix(innerLoopIdx, vecConfig))) {
+                        break;
+                    }
                     // 3. 四步vector计算（辅助矩阵加回、perToken反量化、Swiglu、Quant）
                     VectorCompute(innerLoopIdx, vecConfig, workspaceSplitConfig);
+                    validRows++;
                 }
+                if (validRows == 0) {
+                    break;
+                }
+                bool reachedEnd = (validRows < vecConfig.innerLoopNum);
+                vecConfig.innerLoopNum = validRows;
                 int32_t eventIdVToMTE3 = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
                 SetFlag<HardEvent::V_MTE3>(eventIdVToMTE3);
                 WaitFlag<HardEvent::V_MTE3>(eventIdVToMTE3);
                 customDataCopyOut(vecConfig, workspaceSplitConfig);
+                if (reachedEnd) {
+                    break;
+                }
             }
             weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
             mmLocal = mmOutQueue.DeQue<half>();
