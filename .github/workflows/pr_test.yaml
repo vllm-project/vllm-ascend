@@ -20,7 +20,7 @@ name: E2E
 # followers, which must distinguish these skipped runs from actual CI.
 run-name: >-
   ${{ (github.event.action != 'labeled' ||
-      contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
+      contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","ready-all","skip_ci"]'), github.event.label.name))
       && github.event.pull_request.title
       || format('E2E (ignored label): {0}', github.event.label.name) }}
 
@@ -59,7 +59,7 @@ concurrency:
   # Only opening/reopening the PR or requesting CI may replace its current run.
   group: >-
     ${{ github.workflow }}-${{ (github.event.action != 'labeled' ||
-        contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
+        contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","ready-all","skip_ci"]'), github.event.label.name))
         && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 
@@ -77,7 +77,7 @@ jobs:
   check-revert-waiver:
     if: >-
       (github.event.action != 'labeled' ||
-       contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+       contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","ready-all","skip_ci"]'), github.event.label.name)) &&
       github.event.pull_request.state == 'open' &&
       (
         contains(github.event.pull_request.title, '[Revert]') ||
@@ -124,7 +124,7 @@ jobs:
     if: >-
       ${{ !cancelled() && github.event.pull_request.state == 'open' &&
           (github.event.action != 'labeled' ||
-           contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+           contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","ready-all","skip_ci"]'), github.event.label.name)) &&
           (needs.check-revert-waiver.result != 'success' ||
            needs.check-revert-waiver.outputs.verified_label_event == '') }}
     runs-on: linux-amd64-cpu-8-hk
@@ -646,10 +646,12 @@ jobs:
         (
           contains(github.event.pull_request.labels.*.name, 'main2main') ||
           contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
+          contains(github.event.pull_request.labels.*.name, 'ready-all') ||
           (
             !contains(github.event.pull_request.labels.*.name, 'main2main') &&
             !contains(github.event.pull_request.labels.*.name, 'ready-precise') &&
-            !contains(github.event.pull_request.labels.*.name, 'ready-a5')
+            !contains(github.event.pull_request.labels.*.name, 'ready-a5') &&
+            !contains(github.event.pull_request.labels.*.name, 'ready-all')
           )
         )
       }}
@@ -750,10 +752,11 @@ jobs:
         env:
           HAS_MAIN2MAIN: ${{ contains(github.event.pull_request.labels.*.name, 'main2main') }}
           HAS_READY_PRECISE: ${{ contains(github.event.pull_request.labels.*.name, 'ready-precise') }}
-          # No main2main / ready-precise / ready-a5. Other labels (module, ci-run)
-          # do not count. This path selects the recommendation for CPU UT and
-          # does not run E2E.
-          HAS_NO_RUN_LABEL: ${{ !contains(github.event.pull_request.labels.*.name, 'main2main') && !contains(github.event.pull_request.labels.*.name, 'ready-precise') && !contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
+          HAS_READY_ALL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-all') }}
+          # No main2main / ready-precise / ready-a5 / ready-all. Other labels
+          # (module, ci-run) do not count. This path selects the recommendation
+          # for CPU UT and does not run E2E.
+          HAS_NO_RUN_LABEL: ${{ !contains(github.event.pull_request.labels.*.name, 'main2main') && !contains(github.event.pull_request.labels.*.name, 'ready-precise') && !contains(github.event.pull_request.labels.*.name, 'ready-a5') && !contains(github.event.pull_request.labels.*.name, 'ready-all') }}
           # Reported by the paths-filter step in the pre-commit job; this job
           # does not run its own filter. src only decides what ci-gate allows.
           # ci_pipeline selects the full suite whether or not a label is set.
@@ -766,9 +769,10 @@ jobs:
           UT_RELEVANT: ${{ needs.pre-commit.outputs.ut_relevant }}
         run: |
           set -euo pipefail
-          if [ "${HAS_MAIN2MAIN}" = "true" ]; then
+          if [ "${HAS_MAIN2MAIN}" = "true" ] || [ "${HAS_READY_ALL}" = "true" ]; then
             # The main2main label requests the full suite on both the verified
-            # vLLM main commit and the release tag, so the coverage-based
+            # vLLM main commit and the release tag; ready-all requests the full
+            # suite on the primary ref. In both cases the coverage-based
             # recommendation cannot be used: select the whole suite instead.
             MODE="all"
           elif [ "${CI_PIPELINE_LOGIC}" = "true" ]; then
@@ -930,7 +934,8 @@ jobs:
         (
           contains(github.event.pull_request.labels.*.name, 'main2main') ||
           contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
-          contains(github.event.pull_request.labels.*.name, 'ready-a5')
+          contains(github.event.pull_request.labels.*.name, 'ready-a5') ||
+          contains(github.event.pull_request.labels.*.name, 'ready-all')
         )
       }}
     uses: ./.github/workflows/_ensure_csrc_cache.yaml
@@ -964,7 +969,8 @@ jobs:
         ) &&
         (
           contains(github.event.pull_request.labels.*.name, 'main2main') ||
-          contains(github.event.pull_request.labels.*.name, 'ready-precise')
+          contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
+          contains(github.event.pull_request.labels.*.name, 'ready-all')
         ) &&
         needs.select-tests.outputs.has_tests == 'true'
       }}
@@ -1117,7 +1123,7 @@ jobs:
     name: >-
       ${{ needs.pre-commit.result == 'skipped' &&
           needs.check-revert-waiver.outputs.verified_label_event == '' && 'ci-ignored' || 'ci-gate' }}
-    needs: [check-revert-waiver, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
+    needs: [check-revert-waiver, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5, run-selected-tests-a5-sn]
     # The only producer of the required `ci-gate` check. Review events
     # re-evaluate the gate by re-running this job inside the original
     # pull_request run (see pr_refresh_ci_gate.yaml), so the required check
@@ -1212,6 +1218,7 @@ jobs:
           HAS_MAIN2MAIN_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'main2main') }}
           HAS_READY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-precise') }}
           HAS_READY_A5_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
+          HAS_READY_ALL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-all') }}
           SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
           MATCHED_MODULES: ${{ needs.select-tests.outputs.matched_modules }}
           COVERAGE_CONFIG_ERRORS: ${{ needs.select-tests.outputs.coverage_config_errors }}
@@ -1283,7 +1290,7 @@ jobs:
           echo "select-tests: ${SELECT_TESTS_RESULT} (source: ${SELECTION_SOURCE:-unknown})"
           echo "has_tests: ${HAS_TESTS}"
           echo "has_tests_a5: ${HAS_TESTS_A5}"
-          echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL}"
+          echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL} ready-all=${HAS_READY_ALL_LABEL}"
           echo "has_tests_a5_sn: ${HAS_TESTS_A5_SN}"
           if [ "${SELECT_TESTS_RESULT}" = "success" ] && [ -n "${MATCHED_MODULES// /}" ]; then
             echo "matched_modules: ${MATCHED_MODULES}"
@@ -1350,8 +1357,7 @@ jobs:
                 add "Invalid or missing has_ut output: '${HAS_UT}'"
               fi
               if [ "${HAS_TESTS_A5_SN}" != "true" ] && [ "${HAS_TESTS_A5_SN}" != "false" ]; then
-                echo "::error::Invalid or missing has_tests_a5_sn output: '${HAS_TESTS_A5_SN}'"
-                exit 1
+                add "Invalid or missing has_tests_a5_sn output: '${HAS_TESTS_A5_SN}'"
               fi
               if [ "${HAS_TESTS_A5}" != "true" ] && [ "${HAS_TESTS_A5}" != "false" ]; then
                 add "Invalid or missing has_tests_a5 output: '${HAS_TESTS_A5}'"
@@ -1361,7 +1367,7 @@ jobs:
               # E2E is skipped on purpose. Do not exit here: the reasons above
               # still aggregate. Source and CI-pipeline changes still cannot
               # merge until a label actually runs E2E.
-              if [ "${HAS_MAIN2MAIN_LABEL}" != "true" ] && [ "${HAS_READY_LABEL}" != "true" ]; then
+              if [ "${HAS_MAIN2MAIN_LABEL}" != "true" ] && [ "${HAS_READY_LABEL}" != "true" ] && [ "${HAS_READY_ALL_LABEL}" != "true" ]; then
                 if [ "${SRC_FILTER}" = "true" ] || [ "${CI_PIPELINE_LOGIC_FILTER}" = "true" ]; then
                   add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Recommended tests and CPU UT already ran; E2E did not. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
                 else
@@ -1401,9 +1407,7 @@ jobs:
                   if [ "${TESTS_A5_SN_RESULT}" = "skipped" ] && [ "${HAS_READY_LABEL}" != "true" ] && [ "${HAS_READY_ALL_LABEL}" != "true" ]; then
                     echo "::notice::run-selected-tests-a5-sn was skipped (no ready-precise/ready-all label)"
                   elif [ "${TESTS_A5_SN_RESULT}" != "success" ]; then
-                    echo "::error::run-selected-tests-a5-sn did not succeed (result: ${TESTS_A5_SN_RESULT})."
-                    echo "::error::The A5 single-node ops test suite failed. Open the failed run-selected-tests-a5-sn job above for details."
-                    exit 1
+                    add "The A5 single-node ops test suite ended as '${TESTS_A5_SN_RESULT}', expected 'success' ('cancelled' means a job timed out or was cancelled). Open the failed run-selected-tests-a5-sn job above for details."
                   fi
                 fi
 
