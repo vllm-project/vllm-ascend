@@ -68,6 +68,10 @@ def _get_triton_device_properties() -> tuple[int, int] | None:
         return None
 
 
+def _is_npu_tensor_pair(input_: torch.Tensor, weight: torch.Tensor) -> bool:
+    return weight.device.type == "npu" and input_.device == weight.device
+
+
 def _pytorch_vocab_parallel_embedding(
     input_: torch.Tensor,
     weight: torch.Tensor,
@@ -178,8 +182,17 @@ def _ascend_fused_vocab_parallel_embedding(
     if weight.shape[0] == 0:
         return weight.new_zeros((*input_.shape, hidden_size))
 
-    device_props = _get_triton_device_properties() if HAS_TRITON else None
-    if device_props is None or weight.stride(1) != 1 or is_internal_npu_format(weight):
+    device_props = (
+        _get_triton_device_properties()
+        if (
+            HAS_TRITON
+            and _is_npu_tensor_pair(input_, weight)
+            and weight.stride(1) == 1
+            and not is_internal_npu_format(weight)
+        )
+        else None
+    )
+    if device_props is None:
         return _pytorch_vocab_parallel_embedding(
             input_,
             weight,
