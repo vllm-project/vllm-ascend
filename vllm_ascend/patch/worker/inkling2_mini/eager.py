@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from collections import defaultdict
 from contextvars import ContextVar
-from functools import wraps
+from functools import cached_property, wraps
 
 import torch
 import torch.nn.functional as F
@@ -161,14 +161,23 @@ class MetadataBuilder(AttentionMetadataBuilder):
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         common = common_attn_metadata
-        # Async verification can reject tokens counted in the CPU upper bound.
-        lengths = common.seq_lens if self.has_speculation else common.seq_lens_cpu_upper_bound
-        return SimpleNamespace(
+        return AttentionMetadata(
             starts=common.query_start_loc_cpu.tolist(),
-            lengths=lengths.tolist(),
+            upper_bound=common.seq_lens_cpu_upper_bound.tolist(),
+            exact_lengths=common.seq_lens if self.has_speculation else None,
             blocks=common.block_table_tensor,
             slots=common.slot_mapping,
         )
+
+
+class AttentionMetadata(SimpleNamespace):
+    @cached_property
+    def lengths(self):
+        # Paged verification masks by token position on the device. Only
+        # the torch fallback and draft need exact host lengths after rejection.
+        if self.exact_lengths is None:
+            return self.upper_bound
+        return self.exact_lengths.tolist()
 
 
 def conv_metadata_build(self, common_prefix_len, common_attn_metadata, fast_build=False):
@@ -215,10 +224,10 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic,
     block_size = kc.shape[1]
     write_kv(k, v, kc, vc, slots)
     window = self.sliding_window if self.is_local else 0
-    context = max(md.lengths, default=0)
+    context = max(md.upper_bound, default=0)
     if (q.shape[0] <= 16 and self.head_dim == 128
-            and 0 < (min(context, window) if window else context) <= 4096
-            and all(end - start <= 1 for start, end in zip(md.starts, md.starts[1:]))):
+            and 0 < (min(context, window) if window else context) <= 8192
+            and all(end - start <= 8 for start, end in zip(md.starts, md.starts[1:]))):
         paged_decode(q, rel, gate, sinks, kc, vc, positions, slots, conv.seq_idx,
                      md.blocks, context, window, self.scaling, output)
         return

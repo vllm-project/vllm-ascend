@@ -12,7 +12,7 @@ from vllm_ascend.patch.worker.inkling2_mini.paged import decode, write_kv
 D, PAGE, REL = 128, 16, 1024
 
 
-def reference(storage, k, v, q, relative, gate, sinks, slots, positions, blocks, window):
+def reference(storage, k, v, q, relative, gate, sinks, slots, positions, blocks, requests, window):
     expected = storage.clone()
     kc, vc = expected.transpose(1, 2).split(D, dim=-1)
     output = torch.zeros_like(gate, dtype=torch.float32)
@@ -24,7 +24,7 @@ def reference(storage, k, v, q, relative, gate, sinks, slots, positions, blocks,
         vc[page, off].copy_(v[row])
         start = max(0, pos - window + 1) if window else 0
         key_positions = torch.arange(start, pos+1)
-        pages = blocks[row, key_positions // PAGE].long()
+        pages = blocks[requests[row], key_positions // PAGE].long()
         offset = key_positions % PAGE
         raw_key = kc[pages, offset].float().repeat_interleave(q.shape[1] // k.shape[1],dim=1)
         raw_value = vc[pages, offset].float().repeat_interleave(q.shape[1] // k.shape[1],dim=1)
@@ -57,20 +57,21 @@ def fixture(rows, heads, kv_heads, max_context):
 
 def set_positions(f, positions):
     f["positions"] = torch.tensor(positions,dtype=torch.int64)
-    slots = [int(f["blocks"][row,pos//PAGE])*PAGE + pos%PAGE if pos>=0 else -1
+    slots = [int(f["blocks"][f["requests"][row],pos//PAGE])*PAGE + pos%PAGE if pos>=0 else -1
              for row,pos in enumerate(positions)]
     f["slots"] = torch.tensor(slots,dtype=torch.int64)
 
 
-def case(rows, heads, kv_heads, initial, alternate, context, window):
+def case(rows, heads, kv_heads, initial, alternate, context, window, queries_per_request):
     device = torch.device("npu", torch.npu.current_device())
     torch.manual_seed(20261209)
     cpu = fixture(rows, heads, kv_heads, context)
+    cpu["requests"] = torch.arange(rows, dtype=torch.int32) // queries_per_request
     set_positions(cpu,initial)
     npu = {k:v.to(device) for k,v in cpu.items()}
     kc,vc = npu["storage"].transpose(1,2).split(D,dim=-1)
     output = torch.empty((rows,heads*D),dtype=torch.bfloat16,device=device)
-    requests = torch.arange(rows,dtype=torch.int32,device=device)
+    requests = npu["requests"]
 
     def run():
         write_kv(npu["k"],npu["v"],kc,vc,npu["slots"])
@@ -106,19 +107,21 @@ def case(rows, heads, kv_heads, initial, alternate, context, window):
 
 
 @pytest.mark.parametrize(
-    ("rows", "heads", "kv_heads", "initial", "alternate", "context", "window"),
+    ("rows", "heads", "kv_heads", "initial", "alternate", "context", "window", "queries_per_request"),
     [
-        (1, 3, 1, [31], [64], 256, 0),
-        (2, 3, 1, [1026, 517], [1111, -1], 1152, 0),
+        (1, 3, 1, [31], [64], 256, 0, 1),
+        (2, 3, 1, [1026, 517], [1111, -1], 1152, 0, 1),
         (8, 3, 1, [93, 511, 585, 1095, 233, 777, 43, 101],
-         [90, 520, 607, 1100, -1, 800, 73, 112], 1152, 1024),
-        (1, 24, 8, [4094], [4021], 4096, 0),
+         [90, 520, 607, 1100, -1, 800, 73, 112], 1152, 1024, 1),
+        (1, 24, 8, [4094], [4021], 4096, 0, 1),
+        (8, 24, 8, list(range(4090, 4098)), list(range(4095, 4102)) + [-1], 8192, 0, 8),
+        (8, 24, 8, list(range(8180, 8188)), list(range(8184, 8192)), 8192, 1024, 8),
     ],
 )
-def test_inkling2_paged_kv_replay(rows, heads, kv_heads, initial, alternate, context, window):
+def test_inkling2_paged_kv_replay(rows, heads, kv_heads, initial, alternate, context, window, queries_per_request):
     from vllm_ascend.device.device_config import get_device_config
     from vllm_ascend.device.hardware import AscendDeviceType
 
     if get_device_config()._device_type != AscendDeviceType.A5:
         pytest.skip("Inkling 2 Mini is validated on Ascend A5.")
-    case(rows, heads, kv_heads, initial, alternate, context, window)
+    case(rows, heads, kv_heads, initial, alternate, context, window, queries_per_request)

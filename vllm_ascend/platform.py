@@ -859,8 +859,13 @@ class NPUPlatform(Platform):
 
             if get_device_config()._device_type != AscendDeviceType.A5:
                 raise ValueError("Inkling 2 Mini requires Ascend A5.")
-            if vllm_config.speculative_config is not None:
-                raise ValueError("Inkling 2 Mini speculative decoding is not supported on Ascend.")
+            spec = vllm_config.speculative_config
+            if spec is not None:
+                if spec.method != "dspark" or spec.num_speculative_tokens != 7:
+                    raise ValueError("Inkling 2 Mini uses the bundled seven-token DSpark draft.")
+                if vllm_config.parallel_config.tensor_parallel_size != 1:
+                    raise ValueError("Inkling 2 Mini DSpark on Ascend requires tensor parallel size 1.")
+                spec.enforce_eager = True
 
         _normalize_sleep_backend(vllm_config.model_config)
 

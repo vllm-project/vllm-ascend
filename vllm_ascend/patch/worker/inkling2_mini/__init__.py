@@ -4,7 +4,7 @@ from functools import cache
 
 
 @cache
-def install():
+def _install():
     from vllm.models.inkling2.nvidia import loop
 
     from . import eager, graph, grouped, sconv
@@ -13,3 +13,16 @@ def install():
     grouped.install()
     graph.install()
     sconv.install()
+
+
+@cache
+def _install_draft():
+    from . import draft
+
+    draft.install()
+
+
+def install(*, with_dspark=False):
+    _install()
+    if with_dspark:
+        _install_draft()

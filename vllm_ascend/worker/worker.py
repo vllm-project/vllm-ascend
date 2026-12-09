@@ -1054,7 +1054,7 @@ class NPUWorker(GPUWorker):
         if self.vllm_config.model_config.hf_config.model_type == "inkling2_loop":
             from vllm_ascend.patch.worker.inkling2_mini import install
 
-            install()
+            install(with_dspark=self.vllm_config.speculative_config is not None)
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."

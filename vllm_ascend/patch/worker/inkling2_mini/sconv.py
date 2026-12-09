@@ -61,7 +61,7 @@ def install():
 
     def short_conv(x, weight, cache, pos, blocks, seq, slots, starts, offset, width,
                    addend=None, residual=None, out=None, dynamic=None):
-        if (x.ndim != 2 or x.shape[0] > 8 or x.stride(1) != 1 or cache.stride(-1) != 1
+        if (x.ndim != 2 or x.shape[0] > 16 or x.stride(1) != 1 or cache.stride(-1) != 1
                 or (dynamic is not None and dynamic.stride(-1) != 1)
                 or any(t is not None and not t.is_contiguous() for t in (addend, residual, out))):
             return reference(x, weight, cache, pos, blocks, seq, slots, starts, offset,
