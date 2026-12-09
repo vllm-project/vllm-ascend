@@ -290,7 +290,7 @@ def _pd_kv_pool(backend: str) -> dict[str, Any]:
 
 
 def _pd_config_mapping(backend: str = "memcache") -> dict[str, Any]:
-    """Two-node PD deployment: node 0 prefill (DP4 x CP4), node 1 decode (DP16).
+    """Two-node PD deployment: node 0 prefill (DP2 x TP2 x CP4), node 1 decode (DP8 x TP2).
 
     The memcache and mooncake variants share every flag and only differ in the
     pool block, the AscendStore backend name, the lookup RPC port and the
@@ -323,10 +323,10 @@ def _pd_config_mapping(backend: str = "memcache") -> dict[str, Any]:
                 "node_index": 0,
                 "port_start": 17100,
                 "dp_rpc_port": 19321,
-                "dp_size": 4,
-                "dp_size_local": 4,
+                "dp_size": 2,
+                "dp_size_local": 2,
                 "dp_rank_start": 0,
-                "tp_size": 1,
+                "tp_size": 2,
                 "cp_size": 4,
                 "dp_address": "${NODE_0_IP}",
             },
@@ -334,10 +334,10 @@ def _pd_config_mapping(backend: str = "memcache") -> dict[str, Any]:
                 "node_index": 1,
                 "port_start": 17100,
                 "dp_rpc_port": 19321,
-                "dp_size": 16,
-                "dp_size_local": 16,
+                "dp_size": 8,
+                "dp_size_local": 8,
                 "dp_rank_start": 0,
-                "tp_size": 1,
+                "tp_size": 2,
                 "cp_size": 1,
                 "dp_address": "${NODE_1_IP}",
             },
