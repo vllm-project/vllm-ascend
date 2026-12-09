@@ -613,8 +613,11 @@ class DeepseekV41SharedAttentionState:
         self.flashmla_prefill_segments: tuple[dict[tuple, tuple[torch.Tensor, torch.Tensor]], ...] = ({}, {})
         self.flashmla_decode_long_slots: dict[tuple, torch.Tensor] = {}
 
-    def reset(self):
+    def begin_flashmla_forward(self) -> None:
+        # Keep retained scratch scoped to one forward without tracing object().
         self.flashmla_prefill_epoch = object()
+
+    def reset(self):
         self.flashmla_prefill_last_group = None
         for segments in self.flashmla_prefill_segments:
             segments.clear()
@@ -2454,6 +2457,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         engram_query_start_loc=None,
         engram_valid_token_count=None,
     ):
+        if self.use_flashmla:
+            self.model.shared_attention_state.begin_flashmla_forward()
         if engram_query_start_loc is not None:
             with self.model.captured_engram_inputs(
                 input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count

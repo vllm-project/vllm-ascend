@@ -2713,14 +2713,19 @@ def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
         assert runner.input_buffers.seq_lens_cpu[i] == before[index] + output.num_scheduled_tokens[req_id]
 
 
-@pytest.mark.parametrize("colocated", [True, False])
-def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(colocated):
+@pytest.mark.parametrize(
+    "connector,role,colocated",
+    [(None, None, True), ("AscendStoreConnector", "kv_both", True), ("MooncakeHybridConnector", "kv_consumer", False)],
+)
+def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(connector, role, colocated):
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_config.model_type = "deepseek_v41"
     runner.speculative_config = SimpleNamespace(method="dspark")
     runner.vllm_config.attention_config = AttentionConfig(backend="FLASHMLA_MEGA_ATTN_DSV41")
     runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True)
-    runner.vllm_config.kv_transfer_config = None if colocated else SimpleNamespace()
+    runner.vllm_config.kv_transfer_config = (
+        None if connector is None else SimpleNamespace(kv_connector=connector, kv_role=role)
+    )
     before = runner.req_states.num_computed_tokens_cpu.clone()
 
     runner._update_seq_lens_cpu(output, batch)

@@ -1545,6 +1545,10 @@ class NPUModelRunner(GPUModelRunner):
 
         if is_deepseek_v41(self.model_config.hf_config):
             spec = self.speculative_config
+            transfer = self.vllm_config.kv_transfer_config
+            colocated = transfer is None or (
+                getattr(transfer, "kv_connector", None) == "AscendStoreConnector" and transfer.kv_role == "kv_both"
+            )
             # Mixed colocated batches build FlashMLA Prefill gather ranges
             # on the host, including decode rows after draft rejection.
             return not (
@@ -1553,7 +1557,7 @@ class NPUModelRunner(GPUModelRunner):
                 and spec is not None
                 and spec.method == "dspark"
                 and self.vllm_config.scheduler_config.async_scheduling
-                and self.vllm_config.kv_transfer_config is None
+                and colocated
             )
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)

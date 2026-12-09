@@ -19,6 +19,32 @@ from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
 
 
+@pytest.mark.parametrize("use_flashmla", [False, True])
+def test_flashmla_epoch_is_created_before_the_compiled_backbone(use_flashmla):
+    class Backbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared_attention_state = model.DeepseekV41SharedAttentionState(None, None)
+
+        @torch.compile(fullgraph=True, backend="eager")
+        def forward(self, input_ids, *args, **kwargs):
+            self.shared_attention_state.reset()
+            return input_ids + 1
+
+    backbone = Backbone()
+    wrapper = model.AscendDeepseekV41LLMForCausalLM
+    target = wrapper.__new__(wrapper)
+    torch.nn.Module.__init__(target)
+    target.model = backbone
+    target.use_flashmla = use_flashmla
+    previous = backbone.shared_attention_state.flashmla_prefill_epoch
+    for _ in range(2):
+        torch.testing.assert_close(target(torch.tensor([1]), None), torch.tensor([2]))
+        epoch = backbone.shared_attention_state.flashmla_prefill_epoch
+        assert (epoch is not previous) is use_flashmla
+        previous = epoch
+
+
 def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
     quantize = object()
     weight, scale = object(), object()
@@ -543,6 +569,7 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
         call()
         assert [is_long for is_long, _ in gathers] == [False, True, False, True]
         gathers.clear()
+        state.begin_flashmla_forward()
         state.reset()
         call()
         assert launches == source_launches
@@ -559,6 +586,7 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
     assert descriptors() == [swa_gather] and len(launches) == 1
     assert gathers[0][1] is swa_segments
     gathers.clear()
+    state.begin_flashmla_forward()
     state.reset()
     call()
     assert descriptors() == [swa_gather, long_gather] and len(launches) == 1
