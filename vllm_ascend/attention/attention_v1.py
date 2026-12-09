@@ -1074,7 +1074,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # short extends (query_len <= decode_threshold) and speculative
             # verification blocks as decodes too, and those multi-token
             # queries still need the causal mask (issue #16889, cf. #17948).
-            decode_skips_mask = num_decode_tokens == num_decodes
+            # Gate per request: num_decode_tokens is the total over the decode
+            # prefix, so "total == request count" would also hold for a
+            # [2, 0] prefix (zero-length queries are tolerated upstream) and
+            # would wrongly drop the mask for the two-token request.
+            decode_q_lens = [
+                int(actual_seq_qlen[i]) - (int(actual_seq_qlen[i - 1]) if i else 0) for i in range(num_decodes)
+            ]
+            decode_skips_mask = all(q_len == 1 for q_len in decode_q_lens)
             decode_out, _ = DeviceOperator.npu_fused_infer_attention_score(
                 query=query[:num_decode_tokens],
                 key=key,
