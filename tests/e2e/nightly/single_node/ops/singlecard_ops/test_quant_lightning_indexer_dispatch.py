@@ -97,7 +97,14 @@ def _check_native_dispatch(fake):
 @pytest.mark.parametrize("mode", ["meta", "fake"])
 def test_qli_v2_native_dispatch(mode):
     result = subprocess.run(
-        [sys.executable, __file__, mode],
+        [
+            sys.executable,
+            "-c",
+            # Keep the sibling Triton fixtures off the import path.
+            "import runpy,sys; sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(Path(__file__).resolve()),
+            mode,
+        ],
         capture_output=True,
         text=True,
         timeout=120,

@@ -20,8 +20,6 @@ def _check_native_dispatch(fake):
     import torch_npu  # noqa: F401
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
-    from vllm_ascend.device.device_config import is_950
-
     # Load the actual library's static registrations without importing the
     # plugin's unrelated Python platform initialization path.
     package = importlib.util.find_spec("vllm_ascend")
@@ -34,28 +32,15 @@ def _check_native_dispatch(fake):
     assert len(libraries) == 1, libraries
     torch.ops.load_library(str(libraries[0]))
 
-    ops = torch.ops._C_ascend
-    for name, count in (
-        ("npu_quant_lightning_indexer_v2", 27),
-        ("npu_quant_lightning_indexer_v2_metadata", 23),
-        ("npu_quant_lightning_indexer_v3", 31),
-        ("npu_quant_sparse_lightning_indexer_metadata", 18),
-        ("npu_quant_lightning_indexer_local_candidates", 11),
-    ):
-        assert len(getattr(ops, name).default._schema.arguments) == count
+    op = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata
+    assert len(op.default._schema.arguments) == 18
 
     device = "cpu" if fake else "meta"
     with FakeTensorMode() if fake else nullcontext():
-        query = torch.empty(3, 32, 128, device=device, dtype=torch.float8_e4m3fn)
-        key = torch.empty(8, 128, 1, 128, device=device, dtype=query.dtype)
-        weights = torch.empty(3, 32, device=device, dtype=torch.float32)
-        key_scale = torch.empty(8, 128, 1, device=device, dtype=torch.float32)
         starts = torch.empty(2, device=device, dtype=torch.int32)
         lengths = torch.empty(1, device=device, dtype=torch.int32)
-        block_table = torch.empty(1, 8, device=device, dtype=torch.int32)
-        args = (query, key, weights, weights, key_scale, 512, 1)
         candidate_lengths = torch.empty(3, 1, device=device, dtype=torch.int32)
-        sparse_metadata = ops.npu_quant_sparse_lightning_indexer_metadata(
+        sparse_metadata = op(
             32,
             1,
             128,
@@ -76,52 +61,7 @@ def _check_native_dispatch(fake):
             (torch.empty(3, 2, device=device, dtype=torch.int32)[:, :1], "contiguous"),
         ):
             with pytest.raises(RuntimeError, match=message):
-                ops.npu_quant_sparse_lightning_indexer_metadata(32, 1, 128, 512, 2, candidate_block_length=invalid)
-        for dcp in (False, True):
-            dcp_args = (
-                dict(
-                    enable_dcp=True,
-                    cp_world=8,
-                    cp_rank=7,
-                    cp_kv_cache_interleave_size=128,
-                    causal_seqlens_kv_global=lengths,
-                )
-                if dcp
-                else {}
-            )
-            metadata = ops.npu_quant_lightning_indexer_v2_metadata(
-                32,
-                1,
-                128,
-                512,
-                1,
-                cu_seqlens_q=starts,
-                seqused_k=lengths,
-                batch_size=1,
-                **dcp_args,
-            )
-            assert metadata.shape == (1024,) and metadata.dtype == torch.int32
-            assert metadata.device.type == device
-            for return_value in (0, 1, 2):
-                kwargs = dict(
-                    cu_seqlens_q=starts,
-                    seqused_k=lengths,
-                    block_table=block_table,
-                    metadata=metadata,
-                    return_value=return_value,
-                    **dcp_args,
-                )
-                for name in ("npu_quant_lightning_indexer_v2", "npu_quant_lightning_indexer_v3"):
-                    outputs = getattr(ops, name)(*args, **kwargs)
-                    indices, scores = outputs[:2]
-                    assert indices.shape == (3, 1, 512) and indices.dtype == torch.int32
-                    assert scores.shape == ((3, 1, 512) if return_value else (0,))
-                    assert scores.dtype == (torch.float32 if return_value == 2 and not is_950() else torch.bfloat16)
-                    assert all(output.device.type == device for output in outputs)
-                    if fake:
-                        assert all(isinstance(output, FakeTensor) for output in outputs)
-                    if name.endswith("v3"):
-                        assert outputs[2].shape == (0,) and outputs[2].dtype == torch.int32
+                op(32, 1, 128, 512, 2, candidate_block_length=invalid)
 
 
 @pytest.mark.parametrize("mode", ["meta", "fake"])
