@@ -39,8 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
-from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill, zmq_ctx
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -490,11 +489,11 @@ class MooncakeBaseConnectorScheduler:
         return specs
 
     def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
-        """Return prompt blocks while retaining evicted-block padding.
+        """Return transfer blocks clipped to the specified token endpoint.
 
-        Attention groups are clipped by their block size. Circular groups keep
-        their single state page. Mamba groups are not prompt-block aligned, so
-        only their speculative tail blocks are removed.
+        SWA groups retain only their window suffix, including null slots and an
+        unaligned boundary page. Circular groups keep their single state page.
+        Mamba groups only remove speculative tail blocks.
         """
         if not block_ids:
             return block_ids
@@ -521,7 +520,15 @@ class MooncakeBaseConnectorScheduler:
             else:
                 cp_size = max(1, self.dcp_size) if any(spec.dcp_sharded for spec in group_specs) else 1
                 num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
-                transfer_block_ids.append(blocks[:num_prompt_blocks])
+                end = min(len(blocks), num_prompt_blocks)
+                start = 0
+                if all(isinstance(spec, SlidingWindowSpec) for spec in group_specs):
+                    # Cover every layer's window and replay history in a uniform
+                    # group, plus one CP cycle for an unaligned boundary page.
+                    window = max(spec.sliding_window + spec.extra_retained_tokens for spec in group_specs)
+                    keep = cdiv(window, block_size * cp_size) + 1
+                    start = max(0, end - keep)
+                transfer_block_ids.append(blocks[start:end])
         return tuple(transfer_block_ids)
 
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
@@ -530,43 +537,16 @@ class MooncakeBaseConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """Drop the last P-side prompt token for stateful model transfer."""
-        params = request.kv_transfer_params
-        if (
-            params is None
-            or not self.need_truncate
-            or params.get("_p_side_truncated")
-            or request.num_prompt_tokens <= 1
-        ):
-            return
-
-        if request.prompt_token_ids is not None:
-            request.prompt_token_ids.pop()
-        elif request.prompt_embeds is not None:
-            request.prompt_embeds = request.prompt_embeds[:-1]
-        else:
-            return
-
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
-        request.max_tokens = 1
-        hash_block_size = self.kv_cache_config.hash_block_size
-        assert hash_block_size is not None
-        lookahead = self.vllm_config.num_hash_lookahead_tokens
-        truncate_hashes = getattr(request, "truncate_block_hashes", None)
-        if callable(truncate_hashes):
-            truncate_hashes(hash_block_size, lookahead)
-        else:
-            truncate_block_hashes_fallback(request, hash_block_size, lookahead)
-        params["_p_side_truncated"] = True
-
     def on_new_request(self, request: "Request") -> None:
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
-            self._truncate_request_for_prefill(request)
+            truncate_request_for_prefill(
+                request,
+                hash_block_size=self.kv_cache_config.hash_block_size,
+                lookahead=self.vllm_config.num_hash_lookahead_tokens,
+            )
 
     def shutdown(self) -> None:
         """Release scheduler-side resources when the engine shuts down."""

@@ -131,12 +131,30 @@ jobs:
               '- Write the commit message by fulfilling the PR description to help reviewer and future developers understand.\n\n' +
               'If CI fails, you can run linting and testing checks locally according [Contributing](https://docs.vllm.ai/projects/ascend/zh-cn/latest/developer_guide/contribution/index.html) and [Testing](https://docs.vllm.ai/projects/ascend/zh-cn/latest/developer_guide/contribution/testing.html).\n\n' +
               '## :robot: How to trigger CI\n\n' +
-              '> CI runs automatically when the PR is opened or reopened. **Pushing a new commit no longer re-runs the E2E CI** (to save NPU runner resources), so use the comment commands below when needed. They are available to the PR author and users with triage permission or above:\n\n' +
+              '> CI runs automatically when the PR is opened or reopened. **Pushing a new commit no longer re-runs the E2E CI** (to save NPU runner resources), so use the comment commands below when needed.\n\n' +
+              '**Available to the PR author and users with triage permission or above:**\n\n' +
               '- `/run` — run the full PR CI gate on the latest commit.\n' +
               '- `/rerun` — re-run the failed CI jobs (e.g. after a flaky failure).\n' +
               '- `/e2e` — run selected E2E tests instead of the full gate.\n' +
-              '- `/nightly` / `/presmoke` / `/weekly` — run the corresponding large-scale tests (triage permission or above; blocked during the nightly maintenance window).\n' +
-              '- `/cancel` — cancel a running CI on this PR.\n\n' +
+              '- `/cancel` — cancel a running CI on this PR.\n' +
+              '- `/cherry-pick` — backport this PR onto a release branch (creates a new PR).\n\n' +
+              '**Triage permission or above only:**\n\n' +
+              '- `/nightly` / `/presmoke` / `/weekly` — run the corresponding large-scale tests (blocked during the nightly maintenance window).\n' +
+              '- `/download` — download the models and datasets added by this PR into the CI caches (required before NPU tests can use a new model).\n\n' +
+              '**Write permission or above (maintainers) only:**\n\n' +
+              '- `/ignore-owner` / `/ignore-owner-clear` — waive files from the CODEOWNERS approval gate / revoke the waiver.\n\n' +
+              '**PR labels that control the test scope** (added by users with triage permission or above; adding one starts CI on the latest commit):\n\n' +
+              '- `ready-precise` — run the precision-testing recommended subset on NPU runners.\n' +
+              '- `main2main` — run the full suite against both the verified vLLM main commit and the matched release tag.\n' +
+              '- `ready-a5` — additionally run the curated A5 tests (opt-in while A5 capacity is limited).\n' +
+              '- none of these — only `pre-commit` and `cpu-ut` run.\n' +
+              '- `skip_ci` — on [Revert] PRs, waive the repository CI checks; the label must be applied by a user with write permission or above.\n\n' +
+              '**Other action labels:**\n\n' +
+              '- `model-dataset-download` — download the models and datasets this PR adds into the CI caches.\n' +
+              '- `ai-review` — start an AI code review (allowlisted operators).\n' +
+              '- `image-build` / `nightly-image-build` — build-only image verification for this PR.\n\n' +
+              'PRs are also auto-labeled by changed paths (`documentation`, `recipe`, `ci/build`, `module:*`) — informational only.\n\n' +
+              'See the [Slash Commands](https://docs.vllm.ai/projects/ascend/en/latest/community/slash-commands.html) guide for the full command reference.\n\n' +
               '> [!NOTE]\n' +
               '> Until the CI gate has run on a commit, the required `ci-gate` check stays pending and the PR cannot merge — remember to comment `/run` after pushing.\n';
 

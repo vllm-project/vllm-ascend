@@ -513,8 +513,6 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        # Legacy MLAPO has no DCP cache writer; K3.1 PROLOG_V3 uses local owned slots.
-        self.enable_mlapo = False
         self._sharded_indexer = enable_sfa_dcp_sharded_indexer(self.vllm_config)
         # Shared Top-K buffers carry the same coordinates on every layer.
         self._local_topk = use_local_topk_output(

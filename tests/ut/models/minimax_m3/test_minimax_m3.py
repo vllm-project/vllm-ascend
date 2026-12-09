@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 from transformers import PretrainedConfig
-from vllm.config import CompilationMode
+from vllm.config import CompilationConfig, CompilationMode
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.minimax_m3 import (
@@ -25,8 +25,37 @@ from vllm_ascend.models.minimax_m3.minimax_m3 import (
     MiniMaxM3DecoderLayer,
     MiniMaxM3MLP,
     MiniMaxM3Model,
+    MiniMaxM3SparseAttention,
     MiniMaxM3SwiGLUOAI,
 )
+
+
+def test_c8_key_scales_follow_physical_page_stride():
+    raw = torch.zeros(3, 20)
+    cache = raw.as_strided((3, 2, 4, 1), (20, 4, 1, 1), storage_offset=8)
+    slots = torch.tensor([0, -1, 5, 11])
+    scales = torch.arange(1, 9, dtype=torch.float32)
+    key = torch.zeros(4, 2, 2)
+    layer = SimpleNamespace(head_dim=2, num_kv_heads=2, int8_v_scale=torch.ones(2, 2))
+
+    def scatter(destination, indices, updates):
+        rows = indices.flatten()
+        valid = rows >= 0
+        destination[rows[valid]] = updates[valid]
+
+    with (
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.torch_npu.npu_dynamic_quant",
+            return_value=(key.to(torch.int8), scales),
+            create=True,
+        ),
+        patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", side_effect=scatter, create=True),
+    ):
+        MiniMaxM3SparseAttention._quantize_kv_int8(layer, key, key, cache, slots)
+
+    expected = torch.zeros_like(raw)
+    expected[[0, 0, 1, 1, 2, 2], [8, 12, 9, 13, 11, 15]] = scales[[0, 1, 4, 5, 6, 7]]
+    torch.testing.assert_close(raw, expected)
 
 
 class _FakeQKVProj(nn.Module):
@@ -130,6 +159,37 @@ def _make_decoder_layer(*, use_sequence_parallel: bool, is_moe: bool = True) -> 
 
 
 class TestMiniMaxM3Modeling(unittest.TestCase):
+    def test_dspark_last_stage_loads_target_embedding(self):
+        pp = SimpleNamespace(world_size=4, is_first_rank=False, is_last_rank=True)
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=PretrainedConfig(
+                    vocab_size=4, hidden_size=2, num_hidden_layers=4, rms_norm_eps=1e-6, num_local_experts=0
+                )
+            ),
+            cache_config=None,
+            compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+            quant_config=None,
+            speculative_config=SimpleNamespace(
+                method="dspark",
+                uses_target_hidden_states=True,
+                draft_model_config=SimpleNamespace(may_use_target_embed=True),
+            ),
+        )
+        module = "vllm_ascend.models.minimax_m3.minimax_m3"
+        with (
+            patch(f"{module}.get_pp_group", return_value=pp),
+            patch("vllm.distributed.parallel_state.get_pp_group", return_value=pp),
+            patch(f"{module}.make_layers", return_value=(3, 4, nn.ModuleList())),
+            patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
+            patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
+            patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
+        ):
+            model = MiniMaxM3Model(vllm_config=config)
+            weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+            assert model.load_weights([("embed_tokens.weight", weight)]) == {"embed_tokens.weight"}
+            torch.testing.assert_close(model.embed_tokens.weight, weight)
+
     def test_mmrs_token_limits(self):
         self.assertEqual(_MMRS_MIN_TOKENS, 256)
         self.assertEqual(_MMRS_MAX_TOKENS, 16384)

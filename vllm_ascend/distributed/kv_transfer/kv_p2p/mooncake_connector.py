@@ -13,7 +13,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import msgspec
@@ -145,6 +145,8 @@ class ReqMeta:
     remote_block_size: int
     local_full_block_ids: BlockIds = tuple()
     do_virtual: bool = False
+    remote_group_page_tokens: list[int] | None = None
+    remote_group_first_pages: list[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -1626,6 +1628,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_block_size=kv_transfer_params.get("remote_block_size", 0),
             local_full_block_ids=local_full_block_ids or tuple(),
             do_virtual=kv_transfer_params.get("do_virtual", False),
+            remote_group_page_tokens=kv_transfer_params.get("remote_group_page_tokens"),
+            remote_group_first_pages=kv_transfer_params.get("remote_group_first_pages"),
         )
 
 
@@ -2088,8 +2092,12 @@ class MooncakeConnectorScheduler:
             return False, None
 
         num_prompt_blocks = math.ceil(len(request.prompt_token_ids) / self.block_size)
-        computed_block_ids = self._get_transfer_block_ids(block_ids, len(request.prompt_token_ids))
-        computed_block_ids = self._get_swa_transfer_block_ids(computed_block_ids)
+        prompt_block_ids = self._get_transfer_block_ids(block_ids, len(request.prompt_token_ids))
+        computed_block_ids = self._get_swa_transfer_block_ids(prompt_block_ids)
+        group_first_pages = [
+            len(prompt_blocks) - len(sent_blocks) if info.blocks_per_window and not info.is_state_group else 0
+            for prompt_blocks, sent_blocks, info in zip(prompt_block_ids, computed_block_ids, self.group_transfer_info)
+        ]
         computed_block_lens = [len(block_id_list) for block_id_list in computed_block_ids]
         delay_free_blocks = sum(computed_block_lens) > 0
         if delay_free_blocks:
@@ -2111,6 +2119,8 @@ class MooncakeConnectorScheduler:
             remote_multi_nodes_meta_mapping=self.multi_nodes_meta_mapping,
             num_prompt_blocks=num_prompt_blocks,
             remote_block_size=self.block_size,
+            remote_group_page_tokens=[info.tokens_per_block for info in self.group_transfer_info],
+            remote_group_first_pages=group_first_pages,
         )
 
     def _port_offset_from_handshake_metadata(
@@ -2308,6 +2318,8 @@ class MooncakeConnectorWorker:
                 return {str(k): to_msgpackable(v) for k, v in value.items()}
             if isinstance(value, (list, tuple)):
                 return [to_msgpackable(item) for item in value]
+            if is_dataclass(value) and not isinstance(value, type):
+                return {field.name: to_msgpackable(getattr(value, field.name)) for field in fields(value)}
             try:
                 builtins_value = msgspec.to_builtins(value)
                 if builtins_value is value:
@@ -2930,9 +2942,14 @@ class MooncakeConnectorWorker:
         compress_ratio = 1
         kv_cache_spec = group_spec.get("kv_cache_spec")
         if isinstance(kv_cache_spec, dict):
-            for spec in kv_cache_spec.values():
-                if isinstance(spec, dict) and isinstance(spec.get("compress_ratio"), int):
-                    compress_ratio = max(1, spec["compress_ratio"])
+            specs = [kv_cache_spec, *(spec for spec in kv_cache_spec.values() if isinstance(spec, dict))]
+            for spec in specs:
+                # Legacy compress_ratio expands a physical page's token
+                # coverage. Native tokens_per_state instead reduces rows
+                # within block_size, which already counts original tokens.
+                ratio = spec.get("compress_ratio")
+                if isinstance(ratio, int):
+                    compress_ratio = max(1, ratio)
                     break
         return compress_ratio
 
@@ -2958,7 +2975,7 @@ class MooncakeConnectorWorker:
     ) -> tuple[list[int], list[int]]:
         """Map sequence token offsets to physical pages when the group has DCP=1."""
         group_id = self._get_kv_cache_group_id(group_idx, group_spec)
-        if group_spec["kv_cache_spec_type"] == "MambaSpec":
+        if group_spec["kv_cache_spec_type"] in ("MambaSpec", "CircularBufferSpec"):
             return list(meta.local_block_ids[group_id]), list(meta.remote_block_ids[group_id])
         local_ids = meta.local_block_ids[group_id]
         if not local_ids or meta.num_external_tokens <= 0:
@@ -2970,7 +2987,11 @@ class MooncakeConnectorWorker:
             raise ValueError("KV cache page size must be divisible by its physical block scale.")
         kernel_size = local_page_tokens // local_scale
         remote_page_tokens = (meta.remote_block_size or self.block_size) * compress_ratio
-        if remote_page_tokens % kernel_size:
+        # Group pages can be smaller than the global cache block size.
+        remote_group_page_tokens = getattr(meta, "remote_group_page_tokens", None)
+        if remote_group_page_tokens is not None:
+            remote_page_tokens = remote_group_page_tokens[group_id]
+        if remote_page_tokens <= 0 or remote_page_tokens % kernel_size:
             raise ValueError("KV cache P/D pages must use the same kernel block granularity.")
         remote_scale = remote_page_tokens // kernel_size
         if not getattr(meta, "local_full_block_ids", ()):
@@ -2986,6 +3007,21 @@ class MooncakeConnectorWorker:
             raise ValueError("KV cache local block suffix exceeds the full block table.")
         end_token = meta.num_computed_tokens + meta.num_external_tokens
         remote_ids = meta.remote_block_ids[group_id]
+        remote_first_page = 0
+        cache_spec = group_spec.get("kv_cache_spec", {})
+        specs = (cache_spec, *cache_spec.values()) if isinstance(cache_spec, dict) else ()
+        remote_group_first_pages = getattr(meta, "remote_group_first_pages", None)
+        if remote_group_first_pages is not None:
+            remote_first_page = remote_group_first_pages[group_id]
+        elif any(
+            isinstance(spec, dict) and isinstance(spec.get("sliding_window"), int) and spec["sliding_window"] > 0
+            for spec in specs
+        ):
+            # The sender exports only the non-null SWA window tail. Its
+            # first entry therefore need not be prompt page zero. Keep the
+            # absolute positions used by the receiver's full block table.
+            remote_prompt_tokens = meta.num_prompt_blocks * (meta.remote_block_size or self.block_size)
+            remote_first_page = max(0, cdiv(remote_prompt_tokens, remote_page_tokens) - len(remote_ids))
         local_kernel_ids, remote_kernel_ids = [], []
         for offset, block_id in enumerate(local_ids):
             page_start = (first_block + offset) * local_page_tokens
@@ -2996,7 +3032,8 @@ class MooncakeConnectorWorker:
                 if token_start >= end_token:
                     break
                 remote_page, remote_offset = divmod(token_start, remote_page_tokens)
-                if remote_page >= len(remote_ids):
+                remote_page -= remote_first_page
+                if remote_page < 0 or remote_page >= len(remote_ids):
                     raise ValueError("Insufficient remote KV blocks for PD transfer.")
                 local_kernel_ids.append(block_id * local_scale + kernel_offset)
                 remote_kernel_ids.append(remote_ids[remote_page] * remote_scale + remote_offset // kernel_size)

@@ -318,7 +318,7 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 
 
 class MooncakeBackend(Backend):
-    layerwise_data_plane = "block_key"
+    layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
 
     @classmethod
@@ -419,17 +419,14 @@ class MooncakeBackend(Backend):
         self.config = MooncakeStoreConfig.load_from_env()
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
-        _inject_store_qos(extra_config)
-        _validate_store_qos()
-        self.device_id = torch.npu.current_device()
-
         self.store: Any | None = None
+        # Only device regions registered directly with this store. GlobalTE
+        # releases and restores its own registrations in the worker hooks.
+        self._device_regions: dict[int, int] = {}
+        self._released_regions: set[int] = set()
         self.local_seg: str | None = None
-        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
-        # ASCEND_GLOBAL_RESOURCE_CONFIG: dual-protocol / RoCE Store path where the store
-        # operates independently of the global transfer engine; setup goes through store
-        # and buffers are registered via store.register_buffer() instead of global_te.
-        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
+        self._configure_transfer_engine(extra_config)
+        self.device_id = torch.npu.current_device()
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
         self._store_initialized = False
@@ -439,6 +436,12 @@ class MooncakeBackend(Backend):
         if not self._lazy_init:
             self.store = self._setup_store()
             self._store_initialized = True
+
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
+        _inject_store_qos(extra_config)
+        _validate_store_qos()
+        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
+        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
 
     def ensure_initialized(self):
         if self._store_initialized:
@@ -638,10 +641,32 @@ class MooncakeBackend(Backend):
                         size,
                         ret,
                     )
+                else:
+                    self._device_regions[ptr] = size
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
+
+    def unregister_kv_caches(self) -> None:
+        for ptr in self._device_regions:
+            if ptr in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.unregister_buffer(ptr)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake unregister_buffer failed for {ptr:#x} with code {ret}")
+            self._released_regions.add(ptr)
+
+    def restore_kv_caches(self) -> None:
+        for ptr, size in self._device_regions.items():
+            if ptr not in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.register_buffer(ptr, size)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
+            self._released_regions.remove(ptr)
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:

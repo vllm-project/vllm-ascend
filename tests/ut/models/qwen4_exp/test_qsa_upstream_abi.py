@@ -462,6 +462,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
     expected_rows = 56 if full_graph else live_tokens
     spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(max_num_seqs=14, max_num_batched_tokens=56),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3, parallel_drafting=False, max_num_new_slots_for_drafting=0
@@ -653,19 +654,29 @@ def test_pcp_indexer_projects_padding_for_collective_but_selects_only_live_queri
     torch.testing.assert_close(selected, hidden[:num_local_tokens])
 
 
-def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch) -> None:
-    backing = torch.zeros(2, 2, 4, 2, 3)
+@pytest.mark.parametrize("is_hnd", [False, True])
+def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch, is_hnd: bool) -> None:
+    if is_hnd:
+        backing = torch.zeros(2, 2, 2, 4, 3)
+    else:
+        backing = torch.zeros(2, 2, 4, 2, 3)
     cache = backing[:, 0]
     slots = torch.tensor([5])
     rows = torch.arange(1, 7, dtype=cache.dtype).view(1, 2, 3)
 
-    def store(cache_view, slot_mapping, flat_rows):
-        cache_view[slot_mapping // 4, slot_mapping % 4, 0] = flat_rows
+    def store(cache_view, slot_mapping, flat_rows, *, is_hnd: bool = False):
+        if is_hnd:
+            cache_view[slot_mapping // 4, :, slot_mapping % 4] = flat_rows
+        else:
+            cache_view[slot_mapping // 4, slot_mapping % 4, :] = flat_rows
 
     monkeypatch.setattr(qsa, "qsa_store_cache_rows", store)
-    qsa._store_qsa_cache_rows(cache, slots, rows)
+    qsa._store_qsa_cache_rows(cache, slots, rows, is_hnd=is_hnd)
 
-    torch.testing.assert_close(cache[1, 1], rows[0])
+    if is_hnd:
+        torch.testing.assert_close(cache[1, :, 1], rows[0])
+    else:
+        torch.testing.assert_close(cache[1, 1, :], rows[0])
     assert not backing[:, 1].any()
 
 
@@ -688,6 +699,7 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
     parallel_config.decode_context_parallel_size = 1
     parallel_config.tensor_parallel_size = 1
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=parallel_config,
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_key_heads=4, linear_num_value_heads=4)),
     )
@@ -819,7 +831,8 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
         slot_mapping=torch.arange(5),
         is_prefilling=torch.zeros(2, dtype=torch.bool),
     )
-    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    builder = qsa.AscendQSAMetadataBuilder(None, ["main"], config, torch.device("cpu"))
     main = builder.build(0, common)
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0, 0, 0, 1, 1]),

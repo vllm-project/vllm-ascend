@@ -4,21 +4,18 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Final
+from dataclasses import dataclass, replace
+from typing import Any, Final
 
 import regex as re
 import torch
-from vllm.config import VllmConfig
+from vllm import envs as envs_vllm
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
-
-try:
-    from vllm.v1.core.kv_cache_planning import may_override_num_blocks
-except ImportError:
-    from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
     KVCacheSpec,
@@ -36,6 +33,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
+    may_override_num_blocks,
 )
 
 QSA_MAIN: Final = "qsa_main"
@@ -380,6 +378,20 @@ def make_slab_view(
     return result
 
 
+def use_hnd_kv_cache_layout(
+    kv_cache_layout: Any = None,
+    config: VllmConfig | None = None,
+) -> bool:
+    hnd_layouts = ("LBHNC", "HND", "BLHNC")
+    if kv_cache_layout is not None:
+        return getattr(kv_cache_layout, "name", kv_cache_layout) in hnd_layouts
+    if config is None:
+        config = get_current_vllm_config_or_none()
+    if config is not None and getattr(config.cache_config, "kv_cache_layout", None) is not None:
+        return config.cache_config.get_resolved_kv_cache_layout().name in hnd_layouts
+    return envs_vllm.VLLM_KV_CACHE_LAYOUT in hnd_layouts
+
+
 def make_qsa_kernel_page_cache(
     backing: torch.Tensor,
     *,
@@ -392,6 +404,7 @@ def make_qsa_kernel_page_cache(
     head_size_v: int,
     storage_offset: int,
     block_stride: int,
+    kv_cache_layout: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Interleave K/V per kernel page and expose two strided tensor views."""
     dtype_size = get_dtype_size(dtype)
@@ -405,12 +418,15 @@ def make_qsa_kernel_page_cache(
     if block_stride != kernel_pages * pair_bytes:
         raise ValueError("QSA manager page must match its aligned kernel K/V pairs")
     physical_page_count = num_blocks * kernel_pages
+    use_hnd = use_hnd_kv_cache_layout(kv_cache_layout)
     key, value = (
         make_slab_view(
             backing,
             dtype=dtype,
             num_blocks=physical_page_count,
-            item_shape=(kernel_block_size, num_kv_heads, width),
+            item_shape=(num_kv_heads, kernel_block_size, width)
+            if use_hnd
+            else (kernel_block_size, num_kv_heads, width),
             storage_offset=storage_offset + offset,
             block_stride=pair_bytes,
         )
@@ -605,6 +621,14 @@ def _private_page_bytes(owner: CacheOwner) -> int:
     return owner.spec.real_page_size_bytes if owner.role == PLE else owner.spec.page_size_bytes
 
 
+def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
+    """Return whether HiSparse is enabled for Qwen4Exp (Qwen3.8-Flash-Next)."""
+    if vllm_config.attention_config.hisparse_config is None:
+        return False
+    model_config = vllm_config.model_config
+    return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+
+
 def get_qwen4_exp_pool_bytes_per_block(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int | None:
@@ -625,8 +649,27 @@ def get_qwen4_exp_kv_cache_groups(
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
-    groups = get_default_groups(vllm_config, kv_cache_spec)
-    groups = _merge_qsa_composite_groups(groups, kv_cache_spec, *owners)
+    # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
+    # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
+    # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
+    # mamba_page_size; pad them here before upstream get_default_groups runs
+    # unify_kv_cache_spec_page_size (which rejects non-divisible MLA padding
+    # with NotImplementedError and would scale a circular buffer's block_size).
+    # No-op when specs are already padded.
+    mamba_page_size = max(
+        (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
+        default=0,
+    )
+    aligned_specs = {
+        name: (
+            replace(spec, page_size_padded=mamba_page_size)
+            if isinstance(spec, AttentionSpec) and spec.page_size_bytes < mamba_page_size
+            else spec
+        )
+        for name, spec in kv_cache_spec.items()
+    }
+    groups = get_default_groups(vllm_config, aligned_specs)
+    groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)
     groups = _merge_mamba_state_groups(groups, len(owners[0]))
     logger.info(
         "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
