@@ -6,11 +6,15 @@ This verifies native restore and teardown, not NPU graph correctness.
 Run independently with --confcutdir=tests/ut/device_allocator if no Torch exists.
 """
 
+import ctypes
+import importlib.util
 import pathlib
 import shutil
 import subprocess
 import sys
 import sysconfig
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -31,11 +35,16 @@ enum { ACL_SUCCESS=0, ACL_MEM_HANDLE_TYPE_NONE=0,
        ACL_ERROR_RT_MEMORY_ALLOCATION=100 };
 static int fake_allocated=0, fake_mapped=0, fake_reserved=0, fake_host_allocated=0;
 static int fake_fail_alloc=0, fake_fail_map=0, fake_fail_unmap=0, fake_fail_host=0;
+static int fake_fail_free=0, fake_map_calls=0, fake_unmap_calls=0, fake_free_calls=0;
 void fake_fail(int op) {
   if(op==1) fake_fail_alloc=1;
   if(op==2) fake_fail_map=1;
   if(op==3) fake_fail_unmap=1;
   if(op==4) fake_fail_host=1;
+  if(op==5) fake_fail_free=1;
+}
+int fake_calls(int op) {
+  return op==2 ? fake_map_calls : op==3 ? fake_unmap_calls : fake_free_calls;
 }
 int fake_balance(int kind) {
   return kind==1 ? fake_allocated : kind==2 ? fake_mapped : kind==3 ? fake_reserved : fake_host_allocated;
@@ -57,15 +66,19 @@ aclError aclrtMallocPhysical(aclrtDrvMemHandle* p, size_t, aclrtPhysicalMemProp*
   *p=malloc(1); ++fake_allocated; return 0;
 }
 aclError aclrtMapMem(void*, size_t, size_t, aclrtDrvMemHandle, int) {
+  ++fake_map_calls;
   if(fake_fail_map) { fake_fail_map=0; return 101; }
   ++fake_mapped; return 0;
 }
 aclError aclrtUnmapMem(void*) {
+  ++fake_unmap_calls;
   if(fake_fail_unmap) { fake_fail_unmap=0; return 103; }
   if(fake_mapped<=0) return 104;
   --fake_mapped; return 0;
 }
 aclError aclrtFreePhysical(aclrtDrvMemHandle p) {
+  ++fake_free_calls;
+  if(fake_fail_free) { fake_fail_free=0; return 105; }
   free(p); --fake_allocated; return 0;
 }
 static void* fake_host_malloc(size_t size) {
@@ -88,12 +101,20 @@ CHECKED_MALLOC = r"""
 #include <sys/types.h>
 
 extern "C" void* my_malloc(ssize_t size, int device, void* stream);
+extern "C" void my_free(void* ptr, ssize_t size, int device, void* stream);
 extern "C" void* checked_malloc(ssize_t size, int device, void* stream) {
   try {
     return my_malloc(size, device, stream);
   } catch (const std::exception& error) {
     PyErr_SetString(PyExc_RuntimeError, error.what());
     return nullptr;
+  }
+}
+extern "C" void checked_free(void* ptr, ssize_t size, int device, void* stream) {
+  try {
+    my_free(ptr, size, device, stream);
+  } catch (const std::exception& error) {
+    PyErr_SetString(PyExc_RuntimeError, error.what());
   }
 }
 """
@@ -119,6 +140,7 @@ def native_extension(tmp_path_factory):
             "-shared",
             "-fPIC",
             "-pthread",
+            "-Wl,-Bsymbolic",
             "-I" + str(build),
             "-I" + sysconfig.get_path("include"),
             str(source),
@@ -279,3 +301,88 @@ def test_fails_safely_with_no_handle_storage_or_unmap_error(native_extension, ca
 @pytest.mark.parametrize("case", ["malloc-uninitialized", "malloc-physical", "malloc-map", "malloc-callback"])
 def test_failed_malloc_releases_resources_and_can_retry(native_extension, case):
     _run_native_child(native_extension, case)
+
+
+@pytest.mark.parametrize(
+    ("failure", "error", "still_mapped", "retry_sleep"),
+    [
+        pytest.param(3, "aclrtUnmapMem", True, True, id="retry-unmap"),
+        pytest.param(5, "aclrtFreePhysical", False, True, id="retry-physical-free"),
+        pytest.param(5, "aclrtFreePhysical", False, False, id="delete-pending-allocation"),
+    ],
+)
+def test_sleep_recovers_from_native_release_failure(
+    native_extension, monkeypatch, failure, error, still_mapped, retry_sleep
+):
+    torch = pytest.importorskip("torch")
+    from vllm_ascend.device_allocator import camem
+
+    spec = importlib.util.spec_from_file_location("vllm_ascend_C", native_extension)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    lib = ctypes.PyDLL(str(native_extension))
+    lib.checked_malloc.argtypes = [ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p]
+    lib.checked_malloc.restype = ctypes.c_void_p
+    lib.checked_free.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p]
+    lib.checked_free.restype = None
+
+    allocator = camem.CaMemAllocator()
+    module.init_module(allocator.python_malloc_callback, allocator.python_free_callback)
+    monkeypatch.setattr(camem, "python_create_and_map", module.python_create_and_map)
+    monkeypatch.setattr(camem, "python_is_mapped", module.python_is_mapped)
+    monkeypatch.setattr(camem, "python_unmap_and_release", module.python_unmap_and_release)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=Mock(), empty_cache=Mock()), raising=False)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", Mock())
+    make_backup = Mock(side_effect=lambda size: torch.empty(size, dtype=torch.uint8))
+    monkeypatch.setattr(allocator, "_create_cpu_backup", make_backup)
+
+    def memcpy(dst, _max_size, src, size, _kind):
+        assert lib.fake_balance(2) == 1
+        ctypes.memmove(dst, src, size)
+
+    copy = Mock(side_effect=memcpy)
+    monkeypatch.setattr(camem, "memcpy", copy)
+    map_calls = lib.fake_calls(2)
+    unmap_calls = lib.fake_calls(3)
+    free_calls = lib.fake_calls(5)
+    ptr = lib.checked_malloc(100, 0, None)
+    ctypes.memset(ptr, 7, 1)
+    data = allocator.pointer_to_data[ptr]
+    lib.fake_fail(failure)
+
+    with pytest.raises(RuntimeError, match=error):
+        allocator.sleep()
+
+    assert not data.is_asleep
+    assert camem.is_mapped(data.handle) is still_mapped
+    assert [lib.fake_balance(i) for i in (1, 2, 3)] == [1, int(still_mapped), 1]
+    backup = data.cpu_backup_tensor
+    assert backup is not None and backup[0].item() == 7
+    allocator.wake_up()
+    assert lib.fake_calls(2) == map_calls + 1
+    assert copy.call_count == 1
+
+    if retry_sleep:
+        if still_mapped:
+            ctypes.memset(ptr, 19, 1)
+        allocator.sleep()
+        assert data.is_asleep
+        assert data.cpu_backup_tensor is backup
+        assert make_backup.call_count == 1
+        assert copy.call_count == (2 if still_mapped else 1)
+        assert lib.fake_calls(3) == unmap_calls + (2 if still_mapped else 1)
+        assert lib.fake_calls(5) == free_calls + (1 if still_mapped else 2)
+        assert [lib.fake_balance(i) for i in (1, 2, 3)] == [0, 0, 1]
+        ctypes.memset(ptr, 0, 1)
+        allocator.wake_up()
+        assert not data.is_asleep
+        assert camem.is_mapped(data.handle)
+        assert lib.fake_calls(2) == map_calls + 2
+        assert ctypes.c_ubyte.from_address(ptr).value == (19 if still_mapped else 7)
+
+    unmap_before_free = lib.fake_calls(3)
+    lib.checked_free(ptr, 100, 0, None)
+    assert lib.fake_calls(3) == unmap_before_free + int(retry_sleep)
+    assert not allocator.pointer_to_data
+    assert [lib.fake_balance(i) for i in (1, 2, 3, 4)] == [0, 0, 0, 0]

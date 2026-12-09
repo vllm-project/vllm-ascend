@@ -258,9 +258,10 @@ class TestCaMem(PytestBase):
 
         assert handle[2] not in allocator.pointer_to_data
 
+    @patch("vllm_ascend.device_allocator.camem.is_mapped", return_value=True)
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):
+    def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap, _mock_is_mapped):
         allocator = CaMemAllocator.get_instance()
 
         # prepare allocation， one tag match，one not match
@@ -295,12 +296,11 @@ class TestCaMem(PytestBase):
         # The fixture wakes asleep allocations; these handles are fake.
         allocator.pointer_to_data.clear()
 
+    @patch("vllm_ascend.device_allocator.camem.is_mapped", return_value=True)
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_sleep_discards_only_parameter_allocations(
-        self, mock_memcpy, mock_unmap, _npu_camem_allocator, monkeypatch
-    ):
-        allocator = _npu_camem_allocator
+    def test_sleep_discards_only_parameter_allocations(self, mock_memcpy, mock_unmap, _mock_is_mapped, monkeypatch):
+        allocator = CaMemAllocator()
         allocator.pointer_to_data = {
             1000: AllocationData((1, 10, 1000, 0), "weights"),
             2000: AllocationData((2, 20, 2000, 0), "weights"),

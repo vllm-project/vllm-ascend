@@ -34,6 +34,7 @@ try:
     from vllm_ascend.vllm_ascend_C import (  # type: ignore # noqa: F401
         init_module,
         python_create_and_map,
+        python_is_mapped,
         python_unmap_and_release,
     )
 
@@ -43,8 +44,13 @@ except ImportError as e:
     logger.warning("Failed to import vllm_ascend_C:%s. Sleep mode will be disabled. ", e)
     init_module = None
     python_create_and_map = None
+    python_is_mapped = None
     python_unmap_and_release = None
     lib_name = None
+
+
+def is_mapped(allocation_handle: HandleType) -> bool:
+    return python_is_mapped(allocation_handle[3])
 
 
 def create_and_map(allocation_handle: HandleType) -> None:
@@ -229,10 +235,10 @@ class CaMemAllocator(CuMemAllocator):
                 if offload != (data.cpu_backup_tensor is not None):
                     has_policy_conflict = True
                 continue
-            total_bytes += data.handle[1]
-            if offload:
-                backup_bytes += data.handle[1]
             self._put_to_sleep(ptr, data, offload)
+            total_bytes += data.handle[1]
+            if data.cpu_backup_tensor is not None:
+                backup_bytes += data.handle[1]
 
         logger.info(
             "CaMemAllocator: sleep freed %.2f GiB memory in total, of which "
@@ -253,21 +259,22 @@ class CaMemAllocator(CuMemAllocator):
         torch.npu.empty_cache()
 
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
-        if offload:
-            if data.cpu_backup_tensor is None:
-                data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
-            size_in_bytes = data.handle[1]
-            cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            ACL_MEMCPY_DEVICE_TO_HOST = 2
-            dest_max = cpu_ptr + size_in_bytes * 2
-            memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
-        elif data.cpu_backup_tensor is not None:
-            self._release_cpu_backup(data.cpu_backup_tensor)
-            data.cpu_backup_tensor = None
-        try:
-            unmap_and_release(data.handle)
-        finally:
-            data.is_asleep = True
+        # After unmap succeeded but freeing the handle failed, preserve the
+        # existing backup and assume the device address is inaccessible.
+        if is_mapped(data.handle):
+            if offload:
+                if data.cpu_backup_tensor is None:
+                    data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+                size_in_bytes = data.handle[1]
+                cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                ACL_MEMCPY_DEVICE_TO_HOST = 2
+                dest_max = cpu_ptr + size_in_bytes * 2
+                memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
+            elif data.cpu_backup_tensor is not None:
+                self._release_cpu_backup(data.cpu_backup_tensor)
+                data.cpu_backup_tensor = None
+        unmap_and_release(data.handle)
+        data.is_asleep = True
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         """

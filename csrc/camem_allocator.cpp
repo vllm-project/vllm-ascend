@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -27,6 +28,12 @@ extern "C" {
 
 #include <sys/types.h>
 #include "acl/acl.h"
+
+// The fourth Python handle field is an opaque pointer to this state.
+struct CaMemAllocation {
+  aclrtDrvMemHandle physical = nullptr;
+  bool mapped = false;
+};
 
 // Global references to Python callables
 // NOTE: this is borrowed reference, so we don't need to DECREF them.
@@ -48,12 +55,29 @@ void ensure_context(unsigned long long device) {
   }
 }
 
+static void release_physical(CaMemAllocation* allocation) {
+  if (allocation->physical == nullptr) {
+    return;
+  }
+  aclError error_code = aclrtFreePhysical(allocation->physical);
+  if (error_code != ACL_SUCCESS) {
+    throw std::runtime_error("aclrtFreePhysical failed with acl error code: " +
+                            std::to_string(error_code));
+  }
+  allocation->physical = nullptr;
+}
+
 void create_and_map(unsigned long long device, ssize_t size, void* d_mem,
-                    aclrtDrvMemHandle* p_memHandle) {
-  if (p_memHandle == nullptr) {
+                    CaMemAllocation* allocation) {
+  if (allocation == nullptr) {
     throw std::invalid_argument("CaMem physical handle storage is null");
   }
+  if (allocation->mapped) {
+    throw std::runtime_error("CaMem allocation is already mapped");
+  }
   ensure_context(device);
+  // A failed map may also have failed to release the physical handle.
+  release_physical(allocation);
   // Define memory allocation properties
   aclrtPhysicalMemProp prop = {};
   prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
@@ -77,40 +101,35 @@ void create_and_map(unsigned long long device, ssize_t size, void* d_mem,
     }
   }
 
-  // Map memory
+  allocation->physical = physical;
   error_code = aclrtMapMem(d_mem, size, 0, physical, 0);
   if (error_code != 0) {
-    aclrtFreePhysical(physical);
+    if (aclrtFreePhysical(physical) == ACL_SUCCESS) {
+      allocation->physical = nullptr;
+    }
     throw std::runtime_error("aclrtMapMem failed with acl error code: " +
                             std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
   }
-  *p_memHandle = physical;
+  allocation->mapped = true;
 }
 
-void unmap_and_release(unsigned long long device, ssize_t size,
-                       void* d_mem,
-                       aclrtDrvMemHandle* p_memHandle) {
-  // std::cout << "unmap_and_release: device=" << device << ", size=" << size <<
-  // ", d_mem=" << d_mem << ", p_memHandle=" << p_memHandle << std::endl;
-  ensure_context(device);
-  // Sleep already unmapped this allocation and freed its physical memory,
-  // keeping only the virtual address. A tensor freed while asleep reaches
-  // here again through my_free, which then only has the address to release.
-  if (p_memHandle == nullptr || *p_memHandle == nullptr) {
+void unmap_and_release(unsigned long long device, void* d_mem,
+                       CaMemAllocation* allocation) {
+  // A tensor freed while asleep only has a virtual address to release.
+  if (allocation == nullptr || allocation->physical == nullptr) {
     return;
   }
-  aclError error_code = aclrtUnmapMem(d_mem);
-  if (error_code != 0) {
-    throw std::runtime_error("aclrtUnmapMem failed with acl error code: " +
-                            std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
+
+  ensure_context(device);
+  if (allocation->mapped) {
+    aclError error_code = aclrtUnmapMem(d_mem);
+    if (error_code != ACL_SUCCESS) {
+      throw std::runtime_error("aclrtUnmapMem failed with acl error code: " +
+                              std::to_string(error_code));
+    }
+    allocation->mapped = false;
   }
-  error_code = aclrtFreePhysical(*p_memHandle);
-  if (error_code != 0) {
-    throw std::runtime_error("aclrtFreePhysical failed with acl error code: " +
-                            std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
-  }
-  // create_and_map stores a new handle here on wake-up.
-  *p_memHandle = nullptr;
+  release_physical(allocation);
 }
 
 PyObject* create_tuple_from_c_integers(unsigned long long a,
@@ -152,12 +171,12 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
                             std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
   }
   size_t alignedSize = ((size + granularity - 1) / granularity) * granularity;
-  std::unique_ptr<aclrtDrvMemHandle, decltype(&free)> p_memHandle(
-      static_cast<aclrtDrvMemHandle*>(malloc(sizeof(aclrtDrvMemHandle))), &free);
-  if (!p_memHandle) {
+  std::unique_ptr<CaMemAllocation, decltype(&free)> allocation(
+      static_cast<CaMemAllocation*>(malloc(sizeof(CaMemAllocation))), &free);
+  if (!allocation) {
     return nullptr;
   }
-  *p_memHandle = nullptr;
+  new (allocation.get()) CaMemAllocation{};
 
   void *d_mem;
   error_code = aclrtReserveMemAddress(&d_mem, alignedSize, 0, nullptr, 0);
@@ -172,16 +191,13 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
     }
   }
 
-  auto release_reservation = [&p_memHandle](void* address) {
-    if (*p_memHandle != nullptr) {
-      aclError error = aclrtUnmapMem(address);
-      if (error != ACL_SUCCESS) {
-        std::fprintf(stderr, "CaMem allocation rollback: aclrtUnmapMem failed (%d)\n", error);
+  auto release_reservation = [&allocation, device](void* address) {
+    try {
+      unmap_and_release(device, address, allocation.get());
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "CaMem allocation rollback: %s\n", error.what());
+      if (allocation->mapped) {
         return;
-      }
-      error = aclrtFreePhysical(*p_memHandle);
-      if (error != ACL_SUCCESS) {
-        std::fprintf(stderr, "CaMem allocation rollback: aclrtFreePhysical failed (%d)\n", error);
       }
     }
     aclError error = aclrtReleaseMemAddress(address);
@@ -192,12 +208,12 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
   std::unique_ptr<void, decltype(release_reservation)> reservation(d_mem, release_reservation);
 
   // Publish the allocation to Python only after its physical mapping exists.
-  create_and_map(device, alignedSize, d_mem, p_memHandle.get());
+  create_and_map(device, alignedSize, d_mem, allocation.get());
 
   PyGILState_STATE gstate = PyGILState_Ensure();
   PyObject* arg_tuple = create_tuple_from_c_integers(
       device, alignedSize, reinterpret_cast<unsigned long long>(d_mem),
-      reinterpret_cast<unsigned long long>(p_memHandle.get()));
+      reinterpret_cast<unsigned long long>(allocation.get()));
   PyObject* py_result = arg_tuple ? PyObject_CallOneArg(g_python_malloc_callback, arg_tuple) : nullptr;
   Py_XDECREF(arg_tuple);
 
@@ -210,7 +226,7 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
   PyGILState_Release(gstate);
 
   reservation.release();
-  p_memHandle.release();
+  allocation.release();
   return d_mem;
 }
 
@@ -236,10 +252,10 @@ __attribute__ ((visibility("default"))) void my_free(void* ptr, ssize_t size, in
   }
 
   unsigned long long recv_device, recv_size;
-  unsigned long long recv_d_mem, recv_p_memHandle;
+  unsigned long long recv_d_mem, recv_allocation;
   // Unpack the tuple into four C integers
   if (!PyArg_ParseTuple(py_result, "KKKK", &recv_device, &recv_size,
-                        &recv_d_mem, &recv_p_memHandle)) {
+                        &recv_d_mem, &recv_allocation)) {
     // PyArg_ParseTuple sets an error if it fails
     return;
   }
@@ -252,10 +268,8 @@ __attribute__ ((visibility("default"))) void my_free(void* ptr, ssize_t size, in
   // Free memory
 
   void *d_mem = (void*)recv_d_mem;
-    // allocate the aclrtDrvMemHandle
-  aclrtDrvMemHandle* p_memHandle =
-      (aclrtDrvMemHandle*)recv_p_memHandle;
-  unmap_and_release(device, size, d_mem, p_memHandle);
+  auto* allocation = reinterpret_cast<CaMemAllocation*>(recv_allocation);
+  unmap_and_release(device, d_mem, allocation);
 
   // free address and the handle
   aclError error_code = aclrtReleaseMemAddress(d_mem);
@@ -263,7 +277,7 @@ __attribute__ ((visibility("default"))) void my_free(void* ptr, ssize_t size, in
     throw std::runtime_error("aclrtReleaseMemAddress failed with acl error code: " +
                             std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
   }
-  free(p_memHandle);
+  free(allocation);
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +306,19 @@ static PyObject* py_init_module(PyObject* self, PyObject* args) {
   Py_RETURN_NONE;
 }
 
+static PyObject* python_is_mapped(PyObject* self, PyObject* args) {
+  unsigned long long recv_allocation;
+  if (!PyArg_ParseTuple(args, "K", &recv_allocation)) {
+    return nullptr;
+  }
+  const auto* allocation = reinterpret_cast<const CaMemAllocation*>(recv_allocation);
+  if (allocation == nullptr) {
+    PyErr_SetString(PyExc_RuntimeError, "CaMem physical handle storage is null");
+    return nullptr;
+  }
+  return PyBool_FromLong(allocation->mapped);
+}
+
 static PyObject* python_unmap_and_release(PyObject* self, PyObject* args) {
   if (!args || !PyTuple_Check(args) || PyTuple_Size(args) != 4) {
     PyErr_SetString(PyExc_TypeError, "Expected a tuple of size 4");
@@ -299,20 +326,19 @@ static PyObject* python_unmap_and_release(PyObject* self, PyObject* args) {
   }
 
   unsigned long long recv_device, recv_size;
-  unsigned long long recv_d_mem, recv_p_memHandle;
+  unsigned long long recv_d_mem, recv_allocation;
   // Unpack the tuple into four C integers
   if (!PyArg_ParseTuple(args, "KKKK", &recv_device, &recv_size, &recv_d_mem,
-                        &recv_p_memHandle)) {
+                        &recv_allocation)) {
     // PyArg_ParseTuple sets an error if it fails
     return nullptr;
   }
 
   void *d_mem_ptr = (void*)recv_d_mem;
-  aclrtDrvMemHandle* p_memHandle =
-      (aclrtDrvMemHandle*)recv_p_memHandle;
+  auto* allocation = reinterpret_cast<CaMemAllocation*>(recv_allocation);
 
   try {
-    unmap_and_release(recv_device, recv_size, d_mem_ptr, p_memHandle);
+    unmap_and_release(recv_device, d_mem_ptr, allocation);
   } catch (const std::exception& error) {
     PyErr_SetString(PyExc_RuntimeError, error.what());
     return nullptr;
@@ -328,20 +354,19 @@ static PyObject* python_create_and_map(PyObject* self, PyObject* args) {
   }
 
   unsigned long long recv_device, recv_size;
-  unsigned long long recv_d_mem, recv_p_memHandle;
+  unsigned long long recv_d_mem, recv_allocation;
   // Unpack the tuple into four C integers
   if (!PyArg_ParseTuple(args, "KKKK", &recv_device, &recv_size, &recv_d_mem,
-                        &recv_p_memHandle)) {
+                        &recv_allocation)) {
     // PyArg_ParseTuple sets an error if it fails
     return nullptr;
   }
 
   void *d_mem_ptr = (void*)recv_d_mem;
-  aclrtDrvMemHandle* p_memHandle =
-      (aclrtDrvMemHandle*)recv_p_memHandle;
+  auto* allocation = reinterpret_cast<CaMemAllocation*>(recv_allocation);
 
   try {
-    create_and_map(recv_device, recv_size, d_mem_ptr, p_memHandle);
+    create_and_map(recv_device, recv_size, d_mem_ptr, allocation);
   } catch (const std::exception& error) {
     PyErr_SetString(PyExc_RuntimeError, error.what());
     return nullptr;
@@ -355,6 +380,8 @@ static PyMethodDef module_methods[] = {
      "Initialize module with python_malloc and python_free callables."},
     {"python_create_and_map", (PyCFunction)python_create_and_map, METH_VARARGS,
      "Create and map memory on the device."},
+    {"python_is_mapped", (PyCFunction)python_is_mapped, METH_VARARGS,
+     "Check whether this allocation still has a device mapping."},
     {"python_unmap_and_release", (PyCFunction)python_unmap_and_release,
      METH_VARARGS, "Unmap and release memory on the device."},
     {NULL, NULL, 0, NULL}  // sentinel
