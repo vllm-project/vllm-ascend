@@ -8,6 +8,7 @@ Run with --confcutdir=tests/ut/ops to avoid unrelated NPU fixtures.
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -30,7 +31,49 @@ def _load_packaged():
 
 @pytest.fixture
 def packaged():
-    return _load_packaged()
+    module = _load_packaged()
+    module._resolve_dsl_op.cache_clear()
+    yield module
+    module._resolve_dsl_op.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "module, error, detail",
+    [
+        (None, ModuleNotFoundError("No module named 'ops.quant_mla_prolog'"), "No module named 'ops.quant_mla_prolog'"),
+        (None, ImportError("libvendor.so: undefined symbol"), "libvendor.so: undefined symbol"),
+        (SimpleNamespace(), None, "non-callable"),
+        (SimpleNamespace(quant_mla_prolog=False), None, "non-callable"),
+    ],
+)
+def test_missing_public_entry_is_cached_and_actionable(packaged, monkeypatch, module, error, detail):
+    loader = Mock(return_value=module, side_effect=error)
+    monkeypatch.setattr(packaged, "import_module", loader)
+    reason = packaged.get_cannbot_mla_prolog_unavailable_reason()
+    for context in (detail, "ops.quant_mla_prolog.quant_mla_prolog", "CANNBotDSL", "aarch64", "Python 3.12"):
+        assert context in reason
+    assert "no validated version" in reason.lower()
+    assert packaged.get_cannbot_mla_prolog_unavailable_reason() == reason
+    with pytest.raises(ImportError) as exc:
+        packaged._get_dsl_op()
+    assert str(exc.value) == reason
+    loader.assert_called_once_with("ops.quant_mla_prolog")
+
+
+def test_resolved_entry_shared_between_probe_and_dispatch_without_calling_kernel(packaged, monkeypatch):
+    kernel = Mock()
+    loader = Mock(return_value=SimpleNamespace(quant_mla_prolog=kernel))
+    monkeypatch.setattr(packaged, "import_module", loader)
+    assert packaged.get_cannbot_mla_prolog_unavailable_reason() is None
+    assert packaged._get_dsl_op() is kernel
+    loader.assert_called_once_with("ops.quant_mla_prolog")
+    kernel.assert_not_called()
+
+
+def test_unexpected_import_error_is_not_treated_as_absence(packaged, monkeypatch):
+    monkeypatch.setattr(packaged, "import_module", Mock(side_effect=RuntimeError("dispatcher registration failed")))
+    with pytest.raises(RuntimeError, match="dispatcher registration failed"):
+        packaged.get_cannbot_mla_prolog_unavailable_reason()
 
 
 def _inputs(tokens=3, mode=0, device="cpu"):

@@ -254,7 +254,14 @@ def indexer_wrapper_cls():
 
 
 @pytest.fixture
-def routing(sfa_helpers, indexer, indexer_wrapper_cls):
+def routing(sfa_helpers, indexer, indexer_wrapper_cls, monkeypatch):
+    probe = Mock(return_value=None)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.packaged_mla_prolog",
+        SimpleNamespace(get_cannbot_mla_prolog_unavailable_reason=probe),
+    )
+    log = Mock()
     pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object())
     family = SimpleNamespace(FP8_OPTIMIZED=object())
     capability = SimpleNamespace(SFA_NOPE_PROLOG_V3=object())
@@ -264,6 +271,7 @@ def routing(sfa_helpers, indexer, indexer_wrapper_cls):
     names = [
         "_select_mla_prolog_backend",
         "_uses_cannbot_prolog",
+        "_runtime_preprocess_type",
         "_cannbot_config_unsupported_reasons",
         "_get_layer_quant_method",
         "_resolve_preprocess_type",
@@ -286,7 +294,7 @@ def routing(sfa_helpers, indexer, indexer_wrapper_cls):
             DeviceOperator=device_operator,
             get_current_hardware_profile=lambda: profile,
             get_ascend_config=lambda: ascend,
-            logger=Mock(),
+            logger=log,
         ),
     )
     impl = cls()
@@ -318,8 +326,16 @@ def routing(sfa_helpers, indexer, indexer_wrapper_cls):
     impl.is_kv_consumer = False
     impl._process_weights_for_fused_prolog_v3 = Mock()
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    probe.reset_mock()  # Tests below examine the selection after applying their changes to the layer.
     return SimpleNamespace(
-        impl=impl, pp=pp, profile=profile, capability=capability, ascend=ascend, device_operator=device_operator
+        impl=impl,
+        pp=pp,
+        profile=profile,
+        capability=capability,
+        ascend=ascend,
+        device_operator=device_operator,
+        probe=probe,
+        log=log,
     )
 
 
@@ -419,6 +435,7 @@ def test_a5_nope_non_mxfp8_remains_native(routing, method):
     impl = routing.impl
     impl.fused_qkv_a_proj.quant_method.quant_method = method
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    routing.probe.assert_not_called()
     assert impl._mla_prolog_backend == "torch_npu"
     assert not impl._uses_cannbot_prolog()
     assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.NATIVE
@@ -430,6 +447,7 @@ def test_non_a5_nope_mxfp8_remains_native(routing, monkeypatch):
     monkeypatch.setattr(routing.device_operator, "get_mla_prolog_backend", base.get_mla_prolog_backend)
     impl = routing.impl
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    routing.probe.assert_not_called()
     assert impl._mla_prolog_backend == "torch_npu"
     assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.NATIVE
     impl._process_weights_for_fused_prolog_v3.assert_not_called()
@@ -439,8 +457,27 @@ def test_a5_nope_mxfp8_hif8_cache_keeps_standard_native(routing):
     impl = routing.impl
     impl.kv_cache_dtype = "hif8"
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    routing.probe.assert_not_called()
     assert impl._mla_prolog_backend == "torch_npu"
     assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.NATIVE
+    impl._process_weights_for_fused_prolog_v3.assert_not_called()
+
+
+@pytest.mark.parametrize("enforce_eager", [False, True])
+def test_missing_optional_operator_keeps_prefill_and_decode_native(routing, enforce_eager):
+    impl = routing.impl
+    impl.vllm_config.model_config.enforce_eager = enforce_eager
+    routing.probe.return_value = "No module named 'ops.quant_mla_prolog'"
+    impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    routing.probe.assert_called_once_with()
+    routing.log.warning_once.assert_called_once()
+    args = routing.log.warning_once.call_args.args
+    assert routing.probe.return_value in args[0] % args[1:]
+    assert impl._mla_prolog_backend == "torch_npu"
+    impl.preprocess_type = impl._resolve_preprocess_type(torch.bfloat16)
+    for state, prefills in (("PrefillNoCache", 1), ("DecodeOnly", 0)):
+        metadata = SimpleNamespace(attn_state=state, num_prefills=prefills)
+        assert impl._runtime_preprocess_type(metadata) is routing.pp.NATIVE
     impl._process_weights_for_fused_prolog_v3.assert_not_called()
 
 
@@ -460,6 +497,7 @@ def test_rope_never_selects_cannbot(routing, method):
     impl.qk_rope_head_dim = 64
     impl.fused_qkv_a_proj.quant_method.quant_method = method
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    routing.probe.assert_not_called()
     assert impl._mla_prolog_backend == "torch_npu"
     assert not impl._uses_cannbot_prolog()
     expected = routing.pp.NATIVE if method is None else routing.pp.PROLOG_V3
@@ -1092,6 +1130,7 @@ def test_a2_a3_standard_provider_keeps_upstream_routing(
     impl.enable_sparse_sfa_c8 = cache_quant
     impl.c8_cache_dtype = cache_dtype
     impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    routing.probe.assert_not_called()
     assert impl._mla_prolog_backend == "torch_npu"
     assert not impl._uses_cannbot_prolog()
     assert not impl._uses_native_indexer_query()

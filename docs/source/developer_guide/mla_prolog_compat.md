@@ -19,9 +19,10 @@ This is a pre-execution route choice, not an exception fallback. Original
 projection/norm parameters and prepared CANNBot weights remain loaded, and both
 routes use the same KV cache. Native prefill avoids the CANNBot entry entirely.
 Decode with a BF16 Indexer recomputes its query using the original A projection
-and RMSNorm; no Prolog-output MXFP8-to-BF16 converter remains. Weight memory is
-not restored to the all-native baseline. The public Prolog package is still
-required for decode.
+and RMSNorm; no Prolog-output MXFP8-to-BF16 converter remains. The extra CANNBot
+weights are prepared only if the public CANNBot entry is available.
+If it is absent, both prefill and decode use the existing backend, without the
+extra CANNBot weights.
 
 **Classification caveat:** MRV2 may classify prefix-cache-hit prefill with only
 one uncached token per request as `DecodeOnly`; if `num_prefills` is also zero,
@@ -62,9 +63,16 @@ NoPE layers with MXFP8 fused QKV projection. There is no environment-variable
 opt-in. HIF8 cache configurations keep the native HIF8 writer. RoPE layers,
 non-A5 devices and BF16/INT8 NoPE projections keep their upstream routing,
 including fused NoPE on eligible A2/A3 dynamic W8A8 layers with INT8 cache. Once selected, incompatible shapes, projection methods and
-cache/parallel settings fail before execution. A missing wheel fails at first
-real invocation; it never silently retries native preprocessing. Preparation and
-fake tracing do not load the vendor compiler.
+cache/parallel settings fail before execution. In an otherwise eligible worker,
+selection imports `ops.quant_mla_prolog` and checks that `quant_mla_prolog` is
+callable **before preparing weights or capturing graphs**. A missing module,
+import-time `ImportError`, or missing/non-callable export selects the normal
+backend for that worker's eligible layers and logs the reason once. For A5 NoPE
+MXFP8 this means native prefill **and decode**; serving does not require a wheel
+installation for this optimization. Restart the worker after changing packages.
+An importable entry is not proof of kernel/ABI compatibility. If the selected
+call later fails, the error propagates: no second execution against the same KV
+cache. The fake dispatcher itself never imports the vendor entry.
 
 | Property | Boundary |
 | --- | --- |

@@ -5,7 +5,8 @@ entries:
       Added packaged CANNBot quantized MLA Prolog support for eligible GLM-5.3-Flash
       NoPE MXFP8 layers on A5, including native Query-norm recomputation for BF16
       KPool Indexers. Matching Linux aarch64/Python 3.12 operator and DSL artifacts
-      are required.
+      are optional: if the public operator cannot be imported or is not callable,
+      these layers use native preprocessing for both prefill and decode.
     model: glm-5.3-flash
     hardware: [A5]
   - category: config

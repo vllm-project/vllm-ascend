@@ -1221,7 +1221,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             or self.kv_cache_dtype == "hif8"
         ):
             return "torch_npu"
-        return DeviceOperator.get_mla_prolog_backend()
+        backend = DeviceOperator.get_mla_prolog_backend()
+        if backend == "cannbot":
+            # Probe in the eligible model worker, before weight preparation or graph capture.
+            from vllm_ascend.ops.packaged_mla_prolog import get_cannbot_mla_prolog_unavailable_reason
+
+            reason = get_cannbot_mla_prolog_unavailable_reason()
+            if reason is not None:
+                logger.warning_once("Using native preprocessing instead of CANNBot MLA Prolog: %s", reason)
+                return "torch_npu"
+        return backend
 
     def _uses_cannbot_prolog(self) -> bool:
         return getattr(self, "_mla_prolog_backend", "torch_npu") == "cannbot" and self.qk_rope_head_dim == 0

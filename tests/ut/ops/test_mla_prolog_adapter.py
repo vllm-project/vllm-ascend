@@ -53,7 +53,7 @@ def packaged(monkeypatch):
         spec.loader.exec_module(module)
     module = sys.modules[name]
     monkeypatch.setitem(sys.modules, "vllm_ascend.ops.packaged_mla_prolog", module)
-    module._get_dsl_op.cache_clear()
+    module._resolve_dsl_op.cache_clear()
     # Only tests register CPU execution; production still dispatches PrivateUse1.
     library = torch.library.Library("vllm_ascend", "IMPL", "CPU")
     try:
@@ -61,7 +61,7 @@ def packaged(monkeypatch):
         yield module
     finally:
         library._destroy()
-        module._get_dsl_op.cache_clear()
+        module._resolve_dsl_op.cache_clear()
 
 
 @pytest.fixture

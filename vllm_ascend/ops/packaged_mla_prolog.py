@@ -21,18 +21,32 @@ PACKED_CACHE_BYTES = KV_LORA_RANK + KV_LORA_RANK // CACHE_GROUP_SIZE * 4
 
 
 @cache
-def _get_dsl_op():
+def _resolve_dsl_op():
+    """Resolve the public entry once per worker; do not run a kernel or touch KV."""
     try:
         module = import_module("ops.quant_mla_prolog")
     except ImportError as exc:
-        raise ImportError(
-            "A5 NoPE MLA Prolog requires matching CANNBotDSL and quant_mla_prolog "
-            "operator wheels for Linux aarch64 / Python 3.12. Artifact installation "
-            "is pending; DeepSeek's older operator wheel is not a substitute."
-        ) from exc
-    operation = getattr(module, "quant_mla_prolog", None)
-    if not callable(operation):
-        raise ImportError("The installed operator wheel must expose ops.quant_mla_prolog.quant_mla_prolog")
+        reason = f"{type(exc).__name__}: {exc}"
+    else:
+        operation = getattr(module, "quant_mla_prolog", None)
+        if callable(operation):
+            return operation, None
+        reason = "missing or non-callable export"
+    return None, (
+        f"ops.quant_mla_prolog.quant_mla_prolog unavailable ({reason}). "
+        "Fused decode requires matching Linux aarch64 / Python 3.12 operator and CANNBotDSL wheels; "
+        "no validated version pair is documented."
+    )
+
+
+def get_cannbot_mla_prolog_unavailable_reason() -> str | None:
+    return _resolve_dsl_op()[1]
+
+
+def _get_dsl_op():
+    operation, reason = _resolve_dsl_op()
+    if operation is None:
+        raise ImportError(reason)
     return operation
 
 
