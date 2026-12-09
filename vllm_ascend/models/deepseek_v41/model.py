@@ -1182,9 +1182,10 @@ class DeepseekV41DecoderLayer(nn.Module):
     def rms_norm_cast(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Normalize once and provide the exact FP32 routing input."""
         norm = self.post_attention_layernorm
-        outputs = DeviceOperator.rms_norm_cast(hidden_states, norm.weight, norm.variance_epsilon)
-        if outputs is not None:
-            return outputs
+        if not getattr(norm, "bias_loaded", False):
+            outputs = DeviceOperator.rms_norm_cast(hidden_states, norm.weight, norm.variance_epsilon)
+            if outputs is not None:
+                return outputs
         normalized = norm(hidden_states)
         return normalized, normalized.float()
 
@@ -1260,6 +1261,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                     return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
             residual, x, post, comb, pre = mega_mhc(*args)
         elif self._supports_hc_post_pre_norm(x, residual, norm):
+            bias_loaded = getattr(norm, "bias_loaded", False)
             x, x_fp32, residual, post, comb, pre = torch.ops._C_ascend.npu_hc_post_pre_norm(
                 x,
                 residual,
@@ -1274,7 +1276,12 @@ class DeepseekV41DecoderLayer(nn.Module):
                 hc_eps=self.hc_eps,
                 hc_norm_eps=self.norm_eps,
                 ffn_norm_eps=norm.variance_epsilon,
+                return_fp32=not bias_loaded,
             )
+            if bias_loaded:
+                # Match AscendRMSNorm's BF16 bias addition before widening for routing.
+                x.add_(norm.bias)
+                x_fp32 = x.float()
         else:
             residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
             x, post, comb, pre = self.hc_pre(

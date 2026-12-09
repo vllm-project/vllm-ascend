@@ -18,7 +18,7 @@ from vllm.model_executor.models.utils import PPMissingLayer
 
 from tests.deepseek_v41_utils import hc_mixes_reference, hc_post_reference
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
-from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, MHCMixes
+from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, DeepseekV41MoE, MHCMixes
 
 
 def _layer(layer_cls=DeepseekV41DecoderLayer) -> DeepseekV41DecoderLayer:
@@ -343,7 +343,7 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
     )
     layer.input_layernorm = MagicMock(side_effect=lambda value: value)
     normalized = torch.randn_like(collapsed)
-    layer.post_attention_layernorm = MagicMock(return_value=normalized)
+    layer.post_attention_layernorm = MagicMock(return_value=normalized, bias_loaded=False)
     layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: value)
     layer.mlp = MagicMock(side_effect=lambda value, **_kwargs: value)
     layer.hc_post = MagicMock(side_effect=lambda _x, residual, _post, _comb: residual)
@@ -384,7 +384,7 @@ def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch, o_proj
     layer.hc_ffn_base = torch.nn.Parameter(torch.empty(24))
     layer.hc_pre = MagicMock(side_effect=[(collapsed, post, comb, pre)] * 2)
     layer.input_layernorm = MagicMock(side_effect=lambda value: value)
-    layer.post_attention_layernorm = MagicMock(return_value=collapsed)
+    layer.post_attention_layernorm = MagicMock(return_value=collapsed, bias_loaded=False)
     layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: attn_shard if o_proj_owns_rs else value)
     layer.mlp = MagicMock(side_effect=lambda value, **_kwargs: value)
     layer.hc_post = MagicMock(side_effect=lambda _x, residual, _post, _comb: residual)
@@ -413,7 +413,7 @@ def test_v41_rms_norm_cast_preserves_rounded_routing_input(dtype):
     x = torch.randn(2, 8, dtype=dtype)
     normalized = torch.randn_like(x)
     normalized_fp32 = normalized.float()
-    norm = MagicMock(return_value=normalized)
+    norm = MagicMock(return_value=normalized, bias_loaded=False)
     norm.weight = torch.ones(8, dtype=dtype)
     norm.variance_epsilon = 1e-6
     layer.post_attention_layernorm = norm
@@ -502,7 +502,7 @@ def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_seque
     layer.hc_pre = MagicMock(return_value=(hidden, attn_post, attn_comb, attn_pre))
     layer.input_layernorm = MagicMock(return_value=hidden)
     layer.post_attention_layernorm = MagicMock(
-        weight=torch.empty(hidden_size, dtype=torch.bfloat16), variance_epsilon=1e-20
+        weight=torch.empty(hidden_size, dtype=torch.bfloat16), variance_epsilon=1e-20, bias_loaded=False
     )
     layer.self_attn = MagicMock(return_value=attention_output)
     layer.mlp = MagicMock(return_value=moe_output)
@@ -541,12 +541,72 @@ def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_seque
         hc_eps=1e-6,
         hc_norm_eps=1e-6,
         ffn_norm_eps=1e-20,
+        return_fp32=True,
     )
     layer.rms_norm_cast.assert_not_called()
     layer.mlp.assert_called_once_with(
         y, input_ids=None, hidden_states_fp32=y_fp32, already_sequence_parallel=use_sequence_parallel
     )
     layer.hc_post.assert_called_once_with(moe_output, new_residual, ffn_post, ffn_comb)
+
+
+@pytest.mark.parametrize("fuse_mhc", [False, True])
+def test_v41_ffn_preserves_loaded_norm_bias_for_experts_and_router(fuse_mhc):
+    layer = _layer()
+    layer.use_hc_post_pre_norm = fuse_mhc
+    hidden_size = 5120
+    x = torch.ones(2, hidden_size, dtype=torch.bfloat16)
+    residual = torch.ones(2, 4, hidden_size, dtype=torch.bfloat16)
+    pre = post = torch.ones(2, 4)
+    comb = torch.eye(4).expand(2, -1, -1)
+    bias = torch.full((hidden_size,), 0.1)
+    bias[0] = 0.5
+    layer.hc_ffn_fn = torch.empty(24, 4 * hidden_size)
+    layer.hc_ffn_scale = torch.empty(3)
+    layer.hc_ffn_base = torch.empty(24)
+    layer.hc_post = MagicMock(return_value=residual)
+    layer.hc_pre = MagicMock(return_value=(x, post, comb, pre))
+    norm = MagicMock(
+        side_effect=lambda activation: activation.clone().add_(bias),
+        bias=bias,
+        bias_loaded=True,
+        weight=torch.ones(hidden_size, dtype=torch.bfloat16),
+        variance_epsilon=1e-6,
+    )
+    layer.post_attention_layernorm = norm
+
+    moe = DeepseekV41MoE.__new__(DeepseekV41MoE)
+    torch.nn.Module.__init__(moe)
+    moe.is_sequence_parallel = False
+    moe.tp_size = 1
+    moe.gate = MagicMock(weight=torch.ones(1, hidden_size), side_effect=lambda activation: activation)
+    moe.experts = MagicMock(is_internal_router=False, return_value=x)
+    layer.mlp = moe
+
+    with (
+        patch.object(deepseek_v41_module.DeviceOperator, "rms_norm_cast", return_value=(x, x.float())) as cast,
+        patch.object(
+            torch.ops._C_ascend,
+            "npu_hc_post_pre_norm",
+            create=True,
+            return_value=(x.clone(), None, residual, post, comb, pre),
+        ) as fused,
+    ):
+        layer._forward_ffn(x, residual, MHCMixes(pre=pre, post=post, comb=comb), input_ids=None)
+
+    expected = (x.float() + bias).to(torch.bfloat16)
+    moe.experts.assert_called_once()
+    torch.testing.assert_close(moe.experts.call_args.kwargs["hidden_states"], expected, rtol=0, atol=0)
+    moe.gate.assert_called_once()
+    torch.testing.assert_close(moe.gate.call_args.args[0], expected.float(), rtol=0, atol=0)
+    cast.assert_not_called()
+    if fuse_mhc:
+        fused.assert_called_once()
+        assert fused.call_args.kwargs["return_fp32"] is False
+        norm.assert_not_called()
+    else:
+        fused.assert_not_called()
+        norm.assert_called_once_with(x)
 
 
 @pytest.mark.parametrize("num_tokens", [0, 36, 37])
