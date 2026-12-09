@@ -196,6 +196,34 @@ def test_sparse_index_kpool_stops_at_last_cacheable_boundary():
     assert result == (36 if vllm_version_is("0.34.0") else 100)
 
 
+@pytest.mark.parametrize("dcp_size", [1, 4, 8])
+@pytest.mark.parametrize(
+    ("prompt_tokens", "checkpoint"),
+    [(14_756, 13_056), (117_975, 117_504), (13_056, 10_880)],
+)
+def test_sparse_index_kpool_materializes_reusable_dcp_checkpoint(dcp_size, prompt_tokens, checkpoint):
+    scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True, uses_sparse_index_kpool=True)
+    scheduler.vllm_config.kv_transfer_config.kv_connector = "MooncakeConnectorV2"
+    scheduler.cache_config.enable_prefix_caching = True
+    scheduler.mamba_partial_cache_hit = True
+    scheduler.hash_block_size = scheduler.cache_config.block_size = 2_176
+    scheduler.block_size = dcp_size * scheduler.hash_block_size
+    request = _request(num_computed_tokens=0, num_prompt_tokens=prompt_tokens, num_tokens=prompt_tokens)
+
+    # On main the native scheduler owns HBM APC. Only 0.34 registers the Ascend patch.
+    split = _mamba_block_aligned_split if vllm_version_is("0.34.0") else _original_mamba_block_aligned_split
+    chunk_ends = []
+    while request.num_computed_tokens < prompt_tokens:
+        budget = min(35_000, prompt_tokens - request.num_computed_tokens)
+        chunk = split(scheduler, request, num_new_tokens=budget)
+        assert 0 < chunk <= budget
+        request.num_computed_tokens += chunk
+        chunk_ends.append(request.num_computed_tokens)
+
+    # Even an exactly aligned prompt reserves one token for logit recomputation.
+    assert checkpoint in chunk_ends
+
+
 def test_sparse_index_kpool_does_not_round_small_chunk_to_zero():
     result = _mamba_block_aligned_split(
         _scheduler(is_kv_consumer=False, uses_sparse_index_kpool=True),
