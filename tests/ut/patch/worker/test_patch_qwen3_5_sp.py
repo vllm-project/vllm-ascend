@@ -10,6 +10,7 @@ from vllm.config import CompilationMode
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.models.common.ops import sequence_parallel
 from vllm_ascend.ops import linear_op
 from vllm_ascend.patch.worker import patch_qwen3_5
 from vllm_ascend.patch.worker.patch_qwen3_5 import enable_dense_sp
@@ -419,13 +420,13 @@ class _FakeDeviceOperator:
     @staticmethod
     def npu_all_gather_base_mm(x1, x2, hcom, world_size, *, bias=None, **kwargs):
         _FakeDeviceOperator.calls.append(("all_gather_mm", x1, x2, world_size, bias))
-        output = patch_qwen3_5.sp_all_gather(x1) @ x2
+        output = sequence_parallel.sp_all_gather(x1) @ x2
         return output if bias is None else output + bias
 
     @staticmethod
     def npu_mm_reduce_scatter_base(x1, x2, hcom, world_size, *, reduce_op="sum", **kwargs):
         _FakeDeviceOperator.calls.append(("mm_reduce_scatter", x1, x2, world_size))
-        return patch_qwen3_5.sp_reduce_scatter(x1 @ x2)
+        return sequence_parallel.sp_reduce_scatter(x1 @ x2)
 
 
 class _FakeQuantMethod:
@@ -479,19 +480,19 @@ class TestDenseSpFusedColumnOp:
     @pytest.fixture(autouse=True)
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: _make_fake_tp_group(2))
-        monkeypatch.setattr(patch_qwen3_5, "DeviceOperator", _FakeDeviceOperator)
-        monkeypatch.setattr(patch_qwen3_5, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
+        monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: _make_fake_tp_group(2))
+        monkeypatch.setattr(sequence_parallel, "DeviceOperator", _FakeDeviceOperator)
+        monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
         # Tests use 3-6 row tensors; the shard threshold (x.shape[0] * world_size)
         # must be lowered so the structural guard passes for these small inputs.
-        monkeypatch.setattr(patch_qwen3_5, "_DENSE_SP_FUSED_MIN_TOKENS", 2)
+        monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_MIN_TOKENS", 2)
 
     def test_fuses_all_gather_into_gemm(self, monkeypatch):
         gen = torch.Generator().manual_seed(0)
         weight = torch.randn(5, 4, generator=gen, dtype=torch.float64)
         gathered = torch.randn(6, 4, generator=gen, dtype=torch.float64)
         shard = torch.randn(3, 4, generator=gen, dtype=torch.float64)
-        monkeypatch.setattr(patch_qwen3_5, "sp_all_gather", lambda x: gathered)
+        monkeypatch.setattr(sequence_parallel, "sp_all_gather", lambda x: gathered)
 
         op = patch_qwen3_5.DenseSpAllGatherMmOp(_make_column_proj(weight))
         output, output_bias = op.apply(shard)
@@ -512,7 +513,7 @@ class TestDenseSpFusedColumnOp:
         weight = torch.randn(5, 4, generator=gen, dtype=torch.float64)
         bias = torch.randn(5, generator=gen, dtype=torch.float64)
         gathered = torch.randn(6, 4, generator=gen, dtype=torch.float64)
-        monkeypatch.setattr(patch_qwen3_5, "sp_all_gather", lambda x: gathered)
+        monkeypatch.setattr(sequence_parallel, "sp_all_gather", lambda x: gathered)
 
         op = patch_qwen3_5.DenseSpAllGatherMmOp(_make_column_proj(weight, bias=bias))
         output, output_bias = op.apply(torch.randn(3, 4, generator=gen, dtype=torch.float64))
@@ -526,7 +527,7 @@ class TestDenseSpFusedColumnOp:
         # suite), so the structural guard rejects the fusion.
         weight = torch.randn(5, 4, generator=gen, dtype=torch.float32)
         gathered = torch.randn(6, 4, generator=gen, dtype=torch.float32)
-        monkeypatch.setattr(patch_qwen3_5, "sp_all_gather", lambda x: gathered)
+        monkeypatch.setattr(sequence_parallel, "sp_all_gather", lambda x: gathered)
 
         op = patch_qwen3_5.DenseSpAllGatherMmOp(_make_column_proj(weight))
         output, _ = op.apply(torch.randn(3, 4, generator=gen, dtype=torch.float32))
@@ -540,13 +541,13 @@ class TestDenseSpFusedRowOp:
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
         fake_group = _make_fake_tp_group(2)
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: fake_group)
+        monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: fake_group)
         # CustomLinearOp.tp_rank resolves the group from linear_op's module.
         monkeypatch.setattr(linear_op, "get_tp_group", lambda: fake_group)
-        monkeypatch.setattr(patch_qwen3_5, "DeviceOperator", _FakeDeviceOperator)
-        monkeypatch.setattr(patch_qwen3_5, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
-        monkeypatch.setattr(patch_qwen3_5, "_DENSE_SP_FUSED_MIN_TOKENS", 2)
-        monkeypatch.setattr(patch_qwen3_5, "sp_reduce_scatter", lambda x: x[: x.shape[0] // 2])
+        monkeypatch.setattr(sequence_parallel, "DeviceOperator", _FakeDeviceOperator)
+        monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
+        monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_MIN_TOKENS", 2)
+        monkeypatch.setattr(sequence_parallel, "sp_reduce_scatter", lambda x: x[: x.shape[0] // 2])
 
     def test_zero_pads_then_fuses(self, monkeypatch):
         gen = torch.Generator().manual_seed(3)
@@ -578,7 +579,7 @@ class TestDenseSpFusedRowOp:
 
         # Force the fallback path by swapping the dtype allow-list to exclude
         # float64, so the structural guard rejects the same input.
-        monkeypatch.setattr(patch_qwen3_5, "_DENSE_SP_FUSED_DTYPES", (torch.float16,))
+        monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_DTYPES", (torch.float16,))
         fallback, _ = fused_op.apply(x)
 
         torch.testing.assert_close(fused, fallback)
@@ -726,11 +727,11 @@ class TestFusedDecoderFlow:
     def _fused_env(self, monkeypatch: pytest.MonkeyPatch):
         _FakeDeviceOperator.calls = []
         fake_group = _make_fake_tp_group(2)
-        monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: fake_group)
+        monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: fake_group)
         monkeypatch.setattr(linear_op, "get_tp_group", lambda: fake_group)
-        monkeypatch.setattr(patch_qwen3_5, "DeviceOperator", _FakeDeviceOperator)
-        monkeypatch.setattr(patch_qwen3_5, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
-        monkeypatch.setattr(patch_qwen3_5, "_DENSE_SP_FUSED_MIN_TOKENS", 2)
+        monkeypatch.setattr(sequence_parallel, "DeviceOperator", _FakeDeviceOperator)
+        monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_DTYPES", (torch.float64,))
+        monkeypatch.setattr(sequence_parallel, "_DENSE_SP_FUSED_MIN_TOKENS", 2)
 
     def _fused_column(self, out_features: int, in_features: int) -> "_CallableProjection":
         proj = _make_column_proj(torch.randn(out_features, in_features, dtype=torch.float64))
@@ -763,8 +764,8 @@ class TestFusedDecoderFlow:
             return x[: x.shape[0] // 2]
 
         with (
-            patch.object(patch_qwen3_5, "sp_all_gather", _gather),
-            patch.object(patch_qwen3_5, "sp_reduce_scatter", _scatter),
+            patch.object(sequence_parallel, "sp_all_gather", _gather),
+            patch.object(sequence_parallel, "sp_reduce_scatter", _scatter),
         ):
             output, residual = layer.forward(
                 hidden_states=torch.zeros(4, 2, dtype=torch.float64),
@@ -807,8 +808,8 @@ class TestFusedDecoderFlow:
         # 5 real tokens, TP=2: the fused gather produces 6 padded rows and
         # the patched attention must trim back to 5 before RoPE.
         with (
-            patch.object(patch_qwen3_5, "sp_all_gather", lambda x: x.repeat(2, 1)),
-            patch.object(patch_qwen3_5, "sp_reduce_scatter", lambda x: x[: x.shape[0] // 2]),
+            patch.object(sequence_parallel, "sp_all_gather", lambda x: x.repeat(2, 1)),
+            patch.object(sequence_parallel, "sp_reduce_scatter", lambda x: x[: x.shape[0] // 2]),
         ):
             out = patch_qwen3_5.AscendQwen3NextAttention.forward(
                 attention,
