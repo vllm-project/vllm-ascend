@@ -109,6 +109,10 @@ def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
         graph.replay()
         torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
 
+        # The resident lookup can leave holes before the valid rows.
+        _attend_resolved_rows(q, packed, physical.flip(1), num_kv_heads, output)
+        torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
+
 
 @requires_a3
 @torch.inference_mode()

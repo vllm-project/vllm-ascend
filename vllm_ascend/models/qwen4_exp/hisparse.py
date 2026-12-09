@@ -26,6 +26,7 @@ from vllm_ascend.attention.sfa_hisparse import (
     build_hisparse_prefill_staging_plan,
     finish_hisparse_kv_update,
 )
+from vllm_ascend.hisparse.cache_ops import packed_cache_row_capacity
 from vllm_ascend.ops.triton.qwen4_exp.qsa import expand_qsa_decode_indices
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
@@ -174,12 +175,7 @@ def _attend_resolved_rows(
     """Attend to the selected BF16 KV rows."""
     num_queries, _, dim = query.shape
     width = physical.shape[1]
-    pages = (width + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
-    # Physical IDs include inter-block gaps in the hot cache's row space.
-    blocks, block_size, _ = packed.shape
-    row_stride = packed.stride(1)
-    num_rows = (blocks - 1) * (packed.stride(0) // row_stride) + block_size
-    dense_decode = query.device.type == "npu" and lengths is not None
+    num_rows = packed_cache_row_capacity(packed)
     if lengths is None:
         # The eager resident lookup preserves holes. Keep the order of groups
         # and their causal tail when moving invalid rows to the end.
@@ -189,19 +185,13 @@ def _attend_resolved_rows(
         lanes = torch.arange(width, device=physical.device, dtype=torch.float32)
         order = torch.where(valid, lanes, lanes + width).argsort(dim=1)
         physical = physical.gather(1, order)
-    indices = torch.nn.functional.pad(physical, (0, pages * GBSA_PAGE_SIZE - width), value=-1)
-    rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (row_stride, 2 * dim, 1))
-    if dense_decode:
+    rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (packed.stride(1), 2 * dim, 1))
+    if query.device.type == "npu":
         # Keep masked lanes away from unmapped storage, which may contain NaNs.
         # Empty rows are cleared after attention.
-        source_indices = torch.where(indices < 0, indices[:, :1].clamp_min(0), indices)
-    else:
-        source_indices = indices.clamp_min(0)
-    selected = rows.index_select(0, source_indices.long().flatten())
-
-    if dense_decode:
-        # The resolver has already packed full groups and their causal tail into a dense prefix.
-        offsets = torch.arange(pages * GBSA_PAGE_SIZE, dtype=lengths.dtype, device=query.device)
+        source_indices = torch.where(physical < 0, physical[:, :1].clamp_min(0), physical)
+        selected = rows.index_select(0, source_indices.long().flatten())
+        offsets = torch.arange(width, dtype=lengths.dtype, device=query.device)
         mask = offsets[None, None, None, :] >= lengths[:, None, None, None]
         key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
 
@@ -218,6 +208,9 @@ def _attend_resolved_rows(
         output.copy_(result.squeeze(2)).masked_fill_(lengths[:, None, None] == 0, 0)
         return
 
+    pages = (width + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
+    indices = torch.nn.functional.pad(physical, (0, pages * GBSA_PAGE_SIZE - width), value=-1)
+    selected = rows.index_select(0, indices.clamp_min(0).long().flatten())
     selected.masked_fill_(indices.reshape(-1, 1, 1) < 0, 0)
     key, value = selected.reshape(num_queries * pages, GBSA_PAGE_SIZE, num_kv_heads, 2 * dim).split(dim, dim=-1)
     group_ids = torch.arange(width // GBSA_COMPRESS_RATIO, device=query.device, dtype=torch.int32)
@@ -257,6 +250,11 @@ def run_qsa_hisparse(
     num_decode_tokens = metadata.num_decode_tokens
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
+        logical = group.logical_topk_indices[decode]
+        if compact.device.type == "npu":
+            expand_qsa_decode_indices(compact[decode], logical, GBSA_COMPRESS_RATIO)
+        else:
+            logical.copy_(_expand_decode_indices(compact[decode]))
         lengths = None
         if (
             num_decode_tokens == num_tokens
@@ -264,7 +262,6 @@ def run_qsa_hisparse(
             and cache.all_context_pages_resident
             and resident.shape[1] == GBSA_PAGE_SIZE
         ):
-            logical = _expand_decode_indices(compact[decode])
             # The resident table is indexed by persistent request state, not batch order.
             block_table = cast(torch.Tensor, cache.block_table)
             request_states = cast(torch.Tensor, cache.runtime.request_state_indices)
@@ -280,16 +277,11 @@ def run_qsa_hisparse(
             physical.masked_fill_(~valid, -1)
             packed = resident
         else:
-            logical_topk = group.logical_topk_indices[decode]
-            if compact.device.type == "npu":
-                expand_qsa_decode_indices(compact[decode], logical_topk, GBSA_COMPRESS_RATIO)
-            else:
-                logical_topk.copy_(_expand_decode_indices(compact[decode]))
             group.set_logical_topk_ready(0)
             physical, lengths = cache.swap_in(
                 metadata.req_id_per_token[decode],
                 block_table=cache.source_block_table,
-                logical_topk_indices=logical_topk,
+                logical_topk_indices=logical,
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],
                 return_valid_counts=True,
