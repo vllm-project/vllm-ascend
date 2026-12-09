@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -114,3 +115,53 @@ def test_missing_end_event_uses_stream_fence(handler):
     end.query.assert_not_called()
     handler.shutdown()
     following.end_event.synchronize.assert_called_once_with()
+
+
+def test_shutdown_retains_descriptors_until_each_transfer_completes(handler, dma):
+    first = submit(handler, 1)
+    second = submit(handler, 2)
+    first_buffers, second_buffers = [
+        [weakref.ref(buffer) for buffer in (transfer.batch_src, transfer.batch_dst, transfer.batch_sizes)]
+        for transfer in (first, second)
+    ]
+    # The mock records tensor views passed to the native copy and would pin their bases.
+    dma.reset_mock()
+    first.end_event.synchronize.side_effect = RuntimeError("event wait failed")
+    synchronized = []
+
+    def drain_first_stream():
+        assert all(ref() is not None for ref in first_buffers + second_buffers)
+        synchronized.append(1)
+
+    def wait_for_second_event():
+        assert all(ref() is not None for ref in second_buffers)
+        synchronized.append(2)
+
+    first.stream.synchronize.side_effect = drain_first_stream
+    second.end_event.synchronize.side_effect = wait_for_second_event
+    del first, second
+
+    handler.shutdown()
+    assert synchronized == [1, 2]
+    assert not handler._transfers
+    assert not handler._transfers_by_id
+
+
+def test_shutdown_retains_pending_jobs_after_failed_stream_drain(handler):
+    first = submit(handler, 1)
+    second = submit(handler, 2)
+    first.end_event.synchronize.side_effect = RuntimeError("event wait failed")
+    first.stream.synchronize.side_effect = RuntimeError("stream drain failed")
+
+    with pytest.raises(RuntimeError, match="stream drain failed"):
+        handler.shutdown()
+    assert list(handler._transfers) == [first, second]
+    assert handler._transfers_by_id == {1: first, 2: second}
+    assert handler.src_tensors and handler.dst_tensors
+    second.end_event.synchronize.assert_not_called()
+
+    first.stream.synchronize.side_effect = None
+    handler.shutdown()
+    first.end_event.synchronize.assert_called_once_with()
+    assert first.stream.synchronize.call_count == 2
+    second.end_event.synchronize.assert_called_once_with()

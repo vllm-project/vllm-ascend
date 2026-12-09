@@ -108,6 +108,15 @@ class Transfer:
     def fence(self) -> torch.npu.Stream | torch.npu.Event:
         return self.stream if self.use_stream_fence else self.end_event
 
+    def synchronize(self) -> None:
+        if self.use_stream_fence:
+            self.stream.synchronize()
+            return
+        try:
+            self.end_event.synchronize()
+        except RuntimeError:
+            self.drain_after_event_error()
+
     def drain_after_event_error(self) -> None:
         logger.exception("KV offload completion failed for job %d", self.job_id)
         self.failed = True
@@ -331,17 +340,14 @@ class SingleDirectionNPUOffloadingHandler:
             transfer = self._transfers_by_id.get(job_id)
             if transfer is None:
                 continue
-            try:
-                transfer.fence.synchronize()
-            except RuntimeError:
-                transfer.drain_after_event_error()
+            transfer.synchronize()
             # Only step-synchronous loads are waited on before model execution.
             if transfer.failed and not self.npu_to_cpu:
                 raise RuntimeError(f"KV offload sync load job {job_id} failed")
 
     def shutdown(self) -> None:
         while self._transfers:
-            self._transfers[0].fence.synchronize()
+            self._transfers[0].synchronize()
             self._transfers.popleft()
         self._transfers_by_id.clear()
         self._stream_pool.clear()
