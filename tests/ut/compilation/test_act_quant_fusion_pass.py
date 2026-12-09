@@ -56,8 +56,14 @@ def test_fuses_dense_w8a8_decode_chain(pass_module):
         activated = torch.ops.npu.npu_swiglu(gate_up, dim=-1)
         return torch.ops.npu.npu_dynamic_quant(activated, dst_type=torch.int8)
 
+    inputs = [
+        torch.empty((2, 128), dtype=torch.int8),
+        torch.empty((128, 512), dtype=torch.int8),
+        torch.empty((512,), dtype=torch.float32),
+        torch.empty((2,), dtype=torch.float32),
+    ]
     with FakeTensorMode():
-        graph = pm.fwd_only(forward, pattern.get_inputs())
+        graph = pm.fwd_only(forward, inputs)
         assert matcher.apply(graph.graph) == 1
 
     graph.recompile()

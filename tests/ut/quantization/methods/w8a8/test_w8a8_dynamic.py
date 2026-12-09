@@ -57,7 +57,10 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
 
     def test_process_weights_after_loading(self):
         layer = SimpleNamespace(
-            weight=torch.nn.Parameter(torch.randint(-128, 127, (128, 256), dtype=torch.int8)),
+            weight=torch.nn.Parameter(
+                torch.randint(-128, 127, (128, 256), dtype=torch.int8),
+                requires_grad=False,
+            ),
             weight_scale=torch.nn.Parameter(torch.randn(256, 1, dtype=torch.bfloat16)),
             weight_offset=torch.nn.Parameter(torch.randn(256, 1, dtype=torch.bfloat16)),
         )
