@@ -38,6 +38,7 @@ def layer_norm_fwd_kernel(
     HAS_Z: tl.constexpr,
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
+    IS_SIGMOID: tl.constexpr,
     N_CORES: tl.constexpr,
 ):
     # Map the program id to the row of X_base and Y_base it should compute.
@@ -65,8 +66,12 @@ def layer_norm_fwd_kernel(
         cols = tl.arange(0, BLOCK_N)
         x = tl.load(X_base + cols, mask=cols < N, other=0.0).to(tl.float32)
         if HAS_Z and not NORM_BEFORE_GATE:
-            z = tl.load(Z_base + cols, mask=cols < N).to(tl.float32)
-            x *= z * tl.sigmoid(z)
+            z = tl.load(Z_base + cols, mask=cols < N, other=0.0).to(tl.float32)
+            if IS_SIGMOID:
+                x *= tl.sigmoid(z)
+            else:
+                x *= z * tl.sigmoid(z)
+            x = tl.where(cols < N, x, 0.0)
         if not IS_RMS_NORM:
             mean = tl.sum(x, axis=0) / N
             tl.store(Mean_base + row, mean)
@@ -85,8 +90,11 @@ def layer_norm_fwd_kernel(
         x_hat = (x - mean) * rstd if not IS_RMS_NORM else x * rstd
         y = x_hat * w + b if HAS_BIAS else x_hat * w
         if HAS_Z and NORM_BEFORE_GATE:
-            z = tl.load(Z_base + cols, mask=mask).to(tl.float32)
-            y *= z * tl.sigmoid(z)
+            z = tl.load(Z_base + cols, mask=mask, other=0.0).to(tl.float32)
+            if IS_SIGMOID:
+                y *= tl.sigmoid(z)
+            else:
+                y *= z * tl.sigmoid(z)
         # Write output
         tl.store(Y_base + cols, y, mask=mask)
 
@@ -101,7 +109,14 @@ def _layer_norm_fwd(
     group_size=None,
     norm_before_gate=True,
     is_rms_norm=False,
+    activation="swish",
 ):
+    if activation in ("swish", "silu"):
+        is_sigmoid = False
+    elif activation == "sigmoid":
+        is_sigmoid = True
+    else:
+        raise ValueError(f"Unsupported activation: {activation}")
     M, N = x.shape
     if group_size is None:
         group_size = N
@@ -150,6 +165,7 @@ def _layer_norm_fwd(
             BLOCK_N=BLOCK_N,
             NORM_BEFORE_GATE=norm_before_gate,
             IS_RMS_NORM=is_rms_norm,
+            IS_SIGMOID=is_sigmoid,
             N_CORES=MAX_CORES,
             num_warps=num_warps,
         )
@@ -170,7 +186,8 @@ class LayerNormFn(torch.autograd.Function):
         is_rms_norm=False,
         activation: str = "swish",
     ):
-        """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
+        """If z is not None, compute norm(x) * gate(z) if norm_before_gate, else norm(x * gate(z)),
+        where gate(z) is silu(z) for activation in ("swish", "silu") and sigmoid(z) for activation == "sigmoid"."""
 
         x_shape_og = x.shape
         # reshape input data into 2D tensor
@@ -194,5 +211,6 @@ class LayerNormFn(torch.autograd.Function):
             group_size=group_size,
             norm_before_gate=norm_before_gate,
             is_rms_norm=is_rms_norm,
+            activation=activation,
         )
         return y.reshape(x_shape_og)
