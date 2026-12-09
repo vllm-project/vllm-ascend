@@ -61,12 +61,11 @@
        each chunk is normed, rotated and stored through block pointers.
    3. K stage rides the same traversal and additionally copies the Z rows
        bit-exact (block-pointer load/store).
-- **Supported modes**: Ascend 950PR/950DT (A5) on the Triton-Ascend
-  backend; execution evidence on Ascend950DT. Atlas A2/A3 are not validated
-  for this operator (it uses the Triton-Ascend CANN `extension`
-  slice/compile-hint intrinsics and `num_vectorcore`), matching the other
-  Step5 operators. Eager and ACLGraph decode capture both work (the
-  wrapper allocates outputs and derives the grid from shapes only). The
+- **Supported modes**: Ascend A3 and 950PR/950DT (A5) on the
+  Triton-Ascend backend. A3 selects the [software E4M3FN store](step5_fp8_software.md)
+  through `STEP5_SOFTWARE_FP8`; A5 retains native FP8 conversion. A2 is not
+  validated. Eager and ACLGraph decode use shapes and hardware capability
+  metadata for dispatch, with no tensor readback. The
   fused path handles the configuration's allowed even `rotary_dim` values
   up to `proxy_dim`; there is no eager fallback.
 
@@ -104,6 +103,15 @@
 - `cos_sin_cache` must use the `[cos | sin]` layout with last dimension
   exactly `rotary_dim`; `positions` must index valid rows.
 - `rotary_dim <= head_dim`.
+- `positions` is a contiguous int32 or int64 vector with nonnegative valid
+  cache row indices within int32 range. On A3 an int64 vector is converted
+  to int32 on device before launch; this adds an allocation and a cast
+  kernel but does not modify the caller's tensor or synchronize to CPU.
+  Int32 inputs and A5 inputs use the existing path.
+- The hardware capability selects an FP8 or uint8 output pointer at launch;
+  this is one store specialization per device, fixed throughout serving.
+  A3 normalizes the position pointer to int32, so int64 caller metadata
+  does not add a second indexer-kernel specialization.
 - Specialization / recompilation profile: compile-time specialization
   comes from the `constexpr` head counts and flags (required: head chunking
   and the static head loops derive from them; fixed per layer shape) and
@@ -154,7 +162,9 @@ e4m3 mantissa); both require at least 99% of elements within tolerance.
 index_z is compared bit-exact. The inputs are the strided `split` views of one packed row (the
 production layout). Real Step5 indexer shape (`proxy_dim=256`,
 `sparse_indexer_rope_dim=32`, `rope_theta=1e7`) plus head-count variants,
-token counts from single-token decode to odd tiles. Coverage also includes
+token counts from single-token decode through odd tiles to 8192-token
+prefill, with both int32 and int64 position metadata. FP8 oracle conversion
+and decoding run on CPU because A3 has no native PyTorch FP8 cast. Coverage also includes
 zero-token inputs, full-RoPE geometry (`rotary_dim == head_dim`), and a
 large-mean/small-spread K row for the centered LayerNorm variance. A
 pos-0 identity test guards the pair/dims layout regression.

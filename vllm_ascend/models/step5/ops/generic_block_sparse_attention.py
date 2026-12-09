@@ -45,13 +45,13 @@ from functools import lru_cache
 
 import torch
 
+from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.ops.triton.step5.summary_update import append_current_region
 
 _SPARSE_PATTERN_PER_GROUP_PER_TOKEN = 4
 _MASK_CAUSAL = 1
 _MASK_UNION = 3
 _QUANT_NONE = 0
-_SOFTMAX_PRECISION_FP32 = 1
 _SOFTMAX_PRECISION_BF16 = 0
 _WINDOW_DISABLED = -1
 _RESIDUAL_BLOCK_MODE_DISABLED = 0
@@ -135,7 +135,7 @@ def gbsa_sparse_attention_metadata(
         layout_sparse_pattern=_SPARSE_PATTERN_PER_GROUP_PER_TOKEN,
         mask_mode=_MASK_CAUSAL,
         quant_mode=_QUANT_NONE,
-        softmax_precision=_SOFTMAX_PRECISION_FP32,
+        softmax_precision=get_current_hardware_profile().step5_gbsa_softmax_precision,
         is_consistent_topk=False,
     )
 
@@ -194,7 +194,7 @@ def gbsa_sparse_attention(
         layout_sparse_pattern=_SPARSE_PATTERN_PER_GROUP_PER_TOKEN,
         mask_mode=_MASK_CAUSAL,
         quant_mode=_QUANT_NONE,
-        softmax_precision=_SOFTMAX_PRECISION_FP32,
+        softmax_precision=get_current_hardware_profile().step5_gbsa_softmax_precision,
         is_consistent_topk=False,
     )
     out, _lse = generic_block_sparse_attention(

@@ -70,6 +70,7 @@ _EXPECTED_CAPABILITIES = {
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
+        HardwareCapability.STEP5_SOFTWARE_FP8,
         HardwareCapability.GMM1_SITU_QUANT_MSD,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
@@ -316,6 +317,21 @@ def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows
 )
 def test_minimax_m3_gbsa_bf16_softmax_precision_policy(device_type, expected_precision):
     assert get_hardware_profile(device_type).minimax_m3_gbsa_bf16_softmax_precision == expected_precision
+
+
+@pytest.mark.parametrize(
+    "device_type,software_fp8,softmax_precision",
+    [
+        (AscendDeviceType.A2, False, 1),
+        (AscendDeviceType.A3, True, 0),
+        (AscendDeviceType.A5, False, 1),
+        (AscendDeviceType._310P, False, 1),
+    ],
+)
+def test_step5_operator_policy(device_type, software_fp8, softmax_precision):
+    profile = get_hardware_profile(device_type)
+    assert profile.supports(HardwareCapability.STEP5_SOFTWARE_FP8) == software_fp8
+    assert profile.step5_gbsa_softmax_precision == softmax_precision
 
 
 def test_current_hardware_profile_uses_device_config() -> None:

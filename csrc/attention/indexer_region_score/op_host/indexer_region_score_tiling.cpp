@@ -113,6 +113,8 @@ ge::graphStatus Tiling(gert::TilingContext *context)
     }
     OP_CHECK_NULL_WITH_CONTEXT(context, context->GetPlatformInfo());
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+    OP_CHECK_IF(platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND910_93 && fullScore,
+        OP_LOGE(context, "Ascend A3 supports IDs-only execution; disable return_score"), return ge::GRAPH_FAILED);
     const uint32_t aic = platform.GetCoreNumAic(), aiv = platform.GetCoreNumAiv();
     OP_CHECK_IF(aic == 0 || aiv < 2, OP_LOGE(context, "invalid core counts"), return ge::GRAPH_FAILED);
     const uint32_t keyTile = qtype == ge::DT_FLOAT8_E4M3FN ? 512 : 256;

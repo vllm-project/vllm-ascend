@@ -37,8 +37,9 @@
        current row in the same tile, and store the FP8 summary at the row's
        slot. The close deliberately does NOT re-store the current row into
        the ring — the region is closed and never replayed again.
-- **Supported modes**: Ascend A5 only (950 series, Triton-Ascend; execution
-  evidence on Ascend950DT). Called on the decode forward path including ACLGraph
+- **Supported modes**: Ascend A3 and A5 (950 series), Triton-Ascend.
+  A3 uses [software E4M3FN encoding](step5_fp8_software.md), while A5
+  retains native FP8 conversion. Called on the decode forward path including ACLGraph
   capture/replay: the grid depends only on tensor shapes and the wrapper
   branches on `slots.numel()`, both static per capture bucket.
 
@@ -77,6 +78,11 @@
 - In-place behavior: `ring` and `mean` are mutated in place (that is the
   operator's purpose); `key`/`z`/index tensors are read-only.
 
+- The `SOFTWARE_FP8` constexpr follows the immutable hardware capability
+  `STEP5_SOFTWARE_FP8`: one encoding specialization per device, not per
+  token or sequence. Both paths preserve the fp32 -> bf16 -> E4M3FN
+  rounding stages, output layout and existing int64 cache addressing.
+
 ## Origin and Differences
 
 - **Origin**: Adapted from the upstream Triton implementation
@@ -96,6 +102,12 @@
     - `libdevice` comes from `tl.extra.cann` instead of `tl.extra.cuda`.
 
 ## Test Cases
+
+The suite runs on A3 and A5, using CPU PyTorch FP8 casts as the oracle.
+An exact-byte regression case places the region mean just above an FP8
+midpoint; it detects loss of the required intermediate BF16 rounding in
+all three summary-update modes. The shared encoder also has exhaustive
+BF16 and FP32 rounding-boundary tests in `test_step5_fp8_software.py`.
 
 Single-operator tests replay decode sequences against a pure-torch
 reference: ring stores are compared bit-exact (bf16 identity); FP8 summary
