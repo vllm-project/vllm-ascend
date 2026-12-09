@@ -724,7 +724,9 @@ def initialize_pp_cpu_count_sync(runner):
             isinstance(target, ast.Attribute) and target.attr == "sync_spec_pp_cpu_counts" for target in node.targets
         )
     )
-    exec(compile(ast.Module(body=[assignment], type_ignores=[]), "model_runner.py", "exec"), {"self": runner})
+    namespace: dict[str, Any] = {"self": runner, "vllm_config": getattr(runner, "vllm_config", None)}
+    load_definitions("vllm_ascend/worker/spec_decode_utils.py", {"get_num_scheduled_spec_tokens"}, namespace)
+    exec(compile(ast.Module(body=[assignment], type_ignores=[]), "model_runner.py", "exec"), namespace)
 
 
 @pytest.mark.parametrize(

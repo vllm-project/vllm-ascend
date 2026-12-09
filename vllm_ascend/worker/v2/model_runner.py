@@ -136,6 +136,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+from vllm_ascend.worker.spec_decode_utils import get_num_scheduled_spec_tokens
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -260,7 +261,7 @@ class NPUModelRunner(GPUModelRunner):
         # use device lengths instead of exact CPU lengths.
         self.sync_spec_pp_cpu_counts = (
             self.use_pp
-            and self.num_speculative_steps > 0
+            and get_num_scheduled_spec_tokens(vllm_config, self.num_speculative_steps) > 0
             and self.model_config.architecture
             in (
                 "KimiLinearForCausalLM",
@@ -719,7 +720,14 @@ class NPUModelRunner(GPUModelRunner):
         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
         # The speculator owns separate builders and graph buffers for these
         # layers. Building them with target lengths submits unused schedules.
-        if draft_layer_names:
+        # Draft groups created via no_attn_metadata_layer_names have no metadata builders.
+        if draft_layer_names and any(
+            group.layer_names
+            and all(name in draft_layer_names for name in group.layer_names)
+            and getattr(group, "metadata_builders", True)
+            for groups in self.attn_groups
+            for group in groups
+        ):
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
         self.use_fia = any(
             (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
@@ -1621,6 +1629,9 @@ class NPUModelRunner(GPUModelRunner):
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
             return False
+
+        if getattr(self.speculator, "context_kv_only", False) is True:
+            return True
 
         if is_deepseek_v41(self.model_config.hf_config):
             spec = self.speculative_config

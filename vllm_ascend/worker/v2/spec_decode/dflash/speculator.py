@@ -44,7 +44,7 @@ def detect_draft_attn_architecture(
             group.get_metadata_builder(0)
             for groups in attn_groups
             for group in groups
-            if issubclass(group.backend, AscendMLABackend)
+            if issubclass(group.backend, AscendMLABackend) and getattr(group, "metadata_builders", True)
         ]
         use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
         use_flashmla = all(
@@ -122,11 +122,9 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
 
-    if not vllm_version_is("0.33.0"):
-
-        def supports_batch_sharded_draft_logits(self) -> bool:
-            # NPU draft-logits kernels index the cache by request state.
-            return False
+    def supports_batch_sharded_draft_logits(self) -> bool:
+        # NPU draft-logits kernels index the cache by request state.
+        return False
 
     @draft_config_context()
     def load_draft_model(
@@ -241,7 +239,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
-        self._lmhead_tp_validate_draft_sampling()
+        if getattr(self, "context_kv_only", False) is not True:
+            self._lmhead_tp_validate_draft_sampling()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -321,7 +320,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 group.get_metadata_builder(0).flashmla_state
                 for groups in self.attn_groups
                 for group in groups
-                if not windowed_flashmla_layers.isdisjoint(group.layer_names)
+                if getattr(group, "metadata_builders", True)
+                and not windowed_flashmla_layers.isdisjoint(group.layer_names)
             )
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
