@@ -1762,7 +1762,7 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
     groups.append([make_group(3, "qsa", qsa)])
 
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=0, parallel_config=None),
+        vllm_config=SimpleNamespace(num_speculative_tokens=0, num_spec_tokens_for_verification=0, parallel_config=None),
         max_model_len=16,
         _align_mode=False,
         prefix_caching=False,
