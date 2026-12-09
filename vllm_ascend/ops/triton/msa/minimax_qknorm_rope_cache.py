@@ -123,7 +123,9 @@ def _minimax_qknorm_rope_cache_kernel(
         if QUERY_FP8:
             # Match the former BF16 output followed by clamp + FP8 cast.
             q = q.to(packed.dtype.element_ty).to(tl.float32)
-            q = tl.minimum(tl.maximum(q, -FP8_E4M3_MAX), FP8_E4M3_MAX)
+            # Native clamp preserves NaNs; Triton's default min/max does not.
+            q = tl.maximum(q, -FP8_E4M3_MAX, propagate_nan=tl.PropagateNan.ALL)
+            q = tl.minimum(q, FP8_E4M3_MAX, propagate_nan=tl.PropagateNan.ALL)
         tl.store(query + offsets, q)
         slot = tl.load(slots + token, token < NUM_SLOTS, other=-1).to(tl.int64)
         if slot >= 0:
