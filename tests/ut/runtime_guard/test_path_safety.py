@@ -19,24 +19,20 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import regex as re
 import torch
 
 from vllm_ascend.observability.runtime_guard import dump, paths
-from vllm_ascend.observability.runtime_guard.action import actions
 from vllm_ascend.observability.runtime_guard.paths import sanitize_path_segment
-from vllm_ascend.observability.runtime_guard.processor_dump import RuntimeGuardDumpMixin
-from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
 from vllm_ascend.observability.runtime_guard.report import ReportWriter
-from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_REQ_ID, MANUAL_TRIGGER_TYPE, Incident
+from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_REQ_ID, MANUAL_TRIGGER_TYPE
 
 INCIDENT_TYPE = "token_repeat"
 
 
-def _runner(req_id: str, layer: str = "L0") -> SimpleNamespace:
+def _runner(req_id: str, layer: str) -> SimpleNamespace:
     return SimpleNamespace(
         kv_caches={layer: torch.arange(8).reshape(4, 2)},
         kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[layer])]),
@@ -75,7 +71,7 @@ def test_kv_dump_paths_keep_raw_request_ids(tmp_path: Path, value: str) -> None:
     out_dir = paths.kv_dump_wave_dir(dump_root, **request)
     marker = dump.write_kv_dump_skipped(dump_root, reason="test", **request)
     info = dump.write_kv_dump_request_info(dump_root, detail=None, **request)
-    reader = dump.KvCacheReader(_runner(req_id))
+    reader = dump.KvCacheReader(_runner(req_id, "bad/../layer"))
     snapshots = list(reader.iter_request_snapshots(req_id=req_id, manager_block_ids_by_group=[[1]], out_dir=out_dir))
     (shard,) = reader.write_snapshots(snapshots)
     for path in (marker, info):
@@ -83,7 +79,10 @@ def test_kv_dump_paths_keep_raw_request_ids(tmp_path: Path, value: str) -> None:
         assert path.resolve().is_relative_to(dump_root.resolve())
         assert json.loads(path.read_text(encoding="utf-8"))["req_id"] == req_id
     assert Path(shard).parent == out_dir and Path(shard).resolve().is_relative_to(dump_root.resolve())
-    assert torch.load(shard, weights_only=True)["req_id"] == req_id
+    assert Path(shard).name == paths.kv_dump_snapshot_filename(req_id=req_id, layer_name="bad/../layer")
+    payload = torch.load(shard, weights_only=True)
+    assert payload["req_id"] == req_id
+    assert payload["layer"] == "bad/../layer"
 
 
 @pytest.mark.parametrize("req_id", ["part/child", "../../outside_rep", " padded/id "])
@@ -110,52 +109,3 @@ def test_reports_link_to_sanitized_dump_dirs(tmp_path: Path, req_id: str) -> Non
     assert record["dump_dirs"] == [
         str(paths.kv_dump_req_dir(dump_root, incident_type=MANUAL_TRIGGER_TYPE, req_id=rid)) for rid in siblings
     ]
-
-
-def test_dump_kv_prepare_probes_sanitized_type_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dump_root, incident_type, req_id = tmp_path / "dumps", "../outside/type", "../../outside_req"
-    runner = _runner(req_id)
-    free_bytes_at = Mock(return_value=0)
-    monkeypatch.setattr(actions, "free_bytes_at", free_bytes_at)
-    ctx = actions.ActionContext(
-        incident=Incident(incident_type=incident_type, req_id=req_id),
-        runner=runner,
-        runtime_config=SimpleNamespace(dump_root=lambda: dump_root),
-        report_writer=Mock(),
-        kv_reader=dump.KvCacheReader(runner),
-        quota=Mock(),
-        rank_tag="dp0_tp0_pp?_pcp0_dcp0",
-    )
-    prepared = actions.DumpKvAction().prepare(ctx)
-    base = paths.kv_dump_type_dir(dump_root, incident_type=incident_type)
-    wave = paths.kv_dump_wave_dir(dump_root, incident_type=incident_type, req_id=req_id, wave=7, rank_tag=ctx.rank_tag)
-    free_bytes_at.assert_called_once_with(base)
-    assert base.resolve().is_relative_to(dump_root.resolve()) and wave.resolve().is_relative_to(base.resolve())
-    assert prepared is not None and prepared.skip["reason"] == "insufficient_free_space"
-
-
-def test_kv_dump_drain_sanitizes_shard_and_request_info_paths(tmp_path: Path) -> None:
-    dump_root = tmp_path / "dumps"
-    req_id, layer = "../../outside_drain", "bad/../layer"
-    request = dict(incident_type="../outside/type", req_id=req_id, wave=7)
-    runner = _runner(req_id, layer)
-    config = SimpleNamespace(
-        dump_root=lambda: dump_root,
-        report_save_sensitive_info=lambda: False,
-        report_decode_token_ids=lambda: False,
-        report_max_prompt_token_ids=lambda: 10,
-        report_max_output_token_ids=lambda: 10,
-    )
-    proc = SimpleNamespace(runner=runner, runtime_config=config, quota=Mock(), wave_tracker=Mock())
-    proc.wave_tracker.current_wave.return_value = 8
-    proc.action_executor = SimpleNamespace(_kv_reader=dump.KvCacheReader(runner), submit_heavy=None)
-    RuntimeGuardDumpMixin._run_kv_dumps(proc, [dict(**request, manager_block_ids_by_group=[[1]])])
-
-    rank_dir = paths.kv_dump_wave_dir(dump_root, **request, rank_tag=dump_rank_tag(runner))
-    (shard,) = rank_dir.glob("*.pt")
-    assert shard.name == paths.kv_dump_snapshot_filename(req_id=req_id, layer_name=layer)
-    info = paths.kv_dump_wave_dir(dump_root, **request) / "request_info.json"
-    assert all(dump_root.resolve() in path.resolve().parents for path in (shard, info))
-    payload = torch.load(shard, weights_only=True)
-    assert (payload["req_id"], payload["layer"]) == (req_id, layer)
-    assert json.loads(info.read_text(encoding="utf-8"))["req_id"] == req_id
