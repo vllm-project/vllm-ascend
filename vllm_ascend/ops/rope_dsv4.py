@@ -10,6 +10,7 @@ from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 
 from vllm_ascend.utils import speculator_uses_target_hidden_states
+from vllm_ascend.worker.spec_decode_utils import get_num_scheduled_spec_tokens
 
 _ROPE_RUNTIME_VIEW_CACHE_SIZE = 32
 
@@ -323,35 +324,29 @@ class ComplexExpRotaryEmbedding(nn.Module):
                 ).float()
             self.register_buffer("flashmla_rope_table", tables[config_key], persistent=False)
 
-        use_eagle = (
-            vllm_config is not None
-            and vllm_config.speculative_config is not None
-            and speculator_uses_target_hidden_states(vllm_config.speculative_config)
+        spec = vllm_config.speculative_config if vllm_config is not None else None
+        num_draft_steps = (
+            get_num_scheduled_spec_tokens(vllm_config, spec.num_speculative_tokens or 0)
+            if spec is not None and speculator_uses_target_hidden_states(spec)
+            else 0
         )
-        num_speculative_tokens = vllm_config.speculative_config.num_speculative_tokens if use_eagle else None
-
-        if config_key not in _ROPE_STATE.runtime_buffer:
-            _ROPE_STATE.runtime_buffer[config_key] = {}
-            if num_speculative_tokens is not None:
-                _ROPE_STATE.spec_runtime_buffer[config_key] = {}
+        target_buffers = _ROPE_STATE.runtime_buffer.setdefault(config_key, {})
+        draft_buffers = _ROPE_STATE.spec_runtime_buffer.setdefault(config_key, {}) if num_draft_steps else {}
 
         target_device = current_platform.device_type
         max_batch_size = vllm_config.scheduler_config.max_num_batched_tokens
         for grp in rope_groups:
-            if grp not in _ROPE_STATE.runtime_buffer[config_key]:
-                buf_cos = torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                buf_sin = torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                _ROPE_STATE.runtime_buffer[config_key][grp] = (buf_cos, buf_sin)
-                if num_speculative_tokens is not None:
-                    buf_cos = [
-                        torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                        for _ in range(num_speculative_tokens)
-                    ]
-                    buf_sin = [
-                        torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                        for _ in range(num_speculative_tokens)
-                    ]
-                    _ROPE_STATE.spec_runtime_buffer[config_key][grp] = (buf_cos, buf_sin)
+            if grp not in target_buffers:
+                target_buffers[grp] = (
+                    torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device),
+                    torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device),
+                )
+            if num_draft_steps and grp not in draft_buffers:
+                cos, sin = target_buffers[grp]
+                draft_buffers[grp] = (
+                    [torch.ones_like(cos) for _ in range(num_draft_steps)],
+                    [torch.zeros_like(sin) for _ in range(num_draft_steps)],
+                )
 
     @staticmethod
     def precompute_freqs_cis(

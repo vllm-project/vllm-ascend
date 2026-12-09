@@ -5,6 +5,14 @@
 import numpy as np
 
 
+def get_num_scheduled_spec_tokens(vllm_config: object, fallback: int) -> int:
+    """Use the upstream scheduled count when available, including zero."""
+    count = getattr(vllm_config, "num_scheduled_spec_tokens", fallback)
+    if isinstance(count, int) and not isinstance(count, bool):
+        return count
+    return fallback
+
+
 def correct_optimistic_seq_lens_cpu(
     optimistic_seq_lens_cpu_np: np.ndarray,
     prev_positions_np: np.ndarray,

@@ -133,7 +133,7 @@ if TYPE_CHECKING:
 
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
-from vllm.v1.worker.utils import customize_layer_config
+from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
 from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
@@ -387,6 +387,12 @@ def build_attn_metadata(
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
+    # Keep cache-group indices aligned with block_tables and slot_mappings.
+    attn_groups = [groups_with_metadata_builders(groups) for groups in attn_groups]
+    # An empty cache-group list still goes through DCP config validation.
+    if attn_groups and not any(attn_groups):
+        return {}
+
     if seq_lens_np is None:
         if seq_lens_cpu_upper_bound is not None:
             # FIA needs a CPU-side seq_lens upper bound for each request when

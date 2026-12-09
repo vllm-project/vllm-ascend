@@ -292,6 +292,37 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
 
 
+@pytest.mark.parametrize("configured_tokens", [5, 16])
+def test_context_only_prefill_uses_plain_dsa_buffers(configured_tokens):
+    config = _make_vllm_config(num_speculative_tokens=configured_tokens)
+    config.num_scheduled_spec_tokens = 0
+    with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=_mock_dsa_kv_plan()):
+        builder = AscendDSAMetadataBuilder(
+            _make_kv_cache_spec(1), ["model.layers.0.self_attn.attn"], config, torch.device("cpu")
+        )
+    assert builder.decode_threshold == builder.reorder_batch_threshold == 1
+    assert builder.spec_slot_mapping is None
+    assert builder.dspark_swa_indices_buffer is None
+    assert builder.slot_mapping.shape[0] == config.scheduler_config.max_num_batched_tokens
+    assert builder.sas_metadata_buffer.numel() == builder.sas_metadata_buffer_size
+
+
+@pytest.mark.parametrize(("sample_from_anchor", "expected_width"), [(True, 128), (False, 256)])
+def test_dspark_builder_sizes_swa_buffer_for_query_layout(sample_from_anchor, expected_width):
+    config = _make_vllm_config(num_speculative_tokens=4)
+    config.model_config.hf_config.sliding_window = 124
+    config.speculative_config.method = "dspark"
+    config.speculative_config.draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(sample_from_anchor=sample_from_anchor)
+    )
+    with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=_mock_dsa_kv_plan()):
+        builder = AscendDSAMetadataBuilder(
+            _make_kv_cache_spec(1), ["model.layers.0.self_attn.attn"], config, torch.device("cpu")
+        )
+    assert builder.dspark_swa_indices_buffer is not None
+    assert builder.dspark_swa_indices_buffer.shape[-1] == expected_width
+
+
 @pytest.mark.parametrize(
     ("cube_cores", "vector_cores", "expected_capacity"),
     [(32, 64, 1024), (96, 192, 3072)],
