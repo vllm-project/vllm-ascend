@@ -40,6 +40,7 @@ from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommuni
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
     count_allgather_tokens,
@@ -55,6 +56,13 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 # mask per micro-batch. Read directly rather than through _EXTRA_CTX: the
 # proxy cannot create the list atomically, which DBO needs.
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
+
+
+def _local_expert_slice(num_physical_experts: int, ep_size: int, ep_rank: int) -> slice:
+    if num_physical_experts % ep_size:
+        raise ValueError("The number of physical experts must be divisible by EP size")
+    count = num_physical_experts // ep_size
+    return slice(ep_rank * count, (ep_rank + 1) * count)
 
 
 @contextmanager
@@ -116,11 +124,9 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
 
     def _set_local_expert_range(self, expert_load_view: torch.Tensor) -> None:
         ep_group = get_ep_group()
-        num_physical_experts = expert_load_view.shape[-1]
-        if num_physical_experts % ep_group.world_size:
-            raise ValueError("The number of physical experts must be divisible by EP size")
-        self.local_expert_count = num_physical_experts // ep_group.world_size
-        self.local_expert_start = ep_group.rank_in_group * self.local_expert_count
+        slots = _local_expert_slice(expert_load_view.shape[-1], ep_group.world_size, ep_group.rank_in_group)
+        self.local_expert_count = slots.stop - slots.start
+        self.local_expert_start = slots.start
 
     def set_layer_state(
         self,
@@ -315,6 +321,8 @@ class AscendEplbState(_eplb_state.EplbState):
         self._exporter: PlacementExporter | None = None
         self._placement_model_roles: dict[str, str] = {}
         self._last_included_load_steps: torch.Tensor | None = None
+        self._has_local_load_windows = False
+        self._record_local_window_in_step = False
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
@@ -380,7 +388,8 @@ class AscendEplbState(_eplb_state.EplbState):
         """Build the EP-aware layout and initialize custom load statistics."""
         if self._hixl_session is not None:
             raise RuntimeError("Cannot add EPLB models after HIXL initialization")
-        token = EXPERT_MAPPING_EP_SIZE.set(get_ep_group().world_size)
+        ep_group = get_ep_group()
+        token = EXPERT_MAPPING_EP_SIZE.set(ep_group.world_size)
         try:
             with _configured_upstream_policy(
                 self.parallel_config.eplb_config.policy,
@@ -397,6 +406,13 @@ class AscendEplbState(_eplb_state.EplbState):
         # which already carries the new mapping by the time the tables refresh.
         key = hash_config_cached(model_config)
         model_state = self.model_states[key]
+        if (
+            isinstance(getattr(self, "policy", None), StairEplbPolicy)
+            and self.is_async
+            and not self.parallel_config.enable_elastic_ep
+            and ep_group.world_size > 1
+        ):
+            self._init_local_load_window(model_state, ep_group.world_size, ep_group.rank_in_group)
         model_state._allgather_physical_map = model_state.physical_to_logical_map.clone()
         if self._tracks_load_sample_axis:
             self._initialize_load_stats_state(model_state)
@@ -411,6 +427,14 @@ class AscendEplbState(_eplb_state.EplbState):
             with gpu_sync_allowed():
                 model_state._placement_export_map = model_state.physical_to_logical_map.to("cpu", copy=True)
             model_state._on_placement_layer_committed = lambda r=role: exporter.mark_committed(r)
+
+    def _init_local_load_window(self, model_state: Any, ep_size: int, ep_rank: int) -> None:
+        window = model_state.expert_load_window
+        slots = _local_expert_slice(window.shape[-1], ep_size, ep_rank)
+        # Upstream supplies an empty full-width window during registration.
+        model_state.expert_load_window = window.new_zeros((*window.shape[:-1], slots.stop - slots.start))
+        model_state._local_load_window_slice = slots
+        self._has_local_load_windows = True
 
     def enable_placement_export(self, path: str) -> None:
         if getattr(self, "model_states", None):
@@ -480,10 +504,10 @@ class AscendEplbState(_eplb_state.EplbState):
             return None
         ep_group = get_ep_group()
         ep_size = ep_group.world_size
-        if ep_size < 1 or window.shape[-1] % ep_size != 0:
-            return None
-        slots = window.shape[-1] // ep_size
-        local_slice = slice(ep_group.rank_in_group * slots, (ep_group.rank_in_group + 1) * slots)
+        if getattr(model_state, "_local_load_window_slice", None) is None:
+            if ep_size < 1 or window.shape[-1] % ep_size != 0:
+                return None
+            window = window[..., _local_expert_slice(window.shape[-1], ep_size, ep_group.rank_in_group)]
         if included_steps is not None:
             if included_steps.numel() == 0:
                 return None
@@ -493,10 +517,10 @@ class AscendEplbState(_eplb_state.EplbState):
             )
             mask = phys_slots >= 0
             if mask.any():
-                selected = window.index_select(0, phys_slots[mask].to(window.device))[:, :, local_slice]
+                selected = window.index_select(0, phys_slots[mask].to(window.device))
                 local_load[mask.to(window.device)] = selected.sum(dim=-1, dtype=torch.float32)
         else:
-            local_load = window[:, :, local_slice].sum(dim=-1, dtype=torch.float32)
+            local_load = window.sum(dim=-1, dtype=torch.float32)
         if ep_size == 1:
             with gpu_sync_allowed():
                 count = int((local_load > 0).sum().item())
@@ -691,12 +715,13 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> PreparedLoadStats:
         values = physical_stats.values
         num_logical_experts = model_state.model.num_logical_experts
-        invalid_expert = torch.full_like(model_state.physical_to_logical_map, num_logical_experts)
-        logical_indices = torch.where(
-            model_state.physical_to_logical_map >= 0,
-            model_state.physical_to_logical_map,
-            invalid_expert,
-        ).to(device=values.device, dtype=torch.long)
+        physical_to_logical = model_state.physical_to_logical_map
+        local_slice = getattr(model_state, "_local_load_window_slice", None)
+        if local_slice is not None:
+            physical_to_logical = physical_to_logical[..., local_slice]
+        logical_indices = physical_to_logical.masked_fill(physical_to_logical < 0, num_logical_experts).to(
+            device=values.device, dtype=torch.long
+        )
         logical_values = values.new_zeros((*values.shape[:-1], num_logical_experts + 1))
         if values.ndim > logical_indices.ndim:
             logical_indices = logical_indices.unsqueeze(0).expand(values.shape[0], -1, -1)
@@ -764,11 +789,33 @@ class AscendEplbState(_eplb_state.EplbState):
                         self._load_stats_window_start_index + 1
                     ) % self.expert_load_window_size
                 self._load_stats_window_write_index = (index + 1) % self.expert_load_window_size
-        super().step(
-            is_dummy=is_dummy,
-            is_profile=is_profile,
-            log_stats=log_stats,
+        self._record_local_window_in_step = getattr(self, "_has_local_load_windows", False) and not (
+            is_dummy or is_profile
         )
+        try:
+            super().step(is_dummy=is_dummy, is_profile=is_profile, log_stats=log_stats)
+        finally:
+            self._record_local_window_in_step = False
+
+    def _should_record_current_step(self, log_stats: bool = False) -> bool:
+        should_record = super()._should_record_current_step(log_stats=log_stats)
+        if not self._record_local_window_in_step:
+            return should_record
+
+        # Both pinned upstream steps check this first after balancedness logging,
+        # immediately before copying the pass. Consume the flag here so the
+        # later check that sets the next forward's gate uses the regular result.
+        self._record_local_window_in_step = False
+        if should_record:
+            cursor = self.expert_load_window_step
+            for model_state in self.model_states.values():
+                load_pass = model_state.expert_load_pass
+                slots = getattr(model_state, "_local_load_window_slice", None)
+                sample = load_pass if slots is None else load_pass[..., slots]
+                model_state.expert_load_window[cursor].copy_(sample)
+                load_pass.zero_()
+            self.expert_load_window_step = (cursor + 1) % self.expert_load_window_size
+        return False
 
     def _sync_load_pass(self, *args: Any, **kwargs: Any) -> list[torch.Tensor]:
         """Observability hook point; upstream owns the behaviour.
@@ -923,7 +970,7 @@ class AscendEplbState(_eplb_state.EplbState):
         else:
             if getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None:
                 self._maybe_evaluate_and_export_placement(included_steps=self._resolve_included_load_steps())
-            result = super().rearrange(
+            result = self._rearrange_with_full_windows(
                 is_profile=is_profile,
                 rank_mapping=rank_mapping,
             )
@@ -933,6 +980,28 @@ class AscendEplbState(_eplb_state.EplbState):
         if not is_profile:
             self._has_fresh_recorded_load = False
         return result
+
+    def _rearrange_with_full_windows(
+        self,
+        is_profile: bool,
+        rank_mapping: dict[int, int] | None,
+    ) -> torch.Tensor | None:
+        # The upstream profile path scatters against the full physical map.
+        # Reconstruct that input only for the duration of the fallback call.
+        local_windows = []
+        try:
+            for model_state in self.model_states.values():
+                slots = getattr(model_state, "_local_load_window_slice", None)
+                if slots is None:
+                    continue
+                window = model_state.expert_load_window
+                width = model_state.physical_to_logical_map.shape[-1]
+                local_windows.append((model_state, window))
+                model_state.expert_load_window = torch.nn.functional.pad(window, (slots.start, width - slots.stop))
+            return super().rearrange(is_profile=is_profile, rank_mapping=rank_mapping)
+        finally:
+            for model_state, window in local_windows:
+                model_state.expert_load_window = window
 
     def drain_async(self) -> None:
         """Acknowledge changed-layer and no-op results through one lifecycle."""
