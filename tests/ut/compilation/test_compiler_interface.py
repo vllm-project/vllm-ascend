@@ -256,7 +256,6 @@ def test_load_replays_cached_entry_when_signature_matches(tmp_path, monkeypatch)
 @pytest.mark.parametrize(
     "signature",
     [
-        "arg0_1 = args",
         "arg0_1, = args",
         "arg0_1,\t=  args",
     ],
@@ -342,3 +341,18 @@ def test_load_falls_back_when_validation_errors(tmp_path, monkeypatch):
 
     assert fn == "fresh_fn"
     assert logger_mock.warning.called
+
+
+@pytest.mark.parametrize(
+    ("body", "arity"),
+    [
+        ("# arg0_1 = args\n    x, sym, y = args", 3),
+        ("x, y = args_other", None),
+        ("x = args", None),
+        ("x, *rest = args", None),
+        ("args = other\n    x, y = args", None),
+    ],
+)
+def test_cached_kernel_arity_uses_entry_unpack(body, arity):
+    source = "def helper(*args):\n    x, = args\n" + f"def kernel(*args):\n    {body}\n"
+    assert ci._cached_kernel_arity(source) == arity

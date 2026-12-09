@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import ast
 import copy
 import functools
 import os
@@ -22,7 +23,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, cast
 
-import regex as re
 import torch
 import torch.fx as fx
 import torch_npu
@@ -240,6 +240,28 @@ def npugraph_ex_compile(
         return compiled_fn, None
 
 
+def _cached_kernel_arity(source: str) -> int | None:
+    """Recognize a fixed unpack of the generated entry point's positional inputs."""
+    module = ast.parse(source)
+    kernels = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "kernel"]
+    if len(kernels) != 1:
+        return None
+    kernel = kernels[0]
+    params = kernel.args
+    if kernel.decorator_list or params.vararg is None or params.posonlyargs or params.args:
+        return None
+    # Only the entry unpack proves the arity. Later statements may rebind args.
+    first = kernel.body[0]
+    if not isinstance(first, ast.Assign) or len(first.targets) != 1:
+        return None
+    if not isinstance(first.value, ast.Name) or first.value.id != params.vararg.arg:
+        return None
+    target = first.targets[0]
+    if isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(item, ast.Name) for item in target.elts):
+        return len(target.elts)
+    return None
+
+
 class AscendCompiler(CompilerInterface):
     """
     AscendCompiler is a custom compiler interface for the Ascend platform.
@@ -332,15 +354,15 @@ class AscendCompiler(CompilerInterface):
                 logger.warning("npugraph_ex cache validation failed for key %s: %s; recompiling", key, error)
 
         if py_code:
-            signature_match = re.search(r"(arg\d+_1(?:\s*,\s*arg\d+_1)*\s*,?)\s*=\s*args", py_code)
-            if signature_match is None:
-                logger.debug(
-                    "npugraph_ex cache signature pattern not found for key %s; skipping arity validation",
-                    key,
-                )
+            try:
+                cached_arity = _cached_kernel_arity(py_code)
+            except (SyntaxError, ValueError, RecursionError) as error:
+                logger.warning("Invalid npugraph_ex cache source for key %s: %s; recompiling", key, error)
+                py_code = None
             else:
-                cached_arity = len(re.findall(r"arg\d+_1", signature_match.group(1)))
-                if cached_arity != len(example_inputs):
+                if cached_arity is None:
+                    logger.debug("Unknown npugraph_ex kernel input layout for key %s", key)
+                elif cached_arity != len(example_inputs):
                     logger.warning(
                         "npugraph_ex cache entry for key %s has a mismatched kernel signature "
                         "(cached %d args vs %d graph inputs); ignoring it and recompiling",
