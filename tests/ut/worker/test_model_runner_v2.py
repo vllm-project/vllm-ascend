@@ -2778,7 +2778,8 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1
     from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
     from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
-    runner, _, _ = _device_length_runner("kimi_linear")
+    runner, output, batch = _device_length_runner("kimi_linear")
+    runner.num_computed_tokens_stream = Mock()
     runner.model_config.architecture = "KimiK31ForConditionalGeneration"
     runner.parallel_config = SimpleNamespace(
         pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size
@@ -2813,13 +2814,13 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1
         ],
         *runner.speculator.attn_groups,
     ]
-    return runner
+    return runner, output, batch
 
 
 @pytest.mark.parametrize("draft_backend", [AscendMLABackend, AscendFlashAttentionBackend])
 @pytest.mark.parametrize("dcp_size", [1, 2])
 def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend, dcp_size):
-    runner = _kimi_dflash_device_length_runner(draft_backend, dcp_size)
+    runner, _, _ = _kimi_dflash_device_length_runner(draft_backend, dcp_size)
     assert runner._can_skip_spec_cpu_length_sync() is False
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is True
@@ -2845,7 +2846,7 @@ def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend, dcp_size):
     ],
 )
 def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
-    runner = _kimi_dflash_device_length_runner()
+    runner, _, _ = _kimi_dflash_device_length_runner()
     if unsupported == "target_arch":
         runner.model_config.architecture = "OtherModel"
     elif unsupported == "drafter_type":
@@ -2877,15 +2878,13 @@ def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
 
 @pytest.mark.parametrize("mooncake_consumer", [False, True])
 def test_kimi_dflash2_device_lengths_skip_cpu_sync_for_supported_pd(mooncake_consumer):
-    runner = _kimi_dflash_device_length_runner(dcp_size=2)
+    runner, output, batch = _kimi_dflash_device_length_runner(dcp_size=2)
     if mooncake_consumer:
         runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_consumer=True)
     runner.initialize_spec_cpu_length_sync()
-    runner.num_computed_tokens_event = MagicMock()
 
     runner._copy_num_computed_tokens_to_cpu()
-    empty_output = SimpleNamespace(num_scheduled_tokens={}, scheduled_cached_reqs=SimpleNamespace(req_ids=[]))
-    runner._update_seq_lens_cpu(empty_output, [])
+    runner._update_seq_lens_cpu(output, batch)
 
     assert runner._can_skip_spec_cpu_length_sync() is True
     runner.num_computed_tokens_event.record.assert_not_called()
@@ -2901,7 +2900,7 @@ def test_kimi_dflash2_device_lengths_skip_cpu_sync_for_supported_pd(mooncake_con
     ],
 )
 def test_kimi_dflash2_device_lengths_keep_cpu_sync_for_other_pd(transfer):
-    runner = _kimi_dflash_device_length_runner(dcp_size=2)
+    runner, _, _ = _kimi_dflash_device_length_runner(dcp_size=2)
     runner.vllm_config.kv_transfer_config = transfer
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is False

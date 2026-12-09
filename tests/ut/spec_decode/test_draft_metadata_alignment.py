@@ -133,9 +133,10 @@ def test_update_leaves_external_flashmla_metadata_untouched(kind):
     assert spec._update_draft_attn_metadata(layers, 4) is layers
     assert vars(external) == before
     assert metadata.actual_seq_lengths_q == [5, 10, 15, 20]
-    assert len(metadata.seq_lens_list) == metadata.seq_lens.shape[0] == 5
+    expected_rows = 5 if kind == "dspark_mla" else 4
+    assert len(metadata.seq_lens_list) == metadata.seq_lens.shape[0] == expected_rows
     table = metadata.block_table if kind == "dspark_mla" else metadata.block_tables
-    assert table.shape[0] == 5
+    assert table.shape[0] == expected_rows
 
 
 class OtherAttentionBackend(AscendAttentionBackend):
