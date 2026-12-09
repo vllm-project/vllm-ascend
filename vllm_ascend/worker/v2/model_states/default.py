@@ -362,7 +362,11 @@ class AscendModelState(DefaultModelState):
             slot_mapping=slot_mapping,
             is_padding=outer.is_padding,
         ):
+            # The replay tail continues the same MoE layer sequence.
+            inner = get_forward_context()
+            inner.moe_layer_index = outer.moe_layer_index
             yield
+            outer.moe_layer_index = inner.moe_layer_index
 
     def remove_request(self, req_id: str) -> None:
         super().remove_request(req_id)

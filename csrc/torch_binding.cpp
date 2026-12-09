@@ -54,7 +54,6 @@
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
-#include "moe/deepgemm_borrow_npu_view.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
 #include <c10/core/Device.h>
@@ -2975,9 +2974,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                   bool activate_left=True, "
         "                   str quant_mode=\"dynamic\") -> (Tensor y, Tensor scale)");
     ops.impl("dequant_situ_quant", torch::kPrivateUse1, &vllm_ascend::dequant_situ_quant);
-
-    ops.def("deepgemm_borrow_npu_view(Tensor(a) view, Tensor owner) -> Tensor(a)");
-    ops.impl("deepgemm_borrow_npu_view", torch::kPrivateUse1, &vllm_ascend::deepgemm_borrow_npu_view);
 
     ops.def(
         "gmm_swiglu_oai_mx_quant(Tensor x, Tensor[] weight, Tensor[] weight_scale, Tensor x_scale, "

@@ -15,11 +15,12 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.utils import is_deepseek_v41
 
-# The pinned kernel launches this many Cube blocks and waits for all of them.
-_DEEPGEMM_CUBE_CORES = 32
+# The pinned kernel keeps its 32-block launch grid on both device variants.
+_SUPPORTED_DEEPGEMM_CUBE_COUNTS = (32, 36)
 _LOW_LATENCY_TOKEN_LIMIT = 4096
 
 
@@ -41,8 +42,6 @@ def load_deepgemm():
         if exc.name not in ("vllm_ascend.third_party", "vllm_ascend.third_party.deepgemm"):
             raise
         raise RuntimeError("Install the November DeepGEMM-Ascend build for Ascend 950 to use MegaMoE.") from exc
-    if not hasattr(torch.ops._C_ascend, "deepgemm_borrow_npu_view"):
-        raise RuntimeError("MegaMoE requires rebuilding the vLLM Ascend native extension with the MegaMoE changes.")
     runtime = load_deepgemm_runtime()
     for name in ("mega_mhc", "bf16_mega_gate", "fp8_fp4_mega_moe"):
         if not callable(getattr(runtime, name, None)):
@@ -64,12 +63,12 @@ def deepgemm_device_supported(group):
     # does not expose the Cube count. Query only the device bound to this worker.
     counts = [None] * group.world_size
     torch.distributed.all_gather_object(counts, cores, group=group.cpu_group)
-    supported = not any(n and n > 0 and n != _DEEPGEMM_CUBE_CORES for n in counts)
+    supported = not any(n and n > 0 and n not in _SUPPORTED_DEEPGEMM_CUBE_COUNTS for n in counts)
     if not supported:
         logger.warning_once(
-            "Disabling deepgemm_mega_moe: the kernel expects %d Cube cores, EP ranks report %s. "
+            "Disabling deepgemm_mega_moe: supported Cube counts are %s, EP ranks report %s. "
             "Using the standard enable_fused_mc2=3 selection.",
-            _DEEPGEMM_CUBE_CORES,
+            _SUPPORTED_DEEPGEMM_CUBE_COUNTS,
             tuple(counts),
         )
     group._deepgemm_supported = supported
@@ -87,8 +86,6 @@ class DeepGemmExperts:
         if get_tensor_model_parallel_world_size() != 1:
             raise ValueError("DeepGEMM MegaMoE requires TP1")
         group = get_ep_group()
-        if layer.router is not None and layer.router.eplb_state is not None:
-            raise ValueError("The EPLB router requires per-forward expert counts from DeepGEMM")
         if getattr(config.parallel_config, "expert_placement_strategy", "linear") != "linear":
             raise ValueError("DeepGEMM requires linear expert placement")
         if config.parallel_config.use_ubatching:
@@ -101,9 +98,20 @@ class DeepGemmExperts:
         if getattr(moe.activation, "value", moe.activation) != "silu":
             raise ValueError("MegaMoE requires SwiGLU")
 
+        eplb_enabled = layer.router is not None and layer.router.eplb_state is not None
+        if moe.num_experts != moe.num_logical_experts and not eplb_enabled:
+            raise ValueError("DeepGEMM MegaMoE expert replicas require an EPLB router")
+        self.expert_tokens = (
+            torch.empty(moe.num_local_experts, dtype=torch.int32, device=layer.w2_weight.device)
+            if eplb_enabled
+            else None
+        )
+        self.zero_expert_tokens = torch.zeros_like(self.expert_tokens) if self.expert_tokens is not None else None
+
         self.hidden = layer.w2_weight.shape[1]
         self.intermediate = layer.w13_weight.shape[1] // 2
         self.num_experts = moe.num_experts
+        self.num_logical_experts = moe.num_logical_experts
         self.topk = moe.experts_per_token
         self.activation_clamp = moe.swiglu_limit
         self.max_tokens = config.scheduler_config.max_num_batched_tokens
@@ -168,12 +176,10 @@ class DeepGemmExperts:
                 base is not None,
             )
         self.buffer = buffers[key]
-        owner = self.buffer.buffer
-        borrow = torch.ops._C_ascend.deepgemm_borrow_npu_view
-        self.input_fp8 = borrow(self.buffer.x, owner)
-        self.input_scale = borrow(self.buffer.x_sf, owner)
-        self.topk_ids = borrow(self.buffer.topk_idx, owner)
-        self.topk_weights = borrow(self.buffer.topk_weights, owner)
+        self.input_fp8 = self.buffer.x
+        self.input_scale = self.buffer.x_sf
+        self.topk_ids = self.buffer.topk_idx
+        self.topk_weights = self.buffer.topk_weights
         # Publish only after the kernel and all packed weights are usable.
         layer.w13_weight.data, layer.w13_weight_scale.data = w13
         layer.w2_weight.data, layer.w2_weight_scale.data = w2
@@ -202,6 +208,7 @@ class DeepGemmExperts:
                 buffer,
                 shared_l1_weights=shared_l1,
                 shared_l2_weights=shared_l2,
+                cumulative_local_expert_recv_stats=self.expert_tokens,
                 activation_clamp=self.activation_clamp,
                 **self._mode_kwargs,
             )
@@ -251,10 +258,10 @@ class DeepGemmExperts:
         bias = gate.e_score_correction_bias
         image_bias = router.bias_vl
         return (
-            (self.num_experts, self.topk) in ((384, 6), (128, 3))
+            (self.num_logical_experts, self.topk) in ((384, 6), (128, 3))
             and self.hidden % 128 == 0
             and weight.dtype == torch.bfloat16
-            and weight.shape == (self.num_experts, self.hidden)
+            and weight.shape == (self.num_logical_experts, self.hidden)
             and weight.device == hidden_states.device
             and weight.is_contiguous()
             and hidden_states.dtype == torch.bfloat16
@@ -268,7 +275,7 @@ class DeepGemmExperts:
                     bias.dtype == torch.float32
                     and bias.is_contiguous()
                     and bias.device == hidden_states.device
-                    and bias.shape == (self.num_experts,)
+                    and bias.shape == (self.num_logical_experts,)
                 )
             )
             and router.scoring_func == "sqrtsoftplus"
@@ -286,12 +293,15 @@ class DeepGemmExperts:
                     and image_token_mask.is_contiguous()
                     and image_bias.dtype == torch.float32
                     and image_bias.device == hidden_states.device
-                    and image_bias.shape == (self.num_experts,)
+                    and image_bias.shape == (self.num_logical_experts,)
                     and image_bias.is_contiguous()
                 )
             )
             and router.capture_fn is None
-            and router.eplb_state is None
+            and (
+                router.eplb_state is None
+                or getattr(router.eplb_state, "expert_replica_routing_table", None) is not None
+            )
         )
 
     def mx_activation_output(self, x):
@@ -359,16 +369,23 @@ class DeepGemmExperts:
             if get_ascend_config().enable_force_eplb:
                 # Profiling only. Keep the real gate weights and replace expert IDs
                 # in the symmetric input used by the immediately following dispatch.
-                balanced_ids = get_force_eplb_topk(routed_ids, self.num_experts)
+                balanced_ids = get_force_eplb_topk(routed_ids, self.num_logical_experts)
                 if balanced_ids is None:
                     raise RuntimeError("Force EPLB requires the active MoE communication context")
                 routed_ids.copy_(balanced_ids)
+            if layer.router.eplb_state is not None:
+                # MRV2 updates this table in place after migration.
+                table = layer.router.eplb_state.expert_replica_routing_table
+                routed_ids.copy_(map_to_physical_for_ascend(routed_ids, table))
         else:
             routed_ids.copy_(topk_ids)
             if routed_scale == 1.0:
                 routed_weights.copy_(topk_weights)
             else:
                 torch.mul(topk_weights, routed_scale, out=routed_weights)
+        if self.expert_tokens is not None:
+            # The native counter accumulates. Clear it on the launch stream for each forward.
+            self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
         self.kernel(
             out,
             (layer.w13_weight, layer.w13_weight_scale),
@@ -376,9 +393,10 @@ class DeepGemmExperts:
             self.buffer,
             shared_l1_weights=self.shared_l1_weights,
             shared_l2_weights=self.shared_l2_weights,
+            cumulative_local_expert_recv_stats=self.expert_tokens,
             activation_clamp=self.activation_clamp,
             **self._mode_kwargs,
         )
         # Shared experts execute inside this kernel, so no side-stream
         # milestones are needed by the framework.
-        return FusedExpertsResult(routed_out=out)
+        return FusedExpertsResult(routed_out=out, expert_tokens=self.expert_tokens)

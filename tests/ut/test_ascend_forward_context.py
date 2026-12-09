@@ -20,9 +20,7 @@ def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(
-            enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False, deepgemm_mega_moe=False
-        ),
+        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False),
     )
 
 
@@ -106,7 +104,7 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2, deepgemm_mega_moe=deepgemm_mega_moe),
+        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
     )
 
 
@@ -334,7 +332,9 @@ def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(monkeypatch, 
         device_type=AscendDeviceType.A5,
         deepgemm_mega_moe=True,
     )
-    assert afc.select_moe_comm_method(tokens, _make_vllm_config()) == MoECommType.FUSED_MC2
+    config = _make_vllm_config()
+    config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe")
+    assert afc.select_moe_comm_method(tokens, config) == MoECommType.FUSED_MC2
 
 
 @pytest.mark.parametrize(

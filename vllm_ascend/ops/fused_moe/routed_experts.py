@@ -812,6 +812,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             if use_allgather_eplb():
                 assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
                 all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
+            if mega_gate is not None:
+                topk_ids = self._deepgemm_mega_moe.topk_ids[: hidden_states.shape[0]]
+            assert topk_ids is not None
             eplb_state.record_load(
                 fused_experts_results.expert_tokens,
                 fused_experts_results.group_list_type,

@@ -73,9 +73,6 @@ def context(backend_module):
         patch.object(torch, "npu", SimpleNamespace(synchronize=MagicMock()), create=True),
         patch.object(torch.distributed, "all_reduce"),
         patch.object(torch.distributed, "barrier"),
-        patch.object(
-            torch.ops._C_ascend, "deepgemm_borrow_npu_view", side_effect=lambda view, owner: view, create=True
-        ),
     ):
         yield backend, config, group, dependency
 
@@ -109,16 +106,14 @@ def test_mega_moe_distinguishes_missing_loader_parent_from_internal_failure(
         backend_module.load_deepgemm()
 
 
-def test_selecting_mega_moe_requires_upgraded_native_extension(backend_module):
-    loader = MagicMock()
-    shared_package = SimpleNamespace(load_deepgemm=loader)
+def test_selecting_mega_moe_uses_only_the_deepgemm_operator_exports(backend_module):
+    runtime = SimpleNamespace(mega_mhc=MagicMock(), bf16_mega_gate=MagicMock(), fp8_fp4_mega_moe=MagicMock())
+    shared_package = SimpleNamespace(load_deepgemm=lambda: runtime)
     with (
         patch.dict(sys.modules, {"vllm_ascend.third_party.deepgemm": shared_package}),
         patch.object(torch.ops, "_C_ascend", SimpleNamespace()),
-        pytest.raises(RuntimeError, match="rebuilding the vLLM Ascend native extension"),
     ):
-        backend_module.load_deepgemm()
-    loader.assert_not_called()
+        assert backend_module.load_deepgemm() is runtime
 
 
 @pytest.mark.parametrize("missing", ["mega_mhc", "bf16_mega_gate", "fp8_fp4_mega_moe"])
@@ -126,10 +121,8 @@ def test_selecting_mega_moe_requires_all_runtime_operators(backend_module, missi
     operators = {name: MagicMock() for name in ("mega_mhc", "bf16_mega_gate", "fp8_fp4_mega_moe")}
     del operators[missing]
     package = SimpleNamespace(load_deepgemm=lambda: SimpleNamespace(**operators))
-    bindings = SimpleNamespace(deepgemm_borrow_npu_view=MagicMock())
     with (
         patch.dict(sys.modules, {"vllm_ascend.third_party.deepgemm": package}),
-        patch.object(torch.ops, "_C_ascend", bindings),
         pytest.raises(RuntimeError, match=f"must export {missing}"),
     ):
         backend_module.load_deepgemm()
@@ -174,6 +167,66 @@ def shared_module(count=1, block=32, fp32_scale=False):
     owner.layer = shared
     owner.megamoe_shared_weights_ready = False
     return owner
+
+
+def test_redundant_experts_require_an_eplb_router(context):
+    backend, _, _, dependency = context
+    target = layer(400)
+    target.moe_config.num_logical_experts = 384
+    with pytest.raises(ValueError, match="require an EPLB router"):
+        backend.DeepGemmExperts(target)
+    dependency.transform_weights_for_mega_moe.assert_not_called()
+
+
+def test_eplb_records_fresh_counts_for_physical_slots(context):
+    backend, _, _, dependency = context
+    target = layer(400)
+    target.moe_config.num_logical_experts = 384
+    target.router = SimpleNamespace(eplb_state=object())
+    adapter = backend.DeepGemmExperts(target)
+    assert dependency.SymmBuffer.call_args.args[1] == 400
+    draft = backend.DeepGemmExperts(layer(128, 3))
+    assert draft.expert_tokens is None
+    assert draft.buffer.base is adapter.buffer
+
+    x = torch.ones((2, adapter.hidden), dtype=torch.bfloat16)
+    weights = torch.full((2, 6), 1 / 6)
+    indices = torch.tensor([[0, 49, 50, 100, 398, 399]] * 2, dtype=torch.int64)
+
+    def accumulate(out, *args, cumulative_local_expert_recv_stats, **kwargs):
+        counts = cumulative_local_expert_recv_stats
+        assert counts.shape == (50,) and counts.dtype == torch.int32
+        assert not counts.any()
+        assert torch.equal(adapter.topk_ids[: out.shape[0]], indices[: out.shape[0]])
+        counts[-1].add_(out.shape[0])
+
+    dependency.fp8_fp4_mega_moe.side_effect = accumulate
+    result_module = SimpleNamespace(FusedExpertsResult=SimpleNamespace)
+    with (
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
+        patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
+    ):
+        for tokens in (2, 1, 0):
+            result = adapter.apply(target, x[:tokens], weights[:tokens], indices[:tokens])
+            assert result.expert_tokens is adapter.expert_tokens
+            expected = torch.zeros(50, dtype=torch.int32)
+            expected[-1] = tokens
+            torch.testing.assert_close(result.expert_tokens, expected)
+
+
+def test_eplb_migrates_weights_in_the_native_packed_layout(context):
+    from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
+
+    backend, _, _, _ = context
+    target = layer()
+    target._deepgemm_mega_moe = backend.DeepGemmExperts(target)
+    actual = AscendW4A8MXFPDynamicFusedMoEMethod.get_eplb_weight_views(target)
+    assert len(actual) == 4
+    for view, parameter in zip(
+        actual, (target.w13_weight, target.w2_weight, target.w13_weight_scale, target.w2_weight_scale), strict=True
+    ):
+        assert view is parameter
+        assert view[0].is_contiguous()
 
 
 def test_target_draft_share_one_allocation_and_keep_layouts(context):
@@ -245,7 +298,7 @@ def test_strided_checkpoint_weights_and_scales_pack_identically(context):
         torch.testing.assert_close(pair[1].view(torch.uint8), original[prefix + "_weight_scale"])
 
 
-@pytest.mark.parametrize("mode", ["model", "v4", "tp", "eplb", "input_weight", "activation", "lora"])
+@pytest.mark.parametrize("mode", ["model", "v4", "tp", "input_weight", "activation", "lora"])
 def test_unsupported_config_fails_before_weight_conversion(context, mode):
     backend, config, group, dependency = context
     item = layer()
@@ -255,8 +308,6 @@ def test_unsupported_config_fails_before_weight_conversion(context, mode):
         config.model_config.hf_text_config.model_type = "deepseek_v4"
     if mode == "tp":
         backend.get_tensor_model_parallel_world_size = lambda: 2
-    if mode == "eplb":
-        item.router = SimpleNamespace(eplb_state=object())
     if mode == "input_weight":
         item.apply_router_weight_on_input = True
     if mode == "activation":
@@ -576,6 +627,67 @@ def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, top
     assert torch.all(weights == 0.5)
 
 
+def test_mega_gate_reuses_updated_eplb_table_with_fp8_handoff(context):
+    from vllm_ascend.distributed.eplb.tensor_ops import build_expert_replica_routing_table
+
+    backend, config, _, dependency = context
+    target = layer(400)
+    target.moe_config.num_logical_experts = 384
+    logical_to_physical = torch.arange(384, dtype=torch.int32)[:, None]
+    replica_count = torch.ones(384, dtype=torch.int32)
+    table = build_expert_replica_routing_table(logical_to_physical, replica_count, ep_rank=0)
+    target.router = SimpleNamespace(
+        bias_vl=torch.zeros(384),
+        scoring_func="sqrtsoftplus",
+        renormalize=True,
+        use_grouped_topk=False,
+        custom_routing_function=None,
+        tid2eid=None,
+        capture_fn=None,
+        eplb_state=SimpleNamespace(expert_replica_routing_table=table),
+        routed_scaling_factor=1.0,
+    )
+    x = torch.ones((2, 256), dtype=torch.bfloat16)
+    gate = SimpleNamespace(
+        weight=torch.ones((384, 256), dtype=torch.bfloat16), e_score_correction_bias=torch.zeros(384)
+    )
+    mask = torch.tensor([False, True])
+    config.enable_force_eplb = False
+    adapter = backend.DeepGemmExperts(target)
+    assert adapter.supports_mega_gate(target, gate, x, mask)
+    mx = adapter.mx_activation_output(x)
+    assert mx is not None
+    seen_slots = []
+
+    def route(*args, out, image_token_mask, **kwargs):
+        assert image_token_mask is mask
+        ids, weights = out
+        ids.fill_(42)
+        weights.fill_(0.5)
+
+    def launch(*args, cumulative_local_expert_recv_stats, **kwargs):
+        seen_slots.append(adapter.topk_ids[:2].clone())
+        cumulative_local_expert_recv_stats[-1].add_(12)
+
+    dependency.bf16_mega_gate.side_effect = route
+    dependency.fp8_fp4_mega_moe.side_effect = launch
+    result_module = SimpleNamespace(FusedExpertsResult=SimpleNamespace)
+    with (
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant") as quantize,
+        patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
+    ):
+        first = adapter.apply(target, x, None, None, gate=gate, prequantized_mx=mx, image_token_mask=mask)
+        assert first.expert_tokens[-1] == 12
+        logical_to_physical[42, 0] = 399
+        table.copy_(build_expert_replica_routing_table(logical_to_physical, replica_count, ep_rank=0))
+        second = adapter.apply(target, x, None, None, gate=gate, prequantized_mx=mx, image_token_mask=mask)
+        assert second.expert_tokens[-1] == 12
+        quantize.assert_not_called()
+    assert len(seen_slots) == 2
+    torch.testing.assert_close(seen_slots[0], torch.full((2, 6), 42, dtype=torch.int64))
+    torch.testing.assert_close(seen_slots[1], torch.full((2, 6), 399, dtype=torch.int64))
+
+
 @pytest.mark.parametrize("image_rows", [[False, False], [False, True]])
 def test_megagate_passes_precomputed_vision_mask(context, image_rows):
     backend, config, _, dependency = context
@@ -620,15 +732,14 @@ def test_megagate_passes_precomputed_vision_mask(context, image_rows):
 def test_mega_mhc_fp8_handoff_follows_backend(selected, monkeypatch):
     from vllm_ascend.models.deepseek_v41 import model
 
-    config = SimpleNamespace(
-        deepgemm_mega_moe=selected, ascend_compilation_config=SimpleNamespace(enable_super_kernel=False)
-    )
+    config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False))
     backend = object()
     routed = SimpleNamespace(_deepgemm_mega_moe=backend, enable_npugraph_ex_static_kernel=False)
     runner = SimpleNamespace(layer_name="dsv41", routed_experts=routed, is_internal_router=True)
     layer = SimpleNamespace(tp_size=1, is_sequence_parallel=False, experts=runner)
     combined = MagicMock()
     monkeypatch.setattr(model, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(model, "is_deepgemm_mega_moe_requested", lambda: selected)
     monkeypatch.setattr(model, "mega_mhc_moe", combined)
 
     x = torch.empty((2, 64), dtype=torch.bfloat16)
@@ -644,7 +755,7 @@ def test_mega_mhc_fp8_handoff_follows_backend(selected, monkeypatch):
 
 @pytest.mark.parametrize(
     ("tp_size", "blocked_by", "allowed"),
-    [(1, None, True), (1, "padding", True), (2, "padding", False), (1, "router", False), (1, "indexed_layers", False)],
+    [(1, None, True), (1, "padding", True), (2, "padding", False), (1, "router", False)],
 )
 def test_mega_mhc_only_writes_unchanged_expert_rows(tp_size, blocked_by, allowed, monkeypatch):
     from vllm_ascend.ops.fused_moe import fused_moe
@@ -663,11 +774,6 @@ def test_mega_mhc_only_writes_unchanged_expert_rows(tp_size, blocked_by, allowed
             padded_num_tokens=x.shape[0] + (blocked_by == "padding"),
         ),
     )
-    monkeypatch.setattr(
-        fused_moe,
-        "get_forward_context",
-        lambda: SimpleNamespace(all_moe_layers=[] if blocked_by == "indexed_layers" else None),
-    )
     runner.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=tp_size))
     result = fused_moe.AscendMoERunner.mega_mhc_mx_output(runner, x)
     if allowed:
@@ -676,6 +782,50 @@ def test_mega_mhc_only_writes_unchanged_expert_rows(tp_size, blocked_by, allowed
     else:
         assert result is None
         backend.mx_activation_output.assert_not_called()
+
+
+@pytest.mark.parametrize("use_direct_write", [False, True])
+def test_moe_runner_consumes_one_indexed_layer(use_direct_write, monkeypatch):
+    from vllm_ascend.ops.fused_moe import fused_moe
+
+    x = torch.empty((2, 64), dtype=torch.bfloat16)
+    mx = (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.empty((2, 1), dtype=torch.int16))
+    mask = torch.tensor([False, True])
+    encoded_name = "from_forward_context"
+    runner = SimpleNamespace(
+        layer_name="model.layers.0.mlp.experts",
+        routed_experts=SimpleNamespace(),
+        routed_scaling_factor=1.5,
+        _megamoe_shared_expert_fused=True,
+        _fused_output_is_reduced=True,
+        _quant_method=SimpleNamespace(has_unpadded_output=False),
+        _maybe_pad_hidden_states=lambda _, hidden: (hidden, None, None),
+        _encode_layer_name=lambda: encoded_name,
+        _forward_impl=MagicMock(return_value=(None, x)),
+        _maybe_reduce_routed_output_before_transform=lambda y, _: y,
+        _maybe_reduce_shared_expert_output=lambda y, _: y,
+        apply_routed_output_transform=lambda y: y,
+        _maybe_reduce_final_output=lambda y, *_: y,
+        _maybe_add_zero_expert_output=lambda y: y,
+    )
+    lookup = MagicMock(return_value=runner)
+
+    def ordinary_entry(*args):
+        lookup(args[4])
+        return None, x
+
+    runner._forward_entry = MagicMock(side_effect=ordinary_entry)
+    monkeypatch.setattr(fused_moe, "get_layer_from_name", lookup)
+    fused_moe.AscendMoERunner.forward(
+        runner, x, x, shared_experts_input=x, prequantized_mx=mx if use_direct_write else None, image_token_mask=mask
+    )
+    lookup.assert_called_once_with(encoded_name)
+    if use_direct_write:
+        runner._forward_entry.assert_not_called()
+        assert runner._forward_impl.call_args.kwargs["image_token_mask"] is mask
+    else:
+        runner._forward_impl.assert_not_called()
+        runner._forward_entry.assert_called_once()
 
 
 @pytest.mark.parametrize("draft_route", [False, True])
@@ -745,7 +895,7 @@ def test_routed_experts_delivers_mhc_buffers_to_megamoe(draft_route, rows_change
 def test_mega_mhc_and_moe_share_one_graph_op(use_direct_write, monkeypatch):
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
 
-    from vllm_ascend.ops.fused_moe.mega_mhc_moe import mega_mhc_moe
+    from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 
     x = torch.empty((2, 64), dtype=torch.bfloat16)
     residual = torch.empty((2, 4, 64), dtype=torch.bfloat16)

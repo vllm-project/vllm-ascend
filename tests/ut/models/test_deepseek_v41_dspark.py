@@ -85,12 +85,18 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
     monkeypatch.setattr(deepseek_v41_module, "sp_shard", lambda tensor: tensor[: tensor.shape[0] // 2])
     monkeypatch.setattr(deepseek_v41_module, "sp_all_gather", lambda tensor: torch.cat([tensor, tensor], dim=0))
 
+    layer_masks = []
+    prepare_image_mask = MagicMock(wraps=deepseek_v41_module.prepare_mega_gate_image_mask)
+    monkeypatch.setattr(deepseek_v41_module, "prepare_mega_gate_image_mask", prepare_image_mask)
+    monkeypatch.setattr(deepseek_v41_module, "is_deepgemm_mega_moe_requested", lambda: True)
+
     class Layer:
         def __init__(self, index):
             self.layer_idx = index
             self.engram = None
 
         def __call__(self, positions, hidden, pre_mix, unused, input_ids, **kwargs):
+            layer_masks.append(kwargs["mhc_state"].image_token_mask)
             return hidden + self.layer_idx + 1, pre_mix
 
         @staticmethod
@@ -99,6 +105,7 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(vision_n_layers=1)
     model.hc_mult = 4
     model.use_sequence_parallel = sequence_parallel
     model.decoder_replay_layers = None
@@ -120,13 +127,17 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
     assert hf_config.dspark_target_layer_ids == list(selected)
     hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4).repeat(2, 1)
     result = model.forward(
-        torch.arange(4),
+        torch.tensor([19, 129257, 21, 129258]),
         torch.arange(4),
         None,
         inputs_embeds=hidden,
         engram_lookups={},
         engram_mask=torch.empty(0, dtype=torch.bool),
     )
+    prepare_image_mask.assert_called_once()
+    assert len(layer_masks) == num_layers
+    assert all(mask is layer_masks[0] for mask in layer_masks)
+    torch.testing.assert_close(layer_masks[0], torch.tensor([False, True] * (1 if sequence_parallel else 2)))
     output, aux = result if selected else (result, [])
     assert len(aux) == len(selected)
     for actual, index in zip(aux, selected):
@@ -284,7 +295,7 @@ def test_v41_draft_shard_before_hc_expansion(
     expanded = hidden.unsqueeze(-2).repeat(1, hc_mult, 1)
     expected_hidden = sp._ascend_sp_shard_impl(expanded) if sequence_parallel else expanded
     expected_ids = sp._ascend_sp_shard_impl(input_ids) if sequence_parallel else input_ids
-    image_mask = expected_ids == expected_ids[-1]
+    image_mask = expected_ids.remainder(2) == 0
     prepare_image_mask = MagicMock(return_value=image_mask)
     monkeypatch.setattr(module, "prepare_mega_gate_image_mask", prepare_image_mask)
     expected_padding = padding

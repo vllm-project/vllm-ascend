@@ -14,7 +14,7 @@ from vllm_ascend.ops.fused_moe import moe_comm_method as comm
 @pytest.mark.parametrize("ep_size,deepgemm", [(1, False), (8, False), (8, True)])
 def test_model_snapshots_and_layer_lookup_survive_draft_registration(monkeypatch, ep_size, deepgemm):
     monkeypatch.setattr(comm, "_MoECommMethods", {})
-    monkeypatch.setattr(comm, "get_ascend_config", lambda: SimpleNamespace(deepgemm_mega_moe=deepgemm))
+    monkeypatch.setattr(comm, "is_deepgemm_mega_moe_requested", lambda: deepgemm)
     for name in (
         "AllGatherCommImpl",
         "AlltoAllCommImpl",

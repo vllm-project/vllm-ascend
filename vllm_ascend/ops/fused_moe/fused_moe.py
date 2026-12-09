@@ -27,10 +27,10 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -254,9 +254,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             # DeepGEMM's all-to-all prepare preserves nonempty local rows at TP1,
             # even when the shared DP context advertises a larger padded count.
             or (self.moe_config.tp_group.world_size > 1 and (_EXTRA_CTX.padded_num_tokens or 0) > x.shape[0])
-            # The ordinary MoE op consumes a forward-context layer ordinal in
-            # this mode. Keep it on the usual path.
-            or get_forward_context().all_moe_layers is not None
             or not self._megamoe_shared_expert_fused
             or not self.is_internal_router
             or not self.routed_experts.can_use_mega_gate(backend, self.gate, x, image_token_mask)
@@ -320,18 +317,23 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
             hidden_dim_unpadded = self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0
 
+        layer_name = self._encode_layer_name()
         if prequantized_mx is None:
             result = self._forward_entry(
                 hidden_states,
                 router_logits,
                 shared_experts_input,
                 input_ids,
-                self._encode_layer_name(),
+                layer_name,
                 hidden_dim_unpadded,
             )
         else:
             # The enclosing mHC+MoE custom op already owns these scratch
             # views. Keep them within that op instead of exposing them in FX.
+            # Match the ordinary entry point's ordinal advance for mixed paths.
+            if isinstance(layer_name, str) and layer_name == "from_forward_context":
+                if get_layer_from_name(layer_name) is not self:
+                    raise RuntimeError(f"Unexpected MoE layer order for {self.layer_name}")
             result = self._forward_impl(
                 hidden_states,
                 router_logits,

@@ -72,7 +72,12 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from vllm_ascend.ascend_config import EngramOffloadConfig, SharedEngramConfig, get_ascend_config
+from vllm_ascend.ascend_config import (
+    EngramOffloadConfig,
+    SharedEngramConfig,
+    get_ascend_config,
+    is_deepgemm_mega_moe_requested,
+)
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
@@ -89,8 +94,8 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
+from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
-from vllm_ascend.ops.fused_moe.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
     deepseek_v4_image_token_mask,
@@ -287,9 +292,9 @@ class DeepseekV41MoE(nn.Module):
 
         # Load balancing settings.
         eplb_config = parallel_config.eplb_config
-        self.enable_eplb = parallel_config.enable_eplb
-
-        self.n_redundant_experts = eplb_config.num_redundant_experts
+        # MRV2 registers expert load views for the target model.
+        self.enable_eplb = parallel_config.enable_eplb and not is_draft_layer
+        self.n_redundant_experts = eplb_config.num_redundant_experts if self.enable_eplb else 0
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
@@ -387,7 +392,7 @@ class DeepseekV41MoE(nn.Module):
         if self.tp_size != 1 or self.is_sequence_parallel:
             return None
         config = get_ascend_config()
-        if not config.deepgemm_mega_moe or config.ascend_compilation_config.enable_super_kernel:
+        if not is_deepgemm_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
             return None
         runner = self.experts
         routed = getattr(runner, "routed_experts", None)
@@ -1129,7 +1134,7 @@ class DecoderMHCState:
 
 
 def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
-    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not get_ascend_config().deepgemm_mega_moe:
+    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_deepgemm_mega_moe_requested():
         return None
     base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
@@ -2482,6 +2487,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     input_ids,
                     num_late_aux,
                     self.decoder_replay_layer_name,
+                    image_token_mask,
                 )
                 hidden_states, pre_mix, *late_aux = replay_outputs
                 aux_hidden_states.extend(late_aux)
@@ -2559,9 +2565,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             return hidden_states, aux_hidden_states
         return hidden_states
 
-    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids):
+    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids, image_token_mask=None):
         aux = []
-        image_token_mask = prepare_mega_gate_image_mask(input_ids, self.config) if input_ids is not None else None
         mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
         for layer_idx in range(self.decoder_replay_start, self.end_layer):
             layer = self.layers[layer_idx]

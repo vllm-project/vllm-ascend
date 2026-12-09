@@ -25,7 +25,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
-from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -74,7 +74,7 @@ def setup_moe_comm_method(moe_config, quant_type=QuantType.NONE):
     moe_config.deepgemm_mega_moe = (
         moe_config.ep_size > 1
         and quant_type == QuantType.W4A8MXFP
-        and get_ascend_config().deepgemm_mega_moe
+        and is_deepgemm_mega_moe_requested()
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
     )
