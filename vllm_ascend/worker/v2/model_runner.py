@@ -1453,6 +1453,7 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        allow_skip_drafts: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
@@ -1482,16 +1483,29 @@ class NPUModelRunner(GPUModelRunner):
             load_balance_ctx,
             recording_ctx,
         ):
-            output = super()._dummy_run(
-                num_tokens,
-                *args,
-                skip_attn=skip_attn,
-                uniform_decode=uniform_decode,
-                context_len=context_len,
-                skip_eplb=True,
-                is_profile=is_profile,
-                **kwargs,
-            )
+            if vllm_version_is("0.34.0"):
+                output = super()._dummy_run(
+                    num_tokens,
+                    *args,
+                    skip_attn=skip_attn,
+                    uniform_decode=uniform_decode,
+                    context_len=context_len,
+                    skip_eplb=True,
+                    is_profile=is_profile,
+                    **kwargs,
+                )
+            else:
+                output = super()._dummy_run(
+                    num_tokens,
+                    *args,
+                    skip_attn=skip_attn,
+                    uniform_decode=uniform_decode,
+                    context_len=context_len,
+                    skip_eplb=True,
+                    is_profile=is_profile,
+                    allow_skip_drafts=allow_skip_drafts,
+                    **kwargs,
+                )
         # Flush the dump window opened across dummy forwards without writing
         # data, so capture/profiling forwards do not leak into the first real
         # step (v1 parity: v1 finalizes with dump=False at the end of

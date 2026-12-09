@@ -24,6 +24,7 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
             "uniform_decode": True,
             "skip_gdn_state_update": True,
             "keep_eplb_recording": True,
+            "allow_skip_drafts": True,
         }
         if fails:
             raise RuntimeError("dummy failed")
