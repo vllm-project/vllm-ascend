@@ -271,6 +271,7 @@ def test_pcp_builder_reuses_state_input_without_per_draft_buffers(monkeypatch):
     monkeypatch.setattr(sfa_hisparse, "needs_pcp_kv_gather", lambda *args: True)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda q, out, n, size: out[:size].zero_())
     config = NS(
+        attention_config=NS(hisparse_config=NS()),
         scheduler_config=NS(max_num_seqs=2, max_num_batched_tokens=8),
         compilation_config=NS(max_cudagraph_capture_size=8),
         parallel_config=NS(prefill_context_parallel_size=2),
@@ -325,6 +326,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     builder = sfa_hisparse.AscendHiSparseMetadataBuilder.__new__(sfa_hisparse.AscendHiSparseMetadataBuilder)
     builder.device = torch.device("cpu")
     builder.is_pcp_decode_sharded = True
+    builder._stage_resident = True
     builder._row_capacity = padded
     builder._request_row_buffers = {}
     builder._pcp_request_state_indices = torch.empty(num_reqs, dtype=torch.int32)

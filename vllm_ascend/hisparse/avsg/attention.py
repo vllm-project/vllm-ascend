@@ -27,14 +27,7 @@ class AVSGImpl(AscendHiSparseImpl):
             raise ValueError("HiSparse Prolog requires current row-validity metadata")
         rows = hidden_states.shape[0]
         destination, mapping = write_target(self, attn_metadata, rows, layout_cache=self._avsg_layout_cache())
-        return AscendSFAImpl._sfa_preprocess_prolog_v3(self,
-            hidden_states,
-            (destination.unsqueeze(2),),
-            cos,
-            sin,
-            self._prolog_slot_mapping(mapping, rows),
-            attn_metadata=attn_metadata,
-        )
+        return self._prolog_to_pages(hidden_states, destination, cos, sin, mapping, attn_metadata)
 
     def _attention_hot_pages(self, q, rope, hot, indices, meta, ends, group):
         n = ends.numel()

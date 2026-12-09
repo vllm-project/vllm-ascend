@@ -1,22 +1,22 @@
 """Publish this layer's C8 rows before TP peers read the shared Host KV."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from .kv import AVSGPlanGroup, ReceivedKV
+from . import kv
 from .lifecycle import update_plan_rows
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.distributed.parallel_state import get_tp_group
 from vllm_ascend.attention.utils import PreprocessType
 
+@dataclass(eq=False)
 class DirectRuntime:
-    def __init__(self):
-        self.groups = {}
-        self.owners = ()
-        self.epoch = 0
-        self.row_epochs = None
+    row_epochs: torch.Tensor
+    groups: dict = field(default_factory=dict)
+    owners: tuple = ()
+    epoch: int = 0
 
 
 # Match packs token positions into 24 bits and tiles at most 2048 selections.
@@ -31,43 +31,39 @@ class DirectLayer:
     region_stride: int
     row_width: int
     kv_dtype: torch.dtype
-    hot: torch.Tensor | None = None
-    hot_block_table: torch.Tensor | None = None
-    host_pool: object = None
-    avsg_host_rows: torch.Tensor | None = None
-    source_block_table: torch.Tensor | None = None
-    mirror_slot_mapping: torch.Tensor | None = None
-    request_state_indices: torch.Tensor | None = None
 
-    runtime: DirectRuntime | None = None
-    avsg_epoch: torch.Tensor | None = None
-    binding: ReceivedKV | None = None
+    def __post_init__(self):
+        self.unbind_cache()
 
-    def bind_hot_cache(self, raw_tensor, *, byte_offset, block_stride, num_blocks, block_size, block_table):
+    def bind_hot_cache(self, raw_tensor, *, block_table, **layout):
         from vllm.v1.hisparse.runtime import PagedCacheView
 
         self.hot = PagedCacheView.bind(
-            raw_tensor, dtype=self.kv_dtype, row_width=self.row_width, byte_offset=byte_offset,
-            block_stride=block_stride, num_blocks=num_blocks, block_size=block_size,
+            raw_tensor, dtype=self.kv_dtype, row_width=self.row_width, **layout,
         ).cache
         self.hot_block_table = block_table
-        self.binding = None
+        self.drop_device_views()
 
     def bind_source_cache(self, source, *, registered_host_pool):
         if (source.device.type != "cpu" or source.dtype != self.kv_dtype
                 or source.shape[-1] != self.row_width or not source.is_contiguous()):
             raise ValueError("AVSG requires a dense packed Host source")
         self.avsg_host_rows = source.view(-1, self.row_width)
+        self.drop_device_views()
+
+    def drop_device_views(self):
+        self.source = self.empty_src = self.empty_dst = None
+        self.registration = self.marker = self.group = self.tp = None
 
     def unbind_cache(self):
-        self.binding = self.hot = None
+        self.drop_device_views()
+        self.hot = None
         self.hot_block_table = None
-        self.runtime = self.avsg_epoch = self.request_state_indices = None
+        self.runtime = self.request_state_indices = None
         self.host_pool = self.avsg_host_rows = self.source_block_table = self.mirror_slot_mapping = None
 
 
 def configure_direct(handles, impls, config):
-    runtime = DirectRuntime()
     max_queries = max_decode_query_len(config)
     spec = config.speculative_config
     if not 1 <= max_queries <= 4 or (spec is not None and spec.method != "mtp"):
@@ -99,12 +95,12 @@ def configure_direct(handles, impls, config):
         layout = (table.data_ptr(), table.shape, table.stride(), hot.shape, hot.stride())
         if geometry.setdefault(id(h.index_group), layout) != layout:
             raise ValueError("Layers sharing an AVSG Plan require the same native Hot table and page geometry")
+    first = handles[0]
+    runtime = DirectRuntime(first.hot_block_table.new_zeros((first.max_num_reqs,)))
     for h in handles:
         h.runtime = runtime
-        h.binding = None
+        h.drop_device_views()
         h.avsg_max_queries = max_queries
-        if h.is_group_leader:
-            h.avsg_epoch = h.source_block_table.new_zeros(())
     return runtime
 
 
@@ -157,57 +153,57 @@ def set_owners(runtime, request_ids):
     if ids and ids == runtime.owners:
         return
     runtime.epoch += 1
-    if runtime.row_epochs is not None:
-        for row in range(runtime.row_epochs.numel()):
-            if row >= len(ids) or row >= len(runtime.owners) or runtime.owners[row] != ids[row]:
-                runtime.row_epochs[row].fill_(runtime.epoch)
+    shared = min(len(ids), len(runtime.owners), runtime.row_epochs.numel())
+    for row in range(shared):
+        if runtime.owners[row] != ids[row]:
+            runtime.row_epochs[row].fill_(runtime.epoch)
+    if shared < runtime.row_epochs.numel():
+        runtime.row_epochs[shared:].fill_(runtime.epoch)
     runtime.owners = ids
 
 
-def bind(rt):
-    if rt.binding is not None:
-        return rt.binding
-    runtime = rt.runtime
-    page = rt.hot.size(1)
-    group = runtime.groups.get(id(rt.index_group))
-    if group is None:
-        assert rt.is_group_leader
+def bind(layer):
+    if layer.source is not None:
+        return layer
+    runtime = layer.runtime
+    key = id(layer.index_group)
+    if key not in runtime.groups:
+        assert layer.is_group_leader
         torch.ops.load_library(str(Path(__file__).with_name("avsg_pair.so")))
-        slots = rt.max_num_reqs
-        table = rt.hot_block_table
-        group = runtime.groups[id(rt.index_group)] = AVSGPlanGroup(table, page)
-        group.last_epoch = rt.avsg_epoch.new_full((), -1)
-        group.previous = table.new_full((slots,), -1)
-        group.previous_source = table.new_full((slots, rt.source_block_table.size(1)), -1)
-        group.state = table.new_full((slots,), -1)
-        group.epochs = table.new_full((slots,), -1)
-        if runtime.row_epochs is None:
-            runtime.row_epochs = table.new_zeros((slots,))
-    b = ReceivedKV(rt.avsg_host_rows, rt.host_pool.registered._hisparse_registration, rt.hot, group)
-    b.tp = get_tp_group()
-    b.writer = b.tp.rank_in_group == 0
-    b.marker = group.table.new_zeros(1) if b.tp.world_size > 1 else None
-    rt.binding = b
-    return b
+        runtime.groups[key] = kv.AVSGPlanGroup(layer)
+    group = runtime.groups[key]
+    registration = layer.host_pool.registered._hisparse_registration
+    source = kv.mapped_source(layer.avsg_host_rows, registration, group.page_size)
+    if (source.device != layer.hot.device or source.dtype != layer.hot.dtype
+            or source.shape[1:] != layer.hot.shape[1:] or not layer.hot.is_contiguous()):
+        raise ValueError("AVSG hot cache must contain matching dense pages on this rank")
+    layer.tp = get_tp_group()
+    layer.writer = layer.tp.rank_in_group == 0
+    layer.marker = group.table.new_zeros(1) if layer.tp.world_size > 1 else None
+    layer.registration = registration
+    layer.group = group
+    layer.empty_src, layer.empty_dst = source[:, :, :0], layer.hot[:, :, :0]
+    layer.source = source
+    return layer
 
 
 def write_target(impl, meta, rows, *, layout_cache=None):
     handle = impl.avsg_layer
     validate_batch(handle, meta)
-    b = bind(handle)
+    bind(handle)
     slots = handle.mirror_slot_mapping
-    destination = b.source if b.writer else b.hot[:1]
+    destination = handle.source if handle.writer else handle.hot[:1]
     if layout_cache is not None:
-        key = (b.writer, slots, handle.request_state_indices, meta.req_id_per_token,
-               meta.query_start_loc, meta.num_reqs, meta.num_actual_tokens, rows, b.group.page_size)
+        key = (handle.writer, slots, handle.request_state_indices, meta.req_id_per_token,
+               meta.query_start_loc, meta.num_reqs, meta.num_actual_tokens, rows, handle.group.page_size)
         if key in layout_cache:
             return destination, layout_cache[key]
     slots = slots[:rows]
-    if b.writer:
+    if handle.writer:
         owner = meta.req_id_per_token[:slots.numel()].long().clamp(0, meta.num_reqs - 1)
         live = ((torch.arange(slots.numel(), device=slots.device) < meta.query_start_loc[-1:].clamp_max(meta.num_actual_tokens))
                 & (handle.request_state_indices[owner] >= 0))
-        mapping = torch.where(live & (slots >= b.group.page_size), slots, -1)
+        mapping = torch.where(live & (slots >= handle.group.page_size), slots, -1)
     else:
         mapping = torch.full_like(slots, -1)
     if layout_cache is not None:
@@ -225,25 +221,24 @@ def attention_hot_lengths(selected, length, ends, capacity):
     return torch.where((ends > starts) & (length > 0), effective.clamp_min(1), capacity)
 
 def run(impl, q, rope, topk, meta, qends, lengths, *, layout_cache=None):
-    rt = impl.avsg_layer
-    b = bind(rt)
-    group = b.group
+    rt = bind(impl.avsg_layer)
+    group = rt.group
     # Enqueue after this layer's Prolog, before the first peer Host read.
-    if b.marker is not None:
-        dist.all_reduce(b.marker, group=b.tp.device_group)
+    if rt.marker is not None:
+        dist.all_reduce(rt.marker, group=rt.tp.device_group)
     if meta.num_prefills:
         # FULL_DECODE_ONLY keeps this branch eager. These requests bypass Match,
         # so their next decode must not reuse tags for overwritten positions.
         if rt.is_group_leader:
             group.state[:meta.num_reqs].fill_(-1)
-        return impl._attention_host_pages(q, rope, b.source, topk, meta, qends, lengths)
+        return impl._attention_host_pages(q, rope, rt.source, topk, meta, qends, lengths)
     if rt.is_group_leader:
         n = qends.numel()
         tokens = min(q.shape[0], topk.shape[0])
         source = rt.source_block_table[:n]
         length, state, ends, live, first, padded, causal_end = prepare_query_inputs(
             layout_cache, meta, qends, lengths, rt.request_state_indices, tokens)
-        update_plan_rows(group, source, state, rt.runtime.row_epochs[:n], rt.avsg_epoch, first)
+        update_plan_rows(group, source, state, rt.runtime.row_epochs[:n], first)
         logical = topk[:tokens].reshape(tokens, -1).int()
         valid = live[:, None] & (logical >= 0) & (logical < causal_end[:, None])
         selected, pairs, count = group.plan(
@@ -252,11 +247,9 @@ def run(impl, q, rope, topk, meta, qends, lengths, *, layout_cache=None):
             selected = torch.nn.functional.pad(selected, (0, 0, 0, 0, 0, q.shape[0] - tokens), value=-1)
         capacity = group.table.size(1) * group.page_size
         group.hot_lengths[:n].copy_(attention_hot_lengths(selected, length, ends, capacity))
-        group.copy_args = pairs, count
-        group.attention_args = selected, ends
-    pairs, count = group.copy_args
-    selected, ends = group.attention_args
+        group.step = selected, ends, pairs, count
+    selected, ends, pairs, count = group.step
     torch.ops.custom.npu_avsg_copy(
-        b.empty_dst, b.hot, b.empty_src, b.source, ends, pairs, count
+        rt.empty_dst, rt.hot, rt.empty_src, rt.source, ends, pairs, count
     )
-    return impl._attention_hot_pages(q, rope, b.hot, selected, meta, ends, group)
+    return impl._attention_hot_pages(q, rope, rt.hot, selected, meta, ends, group)
