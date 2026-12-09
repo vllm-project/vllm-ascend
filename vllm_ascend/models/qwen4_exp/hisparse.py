@@ -170,7 +170,7 @@ def _attend_resolved_rows(
     num_kv_heads: int,
     output: torch.Tensor,
     *,
-    lengths: torch.Tensor | None = None,
+    compact_rows: bool = False,
 ) -> None:
     """Attend to the selected BF16 KV rows."""
     num_queries, _, dim = query.shape
@@ -178,18 +178,12 @@ def _attend_resolved_rows(
     num_rows = packed_cache_row_capacity(packed)
     rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (packed.stride(1), 2 * dim, 1))
     if query.device.type == "npu":
-        if lengths is None:
-            # Resident lookup can leave holes anywhere in the selection.
-            invalid = (physical < 0) | (physical >= num_rows)
-            mask = invalid[:, None, None, :]
-            fallback = physical.masked_fill(invalid, -1).amax(dim=1, keepdim=True)
-            empty = fallback < 0
-        else:
-            invalid = physical < 0
-            offsets = torch.arange(width, dtype=lengths.dtype, device=query.device)
-            mask = offsets[None, None, None, :] >= lengths[:, None, None, None]
+        invalid = physical < 0
+        if compact_rows:
             fallback = physical[:, :1]
-            empty = lengths[:, None] == 0
+        else:
+            invalid = invalid | (physical >= num_rows)
+            fallback = physical.masked_fill(invalid, -1).amax(dim=1, keepdim=True)
 
         # Keep masked lanes away from unmapped storage, which may contain NaNs.
         source_indices = torch.where(invalid, fallback.clamp_min(0), physical)
@@ -204,16 +198,16 @@ def _attend_resolved_rows(
             num_key_value_heads=num_kv_heads,
             input_layout="BNSD",
             scale=dim**-0.5,
-            atten_mask=mask,
+            atten_mask=invalid[:, None, None, :],
         )
-        output.copy_(result.squeeze(2)).masked_fill_(empty[:, :, None], 0)
+        output.copy_(result.squeeze(2)).masked_fill_((fallback < 0)[:, :, None], 0)
         return
 
-    if lengths is None:
+    physical = physical.masked_fill(physical >= num_rows, -1)
+    valid = physical >= 0
+    lengths = valid.sum(dim=1, dtype=torch.int32)
+    if not compact_rows:
         # GBSA expects a dense prefix in group and causal-tail order.
-        physical = physical.masked_fill(physical >= num_rows, -1)
-        valid = physical >= 0
-        lengths = valid.sum(dim=1, dtype=torch.int32)
         lanes = torch.arange(width, device=physical.device, dtype=torch.float32)
         order = torch.where(valid, lanes, lanes + width).argsort(dim=1)
         physical = physical.gather(1, order)
@@ -264,8 +258,10 @@ def run_qsa_hisparse(
             expand_qsa_decode_indices(compact[decode], logical, GBSA_COMPRESS_RATIO)
         else:
             logical.copy_(_expand_decode_indices(compact[decode]))
-        lengths = None
-        if num_decode_tokens == num_tokens and not metadata.hisparse_for_capture and cache.all_context_pages_resident:
+        resident_decode = (
+            num_decode_tokens == num_tokens and not metadata.hisparse_for_capture and cache.all_context_pages_resident
+        )
+        if resident_decode:
             # The resident table uses persistent request state and the resident page size.
             block_table = cast(torch.Tensor, cache.block_table)
             request_states = cast(torch.Tensor, cache.runtime.request_state_indices)
@@ -282,16 +278,17 @@ def run_qsa_hisparse(
             packed = resident
         else:
             group.set_logical_topk_ready(0)
-            physical, lengths = cache.swap_in(
+            physical = cache.swap_in(
                 metadata.req_id_per_token[decode],
                 block_table=cache.source_block_table,
                 logical_topk_indices=logical,
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],
-                return_valid_counts=True,
             )
             packed = group.physical_kv_cache(0)
-        _attend_resolved_rows(query[decode], packed, physical, layer.num_kv_heads, output[decode], lengths=lengths)
+        _attend_resolved_rows(
+            query[decode], packed, physical, layer.num_kv_heads, output[decode], compact_rows=not resident_decode
+        )
     if num_decode_tokens == num_tokens:
         return
 

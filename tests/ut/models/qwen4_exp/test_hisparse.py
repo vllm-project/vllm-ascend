@@ -163,17 +163,14 @@ def test_decode_pack_preserves_rows_and_tail(monkeypatch, resolved):
     # Physical rows 5-8 are on the second page, with row 4 in the gap.
     selected = [5, 7, 6, 3, 8, -1, -1] if resolved else [5, 7, 6, 3, 9, -1, -1, -1, 8, -1, -1]
     physical = torch.tensor([selected, [-1] * len(selected)], dtype=torch.int32)
-    lengths = torch.tensor([5, 0], dtype=torch.int32) if resolved else None
     query = torch.empty(2, 2, 8, dtype=packed.dtype)
     output = torch.empty_like(query)
     attend = Mock(side_effect=lambda *args: args[-1].fill_(1))
     monkeypatch.setattr(hisparse, "qsa_gbsa_attention", attend)
 
-    hisparse._attend_resolved_rows(query, packed, physical, 1, output, lengths=lengths)
+    hisparse._attend_resolved_rows(query, packed, physical, 1, output, compact_rows=resolved)
 
     _, key, value, compact, _, _, positions, actual_lengths, _ = attend.call_args.args
-    if resolved:
-        assert actual_lengths is lengths
     assert actual_lengths.tolist() == [5, 0]
     assert positions.tolist() == [4, -1]
     group_ids = list(range(len(selected) // GBSA_COMPRESS_RATIO))
@@ -194,7 +191,7 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     slots = torch.arange(3)
     cache.write_target.return_value = resident, slots, slots.numel()
     physical = torch.tensor([[8, 9, 10, 11, 16, 17, 18]], dtype=torch.int32)
-    cache.swap_in.return_value = physical, torch.tensor([7], dtype=torch.int32)
+    cache.swap_in.return_value = physical
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
     group.stage_prefill_rows.return_value = resident.expand(table.numel(), -1, -1), table, prefill_requests
     layer = SimpleNamespace(
@@ -246,7 +243,7 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     slots = torch.arange(1)
     cache = Mock(all_context_pages_resident=False)
     cache.write_target.return_value = torch.empty(1, 128, 16), slots[:0], 0
-    cache.swap_in.return_value = slots[None], torch.zeros(1, dtype=torch.int32)
+    cache.swap_in.return_value = slots[None]
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
     layer = SimpleNamespace(
         index_group=group, hisparse_cache=cache, num_kv_heads=1, head_dim=8, indexer=SimpleNamespace(token_topk=4)
@@ -288,12 +285,9 @@ def test_resident_decode_dispatch(monkeypatch, for_capture, page_size):
         runtime=SimpleNamespace(request_state_indices=torch.tensor([2, 0], dtype=torch.int32)),
     )
     cache.write_target.return_value = resident, slots, 0
-    cache.swap_in.return_value = (
-        torch.tensor(
-            [[511, 512, 513, 514, 258, 259, -1, -1, -1, -1, -1], [258, 259, 260, 261, 262, -1, -1, -1, -1, -1, -1]],
-            dtype=torch.int32,
-        ),
-        torch.tensor([6, 5], dtype=torch.int32),
+    cache.swap_in.return_value = torch.tensor(
+        [[511, 512, 513, 514, 258, 259, -1, -1, -1, -1, -1], [258, 259, 260, 261, 262, -1, -1, -1, -1, -1, -1]],
+        dtype=torch.int32,
     )
     group = Mock(logical_topk_indices=torch.empty(2, 11, dtype=torch.int32))
     group.physical_kv_cache.return_value = hot

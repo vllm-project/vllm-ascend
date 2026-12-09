@@ -7,7 +7,12 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
+from vllm_ascend.models.qwen4_exp.gbsa import (
+    GBSA_COMPRESS_RATIO,
+    GBSA_PAGE_SIZE,
+    GBSA_RESIDUAL_TOKENS,
+    qsa_gbsa_attention,
+)
 from vllm_ascend.models.qwen4_exp.hisparse import _attend_resolved_rows, _expand_decode_indices
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import expand_qsa_decode_indices, pack_qsa_group_indices_npu
@@ -87,10 +92,9 @@ def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
     q = query.npu()
     output = torch.empty_like(q)
     physical = torch.full((2, width), -1, device="npu", dtype=torch.int32)
-    lengths = torch.zeros(2, device="npu", dtype=torch.int32)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        _attend_resolved_rows(q, packed, physical, num_kv_heads, output, lengths=lengths)
+        _attend_resolved_rows(q, packed, physical, num_kv_heads, output, compact_rows=True)
 
     # Exercise duplicate rows, a page gap, an empty row, and the full top-k plus tail.
     full = (torch.arange(width) % page + page + 1).tolist()
@@ -112,7 +116,6 @@ def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
                     query[row, :, None].float(), k, v, enable_gqa=True
                 ).squeeze(1)
         physical.copy_(ids)
-        lengths.copy_(torch.tensor([len(tokens) for tokens in selections], dtype=torch.int32))
         graph.replay()
         torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
 
@@ -152,7 +155,6 @@ GBSA_ROWS = 2
 GBSA_NUM_Q_HEADS = 4
 GBSA_NUM_KV_HEADS = 2
 GBSA_HEAD_DIM = 128
-GBSA_PAGE_SIZE = 128
 GBSA_BF16_ATOL = 2**-6
 GBSA_BF16_RTOL = 2**-6
 GBSA_BF16_MAX_ABS_ERROR = 1.0
