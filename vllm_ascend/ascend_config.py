@@ -580,6 +580,26 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 
 @config(config=ConfigDict(frozen=True))
+class CpuMoeConfig:
+    """CPU routed-expert execution in the single-device MRV2 offload path."""
+
+    enabled: bool = False
+    max_num_tokens: int = Field(default=1, gt=0)
+    cpuinfer_threads: int | None = Field(default=None, gt=0)
+    threadpool_count: Literal[1] = 1
+    numa_nodes: tuple[int, ...] | None = None
+    host_weight_numa_node: int | None = Field(default=None, ge=0)
+    native_dispatch_dma_cpu: int | None = Field(default=None, ge=0)
+    lrc_enabled: bool = False
+    prefetch_enabled: bool = False
+    prefetch_max_transfers: int = Field(default=1, gt=0)
+    diagnostics_enabled: bool = False
+    diagnostics_dir: str = Field(default="cpu_moe_diagnostics", min_length=1)
+    balance_max_transfers: int = Field(default=32, ge=0)
+    balance_npu_fixed_us: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+
+
+@config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
     """Single-worker expert offload with optional lossy DSpark routing."""
 
@@ -589,6 +609,7 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
+    cpu_moe: CpuMoeConfig = dataclasses.field(default_factory=CpuMoeConfig)
 
     @model_validator(mode="after")
     def _validate_capacity(self):

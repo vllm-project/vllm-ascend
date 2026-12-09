@@ -209,3 +209,17 @@ def test_prefill_coalesces_only_contiguous_slots_within_each_source_chunk(native
         (ACL_MEMCPY_DEVICE_TO_DEVICE, 96),
         "sync",
     ]
+
+
+def test_cpu_dispatch_does_not_reuse_a_stale_resident_slot(expert_factory, manager_factory):
+    layer, _ = expert_factory()
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    binding.cpu_execution = object()
+    # Native admission replaced the slot without updating the Python slot table.
+    for resident in binding.resident.values():
+        resident.zero_()
+    actual = manager.full_pool.load_layer(binding)
+    expected = binding.adapter.load_experts(binding.host_store, range(binding.num_experts), "cpu")
+    for name, tensor in actual.items():
+        torch.testing.assert_close(tensor, expected[name])

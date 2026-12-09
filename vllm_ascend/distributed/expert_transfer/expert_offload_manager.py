@@ -70,13 +70,17 @@ class HostExpertStore:
         self.prepared: dict[str, PreparedExpertTensor] = {}
         self.prototypes: dict[str, torch.Tensor] = {}
 
+    @staticmethod
+    def allocate_pinned(shape, dtype):
+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+
     def copy_from_layer(self, layer, *, pin_memory: bool = True) -> None:
         for name in self.names:
             tensor = getattr(layer, name).detach()
             # Own the CPU bytes independently of the checkpoint mmap.
             self.tensors[name] = tensor.pin_memory() if pin_memory else tensor.clone()
 
-    def convert_to_native_layout(self, adapter, device) -> None:
+    def convert_to_native_layout(self, adapter, device, allocate_pinned=None) -> None:
         """Convert each expert once, retaining its complete physical storage on CPU.
 
         Only one conversion bundle is live on the NPU. Physical copies bypass
@@ -88,6 +92,8 @@ class HostExpertStore:
         import acl  # type: ignore[import-not-found]
         import torch_npu
 
+        if allocate_pinned is None:
+            allocate_pinned = self.allocate_pinned
         prepared: dict[str, PreparedExpertTensor] = {}
         for expert_id in range(self.num_experts):
             expert_weights = adapter.load_experts(self, (expert_id,), device)
@@ -111,11 +117,8 @@ class HostExpertStore:
                     # power of two. Splitting 288 experts into 32-expert chunks
                     # avoids reserving space for 512 experts in every GLM layer.
                     host_chunks = tuple(
-                        torch.empty(
-                            (min(EXPERTS_PER_HOST_CHUNK, self.num_experts - start), expert_bytes),
-                            dtype=torch.uint8,
-                            device="cpu",
-                            pin_memory=True,
+                        allocate_pinned(
+                            (min(EXPERTS_PER_HOST_CHUNK, self.num_experts - start), expert_bytes), torch.uint8
                         )
                         for start in range(0, self.num_experts, EXPERTS_PER_HOST_CHUNK)
                     )
@@ -158,6 +161,22 @@ class LayerOffloadBinding:
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
         self.adapter = MXFPExpertAdapter(layer, quant_scheme)
+        self.cpu_config = expert_offload_config.cpu_moe
+        self.cpu_execution = None
+        if self.cpu_config.enabled:
+            from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+            from vllm_ascend.quantization.quant_type import QuantType
+
+            if layer.moe_config.in_dtype != torch.bfloat16:
+                raise ValueError(f"CPU MoE requires BF16 activations, got {layer.moe_config.in_dtype}")
+            if (
+                quant_scheme.quant_type != QuantType.W4A8MXFP
+                or layer.activation != MoEActivation.SILU
+                or layer.moe_config.swiglu_limit != 10.0
+                or layer.apply_router_weight_on_input
+            ):
+                raise ValueError("CPU MoE requires W4A8 MXFP4, SwiGLU clamp=10 and output-side router weights")
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
         self.slot_to_expert: tuple[int, ...]
         self.manager: ExpertOffloadManager | None = None
@@ -177,7 +196,17 @@ class LayerOffloadBinding:
         self.resident = self.adapter.load_experts(self.host_store, range(self.num_slots), self.device)
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
-            self.host_store.convert_to_native_layout(self.adapter, self.device)
+            if self.cpu_config.enabled:
+                from cpu_moe_compute.runtime import host_weight_allocator
+
+                from .cpu_moe import physical_device
+
+                allocate = host_weight_allocator(
+                    self.cpu_config, physical_device(self.device), self.host_store.allocate_pinned
+                )
+                self.host_store.convert_to_native_layout(self.adapter, self.device, allocate)
+            else:
+                self.host_store.convert_to_native_layout(self.adapter, self.device)
         self.mapping = ExpertMapBuffer(self.num_experts, self.device)
         # Capturable descriptors bound route entries by the resident capacity.
         self.topk_ids_cpu = torch.empty(
@@ -226,6 +255,25 @@ class LayerOffloadBinding:
             topk_weights,
             manager.get_comm(self, layer.moe_config, self.num_experts),
         )
+
+    def prepare_cpu(self, layer, x, ids, weights):
+        manager = cast(ExpertOffloadManager, self.manager)
+        execution = self.cpu_execution
+        capturing = torch.npu.is_current_stream_capturing()
+        if (manager.has_prefill and not capturing) or ids.shape[0] > self.cpu_config.max_num_tokens:
+            if capturing:
+                raise RuntimeError("CPU MoE capture descriptor exceeds token capacity")
+            view = ExpertWeightView(layer, manager.full_pool.load_layer(self))
+            return view, ids, weights, manager.get_comm(self, layer.moe_config, self.num_experts), None
+        if capturing:
+            padding = get_forward_context().is_padding
+            if padding is not None:
+                weights = weights.masked_fill(padding[: ids.shape[0], None], 0)
+        # Finish framework setup before the backend publishes work to the native dispatcher.
+        view = ExpertWeightView(layer, self.resident)
+        comm = manager.get_comm(self, layer.moe_config, self.num_slots)
+        slots, npu_weights, task = execution.prepare(x, ids, weights)
+        return view, slots, npu_weights, comm, task
 
     def plan_expert_loads(self, selected_expert_ids: set[int]) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
         slot_to_expert = list(self.slot_to_expert)
@@ -367,7 +415,10 @@ class FullExpertPool:
     def _load(self, binding, slot, *, stream=None):
         if self.owners[slot] is binding:
             return
-        resident_ids = set(binding.slot_to_expert)
+        # Native admission updates its device map on every replay. The Python
+        # slot snapshot is only authoritative for the default transfer path.
+        resident_slots = () if binding.cpu_execution is not None else binding.slot_to_expert
+        resident_ids = set(resident_slots)
         host_loads = tuple(
             (expert_id, expert_id) for expert_id in range(binding.num_experts) if expert_id not in resident_ids
         )
@@ -380,7 +431,7 @@ class FullExpertPool:
             host_loads,
             binding.device,
             resident_weights=binding.resident,
-            resident_loads=tuple(enumerate(binding.slot_to_expert)),
+            resident_loads=tuple(enumerate(resident_slots)),
             stream=stream,
         )
         self.owners[slot] = binding
@@ -397,6 +448,8 @@ class ExpertOffloadManager:
         self.verify_graph_eligible = True
         self.graph_load_stream = None
         self.graph_streams = set()
+        self.cpu_runtime = None
+        self.cpu_hooks = []
 
     @property
     def has_prefill(self):
@@ -474,6 +527,14 @@ class ExpertOffloadManager:
             self.dspark_expert_pool.prepare_capture(input_batch)
 
     def shutdown(self) -> None:
+        if self.cpu_runtime is not None:
+            for hook in self.cpu_hooks:
+                hook.remove()
+            self.cpu_hooks.clear()
+            self.cpu_runtime.close()
+            self.cpu_runtime = None
+            for binding in self.bindings.values():
+                binding.cpu_execution = None
         self.unsubscribe_graph_streams()
         self.dspark_expert_pool = None
 
@@ -498,7 +559,12 @@ class ExpertOffloadManager:
             and desc.uniform_token_count is not None
             and desc.uniform_token_count > 0
             and desc.num_tokens % desc.uniform_token_count == 0
-            and all(0 < desc.num_tokens * binding.top_k <= binding.num_slots for binding in self.bindings.values())
+            and all(
+                0 < desc.num_tokens <= binding.cpu_config.max_num_tokens
+                if self.cpu_runtime is not None
+                else 0 < desc.num_tokens * binding.top_k <= binding.num_slots
+                for binding in self.bindings.values()
+            )
         )
 
     def prepare_graph_capture(self, graph_manager, needs_capture) -> None:
@@ -526,8 +592,11 @@ class ExpertOffloadManager:
             }
         if needs_capture():
             self.device = graph_manager.device
-            self.graph_load_stream = torch.npu.Stream(device=graph_manager.device)
-            graph_manager._capture_stream = self.capture_stream
+            if self.cpu_runtime is not None:
+                self.cpu_runtime.validate_graph_capacity(sum(map(len, graph_manager._capture_descs.values())))
+            else:
+                self.graph_load_stream = torch.npu.Stream(device=graph_manager.device)
+                graph_manager._capture_stream = self.capture_stream
             graph_manager.capture = partial(self.capture, graph_manager.capture)
             graph_manager.run_fullgraph = partial(self.run_fullgraph, graph_manager.run_fullgraph)
 
@@ -610,6 +679,11 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
     expert_offload_manager.initialize(runner.model)
     expert_offload_manager.initialize_dspark_expert_pool(runner)
+    cpu = runner.ascend_config.expert_offload_config.cpu_moe
+    if cpu.enabled:
+        from .cpu_moe import initialize_cpu_experts
+
+        initialize_cpu_experts(runner.model, expert_offload_manager, cpu, runner.device)
     runner.model._expert_offload_manager = expert_offload_manager
     # The shared pool is allocated after the parent's loading profiler.
     runner.model_memory_usage += torch.npu.memory_allocated(runner.device) - memory_allocated_before
