@@ -18,10 +18,7 @@ def _make_router(num_expert_group: int | None, topk_group: int | None) -> Ascend
     ("num_expert_group", "topk_group"),
     [
         (1, 1),
-        (0, 0),
-        (None, None),
         (4, 4),
-        (4, 8),
     ],
 )
 def test_native_grouped_topk_short_circuits_when_all_groups_selected(num_expert_group, topk_group):
@@ -29,6 +26,22 @@ def test_native_grouped_topk_short_circuits_when_all_groups_selected(num_expert_
     router = _make_router(num_expert_group, topk_group)
     out = router._native_grouped_topk(weights)
     assert out is weights
+
+
+@pytest.mark.parametrize(
+    ("num_expert_group", "topk_group"),
+    [
+        (4, 8),
+        (0, 0),
+        (None, None),
+        (0, 1),
+    ],
+)
+def test_native_grouped_topk_invalid_group_config_raises(num_expert_group, topk_group):
+    weights = torch.randn(16, 64, dtype=torch.bfloat16).sigmoid()
+    router = _make_router(num_expert_group, topk_group)
+    with pytest.raises(RuntimeError):
+        router._native_grouped_topk(weights)
 
 
 def test_native_grouped_topk_masks_unselected_groups():
