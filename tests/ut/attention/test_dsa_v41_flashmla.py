@@ -64,11 +64,11 @@ def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
     metadata = SimpleNamespace(swa=SimpleNamespace(num_prefills=2))
     project = Mock(return_value=(object(), object()))
     monkeypatch.setattr(input_projections, "project_qkv", project)
-    assert impl._project_prefill_qkv(attn, rows, metadata) is project.return_value
+    assert impl._project_unfused_qkv(attn, rows, metadata) is project.return_value
     project.assert_called_once_with(rows, weight, scale, prefill_quantize=quantize)
     project.reset_mock()
     attn.flashmla_prefill_qkv = False
-    assert impl._project_prefill_qkv(attn, rows, metadata) is None
+    assert impl._project_unfused_qkv(attn, rows, metadata) is None
     project.assert_not_called()
 
 
@@ -94,26 +94,33 @@ def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weigh
     assert decoder._can_emit_packed_attention_input(x) is eligible
 
 
-@pytest.mark.parametrize("path", ["parent", "parent_callback", "projected"])
+@pytest.mark.parametrize("path", ["parent", "parent_callback", "projected", "draft_projected", "draft_causal"])
 def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, path):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
     impl.multistream_dsv4_dsa_overlap = True
     impl.role = SimpleNamespace(is_index_source=False)
-    hidden = torch.ones(1, 4)
+    is_draft = path in ("draft_projected", "draft_causal")
+    hidden = torch.ones(1, 4, dtype=torch.bfloat16 if is_draft else torch.float32)
     q = torch.ones(1, 1, 4)
-    projected = (hidden, hidden) if path == "projected" else None
-    metadata = SimpleNamespace(swa=SimpleNamespace(num_actual_tokens=1), rope=lambda *_: (None, None))
+    projected = (hidden, hidden) if path in ("projected", "draft_projected") else None
+    metadata = SimpleNamespace(
+        swa=SimpleNamespace(num_actual_tokens=1, causal=path != "draft_projected"), rope=lambda *_: (None, None)
+    )
     effects = Mock()
     effects.indexer.return_value = None
     parent_qkv = Mock(return_value=(q, hidden, effects.finish if path == "parent_callback" else None))
     monkeypatch.setattr(dsa_v41.AscendDSAV41Impl, "_multistream_qkv", parent_qkv)
     monkeypatch.setattr(impl, "_fused_qkv", lambda *_: None)
-    monkeypatch.setattr(impl, "_project_prefill_qkv", lambda *_: projected)
+    monkeypatch.setattr(impl, "_project_prefill_qkv", lambda *_: projected if path == "projected" else None)
+    draft_project = Mock(return_value=projected)
+    monkeypatch.setattr(input_projections, "project_flashmla_draft_qkv", draft_project)
     monkeypatch.setattr(impl, "_prepare_indexer_inputs", effects.indexer)
     monkeypatch.setattr(impl, "_prepare_compressed_cache", effects.compress)
     monkeypatch.setattr(impl, "_write_swa_cache", effects.write)
 
     attn = SimpleNamespace(rotary_emb=SimpleNamespace(layername="test"))
+    if is_draft:
+        attn.packed_draft_qkv_weight = torch.empty(0)
     if projected is not None:
         stream = Mock()
         monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
@@ -129,14 +136,18 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
 
     actual_q, _ = impl._preprocess(attn, hidden, metadata, metadata)
 
-    torch.testing.assert_close(actual_q, q)
+    torch.testing.assert_close(actual_q, q.to(hidden.dtype))
     expected = ["indexer", "compress"]
     if path == "parent_callback":
         expected.insert(0, "finish")
-    elif path == "projected":
+    elif projected is not None:
         expected.insert(0, "write")
     assert [call[0] for call in effects.mock_calls] == expected
     assert parent_qkv.call_count == (0 if projected is not None else 1)
+    if path == "draft_projected":
+        draft_project.assert_called_once()
+    else:
+        draft_project.assert_not_called()
 
 
 @pytest.mark.parametrize(

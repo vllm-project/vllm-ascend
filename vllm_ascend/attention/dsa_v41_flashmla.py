@@ -281,6 +281,17 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             )
         return None
 
+    def _project_unfused_qkv(self, attn, hidden_states, local_metadata):
+        if (
+            hasattr(attn, "packed_draft_qkv_weight")
+            and not local_metadata.swa.causal
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from vllm_ascend.models.deepseek_v41.input_projections import project_flashmla_draft_qkv
+
+            return project_flashmla_draft_qkv(attn, hidden_states)
+        return self._project_prefill_qkv(attn, hidden_states, local_metadata)
+
     def _use_fused_long_writer(self, local_metadata):
         return self._pure_decode(local_metadata.swa) and not self.kv_ops.idle_dp_step()
 
@@ -376,7 +387,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             else self._fused_qkv(attn, hidden_states, cos, sin, local_metadata, packed_input=packed_input)
         )
         prefill_qkv = (
-            self._project_prefill_qkv(attn, hidden_states, local_metadata)
+            self._project_unfused_qkv(attn, hidden_states, local_metadata)
             if fused_qkv is None and hidden_states.shape[0]
             else None
         )
