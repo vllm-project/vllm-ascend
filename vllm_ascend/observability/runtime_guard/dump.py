@@ -850,6 +850,65 @@ def _block_payload_bytes(tensor: torch.Tensor, block_ids: list[int]) -> int:
     return (nbytes // nblocks) * valid
 
 
+def _page_zero_stats(tensor: torch.Tensor) -> tuple[int, int]:
+    """Count (pages_total, pages_nonzero) for a sliced CPU payload tensor.
+
+    ``_slice_blocks`` returns ``[n_blocks, block_size, ...]``; one *page* here
+    is one row of ``block_size`` (one KV state / token slot), so the counts
+    line up with the state indices used by :func:`_pool_tokens_per_state`.
+    Degrades to a single page for exotic 0/1/2-D pools.
+    """
+    try:
+        if tensor.dim() >= 3:
+            row_view = tensor.reshape(tensor.shape[0] * tensor.shape[1], -1)
+        elif tensor.dim() == 2:
+            row_view = tensor
+        else:
+            row_view = tensor.reshape(1, -1)
+        zero_rows = (row_view == 0).all(dim=-1)
+        return int(zero_rows.numel()), int((~zero_rows).sum())
+    except Exception:
+        try:
+            return 1, 0 if bool((tensor == 0).all()) else 1
+        except Exception:
+            return 0, 0
+
+
+def _pool_tokens_per_state(runner: Any, kv_cache_group: int, layer_name: str | None = None) -> int | None:
+    """Tokens one state (row) of this pool covers, from the kv cache spec.
+
+    Dense pools answer 1; compressed pools answer their compression ratio
+    (e.g. 128 for DeepSeek-V4 heavily-compressed ``…self_attn.attn``).
+    ``None`` when the spec is unavailable — callers must treat the
+    write-plan as unknown then, never as "written".
+    """
+    cfg = getattr(runner, "kv_cache_config", None)
+    groups = getattr(cfg, "kv_cache_groups", None) if cfg is not None else None
+    if not groups or kv_cache_group < 0 or kv_cache_group >= len(groups):
+        return None
+    group = groups[kv_cache_group]
+    spec = getattr(group, "kv_cache_spec", None)
+    if layer_name is not None:
+        spec = getattr(spec, "kv_cache_specs", {}).get(layer_name, spec)
+    if spec is None:
+        return None
+    tokens_per_state = getattr(spec, "tokens_per_state", None)
+    try:
+        if tokens_per_state:
+            return int(tokens_per_state)
+    except (TypeError, ValueError):
+        tokens_per_state = None
+    # Specs without an explicit ratio: derive block tokens / rows per block.
+    try:
+        block_size = int(getattr(spec, "block_size", 0) or 0)
+        num_states = int(getattr(spec, "num_states", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if block_size > 0 and num_states > 0 and block_size % num_states == 0:
+        return max(1, block_size // num_states)
+    return None
+
+
 @dataclass
 class KvDumpSnapshot:
     """CPU-side KV payload ready for async ``torch.save``."""
@@ -965,8 +1024,27 @@ class KvCacheReader:
         req_id: str,
         manager_block_ids_by_group: list[list[int]],
         out_dir: Path,
+        request_num_tokens: int | None = None,
     ) -> Iterator[KvDumpSnapshot]:
-        """Copy this request's frozen manager blocks using each layer's physical layout."""
+        """Copy this request's frozen manager blocks using each layer's physical layout.
+
+        Each shard payload additionally records write provenance so offline
+        consumers can classify zero pages:
+
+        - ``content_check``: ``pages_total`` / ``pages_nonzero`` over the
+          dumped states (heuristic — non-zero pages may also hold stale data
+          from earlier users of a recycled block).
+        - ``write_plan``: pool geometry (``tokens_per_state``) plus the
+          request's token count at dump time and the resulting
+          ``expected_written_states`` (authoritative — derived from the kv
+          cache spec, not from tensor content). Compressed pools only gain a
+          state every ``tokens_per_state`` tokens, so a dump early in a
+          request's life legitimately reads all-zero pages (issue #24607:
+          DeepSeek-V4 C128 ``…self_attn.attn`` with a 128-token ratio).
+          Pages beyond the first ``expected_written_states`` are
+          allocated-but-not-yet-written; zero pages *within* that prefix are
+          the anomaly worth investigating.
+        """
         out_dir.mkdir(parents=True, exist_ok=True)
         produced = False
         # Record which shard produced the dump so cross-rank comparisons can
@@ -996,6 +1074,13 @@ class KvCacheReader:
             safe_layer = layer_name.replace("/", "_")
             path = out_dir / f"{req_id}_{safe_layer}_req.pt"
             produced = True
+            tokens_per_state = _pool_tokens_per_state(self._runner, gid, _logical_layer_name(layer_name))
+            pages_total, pages_nonzero = _page_zero_stats(payload_tensor)
+            expected_written_states: int | None
+            if tokens_per_state is not None and request_num_tokens is not None:
+                expected_written_states = request_num_tokens // tokens_per_state
+            else:
+                expected_written_states = None
             payload: dict[str, Any] = {
                 "req_id": req_id,
                 "block_ids": used_ids,
@@ -1009,6 +1094,16 @@ class KvCacheReader:
                 "dcp_rank": dcp_rank,
                 "num_kv_heads": num_kv_heads,
                 "tensor": payload_tensor,
+                "content_check": {
+                    "pages_total": pages_total,
+                    "pages_nonzero": pages_nonzero,
+                },
+                "write_plan": {
+                    "tokens_per_state": tokens_per_state,
+                    "request_num_tokens": request_num_tokens,
+                    "expected_written_states": expected_written_states,
+                    "states_dumped": pages_total,
+                },
             }
             if expansion_unknown:
                 payload["expansion"] = "unknown"
