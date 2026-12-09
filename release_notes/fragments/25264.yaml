@@ -1,0 +1,4 @@
+pr: 25264
+entries:
+  - category: bugfix
+    text: Qwen4-Exp batch-invariant inference keeps sparse index selection consistent when eager prefill requests are regrouped.
