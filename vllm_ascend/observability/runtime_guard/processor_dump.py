@@ -365,12 +365,17 @@ class RuntimeGuardDumpMixin:
                             )
                     return queued_any
 
+                # Capture the dump boundary once per request so the shard
+                # payloads and request_info.json below record the same
+                # computed-token count (a second lookup could observe a
+                # token count advanced by the time the info is written).
+                computed_tokens = request_computed_tokens(self.runner, req_id)
                 try:
                     for snap in reader.iter_request_snapshots(
                         req_id=req_id,
                         manager_block_ids_by_group=rows,
                         out_dir=out_dir,
-                        computed_tokens_at_dump=request_computed_tokens(self.runner, req_id),
+                        computed_tokens_at_dump=computed_tokens,
                     ):
                         produced += 1
                         # Stamp incident meta for async save failure markers.
@@ -454,7 +459,7 @@ class RuntimeGuardDumpMixin:
                                 detail={
                                     **(job.get("detail") or {}),
                                     "block_ids": pages,
-                                    "computed_tokens_at_dump": request_computed_tokens(self.runner, req_id),
+                                    "computed_tokens_at_dump": computed_tokens,
                                 },
                                 rank_tag=rank_tag,
                                 wave=wave_i,

@@ -24,6 +24,7 @@ from a pool that was never written.
 
 from __future__ import annotations
 
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,6 +36,7 @@ from vllm_ascend.observability.runtime_guard.dump import (
     KvCacheReader,
     _page_zero_stats,
     _pool_tokens_per_state,
+    _slice_blocks,
     request_computed_tokens,
 )
 
@@ -113,18 +115,116 @@ def test_pool_tokens_per_state_layer_override_and_missing():
     assert _pool_tokens_per_state(empty, 0) is None
 
 
-def test_pool_tokens_per_state_falls_back_on_zero_or_negative_ratio():
-    # A "0" string is truthy, and 0/negative ratios must never reach the
-    # state-count division (ZeroDivisionError / negative state counts).
-    # They fall through to the block-geometry derivation, or stay unknown.
-    for bad in ("0", 0, -128):
+def test_pool_tokens_per_state_explicit_nonpositive_is_unknown():
+    # Upstream KVCacheSpec.tokens_per_state defaults to -1 for specs whose
+    # states do NOT follow block tokens (e.g. MambaSpec). Zero / negative
+    # ratios are therefore an explicit "not token-aligned" marker: the plan
+    # must stay unknown rather than be mislabelled by the block-geometry
+    # derivation (which would claim block_size tokens per state) or reach
+    # the state-count division (ZeroDivisionError / negative state counts).
+    for bad in ("0", 0, -1, -128):
         runner = _spec_runner([_Group(_Spec(tokens_per_state=bad, block_size=64, num_states=64))])
-        assert _pool_tokens_per_state(runner, 0) == 1
-    # No geometry to fall back to -> stays unknown, never 0 or negative.
+        assert _pool_tokens_per_state(runner, 0) is None
+    # No geometry either -> still unknown, never 0 or negative.
     runner = _spec_runner([_Group(_Spec(tokens_per_state="0"))])
     assert _pool_tokens_per_state(runner, 0) is None
     runner = _spec_runner([_Group(_Spec(tokens_per_state=-5))])
     assert _pool_tokens_per_state(runner, 0) is None
+    # Unparsable explicit value -> unknown (never falls back to geometry).
+    runner = _spec_runner([_Group(_Spec(tokens_per_state="abc", block_size=64, num_states=64))])
+    assert _pool_tokens_per_state(runner, 0) is None
+
+
+def test_pool_tokens_per_state_fraction_ratio():
+    # Fraction(1, N) means N states per token (Whisper-style block pooling):
+    # computed_tokens // tokens_per_state has no integral meaning, so the
+    # plan is unknown instead of being int()-truncated to 0.
+    runner = _spec_runner([_Group(_Spec(tokens_per_state=Fraction(1, 4), block_size=64, num_states=64))])
+    assert _pool_tokens_per_state(runner, 0) is None
+    # Denominator 1 is an exact integer ratio and is honoured as such.
+    runner = _spec_runner([_Group(_Spec(tokens_per_state=Fraction(128, 1), block_size=8192, num_states=64))])
+    assert _pool_tokens_per_state(runner, 0) == 128
+    # Non-positive Fractions behave exactly like non-positive ints.
+    for bad in (Fraction(0, 1), Fraction(-3, 1)):
+        runner = _spec_runner([_Group(_Spec(tokens_per_state=bad, block_size=64, num_states=64))])
+        assert _pool_tokens_per_state(runner, 0) is None
+
+
+def test_pool_tokens_per_state_derived_requires_exact_geometry():
+    # Geometry fallback (attribute missing) only applies when block_size is
+    # an exact multiple of num_states; otherwise the ratio is not integral.
+    runner = _spec_runner([_Group(_Spec(block_size=64, num_states=48))])
+    assert _pool_tokens_per_state(runner, 0) is None
+    runner = _spec_runner([_Group(_Spec(block_size=0, num_states=64))])
+    assert _pool_tokens_per_state(runner, 0) is None
+
+
+# ---- _slice_blocks zero stats -----------------------------------------------
+
+
+def test_slice_blocks_zero_stats_matches_page_zero_stats():
+    t = torch.zeros(8, 64, 1, 16, dtype=torch.bfloat16)
+    t[1, 0] = 1.0
+    t[1, 63] = 1.0  # block 1: 2 non-zero states
+    t[3, 5] = 1.0  # block 3: 1 non-zero state
+    t[5, 0] = 1.0  # block 5: not selected, must not be counted
+
+    sliced = _slice_blocks(t, [1, 3], collect_zero_stats=True)
+    assert sliced is not None
+    payload, used_ids, stats = sliced
+    assert used_ids == [1, 3]
+    assert stats == (128, 3)
+    assert stats == _page_zero_stats(payload)
+    assert torch.equal(payload, t[[1, 3]])
+
+
+def test_slice_blocks_zero_stats_filters_out_of_range_ids():
+    t = torch.zeros(8, 64, 1, 16, dtype=torch.bfloat16)
+    t[1, 0] = 1.0
+    t[2, 0] = 1.0
+
+    sliced = _slice_blocks(t, [1, 2, 99, -1], collect_zero_stats=True)
+    assert sliced is not None
+    payload, used_ids, stats = sliced
+    assert used_ids == [1, 2]
+    assert stats == (128, 2)
+    assert stats == _page_zero_stats(payload)
+
+
+def test_slice_blocks_zero_stats_2d_pool():
+    # 2-D pool: each selected block is a single page.
+    t = torch.zeros(4, 8)
+    t[1] = 1.0
+    t[3, 0] = 1.0
+    sliced = _slice_blocks(t, [0, 1, 3], collect_zero_stats=True)
+    assert sliced is not None
+    payload, used_ids, stats = sliced
+    assert used_ids == [0, 1, 3]
+    assert stats == (3, 2)
+    assert stats == _page_zero_stats(payload)
+
+
+def test_slice_blocks_zero_stats_1d_pool_delegates_to_page_zero_stats():
+    t = torch.zeros(7)
+    sliced = _slice_blocks(t, [0], collect_zero_stats=True)
+    assert sliced is not None
+    payload, used_ids, stats = sliced
+    assert used_ids == [0]
+    assert stats == (1, 0)
+    assert stats == _page_zero_stats(payload)
+
+
+def test_slice_blocks_default_return_shape_unchanged():
+    # Without the flag the historical 2-tuple contract is preserved.
+    t = torch.zeros(8, 64, 1, 16, dtype=torch.bfloat16)
+    sliced = _slice_blocks(t, [1, 3])
+    assert sliced is not None
+    payload, used_ids = sliced
+    assert used_ids == [1, 3]
+    assert _page_zero_stats(payload) == (128, 0)
+    # Empty ids refuse a full-cache copy with or without the flag.
+    assert _slice_blocks(t, [], collect_zero_stats=True) is None
+    assert _slice_blocks(t, []) is None
 
 
 # ---- iter_request_snapshots payload fields ---------------------------------

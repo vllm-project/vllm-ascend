@@ -95,7 +95,9 @@ Throughput / µs budgets need Ascend hardware and are not gated here.
 | V25* | — | rank gate TP0-only | last PP + TP0 detect; leftover exec_scope / detector_placement ignored |
 
 Related behavior contracts changed by the review fixes (mirrored in old UTs):
-`_slice_blocks` returns `(tensor, used_ids)` (payload metadata matches blocks actually copied); ActionQueue
+`_slice_blocks` returns `(tensor, used_ids)` (payload metadata matches blocks actually copied);
+with `collect_zero_stats=True` it additionally returns `(pages_total, pages_nonzero)` computed
+during the copy (strictly equal to `_page_zero_stats` on the sliced payload); ActionQueue
 `submit(job, heavy=)` replaces `sync_fallback=` (light → inline fallback, heavy → drop);
 Store-side `sample_waves` FIFO removed — drain gating via `WaveTracker.pending` probe.
 

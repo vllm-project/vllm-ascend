@@ -23,8 +23,9 @@ import os
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 import torch
 
@@ -814,7 +815,46 @@ def _iter_kv_tensors(
     return out
 
 
-def _slice_blocks(tensor: torch.Tensor, block_ids: list[int]) -> tuple[torch.Tensor, list[int]] | None:
+def _block_zero_stats(block: torch.Tensor) -> tuple[int, int]:
+    """``(pages_total, pages_nonzero)`` for one already-copied host block.
+
+    Same row grouping as :func:`_page_zero_stats` so the per-block sums equal
+    the full-payload counts: a block from a ``>=3``-D pool contributes
+    ``block.shape[0]`` rows (one per state / token slot), a 1-D block from a
+    2-D pool a single row.
+    """
+    if block.dim() >= 2:
+        row_view = block.reshape(block.shape[0], -1)
+    else:
+        row_view = block.reshape(1, -1)
+    zero_rows = (row_view == 0).all(dim=-1)
+    return int(zero_rows.numel()), int((~zero_rows).sum())
+
+
+@overload
+def _slice_blocks(
+    tensor: torch.Tensor,
+    block_ids: list[int],
+    *,
+    collect_zero_stats: Literal[False] = ...,
+) -> tuple[torch.Tensor, list[int]] | None: ...
+
+
+@overload
+def _slice_blocks(
+    tensor: torch.Tensor,
+    block_ids: list[int],
+    *,
+    collect_zero_stats: Literal[True],
+) -> tuple[torch.Tensor, list[int], tuple[int, int]] | None: ...
+
+
+def _slice_blocks(
+    tensor: torch.Tensor,
+    block_ids: list[int],
+    *,
+    collect_zero_stats: bool = False,
+) -> tuple[torch.Tensor, list[int]] | tuple[torch.Tensor, list[int], tuple[int, int]] | None:
     """Select blocks along dim0, keeping ``[n_sel_blocks, block_size, ...]``.
 
     Copies each selected block to host with scalar indexing so dump never
@@ -826,11 +866,19 @@ def _slice_blocks(tensor: torch.Tensor, block_ids: list[int]) -> tuple[torch.Ten
     copy (empty ids must not mean "dump everything"). Returns the payload
     together with the block ids actually used: out-of-range ids are dropped so
     metadata matches what was copied (not the caller's full request list).
+
+    With ``collect_zero_stats=True`` the result gains a third element
+    ``(pages_total, pages_nonzero)`` — exactly what :func:`_page_zero_stats`
+    computes over the returned payload — counted per block as the copy
+    completes so the caller never scans the whole payload a second time.
     """
     if not block_ids:
         return None
     if tensor.ndim < 2:
-        return tensor.detach().cpu(), list(block_ids)
+        payload = tensor.detach().cpu()
+        if collect_zero_stats:
+            return payload, list(block_ids), _page_zero_stats(payload)
+        return payload, list(block_ids)
     # Common paged layout: [num_blocks, block_size, ...]
     max_block = int(tensor.shape[0]) - 1
     valid = [int(b) for b in block_ids if 0 <= int(b) <= max_block]
@@ -865,8 +913,21 @@ def _slice_blocks(tensor: torch.Tensor, block_ids: list[int]) -> tuple[torch.Ten
             dtype=tensor.dtype,
             device="cpu",
         )
+    pages_total = 0
+    pages_nonzero = 0
+    stats_failed = False
     for i, block_id in enumerate(valid):
         out[i].copy_(tensor[block_id], non_blocking=pin_memory)
+        if collect_zero_stats and not pin_memory:
+            # Synchronous copy: the block is on the host now — count it while
+            # it is cache-hot instead of re-reading the payload afterwards.
+            try:
+                total, nonzero = _block_zero_stats(out[i])
+            except Exception:
+                stats_failed = True
+            else:
+                pages_total += total
+                pages_nonzero += nonzero
     if pin_memory:
         # Sync the source tensor's device (not the process current device):
         # copies run on ``tensor.device``; argument-free synchronize waits on
@@ -875,6 +936,22 @@ def _slice_blocks(tensor: torch.Tensor, block_ids: list[int]) -> tuple[torch.Ten
             torch.npu.synchronize(tensor.device)
         else:
             torch.cuda.synchronize(tensor.device)
+        if collect_zero_stats:
+            # non_blocking D2H is only readable after the sync above, so count
+            # per block right here (single read pass, block-sized temporaries)
+            # instead of leaving the caller a second full-payload scan.
+            try:
+                for i in range(len(valid)):
+                    total, nonzero = _block_zero_stats(out[i])
+                    pages_total += total
+                    pages_nonzero += nonzero
+            except Exception:
+                stats_failed = True
+    if collect_zero_stats:
+        if stats_failed:
+            # Degrade exactly like the up-front full-payload count.
+            pages_total, pages_nonzero = _page_zero_stats(out)
+        return out, valid, (pages_total, pages_nonzero)
     return out, valid
 
 
@@ -919,8 +996,22 @@ def _pool_tokens_per_state(runner: Any, kv_cache_group: int, layer_name: str | N
 
     Dense pools answer 1; compressed pools answer their compression ratio
     (e.g. 128 for DeepSeek-V4 heavily-compressed ``…self_attn.attn``).
-    ``None`` when the spec is unavailable — callers must treat the
-    write-plan as unknown then, never as "written".
+    ``None`` when no token→state boundary can be established — callers must
+    treat the write-plan as unknown then, never as "written".
+
+    Follows upstream ``KVCacheSpec.tokens_per_state`` semantics:
+
+    - Positive ``int``: tokens sharing one state — the compression ratio.
+    - ``Fraction`` with denominator 1: an integral ratio (``Fraction(2, 1)``
+      is 2). A real fraction (denominator > 1, e.g. Whisper block pooling
+      ``Fraction(1, N)``) means several states per token:
+      ``computed_tokens // tokens_per_state`` has no integral meaning, so
+      the plan is unknown instead of ``int()``-truncated to a wrong value.
+    - Non-positive (upstream base-class default ``-1``): "the states do
+      not follow the tokens of a block" (e.g. Mamba). Unknown — deriving
+      ``block_size // num_states`` would mislabel such pools as dense.
+    - Attribute missing (specs predating the field): fall back to block
+      geometry, ``block_size`` tokens / ``num_states`` rows per block.
     """
     cfg = getattr(runner, "kv_cache_config", None)
     groups = getattr(cfg, "kv_cache_groups", None) if cfg is not None else None
@@ -933,22 +1024,26 @@ def _pool_tokens_per_state(runner: Any, kv_cache_group: int, layer_name: str | N
     if spec is None:
         return None
     tokens_per_state = getattr(spec, "tokens_per_state", None)
+    if tokens_per_state is None:
+        # Spec without an explicit ratio: derive block tokens / rows per block.
+        try:
+            block_size = int(getattr(spec, "block_size", 0) or 0)
+            num_states = int(getattr(spec, "num_states", 0) or 0)
+        except (TypeError, ValueError):
+            return None
+        if block_size > 0 and num_states > 0 and block_size % num_states == 0:
+            return max(1, block_size // num_states)
+        return None
+    if isinstance(tokens_per_state, Fraction):
+        if tokens_per_state.denominator != 1 or tokens_per_state <= 0:
+            return None
+        return tokens_per_state.numerator
     try:
-        if tokens_per_state:
-            val = int(tokens_per_state)
-            if val > 0:
-                return val
-    except (TypeError, ValueError):
-        tokens_per_state = None
-    # Specs without an explicit ratio: derive block tokens / rows per block.
-    try:
-        block_size = int(getattr(spec, "block_size", 0) or 0)
-        num_states = int(getattr(spec, "num_states", 0) or 0)
+        val = int(tokens_per_state)
     except (TypeError, ValueError):
         return None
-    if block_size > 0 and num_states > 0 and block_size % num_states == 0:
-        return max(1, block_size // num_states)
-    return None
+    # Explicit non-positive ratio: states do not follow block tokens.
+    return val if val > 0 else None
 
 
 @dataclass
@@ -1115,7 +1210,7 @@ class KvCacheReader:
             manager_block_ids_by_group
         ):
             num_kv_heads = int(tensor.shape[-2]) if tensor.dim() >= 3 else None
-            sliced = _slice_blocks(tensor, ids)
+            sliced = _slice_blocks(tensor, ids, collect_zero_stats=True)
             if sliced is None:
                 logger.warning(
                     "[runtime_guard dump_kv] skip layer=%s req_id=%s: no valid blocks in %s",
@@ -1124,12 +1219,11 @@ class KvCacheReader:
                     ids,
                 )
                 continue
-            payload_tensor, used_ids = sliced
+            payload_tensor, used_ids, (pages_total, pages_nonzero) = sliced
             safe_layer = layer_name.replace("/", "_")
             path = out_dir / f"{req_id}_{safe_layer}_req.pt"
             produced = True
             tokens_per_state = _pool_tokens_per_state(self._runner, gid, _logical_layer_name(layer_name))
-            pages_total, pages_nonzero = _page_zero_stats(payload_tensor)
             expected_written_states: int | None
             if tokens_per_state is not None and computed_tokens_at_dump is not None:
                 expected_written_states = computed_tokens_at_dump // tokens_per_state
