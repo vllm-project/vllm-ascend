@@ -134,7 +134,7 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     hisparse_for_capture: bool = False
 
 
-class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
+class SparseRowMetadataBuilder(AscendSFAMetadataBuilder):
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
         metadata.hisparse_for_capture = True
@@ -142,7 +142,6 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
-        _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if self.use_pcp:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
@@ -184,6 +183,16 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                 get_pcp_group().world_size if needs_pcp_kv_gather(metadata, self.is_pcp_decode_sharded) else 1
             )
             prepare_pcp_query_metadata(metadata, self._pcp_request_state_indices, local_states, write_world_size)
+        return metadata
+
+
+class AscendHiSparseMetadataBuilder(SparseRowMetadataBuilder):
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
+        _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
+
+    def _build(self, common_attn_metadata, draft_index=None, pcp_context=None):
+        metadata = super()._build(common_attn_metadata, draft_index, pcp_context)
         if metadata.num_prefills:
             # All layers in this metadata batch share the same token extent.
             rows = torch.arange(metadata.num_input_tokens, dtype=torch.int32, device=self.device)
@@ -235,6 +244,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
             row_width = C8_ROW_BYTES
         else:
             row_width = self.kv_lora_rank + self.qk_rope_head_dim
+        self._bind_index_group(builder, row_width)
+        self.topk = self.index_group.logical_topk_indices.shape[-1]
+        if self.topk % 128:
+            raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
+        max_rows = max(
+            self.vllm_config.scheduler_config.max_num_batched_tokens,
+            self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        )
+        self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    def _bind_index_group(self, builder, row_width):
         self.index_group, self.index_group_index = builder.register_layer(
             self.has_indexer and not self.skip_topk,
             self.vllm_config,
@@ -244,14 +264,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
-        self.topk = self.index_group.logical_topk_indices.shape[-1]
-        if self.topk % 128:
-            raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
-        max_rows = max(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
-            self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
-        )
-        self._kv_staging_capacity = (max_rows + 127) // 128 * 128
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse

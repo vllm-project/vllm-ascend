@@ -23,6 +23,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.hisparse import avsg_enabled
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -414,7 +415,12 @@ class AscendSFABackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        if get_current_vllm_config().attention_config.hisparse_config is not None:
+        config = get_current_vllm_config().attention_config.hisparse_config
+        if config is not None:
+            if avsg_enabled(config):
+                from vllm_ascend.attention.sfa_hisparse import SparseRowMetadataBuilder
+
+                return SparseRowMetadataBuilder
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadataBuilder
 
             return AscendHiSparseMetadataBuilder
@@ -480,7 +486,12 @@ class AscendSFABackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendSFAImpl"]:
-        if get_current_vllm_config().attention_config.hisparse_config is not None:
+        config = get_current_vllm_config().attention_config.hisparse_config
+        if config is not None:
+            if avsg_enabled(config):
+                from vllm_ascend.hisparse.avsg.attention import AVSGImpl
+
+                return AVSGImpl
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
             return AscendHiSparseImpl

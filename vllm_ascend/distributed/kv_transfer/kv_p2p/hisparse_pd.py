@@ -13,6 +13,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.hisparse import avsg_enabled
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadata
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
@@ -40,8 +41,15 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         dst_list,
         length_list,
     ) -> Callable[[], None] | None:
-        if remote_tp_size != self.tp_size or self.pcp_size != 1 or remote_dcp_size != 1:
-            raise ValueError("HiSparse Pull requires equal P/D TP, D PCP=1, and P DCP=1")
+        if self.pcp_size != 1 or remote_dcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
+        if remote_tp_size != self.tp_size and not (
+            self.tp_size == 1
+            and remote_pcp_size == 1
+            and avsg_enabled(self.vllm_config.attention_config.hisparse_config)
+            and self.kv_cache_specs[spec_index].max_tp_shards == 1
+        ):
+            raise ValueError("HiSparse Pull requires equal P/D TP except for replicated AVSG KV pulled by D TP1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()

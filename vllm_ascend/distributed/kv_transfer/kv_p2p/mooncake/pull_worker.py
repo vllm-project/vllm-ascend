@@ -1012,8 +1012,19 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
             remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
             kernel_block_size = local_block_size // local_block_size_scale
-            remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            if len(local_group_block_ids) != len(local_full_group_block_ids):
+                # Groups can retain different pages beyond the common prefix.
+                available_pages = cdiv(remote_num_prompt_tokens, kernel_block_size)
+                remote_kernel_block_ids = remote_kernel_block_ids[:available_pages]
+                positions = {block: i for i, block in enumerate(local_full_group_block_ids)}
+                missing_remote_blocks = []
+                for block in local_group_block_ids:
+                    start = positions[block] * local_block_size_scale
+                    missing_remote_blocks.extend(remote_kernel_block_ids[start : start + local_block_size_scale])
+                remote_kernel_block_ids = missing_remote_blocks
+            else:
+                remote_start_block_idx = num_computed_tokens // kernel_block_size
+                remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
         elif isinstance(spec, MambaSpec):
             local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]
