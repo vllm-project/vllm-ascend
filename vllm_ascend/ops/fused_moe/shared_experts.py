@@ -906,6 +906,8 @@ class AscendSharedExperts:
     def prepare_input_async(
         self,
         hidden_states: torch.Tensor,
+        *,
+        input_ready: torch.npu.Event | None = None,
     ) -> PreparedSharedExpertInput:
         """Start the SP-only input all-gather on the shared-expert stream.
 
@@ -920,7 +922,8 @@ class AscendSharedExperts:
         ):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
-        input_ready = torch.npu.current_stream().record_event()
+        if input_ready is None:
+            input_ready = torch.npu.current_stream().record_event()
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
             torch.npu.current_stream().wait_event(input_ready)
             # Keep TP padding across the custom-op boundary; the shared MLP
@@ -1410,6 +1413,7 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        early_reduce_scatter: bool = False,
     ) -> torch.Tensor:
         if self._megamoe_shared_weights_disposed:
             raise RuntimeError(
@@ -1443,10 +1447,11 @@ class AscendSharedExperts:
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
             ):
-                self._wait_for_milestone(
-                    milestones.routed_finalize_done,
-                    "routed_finalize_done",
-                )
+                if not early_reduce_scatter:
+                    self._wait_for_milestone(
+                        milestones.routed_finalize_done,
+                        "routed_finalize_done",
+                    )
                 shared_out = self._pad_and_reduce_scatter(shared_out)
 
         if self.multistream_overlap and (
