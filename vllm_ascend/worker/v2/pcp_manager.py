@@ -540,7 +540,9 @@ class AscendPCPManager(PCPManager):
                     and prefill_tokens[rank] + rank_query_tokens[rank] + query_len <= token_capacity
                 ),
                 key=lambda rank: (rank_decode_reqs[rank], rank_attention_work[rank]),
-                default=None,
+                default=-1,
+            )
+            if owner == -1:
             )
             if owner is None:
                 # Whole requests may not fit this budget, even if each one
