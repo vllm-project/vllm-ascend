@@ -732,10 +732,25 @@ def test_forward_impl_hands_scale_to_router_before_routing(monkeypatch):
     assert seen_at_routing == [2.5, 1.0]
 
 
-def test_gating_kernel_applies_routed_scaling_factor():
+def _require_npu():
+    """Return ``torch_npu``, skipping unless a real device can allocate.
+
+    ``torch.npu.is_available()`` is a false positive in the CPU UT container:
+    ``tests/ut/conftest.py`` installs a mocked ``torch_npu`` and the torch
+    build has no PrivateUse1 kernels, so probe with a real allocation.
+    """
     torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("requires an NPU to run the gating kernel")
+    try:
+        torch.zeros(1, device="npu")
+    except (NotImplementedError, RuntimeError) as exc:
+        pytest.skip(f"NPU backend cannot allocate tensors here: {exc}")
+    return torch_npu
+
+
+def test_gating_kernel_applies_routed_scaling_factor():
+    torch_npu = _require_npu()
 
     torch.manual_seed(0)
     num_tokens, num_experts, top_k = 16, 128, 4
@@ -772,9 +787,7 @@ def test_fused_and_nonfused_scale_paths_agree_on_device_with_padded_rows():
     The two paths must agree row by row, including the rows a decode batch is
     padded with, and the shared-expert term must stay unscaled.
     """
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("requires an NPU to run the gating kernel")
+    _require_npu()
 
     torch.manual_seed(0)
     # A decode batch padded up to a graph bucket: 24 real rows + 8 padding
