@@ -24,6 +24,7 @@ import abc
 import importlib.util
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -838,26 +839,26 @@ def test_target_query_preserves_upstream_rope_then_ssmax_rounding(monkeypatch, u
 
     weights = torch.zeros(heads, content_dim, rank, dtype=query.dtype)
     weights[..., :content_dim] = torch.eye(content_dim, dtype=query.dtype)
-    impl = SimpleNamespace(
-        mistral_use_rope=use_rope,
-        qk_head_dim=content_dim + 64,
+    impl = SimpleNamespace(W_UK_T=weights, rope_single=rotate)
+    adapter = SimpleNamespace(
+        spec=SimpleNamespace(use_rope=use_rope),
+        qk_head_dim=128,
         qk_nope_head_dim=content_dim,
         qk_rope_head_dim=64,
-        local_num_heads=heads,
-        q_proj=lambda _: (query.flatten(1).clone(), None),
-        mistral_ssmax=scaling,
-        mistral_log_positions=log_positions,
-        W_UK_T=weights,
-        rope_single=rotate,
+        num_local_heads=heads,
+        ssmax=scaling,
+        _query_log_positions=log_positions,
+        attn=SimpleNamespace(mla_attn=SimpleNamespace(impl=impl)),
     )
     monkeypatch.setattr(
         sfa_v1.torch_npu,
         "npu_transpose_batchmatmul",
         lambda q, w, **_: torch.bmm(q.transpose(0, 1), w).transpose(0, 1),
     )
-    actual_content, actual_rope = sfa_v1.AscendSFAImpl._mistral_q_proj_and_k_up_proj(
-        impl, torch.zeros(tokens, 6144), cos, sin
+    actual_nope, actual_rope = ml4.AscendMistralMLAAttention._prepare_sfa_query(
+        adapter, query.flatten(1).clone(), cos, sin, False
     )
+    actual_content = sfa_v1.AscendSFAImpl._absorb_query(impl, actual_nope)
     # Independent upstream sequence: rotate the raw query, then scale, then
     # absorb the content lane. The indexer deliberately has the other order.
     expected = query.clone()
@@ -872,6 +873,44 @@ def test_target_query_preserves_upstream_rope_then_ssmax_rounding(monkeypatch, u
     torch.testing.assert_close(actual_rope, expected[..., content_dim:], rtol=0, atol=0)
     if use_rope:
         assert actual_rope.is_contiguous()
+
+
+@pytest.mark.parametrize("accepts_fusion", [True, False])
+def test_target_query_uses_device_operator_and_retains_native_fallback(monkeypatch, accepts_fusion):
+    query = torch.zeros(2, 128)
+    log_positions = torch.tensor([0.5, 1.5, 0.0])
+    adapter = SimpleNamespace(
+        spec=SimpleNamespace(use_rope=True),
+        num_local_heads=1,
+        qk_head_dim=128,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=64,
+        ssmax=Mock(side_effect=lambda q, _: q + 1, s=torch.ones(1), b=torch.zeros(1)),
+        _query_log_positions=log_positions,
+    )
+    fused = (torch.full((2, 1, 64), 2.0), torch.full((2, 1, 64), 3.0))
+    dispatch = Mock(return_value=fused if accepts_fusion else None)
+    monkeypatch.setattr(
+        ml4, "DeviceOperator", SimpleNamespace(supports_mistral_fusions=True, try_mistral_mla_query=dispatch)
+    )
+
+    q_nope, q_pe = ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, True)
+
+    args = dispatch.call_args.args
+    torch.testing.assert_close(args[0], query.view(2, 1, 128))
+    torch.testing.assert_close(args[1], log_positions[:2])
+    assert args[2] is adapter.ssmax.s and args[3] is adapter.ssmax.b
+    if accepts_fusion:
+        assert q_nope is fused[0] and q_pe is fused[1]
+        adapter.ssmax.assert_not_called()
+    else:
+        torch.testing.assert_close(q_nope, torch.ones_like(q_nope))
+        torch.testing.assert_close(q_pe, torch.ones_like(q_pe))
+
+    adapter._query_log_positions = log_positions[:1]
+    with pytest.raises(RuntimeError, match="2 tokens but SSMax"):
+        ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, True)
+    assert dispatch.call_count == 1
 
 
 @pytest.mark.parametrize("use_rope", [True, False])
@@ -1075,15 +1114,15 @@ def test_dspark_rejects_an_invalid_cache_layout(cache):
 
 
 class _LogPositionsImpl:
-    """Records the log positions the impl can see when it actually runs."""
+    """Records the adapter's query positions when attention actually runs."""
 
     def __init__(self, observed: list[torch.Tensor | None], indexer=None):
         self._observed = observed
         self.indexer = indexer
-        self.mistral_log_positions: torch.Tensor | None = None
+        self.get_log_positions = lambda: None
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output):
-        seen = self.mistral_log_positions
+        seen = self.get_log_positions()
         self._observed.append(None if seen is None else seen.clone())
         output.copy_(hidden_states)
 
@@ -1109,33 +1148,35 @@ class _ML4Layer(torch.nn.Module):
     def __init__(self, impl, prefix: str, hidden_size: int):
         super().__init__()
         self.attn = _OpLayer(impl, prefix, hidden_size)
-        ml4.install_log_positions_hook(self.attn, impl)
+        self._query_log_positions = None
+        impl.get_log_positions = lambda: self._query_log_positions
+        ml4.install_log_positions_hook(self, impl)
 
 
 def test_the_hook_reaches_both_ssmax_users():
     backend = ml4.AscendMistralIndexerBackend.__new__(ml4.AscendMistralIndexerBackend)
     backend.log_positions = None
     impl = _LogPositionsImpl([], indexer=SimpleNamespace(impl=backend))
-    attn = torch.nn.Module()
+    adapter = SimpleNamespace(attn=torch.nn.Module())
 
-    ml4.install_log_positions_hook(attn, impl)
+    ml4.install_log_positions_hook(adapter, impl)
     log_positions = torch.tensor([0.0, 0.7, 1.1])
-    attn.set_log_positions(log_positions)
+    adapter.attn.set_log_positions(log_positions)
 
-    assert impl.mistral_log_positions is log_positions
+    assert adapter._query_log_positions is log_positions
     assert backend.log_positions is log_positions
 
 
 def test_the_hook_serves_a_layer_that_has_no_indexer():
     # Layers on a shared index schedule own no indexer, and still run SSMax.
     impl = _LogPositionsImpl([], indexer=None)
-    attn = torch.nn.Module()
+    adapter = SimpleNamespace(attn=torch.nn.Module())
 
-    ml4.install_log_positions_hook(attn, impl)
+    ml4.install_log_positions_hook(adapter, impl)
     log_positions = torch.tensor([0.0, 0.7, 1.1])
-    attn.set_log_positions(log_positions)
+    adapter.attn.set_log_positions(log_positions)
 
-    assert impl.mistral_log_positions is log_positions
+    assert adapter._query_log_positions is log_positions
 
 
 def test_the_op_refuses_positions_it_has_no_hook_to_deliver():
