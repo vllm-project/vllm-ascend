@@ -15,7 +15,28 @@ import os
 
 from vllm.logger import logger
 
-_bootstrapped = False
+
+class _BootstrapState:
+    """Process-wide bootstrap guard.
+
+    Keeps the idempotency flag encapsulated instead of exposing a mutable
+    module-level global that any importer could flip.
+    """
+
+    _done: bool = False
+
+    @classmethod
+    def mark_done(cls) -> bool:
+        """Reserve the bootstrap run; return True for the first caller."""
+        if cls._done:
+            return False
+        cls._done = True
+        return True
+
+    @classmethod
+    def reset(cls) -> None:
+        """Restore the pristine state (test hook)."""
+        cls._done = False
 
 
 def ensure_prometheus_multiproc_dir() -> str | None:
@@ -24,7 +45,8 @@ def ensure_prometheus_multiproc_dir() -> str | None:
     Reuses a user-provided path when present. Otherwise delegates to vLLM's
     ``setup_multiprocess_prometheus`` so Ascend and native metrics share one
     multiprocess directory. MS hooks run in engine/worker processes, so this
-    is required even for a single API server.
+    is required even for a single API server. Returns None when no usable
+    directory can be provided.
     """
     existing = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
     if existing:
@@ -36,7 +58,7 @@ def ensure_prometheus_multiproc_dir() -> str | None:
                 existing,
                 exc,
             )
-            return existing
+            return None
         return existing
 
     try:
@@ -118,13 +140,14 @@ def bootstrap_ms_metrics() -> None:
     """Idempotent startup bootstrap for Ascend MS metrics.
 
     1. Auto-set ``PROMETHEUS_MULTIPROC_DIR`` when unset.
-    2. If ``ms_service_metric`` is installed, default collection to ON.
-       Use ``ms-service-metric off`` to disable at runtime.
+    2. Only when a usable directory is in place and ``ms_service_metric`` is
+       installed, default collection to ON. Use ``ms-service-metric off`` to
+       disable at runtime.
     """
-    global _bootstrapped
-    if _bootstrapped:
+    if not _BootstrapState.mark_done():
         return
-    _bootstrapped = True
 
-    ensure_prometheus_multiproc_dir()
+    if ensure_prometheus_multiproc_dir() is None:
+        logger.warning("[ms_metrics] No usable PROMETHEUS_MULTIPROC_DIR; skip default-on")
+        return
     enable_ms_metric_collection()

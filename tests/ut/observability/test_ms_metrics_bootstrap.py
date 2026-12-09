@@ -107,9 +107,42 @@ def test_bootstrap_ms_metrics_defaults_on_and_is_idempotent(monkeypatch, tmp_pat
     monkeypatch.setattr(bootstrap, "ensure_prometheus_multiproc_dir", _fake_ensure)
     monkeypatch.setattr(bootstrap, "enable_ms_metric_collection", _fake_enable)
 
-    bootstrap._bootstrapped = False
+    bootstrap._BootstrapState.reset()
     bootstrap.bootstrap_ms_metrics()
     assert calls == {"ensure": 1, "enable": 1}
 
     bootstrap.bootstrap_ms_metrics()
     assert calls == {"ensure": 1, "enable": 1}
+
+
+def test_ensure_prometheus_multiproc_dir_returns_none_when_unusable(monkeypatch):
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", "/proc/1/not-writable/prom")
+    bootstrap = _load_bootstrap(monkeypatch, "test_ms_metrics_bootstrap_unusable")
+
+    def _fail_makedirs(path, exist_ok=False):
+        raise OSError(path)
+
+    monkeypatch.setattr(bootstrap.os, "makedirs", _fail_makedirs)
+
+    assert bootstrap.ensure_prometheus_multiproc_dir() is None
+
+
+def test_bootstrap_ms_metrics_skips_enable_without_multiproc_dir(monkeypatch):
+    bootstrap = _load_bootstrap(monkeypatch, "test_ms_metrics_bootstrap_no_dir")
+
+    calls = {"ensure": 0, "enable": 0}
+
+    def _fake_ensure():
+        calls["ensure"] += 1
+        return None
+
+    def _fake_enable():
+        calls["enable"] += 1
+        return True
+
+    monkeypatch.setattr(bootstrap, "ensure_prometheus_multiproc_dir", _fake_ensure)
+    monkeypatch.setattr(bootstrap, "enable_ms_metric_collection", _fake_enable)
+
+    bootstrap.bootstrap_ms_metrics()
+
+    assert calls == {"ensure": 1, "enable": 0}
