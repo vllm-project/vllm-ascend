@@ -126,3 +126,256 @@ def test_super_kernel_options_enabled():
 
     assert options["super_kernel_optimize"] is True
     assert options["super_kernel_optimize_options"] == {"dcci_after_kernel_end": [".*"]}
+
+
+def test_sym_range_full_decode_only_av_keeps_small_varlen_buckets():
+    """Adaptive verification captures varlen decode token sizes including sizes
+    below K+1 (e.g. 1, 2, 4 at K=5) without rounding up to K+1."""
+    varlen_sizes = [1, 2, 4, 6, 8, 12, 16, 24]
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=True,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=512),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=varlen_sizes,
+            max_cudagraph_capture_size=24,
+            max_decode_cudagraph_capture_requests=64,
+            decode_cudagraph_capture_request_sizes=[1, 2, 4],
+        ),
+        get_varlen_decode_cudagraph_token_sizes=lambda q: varlen_sizes if q == 6 else [],
+    )
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    captured = {}
+    _configure_backend(
+        SimpleNamespace(),
+        ascend_compilation_config,
+        vllm_config,
+        lambda _cfg, payload: captured.update(payload["options"]),
+    )
+
+    assert captured["_vllm_aclnn_static_kernel_sym_range"] == varlen_sizes
+
+
+def test_sym_range_full_and_piecewise_scales_decode_request_sizes_to_tokens():
+    """In FULL_AND_PIECEWISE with speculative decoding, decode request sizes
+    must be converted to token counts (num_reqs * query_len) rather than merged
+    as raw request counts."""
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=False,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=1024),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[6, 12, 24, 48, 128, 256],
+            max_cudagraph_capture_size=256,
+            prefill_cudagraph_capture_token_sizes=[128, 256],
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
+            max_decode_cudagraph_capture_tokens=256,
+        ),
+        get_decode_cudagraph_query_lens=lambda q: {q: 32},
+    )
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    captured = {}
+    _configure_backend(
+        SimpleNamespace(),
+        ascend_compilation_config,
+        vllm_config,
+        lambda _cfg, payload: captured.update(payload["options"]),
+    )
+
+    assert captured["_vllm_aclnn_static_kernel_sym_range"] == [128, 256, 6, 12, 24, 48]
+
+
+def test_sym_range_full_and_piecewise_av_includes_varlen_decode_sizes():
+    """FULL_AND_PIECEWISE with adaptive verification must include both prefill
+    token sizes and varlen decode token sizes."""
+    varlen_sizes = [1, 2, 4, 6, 8, 12, 16, 24, 48]
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=True,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=1024),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=varlen_sizes + [256, 512],
+            max_cudagraph_capture_size=512,
+            prefill_cudagraph_capture_token_sizes=[256, 512],
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
+            max_decode_cudagraph_capture_requests=32,
+        ),
+        get_varlen_decode_cudagraph_token_sizes=lambda q: varlen_sizes if q == 6 else [],
+    )
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    captured = {}
+    _configure_backend(
+        SimpleNamespace(),
+        ascend_compilation_config,
+        vllm_config,
+        lambda _cfg, payload: captured.update(payload["options"]),
+    )
+
+    assert captured["_vllm_aclnn_static_kernel_sym_range"] == [256, 512, *varlen_sizes]
+
+
+def test_sym_range_full_decode_only_split_grid_excludes_draft_token_pollution():
+    """Under FULL_DECODE_ONLY without AV, split decode_request_sizes should
+    produce exact target token sizes (n * (K+1)) without compiling draft-only
+    1-token sizes or bogus rounded sizes from cudagraph_capture_sizes."""
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=False,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=512),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            # Main's union includes 1-token draft sizes (1, 2, 4, 8, 16) alongside target sizes.
+            cudagraph_capture_sizes=[1, 2, 4, 6, 8, 12, 16, 24, 48],
+            max_cudagraph_capture_size=48,
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
+            max_decode_cudagraph_capture_tokens=512,
+        ),
+        get_decode_cudagraph_query_lens=lambda q: {q: 32},
+    )
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    captured = {}
+    _configure_backend(
+        SimpleNamespace(),
+        ascend_compilation_config,
+        vllm_config,
+        lambda _cfg, payload: captured.update(payload["options"]),
+    )
+
+    assert captured["_vllm_aclnn_static_kernel_sym_range"] == [6, 12, 24, 48]
+
+
+def test_sym_range_torchair_fallback_matches_piecewise_and_decode_tokens():
+    """The torchair fallback branch must compute the same sym_range as
+    npugraph_ex under FULL_AND_PIECEWISE."""
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=False,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=1024),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[6, 12, 24, 48, 128, 256],
+            max_cudagraph_capture_size=256,
+            prefill_cudagraph_capture_token_sizes=[128, 256],
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
+            max_decode_cudagraph_capture_tokens=256,
+        ),
+        get_decode_cudagraph_query_lens=lambda q: {q: 32},
+    )
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    torchair_cfg = SimpleNamespace(
+        mode=None,
+        debug=SimpleNamespace(
+            run_eagerly=False,
+            aclgraph=SimpleNamespace(disable_reinplace_inplaceable_ops_pass=False),
+        ),
+        experimental_config=SimpleNamespace(
+            aclgraph=SimpleNamespace(
+                _aclnn_static_shape_kernel=False,
+                _aclnn_static_shape_kernel_sym_value_range=None,
+            )
+        ),
+    )
+
+    _configure_backend(torchair_cfg, ascend_compilation_config, vllm_config, process_kwargs_options=None)
+
+    assert torchair_cfg.experimental_config.aclgraph._aclnn_static_shape_kernel is True
+    assert torchair_cfg.experimental_config.aclgraph._aclnn_static_shape_kernel_sym_value_range == [
+        128,
+        256,
+        6,
+        12,
+        24,
+        48,
+    ]
+
+
+def test_sym_range_full_mode_uses_prefill_token_sizes_under_split_grid():
+    """CUDAGraphMode.FULL captures token-keyed graphs from prefill token sizes
+    rather than scaling decode request sizes."""
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=False,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=512),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL,
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32],
+            max_cudagraph_capture_size=32,
+            prefill_cudagraph_capture_token_sizes=[1, 2, 4, 8, 16, 32],
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
+        ),
+    )
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    captured = {}
+    _configure_backend(
+        SimpleNamespace(),
+        ascend_compilation_config,
+        vllm_config,
+        lambda _cfg, payload: captured.update(payload["options"]),
+    )
+
+    assert captured["_vllm_aclnn_static_kernel_sym_range"] == [1, 2, 4, 8, 16, 32]
+
+
+def test_sym_range_full_decode_only_av_legacy_fallback_and_empty_split_grid():
+    """AV without get_varlen_decode_cudagraph_token_sizes falls back to
+    cudagraph_capture_sizes without K+1 truncation/rounding, and an empty split
+    decode list produces an empty decode sym_range."""
+    legacy_av_cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=True,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16, max_num_batched_tokens=128),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16],
+            max_cudagraph_capture_size=16,
+        ),
+    )
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    captured = {}
+    _configure_backend(
+        SimpleNamespace(),
+        ascend_compilation_config,
+        legacy_av_cfg,
+        lambda _cfg, payload: captured.update(payload["options"]),
+    )
+    assert captured["_vllm_aclnn_static_kernel_sym_range"] == [1, 2, 4, 8, 16]
+
+    empty_split_cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=False,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16, max_num_batched_tokens=128),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[64, 128],
+            prefill_cudagraph_capture_token_sizes=[64, 128],
+            decode_cudagraph_capture_request_sizes=[],
+            max_decode_cudagraph_capture_tokens=128,
+        ),
+    )
+    captured_empty = {}
+    _configure_backend(
+        SimpleNamespace(),
+        ascend_compilation_config,
+        empty_split_cfg,
+        lambda _cfg, payload: captured_empty.update(payload["options"]),
+    )
+    assert captured_empty["_vllm_aclnn_static_kernel_sym_range"] == [64, 128]

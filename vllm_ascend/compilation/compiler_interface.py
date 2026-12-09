@@ -31,6 +31,7 @@ from torch._inductor.decomposition import select_decomp_table
 from torch.fx import GraphModule
 from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import Range
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
@@ -84,11 +85,60 @@ def fusion_pass_compile(
 
 
 def _compute_decode_cudagraph_batch_sizes(vllm_config: VllmConfig) -> list[int]:
-    num_spec_tokens = vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config else 0
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    num_spec_tokens = (getattr(spec_config, "num_speculative_tokens", None) or 0) if spec_config else 0
     uniform_decode_query_len = num_spec_tokens + 1
-    max_num_tokens = vllm_config.scheduler_config.max_num_seqs * uniform_decode_query_len
+    av_enabled = bool(getattr(spec_config, "enable_adaptive_verification", False))
     compilation_config = vllm_config.compilation_config
-    capture_sizes = set(compilation_config.cudagraph_capture_sizes)
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    max_num_seqs = getattr(scheduler_config, "max_num_seqs", None)
+    max_num_batched_tokens = getattr(scheduler_config, "max_num_batched_tokens", None)
+    max_num_tokens = max_num_seqs * uniform_decode_query_len if max_num_seqs is not None else None
+
+    if (
+        not compilation_config.cudagraph_mode.separate_routine()
+        and compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
+    ):
+        prefill_sizes = getattr(compilation_config, "prefill_cudagraph_capture_token_sizes", None)
+        if prefill_sizes is not None:
+            return sorted(set(prefill_sizes))
+
+    if av_enabled:
+        get_varlen_sizes = getattr(vllm_config, "get_varlen_decode_cudagraph_token_sizes", None)
+        max_decode_reqs = getattr(compilation_config, "max_decode_cudagraph_capture_requests", None)
+        if callable(get_varlen_sizes) and max_decode_reqs is not None:
+            return sorted(set(get_varlen_sizes(uniform_decode_query_len)))
+        return sorted(
+            x
+            for x in set(compilation_config.cudagraph_capture_sizes or [])
+            if x >= 1 and (max_num_tokens is None or x <= max_num_tokens)
+        )
+
+    decode_sizes = getattr(compilation_config, "decode_cudagraph_capture_request_sizes", None)
+    if decode_sizes is not None:
+        max_decode_tokens_cfg = getattr(compilation_config, "max_decode_cudagraph_capture_tokens", None)
+        bounds = [b for b in (max_num_batched_tokens, max_decode_tokens_cfg) if b]
+        decode_max_tokens = min(bounds) if bounds else None
+        get_query_lens = getattr(vllm_config, "get_decode_cudagraph_query_lens", None)
+        if callable(get_query_lens) and decode_max_tokens is not None:
+            from vllm.config.compilation import decode_cudagraph_capture_shapes
+
+            target_shapes = decode_cudagraph_capture_shapes(
+                decode_sizes,
+                get_query_lens(uniform_decode_query_len),
+                decode_max_tokens,
+            )
+            return sorted({num_reqs * query_len for num_reqs, query_len in target_shapes})
+        return sorted(
+            {
+                num_reqs * uniform_decode_query_len
+                for num_reqs in decode_sizes
+                if num_reqs >= 1
+                and (decode_max_tokens is None or num_reqs * uniform_decode_query_len <= decode_max_tokens)
+            }
+        )
+
+    capture_sizes = set(compilation_config.cudagraph_capture_sizes or [])
     if compilation_config.cudagraph_mode.separate_routine():
         # V2 uniform decode capture rounds token counts up to the query length.
         # With MTP5, for example, configured size 56 captures 60 tokens. Keep
@@ -96,10 +146,35 @@ def _compute_decode_cudagraph_batch_sizes(vllm_config: VllmConfig) -> list[int]:
         max_capture_size = compilation_config.max_cudagraph_capture_size
         capture_sizes.update(
             rounded
-            for size in compilation_config.cudagraph_capture_sizes
+            for size in compilation_config.cudagraph_capture_sizes or []
             if (rounded := round_up(size, uniform_decode_query_len)) <= max_capture_size
         )
-    return sorted(x for x in capture_sizes if max_num_tokens >= x >= uniform_decode_query_len)
+    return sorted(
+        x for x in capture_sizes if x >= uniform_decode_query_len and (max_num_tokens is None or x <= max_num_tokens)
+    )
+
+
+def _compute_static_kernel_sym_range(vllm_config: VllmConfig) -> list[int]:
+    compilation_config = vllm_config.compilation_config
+    if compilation_config.cudagraph_mode.requires_piecewise_compilation():
+        # Pieces are captured and replayed at token counts. Newer vllm resolves
+        # prefill token sizes and decode request sizes separately: convert
+        # decode request grids (or adaptive-verification varlen decode grids)
+        # to real token counts before merging with prefill token sizes.
+        prefill_sizes = getattr(compilation_config, "prefill_cudagraph_capture_token_sizes", None)
+        decode_sizes = getattr(compilation_config, "decode_cudagraph_capture_request_sizes", None)
+        if prefill_sizes is None and decode_sizes is None:
+            return list(compilation_config.cudagraph_capture_sizes or [])
+        sym_range = list(prefill_sizes or [])
+        av_enabled = bool(
+            getattr(getattr(vllm_config, "speculative_config", None), "enable_adaptive_verification", False)
+        )
+        if decode_sizes is not None or (compilation_config.cudagraph_mode.separate_routine() and av_enabled):
+            for size in _compute_decode_cudagraph_batch_sizes(vllm_config):
+                if size not in sym_range:
+                    sym_range.append(size)
+        return sym_range
+    return _compute_decode_cudagraph_batch_sizes(vllm_config)
 
 
 def _configure_backend(
@@ -123,24 +198,7 @@ def _configure_backend(
         if ascend_compilation_config.enable_static_kernel:
             options["static_kernel_compile"] = True
             # Set sym_range to limit static kernel compilation to specified batch sizes.
-            # PIECEWISE graphs capture and replay exactly at the cudagraph capture
-            # sizes, so compile those shapes; other routes use decode batch sizes.
-            compilation_config = vllm_config.compilation_config
-            if compilation_config.cudagraph_mode.requires_piecewise_compilation():
-                # Pieces are captured and replayed exactly at the cudagraph
-                # capture sizes. Newer vllm resolves the prefill token grid
-                # and the decode request grid separately, so prefer them and
-                # cover both; fall back to the legacy unified sizes.
-                prefill_sizes = getattr(compilation_config, "prefill_cudagraph_capture_token_sizes", None)
-                decode_sizes = getattr(compilation_config, "decode_cudagraph_capture_request_sizes", None)
-                if prefill_sizes is None and decode_sizes is None:
-                    sym_range = list(compilation_config.cudagraph_capture_sizes or [])
-                else:
-                    sym_range = list(prefill_sizes or [])
-                    sym_range.extend(size for size in decode_sizes or [] if size not in sym_range)
-                options["_vllm_aclnn_static_kernel_sym_range"] = sym_range
-            else:
-                options["_vllm_aclnn_static_kernel_sym_range"] = _compute_decode_cudagraph_batch_sizes(vllm_config)
+            options["_vllm_aclnn_static_kernel_sym_range"] = _compute_static_kernel_sym_range(vllm_config)
             if ascend_compilation_config.enable_super_kernel:
                 options["super_kernel_optimize"] = True
                 options["super_kernel_optimize_options"] = {
@@ -157,7 +215,7 @@ def _configure_backend(
         if ascend_compilation_config.enable_static_kernel:
             config.experimental_config.aclgraph._aclnn_static_shape_kernel = True
             config.experimental_config.aclgraph._aclnn_static_shape_kernel_sym_value_range = (
-                _compute_decode_cudagraph_batch_sizes(vllm_config)
+                _compute_static_kernel_sym_range(vllm_config)
             )
 
 
