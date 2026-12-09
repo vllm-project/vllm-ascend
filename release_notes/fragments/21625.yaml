@@ -1,0 +1,10 @@
+pr: 21625
+entries:
+  - category: performance
+    text: >-
+      Reduced kernel-launch and intermediate-memory overhead in DeepSeek V4.1
+      compressed-source processing on A2/A3 with ordinary INT8 indexer caches,
+      including checkpoints with loaded normalization bias. The optimization
+      is enabled automatically without additional configuration.
+    model: deepseek-v4.1
+    hardware: [A2, A3]

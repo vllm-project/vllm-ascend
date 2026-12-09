@@ -26,6 +26,13 @@ class DeepseekV41Compressor(nn.Module):
         self.norm = RMSNorm(self.width, eps=config.rms_norm_eps, dtype=torch.bfloat16)
         if ratio == 2:
             self.wgate = nn.Linear(dim, self.width, bias=False, dtype=torch.float32)
+            if vllm_config is not None:
+                # Keep Triton loading scoped to the worker's ratio-2 owner.
+                from vllm_ascend.ops.triton.compressor.compressor_triton import _C2_POOL_KERNEL
+
+                # Registration only records keys inside the runner's active
+                # model-construction window; the worker owns compile timing.
+                _C2_POOL_KERNEL.register_warmup(head_dim=self.width)
             # Allocate persistent output before memory profiling, so its footprint
             # is included in the cache budget rather than added after allocation.
             if vllm_config is not None:
@@ -66,14 +73,15 @@ class DeepseekV41Compressor(nn.Module):
             ring_state.squeeze(-2),
             metadata.c2_ring_metadata,
             self._ring_pooled[: kv.shape[0]],
-            # Metadata keeps the graph descriptor bound. A C2 launch cannot
-            # consume more rows than its physical projection carrier.
             max_query_len=min(metadata.max_query_len, kv.shape[0]),
             num_cores=self._ring_num_cores,
             prev_rows=prev_rows,
             prev_row_indices=prev_row_indices,
+            norm_w=self.norm.weight,
+            norm_b=self.norm.bias if getattr(self.norm, "bias_loaded", False) else None,
+            rms_eps=self.norm.variance_epsilon,
         )
-        return self.norm(pooled)
+        return pooled
 
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""
