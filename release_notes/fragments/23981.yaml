@@ -1,0 +1,4 @@
+pr: 23981
+entries:
+  - category: bugfix
+    text: Fixed a shape mismatch that could prevent DeepSeek V4.1 from compiling the Engram gate with batch invariance enabled on Ascend.
