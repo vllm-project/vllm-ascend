@@ -316,10 +316,14 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if self.connector_scheduler is not None:
                 client = self.connector_scheduler.client
                 try:
-                    if client is not None:
-                        client.close()
+                    if isinstance(self.connector_scheduler, LayerwiseKVPoolScheduler):
+                        self.connector_scheduler.shutdown_async_lookup()
                 finally:
-                    self.connector_scheduler.store_scheduler.close()
+                    try:
+                        if client is not None:
+                            client.close()
+                    finally:
+                        self.connector_scheduler.store_scheduler.close()
         finally:
             if hasattr(self, "lookup_server"):
                 self.lookup_server.close()
@@ -346,7 +350,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """Ignore P/D handshake metadata because AscendStore handles PP via pool keys."""
         pass
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
