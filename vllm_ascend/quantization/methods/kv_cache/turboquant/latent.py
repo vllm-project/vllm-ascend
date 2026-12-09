@@ -50,6 +50,34 @@ CENTROIDS = (
 )
 
 
+def unpack_dsa_tq4(packed: torch.Tensor, centroids: torch.Tensor) -> torch.Tensor:
+    """Dequantize packed TurboQuant rows back to the rotated latent.
+
+    ``packed`` holds ``[..., code_bytes + 2]`` bytes: one byte per pair of
+    4-bit Lloyd-Max codes followed by the FP16 scale ``s_t``. Byte ``j``
+    carries ``codes[2j]`` in its low nibble and ``codes[2j + 1]`` in its high
+    nibble (the layout ``compress`` packs and the fused TurboQuant channel
+    reads), so the dims interleave rather than split into halves.
+
+    Element ``2j`` is ``centroids[low]`` and ``2j + 1`` is ``centroids[high]``,
+    both scaled by ``s_t``. Pure torch with no ops-nn dependency, so the
+    geometry and the round trip stay testable on CPU without an NPU.
+    """
+    code_bytes = int(packed.shape[-1]) - 2
+    if code_bytes <= 0 or code_bytes % 2:
+        raise ValueError(f"TurboQuant row width must be 2 + an even byte count, got {packed.shape[-1]}")
+    # int32 keeps both the codes and the gather indices at half the int64
+    # footprint, which matters at one gather per layer per decode step.
+    codes = packed[..., :code_bytes].to(torch.int32)
+    low = codes & 0x0F
+    high = (codes >> 4) & 0x0F
+    scale = packed[..., code_bytes:].contiguous().view(torch.float16).to(torch.float32)
+    low_value = centroids[low] * scale
+    high_value = centroids[high] * scale
+    interleaved = torch.stack((low_value, high_value), dim=-1)
+    return interleaved.reshape(*packed.shape[:-1], 2 * code_bytes)
+
+
 class TurboQuantLatent:
     """Initialize before graph capture.
 
@@ -64,6 +92,7 @@ class TurboQuantLatent:
         self.rotation: torch.Tensor | None = None
         self.centroids: torch.Tensor | None = None
         self.norm_lut: torch.Tensor | None = None
+        self.centroid_consts: tuple[float, ...] | None = None
 
     def _initialize(self, device):
         if self.rotation is not None:
@@ -72,8 +101,11 @@ class TurboQuantLatent:
             return
         if self._legacy_hadamard:
             self.rotation, self.inverse_rotation, self.centroids, self.norm_lut = _get_legacy_transforms(device)
-            return
-        self._initialize_transforms(device)
+        else:
+            self._initialize_transforms(device)
+        if self.centroid_consts is None:
+            assert self.centroids is not None
+            self.centroid_consts = tuple(float(v) for v in self.centroids.detach().to("cpu").tolist())
 
     def _initialize_transforms(self, device):
         h = np.ones((1, 1), dtype=np.float32)
@@ -104,6 +136,20 @@ class TurboQuantLatent:
         inverse_rotation = self.inverse_rotation if self._legacy_hadamard else rotation.T
         assert inverse_rotation is not None
         return (x.float().reshape(-1, HEAD_DIM) @ inverse_rotation).to(x.dtype).reshape(x.shape)
+
+    def unpack(self, packed):
+        """Expand 258B TurboQuant rows back into rotated latents.
+
+        Exact inverse of the byte layout :meth:`compress` writes: one nibble
+        pair per byte (``codes[2j]`` in the low nibble, ``codes[2j + 1]`` in
+        the high one) followed by the FP16 scale. The result stays in the
+        rotated basis the operator consumes; call :meth:`inverse` on the
+        attention output, not here.
+        """
+        self._initialize(packed.device)
+        centroids = self.centroids
+        assert centroids is not None
+        return unpack_dsa_tq4(packed, centroids)
 
     def compress(self, x):
         self._initialize(x.device)

@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -356,6 +358,110 @@ def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
     return indices.unsqueeze(1).contiguous().int()
 
 
+def _make_turboquant_quantizer(force: bool = False):
+    """Return the V4.1 TQ4 quantizer when this engine selected the TQ4 cache.
+
+    ``None`` keeps the BF16 path byte-identical. The import stays local so a
+    BF16-only deployment never touches the ops-nn turboquant binding.
+    """
+    try:
+        from vllm.config import get_current_vllm_config
+
+        from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
+        from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
+    except ImportError:  # pragma: no cover - older lanes
+        return None
+    try:
+        vllm_config = get_current_vllm_config()
+    except Exception:  # pragma: no cover - construction outside an engine
+        return None
+    if not force and not is_turboquant(vllm_config):
+        return None
+    return TurboQuantLatent(legacy_hadamard=True)
+
+
+def _make_swa_rotate_quantizer(role):
+    """P-side SWA rotation for a BF16 producer feeding a TQ4 consumer.
+
+    The TQ4 consumer rotates the query before the operator, so its SWA plane
+    must live in the rotated basis. A BF16 producer has no TQ4 cache and
+    therefore no quantizer; this helper creates one **only** for the
+    ``VLLM_ASCEND_DS41_TQ4_PD=1`` export lane and only for ratio 1/2 layers.
+    Ratio 0 layers stay on the untouched BF16 path on both sides.
+    """
+    if role.compress_ratio not in (1, 2):
+        return None
+    if not role.is_kv_source:
+        return None
+    if os.environ.get("VLLM_ASCEND_DS41_TQ4_PD") != "1":
+        return None
+    return _make_turboquant_quantizer(force=True)
+
+
+def _tq4_shadow_buffer(packed: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """One BF16 shadow plane per packed page geometry, shared across layers.
+
+    A per-layer plane would cost 4x the packed plane times every compressed
+    layer (about 9.5 GiB at the 80G tier). Layers run sequentially and each
+    one refreshes exactly the rows it reads before its operator call, so a
+    single buffer per geometry is both sufficient and aliasing-safe. The
+    trailing page absorbs ``-1`` selections.
+    """
+    pages = int(packed.shape[0])
+    page_size = int(packed.shape[1])
+    key = (packed.device.type, packed.device.index, pages, page_size, head_dim)
+    shadow = _TQ4_SHADOW_PLANES.get(key)
+    if shadow is None:
+        shadow = torch.zeros((pages + 1, page_size, 1, head_dim), dtype=torch.bfloat16, device=packed.device)
+        _TQ4_SHADOW_PLANES[key] = shadow
+    return shadow
+
+
+def _tq4_shadow_page(
+    packed: torch.Tensor,
+    gather_page: torch.Tensor,
+    scatter_page: torch.Tensor,
+    row_ids: torch.Tensor,
+    quantizer,
+    shadow: torch.Tensor,
+) -> None:
+    """Expand the selected TQ4 rows of ``packed`` into the BF16 shadow page.
+
+    Only the rows this batch actually attends to are touched: the packed plane
+    is never rewritten, so an unreferenced shadow row keeps whatever it held
+    before and is never read by the operator (the block table addresses this
+    buffer with the packed plane's own page ids).
+
+    ``gather_page`` must stay inside ``packed`` and ``scatter_page`` may point
+    at the trailing trash page, so padded ``-1`` selections never read past the
+    packed plane (an out-of-range page faults the AIV core) and never overwrite
+    a live shadow row.
+
+    The scatter has to be an explicit ``index_put_``: the implicit assignment
+    form lowers to aclnnInplaceIndexCopy, which fails on A3 (161002), and
+    ``index_copy_`` needs a 1-D index, which cannot express a (page, row) pair.
+    """
+    from vllm_ascend.ops.triton.tq4_unpack_scatter import (
+        can_use_fused,
+        tq4_unpack_scatter,
+    )
+
+    if can_use_fused(packed, shadow):
+        quantizer._initialize(packed.device)
+        centroids = quantizer.centroid_consts
+        if centroids is not None:
+            tq4_unpack_scatter(
+                packed, gather_page, scatter_page, row_ids, shadow, centroids)
+            return
+
+    codes = packed[gather_page, row_ids]
+    shadow.index_put_((scatter_page, row_ids), quantizer.unpack(codes).to(shadow.dtype))
+
+
+# Keyed by (device, pages, page_size, head_dim); see _tq4_shadow_buffer.
+_TQ4_SHADOW_PLANES: dict[tuple, torch.Tensor] = {}
+
+
 class AscendDSAV41Impl:
     """V4.1 execution boundary backed by fused Ascend operators.
 
@@ -364,6 +470,15 @@ class AscendDSAV41Impl:
     their invocation order.  That is the same separation used by ``dsa_v1``:
     model construction is independent from cache-aware attention execution.
     """
+
+    # The TQ4 long-KV quantizer, or ``None`` for the authoritative cache.
+    # Declared at class level so subclasses and callers that build the impl
+    # without running ``__init__`` still resolve the name.
+    turboquant = None
+    # BF16 producer-side SWA rotation; ``None`` means the plane stays in the
+    # unrotated basis. Declared at class level for callers that build the impl
+    # without running ``__init__``.
+    swa_rotate = None
 
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
         self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
@@ -377,6 +492,28 @@ class AscendDSAV41Impl:
         self.compressor_state_prefix = (
             f"{prefix}.compressor.state_cache" if role.is_kv_source and role.compress_ratio == 2 else None
         )
+        # DeepSeek-V4.1 TQ4: the long-KV plane keeps one 258B row per pooled
+        # position. The quantizer must be the historical DSV4 codebook
+        # (legacy_hadamard=True); any other rotation order silently produces a
+        # different code per row. The producer (P) stays BF16 and the pull
+        # conversion in the connector reuses this same object shape.
+        self.turboquant = None
+        if role.compress_ratio in (1, 2):
+            # Both sides need the quantizer: the source role writes 258B rows,
+            # and a consumer role reads the shared packed plane and must expand
+            # it to BF16 before the operator. Pure-SWA layers (ratio 0) stay on
+            # the untouched BF16 path.
+            self.turboquant = _make_turboquant_quantizer()
+        # P-side BF16 -> TQ4 export: the producer has no TQ4 cache, so it gets a
+        # separate rotation object for the SWA plane. Do not reuse
+        # ``self.turboquant``: that would also switch the long-KV writer to the
+        # packed 258B path, which the BF16 producer must not do.
+        self.swa_rotate = self.turboquant
+        if self.swa_rotate is None:
+            self.swa_rotate = _make_swa_rotate_quantizer(role)
+        # BF16 read-side shadow of the TQ4 plane: allocated on the first
+        # forward and shared by page geometry, see _tq4_shadow_buffer.
+        self._tq4_token_ids = None
 
     def _get_layer_metadata(self, metadata) -> DeepseekV41LayerMetadata:
         swa = metadata[self.swa_prefix]
@@ -401,10 +538,16 @@ class AscendDSAV41Impl:
         )
 
     @staticmethod
-    def _write_swa_cache(attn, metadata, value):
+    def _write_swa_cache(attn, metadata, value, *, rotate=None):
         if not value.shape[0]:
             return
         cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        if rotate is not None:
+            # TurboQuant rotates the query before the fused operator, so the
+            # BF16 SWA plane has to live in the same (lossless) rotated basis.
+            # Only the long-KV plane is actually quantized; ratio-0 layers
+            # pass rotate=None.
+            value = rotate.forward(value)
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             backend.write_attention_cache(
@@ -437,7 +580,7 @@ class AscendDSAV41Impl:
             return
         cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
         kv = self._project_kv(attn, hidden_states, cos, sin)
-        AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv)
+        self._write_swa_cache(attn, metadata.swa, kv, rotate=self.swa_rotate)
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
@@ -486,7 +629,7 @@ class AscendDSAV41Impl:
                 kv = hidden_states.new_empty((0, attn.head_dim))
             # Empty PCP ranks still participate in the same replicated-cache gather.
             if start_swa_cache_write is None:
-                self._write_swa_cache(attn, local_metadata.swa, kv)
+                self._write_swa_cache(attn, local_metadata.swa, kv, rotate=self.swa_rotate)
             else:
                 finish_swa_cache_write = start_swa_cache_write(kv)
         if finish_swa_cache_write is not None:
@@ -635,11 +778,11 @@ class AscendDSAV41Impl:
             if start_swa_cache_write is not None:
                 finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
             elif not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1), rotate=self.swa_rotate)
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main and start_swa_cache_write is None:
-            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1), rotate=self.swa_rotate)
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
         return q, qr, finish_swa_cache_write
@@ -698,6 +841,25 @@ class AscendDSAV41Impl:
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         backend = getattr(attn, "packed_cache_ops", None)
+        if self.turboquant is not None:
+            # TQ4 long-KV plane: compress the post-RoPE latent into a 258B row
+            # (256 code bytes + one FP16 scale) and scatter the packed bytes.
+            # ``write_dsa_cache`` keeps the slot's physical stride, which is
+            # what lets the 258B rows live inside the 132096B shared slot.
+            if backend is not None:
+                raise NotImplementedError("DeepSeek V4.1 TQ4 does not support the A5 packed-cache path")
+            from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
+
+            rows = int(latent.shape[0])
+            packed = self.turboquant.compress(latent)
+            # A2/A3's scatter-update kernel has no UINT8 entry point; the packed
+            # bytes are dispatched as INT8 (same storage, same stride).
+            write_dsa_cache(
+                attn.long_kv_cache.kv_cache[0].view(torch.int8),
+                packed.view(torch.int8),
+                compressor_metadata.cache.flat_slot_mapping[:rows],
+            )
+            return
         if backend is not None:
             backend.write_attention_cache(
                 attn.long_kv_cache.kv_cache,
@@ -808,12 +970,49 @@ class AscendDSAV41Impl:
             swa_cache = swa_cache.reshape(-1, metadata.swa.storage_block_size, 1, swa_cache.shape[-1])
             ori_block_table = metadata.swa.replay_block_table
             seq_lens = metadata.swa.replay_seq_lens
-        output, _ = torch.ops._C_ascend.npu_sparse_flash_mla(
+        output, _ = self._run_sparse_mla(
             q,
+            swa_cache=swa_cache,
+            source_cache=source_cache,
+            cmp_indices=cmp_indices,
+            ori_block_table=ori_block_table,
+            cmp_block_table=cmp_block_table,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            cmp_seq_lens=cmp_seq_lens,
+            cmp_residual=cmp_residual,
+            attn=attn,
+            op_metadata=op_metadata,
+            ratio=ratio,
+            has_compressed=has_compressed,
+            swa_metadata=metadata.swa,
+        )
+        return output
+
+    def _run_sparse_mla(
+        self,
+        q,
+        *,
+        swa_cache,
+        source_cache,
+        cmp_indices,
+        ori_block_table,
+        cmp_block_table,
+        query_start_loc,
+        seq_lens,
+        cmp_seq_lens,
+        cmp_residual,
+        attn,
+        op_metadata,
+        ratio,
+        has_compressed,
+        swa_metadata,
+    ):
+        op_kwargs = dict(
             ori_kv=swa_cache,
             cmp_kv=source_cache,
-            ori_sparse_indices=metadata.swa.ori_sparse_indices,
-            ori_topk_length=metadata.swa.ori_topk_length,
+            ori_sparse_indices=swa_metadata.ori_sparse_indices,
+            ori_topk_length=swa_metadata.ori_topk_length,
             cmp_sparse_indices=cmp_indices,
             ori_block_table=ori_block_table,
             cmp_block_table=cmp_block_table,
@@ -825,16 +1024,82 @@ class AscendDSAV41Impl:
             metadata=op_metadata,
             softmax_scale=attn.softmax_scale,
             cmp_ratio=ratio,
-            ori_mask_mode=metadata.swa.ori_mask_mode,
+            ori_mask_mode=swa_metadata.ori_mask_mode,
             cmp_mask_mode=3 if has_compressed else 0,
-            ori_win_left=metadata.swa.ori_win_left,
-            ori_win_right=metadata.swa.ori_win_right,
-            layout_q="TND",
-            layout_kv="PA_BBND",
+            ori_win_left=swa_metadata.ori_win_left,
+            ori_win_right=swa_metadata.ori_win_right,
             topk_value_mode=1,
             return_softmax_lse=False,
         )
-        return output
+        tq4 = self.turboquant is not None
+        if tq4:
+            # TurboQuant stores 258B rows but has no fused operator for V4.1's
+            # cmp_ratio in (1, 2): aclnnMixedQuantSparseFlashMla rejects it.
+            # Read the packed rows back as BF16 instead and keep the plain
+            # BF16 operator. The rotation is orthonormal, so the operator sees
+            # exactly the product it would have computed on unquantized KV and
+            # ``inverse`` restores the output basis.
+            if has_compressed:
+                op_kwargs["cmp_kv"] = self._unpack_cmp_kv(
+                    source_cache,
+                    cmp_indices,
+                    cmp_block_table,
+                    query_start_loc,
+                )
+        operator_q = self.turboquant.forward(q) if tq4 else q
+        # The BF16 operator returns (output, softmax_lse); V4.1 does not request
+        # the LSE, so the TQ4 branch discards it exactly as before.
+        output, lse = torch.ops._C_ascend.npu_sparse_flash_mla(
+            operator_q, layout_q="TND", layout_kv="PA_BBND", **op_kwargs
+        )
+        if tq4:
+            return self.turboquant.inverse(output), None
+        return output, lse
+
+    def _unpack_cmp_kv(self, packed, cmp_indices, cmp_block_table, query_start_loc):
+        """Return a BF16 view of the TQ4 plane covering this batch's rows.
+
+        The stride, page ids and block table of the packed plane are reused
+        verbatim, so the operator's addressing needs no remapping: every row it
+        can reach is refreshed here first. Padded ``-1`` selections are routed
+        to a spare trailing page so they never overwrite a live row.
+        """
+        if cmp_indices is None or cmp_block_table is None:
+            return None
+        pages = int(packed.shape[0])
+        page_size = int(packed.shape[1])
+        head_dim = 2 * (int(packed.shape[-1]) - 2)
+        num_tokens, _, topk = cmp_indices.shape
+        shadow = _tq4_shadow_buffer(packed, head_dim)
+        token_ids = self._tq4_token_ids
+        if token_ids is None or token_ids.numel() < num_tokens:
+            token_ids = torch.arange(num_tokens, dtype=torch.int64, device=packed.device)
+            self._tq4_token_ids = token_ids
+        # Token -> request. ``right=True`` keeps zero-length requests from
+        # shifting the owner of the following tokens.
+        ends = query_start_loc[1:].to(torch.int64).contiguous()
+        req_of_token = torch.searchsorted(ends, token_ids[:num_tokens], right=True)
+        position = cmp_indices.reshape(num_tokens, topk)
+        valid = position >= 0
+        position = position.clamp(min=0).to(torch.int64)
+        block = (position // page_size).clamp(max=int(cmp_block_table.shape[1]) - 1)
+        block_page = cmp_block_table.to(torch.int64)[req_of_token.view(-1, 1), block]
+        row_ids = position % page_size
+        # Padded selections gather page 0 (a live, in-range page) and scatter to
+        # the spare trailing page: the gather must never index past ``packed``.
+        zeros = torch.zeros_like(block_page)
+        gather_page = torch.where(valid, block_page, zeros)
+        scatter_page = torch.where(valid, block_page, torch.full_like(block_page, pages))
+        row_ids = torch.where(valid, row_ids, zeros)
+        _tq4_shadow_page(
+            packed,
+            gather_page.reshape(-1),
+            scatter_page.reshape(-1),
+            row_ids.reshape(-1),
+            self.turboquant,
+            shadow,
+        )
+        return shadow
 
     @staticmethod
     def update_graph_params(*args, **kwargs):
@@ -1724,10 +1989,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 if req.num_actual_tokens == 0:
                     self._smla_metadata.zero_()
                     return
-                value = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
-                    n_local_heads,
-                    1,
-                    head_dim,
+                meta_kwargs = dict(
                     cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
                     seqused_ori_kv=req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens,
                     seqused_cmp_kv=cmp_seq_lens,
@@ -1744,10 +2006,20 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     cmp_mask_mode=3 if has_compressed else 0,
                     ori_win_left=req.ori_win_left,
                     ori_win_right=req.ori_win_right,
-                    layout_q="TND",
-                    layout_kv="PA_BBND",
                     has_ori_kv=True,
                     has_cmp_kv=has_compressed,
+                )
+                # The packed plane is expanded to BF16 on read, so the metadata
+                # describes the BF16 operator's geometry. The fused TurboQuant
+                # metadata channel is unusable here: it only accepts cmp_ratio
+                # 4/128 and would size ``cmp_kv`` as 258B rows.
+                value = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
+                    n_local_heads,
+                    1,
+                    head_dim,
+                    layout_q="TND",
+                    layout_kv="PA_BBND",
+                    **meta_kwargs,
                 )
                 self._smla_metadata.copy_(value)
 

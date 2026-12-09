@@ -56,6 +56,10 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.ds41_tq4_pd_stage import (
+    TQ4PullConverter,
+    collect_page_planes,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -103,6 +107,10 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     ssm_sizes: tuple[int, int]
     block_strides: list[int]
     local_ip: str = ""
+    # Per-page ``{layer_name: [offset_bytes, length_bytes]}``. Present when the
+    # producer runs the DeepSeek-V4.1 BF16 lane, so a TQ4 consumer can map its
+    # planes by layer name instead of assuming identical page strides.
+    page_planes: list[dict[str, list[int]]] = msgspec.field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -490,6 +498,9 @@ class KVCacheSendingThread(threading.Thread):
 
 
 class KVCacheRecvingThread(threading.Thread):
+    # TQ4 pull converter, or ``None`` for the same-dtype path.
+    tq4_converter = None
+
     def __init__(
         self,
         tp_rank: int,
@@ -512,6 +523,7 @@ class KVCacheRecvingThread(threading.Thread):
         kv_cache_config: KVCacheConfig,
         kv_caches: dict[str, Any],
         prefill_pp_layer_partition: str | None = None,
+        tq4_converter: TQ4PullConverter | None = None,
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self.tp_rank = tp_rank
@@ -535,6 +547,9 @@ class KVCacheRecvingThread(threading.Thread):
         self.remote_block_lens: dict[str, dict[int, list[int]]] = SizedDict()
         self.remote_block_strides: dict[str, dict[int, list[int]]] = SizedDict()
         self.remote_metadata_lock = threading.Lock()
+        self.tq4_converter = tq4_converter
+        self.remote_page_planes: dict[str, dict[int, Any]] = SizedDict()
+        self.remote_block_lens: dict[str, dict[int, list[int]]] = SizedDict()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
         first_kv_cache = next(iter(self.kv_caches.values()))
@@ -799,6 +814,24 @@ class KVCacheRecvingThread(threading.Thread):
             remote_transfer_port = self.remote_te_port[remote_engine_id][remote_handshake_port]
         session_id = f"{remote_host}:{remote_transfer_port}"
 
+        remote_page_planes = (
+            getattr(self, "remote_page_planes", {})
+            .get(remote_engine_id, {})
+            .get(remote_handshake_port)
+        )
+        if self.tq4_converter is not None and self.tq4_converter.applies(remote_page_planes):
+            if self._prefill_pp_size > 1:
+                raise NotImplementedError("DeepSeek V4.1 TQ4 staging does not support prefill PP>1")
+            self._transfer_kv_cache_all_groups_tq4(
+                req_meta,
+                session_id,
+                remote_kv_caches_base_addrs,
+                remote_page_planes,
+                self.remote_block_lens[remote_engine_id][remote_handshake_port],
+                local_kv_caches_base_addrs,
+            )
+            return
+
         # With P-side PP the remote worker only owns its stage's
         # kv_cache_tensors. Offset the local (D) group-major flat addr list to
         # the remote stage's global group range before zipping, so stage-1
@@ -881,6 +914,57 @@ class KVCacheRecvingThread(threading.Thread):
             get_ip(),
             self.tp_rank,
             session_id,
+        )
+
+    def _transfer_kv_cache_all_groups_tq4(
+        self,
+        req_meta: dict[str, Any],
+        session_id: str,
+        remote_addrs: list[int],
+        remote_page_planes: list[dict[str, list[int]]],
+        remote_block_lens: list[int],
+        local_addrs: list[int],
+    ) -> None:
+        """Pull every group plane by layer name and convert the TQ4 planes."""
+        remote_block_ids = req_meta["remote_block_ids"]
+        local_block_ids = req_meta["local_block_ids"]
+        pairs_by_layer: list[tuple[str, list[tuple[int, int]]]] = []
+        num_local_blocks = 0
+        for i in range(self.hma_group_size):
+            cur_remote = remote_block_ids[i]
+            cur_local = local_block_ids[i]
+            if not cur_remote or not cur_local:
+                continue
+            num_local_blocks += len(cur_local)
+            if len(cur_local) < len(cur_remote):
+                cur_remote = cur_remote[-len(cur_local) :]
+            grouped_remote, grouped_local = group_concurrent_contiguous(cur_remote, cur_local)
+            pairs: list[tuple[int, int]] = []
+            for remote_group, local_group in zip(grouped_remote, grouped_local):
+                pairs.extend(zip(remote_group, local_group))
+            if not pairs:
+                continue
+            for layer_name in self.kv_cache_config.kv_cache_groups[i].layer_names:
+                pairs_by_layer.append((layer_name, pairs))
+        if num_local_blocks == 0:
+            return
+        start = time.perf_counter()
+        converted = self.tq4_converter.transfer(
+            self.engine,
+            session_id,
+            remote_addrs,
+            remote_page_planes,
+            remote_block_lens,
+            local_addrs,
+            self.block_len_per_addr,
+            pairs_by_layer,
+        )
+        elapsed = (time.perf_counter() - start) * 1000
+        logger.info(
+            "KV cache transfer (DS41 TQ4 staging) for request %s took %.2f ms, converted_layers=%d",
+            req_meta["remote_request_id"],
+            elapsed,
+            converted,
         )
 
     def _transfer_kv_cache(self, req_meta: dict[str, Any]):
@@ -1169,6 +1253,8 @@ class KVCacheRecvingThread(threading.Thread):
             with self.remote_metadata_lock:
                 self.kv_caches_base_addr[engine_id][remote_handshake_port] = agent_meta.kv_caches_base_addr
                 self.remote_te_port[engine_id][remote_handshake_port] = agent_meta.te_rpc_port
+                if getattr(agent_meta, "page_planes", None):
+                    self.remote_page_planes[engine_id][remote_handshake_port] = agent_meta.page_planes
                 self.remote_block_lens[engine_id][remote_handshake_port] = agent_meta.block_lens
                 self.remote_block_strides[engine_id][remote_handshake_port] = agent_meta.block_strides
         except Exception:
@@ -1726,6 +1812,10 @@ class MooncakeConnectorScheduler:
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods"""
 
+    # TQ4 pull converter, or ``None`` for the same-dtype path. Declared at class
+    # level so partially constructed workers still resolve the name.
+    _tq4_converter = None
+
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig):
         self._get_prefill_decode_size(vllm_config)
         os.environ["ASCEND_TRANSFER_TIMEOUT"] = str(get_transfer_timeout_value())
@@ -1940,12 +2030,36 @@ class MooncakeConnectorWorker:
         else:
             raise TypeError("Mooncake connector does not support this type kv_cache now.")
 
+        self._tq4_converter = None
+        page_planes = []
+        if self.use_compress and self.use_hybrid:
+            pages = _reconstruct_shared_pages(self.kv_cache_config, kv_caches)
+            page_planes = collect_page_planes(self.kv_cache_config, pages)
+            first_kv_cache = next(iter(kv_caches.values()))
+            kv_cache_device = (
+                first_kv_cache[0] if isinstance(first_kv_cache, (list, tuple)) else first_kv_cache
+            ).device
+            self._tq4_converter = TQ4PullConverter(
+                self.kv_cache_config, kv_caches, page_planes, kv_cache_device
+            )
+            if self._tq4_converter.enabled:
+                logger.info(
+                    "[DS41_TQ4_PD] converter enabled for %d TQ4 layers, staging=%d MiB",
+                    len(self._tq4_converter.tq4_names),
+                    self._tq4_converter.staging.numel() // (1024 * 1024),
+                )
+
         # Dense K/V views can share an interleaved backing allocation too.
         # Keep logical addresses above for transfer metadata, but register each
         # configured storage once, including the full physical stride span.
+        # The non-hybrid branch raises above, so this path is hybrid-only.
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         validate_register_region_count(register_regions)
-        global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
+        ptrs = register_regions.ptrs
+        lengths = register_regions.lengths
+        if self._tq4_converter is not None:
+            self._tq4_converter.register_extra(ptrs, lengths)
+        global_te.register_buffer(ptrs, lengths)
         # After KV Caches registered, start the sending or receiving thread.
         metadata = MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -1957,6 +2071,7 @@ class MooncakeConnectorWorker:
             block_strides=self.block_stride_per_addr,
             ssm_sizes=self._mamba_ssm_size,
             local_ip=get_ip(),
+            page_planes=page_planes,
         )
         self.xfer_handshake_metadata = metadata
 
@@ -1997,6 +2112,7 @@ class MooncakeConnectorWorker:
                 self.kv_cache_config,
                 self.kv_caches,
                 self._prefill_pp_layer_partition,
+                tq4_converter=self._tq4_converter,
             )
             self.kv_recv_thread.start()
 

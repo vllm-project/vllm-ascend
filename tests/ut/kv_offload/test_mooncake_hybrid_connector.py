@@ -613,7 +613,7 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
                 logical_ptrs = [cache.data_ptr() for cache in caches]
                 logical_strides = [cache.stride() for cache in caches]
 
-                def ready_receiver(*args):
+                def ready_receiver(*args, **kwargs):
                     args[15].set()
                     return MagicMock()
 

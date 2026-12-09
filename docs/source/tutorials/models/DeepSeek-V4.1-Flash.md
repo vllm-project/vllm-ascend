@@ -961,6 +961,11 @@ that includes that change to get the optimization with the same serving flags.
     their respective servers. Mooncake transfers KV cache from the Prefill
     engines to the Decode engines.
 
+    TurboQuant P/D: DeepSeek-V4.1 supports P(BF16) → D(TQ4) opt-in with
+    `VLLM_ASCEND_DS41_TQ4_PD=1`, PCP=DCP=1, and PP=1. The Prefill engine keeps
+    BF16 KV and the Decode engine converts pulled pages into 258-byte TQ4 rows.
+    The validated path is P/D; single-node V4.1 TQ4 is outside this validation.
+
     For W8A8 weights, use Prefill DP4/TP4 and Decode DP8/TP2. Adjust the
     launcher and proxy endpoints to match that topology.
 
