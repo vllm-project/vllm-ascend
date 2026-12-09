@@ -923,6 +923,24 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
 
+### Generic Ascend Images Cannot Load the `qwen4_moe` Checkpoint {: #qwen4-image-gate-faq }
+
+If loading the checkpoint fails at config time with an error such as:
+
+```text
+ValidationError: The checkpoint you are trying to load has model type qwen4_moe but Transformers does not recognize this architecture
+```
+
+or `KeyError: 'qwen4_moe'`, the environment is not one of the dedicated Qwen4 0-day images in [Section 4.1](#41-docker-image-installation). This was observed with a generic Ascend verl image (`quay.io/ascend/verl:v0.9.1-cann9.1.0-torch_npu2.10.0.post4-910b-ubuntu22.04-py3.12-vllm`) on Atlas A2 (910B3), and independently with generic Ascend images on 950DT.
+
+Upgrading `transformers` alone is not a reliable fix: the checkpoint also needs the matching vLLM / vLLM-Ascend model code. Switch to the dedicated image for your hardware instead:
+
+| Hardware | Dedicated Qwen4 0-day image |
+| --- | --- |
+| A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` |
+| A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3` |
+| 950DT products | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5` |
+
 ### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
