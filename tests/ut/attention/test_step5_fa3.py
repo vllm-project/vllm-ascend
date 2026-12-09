@@ -131,7 +131,17 @@ def test_step5_pcp_uses_fa3(selection):
     assert "flash_attention_v3" in r.select()
 
 
-def test_step5_fa3_refreshes_tiling_at_actual_rounded_graph_size(fa3, monkeypatch):
+def test_step5_fa3_uses_draft_graph_capture_sizes_for_tiling_replay(fa3, monkeypatch):
+    from vllm_ascend.compilation import acl_graph
+
+    monkeypatch.setattr(acl_graph, "_graph_params", None)
+    monkeypatch.setattr(acl_graph, "_draft_graph_params", None)
+    acl_graph.set_graph_params([10, 24])
+    acl_graph.set_draft_graph_params([16])
+    for name in ("get_graph_params", "get_draft_graph_params", "get_draft_graph_prefill_params"):
+        monkeypatch.setattr(fa3, name, getattr(acl_graph, name))
+    monkeypatch.setattr(fa3, "_EXTRA_CTX", NS(is_draft_model=True, is_draft_model_prefill=False))
+
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.use_pcp = False
     builder.capture_sizes, builder.capture_query_len = {10, 24}, 8
@@ -150,7 +160,6 @@ def test_step5_fa3_refreshes_tiling_at_actual_rounded_graph_size(fa3, monkeypatc
         slot_mapping=torch.arange(16),
         causal=True,
     )
-    monkeypatch.setattr(fa3, "get_graph_params", lambda: NS(events={16: []}))
     fa3.get_scheduler_metadata.side_effect = lambda **kwargs: kwargs["cache_seqlens"].clone()
 
     first = builder.build(0, common)
