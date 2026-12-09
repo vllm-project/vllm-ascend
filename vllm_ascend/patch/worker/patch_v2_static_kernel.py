@@ -230,7 +230,7 @@ def _wrap_capture(
                 plan = None
                 error = None
                 try:
-                    cwd = Path.cwd()
+                    cwd = Path.cwd().resolve()
                     stat = cwd.stat()
                     plan = (
                         tuple(tp_group.ranks),

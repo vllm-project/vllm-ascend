@@ -555,6 +555,7 @@ class NPUWorker(GPUWorker):
         finally:
             if compile_group is not None:
                 self._static_kernel_compile_group = None
+                # Stateless groups are not registered for destroy_process_group().
                 compile_group.shutdown()
 
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:

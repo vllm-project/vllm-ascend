@@ -27,6 +27,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         compilation_time=0.0,
     )
     worker = SimpleNamespace(
+        _static_kernel_runtime_initialized=False,
         vllm_config=SimpleNamespace(compilation_config=compilation_config),
         model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
@@ -35,6 +36,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
             capture_model=lambda: events.append(("capture",)),
         ),
     )
+    worker._capture_model = lambda: NPUWorker._capture_model(worker)
     with (
         patch(
             "vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup",

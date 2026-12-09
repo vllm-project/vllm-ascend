@@ -804,8 +804,19 @@ def test_batch_group_covers_all_dp_tp_workers(monkeypatch):
 
 
 @pytest.mark.parametrize("expert_parallel", [False, True])
-def test_dp_capture_plans_only_need_to_match_within_communicating_groups(runtime, monkeypatch, expert_parallel):
+@pytest.mark.parametrize("symlink_cwd", [False, True])
+def test_dp_capture_plans_only_need_to_match_within_communicating_groups(
+    runtime, monkeypatch, tmp_path, expert_parallel, symlink_cwd
+):
     group = _ThreadGroup(monkeypatch, size=4)
+    if symlink_cwd:
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        alias = tmp_path / "alias"
+        alias.symlink_to(shared, target_is_directory=True)
+        monkeypatch.setattr(
+            Path, "cwd", classmethod(lambda cls: alias if getattr(group.state, "rank", 0) % 2 else shared)
+        )
     config = SimpleNamespace(
         enable_static_kernel=True,
         enable_static_kernel_batch=True,
