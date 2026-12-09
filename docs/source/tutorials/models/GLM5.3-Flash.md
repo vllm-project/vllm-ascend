@@ -1916,7 +1916,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
            export ROLE=p LOCAL_IP="<PREFILL_NODE0_IP>" NIC_NAME="<PREFILL_NODE0_NIC>" KV_PORT=30000
            export MOONCAKE_CONFIG_PATH="<DEPLOYMENT_ROOT>/pd_pool/shared/mooncake-ssd.json"
            python3 <DEPLOYMENT_ROOT>/common/launch_online_dp.py \
-             --dp-size 2 --tp-size 8 --pp-size 1 --dp-size-local 1 \
+             --dp-size 2 --tp-size 8 --dp-size-local 1 \
              --dp-rank-start 0 --dp-address "<PREFILL_NODE0_IP>" \
              --dp-rpc-port 12321 --vllm-start-port 8000
 
@@ -1924,7 +1924,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
            export ROLE=p LOCAL_IP="<PREFILL_NODE1_IP>" NIC_NAME="<PREFILL_NODE1_NIC>" KV_PORT=30000
            export MOONCAKE_CONFIG_PATH="<DEPLOYMENT_ROOT>/pd_pool/shared/mooncake-ssd.json"
            python3 <DEPLOYMENT_ROOT>/common/launch_online_dp.py \
-             --dp-size 2 --tp-size 8 --pp-size 1 --dp-size-local 1 \
+             --dp-size 2 --tp-size 8 --dp-size-local 1 \
              --dp-rank-start 1 --dp-address "<PREFILL_NODE0_IP>" \
              --dp-rpc-port 12321 --vllm-start-port 8000
            ```
@@ -1937,7 +1937,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
            export ROLE=d LOCAL_IP="<DECODE_NODE0_IP>" NIC_NAME="<DECODE_NODE0_NIC>" KV_PORT=31000
            export MOONCAKE_CONFIG_PATH="<DEPLOYMENT_ROOT>/pd_pool/shared/mooncake-ssd.json"
            python3 <DEPLOYMENT_ROOT>/common/launch_online_dp.py \
-             --dp-size 8 --tp-size 2 --pp-size 1 --dp-size-local 4 \
+             --dp-size 8 --tp-size 2 --dp-size-local 4 \
              --dp-rank-start 0 --dp-address "<DECODE_NODE0_IP>" \
              --dp-rpc-port 12321 --vllm-start-port 8000
 
@@ -1945,7 +1945,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
            export ROLE=d LOCAL_IP="<DECODE_NODE1_IP>" NIC_NAME="<DECODE_NODE1_NIC>" KV_PORT=31000
            export MOONCAKE_CONFIG_PATH="<DEPLOYMENT_ROOT>/pd_pool/shared/mooncake-ssd.json"
            python3 <DEPLOYMENT_ROOT>/common/launch_online_dp.py \
-             --dp-size 8 --tp-size 2 --pp-size 1 --dp-size-local 4 \
+             --dp-size 8 --tp-size 2 --dp-size-local 4 \
              --dp-rank-start 4 --dp-address "<DECODE_NODE0_IP>" \
              --dp-rpc-port 12321 --vllm-start-port 8000
            ```
