@@ -22,14 +22,13 @@ def abort_npu_load_protocol(operation: str) -> NoReturn:
 
 
 class LayerLoadCompletion:
-    """One use of a worker-owned ExternalEvent, consumed by the compute stream.
+    """One use of a layer-owned ExternalEvent, consumed by the compute stream.
 
     The receiver records ``done`` after the synchronous GET returns. Unlike a
     regular Event, ExternalEvent supports a consumer wait submitted before the
     producer record. Before recording the next layer, the receiver waits for
     the layer's load gate, recorded after the wait (and automatic reset).
-    Multiple pending waits on this shared signal require validation against
-    the deployed Torch-NPU ExternalEvent implementation.
+    Each layer has its own signal, so prefetch can leave several waits pending.
     Only the receiver blocks on the acknowledgement; model dispatch does not.
     """
 

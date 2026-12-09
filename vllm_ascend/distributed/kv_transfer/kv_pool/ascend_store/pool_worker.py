@@ -896,7 +896,12 @@ class BaseKVPoolWorker(ABC):
         # num_layers (physical layers) in that case.
         original_num_layers = self.num_layers
         new_num_layers = sum(self.group_num_layers.values())
-        if not self.use_kvpp and self.num_kv_cache_groups == 1 and new_num_layers != original_num_layers:
+        if (
+            not self.use_kvpp
+            and not (getattr(self, "has_shared_kv", False) and getattr(self, "use_layerwise_transfer", False))
+            and self.num_kv_cache_groups == 1
+            and new_num_layers != original_num_layers
+        ):
             self.num_layers = new_num_layers
             logger.info(
                 "KVPoolWorker: updated num_layers %d -> %d (includes MTP/spec-decode draft layers).",

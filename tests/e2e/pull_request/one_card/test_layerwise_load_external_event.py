@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exercise the production single-ExternalEvent layer-load protocol on NPU.
+"""Exercise the production per-layer ExternalEvent load protocol on NPU.
 
 The consumer queues both waits before the producer records either completion.
 This is the ordering needed to remove the layerwise host completion wait.
@@ -34,14 +34,14 @@ def _run_two_layer_event_pipeline(result_queue: multiprocessing.Queue) -> None:
     torch.npu.set_device(0)
     compute_stream = torch.npu.current_stream()
     load_stream = torch.npu.Stream()
-    load_done = torch.npu.ExternalEvent()
+    load_done = [torch.npu.ExternalEvent() for _ in range(2)]
     kv = torch.zeros(2, device="npu", dtype=torch.int32)
     observed = torch.empty_like(kv)
     torch.npu.synchronize()
 
     results = []
     for step in range(3):
-        completions = [LayerLoadCompletion(load_done, load_stream, AttentionLoadGate()) for _ in range(2)]
+        completions = [LayerLoadCompletion(load_done[layer], load_stream, AttentionLoadGate()) for layer in range(2)]
         # Queue the entire forward before starting the load thread. Neither
         # layer hook may block the host waiting for a GET or an event record.
         for layer, completion in enumerate(completions):
@@ -64,7 +64,7 @@ def _run_two_layer_event_pipeline(result_queue: multiprocessing.Queue) -> None:
     result_queue.put(results)
 
 
-def test_one_external_event_for_two_pending_layer_loads() -> None:
+def test_two_pending_layer_load_events() -> None:
     if not torch.npu.is_available():
         pytest.skip("requires an NPU")
 
@@ -76,7 +76,7 @@ def test_one_external_event_for_two_pending_layer_loads() -> None:
     if process.is_alive():
         process.terminate()
         process.join()
-        pytest.fail("two pending waits on one ExternalEvent did not complete")
+        pytest.fail("two pending layer load events did not complete")
 
     assert process.exitcode == 0
     assert result_queue.get(timeout=5) == [[1, 2], [3, 4], [5, 6]]
@@ -155,7 +155,7 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
         kv_role="kv_both",
         _attention_saved_layers=set(),
         _layer_load_completions={},
-        _load_done_event=torch.npu.ExternalEvent(),
+        _load_done_events=[torch.npu.ExternalEvent() for _ in range(num_layers)],
         _load_done_stream=signal_stream,
         layer_load_finished_events=None,
         layer_save_finished_events=save_finished,

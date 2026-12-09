@@ -3,8 +3,8 @@ entries:
   - category: performance
     text: >-
       With Memcache layerwise pooling and --enforce-eager, host dispatch can
-      continue during KV loads for ordinary single-group attention, including
-      cross-layer HBM buffer reuse. Saves are submitted at the layer-end
+      continue during KV loads for single-group attention, including shared KV
+      sources and cross-layer HBM buffer reuse. Saves are submitted at the layer-end
       boundary, and the receive thread waits for the previous layer's save and
       computation before restoring a reused buffer. A transfer failure while
       restoring reused buffers terminates the worker before computation resumes.

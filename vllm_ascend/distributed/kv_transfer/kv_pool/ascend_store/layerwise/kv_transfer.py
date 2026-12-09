@@ -1021,8 +1021,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         Unexpected GET exceptions are surfaced at the step fence, after
         releasing every queued consumer. Keep this thread alive to service
         their waits. Event protocol errors instead terminate the worker.
-        Reused buffers terminate the worker on PUT/GET failure before recording
-        completion: their old contents cannot support invalid-block recovery.
+        Reused buffers and shared sources terminate the worker on PUT/GET
+        failure before recording completion: their consumers cannot safely
+        proceed with incomplete KV.
         """
         try:
             assert data.completion is not None

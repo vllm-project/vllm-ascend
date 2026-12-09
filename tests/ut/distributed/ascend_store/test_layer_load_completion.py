@@ -261,7 +261,7 @@ def test_failed_get_releases_consumer_and_preserves_error(failure):
         receiver.raise_if_async_load_failed()
 
 
-def test_prefetched_layers_share_one_signal_and_have_independent_acknowledgements():
+def test_prefetched_layers_have_independent_signals_and_acknowledgements():
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.current_layer = 0
     worker.next_layer_to_submit = 0
@@ -270,7 +270,7 @@ def test_prefetched_layers_share_one_signal_and_have_independent_acknowledgement
     worker.layer_load_tasks = [[Mock()] for _ in range(3)]
     worker.prefetch_layer_map = {}
     worker.has_shared_kv = False
-    worker._load_done_event = Mock()
+    worker._load_done_events = [Mock() for _ in range(3)]
     worker._load_done_stream = Mock()
     worker._layer_load_completions = {}
     worker.kv_recv_thread = Mock()
@@ -279,9 +279,38 @@ def test_prefetched_layers_share_one_signal_and_have_independent_acknowledgement
 
     submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
     assert [task.layer_id for task in submitted] == [0, 1, 2]
-    assert all(task.completion.done is worker._load_done_event for task in submitted)
+    assert all(task.completion.done is worker._load_done_events[task.layer_id] for task in submitted)
     assert len({id(task.load_gate) for task in submitted}) == 3
     assert all(task.completion.load_gate is task.load_gate for task in submitted)
+
+
+def test_shared_sources_submit_only_registered_layers_with_device_completions():
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.__dict__.update(
+        current_layer=0,
+        next_layer_to_submit=0,
+        num_layers=5,
+        has_shared_kv=True,
+        use_layerwise_transfer=True,
+        hf_config=SimpleNamespace(kv_source_layer_ids=[10, 12, 14]),
+        _global_to_local_layer={10: 0, 11: 1, 12: 2, 13: 3, 14: 4},
+        layer_load_tasks=[[], [], [Mock()], [], [Mock()]],
+        prefetch_layer_map={},
+        _load_done_events=[Mock() for _ in range(5)],
+        _load_done_stream=Mock(),
+        _layer_load_completions={},
+        kv_recv_thread=Mock(),
+        _data_plane=SimpleNamespace(_retain_running_prefix=False),
+    )
+
+    worker._submit_ready_layer_loads()
+    worker.current_layer = 2
+    worker._submit_ready_layer_loads()
+
+    submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
+    assert [task.layer_id for task in submitted] == [2, 4]
+    assert all(task.completion.done is worker._load_done_events[task.layer_id] for task in submitted)
+    assert len({id(task.load_gate) for task in submitted}) == 2
 
 
 @pytest.mark.parametrize("reuse", [False, True])
@@ -297,7 +326,7 @@ def test_worker_layer_hook_only_submits_device_wait(reuse):
     worker.layer_load_tasks = [[Mock()]]
     worker.prefetch_layer_map = {}
     worker.layer_load_finished_events = None
-    worker._load_done_event = Mock()
+    worker._load_done_events = [Mock()]
     completion = Mock()
     worker._layer_load_completions = {0: completion}
     worker.kv_recv_thread = Mock()
@@ -323,7 +352,7 @@ def test_layer_hooks_rebind_prefetched_gates_without_duplicate_events(monkeypatc
         layer_load_tasks=[[Mock()] for _ in range(3)],
         prefetch_layer_map={},
         layer_load_finished_events=None,
-        _load_done_event=Mock(),
+        _load_done_events=[Mock() for _ in range(3)],
         _load_done_stream=Mock(),
         _layer_load_completions={},
         kv_recv_thread=Mock(),
@@ -352,7 +381,7 @@ def test_layer_hooks_rebind_prefetched_gates_without_duplicate_events(monkeypatc
 
     submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
     assert all(task.load_gate is worker._layer_load_completions[task.layer_id].load_gate for task in submitted)
-    assert worker._load_done_event.wait.call_count == 3
+    assert sum(event.wait.call_count for event in worker._load_done_events) == 3
 
 
 def test_step_fence_consumes_prefetch_without_layer_hook():
@@ -370,11 +399,13 @@ def test_step_fence_consumes_prefetch_without_layer_hook():
 
 
 @pytest.mark.parametrize("reuse", [False, True])
-def test_npu_wait_startup_does_not_allocate_layer_host_events(reuse):
+@pytest.mark.parametrize("shared_source", [False, True])
+def test_npu_wait_startup_does_not_allocate_layer_host_events(reuse, shared_source):
     worker = SimpleNamespace(
         use_layerwise_transfer=True,
         use_block_key_layerwise=False,
         layerwise_offload=reuse,
+        has_shared_kv=shared_source,
         m_store=Mock(),
         layer_load_tasks=[[], []],
         layer_save_tasks=[[], []],
@@ -401,7 +432,7 @@ def test_npu_wait_startup_does_not_allocate_layer_host_events(reuse):
 
     def ready_receiver(*args, **kwargs):
         assert args[7] is None  # no per-layer threading.Event array
-        assert kwargs["abort_on_load_failure"] is reuse
+        assert kwargs["abort_on_load_failure"] is (reuse or shared_source)
         args[6].set()
         return Mock()
 
@@ -409,7 +440,7 @@ def test_npu_wait_startup_does_not_allocate_layer_host_events(reuse):
         LayerwiseKVPoolWorker._start_kv_transfer_threads(worker)
 
     assert worker.layer_load_finished_events is None
-    assert worker._load_done_event is not None
+    assert len(worker._load_done_events) == worker.num_layers
     assert worker._load_done_stream is not None
 
 
@@ -420,7 +451,6 @@ def test_npu_wait_startup_does_not_allocate_layer_host_events(reuse):
         {"use_layerwise_transfer": False},
         {"use_hybrid": True},
         {"use_hybrid": True, "use_mamba": True},
-        {"has_shared_kv": True},
         {"use_kvpp": True},
         {"num_kv_cache_groups": 2},
         {"_recurrent_layers": {0}},
@@ -589,7 +619,7 @@ def test_reuse_layer_hook_failure_terminates_instead_of_teardown():
         current_layer=0,
         layerwise_offload=True,
         layer_load_finished_events=None,
-        _load_done_event=Mock(),
+        _load_done_events=[Mock()],
         _layer_load_completions={},
         kv_recv_thread=Mock(),
     )
@@ -612,7 +642,7 @@ def test_reuse_save_hook_failure_terminates_before_leaving_unsent_sources():
         num_layers=2,
         current_layer=0,
         layerwise_offload=True,
-        _load_done_event=Mock(),
+        _load_done_events=[Mock(), Mock()],
     )
     worker._submit_layer_save = Mock(side_effect=RuntimeError("sender failed"))
 

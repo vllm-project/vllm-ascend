@@ -135,6 +135,7 @@ def make_shared_worker(
     pcp_size=1,
     pcp_rank=0,
     mirrors=(),
+    single_group=False,
 ):
     """Register CPU cache views with the production layerwise worker and queue threads."""
     start = sum(partition[:pp_rank]) if partition else 0
@@ -146,7 +147,7 @@ def make_shared_worker(
         if source in local_layers or source in mirrors
         for name in (f"model.layers.{source}.attn.long_kv_cache", f"model.layers.{source}.attn.indexer.k_cache")
     ]
-    groups = [names[::2], names[1::2]]
+    groups = [names[::2]] if single_group else [names[::2], names[1::2]]
     if not bounded:
         groups.append([f"model.layers.{layer}.attn.swa_cache" for layer in local_layers])
     if draft:
@@ -183,7 +184,7 @@ def make_shared_worker(
         patch.object(test_pool_worker, "create_kv_pool_worker", side_effect=create),
         patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.uses_hybrid_kv_cache",
-            return_value=True,
+            return_value=not single_group,
         ),
     ):
         worker = test_pool_worker.make_worker(
@@ -220,7 +221,11 @@ def make_shared_worker(
             worker.shutdown()
 
     test.addCleanup(close)
-    worker.register_kv_caches(caches)
+    if single_group:
+        with patch.object(worker, "_can_use_npu_load_wait", return_value=False):
+            worker.register_kv_caches(caches)
+    else:
+        worker.register_kv_caches(caches)
     return worker, store, caches
 
 
@@ -508,6 +513,35 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
 
 
 class TestSharedSourceLayerwise(unittest.TestCase):
+    def test_single_group_shared_sources_keep_execution_slots_and_dense_payload_offsets(self):
+        worker, _, caches = make_shared_worker(
+            self,
+            num_layers=8,
+            sources=(2, 6),
+            bounded=True,
+            backend="memcache",
+            single_group=True,
+        )
+        self.assertEqual(worker.num_layers, 8)
+        self.assertEqual(worker.group_num_layers[0], 2)
+        self.assertEqual(worker._groups_for_layerwise_transfer(2), [(0, 0)])
+        self.assertEqual(worker._groups_for_layerwise_transfer(6), [(0, 1)])
+        self.assertEqual(worker._groups_for_layerwise_transfer(3), [])
+        self.assertTrue(worker._can_use_npu_load_wait())
+
+        save_prefix(worker)
+        expected = {name: cache[1].clone() for name, cache in caches.items()}
+        for cache in caches.values():
+            cache.zero_()
+        meta = metadata(worker, load=True, save=False)
+        worker.prepare_layerwise_step(meta)
+        self.assertEqual([layer for layer, tasks in enumerate(worker.layer_load_tasks) if tasks], [2, 6])
+        for _ in range(worker.num_layers):
+            forward_layer(worker, meta)
+        worker.get_finished(set(), meta)
+        for name, cache in caches.items():
+            torch.testing.assert_close(cache[1], expected[name])
+
     def test_sparse_groups_keep_model_layer_slots(self):
         worker, store, caches = make_shared_worker(self, bounded=True)
         self.assertIs(type(worker), LayerwiseKVPoolWorker)

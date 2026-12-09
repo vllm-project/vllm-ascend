@@ -286,7 +286,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 # Connector defers these DFlash/DSpark layers to finish_forward and wait_for_save.
                 self.dflash_draft_layer_names = frozenset(target_specs.keys() & dflash_draft_names)
                 self._init_dflash_draft_layers(self.dflash_draft_layer_names)
-        if self.kv_cache_config is not None and self.num_kv_cache_groups > 1:
+        # Shared-source models have execution-layer gaps even with one cache
+        # group. Map their physical layers to dense group payload offsets.
+        if self.kv_cache_config is not None and (
+            self.num_kv_cache_groups > 1 or (self.use_layerwise_transfer and self.has_shared_kv)
+        ):
             for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
                 if group_id not in self.cacheable_group_ids:
                     continue
@@ -318,7 +322,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.layer_load_tasks: list[list[LayerTransferTask]] = [[] for _ in range(self.num_layers)]
         self.layer_save_tasks: list[list[LayerTransferTask]] = [[] for _ in range(self.num_layers)]
         self.layer_load_finished_events: list[threading.Event] | None = None
-        self._load_done_event: torch.npu.ExternalEvent | None = None
+        self._load_done_events: list[torch.npu.ExternalEvent] | None = None
         self._load_done_stream: torch.npu.Stream | None = None
         self._layer_load_completions: dict[int, LayerLoadCompletion] = {}
         self.layer_save_finished_events: list[threading.Event] | None = None
@@ -526,7 +530,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self._transfer_threads_started:
             return
         if self._can_use_npu_load_wait():
-            self._load_done_event = torch.npu.ExternalEvent()
+            self._load_done_events = [torch.npu.ExternalEvent() for _ in range(self.num_layers)]
             # GET is synchronous, but the completion signal must be issued on
             # a separate stream: the compute stream may already wait for it.
             self._load_done_stream = torch.npu.Stream()
@@ -579,7 +583,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             invalid_block_ids_lock=self._invalid_block_ids_lock,
             load_abort_event=self._layer_load_aborted,
             load_session_lock=self._load_session_lock,
-            abort_on_load_failure=getattr(self, "layerwise_offload", False) and self._load_done_event is not None,
+            abort_on_load_failure=(self.layerwise_offload or self.has_shared_kv) and self._load_done_events is not None,
         )
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
@@ -597,7 +601,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             and self.vllm_config.model_config.enforce_eager is True
             and self.num_kv_cache_groups == 1
             and not self.use_hybrid
-            and not self.has_shared_kv
             and not self.use_kvpp
             and not self._recurrent_layers
             and not self.dflash_draft_layer_names
@@ -1584,7 +1587,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         assert isinstance(recv_thread, KVCacheStoreLayerRecvingThread)
         # An interrupted forward can leave prefetched layers without a hook.
         # Consume their signals too, so receiver teardown cannot wait forever
-        # and the shared ExternalEvent is reset before the next step.
+        # and each layer's ExternalEvent is reset before the next step.
         for completion in self._layer_load_completions.values():
             completion.wait()
         queue = recv_thread.request_queue
@@ -1742,10 +1745,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 return False
             load_gate = None
             completion = None
-            if getattr(self, "_load_done_event", None) is not None:
+            if getattr(self, "_load_done_events", None) is not None:
                 assert self._load_done_stream is not None
                 load_gate = get_attention_load_gate() if layer_id == self.current_layer else AttentionLoadGate()
-                completion = LayerLoadCompletion(self._load_done_event, self._load_done_stream, load_gate)
+                completion = LayerLoadCompletion(self._load_done_events[layer_id], self._load_done_stream, load_gate)
                 self._layer_load_completions[layer_id] = completion
             if (
                 self.layer_load_tasks[layer_id]
@@ -1769,8 +1772,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if getattr(self, "has_shared_kv", False):
             assert self.hf_config is not None
             source_layers = self.hf_config.kv_source_layer_ids
+            if self.use_layerwise_transfer:
+                source_layers = sorted(
+                    {
+                        self._global_to_local_layer[source]
+                        for source in source_layers
+                        if source in self._global_to_local_layer
+                    }
+                )
             window_end = self.current_layer
-            if self.current_layer >= source_layers[-1]:
+            if not source_layers or self.current_layer >= source_layers[-1]:
                 # Keep tail SWA and draft loads one layer ahead.
                 window_end += 1
             elif self.current_layer == 0 or self.current_layer in source_layers:
@@ -1854,11 +1865,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         num_local = self._get_num_local_layers()
         if self.current_layer >= num_local:
             return
-        assert self.layer_load_finished_events is not None or getattr(self, "_load_done_event", None) is not None
+        assert self.layer_load_finished_events is not None or getattr(self, "_load_done_events", None) is not None
         assert self.kv_recv_thread is not None
         completion = (
             self._layer_load_completions.get(self.current_layer)
-            if getattr(self, "_load_done_event", None) is not None
+            if getattr(self, "_load_done_events", None) is not None
             else None
         )
         # A prefetched layer already owns its gate. Bind that same gate to the
@@ -1888,7 +1899,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     boundary.synchronize()
             self._submit_ready_layer_loads(compute_boundary)
             if should_wait:
-                if getattr(self, "_load_done_event", None) is not None:
+                if getattr(self, "_load_done_events", None) is not None:
                     self._layer_load_completions[self.current_layer].wait()
                 else:
                     assert self.layer_load_finished_events is not None
@@ -1901,8 +1912,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):
                 self._check_hybrid_load_errors()
         except Exception:
-            if getattr(self, "layerwise_offload", False) and getattr(self, "_load_done_event", None) is not None:
-                abort_npu_load_protocol(f"buffer-reuse load hook at layer {self.current_layer}")
+            if (getattr(self, "layerwise_offload", False) or getattr(self, "has_shared_kv", False)) and getattr(
+                self, "_load_done_events", None
+            ) is not None:
+                abort_npu_load_protocol(f"shared-KV load hook at layer {self.current_layer}")
             if hasattr(self, "_layer_load_aborted"):
                 self._layer_load_aborted.set()
             if getattr(self, "block_key_hybrid", False):
@@ -1938,7 +1951,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         try:
             self._submit_layer_save(layer_id)
         except Exception:
-            if getattr(self, "layerwise_offload", False) and getattr(self, "_load_done_event", None) is not None:
+            if getattr(self, "layerwise_offload", False) and getattr(self, "_load_done_events", None) is not None:
                 abort_npu_load_protocol(f"buffer-reuse save hook at layer {layer_id}")
             raise
         if self.block_key_hybrid:
