@@ -12,7 +12,7 @@ from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import CompilationConfig, CompilationMode
 
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.models.minimax_m3 import (
     MiniMaxM3Attention,
     MiniMaxM3MoE,
@@ -416,36 +416,108 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         self.assertEqual(output["hidden_states"].shape, torch.Size([3, 2]))
         self.assertEqual(output["residual"].shape, torch.Size([3, 2]))
 
-    def test_mxfp8_swiglu_uses_small_ops_then_dynamic_quant(self) -> None:
+    def test_swiglu_without_fusion_uses_clipped_swiglu(self) -> None:
+        activation = MiniMaxM3SwiGLUOAI(
+            alpha=1.702,
+            beta=1.0,
+            limit=7.0,
+        )
+        gate_up = torch.tensor(
+            [[-2.0, 8.0, -9.0, 3.0]],
+            dtype=torch.bfloat16,
+        )
+        activated = torch.randn(1, 2, dtype=torch.bfloat16)
+
+        with patch.object(torch.ops.npu, "npu_clipped_swiglu", return_value=activated, create=True) as clipped_swiglu:
+            output = activation(gate_up)
+
+        clipped_swiglu.assert_called_once_with(gate_up, dim=-1, alpha=1.702, limit=7.0, bias=1.0, interleaved=False)
+        self.assertIs(output, activated)
+
+    def test_mxfp8_swiglu_uses_fused_op_and_normalizes_scale(self) -> None:
         activation = MiniMaxM3SwiGLUOAI(
             alpha=1.702,
             beta=1.0,
             limit=7.0,
             use_mx_quant=True,
         )
-        gate_up = torch.tensor(
-            [[-2.0, 8.0, -9.0, 3.0]],
-            dtype=torch.bfloat16,
-        )
-        quantized = torch.randn(1, 2)
-        output_scale = torch.randn(1, 1)
+        gate_up = torch.randn(4, 256, dtype=torch.bfloat16)
+        quantized = torch.zeros(4, 128, dtype=torch.float8_e4m3fn)
+        raw_scale_2d = torch.arange(16, dtype=torch.uint8).reshape(4, 4)
+        module = MiniMaxM3SwiGLUOAI.__module__
 
-        with patch.object(
-            DeviceOperator,
-            "npu_dynamic_quant",
-            return_value=(quantized, output_scale),
-        ) as dynamic_quant:
+        with (
+            patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=0),
+            patch(
+                f"{module}.torch_npu.npu_swiglu_mx_quant",
+                return_value=(quantized, raw_scale_2d),
+                create=True,
+            ) as fused_op,
+            patch.object(
+                torch.ops.npu,
+                "npu_clipped_swiglu",
+                side_effect=AssertionError("unexpected fallback to clipped_swiglu"),
+                create=True,
+            ),
+        ):
             output, actual_scale = activation(gate_up)
 
-        gate = gate_up[..., :2].clamp(max=7.0)
-        up = gate_up[..., 2:].clamp(min=-7.0, max=7.0)
-        expected_activation = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
-        actual_activation = dynamic_quant.call_args.args[0]
-        torch.testing.assert_close(actual_activation, expected_activation)
-        self.assertEqual(dynamic_quant.call_args.kwargs["act_quant_type"], torch.float8_e4m3fn)
-        self.assertTrue(dynamic_quant.call_args.kwargs["use_mxfp_quant"])
+        fused_op.assert_called_once_with(
+            gate_up,
+            activate_left=True,
+            swiglu_mode=2,
+            clamp_limit=7.0,
+            glu_alpha=1.702,
+            glu_bias=1.0,
+            dst_type=torch.float8_e4m3fn,
+            scale_alg=0,
+        )
         self.assertIs(output, quantized)
-        self.assertIs(actual_scale, output_scale)
+        self.assertEqual(actual_scale.shape, torch.Size([4, 2, 2]))
+        torch.testing.assert_close(actual_scale, raw_scale_2d.reshape(4, 2, 2))
+
+        raw_scale_3d = torch.arange(16, dtype=torch.uint8).reshape(4, 2, 2)
+        gate_up_fp16 = gate_up.to(torch.float16)
+        with (
+            patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=1),
+            patch(
+                f"{module}.torch_npu.npu_swiglu_mx_quant",
+                return_value=(quantized, raw_scale_3d),
+                create=True,
+            ) as fused_op,
+        ):
+            _, actual_scale_3d = activation(gate_up_fp16)
+        self.assertIs(fused_op.call_args.args[0], gate_up_fp16)
+        self.assertEqual(fused_op.call_args.kwargs["scale_alg"], 1)
+        self.assertIs(actual_scale_3d, raw_scale_3d)
+
+    def test_mlp_uses_hardware_profile_to_enable_mxfp8_swiglu(self) -> None:
+        module = MiniMaxM3MLP.__module__
+        scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
+        gate_up_proj = Mock(quant_method=SimpleNamespace(quant_method=scheme_cls()))
+        down_proj = Mock(quant_method=SimpleNamespace(quant_method=scheme_cls()))
+
+        config = PretrainedConfig(
+            hidden_size=512,
+            intermediate_size=1536,
+            hidden_act="swigluoai",
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+        )
+
+        for supports_mxfp8 in (True, False):
+            profile = Mock()
+            profile.supports_weight_format.return_value = supports_mxfp8
+            with (
+                self.subTest(supports_mxfp8=supports_mxfp8),
+                patch(f"{module}.get_current_hardware_profile", return_value=profile),
+                patch(f"{module}.MergedColumnParallelLinear", return_value=gate_up_proj),
+                patch(f"{module}.RowParallelLinear", return_value=down_proj),
+            ):
+                activation = MiniMaxM3MLP(config=config).act_fn
+                profile.supports_weight_format.assert_called_once_with(WeightFormat.MXFP8)
+                self.assertEqual(activation.use_mx_quant, supports_mxfp8)
 
     def test_moe_passes_swigluoai_config_during_construction(self) -> None:
         config = PretrainedConfig(

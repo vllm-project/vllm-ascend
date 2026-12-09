@@ -38,7 +38,7 @@ PCP support is experimental. The following table shows the basic backend support
 
 KDA PCP requires its head count to be divisible by `TP × PCP`. Qwen3.8-Flash-Next PCP requires `DCP=1`, with GDN key/value head counts divisible by `TP × PCP`.
 
-### Decode Context Parallel
+### Decode Context Parallel { #decode-context-parallel }
 
 DCP supports eager and graph execution, prefix caching, chunked prefill, speculative decoding, P/D disaggregation, and stacking with PCP on the model and hardware combinations documented by vLLM Ascend. The following table shows whether each feature can be combined with DCP across devices and attention backends:
 
@@ -60,7 +60,7 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 
 ## Usage { #usage }
 
-### Prefill Context Parallel
+### Prefill Context Parallel { #pcp-usage }
 
 Set `prefill_context_parallel_size` to the number of PCP ranks:
 
@@ -145,7 +145,7 @@ For either method, remove `--enforce-eager` and add the following option to use 
 - Adaptive verification is not supported with PCP speculative decoding.
 - Dynamic draft lengths are outside the currently validated scope.
 
-### Decode Context Parallel
+### Decode Context Parallel { #dcp-usage }
 
 #### Standalone DCP (PCP=1)
 
@@ -179,7 +179,7 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 
-#### KV-cache Transfer
+#### KV-cache Transfer { #kv-cache-transfer }
 
 These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.
 
