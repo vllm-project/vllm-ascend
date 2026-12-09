@@ -2,10 +2,11 @@ pr: 24937
 entries:
   - category: bugfix
     text: >-
-      Fixed quantized Ascend models (block-wise and native FP8, W4A4 FlatQuant,
-      and W8A8 MXFP8 MoE) dropping renamed or consumed checkpoint parameters or
-      moving native FP8 weight storage during online weight reloads, and fixed
-      BigTensorLoader snapshot restore losing parameter aliases, empty-parameter
-      isolation, or retired-parameter state across roundtrips. Existing v3
-      BigTensorLoader snapshots are automatically invalidated and regenerated as
-      v4 on the next startup; no configuration changes are required.
+      Fixed online weight reload issues on affected Ascend models using
+      block-wise or native FP8, W4A4 FlatQuant, or W8A8 MXFP8 MoE, including
+      stale weights during graph replay after native FP8 reloads.
+      Fixed BigTensorLoader snapshot restores that could lose weight aliases
+      or accept inconsistent alias metadata.
+      If BigTensorLoader `fast_restore` is enabled, the next startup rebuilds
+      existing v3 snapshots as v4 from the original checkpoint without
+      requiring configuration changes.
