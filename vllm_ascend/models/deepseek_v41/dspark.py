@@ -38,13 +38,14 @@ from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.device_op import DeviceOperator  # noqa: F401  # tests patch this binding
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
 )
 from vllm_ascend.models.deepseek_v4.dspark import _duplicate_context_wkv_weights
+from vllm_ascend.models.deepseek_v41.cache_config import get_v41_packed_cache_ops
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
     DecoderMHCState,
@@ -114,7 +115,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.packed_cache_ops = get_v41_packed_cache_ops(kwargs["vllm_config"])
         self.softmax_scale = self.scale
         self.shared_state = None
         prefix = kwargs["prefix"]
@@ -222,11 +223,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         quant_method = None if model_quant_config is None else model_quant_config.get("quant_method")
         if quant_method is None and vllm_config.quant_config is not None:
             quant_method = vllm_config.quant_config.get_name()
-        main_proj_quant_config = (
-            vllm_config.quant_config
-            if DeviceOperator.get_dsv41_packed_cache_ops() is not None and quant_method in ("fp8", "ascend")
-            else None
-        )
+        main_proj_quant_config = vllm_config.quant_config if quant_method in ("fp8", "ascend") else None
         self.main_proj = ColumnParallelLinear(
             config.hidden_size * len(self.target_layer_ids),
             config.hidden_size,

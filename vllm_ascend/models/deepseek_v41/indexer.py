@@ -17,8 +17,10 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    get_v41_packed_cache_ops,
     make_folded_index_cache_spec,
     make_index_cache_spec,
+    use_v41_packed_cache,
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
@@ -61,7 +63,11 @@ class DeepseekV41Indexer(nn.Module):
     ):
         super().__init__()
         self.owns_k = owns_k
-        self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.use_packed_cache = use_v41_packed_cache(vllm_config)
+        self.packed_cache_ops = get_v41_packed_cache_ops(vllm_config)
+        # Candidate selection is only implemented on A3. A5 BF16 non-packed
+        # KV cannot run candidate_mode, so it selects over the full cache.
+        self.supports_candidate_mode = self.use_packed_cache or not uses_a5_packed_cache()
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -116,6 +122,7 @@ class DeepseekV41Indexer(nn.Module):
                     block_size=vllm_config.cache_config.block_size,
                     head_size=self.width,
                     compress_ratio=compress_ratio,
+                    use_packed=self.use_packed_cache,
                 ),
             )
             self.k_cache_folded = (
@@ -124,7 +131,7 @@ class DeepseekV41Indexer(nn.Module):
                     f"{prefix}.k_cache_folded",
                     make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size),
                 )
-                if is_candidate_source and uses_a5_packed_cache()
+                if is_candidate_source and self.use_packed_cache
                 else None
             )
 
@@ -332,9 +339,15 @@ class DeepseekV41Indexer(nn.Module):
         # current stream, including during ACL graph capture/replay.
         op_metadata = source_metadata.qli_metadata
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
-        mode = 1 if is_candidate_source else 2 if uses_candidate_filter else 3
-        candidate_block_length = candidate_lengths if uses_candidate_filter else None
-        if uses_candidate_filter:
+        candidate_filter = uses_candidate_filter and self.supports_candidate_mode
+        if self.supports_candidate_mode:
+            mode = 1 if is_candidate_source else 2 if uses_candidate_filter else 3
+        else:
+            # A5 BF16 non-packed KV has no candidate_mode; fall back to a
+            # full-cache TopK instead of the two-level candidate path.
+            mode = 3
+        candidate_block_length = candidate_lengths if candidate_filter else None
+        if candidate_filter:
             if candidate_block_length is None:
                 raise ValueError("A3 QSLI consumer requires source candidate lengths")
             op_metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
@@ -358,14 +371,14 @@ class DeepseekV41Indexer(nn.Module):
             2,
             block_table=source_metadata.block_table,
             metadata=op_metadata,
-            candidate_topk_index=candidates if uses_candidate_filter else None,
+            candidate_topk_index=candidates if candidate_filter else None,
             candidate_block_length=candidate_block_length,
             candidate_mode=mode,
             candidate_topk_blocks=candidate_topk_blocks,
             candidate_block_size=candidate_block_size,
             **common,
         )
-        if is_candidate_source and candidate_lengths is not None:
+        if is_candidate_source and self.supports_candidate_mode and candidate_lengths is not None:
             candidate_lengths.copy_(candidate_len)
         selected = prepare_indexer_indices(
             selected.squeeze(1),
@@ -374,4 +387,4 @@ class DeepseekV41Indexer(nn.Module):
             indices_output=indices_output,
             lengths_output=topk_lengths,
         )
-        return selected, candidate_out if is_candidate_source else candidates
+        return selected, candidate_out if is_candidate_source and self.supports_candidate_mode else candidates

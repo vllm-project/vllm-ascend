@@ -19,6 +19,7 @@ from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
@@ -50,7 +51,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, get_v41_packed_cache_ops
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -777,7 +778,9 @@ class AscendDSAV41Impl:
                 softmax_scale=attn.softmax_scale,
             )
         has_compressed = self.role.compress_ratio in (1, 2)
-        ratio = self.role.compress_ratio if has_compressed else 0
+        # SparseFlashMla requires cmp_ratio >= 1 even when the layer has no
+        # compressed KV; cmp_mask_mode=0 keeps the compressed plane unused.
+        ratio = self.role.compress_ratio if has_compressed else 1
         num_reqs = metadata.swa.num_reqs
         query_start_loc = metadata.swa.query_start_loc[: num_reqs + 1]
         seq_lens = metadata.swa.seq_lens[:num_reqs]
@@ -944,7 +947,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
-        self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
+        self._device_backend = get_v41_packed_cache_ops(vllm_config)
         self._uses_a5_packed_cache = self._device_backend is not None
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(_config_value(text_config, "sliding_window", 0))
@@ -1058,7 +1061,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         was_enabled = self._device_metadata_enabled
         was_in_graph = self._device_metadata_in_graph
         if in_graph and not self._uses_a5_packed_cache:
-            raise ValueError("Captured V4.1 device metadata currently requires the A5 packed-cache backend")
+            logger.warning_once(
+                "V4.1 BF16 non-packed KV: in-graph device metadata is disabled; falling back to eager metadata."
+            )
+            in_graph = False
         self.enable_device_metadata()
         self._device_metadata_in_graph = in_graph
         try:
@@ -1739,7 +1745,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     ori_topk=req.ori_sparse_indices.shape[-1] if req.ori_sparse_indices is not None else 0,
                     ori_topk_length=req.ori_topk_length,
                     cmp_topk=index_topk if has_compressed else 0,
-                    cmp_ratio=operator_ratio,
+                    cmp_ratio=max(operator_ratio, 1),
                     ori_mask_mode=req.ori_mask_mode,
                     cmp_mask_mode=3 if has_compressed else 0,
                     ori_win_left=req.ori_win_left,
