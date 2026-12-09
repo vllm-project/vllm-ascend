@@ -476,3 +476,71 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+@pytest.mark.parametrize(
+    ("output_slices", "rank", "expect_fallback_slices"),
+    [
+        ((256, 4, 12), 16, [False, True, True]),
+        ((8, 8), 16, [True, True]),
+        ((8, 8), 8, [True, True]),
+        ((1,), 8, [True]),
+    ],
+)
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_apply_expand_falls_back_for_small_and_unaligned_slices(
+    output_slices: tuple[int, ...],
+    rank: int,
+    expect_fallback_slices: list[bool],
+    is_prefill: bool,
+) -> None:
+    wrapper = _make_wrapper(is_prefill=is_prefill, no_lora=False)
+    wrapper._uses_ascend_lora_ops = True
+    wrapper._token_lora_indices = torch.tensor([0, -1], dtype=torch.int64)
+    wrapper._seq_start_locs = torch.tensor([0, 1], dtype=torch.int64)
+    wrapper._seq_lengths = torch.tensor([1, 1], dtype=torch.int64)
+    wrapper._lora_indices_per_batch = torch.tensor([0, -1], dtype=torch.int64)
+    wrapper.batch_size = 2
+    wrapper.token_nums = 2
+
+    y = torch.zeros((2, sum(output_slices)), dtype=torch.bfloat16)
+    x = torch.randn((2, rank), dtype=torch.bfloat16)
+    offset = 0
+    for slice_size, expect_fb in zip(output_slices, expect_fallback_slices):
+        w_t_all = torch.randn((1, slice_size, rank), dtype=torch.bfloat16)
+        wrapper.bgmv_expand_slice.reset_mock()
+        wrapper.sgmv_expand_slice.reset_mock()
+        wrapper._apply_expand(y, x, w_t_all, offset, slice_size, add_inputs=True)
+        if expect_fb:
+            wrapper.bgmv_expand_slice.assert_not_called()
+            wrapper.sgmv_expand_slice.assert_not_called()
+            expected = (x[0:1].float() @ w_t_all[0].float().t()).to(torch.bfloat16)
+            torch.testing.assert_close(y[0:1, offset : offset + slice_size], expected, atol=1e-2, rtol=1e-2)
+            assert torch.equal(y[1:2, offset : offset + slice_size], torch.zeros((1, slice_size), dtype=torch.bfloat16))
+        else:
+            called = wrapper.sgmv_expand_slice if is_prefill else wrapper.bgmv_expand_slice
+            called.assert_called_once()
+        offset += slice_size
+
+
+def test_apply_expand_fallback_preserves_decode_graph_under_no_lora() -> None:
+    y = torch.zeros((2, 1), dtype=torch.bfloat16)
+    x = torch.randn((2, 8), dtype=torch.bfloat16)
+    w_t_all = torch.randn((1, 1, 8), dtype=torch.bfloat16)
+
+    with patch("vllm_ascend.lora.punica_npu.torch_lora_ops.bgmv_expand_slice") as mock_bgmv:
+        prefill = _make_wrapper(is_prefill=True, no_lora=True)
+        prefill._uses_ascend_lora_ops = True
+        prefill._apply_expand(y, x, w_t_all, 0, 1, add_inputs=True)
+        mock_bgmv.assert_not_called()
+
+        decode = _make_wrapper(is_prefill=False, no_lora=True)
+        decode._uses_ascend_lora_ops = True
+        decode._apply_expand(y, x, w_t_all, 0, 1, add_inputs=True)
+        mock_bgmv.assert_called_once()
+
+        y_stale = torch.full((2, 4), 3.0, dtype=torch.bfloat16)
+        prefill._apply_expand(y_stale, x, w_t_all, 1, 2, add_inputs=False)
+        assert torch.equal(y_stale[:, 1:3], torch.zeros((2, 2), dtype=torch.bfloat16))
+        assert torch.equal(y_stale[:, 0], torch.full((2,), 3.0, dtype=torch.bfloat16))
+        assert torch.equal(y_stale[:, 3], torch.full((2,), 3.0, dtype=torch.bfloat16))
