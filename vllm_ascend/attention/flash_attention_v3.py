@@ -66,6 +66,16 @@ class AscendFlashAttentionBackend(AttentionBackend):
         return tuple(components)
 
     @classmethod
+    def supports_unified_runtime_views(cls) -> bool:
+        return cls is AscendFlashAttentionBackend
+
+    @classmethod
+    def uses_hnd_runtime_views(cls, layout: Any = None) -> bool:
+        if layout is not None and hasattr(layout, "name"):
+            return layout.name in ("LBHNC", "HND", "BLHNC")
+        return _uses_hnd_kv_cache()
+
+    @classmethod
     def get_runtime_shapes(
         cls,
         spec: AttentionSpec,
@@ -74,8 +84,8 @@ class AscendFlashAttentionBackend(AttentionBackend):
         kernel_block_size: int | None = None,
     ) -> KVCacheRuntimeShapes:
         """Describe FA3 K/V components as [kernel_blocks, heads, tokens, bytes]."""
-        if _uses_hnd_kv_cache():
-            raise ValueError("Unified runtime views do not support HND layout for FA3.")
+        if cls is not AscendFlashAttentionBackend:
+            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
         tokens = kernel_block_size or spec.num_states
         blocks = num_blocks * (spec.num_states // tokens)
         elem_size = get_dtype_size(spec.dtype)

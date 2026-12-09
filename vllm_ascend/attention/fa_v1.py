@@ -145,6 +145,10 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
     @classmethod
+    def supports_unified_runtime_views(cls) -> bool:
+        return cls is AscendFlashAttentionBackend
+
+    @classmethod
     def get_runtime_shapes(
         cls,
         spec: AttentionSpec,
@@ -153,6 +157,8 @@ class AscendFlashAttentionBackend(AscendAttentionBackend):
         kernel_block_size: int | None = None,
     ) -> KVCacheRuntimeShapes:
         """Describe FlashAttn K/V components using AscendAttentionBackend's dense layout."""
+        if cls is not AscendFlashAttentionBackend:
+            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
         return AscendAttentionBackend.get_runtime_shapes(
             spec,
             num_blocks,

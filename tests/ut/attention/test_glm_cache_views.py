@@ -11,17 +11,24 @@ import torch
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheTensor,
+    MambaSpec,
     compute_layout_strides,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.flash_attention_v3 import (
+    AscendFlashAttentionBackend as AscendFA3Backend,
+)
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
+    SlidingWindowSpec,
     get_group_layer_layouts,
     get_group_layout,
 )
@@ -523,11 +530,18 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
         "kvpp",
         "blhnc_non_dense_main",
         "unmigrated_draft_backend",
+        "derived_attention_subclass",
+        "flashmla_main",
+        "enable_kv_nz_main",
+        "fa_quant_layer_main",
         "padded_overlay_draft",
     ],
 )
 def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
+
+    class _DerivedAttentionBackend(AscendAttentionBackend):
+        pass
 
     model_type = scenario if scenario in ("kimi_linear", "glm5_next_text") else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
@@ -546,7 +560,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         "main.0": main,
         "main.1": main,
     }
-    if scenario == "unmigrated_draft_backend":
+    if scenario in ("unmigrated_draft_backend", "derived_attention_subclass"):
         specs["draft.0"] = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
     elif scenario == "padded_overlay_draft":
         specs["draft.0"] = FullAttentionSpec(
@@ -562,7 +576,20 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
             get_attn_backend=lambda name=name, spec=spec: (
                 CacheOnlyAttentionBackend
                 if scenario == "unmigrated_draft_backend" and name == "draft.0"
-                else (AscendAttentionBackend if isinstance(spec, FullAttentionSpec) else AscendSFABackend)
+                else (
+                    _DerivedAttentionBackend
+                    if scenario == "derived_attention_subclass" and name == "draft.0"
+                    else (
+                        AscendMLABackend
+                        if scenario in ("flashmla_main", "enable_kv_nz_main", "fa_quant_layer_main")
+                        else (AscendAttentionBackend if isinstance(spec, FullAttentionSpec) else AscendSFABackend)
+                    )
+                )
+            ),
+            impl=SimpleNamespace(
+                use_flashmla=(scenario == "flashmla_main"),
+                enable_kv_nz=(scenario == "enable_kv_nz_main"),
+                fa_quant_layer=(scenario == "fa_quant_layer_main"),
             ),
             num_heads=1,
         )
@@ -755,18 +782,274 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
         assert torch.all(scale[:dst_block].view(torch.uint8) == 33)
 
 
-def test_ascend_attention_runtime_shapes_rejects_subclasses_and_hnd(monkeypatch):
+def test_ascend_attention_runtime_shapes_rejects_subclasses_and_supports_hnd(monkeypatch):
     import vllm.envs as envs_vllm
 
     class _DerivedAttentionBackend(AscendAttentionBackend):
         pass
 
+    class _DerivedFA3Backend(AscendFA3Backend):
+        pass
+
+    class _DerivedMLABackend(AscendMLABackend):
+        pass
+
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
-    with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
-        _DerivedAttentionBackend.get_runtime_shapes(spec, 3, None)
+    mla_spec = AscendMLAAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=12,
+        num_query_heads=16,
+        dtype=torch.float16,
+        kv_lora_rank=8,
+        qk_rope_head_dim=4,
+    )
+    for derived_cls, derived_spec in (
+        (_DerivedAttentionBackend, spec),
+        (_DerivedFA3Backend, spec),
+        (_DerivedMLABackend, mla_spec),
+    ):
+        assert not derived_cls.supports_unified_runtime_views()
+        with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
+            derived_cls.get_runtime_shapes(derived_spec, 3, None)
+
+    from vllm_ascend.attention import flash_attention_v3
+
     monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
-    with pytest.raises(ValueError, match="HND layout"):
-        AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
+    monkeypatch.setattr(flash_attention_v3, "get_current_vllm_config_or_none", lambda: None)
+    for backend in (AscendAttentionBackend, AscendFA3Backend):
+        assert backend.supports_unified_runtime_views()
+        assert backend.uses_hnd_runtime_views(KVCacheLayout.LBHNC)
+        assert backend.uses_hnd_runtime_views(None)
+        layer_size = 3 * spec.page_size_bytes
+        config = KVCacheConfig(
+            num_blocks=3,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=layer_size,
+                    layers=["attn.0"],
+                    offset=0,
+                    layer_stride=layer_size,
+                    block_stride=spec.page_size_bytes,
+                )
+            ],
+            kv_cache_groups=[_make_cache_group(["attn.0"], spec)],
+        )
+        backing = torch.zeros(layer_size, dtype=torch.int8)
+        groups = [AttentionGroup(backend=backend, layer_names=["attn.0"], kv_cache_spec=spec, kv_cache_group_id=0)]
+        hnd_k, hnd_v = attn_utils.create_kv_cache_runtime_views(
+            config, backing, groups, [4], {}, layout=KVCacheLayout.LBHNC
+        )["attn.0"]
+        assert hnd_k.shape == (3, 2, 4, 8)
+        assert hnd_v.shape == (3, 2, 4, 8)
+        assert hnd_k.is_contiguous() and hnd_v.is_contiguous()
+        assert hnd_v.data_ptr() == hnd_k.data_ptr() + hnd_k.nbytes
+
+    # AscendAttentionBackend keys off VLLM_KV_CACHE_LAYOUT (matching use_bnsd_kv_cache),
+    # while FA3 follows the resolved KVCacheLayout when provided.
+    assert not AscendFA3Backend.uses_hnd_runtime_views(KVCacheLayout.LBNHC)
+    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "NHD")
+    assert not AscendAttentionBackend.uses_hnd_runtime_views(KVCacheLayout.LBHNC)
+    for backend in (AscendAttentionBackend, AscendFA3Backend):
+        layer_size = 3 * spec.page_size_bytes
+        config = KVCacheConfig(
+            num_blocks=3,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=layer_size,
+                    layers=["attn.0"],
+                    offset=0,
+                    layer_stride=layer_size,
+                    block_stride=spec.page_size_bytes,
+                )
+            ],
+            kv_cache_groups=[_make_cache_group(["attn.0"], spec)],
+        )
+        backing = torch.zeros(layer_size, dtype=torch.int8)
+        groups = [AttentionGroup(backend=backend, layer_names=["attn.0"], kv_cache_spec=spec, kv_cache_group_id=0)]
+        nhd_k, nhd_v = attn_utils.create_kv_cache_runtime_views(
+            config, backing, groups, [4], {}, layout=KVCacheLayout.LBNHC
+        )["attn.0"]
+        assert nhd_k.shape == (3, 4, 2, 8)
+        assert nhd_v.shape == (3, 4, 2, 8)
+
+
+def test_allocate_kv_cache_main_honors_upstream_allocate_callback(monkeypatch):
+    layout = KVCacheLayout.LBNHC
+    runtime = _make_glm_runtime(model_type="generic_gqa", layout=layout)
+    runtime.model_config.use_mla = False
+    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
+    layer_size = 3 * spec.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * layer_size,
+                layers=["attn.0", "attn.1"],
+                offset=0,
+                layer_stride=layer_size,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[_make_cache_group(["attn.0", "attn.1"], spec)],
+    )
+    layers = {
+        name: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend, num_heads=2)
+        for name in ("attn.0", "attn.1")
+    }
+    runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
+    custom_buf = torch.zeros(2 * layer_size, dtype=torch.int8)
+    custom_alloc = MagicMock(return_value=custom_buf)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", MagicMock(side_effect=AssertionError("legacy unexpected")))
+
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [4], allocate=custom_alloc)
+    custom_alloc.assert_called_once_with(2 * layer_size)
+    assert {part.untyped_storage().data_ptr() for pair in caches.values() for part in pair} == {
+        custom_buf.untyped_storage().data_ptr()
+    }
+
+    kvpp_runtime = _make_glm_runtime(model_type="generic_gqa", layout=layout, enable_kvpp=True)
+    kvpp_runtime.model_config.use_mla = False
+    kvpp_runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: kvpp_runtime)
+    with pytest.raises(NotImplementedError, match="single-backing"):
+        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [4], allocate=custom_alloc)
+
+
+def test_unified_runtime_views_support_mla_split_and_mamba_states():
+    mla_spec = AscendMLAAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=12,
+        num_query_heads=16,
+        dtype=torch.float16,
+        kv_lora_rank=8,
+        qk_rope_head_dim=4,
+    )
+    mamba_spec = MambaSpec(
+        shapes=((3, 4), (2, 4, 2)),
+        dtypes=(torch.float16, torch.float32),
+        block_size=4,
+        page_size_padded=128,
+    )
+    assert AscendMLABackend.supports_unified_runtime_views()
+    mla_layer_size = 3 * mla_spec.page_size_bytes
+    mamba_layer_size = 3 * mamba_spec.page_size_bytes
+    total_size = mla_layer_size + mamba_layer_size
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=total_size,
+                layers=["mla.0"],
+                offset=0,
+                layer_stride=mla_layer_size,
+                block_stride=mla_spec.page_size_bytes,
+            ),
+            KVCacheTensor(
+                size=total_size,
+                layers=["mamba.0"],
+                offset=mla_layer_size,
+                layer_stride=mamba_layer_size,
+                block_stride=mamba_spec.page_size_bytes,
+            ),
+        ],
+        kv_cache_groups=[
+            _make_cache_group(["mla.0"], mla_spec),
+            _make_cache_group(["mamba.0"], mamba_spec),
+        ],
+    )
+    backing = torch.zeros(total_size, dtype=torch.int8)
+    groups = [
+        AttentionGroup(backend=AscendMLABackend, layer_names=["mla.0"], kv_cache_spec=mla_spec, kv_cache_group_id=0),
+        AttentionGroup(backend=None, layer_names=["mamba.0"], kv_cache_spec=mamba_spec, kv_cache_group_id=1),
+    ]
+    # Even under LBHNC layout, MLA stays NHD [B, N, H, D] and Mamba keeps its state ranks.
+    caches = attn_utils.create_kv_cache_runtime_views(
+        config, backing, groups, [4, 4], {"mla.shared": "mla.0"}, layout=KVCacheLayout.LBHNC
+    )
+    nope, rope = caches["mla.0"]
+    assert caches["mla.shared"] is caches["mla.0"]
+    assert nope.shape == (3, 4, 1, 8) and rope.shape == (3, 4, 1, 4)
+    assert nope.is_contiguous() and rope.is_contiguous()
+    assert rope.data_ptr() == nope.data_ptr() + nope.nbytes
+
+    conv_state, ssm_state = caches["mamba.0"]
+    assert isinstance(caches["mamba.0"], list)
+    assert conv_state.shape == (3, 3, 4) and conv_state.dtype == torch.float16
+    assert ssm_state.shape == (3, 2, 4, 2) and ssm_state.dtype == torch.float32
+    assert conv_state.stride(0) * conv_state.element_size() == mamba_spec.page_size_bytes
+    assert ssm_state.stride(0) * ssm_state.element_size() == mamba_spec.page_size_bytes
+    assert ssm_state.data_ptr() == conv_state.data_ptr() + conv_state[0].nbytes
+
+    # Distinct components and blocks remain isolated inside the shared backing.
+    nope.fill_(1)
+    rope.fill_(2)
+    conv_state.fill_(3)
+    ssm_state.fill_(4)
+    assert torch.all(nope == 1) and torch.all(rope == 2)
+    assert torch.all(conv_state == 3) and torch.all(ssm_state == 4)
+
+
+def test_gemma4_shared_pool_routes_through_unified_allocator(monkeypatch):
+    layout = KVCacheLayout.LBNHC
+    runtime = _make_glm_runtime(model_type="gemma4_text", layout=layout)
+    runtime.model_config.use_mla = False
+    full = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    sliding = SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, sliding_window=8)
+    assert full.page_size_bytes == sliding.page_size_bytes
+    num_blocks = 4
+    layer_size = num_blocks * full.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * layer_size,
+                layers=["full.0", "full.1"],
+                offset=0,
+                layer_stride=layer_size,
+                block_stride=full.page_size_bytes,
+            ),
+            KVCacheTensor(
+                size=2 * layer_size,
+                layers=["sliding.0", "sliding.1"],
+                offset=0,
+                layer_stride=layer_size,
+                block_stride=sliding.page_size_bytes,
+            ),
+        ],
+        kv_cache_groups=[
+            _make_cache_group(["full.0", "full.1"], full),
+            _make_cache_group(["sliding.0", "sliding.1"], sliding),
+        ],
+    )
+    layers = {
+        name: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend, num_heads=1)
+        for name in ("full.0", "full.1", "sliding.0", "sliding.1")
+    }
+    runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
+    raw = torch.zeros(2 * layer_size, dtype=torch.int8)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda size, *_: raw)
+    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", MagicMock(side_effect=AssertionError("legacy unexpected")))
+    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", MagicMock(side_effect=AssertionError("legacy unexpected")))
+
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [2, 4])
+    assert {part.untyped_storage().data_ptr() for pair in caches.values() for part in pair} == {
+        raw.untyped_storage().data_ptr()
+    }
+    assert caches["full.0"][0].shape == (num_blocks, 2, 1, 8)
+    assert caches["sliding.0"][0].shape == (num_blocks, 4, 1, 4)
+    assert caches["full.0"][0].data_ptr() == caches["sliding.0"][0].data_ptr()
+    assert caches["full.1"][0].data_ptr() == caches["full.0"][0].data_ptr() + layer_size
+    caches["full.0"][0][0].fill_(7)
+    caches["sliding.0"][0][1].fill_(9)
+    assert torch.all(caches["full.0"][0][0] == 7)
+    assert torch.all(caches["sliding.0"][0][1] == 9)
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():

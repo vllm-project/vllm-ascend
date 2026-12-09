@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypeVar
 
@@ -634,6 +635,25 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
     NOTE: Please read the comment at the top of the file before trying to
     understand this class
     """
+
+    def prepare_group_metadata(
+        self,
+        *,
+        attn_group: Any,
+        common_attn_metadata: Any,
+        draft_layer_names: set[str] | None = None,
+        **_unused: Any,
+    ) -> list[tuple[list[str], Any]]:
+        if not draft_layer_names:
+            return [(attn_group.layer_names, common_attn_metadata)]
+        draft_names = [name for name in attn_group.layer_names if name in draft_layer_names]
+        if not draft_names:
+            return [(attn_group.layer_names, common_attn_metadata)]
+        target_names = [name for name in attn_group.layer_names if name not in draft_layer_names]
+        draft_common = copy(common_attn_metadata)
+        draft_common.copy_sfa_draft_index = 0
+        draft_common.copy_sfa_restore_tails = False
+        return ([(target_names, common_attn_metadata)] if target_names else []) + [(draft_names, draft_common)]
 
     def __init__(
         self,

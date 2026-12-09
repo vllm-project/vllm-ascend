@@ -10,9 +10,12 @@ no longer needs a monkey patch for these decisions.
 """
 
 from collections import defaultdict
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
+from typing import Any
 
+import torch
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
@@ -29,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -37,6 +41,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     legacy_group_view,
@@ -658,3 +663,126 @@ def _place_deepseek_v4_cache(vllm_config, groups, layouts, num_blocks: int) -> K
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+_DEEPSEEK_UNIFIED_MODEL_TYPES: tuple[str, ...] = ("deepseek_v4", "deepseek_v41", "deepseek_v41_text")
+_GLM_UNIFIED_MODEL_TYPE = "glm_moe_dsa"
+_PAIRED_SFA_MODEL_TYPE = "kimi_k31"
+_GEMMA4_SHARED_MODEL_TYPE = "gemma4_text"
+
+
+def _get_text_model_type(vllm_config: VllmConfig) -> str | None:
+    return getattr(getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None), "model_type", None)
+
+
+def uses_unconditional_unified_kv_cache(vllm_config: VllmConfig) -> bool:
+    """Models that always materialize their pool via unified_allocate_kv_cache."""
+    return _get_text_model_type(vllm_config) in _DEEPSEEK_UNIFIED_MODEL_TYPES
+
+
+def uses_gated_unified_kv_cache(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    *,
+    can_use_unified: Callable[[], bool],
+    sfa_enabled: Callable[[], bool],
+) -> bool:
+    """Models that use unified_allocate_kv_cache when backend invariants hold."""
+    model_type = _get_text_model_type(vllm_config)
+    if model_type == _GLM_UNIFIED_MODEL_TYPE:
+        return can_use_unified()
+    if model_type == _GEMMA4_SHARED_MODEL_TYPE:
+        if sfa_enabled():
+            return False
+        specs = (spec for group in kv_cache_config.kv_cache_groups for spec in get_group_layer_layouts(group).values())
+        return can_share_full_and_sliding_kv_cache(vllm_config, specs) and can_use_unified()
+    return False
+
+
+def requires_model_hybrid_backing(vllm_config: VllmConfig) -> bool:
+    """Whether a model requires a shared hybrid backing even without Mamba layers."""
+    hf_cfg = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+    return getattr(hf_cfg, "model_type", None) == _PAIRED_SFA_MODEL_TYPE
+
+
+def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable[KVCacheSpec]) -> bool:
+    """Keep Gemma 4's budget and the V2 runner on the same dense layout."""
+    if _get_text_model_type(vllm_config) != _GEMMA4_SHARED_MODEL_TYPE:
+        return False
+    if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
+        return False
+    specs = tuple(specs)
+    if {type(spec) for spec in specs} != {FullAttentionSpec, SlidingWindowSpec}:
+        return False
+    if vllm_config.kv_transfer_config is not None:
+        return False
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.decode_context_parallel_size != 1 or parallel_config.prefill_context_parallel_size != 1:
+        return False
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not (layout.is_layer_compact and layout.is_block_compact):
+        return False
+    return len({spec.page_size_bytes for spec in specs}) == 1 and all(
+        spec.dtype in (torch.float16, torch.bfloat16)
+        and spec.kv_quant_mode == KVQuantMode.NONE
+        and spec.head_size == spec.head_size_v
+        and spec.page_size_bytes == spec.real_page_size_bytes
+        and spec.tokens_per_state == 1
+        and spec.num_head_slots is None
+        and spec.state_content_bytes is None
+        for spec in specs
+    )
+
+
+def allocate_shared_attention_kv_cache(
+    kv_cache_config: KVCacheConfig,
+    allocate: Callable[[int], torch.Tensor],
+    *,
+    layer_kv_cache_spec: dict[str, KVCacheSpec] | None = None,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """Materialize overlay descriptors as contiguous K/V views of one pool."""
+    descriptors = kv_cache_config.kv_cache_tensors
+    specs = (
+        layer_kv_cache_spec
+        if layer_kv_cache_spec is not None
+        else {
+            name: spec
+            for group in kv_cache_config.kv_cache_groups
+            for name, spec in get_group_layer_layouts(group).items()
+        }
+    )
+    sizes = {descriptor.size for descriptor in descriptors}
+    if len(sizes) != 1 or kv_cache_config.num_blocks <= 0:
+        raise ValueError("Shared attention KV cache requires one nonempty backing allocation.")
+    backing_size = sizes.pop()
+    regions: dict[str, tuple[int, int]] = {}
+    for descriptor in descriptors:
+        for index, name in enumerate(descriptor.layers):
+            spec = specs[name]
+            layer_size = kv_cache_config.num_blocks * spec.page_size_bytes
+            start = descriptor.offset + index * descriptor.layer_stride
+            if descriptor.layer_stride != layer_size or descriptor.block_stride != spec.page_size_bytes:
+                raise ValueError(f"Invalid shared attention KV cache descriptor for {name}.")
+            regions[name] = (start, layer_size)
+    backing = allocate(backing_size)
+    return {
+        name: (backing[start : start + layer_size // 2], backing[start + layer_size // 2 : start + layer_size])
+        for name, (start, layer_size) in regions.items()
+    }
+
+
+def try_allocate_shared_attention_kv_cache(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    layer_kv_cache_spec: dict[str, KVCacheSpec],
+    allocate_fn: Callable[[int], torch.Tensor],
+    *,
+    sfa_enabled: bool = False,
+) -> dict[str, Any] | None:
+    if not sfa_enabled and can_share_full_and_sliding_kv_cache(vllm_config, layer_kv_cache_spec.values()):
+        return allocate_shared_attention_kv_cache(
+            kv_cache_config,
+            allocate_fn,
+            layer_kv_cache_spec=layer_kv_cache_spec,
+        )
+    return None

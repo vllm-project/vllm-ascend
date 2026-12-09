@@ -87,6 +87,16 @@ class AscendAttentionBackend(AttentionBackend):
         return tuple(components)
 
     @classmethod
+    def supports_unified_runtime_views(cls) -> bool:
+        return cls is AscendAttentionBackend
+
+    @classmethod
+    def uses_hnd_runtime_views(cls, layout: Any = None) -> bool:
+        # Must stay in lockstep with AscendAttentionBackendImpl.use_bnsd_kv_cache
+        # and get_kv_cache_shape(), which key off VLLM_KV_CACHE_LAYOUT.
+        return envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND")
+
+    @classmethod
     def get_runtime_shapes(
         cls,
         spec: AttentionSpec,
@@ -97,8 +107,6 @@ class AscendAttentionBackend(AttentionBackend):
         """Describe standard GQA/MHA K/V components as [kernel_blocks, heads, tokens, bytes]."""
         if cls is not AscendAttentionBackend:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
-            raise ValueError(f"Unified runtime views do not support HND layout ({envs_vllm.VLLM_KV_CACHE_LAYOUT}).")
         tokens = kernel_block_size or spec.num_states
         blocks = num_blocks * (spec.num_states // tokens)
         elem_size = get_dtype_size(spec.dtype)

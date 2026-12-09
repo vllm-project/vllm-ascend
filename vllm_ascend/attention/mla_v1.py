@@ -19,7 +19,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
     AttentionCGSupport,
@@ -56,6 +56,7 @@ from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
     enabling_mlapo,
@@ -124,6 +125,45 @@ def _quantize_flashmla_kv_rows(pages, num_tokens, scale):
 
 class AscendMLABackend(AttentionBackend):
     accept_output_buffer: bool = True
+    # Standard Ascend MLA kernels consume contiguous NoPE and RoPE component
+    # planes within each layer's byte slice.
+    uses_contiguous_cache_components: ClassVar[bool] = True
+
+    @staticmethod
+    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        return tuple(components)
+
+    @classmethod
+    def supports_unified_runtime_views(cls) -> bool:
+        return cls is AscendMLABackend
+
+    @classmethod
+    def get_runtime_shapes(
+        cls,
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapes:
+        """Describe split MLA NoPE/RoPE components as [kernel_blocks, heads, tokens, bytes]."""
+        if cls is not AscendMLABackend:
+            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
+        tokens = kernel_block_size or spec.num_states
+        blocks = num_blocks * (spec.num_states // tokens)
+        rope_dim = getattr(spec, "qk_rope_head_dim", None)
+        if rope_dim is None:
+            raise ValueError("MLA runtime views require qk_rope_head_dim on AscendMLAAttentionSpec.")
+        kv_lora_rank = getattr(spec, "kv_lora_rank", None)
+        nope_dim = kv_lora_rank if kv_lora_rank is not None else spec.head_size - rope_dim
+        if nope_dim < 0 or nope_dim + rope_dim != spec.head_size:
+            raise ValueError(
+                f"Invalid split MLA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={spec.head_size}."
+            )
+        elem_size = get_dtype_size(spec.dtype)
+        return (
+            (blocks, spec.num_kv_heads, tokens, nope_dim * elem_size),
+            (blocks, spec.num_kv_heads, tokens, rope_dim * elem_size),
+        )
 
     @staticmethod
     def get_name() -> str:

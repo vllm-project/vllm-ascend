@@ -862,7 +862,41 @@ class AscendDSAV41Impl:
         return output
 
 
+_V41_SMLA_OVERRIDE_KEYS = frozenset(
+    ("replay_start", "replay_max_seq_len", "replay_seq_lens", "ori_sparse_indices", "num_query_heads")
+)
+
+
+def prepare_dsa_v41_group_metadata(
+    *,
+    attn_group: Any,
+    common_attn_metadata: Any,
+    attn_metadata_extra_kwargs: dict[str, Any],
+    step_state: dict[str, Any],
+    group_shared_metadata: dict[str, Any],
+    group_prefill_override: bool,
+    num_actual_reqs: int,
+    skip_ring_state_update: bool,
+    full_graph_mode: bool,
+    for_cudagraph_capture: bool,
+    **_unused: Any,
+) -> list[tuple[list[str], Any]]:
+    attn_metadata_extra_kwargs.update(
+        num_actual_reqs=num_actual_reqs,
+        skip_ring_state_update=skip_ring_state_update,
+        common_v41_metadata=group_shared_metadata,
+        common_v41_batch_metadata=step_state.setdefault("v41_batch_metadata", {}),
+        v41_prefill_override=group_prefill_override,
+        v41_smla_override=bool(_V41_SMLA_OVERRIDE_KEYS & attn_metadata_extra_kwargs.keys()),
+        full_graph_mode=full_graph_mode or for_cudagraph_capture,
+    )
+    return [(attn_group.layer_names, common_attn_metadata)]
+
+
 class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]):
+    def prepare_group_metadata(self, **kwargs: Any) -> list[tuple[list[str], Any]]:
+        return prepare_dsa_v41_group_metadata(**kwargs)
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec) -> int | None:
         # Every proposed row is written to the C2 ring before rejection. Keep

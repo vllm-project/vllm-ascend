@@ -79,19 +79,29 @@ def test_qwen4_exp_registry_uses_ascend_wrappers() -> None:
 def test_qwen4_exp_is_wired_only_through_mrv2() -> None:
     model = _source("vllm_ascend/models/qwen4_exp/model.py")
     model_state = _source("vllm_ascend/models/qwen4_exp/model_state.py")
+    cache_config = _source("vllm_ascend/models/qwen4_exp/cache_config.py")
     v2_attn = _source("vllm_ascend/worker/v2/attn_utils.py")
-    model_isolation = _source("vllm_ascend/models/common/kv_cache_isolation.py")
     v2_speculator = _source("vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py")
 
     assert "get_model_state_cls" in model
     assert "AscendQwen4ExpModelState" in model
     assert "Qwen4ExpModelState" in model_state
     assert "AscendMambaHybridModelState" in model_state
-    assert "ModelAttnMetadataStepContext" in v2_attn
-    assert "build_qwen4_kv_cache_layout" in model_isolation
-    assert "QSAMetadataBuilder" in model_isolation
+    assert "build_qwen4_kv_cache_layout" in v2_attn
+    assert "prepare_qsa_group_metadata" in v2_attn
+    assert "QSAMetadataBuilder" in cache_config
     assert "AscendQSABackend" in v2_speculator
     assert 'self.attn_architecture = "QSA"' in v2_speculator
+
+
+def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
+    cache_config = _source("vllm_ascend/models/qwen4_exp/cache_config.py")
+    fn_start = cache_config.index("def prepare_qsa_group_metadata(")
+    fn_body = cache_config[fn_start:]
+
+    assert "isinstance(attn_metadata_builder, QSAMetadataBuilder)" in fn_body
+    assert "num_reqs > num_actual_reqs" in fn_body
+    assert "common_attn_metadata.query_start_loc_cpu[: num_actual_reqs + 1]" in fn_body
 
 
 def test_qsa_hot_paths_do_not_add_host_tensor_syncs() -> None:

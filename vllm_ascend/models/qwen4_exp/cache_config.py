@@ -5,10 +5,11 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 import regex as re
 import torch
+import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -865,3 +866,33 @@ def reshape_qwen4_kv_cache_layer(
     if owner.role != HIDDEN:
         raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
     return None
+
+
+QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
+
+
+def prepare_qsa_group_metadata(
+    attn_group: Any,
+    attn_metadata_builder: Any,
+    common_attn_metadata: Any,
+    *,
+    num_reqs: int,
+    num_actual_reqs: int,
+    num_actual_tokens: int,
+    num_input_tokens: int,
+    pcp_context: Any,
+    full_graph_mode: bool,
+    for_cudagraph_capture: bool,
+) -> list[tuple[list[str], Any]]:
+    """Trim FULL-graph dummy request boundaries and size QSA tiling rows."""
+    is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
+    qsa_updates: dict[str, Any] = {}
+    if is_qsa_indexer and num_reqs > num_actual_reqs:
+        qsa_updates["query_start_loc_cpu"] = common_attn_metadata.query_start_loc_cpu[: num_actual_reqs + 1]
+    if is_qsa_indexer or getattr(getattr(attn_group, "backend", None), "uses_qsa_page_major_kv_view", False):
+        if pcp_context is not None and (full_graph_mode or for_cudagraph_capture):
+            qsa_updates["graph_pad_size"] = num_input_tokens
+        elif full_graph_mode and num_input_tokens > num_actual_tokens:
+            qsa_updates["num_actual_tokens"] = num_input_tokens
+    layer_common = common_attn_metadata.replace(**qsa_updates) if qsa_updates else common_attn_metadata
+    return [(attn_group.layer_names, layer_common)]

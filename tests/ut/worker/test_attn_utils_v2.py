@@ -1889,9 +1889,7 @@ def test_tq_batched_slots_use_builder_config_without_global_context(monkeypatch,
     plan = dsa_attn_kv_plan.get_dsa_attn_kv_plan(config, compress_ratio=4)
     get_plan = MagicMock(return_value=plan)
     get_current = MagicMock(side_effect=AssertionError("No global config during metadata preparation"))
-    from vllm_ascend.models.common import kv_cache_isolation
-
-    monkeypatch.setattr(kv_cache_isolation, "get_dsa_attn_kv_plan", get_plan)
+    monkeypatch.setattr(attn_utils, "get_dsa_attn_kv_plan", get_plan)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", get_current)
     slots = torch.tensor([[0, 65, -1, 111], [1, 130, -2, 222]], dtype=dtype)
     metadata_args = dict(
@@ -2271,9 +2269,7 @@ class _CaptureStateBuilder(_PrefillStateBuilder):
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("full_graph", [False, True])
 def test_v41_capture_keeps_compressed_indexer_branches(monkeypatch, capture, full_graph):
-    from vllm_ascend.models.common import kv_cache_isolation
-
-    monkeypatch.setattr(kv_cache_isolation, "AscendDSAV41MetadataBuilder", _CaptureStateBuilder)
+    monkeypatch.setattr(attn_utils, "AscendDSAV41MetadataBuilder", _CaptureStateBuilder)
     builder = _CaptureStateBuilder()
     group = _metadata_test_group(["layer.0"], builder)
     attn_utils.build_attn_metadata(

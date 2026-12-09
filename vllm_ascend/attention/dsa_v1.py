@@ -49,6 +49,7 @@ from vllm_ascend.attention.utils import (
     split_decodes_and_prefills,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -64,6 +65,7 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
+from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
 from vllm_ascend.utils import (
     get_potential_max_tokens,
@@ -777,6 +779,43 @@ def build_vision_bidirectional_swa_indices(
     return slot_ids.unsqueeze(1), visible_lens.to(torch.int32)
 
 
+def format_dsa_turboquant_slot_mappings(
+    attn_groups: Any,
+    kv_cache_groups: Any,
+    slot_mappings: torch.Tensor,
+    num_input_tokens: int,
+    *,
+    get_plan_fn: Callable[..., Any] = get_dsa_attn_kv_plan,
+) -> torch.Tensor | None:
+    """Format per-group DSA slot mappings when TurboQuant groups are active."""
+    if not uses_turboquant_groups(kv_cache_groups):
+        return None
+    dsa_builder = next(
+        (
+            builder
+            for cache_group in attn_groups
+            for attn_group in cache_group
+            if isinstance(builder := attn_group.get_metadata_builder(0), AscendDSAMetadataBuilder)
+        ),
+        None,
+    )
+    if dsa_builder is None:
+        return None
+    block_sizes = getattr(dsa_builder, "tq_group_block_sizes", None)
+    if block_sizes is None or block_sizes.dtype != slot_mappings.dtype or block_sizes.device != slot_mappings.device:
+        block_sizes = torch.tensor(
+            [
+                (layout.first_spec if isinstance(layout, UniformTypeKVCacheSpecs) else layout).num_states
+                for layout in map(get_group_layout, kv_cache_groups)
+            ],
+            dtype=slot_mappings.dtype,
+            device=slot_mappings.device,
+        ).unsqueeze(1)
+        dsa_builder.tq_group_block_sizes = block_sizes
+    plan = get_plan_fn(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
+    return plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+
+
 class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     """
     NOTE: Please read the comment at the top of the file before trying to
@@ -784,6 +823,37 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     """
 
     _request_capacity_factor: ClassVar[int] = 1
+
+    def prepare_group_metadata(
+        self,
+        *,
+        group_idx: int,
+        attn_group: Any,
+        common_attn_metadata: Any,
+        attn_metadata_extra_kwargs: dict[str, Any],
+        step_state: dict[str, Any],
+        num_actual_reqs: int,
+        full_graph_mode: bool,
+        for_cudagraph_capture: bool,
+        formatted_slot_mappings: torch.Tensor | None = None,
+        **_unused: Any,
+    ) -> list[tuple[list[str], Any]]:
+        sas_meta = step_state.setdefault("dsa_sas_metadata", {})
+        attn_metadata_extra_kwargs.update(
+            num_actual_reqs=num_actual_reqs,
+            common_ratio_to_sas_metadata=sas_meta,
+            full_graph_mode=full_graph_mode or for_cudagraph_capture,
+        )
+        if formatted_slot_mappings is not None:
+            attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[group_idx]
+        return [(attn_group.layer_names, common_attn_metadata)]
+
+    def record_after_group_build(self, step_state: dict[str, Any]) -> None:
+        step_state["dsa_sas_metadata"] = getattr(
+            self,
+            "common_ratio_to_sas_metadata",
+            step_state.get("dsa_sas_metadata", {}),
+        )
 
     def _use_specialized_metadata(self) -> bool:
         # Deferred device tasks and vision models keep their existing metadata path.

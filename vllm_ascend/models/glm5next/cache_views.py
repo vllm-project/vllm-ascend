@@ -2,25 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pooled-cache physical views for GLM-Next."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
-
-
-def _row_major_strides(shape: tuple[int, ...]) -> list[int]:
-    strides = [1] * len(shape)
-    for dim_idx in range(len(shape) - 2, -1, -1):
-        strides[dim_idx] = strides[dim_idx + 1] * shape[dim_idx + 1]
-    return strides
+from vllm_ascend.worker.utils import row_major_strides
 
 
 def view_kpool_tail_cache(
@@ -74,7 +68,7 @@ def view_compressed_indexer_cache(
             kv_cache_spec.head_size,
         )
     )
-    strides = _row_major_strides(shape)
+    strides = list(row_major_strides(shape))
     typed_slot = raw_single.view(kv_cache_spec.dtype)
     if kv_cache_spec.scale_dim:
         # Each kernel block holds a contiguous K region followed by scales.
@@ -83,7 +77,7 @@ def view_compressed_indexer_cache(
         page_bytes = kv_cache_spec.page_size_bytes // num_blocks_per_kv_block
         key_bytes = strides[0] * get_dtype_size(kv_cache_spec.dtype)
         scale_shape = (*shape[:-1], kv_cache_spec.scale_dim)
-        scale_strides = _row_major_strides(scale_shape)
+        scale_strides = list(row_major_strides(scale_shape))
         scale_bytes = scale_strides[0] * get_dtype_size(kv_cache_spec.scale_dtype)
         if (
             kv_cache_spec.page_size_bytes % num_blocks_per_kv_block
@@ -109,62 +103,6 @@ def view_compressed_indexer_cache(
             f"packed={strides[0] * shape[0]} elements, slot={typed_slot.numel()}."
         )
     return (torch.as_strided(typed_slot, size=shape, stride=tuple(strides)),)
-
-
-def _view_nope_main_mla_cache(
-    kv_cache_spec: AscendMLAAttentionSpec,
-    raw_cache: torch.Tensor,
-    attn_backend: AttentionBackend,
-    kernel_block_size: int,
-) -> list[torch.Tensor]:
-    num_blocks = raw_cache.numel() // kv_cache_spec.page_size_bytes
-    num_blocks_per_kv_block = kv_cache_spec.num_states // kernel_block_size
-    shape = tuple(
-        attn_backend.get_kv_cache_shape(
-            num_blocks * num_blocks_per_kv_block,
-            kernel_block_size,
-            kv_cache_spec.num_kv_heads,
-            kv_cache_spec.head_size,
-        )
-    )
-    strides = _row_major_strides(shape)
-    typed_slot = raw_cache.view(kv_cache_spec.dtype)
-    k_cache = torch.as_strided(typed_slot, size=shape, stride=tuple(strides))
-    rope_cache = torch.as_strided(
-        typed_slot,
-        size=(*shape[:-1], 0),
-        stride=tuple(strides[:-1]) + (1,),
-    )
-    return [k_cache, rope_cache]
-
-
-def view_glm5_next_cache(
-    layer_name: str,
-    kv_cache_spec: KVCacheSpec,
-    raw_cache: torch.Tensor | tuple[torch.Tensor, ...],
-    *,
-    attn_backend: AttentionBackend,
-    kernel_block_size: int,
-    num_blocks: int,
-    get_kv_cache_dims: Callable[[str, AttentionSpec], tuple[int, int]],
-) -> list[torch.Tensor] | tuple[torch.Tensor, ...] | None:
-    """Build the pooled-cache views for one GLM-Next layer.
-
-    Returns the view container the runner registers for the layer, or None
-    when the spec is not owned by the GLM-Next pooled layout, so the caller
-    falls through to its generic reshape paths.
-    """
-    if isinstance(kv_cache_spec, AscendIndexerKPoolTailSpec):
-        return view_kpool_tail_cache(layer_name, kv_cache_spec, raw_cache, num_blocks)
-    if isinstance(kv_cache_spec, AscendMLAAttentionSpec) and getattr(
-        kv_cache_spec, "indexes_kv_by_block_stride", False
-    ):
-        if get_kv_cache_compression_ratio(kv_cache_spec) > 1:
-            return view_compressed_indexer_cache(layer_name, kv_cache_spec, raw_cache, attn_backend, kernel_block_size)
-        _k_dim, v_dim = get_kv_cache_dims(layer_name, kv_cache_spec)
-        if v_dim == 0:
-            return _view_nope_main_mla_cache(kv_cache_spec, raw_cache, attn_backend, kernel_block_size)
-    return None
 
 
 def allocate_glm5next_kpool_tail_tensor(
@@ -207,28 +145,3 @@ def reshape_glm5next_kv_cache_layer(
             kernel_block_size * get_kv_cache_compression_ratio(kv_cache_spec),
         )
     return None
-
-
-def can_use_glm_unified_kv_cache(
-    kv_cache_config,
-    runtime_cache_groups: Iterable[tuple],
-    *,
-    uses_specialized_allocator: Callable[[], bool],
-    c8_mxfp_enabled: Callable[[], bool],
-    fa_quant_enabled: Callable[[], bool],
-) -> bool:
-    """Gate GLM's unified-pool path while legacy specialized modes remain active."""
-    if uses_specialized_allocator() or c8_mxfp_enabled() or fa_quant_enabled():
-        return False
-    strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
-    return all(
-        hasattr(g.backend, "get_runtime_shapes")
-        and (
-            not getattr(g.backend, "uses_contiguous_cache_components", False)
-            or (
-                getattr(g.kv_cache_spec, "page_size_padded", None) is None
-                and all(strides.get(name) == g.kv_cache_spec.page_size_bytes for name in g.layer_names)
-            )
-        )
-        for g, _ in runtime_cache_groups
-    )
