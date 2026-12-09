@@ -14,6 +14,8 @@ from vllm.lora.utils import from_layer
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_deepseek_v4_compressor_from_projected import (
     projected_reference,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.deepseek_v4.compressor import (
@@ -23,6 +25,11 @@ from vllm_ascend.models.deepseek_v4.compressor import (
     Compressor,
 )
 from vllm_ascend.utils import enable_custom_op
+
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
 
 HIDDEN_SIZE = 1024
 LORA_RANK = 8

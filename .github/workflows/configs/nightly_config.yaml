@@ -329,7 +329,7 @@ a5:
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: singlecard-ops-a5
         os: linux-aarch64-a5-fed-8
-        tests: '@.github/workflows/configs/singlecard_ops_a5.txt'
+        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
       - name: Qwen3.8-Flash-Next-w4a8-mxfp-A5
         os: linux-aarch64-a5-8
         config_file_path: Qwen3.8-Flash-Next-w4a8-mxfp-A5.yaml

@@ -5,12 +5,19 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.compressor.dsv4_compressor import (
     OWNER_REQUEST_CHUNK,
     build_projected_compressor_owners,
     compressor_from_projected,
 )
 from vllm_ascend.utils import enable_custom_op
+
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
 
 
 def projected_reference(kv, scores, state, ape, norm, sin, cos, table, cumulative, starts, ratio, dtype):
