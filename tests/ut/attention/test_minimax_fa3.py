@@ -142,7 +142,7 @@ def selection(monkeypatch, profiles):
         "_MINIMAX_M3_ARCHITECTURES": frozenset(
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),
-        "_uses_qwen_fa3": lambda _: False,
+        "QWEN_FA3_TARGETS": frozenset(),
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
@@ -155,6 +155,7 @@ def selection(monkeypatch, profiles):
             "_validate_fa3_global_constraints",
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
+            "_uses_qwen_fa3",
             "_is_supported_flash_attn_draft",
         },
         namespace,
@@ -934,4 +935,23 @@ def test_glm_dflash_missing_loader_tag_falls_back(selection):
     r.config.speculative_config.target_model_config = NS(hf_config=NS(architectures=["GlmMoeDsaForCausalLM"]))
     r.config.speculative_config.draft_model_config = NS(hf_config=NS(architectures=["DFlash2DraftModel"]))
     del backends.model_tag
+    assert "flash_attention_v3" not in r.select()
+
+
+@pytest.mark.parametrize(
+    "method,arch,head", [("dflash", "DFlashDraftModel", "dflash_head"), ("dspark", "Qwen3DSparkModel", "dspark_head")]
+)
+def test_qwen3_pcp_target_and_replicated_draft_select_fa3(selection, method, arch, head):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3
+    target = NS(hf_config=NS(architectures=["Qwen3ForCausalLM"]))
+    r.config.model_config = r.config.speculative_config.target_model_config = target
+    r.config.speculative_config.method = method
+    r.config.speculative_config.draft_model_config.architectures = [arch]
+    for tag, pcp in [("backbone", 2), (head, 1)]:
+        sys.modules["vllm.compilation"].backends.model_tag = tag
+        r.config.parallel_config.prefill_context_parallel_size = pcp
+        r.selector.use_pcp = pcp > 1
+        assert "flash_attention_v3" in r.select()
+    sys.modules["vllm.compilation"].backends.model_tag = "other"
     assert "flash_attention_v3" not in r.select()

@@ -2348,14 +2348,22 @@ def _uses_minimax_fa3(config) -> bool:
 def _uses_qwen_fa3(config: VllmConfig) -> bool:
     from vllm.compilation import backends
 
+    spec = config.speculative_config
+    models = get_current_hardware_profile().flash_attn_npu_3_models
+    target = getattr(spec, "target_model_config", None)
+    target_archs = getattr(getattr(target, "hf_config", None), "architectures", None) or ()
+    if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in target_archs:
+        draft_archs = spec.draft_model_config.architectures or ()
+        tag = getattr(backends, "model_tag", None)
+        if spec.method == "dflash" and "DFlashDraftModel" in draft_archs:
+            return tag in ("backbone", "dflash_head")
+        if spec.method == "dspark" and "Qwen3DSparkModel" in draft_archs:
+            return tag in ("backbone", "dspark_head")
+
     architectures = config.model_config.hf_config.architectures or ()
-    if (
-        FlashAttentionNpu3Model.QWEN not in get_current_hardware_profile().flash_attn_npu_3_models
-        or QWEN_FA3_TARGETS.isdisjoint(architectures)
-    ):
+    if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
     # DFlash keeps the target model config while loading the draft.
-    spec = config.speculative_config
     return (
         backends.model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"
