@@ -44,6 +44,17 @@ class AscendEngram(nn.Module):
         rotation: torch.Tensor | None,
     ) -> torch.Tensor:
         kv = self.wkv(rows)
+        if rotation is not None:
+            if rotation.device != hidden_states.device or kv.device != hidden_states.device:
+                raise ValueError("Rotated Engram requires hidden states, projected KV, and rotation on the same device")
+            if hidden_states.ndim != 3 or hidden_states.shape[1:] != (self.hc_mult, self.dim):
+                raise ValueError("Rotated Engram hidden states must have shape [tokens, hc_mult, hidden_size]")
+            if kv.shape != (hidden_states.shape[0], (self.hc_mult + 1) * self.dim):
+                raise ValueError("Rotated Engram projected KV must have shape [tokens, (hc_mult + 1) * hidden_size]")
+            if rotation.ndim == 2:
+                block_size, columns = rotation.shape
+                if not block_size or block_size != columns or self.dim % block_size:
+                    raise ValueError("Engram rotation must be a non-empty square block whose width divides hidden_size")
         if hidden_states.device.type == "npu":
             profile = get_current_hardware_profile()
             if rotation is None and profile.supports(HardwareCapability.ENGRAM_UNROTATED_GATE):

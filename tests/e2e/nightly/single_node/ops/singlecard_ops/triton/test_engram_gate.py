@@ -36,6 +36,19 @@ def _inverse_rotate(hidden, rotation):
     return (hidden.float().unflatten(-1, (-1, 32)) @ rotation.T).flatten(-2)
 
 
+def _layer_with_projected_kv(q, k):
+    from vllm_ascend.models.deepseek_v41.engram.layer import AscendEngram
+
+    layer = object.__new__(AscendEngram)
+    torch.nn.Module.__init__(layer)
+    layer.wkv = torch.nn.Identity()
+    layer.hc_mult, layer.dim = q.shape
+    layer.eps = 1e-6
+    layer.q_weight = torch.nn.Parameter(q, requires_grad=False)
+    layer.k_weight = torch.nn.Parameter(k, requires_grad=False)
+    return layer
+
+
 def _reference(hidden, kv, q, k, mask, original):
     tokens, branches, dim = hidden.shape
     key, value = kv.split([branches * dim, dim], -1)
@@ -144,14 +157,7 @@ def test_engram_gate_dispatch_preserves_hardware_paths(
     else:
         rotation = None
         original = hidden.cpu().float()
-    layer = object.__new__(layer_module.AscendEngram)
-    torch.nn.Module.__init__(layer)
-    # Supply an already projected tensor so this test exercises gate dispatch
-    # and arithmetic without loading a checkpoint or allocating a GEMM weight.
-    layer.wkv = torch.nn.Identity()
-    layer.hc_mult, layer.dim, layer.eps = 4, 96, 1e-6
-    layer.q_weight = torch.nn.Parameter(q, requires_grad=False)
-    layer.k_weight = torch.nn.Parameter(k, requires_grad=False)
+    layer = _layer_with_projected_kv(q, k)
     profile = get_hardware_profile(getattr(AscendDeviceType, hardware))
     monkeypatch.setattr(layer_module, "get_current_hardware_profile", lambda: profile)
     calls = []
@@ -167,6 +173,43 @@ def test_engram_gate_dispatch_preserves_hardware_paths(
     expected = _reference(*(x.cpu() for x in (hidden, kv, q, k, mask, original)))
     assert calls == [expected_call]
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(INTERPRET, reason="Dispatch coverage requires real NPU tensors")
+@pytest.mark.parametrize(
+    "input_name,shape,device,error",
+    [
+        pytest.param("rotation", (32, 31), "npu", "non-empty square", id="rotation-rectangular"),
+        pytest.param("rotation", (0, 0), "npu", "non-empty square", id="rotation-empty"),
+        pytest.param("rotation", (31, 31), "npu", "divides hidden_size", id="rotation-not-divisible"),
+        pytest.param("rotation", (32, 32), "cpu", "same device", id="rotation-on-cpu"),
+        pytest.param("hidden", (2, 384), "npu", "hidden states", id="hidden-rank"),
+        pytest.param("hidden", (2, 3, 96), "npu", "hidden states", id="hidden-branches"),
+        pytest.param("kv", (2, 1, 480), "npu", "projected KV", id="kv-rank"),
+        pytest.param("kv", (1, 480), "npu", "projected KV", id="kv-tokens"),
+        pytest.param("kv", (2, 479), "npu", "projected KV", id="kv-width"),
+        pytest.param("kv", (2, 480), "cpu", "same device", id="kv-on-cpu"),
+    ],
+)
+@torch.inference_mode()
+def test_rotated_engram_rejects_invalid_inputs_before_dispatch(monkeypatch, input_name, shape, device, error):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models.deepseek_v41.engram import layer as layer_module
+
+    hidden, kv, q, k, mask, rotation = _inputs(2, 96, torch.bfloat16, False, "npu")
+    inputs = {"hidden": hidden, "kv": kv, "rotation": rotation}
+    inputs[input_name] = inputs[input_name].new_empty(shape, device=device)
+    layer = _layer_with_projected_kv(q, k)
+    profile = get_hardware_profile(AscendDeviceType.A2)
+    monkeypatch.setattr(layer_module, "get_current_hardware_profile", lambda: profile)
+
+    def unexpected_fused_call(*args):
+        pytest.fail("invalid tensors reached the fused rotated Engram gate")
+
+    monkeypatch.setattr(layer_module, "fused_engram_gate_a3", unexpected_fused_call)
+    with pytest.raises(ValueError, match=error):
+        layer(inputs["hidden"], inputs["kv"], mask, inputs["rotation"])
 
 
 @pytest.mark.skipif(INTERPRET, reason="Device timing requires NPU execution")
