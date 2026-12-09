@@ -26,6 +26,7 @@ from tests.e2e.common.multi_node.external_dp.external_dp_config import (
 from tests.e2e.common.multi_node.external_dp.utils import (
     format_server_cmd,
     is_http_ready,
+    read_log_tail,
     start_logged_process,
     terminate_process_tree,
     wait_http_ready,
@@ -38,6 +39,10 @@ logger = logging.getLogger(__name__)
 
 SERVER_READY_TIMEOUT_SECONDS = 3600
 KV_POOL_READY_TIMEOUT_SECONDS = 300
+# Opt-in startup diagnostics: merged tails of the per-rank log files.
+RANK_LOG_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_TAIL_LINES", "8"))
+RANK_LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_ERROR_TAIL_LINES", "200"))
+PROGRESS_LOG_INTERVAL_SECONDS = int(os.environ.get("KV_POOL_PD_PROGRESS_LOG_INTERVAL_S", "30"))
 MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO = 0.9
 MOONCAKE_EVICTION_RATIO = 0.1
 MOONCAKE_DEFAULT_KV_LEASE_TTL = 11000
@@ -71,10 +76,12 @@ class ExternalDPKVPoolManager:
         config: ExternalDPConfig,
         current_node_index: int,
         log_root: Path,
+        kill_process_group: bool = False,
     ):
         self.config = config
         self.current_node_index = current_node_index
         self.log_root = log_root
+        self.kill_process_group = kill_process_group
         self.process: subprocess.Popen | None = None
         self.server_envs: dict[str, str] = {}
 
@@ -142,7 +149,7 @@ class ExternalDPKVPoolManager:
         if self.process is None:
             return
         logger.info("Stopping %s KV pool service pid=%d", self.pool_type, self.process.pid)
-        terminate_process_tree(self.process.pid)
+        terminate_process_tree(self.process.pid, kill_group=self.kill_process_group)
         self.process = None
 
     def __enter__(self):
@@ -307,11 +314,13 @@ def create_kv_pool_manager(
     config: ExternalDPConfig,
     current_node_index: int,
     log_root: Path,
+    kill_process_group: bool = False,
 ) -> ExternalDPKVPoolManager | NullKVPoolManager:
     kwargs = {
         "config": config,
         "current_node_index": current_node_index,
         "log_root": log_root,
+        "kill_process_group": kill_process_group,
     }
     if config.kv_pool is None:
         return NullKVPoolManager()
@@ -470,12 +479,16 @@ class ExternalDPServerManager:
         current_node_index: int,
         log_root: Path,
         extra_envs: dict[str, str] | None = None,
+        startup_diagnostics: bool = False,
+        kill_process_group: bool = False,
     ):
         self.config = config
         self.ranks = ranks
         self.current_node_index = current_node_index
         self.log_root = log_root
         self.extra_envs = dict(extra_envs or {})
+        self.startup_diagnostics = startup_diagnostics
+        self.kill_process_group = kill_process_group
         self.command_builder = ServerCommandBuilder(config)
         self.dist_envs = build_dist_envs(
             config.cluster_ips[current_node_index],
@@ -502,6 +515,7 @@ class ExternalDPServerManager:
                 local_ranks,
                 timeout=SERVER_READY_TIMEOUT_SECONDS,
                 rank_processes=self.rank_processes,
+                startup_diagnostics=self.startup_diagnostics,
             )
         except Exception:
             self.cleanup()
@@ -522,7 +536,7 @@ class ExternalDPServerManager:
                 rank.local_rank,
                 process.pid,
             )
-            terminate_process_tree(process.pid)
+            terminate_process_tree(process.pid, kill_group=self.kill_process_group)
         self.rank_processes.clear()
 
     def _rank_log_file(self, rank: RankInfo) -> Path:
@@ -539,11 +553,13 @@ class ExternalDPProxyLauncher:
         ranks: list[RankInfo],
         current_node_index: int,
         log_root: Path,
+        kill_process_group: bool = False,
     ):
         self.config = config
         self.ranks = ranks
         self.current_node_index = current_node_index
         self.log_root = log_root
+        self.kill_process_group = kill_process_group
         self.pid: int | None = None
 
     def start(self) -> None:
@@ -572,7 +588,7 @@ class ExternalDPProxyLauncher:
         if self.pid is None:
             return
         logger.info("Stopping external DP proxy pid=%d", self.pid)
-        terminate_process_tree(self.pid)
+        terminate_process_tree(self.pid, kill_group=self.kill_process_group)
         self.pid = None
 
 
@@ -646,54 +662,142 @@ def _format_rank_statuses(
     return "\n".join(parts)
 
 
-def _raise_if_rank_process_exited(rank_processes: list[RankProcess] | None) -> None:
+_RANK_LOG_TIME_RE = re.compile(r"\d{2}:\d{2}:\d{2}(?:[.,]\d+)?")
+
+
+def _collect_rank_tails(
+    entries: Iterable[tuple[RankInfo, Path]],
+    max_lines: int,
+) -> list[tuple[str, int, int, str]]:
+    """Read per-rank tails and order the lines by their timestamp."""
+    records: list[tuple[str, int, int, str]] = []
+    for order, (rank, log_file) in enumerate(entries):
+        try:
+            content = read_log_tail(log_file, max_lines)
+        except OSError as exc:
+            content = f"<cannot read {log_file}: {exc}>"
+        last_timestamp = ""
+        for line_number, line in enumerate(content.splitlines()):
+            match = _RANK_LOG_TIME_RE.search(line)
+            if match:
+                last_timestamp = match.group(0)
+            prefix = f"[node={rank.node_index} rank={rank.local_rank}]"
+            records.append((last_timestamp, order, line_number, f"{prefix} {line}"))
+    return sorted(records)
+
+
+def _log_rank_tails(
+    entries: Iterable[tuple[RankInfo, Path]],
+    max_lines: int,
+    header: str,
+) -> None:
+    """Print per-rank tails merged by timestamp so the job log keeps the interleaving.
+
+    Ranks still write to isolated files; the merge happens on the read side only.
+
+    TODO: drop the timestamp merge and print plain per-rank tails once this PR
+    is debugged; the per-rank layout is the end state.
+    """
+    records = _collect_rank_tails(entries, max_lines)
+    logger.info("\n".join([header, *(f"  {record[3]}" for record in records)]))
+
+
+def _raise_if_rank_process_exited(
+    rank_processes: list[RankProcess] | None,
+    *,
+    startup_diagnostics: bool = False,
+) -> None:
     if not rank_processes:
         return
 
     exited = []
+    exited_logs = []
     for process, rank, log_file in rank_processes:
         returncode = process.poll()
         if returncode is not None:
             exited.append(f"{rank_label(rank)} pid={process.pid} returncode={returncode} log={log_file}")
+            exited_logs.append((rank, log_file))
 
     if exited:
+        if startup_diagnostics:
+            _log_rank_tails(
+                exited_logs,
+                RANK_LOG_ERROR_TAIL_LINES,
+                "External DP rank exited before ready, rank log tails:",
+            )
         raise RuntimeError("External DP rank process exited before ready: " + "; ".join(exited))
+
+
+def _log_startup_progress(
+    rank_logs: list[tuple[RankInfo, Path]],
+    ranks: list[RankInfo],
+    rank_ready: dict[RankInfo, bool],
+    elapsed: int,
+) -> None:
+    """Print pending rank state plus a short merged tail of their logs."""
+    pending = [(rank, log_file) for rank, log_file in rank_logs if not rank_ready[rank]]
+    lines = [f"Startup progress: ready={sum(rank_ready.values())}/{len(ranks)} elapsed={elapsed}s"]
+    for rank, log_file in pending:
+        try:
+            stat = log_file.stat()
+            size, age = stat.st_size, int(time.time() - stat.st_mtime)
+        except OSError:
+            size, age = -1, -1
+        lines.append(f"  pending {rank_label(rank)} size={size}B last_write_age={age}s")
+    if pending:
+        records = _collect_rank_tails(pending, RANK_LOG_TAIL_LINES)
+        lines.extend(f"  {record[3]}" for record in records)
+    logger.info("\n".join(lines))
 
 
 def wait_ranks_ready(
     ranks: Iterable[RankInfo],
     timeout: int,
     rank_processes: list[RankProcess] | None = None,
+    *,
+    startup_diagnostics: bool = False,
 ) -> None:
     ranks = list(ranks)
-    rank_ready = {rank: False for rank in ranks}
+    rank_ready = {rank: rank.is_headless for rank in ranks}
     http_ranks = [rank for rank in ranks if not rank.is_headless]
-    for rank in ranks:
-        if rank.is_headless:
-            rank_ready[rank] = True
+    rank_logs = [(rank, log_file) for _process, rank, log_file in rank_processes or []]
 
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
+    # Default: keep the original per-rank status line every 30s. The opt-in
+    # diagnostics path additionally dumps merged log tails while ranks start.
     last_log_time = 0.0
+    last_progress = started
+    if startup_diagnostics and rank_logs:
+        logger.info(
+            "External DP rank logs are kept per rank under %s; progress tails every %ds",
+            rank_logs[0][1].parent,
+            PROGRESS_LOG_INTERVAL_SECONDS,
+        )
 
     while True:
-        _raise_if_rank_process_exited(rank_processes)
+        _raise_if_rank_process_exited(rank_processes, startup_diagnostics=startup_diagnostics)
 
         all_ready = True
         unhealthy_after_ready = []
-
         for rank in http_ranks:
-            is_ready = is_http_ready(rank_health_url(rank), timeout=1.0)
-            if is_ready:
+            if is_http_ready(rank_health_url(rank), timeout=1.0):
                 if not rank_ready[rank]:
                     logger.info("[READY] External DP rank %s", rank_label(rank))
                 rank_ready[rank] = True
-                continue
-
-            all_ready = False
-            if rank_ready[rank]:
-                unhealthy_after_ready.append(rank)
+            else:
+                all_ready = False
+                if rank_ready[rank]:
+                    unhealthy_after_ready.append(rank)
 
         if unhealthy_after_ready:
+            if startup_diagnostics:
+                unhealthy = set(unhealthy_after_ready)
+                _log_rank_tails(
+                    [(rank, log_file) for rank, log_file in rank_logs if rank in unhealthy],
+                    RANK_LOG_ERROR_TAIL_LINES,
+                    "External DP rank became unhealthy after ready, rank log tails:",
+                )
             failed = "; ".join(rank_label(rank) for rank in unhealthy_after_ready)
             raise RuntimeError(f"External DP rank became unhealthy after ready: {failed}")
 
@@ -701,7 +805,11 @@ def wait_ranks_ready(
             return
 
         now = time.monotonic()
-        if now - last_log_time >= 30:
+        if startup_diagnostics:
+            if now - last_progress >= PROGRESS_LOG_INTERVAL_SECONDS:
+                _log_startup_progress(rank_logs, ranks, rank_ready, int(now - started))
+                last_progress = now
+        elif now - last_log_time >= 30:
             logger.info(
                 "Polling external DP ranks: ready=%d/%d\n%s",
                 sum(rank_ready.values()),
@@ -712,6 +820,13 @@ def wait_ranks_ready(
 
         if now >= deadline:
             pending = [rank for rank in ranks if not rank_ready[rank]]
+            if startup_diagnostics:
+                pending_set = set(pending)
+                _log_rank_tails(
+                    [(rank, log_file) for rank, log_file in rank_logs if rank in pending_set],
+                    RANK_LOG_ERROR_TAIL_LINES,
+                    f"Timed out after {timeout}s waiting for external DP ranks, rank log tails:",
+                )
             pending_labels = "; ".join(rank_label(rank) for rank in pending)
             raise TimeoutError(f"Timed out waiting for external DP ranks ready: {pending_labels}")
 

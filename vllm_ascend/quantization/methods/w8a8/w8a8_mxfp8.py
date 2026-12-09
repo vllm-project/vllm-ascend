@@ -23,7 +23,9 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -133,10 +135,12 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor],
+        x: torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor] | QuantizedActivation,
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
+        qa = as_quantized_activation(x, self.input_quant_key())
+
         if isinstance(x, PreparedLinearInput):
             quantized_x = x.quantized
             assert x.scale is not None
@@ -147,6 +151,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             quantized_x, pertoken_scale = x
             original_shape = quantized_x.shape
             output_dtype = torch.bfloat16
+        elif qa is not None:
+            quantized_x = qa.data
+            pertoken_scale = qa.scale
+            original_shape = qa.orig_shape
+            output_dtype = qa.orig_dtype
         else:
             # reshape x for Qwen VL models
             original_shape = x.shape
@@ -226,6 +235,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             scale_dtype=torch_npu.float8_e8m0fnu,
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
         )[0]
+
+    def input_quant_key(self):
+        if self.quant_type is QuantType.W8A8MXFP:
+            return kMxfp8Dynamic
+        return None
 
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.

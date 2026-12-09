@@ -100,6 +100,8 @@ interfaces, and the service ports must not be blocked.
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select the tab for the target hardware. A2, A3, and 950DT products use
 separate images.
 
@@ -333,6 +335,11 @@ vLLM Ascend revision.
         cannot be evenly divided across 16 logical devices. It also reduces
         duplicate host-memory copies. The A3 container example uses `--ipc=host` so
         all four local DP ranks share the host IPC namespace.
+        On Model Runner V2, CPU-offloaded Engram tables require sharing when
+        the data parallel size or prefill context parallel size exceeds one.
+        Each Prefill and Decode service checks its own topology at startup.
+        Set `dp_shared_memory` to `true` or omit it to use the default.
+        An explicit `false` stops startup with a configuration error.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` captures the
         Decode path while Prefill remains outside the captured graph.
     - `--safetensors-load-strategy lazy` avoids eagerly materializing the whole
@@ -3456,6 +3463,10 @@ because the kernel can fall back to smaller pages under memory pressure.
 
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
+
+### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
 ## 11 Limitations
 

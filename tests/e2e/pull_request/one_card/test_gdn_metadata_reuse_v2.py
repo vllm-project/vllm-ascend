@@ -156,6 +156,7 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
             num_tokens_after_padding=graph_reqs * width,
             is_prefilling_np=np.zeros(count, dtype=bool),
             prefill_runs_as_decode_np=None,
+            mamba_prefill_checkpoints=None,
             idx_mapping=torch.arange(count, device="npu"),
             num_draft_tokens_per_req=np.full(count, width - 1, dtype=np.int32),
             num_scheduled_tokens=np.diff(query),

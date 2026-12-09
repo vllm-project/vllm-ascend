@@ -364,6 +364,10 @@ class TestAscendStoreCoordinator(unittest.TestCase):
                     retention_interval=interval,
                 )
                 coord.enable_partial_hash_hits = True
+                if interval == 512 and not vllm_version_is("0.34.0"):
+                    with self.assertRaisesRegex(ValueError, "must be 0 or None"):
+                        coord.store_mask(1024, num_prompt_tokens=769)
+                    continue
                 self.assertEqual(coord.store_mask(1024, num_prompt_tokens=769)[1], [False] * 4)
                 hashes = _hashes(4)
 
