@@ -25,6 +25,20 @@
   tests or install dependencies. Record any need for runtime verification
   in your stage output.
 
+## Format public comments
+
+Every field posted to GitHub (`focus_reply`, `summary`, `finding.body`,
+`finding.suggestion`, `update.evidence`, `response.body`) is read by humans on
+a PR, not as an audit log:
+
+- **Use GitHub Markdown.** Wrap every class, function, variable, config key,
+  flag, and file location (`path:line`) in backticks. Use short bullet lists
+  when covering multiple files, checks, or conditions instead of a prose wall.
+- **Lead with the conclusion.** Start replies and updates with the direct
+  answer or verdict, then use brief bullets for supporting details.
+- **Avoid internal jargon.** Never mention internal pipeline fields such as
+  `pr_head`, `pr_base`, `head_tree`, `round diff`, or `Counterevidence checked`.
+
 ## Deliver your output
 
 When assigned an output file, write valid JSON to that exact path. Append

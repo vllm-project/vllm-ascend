@@ -32,6 +32,8 @@ FINDING_MARKER = "<!-- ai-review-finding -->"
 STATE_DATA_MARKER = "\n<!-- ai-review-state\n"
 SEVERITIES = ("MUST-FIX", "SHOULD-FIX", "NIT")
 MAX_ROUNDS = 15
+REPLY_FOLD_CHARS = 300
+REPLY_FOLD_LINES = 4
 SUBAGENT_POLL_INTERVAL = 5
 SUBAGENT_REPORT_INTERVAL = 30
 DIFF_OPTIONS = ("--no-color", "--no-textconv", "--find-renames")
@@ -108,7 +110,11 @@ def command_feedback(repo, comment_id, level, title, detail, *, focus=None, summ
     focus_marker = "\n\n<!-- ai-review-focus -->\n"
     endpoint = f"{repo}/issues/comments/{comment_id}"
     original, _, receipt = gh(endpoint)["body"].partition(marker)
-    focus_block = receipt.partition(focus_marker)[2] if focus is None else f"**Review focus** · {focus}"
+    focus_block = (
+        receipt.partition(focus_marker)[2]
+        if focus is None
+        else f"<details>\n<summary>Review focus</summary>\n\n{focus}\n</details>"
+    )
     if summary is not None:
         sections = [f"---\n**AI Review · {title}** · {detail}"]
         if focus_block:
@@ -1418,10 +1424,10 @@ def disposition_label(old_status, old_severity, new_status, new_severity):
     if new_status == "resolved":
         return "Resolved"
     if old_status == "resolved":
-        return f"Reopened · {badge(new_severity)}"
+        return f"Reopened · {new_severity}"
     if new_severity != old_severity:
-        return f"Severity updated · {badge(old_severity)} → {badge(new_severity)}"
-    return f"Kept open · {badge(new_severity)}"
+        return f"Severity updated · {old_severity} → {new_severity}"
+    return f"Kept open · {new_severity}"
 
 
 def publish_round(repo, pull, state, summary_id, comment_url, result, manifest, interactions, output):
@@ -1513,7 +1519,12 @@ def publish_round(repo, pull, state, summary_id, comment_url, result, manifest, 
             if fid not in responses_by_id:
                 sections.append(updates_by_id[fid]["evidence"])
         sections.extend(responses_by_id.get(fid, ()))
-        body = " · ".join(header_parts) + "\n\n" + "\n\n".join(sections)
+        header = " · ".join(header_parts)
+        detail = "\n\n".join(sections)
+        if len(detail) > REPLY_FOLD_CHARS or detail.count("\n") >= REPLY_FOLD_LINES:
+            body = f"{header}\n\n<details>\n<summary>Details</summary>\n\n{detail}\n</details>"
+        else:
+            body = f"{header}\n\n{detail}"
         dump_json(out / f"{fid}-reply.json", reply_to_finding(repo, pr, f, body))
         if f["status"] == "resolved" and previous[fid][0] != "resolved":
             review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])

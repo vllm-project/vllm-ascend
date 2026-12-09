@@ -55,27 +55,21 @@ history. Python assigns IDs and posts comments.
 - **Maintainer notes.** Note missing runtime or E2E verification and any design
   tradeoffs worth maintainer attention in `summary`.
 
-## Format public comments cleanly
+## Public field length budgets
 
-Write for a human reading a GitHub PR, not an audit log. Keep all investigation
-traces and counterevidence lists in the reviewer notes.
+Follow the shared Markdown and tone rules in `common_rules.md`. Keep all
+investigation traces and counterevidence lists in the reviewer notes:
 
-- **Use GitHub Markdown.** Wrap every class, function, variable, config key,
-  flag, and file location (`path:line`) in backticks. Use short bullet lists
-  when citing multiple locations or steps instead of a single wall of prose.
-- **Avoid internal jargon.** Never mention internal pipeline fields such as
-  `pr_head`, `pr_base`, `head_tree`, `round diff`, or `Counterevidence checked`.
-- **Keep each field tight:**
-  - `summary`: 2–5 short Markdown bullets (outcome/verdict, key findings or
-    status updates, focus-note outcome if requested, and unverified runtime or
-    hardware gaps). Never write a long paragraph.
-  - `finding.body`: 2–4 short bullets or 2–3 concise sentences (~80–120 words
-    max) stating the trigger, concrete impact and key `path:line` pointers.
-  - `update.evidence`: 1–2 concise sentences explaining only what changed or why
-    the issue still holds (do not repeat the original finding). Python adds the
-    disposition header (`Kept open`, `Severity updated`, `Resolved`, `Reopened`).
-  - `response.body`: 2–4 concise sentences or short bullets answering the
-    developer's point directly without restating the full finding.
+- `summary`: 2–5 short Markdown bullets (outcome/verdict, key findings or
+  status updates, focus-note outcome if requested, and unverified runtime or
+  hardware gaps). Never write a long paragraph.
+- `finding.body`: 2–4 short bullets (~80–120 words max) stating the trigger,
+  concrete impact and key `path:line` pointers.
+- `update.evidence`: 1–2 concise sentences explaining only what changed or why
+  the issue still holds (do not repeat the original finding). Python adds the
+  disposition header (`Kept open`, `Severity updated`, `Resolved`, `Reopened`).
+- `response.body`: 1-sentence direct answer first, followed by 2–3 short
+  bullets only when concrete details or next steps are needed.
 
 ## Write `result.json`
 

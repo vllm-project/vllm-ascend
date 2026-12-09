@@ -329,7 +329,7 @@ def test_parse_allowlist_and_command_feedback(env_gh):
     planned = fake.issue_comments[comment["id"]]["body"]
     assert planned.startswith("/ai-review check memory\n\n<!-- ai-review-receipt -->")
     assert "[View run](https://r)" in planned
-    assert "**Review focus** · Checking `model.py`." in planned
+    assert "<summary>Review focus</summary>\n\nChecking `model.py`." in planned
 
     ai.command_feedback(
         "repos/org/repo",
@@ -343,7 +343,7 @@ def test_parse_allowlist_and_command_feedback(env_gh):
     done = fake.issue_comments[comment["id"]]["body"]
     assert "**AI Review · Round 2 completed (42s)** · Commit `222222222222`" in done
     assert "> [!TIP]" not in done
-    assert "**Review focus** · Checking `model.py`." in done
+    assert "<summary>Review focus</summary>\n\nChecking `model.py`." in done
     assert "<summary>Round 2 summary</summary>\n\n- **Fixed**: memory leak." in done
 
 
@@ -442,9 +442,9 @@ def test_review_passed_and_disposition_label(env_gh):
     assert not ai.review_passed(state)
 
     assert ai.disposition_label("open", "MUST-FIX", "resolved", "MUST-FIX") == "Resolved"
-    assert ai.disposition_label("resolved", "NIT", "open", "SHOULD-FIX").startswith("Reopened · ![SHOULD-FIX]")
-    assert "→ ![NIT]" in ai.disposition_label("open", "SHOULD-FIX", "open", "NIT")
-    assert ai.disposition_label("open", "MUST-FIX", "open", "MUST-FIX").startswith("Kept open · ![MUST-FIX]")
+    assert ai.disposition_label("resolved", "NIT", "open", "SHOULD-FIX") == "Reopened · SHOULD-FIX"
+    assert ai.disposition_label("open", "SHOULD-FIX", "open", "NIT") == "Severity updated · SHOULD-FIX → NIT"
+    assert ai.disposition_label("open", "MUST-FIX", "open", "MUST-FIX") == "Kept open · MUST-FIX"
 
 
 # --- 2. Authorize & lightweight actions ---
@@ -1196,25 +1196,30 @@ def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh):
             {"id": "F002", "pending_comments": []},
         ]
     }
+    long_evidence = "Downgraded after checking callers. " + ("Detail sentence. " * 20)
     result = {
         "summary": "- Resolved F001, downgraded F002.",
         "elapsed": 25,
         "findings": [],
         "updates": [
             {"id": "F001", "status": "resolved", "evidence": "Redundant update text"},
-            {"id": "F002", "status": "open", "severity": "NIT", "evidence": "Downgraded after checking callers."},
+            {"id": "F002", "status": "open", "severity": "NIT", "evidence": long_evidence},
         ],
         "responses": [{"finding_id": "F001", "comment_key": "review:9", "body": "Confirmed fixed!"}],
     }
     ai.publish_round("repos/org/repo", fake.pull, state, sid, "https://cmd", result, manifest, interactions, out)
 
+    # Short reply stays unfolded; update.evidence is omitted when responses answer the thread.
     f1_reply = next(c["body"] for c in fake.pull_comments.values() if c["in_reply_to_id"] == root1["id"])
     assert f1_reply.startswith(f"**R2** · `{HEAD_SHA[:12]}` · Resolved\n\n> Re: [`@author`](https://reply9)")
-    assert "Redundant update text" not in f1_reply  # omitted when response already answers the thread
+    assert "<details>" not in f1_reply
+    assert "Redundant update text" not in f1_reply
     assert fake.resolved_threads == ["T1"]
 
+    # Long reply dynamically folds into <details> with plain-text severity in header.
     f2_reply = next(c["body"] for c in fake.pull_comments.values() if c["in_reply_to_id"] == root2["id"])
-    assert f"**R2** · `{HEAD_SHA[:12]}` · Severity updated" in f2_reply
+    assert f2_reply.startswith(f"**R2** · `{HEAD_SHA[:12]}` · Severity updated · SHOULD-FIX → NIT\n\n<details>\n")
+    assert "<summary>Details</summary>" in f2_reply
     assert "Downgraded after checking callers." in f2_reply
 
 
@@ -1265,7 +1270,7 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
     assert fake.statuses == [(HEAD_SHA, "pending"), (HEAD_SHA, "success")]
     cmd_body = fake.issue_comments[cmd_comment["id"]]["body"]
     assert "**AI Review · Round 1 completed" in cmd_body
-    assert "**Review focus** · Checking a.py." in cmd_body
+    assert "<summary>Review focus</summary>\n\nChecking a.py." in cmd_body
     assert "<summary>Round 1 summary</summary>" in cmd_body
 
     # Budget limit rejects /ai-review

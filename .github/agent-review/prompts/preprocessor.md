@@ -13,10 +13,11 @@ to the reviewers and severity decisions to the reporter.
   the plan. You can reassign a previously reviewed module on the same commit
   or give a focused check its own group. Put the requested check in the group's
   `reason`. If the note supplies context, explain how it informed the plan.
-  Write a short `focus_reply` in the requester's language explaining
-  what you scheduled, or why you declined all or part of the request. It is
-  posted on the command as soon as planning finishes. If you decline the note
-  and there is no other work, an empty plan is appropriate.
+  Write a concise Markdown `focus_reply` (2–4 short bullets using backticks for
+  files and symbols, following `common_rules.md`) in the requester's language
+  explaining what you scheduled, or why you declined all or part of the request.
+  It is posted folded on the command as soon as planning finishes. If you decline
+  the note and there is no other work, an empty plan is appropriate.
 - **First review or unavailable history.** Cover every changed path in the current PR.
 - **Follow-up.** Start with the last published review. Use the round diff,
   rule changes, upstream revision and developer replies (each finding carries
