@@ -29,6 +29,29 @@ from ..registry import register_scheme
 _INT8_VALUES_PER_INT32 = 4
 
 
+def _packed_weight_shape_is_compatible(
+    layer: torch.nn.Module,
+    actual_shape: tuple[int, int],
+    source_shape: tuple[int, int],
+) -> bool:
+    """Check a packed checkpoint shard against the allocated linear weight."""
+    partition_shape = (
+        getattr(layer, "output_size_per_partition", None),
+        getattr(layer, "input_size_per_partition", None),
+    )
+    if all(type(dim) is int and dim > 0 for dim in partition_shape):
+        return actual_shape == partition_shape
+
+    actual_output, actual_input = actual_shape
+    source_output, source_input = source_shape
+    output_compatible = source_output % actual_output == 0 or actual_output % source_output == 0
+    input_compatible = source_input % actual_input == 0 or actual_input % source_input == 0
+
+    # Merged projections stack multiple source projections on one axis. Tensor
+    # parallel shards the other axis. A local linear has the exact source shape.
+    return (actual_input == source_input and output_compatible) or (actual_output == source_output and input_compatible)
+
+
 @register_scheme("W8A16", "linear")
 class AscendW8A16LinearMethod(AscendLinearScheme):
     """Linear method for Ascend W8A16.
@@ -111,12 +134,10 @@ class AscendW8A16LinearMethod(AscendLinearScheme):
             if hasattr(layer, "weight_shape"):
                 expected_shape = tuple(int(dim) for dim in layer.weight_shape.data.tolist())
                 actual_shape = (unpacked_weight.shape[0], unpacked_weight.shape[1])
-                output_size, input_size = expected_shape
-                is_column_parallel = input_size == actual_shape[1] and output_size % actual_shape[0] == 0
-                is_row_parallel = output_size == actual_shape[0] and input_size % actual_shape[1] == 0
-                if not (is_column_parallel or is_row_parallel):
+                if not _packed_weight_shape_is_compatible(layer, actual_shape, expected_shape):
                     raise ValueError(
-                        f"Packed W8A16 weight_shape {expected_shape} does not match weight_packed shape {actual_shape}."
+                        f"Packed W8A16 weight_shape {expected_shape} is incompatible with "
+                        f"weight_packed shape {actual_shape} for the local linear partition."
                     )
             layer.weight_packed.data = unpacked_weight.transpose(0, 1).contiguous()
             layer.weight_packed.data = maybe_trans_nz(layer.weight_packed.data)

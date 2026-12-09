@@ -5,7 +5,10 @@ from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
-from vllm_ascend.quantization.methods.wna16.w8a16 import AscendW8A16LinearMethod
+from vllm_ascend.quantization.methods.wna16.w8a16 import (
+    AscendW8A16LinearMethod,
+    _packed_weight_shape_is_compatible,
+)
 
 
 class TestAscendW8A16LinearMethod(TestBase):
@@ -109,3 +112,21 @@ class TestAscendW8A16LinearMethod(TestBase):
         self.assertTrue(torch.equal(layer.weight_packed.data, unpacked_weight.T))
         self.assertEqual(layer.weight_scale.data.shape, (128,))
         self.assertEqual(layer.weight_offset.data.shape, (128,))
+
+    def test_packed_weight_shape_accepts_stacked_and_tensor_parallel_partitions(self):
+        stacked_layer = torch.nn.Module()
+        self.assertTrue(_packed_weight_shape_is_compatible(stacked_layer, (256, 128), (128, 128)))
+
+        row_parallel_layer = torch.nn.Module()
+        row_parallel_layer.output_size_per_partition = 128
+        row_parallel_layer.input_size_per_partition = 64
+        self.assertTrue(_packed_weight_shape_is_compatible(row_parallel_layer, (128, 64), (128, 128)))
+
+        column_parallel_layer = torch.nn.Module()
+        column_parallel_layer.output_size_per_partition = 64
+        column_parallel_layer.input_size_per_partition = 128
+        self.assertTrue(_packed_weight_shape_is_compatible(column_parallel_layer, (64, 128), (128, 128)))
+
+    def test_packed_weight_shape_rejects_unrelated_partition(self):
+        layer = torch.nn.Module()
+        self.assertFalse(_packed_weight_shape_is_compatible(layer, (96, 128), (128, 128)))
