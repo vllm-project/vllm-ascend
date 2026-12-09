@@ -45,15 +45,15 @@ def test_fused_gdn_gating_310p_parity_precision():
     torch.testing.assert_close(
         triton_g.to(torch.float32).cpu(),
         ref_g.to(torch.float32).cpu(),
-        rtol=1e-2,
-        atol=1e-2,
+        rtol=2**-9,
+        atol=2**-9,
         equal_nan=True,
     )
     torch.testing.assert_close(
         triton_beta.to(torch.float32).cpu(),
         ref_beta.to(torch.float32).cpu(),
-        rtol=1e-2,
-        atol=1e-2,
+        rtol=2**-9,
+        atol=2**-9,
         equal_nan=True,
     )
 
@@ -88,8 +88,8 @@ def test_fused_gdn_gating_raw_beta():
     torch.testing.assert_close(
         opt_g.float().cpu(),
         ref_g.float().cpu(),
-        rtol=1e-2,
-        atol=1e-2,
+        rtol=2**-9,
+        atol=2**-9,
     )
     torch.testing.assert_close(
         opt_beta.cpu(),

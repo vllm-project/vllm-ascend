@@ -27,6 +27,7 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -1210,15 +1211,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
-            g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
-                self.A_log,
-                a_non_spec.contiguous(),
-                b_non_spec.contiguous(),
-                self.dt_bias,
-                # Official FLA accepts BTH gates even with BNSD Q/K/V.
-                # Chunk32 applies sigmoid internally.
-                output_raw_beta=use_chunk32,
-            )
+            if split_non_spec and not fuse_recurrent and not use_chunk32:
+                # Decode and prefill both consume the processed gates.
+                assert g_non_spec is not None and beta_non_spec is not None
+                g_non_spec = g_non_spec[:, num_decode_tokens:]
+                beta_non_spec = beta_non_spec[:, num_decode_tokens:]
+            else:
+                g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
+                    self.A_log,
+                    a_non_spec.contiguous(),
+                    b_non_spec.contiguous(),
+                    self.dt_bias,
+                    # Chunk32 applies sigmoid internally.
+                    output_raw_beta=use_chunk32,
+                )
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
@@ -1395,6 +1401,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         maybe_save_kv_layer_to_connector(self.prefix, [])
 
 
+@eager_break_during_capture
 def qwen_gdn_attention_core_norm_with_output(
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
@@ -1420,6 +1427,7 @@ def qwen_gdn_attention_core_norm_with_output_fake(
     return None
 
 
+@eager_break_during_capture
 def qwen_gdn_packed_attention_core_norm_scatter_with_output(
     mixed_qkvz: torch.Tensor,
     mixed_ba: torch.Tensor,
@@ -1465,6 +1473,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
     return None
 
 
+@eager_break_during_capture
 def qwen_gdn_packed_attention_core_norm_with_output(
     mixed_qkvz: torch.Tensor,
     mixed_ba: torch.Tensor,

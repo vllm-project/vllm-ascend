@@ -58,7 +58,13 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     layer.A_log.fill_(0.5)
     metadata = _make_mixed_metadata()
     total = 5 if batch_kind == "spec" else 3
-    prefill_tokens = torch.tensor([1, 2] if batch_kind == "mixed" else list(range(total)))
+    if batch_kind == "mixed" and backend == "fp16":
+        total = 4097
+        metadata.prefill_query_start_loc[-1] = total - 1
+        metadata.non_spec_query_start_loc[-1] = total
+        metadata.non_spec_prefill_metadata.causal_conv1d.query_start_loc[-1] = total
+        metadata.non_spec_decode_metadata.causal_conv1d.query_start_loc[-1] = total
+    prefill_tokens = torch.arange(1 if batch_kind == "mixed" else 0, total)
     decode_tokens = torch.tensor([0]) if batch_kind == "mixed" else None
     if batch_kind != "mixed":
         metadata.num_decodes = metadata.num_decode_tokens = 0
@@ -162,6 +168,11 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     unused = "chunk_gated_delta_rule" if use_fla else "DeviceOperator.fla_gdn_prefill"
     mocks[selected].assert_called_once()
     mocks[unused].assert_not_called()
+    if batch_kind == "mixed":
+        gating_calls = mocks["DeviceOperator.fused_gdn_gating"].call_args_list
+        assert [call.args[1].size(0) for call in gating_calls] == (
+            [total, len(prefill_tokens)] if backend == "a5" else [total]
+        )
     call = mocks[selected].call_args.kwargs
     if backend == "a5":
         torch.testing.assert_close(call["beta"], b[prefill_tokens].unsqueeze(0))

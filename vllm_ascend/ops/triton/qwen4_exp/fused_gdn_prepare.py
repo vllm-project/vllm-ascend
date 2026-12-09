@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import dataclass
+
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import GdnPrepareWarmupDescriptor
 
 _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
@@ -32,7 +38,7 @@ def fused_gdn_projection_prepare_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Materialize packed GDN projections and initialize the result buffer."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
     offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
@@ -51,7 +57,7 @@ def fused_gdn_projection_prepare_kernel(
     tl.store(a + row * BA_WIDTH + ba_offsets, a_data, mask=ba_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _fused_gdn_projection_prepare_rows_kernel(
     qkv,
     b,
@@ -59,7 +65,7 @@ def _fused_gdn_projection_prepare_rows_kernel(
     core,
     packed,
     ba,
-    TOKENS: tl.constexpr,
+    tokens,
     PACK_STRIDE: tl.constexpr,
     BA_STRIDE: tl.constexpr,
     QKV_WIDTH: tl.constexpr,
@@ -68,9 +74,9 @@ def _fused_gdn_projection_prepare_rows_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     feature = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    valid_row = row[:, None] < TOKENS
+    valid_row = row[:, None] < tokens
     qkv_mask = valid_row & (feature[None, :] < QKV_WIDTH)
     values = tl.load(packed + row[:, None] * PACK_STRIDE + feature[None, :], qkv_mask, 0)
     tl.store(qkv + row[:, None] * QKV_WIDTH + feature[None, :], values, qkv_mask)
@@ -82,6 +88,71 @@ def _fused_gdn_projection_prepare_rows_kernel(
     a_values = tl.load(ba + row[:, None] * BA_STRIDE + V_HEADS + head[None, :], ba_mask, 0)
     tl.store(b + row[:, None] * V_HEADS + head[None, :], b_values, ba_mask)
     tl.store(a + row[:, None] * V_HEADS + head[None, :], a_values, ba_mask)
+
+
+class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.CompileKey"]):
+    kernel = fused_gdn_projection_prepare_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        width: int
+        heads: int
+        dim: int
+        dtype: torch.dtype
+        ba_dtype: torch.dtype
+        tokens: int
+
+    @staticmethod
+    def _uses_row_tile(tokens: int, width: int, heads: int, dim: int) -> bool:
+        return tokens >= 32 and (width, heads) in ((5120, 24), (10240, 48)) and dim == 128
+
+    def get_warmup_keys(self, descriptor: GdnPrepareWarmupDescriptor) -> list["PackedGdnPrepareKernel.CompileKey"]:
+        if min(descriptor.width, descriptor.heads, descriptor.dim, descriptor.max_tokens) <= 0:
+            return []
+        representatives = [1]
+        if self._uses_row_tile(descriptor.max_tokens, descriptor.width, descriptor.heads, descriptor.dim):
+            representatives.append(32)
+        return [
+            self.CompileKey(
+                descriptor.width, descriptor.heads, descriptor.dim, descriptor.dtype, descriptor.ba_dtype, t
+            )
+            for t in representatives
+        ]
+
+    def warmup_inputs(self, key: "PackedGdnPrepareKernel.CompileKey") -> dict[str, TritonWarmupTensor]:
+        return dict(
+            qkv=TritonWarmupTensor(key.dtype, shape=(key.tokens, key.width)),
+            b=TritonWarmupTensor(key.ba_dtype, shape=(key.tokens, key.heads)),
+            a=TritonWarmupTensor(key.ba_dtype, shape=(key.tokens, key.heads)),
+            core=TritonWarmupTensor(key.dtype, shape=(key.tokens, key.heads, key.dim)),
+            packed=TritonWarmupTensor(key.dtype, shape=(key.tokens, key.width + key.heads * key.dim)),
+            ba=TritonWarmupTensor(key.ba_dtype, shape=(key.tokens, 2 * key.heads)),
+        )
+
+    def __call__(self, qkv, b, a, core, packed, ba) -> None:
+        tokens, width = qkv.shape
+        _, heads, dim = core.shape
+        core_width = heads * dim
+        args: tuple[int, ...]
+        if self._uses_row_tile(tokens, width, heads, dim):
+            kernel = _fused_gdn_projection_prepare_rows_kernel
+            grid = (triton.cdiv(tokens, 8), triton.cdiv(width, 1024))
+            args = (tokens, packed.stride(0), ba.stride(0), width, heads, core_width, 8, 1024)
+        else:
+            kernel = self.kernel
+            grid = (tokens, triton.cdiv(max(width, core_width), 1024))
+            args = (packed.stride(0), ba.stride(0), width, heads, core_width, 1024)
+        if self._warming:
+            kernel.warmup(qkv, b, a, core, packed, ba, *args, grid=grid)
+        else:
+            kernel[grid](qkv, b, a, core, packed, ba, *args)
+
+
+_PACKED_GDN_PREPARE_KERNEL = PackedGdnPrepareKernel()
+
+
+def register_packed_gdn_prepare_warmup(descriptor: GdnPrepareWarmupDescriptor) -> None:
+    _PACKED_GDN_PREPARE_KERNEL.register_warmup(descriptor)
 
 
 def fused_gdn_prepare(
@@ -136,42 +207,7 @@ def fused_gdn_prepare(
         raise ValueError("core_attn_out must be contiguous and match the expected shape, dtype, and device")
 
     if num_tokens > 0:
-        if num_tokens >= 32 and (qkv_width, num_v_heads) in ((5120, 24), (10240, 48)) and head_v_dim == 128:
-            _fused_gdn_projection_prepare_rows_kernel[(triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))](
-                mixed_qkv,
-                b,
-                a,
-                core_attn_out,
-                mixed_qkvz,
-                mixed_ba,
-                num_tokens,
-                mixed_qkvz.stride(0),
-                mixed_ba.stride(0),
-                qkv_width,
-                num_v_heads,
-                num_v_heads * head_v_dim,
-                8,
-                1024,
-            )
-            z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
-            return mixed_qkv, z, b, a, core_attn_out
-        block_size = 1024
-        core_width = num_v_heads * head_v_dim
-        grid = (num_tokens, triton.cdiv(max(qkv_width, core_width), block_size))
-        fused_gdn_projection_prepare_kernel[grid](
-            mixed_qkv,
-            b,
-            a,
-            core_attn_out,
-            mixed_qkvz,
-            mixed_ba,
-            mixed_qkvz.stride(0),
-            mixed_ba.stride(0),
-            qkv_width,
-            num_v_heads,
-            core_width,
-            BLOCK_SIZE=block_size,
-        )
+        _PACKED_GDN_PREPARE_KERNEL(mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba)
 
     z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
     return mixed_qkv, z, b, a, core_attn_out
