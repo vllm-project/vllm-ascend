@@ -104,7 +104,6 @@ def main():
     # Lazy imports keep --help and input validation usable without an NPU stack.
     import torch
     import torch_npu  # noqa: F401
-
     from vllm_ascend.ops.triton.compressor.compressor_triton import pack_pcp_c2_rows
 
     torch.npu.set_device(args.device)
