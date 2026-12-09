@@ -14,10 +14,17 @@ from vllm.lora.layers import LoRAMapping
 from vllm.lora.utils import from_layer
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoA, AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.utils import enable_custom_op
+
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
+)
 
 NUM_GROUPS = 4
 GROUP_INPUT_SIZE = 128
