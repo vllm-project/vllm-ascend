@@ -1247,7 +1247,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 keys, values = batch.gather(key_cache, value_cache, topk=dcp_topk)
                 dcp_topk = None
                 for reqs, tokens, view in batch.views:
-                    qsa_gbsa_attention(
+                    args = (
                         query[tokens],
                         keys,
                         values,
@@ -1257,9 +1257,17 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                         logical_positions[tokens],
                         seq_lens[reqs],
                         output[tokens],
-                        query_start_loc=None if layer.indexer.skip_topk else view.query_start_loc,
-                        max_query_len=attn_metadata.max_query_len,
                     )
+                    plan = getattr(view, "qsa_request_plan", None)
+                    if plan is not None and not layer.indexer.skip_topk:
+                        logger.info_once("Using union GBSA for DCP prefill on gathered QSA views.")
+                        dispatch_qsa_attention(*args, plan)
+                    else:
+                        qsa_gbsa_attention(
+                            *args,
+                            query_start_loc=None if layer.indexer.skip_topk else view.query_start_loc,
+                            max_query_len=attn_metadata.max_query_len,
+                        )
             return output
         kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
 
@@ -1529,6 +1537,21 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         compressed_metadata.qsa_cu_seqlens_q = buffers["cu_seqlens_q"]
         compressed_metadata.qsa_score_weights = buffers["score_weights"]
 
+        if getattr(main_metadata, "qsa_dcp_batches", None) is not None:
+            # Gathered views have their own page tables and zero-based query offsets.
+            for batch in compressed_metadata.qsa_dcp_batches:
+                for reqs, tokens, view in batch.views:
+                    view.qsa_compressed_lengths = buffers["compressed_lengths"][reqs]
+                    view.qsa_residual_lengths = buffers["residual_lengths"][reqs]
+                    view.qsa_cu_seqlens_q = view.query_start_loc.clamp_max(view.num_actual_tokens)
+                    view.qsa_score_weights = buffers["score_weights"][tokens]
+            for reqs, view, plan in getattr(main_metadata, "qsa_dcp_prefill_views", ()):
+                view.qsa_request_plan = prepare_qsa_union_batches(
+                    plan, compressed_metadata.seq_lens[reqs], view.block_table, candidate_slots=_compact_qsa_width(layer) - 3
+                )
+            prepared_metadata_ids.add(id(main_metadata))
+            return
+
         request_plan = getattr(main_metadata, "qsa_request_plan", None)
         if request_plan is None:
             prepared_metadata_ids.add(id(main_metadata))
@@ -1593,6 +1616,17 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             metadata.qsa_dcp_batches = qsa_gather_batches(
                 common_attn_metadata, self.vllm_config, metadata, GBSA_PAGE_SIZE
             )
+            phases = common_attn_metadata.is_prefilling
+            if not for_capture and phases is not None and phases.device.type == "cpu":
+                offsets = common_attn_metadata.query_start_loc_cpu
+                metadata.qsa_dcp_prefill_views = []
+                for batch in metadata.qsa_dcp_batches:
+                    for reqs, tokens, view in batch.views:
+                        local_phases = phases[reqs]
+                        if any(local_phases.tolist()):
+                            starts = offsets[reqs.start : reqs.stop + 1] - tokens.start
+                            plan = build_qsa_request_plan(starts, view.num_actual_tokens, local_phases)
+                            metadata.qsa_dcp_prefill_views.append((reqs, view, plan))
             return metadata
         metadata.qsa_request_plan = None
         if pcp_context is None and (for_capture or full_graph_mode):
