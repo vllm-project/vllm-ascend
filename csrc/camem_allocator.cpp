@@ -196,7 +196,7 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
       unmap_and_release(device, address, allocation.get());
     } catch (const std::exception& error) {
       std::fprintf(stderr, "CaMem allocation rollback: %s\n", error.what());
-      if (allocation->mapped) {
+      if (allocation->mapped || allocation->physical != nullptr) {
         return;
       }
     }
@@ -271,7 +271,7 @@ __attribute__ ((visibility("default"))) void my_free(void* ptr, ssize_t size, in
   auto* allocation = reinterpret_cast<CaMemAllocation*>(recv_allocation);
   unmap_and_release(device, d_mem, allocation);
 
-  // free address and the handle
+  // Release the VA and its bookkeeping only after physical cleanup succeeds.
   aclError error_code = aclrtReleaseMemAddress(d_mem);
   if (error_code != 0) {
     throw std::runtime_error("aclrtReleaseMemAddress failed with acl error code: " +

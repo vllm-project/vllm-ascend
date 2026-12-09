@@ -36,6 +36,7 @@ enum { ACL_SUCCESS=0, ACL_MEM_HANDLE_TYPE_NONE=0,
 static int fake_allocated=0, fake_mapped=0, fake_reserved=0, fake_host_allocated=0;
 static int fake_fail_alloc=0, fake_fail_map=0, fake_fail_unmap=0, fake_fail_host=0;
 static int fake_fail_free=0, fake_map_calls=0, fake_unmap_calls=0, fake_free_calls=0;
+static int fake_release_address_calls=0;
 void fake_fail(int op) {
   if(op==1) fake_fail_alloc=1;
   if(op==2) fake_fail_map=1;
@@ -49,6 +50,7 @@ int fake_calls(int op) {
 int fake_balance(int kind) {
   return kind==1 ? fake_allocated : kind==2 ? fake_mapped : kind==3 ? fake_reserved : fake_host_allocated;
 }
+int fake_address_release_calls() { return fake_release_address_calls; }
 aclError aclrtGetCurrentContext(aclrtContext* p) { *p=(void*)1; return 0; }
 aclError aclrtCreateContext(aclrtContext* p, int d) { *p=(void*)1; return 0; }
 aclError aclrtSetCurrentContext(aclrtContext p) { return 0; }
@@ -59,6 +61,7 @@ aclError aclrtReserveMemAddress(void** p, size_t n, size_t, void*, int) {
   *p=malloc(n); ++fake_reserved; return 0;
 }
 aclError aclrtReleaseMemAddress(void* p) {
+  ++fake_release_address_calls;
   free(p); --fake_reserved; return 0;
 }
 aclError aclrtMallocPhysical(aclrtDrvMemHandle* p, size_t, aclrtPhysicalMemProp*, int) {
@@ -170,9 +173,11 @@ lib.checked_malloc.argtypes = lib.my_malloc.argtypes
 lib.checked_malloc.restype = lib.my_malloc.restype
 lib.my_free.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p]
 lib.my_free.restype = None
+lib.checked_free.argtypes = lib.my_free.argtypes
+lib.checked_free.restype = lib.my_free.restype
 allocations = {}
 def remember(handle):
-    if case == "malloc-callback":
+    if case in ("malloc-callback", "rollback-physical-free"):
         raise RuntimeError("allocation callback failed")
     allocations[handle[2]] = handle
 def lookup(ptr):
@@ -225,6 +230,25 @@ elif case == "unmap":
     module.python_unmap_and_release(*handle)
     lib.my_free(ptr, 100, 0, None)
     assert not allocations and [lib.fake_balance(i) for i in (1, 2, 3)] == [0, 0, 0]
+elif case == "rollback-physical-free":
+    lib.fake_fail(5)
+    assert lib.checked_malloc(100, 0, None) is None
+    assert not allocations
+    assert lib.fake_calls(3) == 1 and lib.fake_calls(5) == 1
+    assert [lib.fake_balance(i) for i in (1, 2, 3)] == [1, 0, 1]
+    assert lib.fake_address_release_calls() == 0
+elif case == "free-physical-error":
+    ptr = lib.checked_malloc(100, 0, None)
+    lib.fake_fail(5)
+    try:
+        lib.checked_free(ptr, 100, 0, None)
+    except RuntimeError as error:
+        assert "aclrtFreePhysical" in str(error)
+    else:
+        raise AssertionError("physical release failure was not propagated")
+    assert lib.fake_calls(3) == 1 and lib.fake_calls(5) == 1
+    assert [lib.fake_balance(i) for i in (1, 2, 3, 4)] == [1, 0, 1, 1]
+    assert lib.fake_address_release_calls() == 0
 elif case.startswith("malloc-"):
     if case == "malloc-callback":
         assert lib.checked_malloc(100, 0, None) is None
@@ -303,16 +327,22 @@ def test_failed_malloc_releases_resources_and_can_retry(native_extension, case):
     _run_native_child(native_extension, case)
 
 
+@pytest.mark.parametrize("case", ["rollback-physical-free", "free-physical-error"])
+def test_keeps_reserved_address_when_physical_free_fails(native_extension, case):
+    _run_native_child(native_extension, case)
+
+
 @pytest.mark.parametrize(
-    ("failure", "error", "still_mapped", "retry_sleep"),
+    ("failure", "error", "still_mapped", "retry_tags"),
     [
-        pytest.param(3, "aclrtUnmapMem", True, True, id="retry-unmap"),
-        pytest.param(5, "aclrtFreePhysical", False, True, id="retry-physical-free"),
-        pytest.param(5, "aclrtFreePhysical", False, False, id="delete-pending-allocation"),
+        pytest.param(3, "aclrtUnmapMem", True, ("default",), id="retry-unmap"),
+        pytest.param(5, "aclrtFreePhysical", False, ("default",), id="retry-physical-free"),
+        pytest.param(5, "aclrtFreePhysical", False, (), id="retry-preserves-backup-when-discarding"),
+        pytest.param(5, "aclrtFreePhysical", False, None, id="delete-pending-allocation"),
     ],
 )
 def test_sleep_recovers_from_native_release_failure(
-    native_extension, monkeypatch, failure, error, still_mapped, retry_sleep
+    native_extension, monkeypatch, failure, error, still_mapped, retry_tags
 ):
     torch = pytest.importorskip("torch")
     from vllm_ascend.device_allocator import camem
@@ -363,10 +393,10 @@ def test_sleep_recovers_from_native_release_failure(
     assert lib.fake_calls(2) == map_calls + 1
     assert copy.call_count == 1
 
-    if retry_sleep:
+    if retry_tags is not None:
         if still_mapped:
             ctypes.memset(ptr, 19, 1)
-        allocator.sleep()
+        allocator.sleep(offload_tags=retry_tags)
         assert data.is_asleep
         assert data.cpu_backup_tensor is backup
         assert make_backup.call_count == 1
@@ -383,6 +413,6 @@ def test_sleep_recovers_from_native_release_failure(
 
     unmap_before_free = lib.fake_calls(3)
     lib.checked_free(ptr, 100, 0, None)
-    assert lib.fake_calls(3) == unmap_before_free + int(retry_sleep)
+    assert lib.fake_calls(3) == unmap_before_free + int(retry_tags is not None)
     assert not allocator.pointer_to_data
     assert [lib.fake_balance(i) for i in (1, 2, 3, 4)] == [0, 0, 0, 0]

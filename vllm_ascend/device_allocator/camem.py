@@ -259,8 +259,8 @@ class CaMemAllocator(CuMemAllocator):
         torch.npu.empty_cache()
 
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
-        # After unmap succeeded but freeing the handle failed, preserve the
-        # existing backup and assume the device address is inaccessible.
+        # If only the physical release remains, the VA is no longer readable.
+        # Keep the original sleep policy and backup even if the retry requests a discard.
         if is_mapped(data.handle):
             if offload:
                 if data.cpu_backup_tensor is None:
