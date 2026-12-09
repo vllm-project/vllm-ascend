@@ -7,7 +7,7 @@ from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.logger import logger
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
-from vllm_ascend.utils import enable_sfa
+from vllm_ascend.utils import dcp_q_replicate_unsupported_reason
 
 
 def get_cp_max_num_reqs(vllm_config: Any) -> int:
@@ -17,7 +17,13 @@ def get_cp_max_num_reqs(vllm_config: Any) -> int:
 
 
 def use_dcp_q_replicate(vllm_config) -> bool:
-    """Resolve dense MLA Q replication before creating Q projections."""
+    """Whether dense MLA Q replication is active for this config.
+
+    The unsupported-model exclusions are enforced at config time by
+    ``NPUPlatform._disable_unsupported_dcp_q_replicate``; this predicate keeps
+    the same answer for callers that only hold a config (and is the documented
+    query used by tests).
+    """
     parallel = vllm_config.parallel_config
     requested = (
         envs.VLLM_DCP_Q_REPLICATE
@@ -26,12 +32,8 @@ def use_dcp_q_replicate(vllm_config) -> bool:
     )
     if not requested or parallel.decode_context_parallel_size <= 1 or parallel.prefill_context_parallel_size > 1:
         return False
-    if enable_sfa(vllm_config):
-        logger.warning_once("Ascend dcp_q_replicate is not supported for SFA; disabling Q replication.")
-        return False
-    # LoRA wrappers do not implement the replicated-Q projection layout.
-    if vllm_config.lora_config is not None:
-        logger.warning_once("Ascend dcp_q_replicate is not supported for LoRA adapters; disabling Q replication.")
+    if (reason := dcp_q_replicate_unsupported_reason(vllm_config)) is not None:
+        logger.warning_once("Ascend dcp_q_replicate is not supported for %s; disabling Q replication.", reason)
         return False
     return True
 
