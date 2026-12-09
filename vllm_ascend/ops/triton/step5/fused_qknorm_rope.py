@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """fused_qknorm_rope -- Ascend release build (self-contained).
 
+BF16 uses CANNBot-DSL on Ascend 950 when Toolkit DSL 0.8.2 or newer is available.
+
 Independent publishable operator: RMSNorm + NeoX RoPE fused into one SIMD
 Triton kernel for Ascend (A5 / Ascend 950, Triton-Ascend backend), with
 in-kernel V passthrough. No dependency on inference/kernel.py or
@@ -24,6 +26,8 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+
+from vllm_ascend.ops.cannbot_dsl.step5 import is_step5_dsl_available
 
 HEAD_DIM: int = 192
 EPS: float = 1e-5
@@ -180,6 +184,24 @@ def _fused_qknorm_rope_impl(
         raise ValueError(f"head_dim must be {HEAD_DIM}, got {head_dim}")
 
     tokens = qkv.shape[0]
+    if tokens and qkv.device.type == "npu" and qkv.dtype == torch.bfloat16 and is_step5_dsl_available():
+        from vllm_ascend.ops.cannbot_dsl.step5.fused_qknorm_rope import fused_qknorm_rope as dsl_impl
+
+        return dsl_impl(
+            qkv,
+            q_weight,
+            k_weight,
+            cos,
+            sin,
+            positions,
+            head_dim=head_dim,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            rotary_pairs=rotary_pairs,
+            eps=eps,
+            norm_weight_bias=norm_weight_bias,
+        )
+
     q_out = torch.empty((tokens, num_q_heads * HEAD_DIM), device=qkv.device, dtype=qkv.dtype)
     k_out = torch.empty((tokens, num_kv_heads * HEAD_DIM), device=qkv.device, dtype=qkv.dtype)
     v_out = torch.empty((tokens, num_kv_heads * HEAD_DIM), device=qkv.device, dtype=qkv.dtype)
