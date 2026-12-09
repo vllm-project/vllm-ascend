@@ -27,7 +27,13 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         compilation_time=0.0,
     )
     worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(compilation_config=compilation_config),
+        vllm_config=SimpleNamespace(
+            compilation_config=compilation_config,
+            kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        ),
+        # Pinned off so this test keeps measuring the kernel_warmup / capture
+        # ordering instead of the V2 Triton warmup added on top of it.
+        _support_v2_triton_warmup=lambda: False,
         model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
         model_runner=SimpleNamespace(
@@ -67,7 +73,11 @@ def test_triton_warmup_failure_prevents_capture():
                 cudagraph_mode=CUDAGraphMode.NONE,
                 get_compile_ranges=lambda: [],
             ),
+            kernel_config=SimpleNamespace(enable_jit_warmup=True),
         ),
+        # Pinned off: this test asserts the kernel_warmup failure path, not the
+        # V2 Triton warmup, which would need execute_model / sample_tokens.
+        _support_v2_triton_warmup=lambda: False,
         model_config=SimpleNamespace(enforce_eager=False),
         model_runner=MagicMock(),
     )

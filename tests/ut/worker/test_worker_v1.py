@@ -1565,6 +1565,7 @@ class TestNPUWorker(TestBase):
                     patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
                     patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
                     patch("vllm_ascend.worker.worker.freeze_gc_heap"),
+                    patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
                 ):
                     worker = NPUWorker()
                     worker.model_runner = MagicMock()
@@ -1793,6 +1794,7 @@ class TestNPUWorker(TestBase):
             patch("vllm_ascend.worker.worker.set_random_seed"),
             patch("vllm_ascend.worker.worker.torch.npu.memory_reserved", return_value=0),
             patch("vllm_ascend.worker.worker.torch.npu.memory_allocated", return_value=0),
+            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
         ):
             mock_get_ascend_config.return_value.enable_cpu_binding = False
             mock_get_hardware_profile.return_value.supports.return_value = False
