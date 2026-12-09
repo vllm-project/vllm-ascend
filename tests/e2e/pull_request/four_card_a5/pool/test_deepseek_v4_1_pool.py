@@ -117,8 +117,10 @@ def _leg(use_pool: bool, case_name: str):
             disable_log_stats=False,
             # Bound pool-side hangs: workers start sequentially, and a hung
             # generate should surface as ENV_BLOCKED instead of the job timeout.
-            dp_start_timeout=1800,
-            dp_request_timeout=1800,
+            # A cold DP8 load reads the full checkpoint per rank and sat right
+            # on 1800s on the 8-die pod, so keep an hour of headroom.
+            dp_start_timeout=3600,
+            dp_request_timeout=3600,
             speculative_config={
                 "method": "dspark",
                 "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,

@@ -183,7 +183,10 @@ partition:
     count: 1
   a5-8:
     runner_label: linux-aarch64-a5-8
-    count: 1
+    # The pool-watch cases each hold one eight-die pod for a cold DP load plus
+    # two A/B legs, so split them into three groups instead of stacking every
+    # file behind a single job timeout.
+    count: 3
   310p-1:
     runner_label: linux-aarch64-310p-1
     count: 2

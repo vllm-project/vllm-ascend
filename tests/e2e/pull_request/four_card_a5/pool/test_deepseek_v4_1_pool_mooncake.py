@@ -120,8 +120,10 @@ def _leg(use_pool: bool, case_name: str):
             disable_log_stats=False,
             # Bound pool-side hangs: workers start sequentially, and a hung
             # generate should surface as ENV_BLOCKED instead of the job timeout.
-            dp_start_timeout=1800,
-            dp_request_timeout=1800,
+            # The DP4xPP2 workers were still mounting their segments when the
+            # 1800s budget expired, so allow a full hour.
+            dp_start_timeout=3600,
+            dp_request_timeout=3600,
             speculative_config={
                 "method": "dspark",
                 "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,

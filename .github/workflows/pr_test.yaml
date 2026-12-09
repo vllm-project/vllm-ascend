@@ -993,10 +993,10 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha }}
       base_ref: ${{ github.base_ref }}
       test_groups: ${{ needs.select-tests.outputs.test_groups_a5 }}
-      # The curated A5 suite always runs as one group, and the pool watch
-      # cases added here push its estimate to ~168 minutes. The reusable
-      # workflow's 120-minute default would cancel the job mid-suite, so use
-      # the same 240-minute budget as the nightly A5 single-node suites.
+      # The curated A5 suite is split into three a5-8 groups, and a pool-watch
+      # case holds its pod for a cold DP load plus two A/B legs (~2 hours). The
+      # reusable workflow's 120-minute default would cancel such a group, so
+      # keep the 240-minute budget.
       timeout-minutes: 240
 
   upload-pr-context:
