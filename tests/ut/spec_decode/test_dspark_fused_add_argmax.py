@@ -6,7 +6,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
 from vllm_ascend.ops.triton.sample.fused_add_argmax import TwoStageAddArgmax
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
 
@@ -17,6 +19,8 @@ def make_spec(supported=True):
     spec.acceptance_estimator = None
     spec.use_confidence_head = False
     spec.num_speculative_steps = 3
+    spec._step_cols = torch.arange(3, dtype=torch.int32)
+    spec._fuse_markov_bias = False
     spec.sample_indices = torch.arange(6)
     spec.sample_idx_mapping = torch.arange(6)
     spec.sample_pos = torch.arange(6)
@@ -31,8 +35,8 @@ def make_spec(supported=True):
         return prev
 
     def bias(prev):
-        result = torch.zeros(2, 5)
-        result[torch.arange(2), ((prev + 1) % 5).long()] = 10
+        result = torch.zeros(prev.shape[0], 5)
+        result[torch.arange(prev.shape[0]), ((prev + 1) % 5).long()] = 10
         return result
 
     spec.model = SimpleNamespace(
@@ -46,13 +50,15 @@ def make_spec(supported=True):
     def try_run(a, b, out):
         if not supported:
             return False
-        out.copy_((a + b).argmax(-1))
+        logits = a + b
+        if not vllm_version_is("0.33.0"):
+            logits = logits.masked_fill(logits.isnan(), -float("inf"))
+        out.copy_(logits.argmax(-1))
         return True
 
-    spec._add_argmax_workspace = SimpleNamespace(
-        try_run=MagicMock(side_effect=try_run)
-    )
-    spec._sample_logits = MagicMock(side_effect=lambda logits, *_: logits.argmax(-1) + 100)
+    spec._add_argmax_workspace = SimpleNamespace(try_run=MagicMock(side_effect=try_run))
+    # A spy calls the real parent sampler; its semantics must not be mocked.
+    spec._sample_logits = MagicMock(wraps=spec._sample_logits)
     return spec, previous
 
 
@@ -72,7 +78,9 @@ def test_sequential_mapping_and_step_fallback(supported, confidence):
         torch.testing.assert_close(spec.draft_token_confidence_probs, torch.ones(2, 3))
 
 
-@pytest.mark.parametrize("reason", ["disabled", "probabilistic", "topk", "estimator", "transform", "model_hook"])
+@pytest.mark.parametrize(
+    "reason", ["disabled", "probabilistic", "topk", "estimator", "transform", "model_hook", "chain_hook", "recurrent"]
+)
 def test_preserves_parent_sampling(monkeypatch, reason):
     spec, _ = make_spec()
     if reason == "disabled":
@@ -87,6 +95,10 @@ def test_preserves_parent_sampling(monkeypatch, reason):
         spec.model.apply_output_logit_transform = lambda x: x
     elif reason == "model_hook":
         spec.model.sample_sequential = lambda *args: False
+    elif reason == "chain_hook":
+        spec.model.sample_markov_chain = lambda *args: None
+    elif reason == "recurrent":
+        spec.model.has_recurrent_markov_head = True
     parent = MagicMock()
     monkeypatch.setattr(DSparkSpeculator, "_sample_sequential", parent)
     hidden = torch.zeros(6, 2)
@@ -107,3 +119,35 @@ def test_workspace_try_run_checks_inputs_once(supported):
         ws._run_supported.assert_called_once_with(a, b, out)
     else:
         ws._run_supported.assert_not_called()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+@pytest.mark.parametrize("confidence", [True, False])
+@pytest.mark.parametrize("special_values", [False, True])
+def test_matches_actual_parent_chain(supported, confidence, special_values):
+    baseline, baseline_previous = make_spec()
+    fused, fused_previous = make_spec(supported)
+    for spec in (baseline, fused):
+        spec.use_confidence_head = confidence
+        if special_values:
+            logits = torch.full((6, 5), -float("inf"))
+            logits[:, 4] = float("inf")
+            logits[:, 2] = float("nan")
+            spec.model.compute_draft_logits.return_value = logits
+    hidden = torch.zeros(6, 2)
+    DSparkSpeculator._sample_sequential(baseline, 2, hidden)
+    fused._sample_sequential(2, hidden)
+    torch.testing.assert_close(fused.draft_tokens, baseline.draft_tokens, rtol=0, atol=0)
+    for actual, expected in zip(fused_previous, baseline_previous):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_dtype=False)
+    if confidence:
+        torch.testing.assert_close(
+            fused.draft_token_confidence_probs, baseline.draft_token_confidence_probs, rtol=0, atol=0
+        )
+
+
+def test_empty_batch_does_not_infer_vocabulary_from_zero_elements():
+    spec, _ = make_spec()
+    spec.model.compute_draft_logits.return_value = torch.empty(0, 5)
+    spec._sample_sequential(0, torch.empty(0, 2))
+    assert spec.draft_tokens.tolist() == [[-1, -1, -1], [-1, -1, -1]]

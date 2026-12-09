@@ -2,14 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NPU parity and replay checks for the fused DSpark sampler."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 pytest.importorskip("torch_npu")
 
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator  # noqa: E402
+
 from vllm_ascend.ops.triton.sample.fused_add_argmax import TwoStageAddArgmax  # noqa: E402
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="Requires an NPU")
+
+
+def parent_sample(logits):
+    # Execute the installed pin's actual sampler, including its NaN policy.
+    spec = DSparkSpeculator.__new__(DSparkSpeculator)
+    spec.draft_logits = None
+    spec.acceptance_estimator = None
+    spec._step_cols = torch.zeros(1, dtype=torch.int32, device=logits.device)
+    spec.model = SimpleNamespace(map_draft_to_target=lambda ids: ids)
+    positions = torch.zeros(logits.shape[0], dtype=torch.int64, device=logits.device)
+    return spec._sample_logits(logits, positions, positions, 0)
+
+
+def workspace(rows, vocab, device, **kwargs):
+    return TwoStageAddArgmax(rows, vocab, device, nan_as_neg_inf=not vllm_version_is("0.33.0"), **kwargs)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -25,10 +45,10 @@ def test_add_argmax_parity_and_replay(dtype, rows, vocab, use_graph):
     output_owner = torch.full((capacity, 5), -7, device="npu", dtype=torch.int32)
     next_owner = torch.full((5, capacity), -7, device="npu", dtype=torch.int64)
     out, next_ids = output_owner[:rows, 2], next_owner[2, :rows]
-    ws = TwoStageAddArgmax(capacity, vocab, a.device)
+    ws = workspace(capacity, vocab, a.device)
     pointers = ws.values.data_ptr(), ws.indices.data_ptr(), next_ids.data_ptr()
 
-    expected = (a + b).argmax(-1)
+    expected = parent_sample(a + b)
     ws.run(a, b, out)
     ws.run(a, b, next_ids)
     torch.testing.assert_close(out.long(), expected, rtol=0, atol=0)
@@ -52,7 +72,7 @@ def test_add_argmax_parity_and_replay(dtype, rows, vocab, use_graph):
         ws.run(a, b, next_ids)
     else:
         graph.replay()
-    expected = (a + b).argmax(-1)
+    expected = parent_sample(a + b)
     torch.testing.assert_close(out.long(), expected, rtol=0, atol=0)
     torch.testing.assert_close(next_ids, expected, rtol=0, atol=0)
     assert pointers == (ws.values.data_ptr(), ws.indices.data_ptr(), next_ids.data_ptr())
@@ -69,9 +89,9 @@ def test_add_argmax_parity_and_replay(dtype, rows, vocab, use_graph):
 @torch.inference_mode()
 def test_add_argmax_special_values_and_rounding(dtype, block):
     vocab = 8193
-    a = torch.full((6, vocab), -float("inf"), device="npu", dtype=dtype)
+    a = torch.full((8, vocab), -float("inf"), device="npu", dtype=dtype)
     b = torch.zeros_like(a)
-    # Across-block ties, NaN priority/first NaN, infinities, and an all -inf row.
+    # Across-block ties, pin-specific NaN handling, infinities, and all -inf.
     a[0, 3] = a[0, 8192] = 5
     a[1, 7] = a[1, 8192] = float("nan")
     a[1, 4] = float("inf")
@@ -85,11 +105,14 @@ def test_add_argmax_special_values_and_rounding(dtype, block):
         b[5, 0], b[5, 1] = 2**-10, 2**-9
     else:
         b[5, 0], b[5, 1] = 0.25, 0.5
-    expected = (a + b).argmax(-1)
-    out = torch.empty(6, device="npu", dtype=torch.int32)
-    next_ids = torch.empty(6, device="npu", dtype=torch.int64)
+    a[6, :] = float("nan")
+    a[7, 0] = float("nan")  # NaN ties with -inf after sanitization on main.
+    expected = parent_sample(a + b)
+    assert expected[1].item() == (7 if vllm_version_is("0.33.0") else 4)
+    out = torch.empty(8, device="npu", dtype=torch.int32)
+    next_ids = torch.empty(8, device="npu", dtype=torch.int64)
     # Keep the original two-dimensional program grid.
-    ws = TwoStageAddArgmax(6, vocab, a.device, block=block)
+    ws = workspace(8, vocab, a.device, block=block)
     ws.run(a, b, out)
     ws.run(a, b, next_ids)
     torch.testing.assert_close(out.long(), expected, rtol=0, atol=0)
@@ -98,7 +121,7 @@ def test_add_argmax_special_values_and_rounding(dtype, block):
 
 @torch.inference_mode()
 def test_add_argmax_unsupported_layout_returns_without_writing():
-    ws = TwoStageAddArgmax(2, 16, torch.device("npu"))
+    ws = workspace(2, 16, torch.device("npu"))
     a = torch.ones(2, 32, device="npu")[:, ::2]
     b = torch.ones_like(a)
     out = torch.full((2,), -7, device="npu", dtype=torch.int32)

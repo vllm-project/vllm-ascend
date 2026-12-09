@@ -35,6 +35,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
+
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -103,9 +104,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             )
             if max_vocab > 0:
                 self._add_argmax_workspace = TwoStageAddArgmax(
-                    self.max_num_reqs, max_vocab, device, block=4096,
+                    self.max_num_reqs,
+                    max_vocab,
+                    device,
+                    # The release uses torch.argmax; main sanitizes NaNs.
+                    nan_as_neg_inf=not vllm_version_is("0.33.0"),
                 )
-
 
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
         ws = self._add_argmax_workspace
@@ -119,6 +123,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             or self.acceptance_estimator is not None
             or hasattr(self.model, "apply_output_logit_transform")
             or hasattr(self.model, "sample_sequential")
+            or hasattr(self.model, "sample_markov_chain")
+            or getattr(self.model, "has_recurrent_markov_head", False)
         ):
             return super()._sample_sequential(num_reqs, head_hidden)
 
@@ -126,7 +132,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         num_sample = num_reqs * n_spec
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         base_logits = self.model.compute_draft_logits(sample_hidden)
-        base_logits = base_logits.view(num_reqs, n_spec, -1)
+        base_logits = base_logits.view(num_reqs, n_spec, base_logits.shape[-1])
         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
         prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
@@ -147,9 +153,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     output_i.copy_(mapped)
             else:
                 logits_i = base_i + bias
-                sampled = self._sample_logits(
-                    logits_i, idx_map[:, i], sample_pos[:, i], i
-                )
+                sampled = self._sample_logits(logits_i, idx_map[:, i], sample_pos[:, i], i)
                 output_i.copy_(sampled)
             prev = output_i
 
@@ -158,9 +162,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 sample_hidden,
                 torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
             )
-            self.draft_token_confidence_probs[:num_reqs] = confidence.view(
-                num_reqs, n_spec
-            )
+            self.draft_token_confidence_probs[:num_reqs] = confidence.view(num_reqs, n_spec)
+
     def _init_dcp(self) -> None:
         self.use_dcp = self.attn_vllm_config.parallel_config.decode_context_parallel_size > 1
         self.dcp_manager: DCPManager | None = None
