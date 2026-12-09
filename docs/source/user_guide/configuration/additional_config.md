@@ -391,10 +391,10 @@ python -c "from deep_gemm import SymmBuffer, fp8_fp4_mega_moe, transform_weights
 ```
 
 For a supported expert-parallel model, set
-`--additional-config '{"enable_deep_gemm_megamoe":true,"enable_fused_mc2":1}'`
-and `--max-num-batched-tokens` to at most 4096. The backend requires linear
-expert placement and EPLB disabled. If the `deep_gemm` package is missing, startup
-fails when the backend is enabled.
+`--additional-config '{"enable_deep_gemm_megamoe":true,"enable_fused_mc2":2}'`
+with `--enable-expert-parallel` and `--max-num-batched-tokens` no greater than
+4096. Use linear expert placement and keep EPLB and LoRA disabled. If the
+`deep_gemm` package is missing, startup fails when the backend is enabled.
 
 ### KV pipeline parallelism (KVPP)
 
