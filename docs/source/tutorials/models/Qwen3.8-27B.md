@@ -85,6 +85,18 @@ Select an image based on your machine type and start the docker container on you
         -it $IMAGE bash
     ```
 
+    !!! note "Missing `libm` / `libc` at container start"
+
+        Some `qwen3.8-a5` image builds keep the libraries under `/usr/lib64` while the loader looks in
+        `/lib64`. If the container exits at startup with a "cannot open shared object file" error,
+        add the compatibility links and start it again:
+
+        ```bash
+        ln -sf /usr/lib64/libm.so.6 /lib64/libm.so.6
+        ln -sf /usr/lib64/libmvec.so.1 /lib64/libmvec.so.1
+        ln -sf /lib/aarch64-linux-gnu/libc.so.6 /lib64/libc.so.6
+        ```
+
 === "Atlas 800I A3"
 
     Start the docker image on each node.
