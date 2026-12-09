@@ -9,7 +9,7 @@
  */
 
 /*!
- * \file sparse_flash_mla_metadata_check.h
+ * \file sparse_flash_mla_metadata_vllm_check.h
  * \brief
  */
 
@@ -27,7 +27,7 @@ extern "C" {
 
 namespace {
 
-static constexpr const char *SMLA_ACLNN_OP_NAME = "aclnnSparseFlashMlaMetadata";
+static constexpr const char *SMLA_ACLNN_OP_NAME = "aclnnSparseFlashMlaMetadataVllm";
 
 enum class SparseModeSmla : uint8_t {
     DEFAULT_MASK = 0,

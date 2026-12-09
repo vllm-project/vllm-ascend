@@ -9,12 +9,12 @@
  */
 
 /*!
- * \file sparse_flash_mla_metadata_aicpu.h
+ * \file sparse_flash_mla_metadata_vllm_aicpu.h
  * \brief
  */
 
-#ifndef SPARSE_FLASH_MLA_METADATA_AICPU_H
-#define SPARSE_FLASH_MLA_METADATA_AICPU_H
+#ifndef SPARSE_FLASH_MLA_METADATA_VLLM_AICPU_H
+#define SPARSE_FLASH_MLA_METADATA_VLLM_AICPU_H
 
 #include <array>
 #include <string>
@@ -247,10 +247,10 @@ struct AssignContext {
     CoreCache coreCache{};
 };
 
-class SparseFlashMlaMetadataCpuKernel : public CpuKernel {
+class SparseFlashMlaMetadataVllmCpuKernel : public CpuKernel {
 public:
-    SparseFlashMlaMetadataCpuKernel() = default;
-    ~SparseFlashMlaMetadataCpuKernel() = default;
+    SparseFlashMlaMetadataVllmCpuKernel() = default;
+    ~SparseFlashMlaMetadataVllmCpuKernel() = default;
     uint32_t Compute(CpuKernelContext &ctx) override;
 
 private:

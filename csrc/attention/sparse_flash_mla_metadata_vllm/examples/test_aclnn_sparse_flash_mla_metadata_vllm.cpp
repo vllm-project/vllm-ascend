@@ -9,7 +9,7 @@
  */
 
 /**
- * @file test_aclnn_sparse_flash_mla_metadata.cpp
+ * @file test_aclnn_sparse_flash_mla_metadata_vllm.cpp
  */
 #include <iostream>
 #include <vector>
@@ -19,7 +19,7 @@
 #include <functional>
 #include <utility>
 #include "acl/acl.h"
-#include "aclnnop/aclnn_sparse_flash_mla_metadata.h"
+#include "aclnnop/aclnn_sparse_flash_mla_metadata_vllm.h"
 
 #define CHECK_LOG_RET(cond, ret_val, fmt, ...) \
     do { \
@@ -29,7 +29,7 @@
         } \
     } while (0)
 
-// 参考 sparse_flash_mla_metadata.h
+// 参考 sparse_flash_mla_metadata_vllm.h
 constexpr uint32_t AIC_CORE_MAX_NUM = 36;
 constexpr uint32_t AIV_CORE_MAX_NUM = 72;
 constexpr uint32_t SMLA_METADATA_TOTAL_SIZE = 1024;
@@ -299,11 +299,11 @@ int main()
     ScopeGuard argsGuard([&] { DestroyArgs(context); });
 
     // 3. 调用CANN算子库API，需要修改为具体的API
-    // 调用aclnnSparseFlashMlaMetadata第一段接口
+    // 调用aclnnSparseFlashMlaMetadataVllm第一段接口
     uint64_t workspaceSize = 0;
     aclOpExecutor *executor = nullptr;
     void *workspaceAddr = nullptr;
-    ret = aclnnSparseFlashMlaMetadataGetWorkspaceSize(
+    ret = aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize(
         context.cuSeqlensQOptional.data, context.cuSeqlensOriKvOptional.data, context.cuSeqlensCmpKvOptional.data,
         context.sequsedQOptional.data, context.sequsedOriKvOptional.data, context.sequsedCmpKvOptional.data,
         context.cmpResidualKvOptional.data, context.oriTopkLengthOptional.data, context.cmpTopkLengthOptional.data,
@@ -311,7 +311,7 @@ int main()
         context.maxSeqlenOriKv, context.maxSeqlenCmpKv, context.oriTopk, context.cmpTopk, context.cmpRatio,
         context.oriMaskMode, context.cmpMaskMode, context.oriWinLeft, context.oriWinRight, context.layoutQOptional,
         context.layoutKvOptional, context.hasOriKv, context.hasCmpKv, context.metadata.data, &workspaceSize, &executor);
-    CHECK_LOG_RET(ret == ACL_SUCCESS, ret, "aclnnSparseFlashMlaMetadataGetWorkspaceSize failed. ERROR: %d\n", ret);
+    CHECK_LOG_RET(ret == ACL_SUCCESS, ret, "aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize failed. ERROR: %d\n", ret);
 
     if (workspaceSize > static_cast<uint64_t>(0)) {
         ret = aclrtMalloc(&workspaceAddr, workspaceSize, ACL_MEM_MALLOC_HUGE_FIRST);
@@ -324,9 +324,9 @@ int main()
         }
     });
 
-    // 调用aclnnSparseFlashMlaMetadata第二段接口
-    ret = aclnnSparseFlashMlaMetadata(workspaceAddr, workspaceSize, executor, stream);
-    CHECK_LOG_RET(ret == ACL_SUCCESS, ret, "aclnnSparseFlashMlaMetadata failed. ERROR: %d\n", ret);
+    // 调用aclnnSparseFlashMlaMetadataVllm第二段接口
+    ret = aclnnSparseFlashMlaMetadataVllm(workspaceAddr, workspaceSize, executor, stream);
+    CHECK_LOG_RET(ret == ACL_SUCCESS, ret, "aclnnSparseFlashMlaMetadataVllm failed. ERROR: %d\n", ret);
 
     // 4. （固定写法）同步等待任务执行结束
     ret = aclrtSynchronizeStream(stream);
