@@ -14,7 +14,8 @@
 #
 
 import gc
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -45,6 +46,16 @@ class TestCaMem(PytestBase):
         # the vllm_ascend_C extension.
         with patch("vllm_ascend.device_allocator.camem.camem_available", True):
             yield
+
+    @pytest.fixture(autouse=True)
+    def _pageable_cpu_backups(self, monkeypatch):
+        # CPU UTs must not call aclrtHostRegisterV2; pinning tests opt back in.
+        self._real_ascend_ops = getattr(torch.ops, "_C_ascend", None)
+        ops = SimpleNamespace(
+            register_pinned_host_mmap=Mock(),
+            unregister_pinned_host_mmap=Mock(),
+        )
+        monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=ops))
 
     @pytest.fixture
     def _npu_camem_allocator(self, monkeypatch):
@@ -257,29 +268,222 @@ class TestCaMem(PytestBase):
             2000: data2,
         }
 
-        # Mock torch.empty to force pin_memory=False
-        original_torch_empty = torch.empty
-
-        def mock_torch_empty(*args, **kwargs):
-            # If pin_memory was explicitly set to True, change it to False
-            if "pin_memory" in kwargs and kwargs["pin_memory"] is True:
-                kwargs["pin_memory"] = False
-            return original_torch_empty(*args, **kwargs)
-
-        with patch("vllm_ascend.device_allocator.camem.torch.empty", side_effect=mock_torch_empty):
-            allocator.sleep(offload_tags="tag1")
+        allocator.sleep(offload_tags="tag1")
 
         # only offload tag1, other tag2 call unmap_and_release
         assert data1.cpu_backup_tensor is not None
+        assert data1.cpu_backup_tensor.nbytes == handle1[1]
         assert data2.cpu_backup_tensor is None
         mock_unmap.assert_any_call(handle1)
         mock_unmap.assert_any_call(handle2)
         assert mock_unmap.call_count == 2
         assert mock_memcpy.called
+        # The fixture wakes asleep allocations; these handles are fake.
+        allocator.pointer_to_data.clear()
+
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    def test_sleep_discards_only_parameter_allocations(
+        self, mock_memcpy, mock_unmap, _npu_camem_allocator, monkeypatch
+    ):
+        allocator = _npu_camem_allocator
+        allocator.pointer_to_data = {
+            1000: AllocationData((1, 10, 1000, 0), "weights"),
+            2000: AllocationData((2, 20, 2000, 0), "weights"),
+            3000: AllocationData((3, 30, 3000, 0), "weights"),
+        }
+        snapshot = [
+            {"address": 1000, "blocks": [{"address": 1000, "state": "active"}]},
+            {
+                "address": 2000,
+                "blocks": [
+                    {"address": 2000, "state": "active"},
+                    {"address": 2001, "state": "active"},
+                ],
+            },
+            {"address": 3000, "blocks": [{"address": 3000, "state": "active"}]},
+        ]
+        monkeypatch.setattr(camem_module.torch.npu, "memory_snapshot", lambda: snapshot)
+
+        allocator.sleep(offload_tags=("weights",), discardable={1000, 2000})
+
+        # 1000 is a pure parameter allocation: discard without CPU backup.
+        assert allocator.pointer_to_data[1000].cpu_backup_tensor is None
+        # 2000 has a non-parameter block and 3000 is not a parameter: back up.
+        assert allocator.pointer_to_data[2000].cpu_backup_tensor is not None
+        assert allocator.pointer_to_data[3000].cpu_backup_tensor is not None
+        assert mock_unmap.call_count == 3
+        assert mock_memcpy.call_count == 2
+        # The fixture wakes asleep allocations; these handles are fake.
+        allocator.pointer_to_data.clear()
+
+    def test_level2_parameter_only_skips_backup_and_preserves_non_parameter(self, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("weights"):
+            parameter = torch.ones(1024, device="npu")
+        with allocator.use_memory_pool("weights"):
+            non_parameter = torch.arange(1024, device="npu")
+
+        parameter_ptr = parameter.data_ptr()
+        non_parameter_data = non_parameter.detach().clone()
+        allocator.sleep(offload_tags=("weights",), discardable={parameter_ptr})
+
+        assert allocator.pointer_to_data[parameter_ptr].cpu_backup_tensor is None
+        assert any(
+            data.cpu_backup_tensor is not None
+            for ptr, data in allocator.pointer_to_data.items()
+            if ptr != parameter_ptr
+        )
+
+        allocator.wake_up(tags=["weights"])
+        assert torch.equal(non_parameter, non_parameter_data)
+
+    def test_cpu_backup_is_exact_size_mmap(self, monkeypatch):
+        registered = []
+        unregistered = []
+        ops = SimpleNamespace(
+            register_pinned_host_mmap=lambda backup: registered.append(backup),
+            unregister_pinned_host_mmap=lambda backup: unregistered.append(backup),
+        )
+        monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=ops))
+
+        backup = CaMemAllocator._create_cpu_backup(12345)
+
+        assert backup.nbytes == 12345
+        assert backup.dtype is torch.uint8
+        assert backup.device.type == "cpu"
+        assert backup.is_contiguous()
+        assert registered == [backup]
+        assert getattr(backup, camem_module._PINNED_HOST_BACKUP_ATTR) is True
+
+        CaMemAllocator._release_cpu_backup(backup)
+        assert unregistered == [backup]
+        assert getattr(backup, camem_module._PINNED_HOST_BACKUP_ATTR) is False
+        # Releasing twice must not unregister another allocation.
+        CaMemAllocator._release_cpu_backup(backup)
+        assert unregistered == [backup]
+
+    def test_cpu_backup_npu_register_and_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
+        ops = self._real_ascend_ops
+        assert ops is not None
+        monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=ops))
+
+        # Arbitrary, non-page-multiple sizes and an aligned mmap address.
+        for size in (4096, 4096 + 123, 12345):
+            backup = CaMemAllocator._create_cpu_backup(size)
+            assert backup.nbytes == size
+            assert getattr(backup, camem_module._PINNED_HOST_BACKUP_ATTR, False) is True
+            backup[0] = 0x5A
+            CaMemAllocator._release_cpu_backup(backup)
+            assert getattr(backup, camem_module._PINNED_HOST_BACKUP_ATTR) is False
+            # The C++ registry must have erased this address; otherwise the
+            # second registration raises "already registered as pinned memory".
+            ops.register_pinned_host_mmap(backup)
+            ops.unregister_pinned_host_mmap(backup)
+
+        # Real D2H/H2D through the CaMem sleep/wake lifecycle.
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("weights"):
+            tensor = torch.arange(4096, dtype=torch.int64, device="npu")
+        allocator.sleep(offload_tags="weights")
+        data = next(data for data in allocator.pointer_to_data.values() if data.tag == "weights")
+        backup = data.cpu_backup_tensor
+        assert backup is not None
+        assert backup.nbytes == data.handle[1]
+        assert getattr(backup, camem_module._PINNED_HOST_BACKUP_ATTR, False) is True
+
+        allocator.wake_up()
+        assert torch.equal(tensor, torch.arange(4096, dtype=torch.int64, device="npu"))
+        # Wake keeps the backup for reuse; release it before fixture teardown.
+        allocator._release_cpu_backup(backup)
+        data.cpu_backup_tensor = None
+
+    def test_cpu_backup_npu_pageable_fallback_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
+        unregister = Mock()
+        fake_ops = SimpleNamespace(
+            register_pinned_host_mmap=Mock(side_effect=RuntimeError("forced pinning failure")),
+            unregister_pinned_host_mmap=unregister,
+        )
+        monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=fake_ops))
+
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("weights"):
+            tensor = torch.arange(4096, dtype=torch.int64, device="npu")
+
+        allocator.sleep(offload_tags="weights")
+        data = next(data for data in allocator.pointer_to_data.values() if data.tag == "weights")
+        backup = data.cpu_backup_tensor
+        assert backup is not None
+        assert backup.nbytes == data.handle[1]
+        assert not getattr(backup, camem_module._PINNED_HOST_BACKUP_ATTR, False)
+
+        allocator.wake_up()
+        assert torch.equal(tensor, torch.arange(4096, dtype=torch.int64, device="npu"))
+        unregister.assert_not_called()
+        data.cpu_backup_tensor = None
+
+    def test_cpu_backup_mock_registration_failure_uses_pageable_memory(self, monkeypatch):
+        unregistered = []
+        ops = SimpleNamespace(
+            register_pinned_host_mmap=Mock(side_effect=RuntimeError("pinning unsupported")),
+            unregister_pinned_host_mmap=lambda backup: unregistered.append(backup),
+        )
+        monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=ops))
+
+        backup = CaMemAllocator._create_cpu_backup(4096)
+
+        assert backup.nbytes == 4096
+        assert not getattr(backup, camem_module._PINNED_HOST_BACKUP_ATTR, False)
+        CaMemAllocator._release_cpu_backup(backup)
+        assert unregistered == []
+
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    def test_cpu_backup_reused_on_second_offload_and_released_on_discard(self, mock_memcpy, mock_unmap, monkeypatch):
+        unregistered = []
+        ops = SimpleNamespace(
+            register_pinned_host_mmap=Mock(),
+            unregister_pinned_host_mmap=lambda backup: unregistered.append(backup),
+        )
+        monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=ops))
+
+        allocator = object.__new__(CaMemAllocator)
+        data = AllocationData((1, 10, 1000, 0), "weights")
+        allocator.pointer_to_data = {1000: data}
+
+        allocator._put_to_sleep(1000, data, offload=True)
+        backup = data.cpu_backup_tensor
+        assert backup is not None
+        assert backup.nbytes == data.handle[1]
+
+        data.is_asleep = False
+        allocator._put_to_sleep(1000, data, offload=True)
+        assert data.cpu_backup_tensor is backup
+
+        data.is_asleep = False
+        allocator._put_to_sleep(1000, data, offload=False)
+        assert data.cpu_backup_tensor is None
+        assert unregistered == [backup]
+
+    @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
+    def test_python_free_callback_releases_cpu_backup(self, _mock_sync, monkeypatch):
+        released: list[torch.Tensor] = []
+        monkeypatch.setattr(CaMemAllocator, "_release_cpu_backup", staticmethod(released.append))
+
+        allocator = object.__new__(CaMemAllocator)
+        backup = torch.zeros(8, dtype=torch.uint8)
+        data = AllocationData((1, 8, 1000, 0), "weights", cpu_backup_tensor=backup)
+        allocator.pointer_to_data = {1000: data}
+
+        handle = allocator._python_free_callback(1000)
+
+        assert handle == data.handle
+        assert released == [backup]
+        assert data.cpu_backup_tensor is None
 
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_wake_up_loads_and_clears_cpu_backup(self, mock_memcpy, mock_create_and_map):
+    def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map):
         allocator = CaMemAllocator.get_instance()
 
         handle = (1, 10, 1000, 0)
@@ -290,7 +494,7 @@ class TestCaMem(PytestBase):
         allocator.wake_up(tags=["tag1"])
 
         mock_create_and_map.assert_called_once_with(handle)
-        assert data.cpu_backup_tensor is None
+        assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called
 
     def test_use_memory_pool_context_manager(self):

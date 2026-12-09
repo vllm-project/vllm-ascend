@@ -207,6 +207,23 @@ DSV4_FLASH_CASES = [
         expected_slot_mapping=((7, 1),) + _invalid_block_offset_rows(1),
     ),
     CompressorMetadataCase(
+        name="dsv4_flash_c4_null_block_entry_is_skipped",
+        compress_ratio=4,
+        query_start_loc=(0, 516),
+        start_pos=(0,),
+        block_table=((3, 0),),
+        expected_slot_mapping=tuple((3, offset) for offset in range(128)) + _invalid_block_offset_rows(1),
+    ),
+    CompressorMetadataCase(
+        name="dsv4_flash_c4_null_block_entry_is_skipped_flat",
+        compress_ratio=4,
+        query_start_loc=(0, 516),
+        start_pos=(0,),
+        block_table=((3, 0),),
+        expected_slot_mapping=tuple(3 * KV_BLOCK_SIZE + offset for offset in range(128)) + (-1,),
+        slot_mapping_format=SLOT_MAPPING_FLAT,
+    ),
+    CompressorMetadataCase(
         name="dsv4_flash_c4_logical_table_crosses_512_raw_tokens",
         compress_ratio=4,
         query_start_loc=(0, 8),
@@ -284,7 +301,8 @@ def _reference_outputs(
                 valid = False
             else:
                 block_id = int(block_table[req_idx, block_id_offset])
-                valid = block_id >= 0
+                # Block id 0 is the reserved null block; the operator skips it.
+                valid = block_id > 0
 
         if valid:
             ref_cos[row, 0, 0].copy_(rope_cos[rope_pos])

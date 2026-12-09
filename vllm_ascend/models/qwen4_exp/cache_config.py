@@ -4,35 +4,36 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Final
+from dataclasses import dataclass, replace
+from typing import Any, Final
 
 import regex as re
 import torch
-from vllm.config import VllmConfig
+from vllm import envs as envs_vllm
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
-
-try:
-    from vllm.v1.core.kv_cache_utils import may_override_num_blocks
-except ImportError:
-    from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+)
 from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
+    may_override_num_blocks,
 )
 
 QSA_MAIN: Final = "qsa_main"
@@ -102,12 +103,6 @@ class Qwen4KVCacheLayout:
             QSA_COMPRESSED: "r5",
             GDN: "r1",
         }[self.owner(layer_name).role]
-
-
-def _group_member_specs(group: KVCacheGroupSpec) -> dict[str, KVCacheSpec]:
-    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
-        return group.kv_cache_spec.kv_cache_specs
-    return {name: group.kv_cache_spec for name in group.layer_names}
 
 
 def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
@@ -190,10 +185,8 @@ def build_qwen4_kv_cache_layout(
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
     for group_id, group in enumerate(kv_cache_groups):
-        member_specs = _group_member_specs(group)
-        for layer_name in group.layer_names:
+        for layer_name, spec in get_group_layer_layouts(group).items():
             owner_group_ids[layer_name] = group_id
-            spec = member_specs[layer_name]
             role = _classify_spec(layer_name, spec)
             if role is None:
                 unknown.append((layer_name, spec))
@@ -202,7 +195,11 @@ def build_qwen4_kv_cache_layout(
 
     if not role_members[QSA_RAW]:
         return None
-    required = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN, PLE)
+    # PLE belongs to only the pipeline stage that owns the PLE layer, so it is
+    # optional in a per-stage layout.  When present it still receives its
+    # private allocation and owner mapping below.
+    required = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN)
+    owner_roles = (*required, PLE)
     missing = [role for role in required if not role_members[role]]
     if missing or unknown:
         details = [(name, type(spec).__name__) for name, spec in unknown]
@@ -228,7 +225,7 @@ def build_qwen4_kv_cache_layout(
 
     dtype_sizes = {
         get_dtype_size(dtype)
-        for role in required
+        for role in owner_roles
         for _, spec in role_members[role]
         for dtype in (spec.dtypes if isinstance(spec, MambaSpec) else (spec.dtype,))
     }
@@ -296,11 +293,21 @@ def build_qwen4_kv_cache_layout(
         cursor += page_size * num_blocks
     slot_backing_size = round_up(cursor, alignment)
 
-    # Each QSA layer needs one slot. State groups reuse those slots with
-    # separate scheduler block tables, so live groups own disjoint block IDs.
-    slot_count = len(role_members[QSA_MAIN])
+    # PP can expose QSA owners from only one stage while one state group
+    # contains owners aggregated across stages.  State groups have disjoint
+    # block IDs and can reuse slots, so only the largest individual group must
+    # fit alongside the globally indexed QSA owners.
+    state_group_sizes: dict[tuple[str, int], int] = {}
+    for role in (GDN, PLE):
+        for layer_name, _ in role_members[role]:
+            key = (role, owner_group_ids[layer_name])
+            state_group_sizes[key] = state_group_sizes.get(key, 0) + 1
+    slot_count = max(
+        len(role_members[QSA_MAIN]),
+        max(state_group_sizes.values(), default=0),
+    )
     owners: list[CacheOwner] = []
-    for role in required:
+    for role in owner_roles:
         group_slots: dict[int, int] = {}
         for ordinal, (layer_name, spec) in enumerate(role_members[role]):
             group_id = owner_group_ids[layer_name]
@@ -371,6 +378,20 @@ def make_slab_view(
     return result
 
 
+def use_hnd_kv_cache_layout(
+    kv_cache_layout: Any = None,
+    config: VllmConfig | None = None,
+) -> bool:
+    hnd_layouts = ("LBHNC", "HND", "BLHNC")
+    if kv_cache_layout is not None:
+        return getattr(kv_cache_layout, "name", kv_cache_layout) in hnd_layouts
+    if config is None:
+        config = get_current_vllm_config_or_none()
+    if config is not None and getattr(config.cache_config, "kv_cache_layout", None) is not None:
+        return config.cache_config.get_resolved_kv_cache_layout().name in hnd_layouts
+    return envs_vllm.VLLM_KV_CACHE_LAYOUT in hnd_layouts
+
+
 def make_qsa_kernel_page_cache(
     backing: torch.Tensor,
     *,
@@ -383,6 +404,7 @@ def make_qsa_kernel_page_cache(
     head_size_v: int,
     storage_offset: int,
     block_stride: int,
+    kv_cache_layout: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Interleave K/V per kernel page and expose two strided tensor views."""
     dtype_size = get_dtype_size(dtype)
@@ -396,12 +418,15 @@ def make_qsa_kernel_page_cache(
     if block_stride != kernel_pages * pair_bytes:
         raise ValueError("QSA manager page must match its aligned kernel K/V pairs")
     physical_page_count = num_blocks * kernel_pages
+    use_hnd = use_hnd_kv_cache_layout(kv_cache_layout)
     key, value = (
         make_slab_view(
             backing,
             dtype=dtype,
             num_blocks=physical_page_count,
-            item_shape=(kernel_block_size, num_kv_heads, width),
+            item_shape=(num_kv_heads, kernel_block_size, width)
+            if use_hnd
+            else (kernel_block_size, num_kv_heads, width),
             storage_offset=storage_offset + offset,
             block_stride=pair_bytes,
         )
@@ -553,14 +578,14 @@ def _merge_mamba_state_groups(
     buckets: dict[tuple, list[tuple[int, str, MambaSpec]]] = {}
     for index, group in enumerate(groups):
         spec = group.kv_cache_spec
-        members = (
+        layer_specs = (
             spec.kv_cache_specs
             if isinstance(spec, UniformTypeKVCacheSpecs)
             else {name: spec for name in group.layer_names}
         )
-        if not all(isinstance(member, MambaSpec) for member in members.values()):
+        if not all(isinstance(member, MambaSpec) for member in layer_specs.values()):
             continue
-        for name, member in members.items():
+        for name, member in layer_specs.items():
             key = (member, group.is_eagle_group)
             buckets.setdefault(key, []).append((index, name, member))
     replacements: dict[int, list[KVCacheGroupSpec]] = {}
@@ -596,6 +621,14 @@ def _private_page_bytes(owner: CacheOwner) -> int:
     return owner.spec.real_page_size_bytes if owner.role == PLE else owner.spec.page_size_bytes
 
 
+def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
+    """Return whether HiSparse is enabled for Qwen4Exp (Qwen3.8-Flash-Next)."""
+    if vllm_config.attention_config.hisparse_config is None:
+        return False
+    model_config = vllm_config.model_config
+    return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+
+
 def get_qwen4_exp_pool_bytes_per_block(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int | None:
@@ -616,8 +649,27 @@ def get_qwen4_exp_kv_cache_groups(
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
-    groups = get_default_groups(vllm_config, kv_cache_spec)
-    groups = _merge_qsa_composite_groups(groups, kv_cache_spec, *owners)
+    # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
+    # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
+    # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
+    # mamba_page_size; pad them here before upstream get_default_groups runs
+    # unify_kv_cache_spec_page_size (which rejects non-divisible MLA padding
+    # with NotImplementedError and would scale a circular buffer's block_size).
+    # No-op when specs are already padded.
+    mamba_page_size = max(
+        (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
+        default=0,
+    )
+    aligned_specs = {
+        name: (
+            replace(spec, page_size_padded=mamba_page_size)
+            if isinstance(spec, AttentionSpec) and spec.page_size_bytes < mamba_page_size
+            else spec
+        )
+        for name, spec in kv_cache_spec.items()
+    }
+    groups = get_default_groups(vllm_config, aligned_specs)
+    groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)
     groups = _merge_mamba_state_groups(groups, len(owners[0]))
     logger.info(
         "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
@@ -632,6 +684,8 @@ def get_qwen4_exp_kv_cache_config(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
     available_memory: int,
+    *,
+    num_blocks: int | None = None,
 ) -> KVCacheConfig | None:
     """Plan state slabs and block-packed K/V-or-SSM pages per ordinal slot.
 
@@ -653,7 +707,7 @@ def get_qwen4_exp_kv_cache_config(
     private_bytes_per_block = sum(_private_page_bytes(owner) for owner in private_owners)
     slab_bytes_per_block = probe.slot_backing_size
     bytes_per_block = probe.slot_count * slab_bytes_per_block + private_bytes_per_block
-    candidate = available_memory // bytes_per_block
+    candidate = available_memory // bytes_per_block if num_blocks is None else 0
     while candidate > 0:
         candidate_layout = build_qwen4_kv_cache_layout(
             kv_cache_groups,
@@ -666,7 +720,8 @@ def get_qwen4_exp_kv_cache_config(
         if required <= available_memory:
             break
         candidate -= 1
-    num_blocks = may_override_num_blocks(vllm_config, candidate)
+    if num_blocks is None:
+        num_blocks = may_override_num_blocks(vllm_config, candidate)
     layout = build_qwen4_kv_cache_layout(
         kv_cache_groups,
         num_blocks=num_blocks,

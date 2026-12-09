@@ -1342,6 +1342,8 @@ def _make_worker_for_cache_write_event_test():
     worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
     worker.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+        model_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
     worker.current_layer = 0
     worker.total_layers = 1
@@ -1434,6 +1436,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
             return_value={("decoder", 30300): {"local_block_ids": [3], "remote_block_ids": [5], "trans_count": 1}}
         )
         self.connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
+        self.connector._kv_transfer_config = self.worker.vllm_config.kv_transfer_config
         self.connector._is_kv_producer = True
         self.connector._connector_metadata = None
         self.connector.connector_worker = self.worker
@@ -1465,6 +1468,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
                 scheduler_output = SimpleNamespace(
                     kv_connector_metadata=metadata,
                     has_sync_kv_loads=has_sync_kv_loads,
+                    has_pending_kv_transfers=False,
                     finished_req_ids=set(),
                 )
                 # Execute the runner's pre-forward hook: bind the step metadata
@@ -1525,6 +1529,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
     def test_consumer_receive_tracking_stays_in_start_load(self):
         self.connector._is_kv_producer = False
         self.worker.vllm_config.kv_transfer_config = SimpleNamespace(is_kv_producer=False, is_kv_consumer=True)
+        self.connector._kv_transfer_config = self.worker.vllm_config.kv_transfer_config
         self.worker.request_map = {}
         self.worker._recving_metadata = {}
         self.worker.virtual_request = set()

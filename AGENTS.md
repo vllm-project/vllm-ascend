@@ -16,6 +16,7 @@ Read linked documentation when it applies to the current task, using the relevan
     - [Python Conventions](#python-conventions)
     - [Naming Conventions](#naming-conventions)
 - [Triton Operators](#triton-operators)
+- [TileLang Operators](#tilelang-operators)
 - [NPU-Specific Considerations](#npu-specific-considerations)
     - [Tensor item() Operations](#tensor-item-operations)
     - [Memory and Performance](#memory-and-performance)
@@ -25,6 +26,7 @@ Read linked documentation when it applies to the current task, using the relevan
     - [Model Runner Changes](#model-runner-changes)
 - [Release Notes](#release-notes)
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
+    - [Duplicate-work checks](#duplicate-work-checks)
     - [Commit Message Format](#commit-message-format)
 - [Quick Start for Contributors](#quick-start-for-contributors)
 - [References](#references)
@@ -127,6 +129,21 @@ Contributors and reviewers must check:
 - When warmup is used, required variants, registration in the selected component's active registry window, and reuse of the same wrapper for runtime calls.
 
 For warmup integration or changes, read [Triton JIT warmup on Ascend](docs/source/developer_guide/Design_Documents/triton_jit_warmup.md) for the startup flow, registration locations, and validation steps.
+
+---
+
+## TileLang Operators
+
+When adding, modifying, or reviewing TileLang operators, follow the [TileLang operator contribution guidelines](docs/source/developer_guide/contribution/contributing_tilelang_operators.md) for deliverables, functionality, accuracy, performance, and code quality.
+
+Contributors and reviewers must check:
+
+- The documented interface (`vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`), package layout (`vllm_ascend/ops/tilelang/README.md`), `torch.compile` schema and FakeTensor registration, and compatibility across applicable devices.
+- Operator and model accuracy and performance evidence, with single-card accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py` and CPU unit tests under `tests/ut/ops/tilelang/` or `tests/ut/model_executor/warmup/` when applicable.
+- 950PR&950DT Products kernel design: Cube/Vector (`T.SimtVF`/`T.SimdVF`) split, L0C-to-UB (`T.dual_copy`) vs workspace staging, persistent workspace allocation, and JIT specialization and recompilation risks.
+- Lazy compiler imports (`HAS_TILELANG` for package detection), `AscendTileLangJitKernel` registration in the active `JitWarmupRegistry` window, and reuse of the same wrapper for runtime calls.
+
+For warmup integration or changes, read [TileLang JIT warmup on Ascend](docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md) for the startup flow, registration locations, and validation steps.
 
 ---
 
@@ -259,6 +276,19 @@ For release management workflows (release checklist issues, critical bug triage,
 
 ## Commit Messages and Pull Requests
 
+### Duplicate-work checks
+
+Before proposing a PR, run these checks:
+
+```bash
+gh issue view <issue_number> --repo vllm-project/vllm-ascend --comments
+gh pr list --repo vllm-project/vllm-ascend --state open --search "<issue_number> in:body"
+gh pr list --repo vllm-project/vllm-ascend --state open --search "<short area keywords>"
+```
+
+- If an open PR already addresses the same fix, do not open another.
+- If your approach is materially different, explain the difference in the issue.
+
 ### Commit Message Format
 
 Follow the [Conventional Commits](https://www.conventionalcommits.org/) format and **must include a sign-off**:
@@ -268,6 +298,8 @@ git commit -s -m "<type>: <summary>" -m "<body - explaining what changed and why
 ```
 
 **Valid Types**: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `chore`
+
+Follow the [commit message content guidelines](docs/source/developer_guide/contribution/index.md#commit-message-content) for the problem, fix, and validation.
 
 ### Pull Request Title Format
 

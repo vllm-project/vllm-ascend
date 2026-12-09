@@ -7,8 +7,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
 
+import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+)
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
@@ -139,6 +145,7 @@ def test_reuse_config_is_scoped_to_layerwise_backend_connector():
     }
     multi_config = SimpleNamespace(
         kv_connector="MultiConnector",
+        kv_role="kv_producer",
         kv_connector_extra_config={
             "connectors": [
                 {
@@ -147,6 +154,7 @@ def test_reuse_config_is_scoped_to_layerwise_backend_connector():
                 },
                 {
                     "kv_connector": "AscendStoreConnector",
+                    "kv_role": "kv_consumer",
                     "kv_connector_extra_config": ascend_store_config,
                 },
             ]
@@ -162,15 +170,25 @@ def test_reuse_config_is_scoped_to_layerwise_backend_connector():
     )
 
     assert get_layerwise_offload_config(multi_config) is ascend_store_config
+    multi_config.kv_connector_extra_config["connectors"][1]["kv_role"] = "kv_producer"
+    for role in ("kv_consumer", "kv_both"):
+        multi_config.kv_role = role
+        with pytest.raises(AssertionError, match="requires kv_role=kv_producer"):
+            get_layerwise_offload_config(multi_config)
     for connector_name in (
         "AscendStoreConnector",
         "MooncakeConnectorStoreV1",
     ):
         direct_config = SimpleNamespace(
             kv_connector=connector_name,
+            kv_role="kv_producer",
             kv_connector_extra_config=ascend_store_config,
         )
         assert get_layerwise_offload_config(direct_config) is ascend_store_config
+        for role in ("kv_consumer", "kv_both"):
+            direct_config.kv_role = role
+            with pytest.raises(AssertionError, match="requires kv_role=kv_producer"):
+                get_layerwise_offload_config(direct_config)
     assert get_layerwise_offload_config(unsupported) is None
     assert get_layerwise_offload_config(not_opted_in) is None
 
@@ -205,7 +223,7 @@ def test_pp_stage_uses_global_independent_layers():
 @pytest.mark.parametrize("num_buffers", [None, 6])
 @pytest.mark.parametrize("model_type", ["glm5_next_text", "deepseek_v4"])
 def test_no_reuse_preserves_native_descriptors(num_buffers, model_type):
-    state = MambaSpec(block_size=2, shapes=((4,),), dtypes=(torch.int8,), mamba_cache_mode="align")
+    state = LegacyMambaSpec(block_size=2, shapes=((4,),), dtypes=(torch.int8,), mamba_cache_mode="align")
     names = [f"model.layers.{index}.state" for index in range(6)]
     config = _native_config([KVCacheGroupSpec(names, state)])
     original_tensors = tuple(config.kv_cache_tensors)

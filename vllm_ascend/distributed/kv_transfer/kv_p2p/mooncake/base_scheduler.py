@@ -17,11 +17,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 from zmq.constants import SocketOption, SocketType
 from zmq.error import Again
@@ -29,6 +25,11 @@ from zmq.error import Again
 from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
+)
+from vllm_ascend.core.kv_cache_compat import (
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -39,6 +40,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
+from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -188,7 +191,13 @@ class MooncakeMetadataThread(threading.Thread):
                 for tp_rank, worker_metadata in workers_by_tp_rank.items():
                     mismatched_fields = [
                         field_name
-                        for field_name in ("block_size", "num_blocks", "cp_kv_cache_interleave_size")
+                        for field_name in (
+                            "block_size",
+                            "num_blocks",
+                            "cp_kv_cache_interleave_size",
+                            "hisparse_host_layers",
+                            "hisparse_shared_host",
+                        )
                         if getattr(worker_metadata, field_name) != getattr(reference, field_name)
                     ]
                     if mismatched_fields:
@@ -216,11 +225,15 @@ class MooncakeMetadataThread(threading.Thread):
                         )
                     if reference_layer_names is None:
                         reference_layer_names = worker_layer_names
-                    elif not self.use_kv_pp and worker_layer_names != reference_layer_names:
-                        raise ValueError(
-                            "Mooncake workers expose different KV-cache layers while KVPP is disabled: "
-                            f"PP rank {pp_rank}, PCP/TP rank {pcp_rank}/{tp_rank}"
-                        )
+                    elif not self.use_kv_pp:
+                        expected = reference_layer_names
+                        if reference.hisparse_shared_host and tp_rank != 0:
+                            expected = expected.difference(reference.hisparse_host_layers)
+                        if worker_layer_names != expected:
+                            raise ValueError(
+                                "Mooncake workers expose different KV-cache layers while KVPP is disabled: "
+                                f"PP rank {pp_rank}, PCP/TP rank {pcp_rank}/{tp_rank}"
+                            )
                     for local_layer_index, layer_name in enumerate(worker_metadata.layer_names):
                         layer_signature = (
                             worker_metadata.group_indices[local_layer_index],
@@ -302,6 +315,7 @@ class MooncakeMetadataThread(threading.Thread):
                 metadata_by_pcp_rank[pcp_rank] = MooncakePCPTransferMetadata(metadata_by_tp_rank=metadata_by_tp_rank)
 
             merged[pp_rank] = MooncakePPTransferMetadata(
+                hisparse_host_layers=reference.hisparse_host_layers,
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
@@ -338,7 +352,7 @@ class MooncakeMetadataThread(threading.Thread):
             self.ready_event.set()
 
     def _run_busy_loop(self, sock: Any) -> None:
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while not self.stop_event.is_set():
             try:
                 frames = sock.recv_multipart()
@@ -413,7 +427,7 @@ class MooncakeBaseConnectorScheduler:
         )
 
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
-        self.group_block_size = [group.kv_cache_spec.block_size for group in self.kv_cache_groups]
+        self.group_block_size = [get_group_layout(group).block_size for group in self.kv_cache_groups]
         self.group_unique_specs = [self._get_group_unique_specs(group) for group in self.kv_cache_groups]
         self.need_truncate = self._needs_prefill_token_truncation()
         self._logged_mamba_allocation = False
@@ -453,31 +467,34 @@ class MooncakeBaseConnectorScheduler:
         has_state_group = any(
             isinstance(spec, MambaSpec) for group_specs in self.group_unique_specs for spec in group_specs
         )
-        has_sliding_window_group = any(
-            isinstance(spec, SlidingWindowSpec) for group_specs in self.group_unique_specs for spec in group_specs
-        )
+        if vllm_version_is("0.34.0"):
+            has_sliding_window_group = any(
+                isinstance(spec, SlidingWindowSpec) for group_specs in self.group_unique_specs for spec in group_specs
+            )
+        else:
+            has_sliding_window_group = any(group.sliding_window_reach > 0 for group in self.kv_cache_groups)
         # D replays the final prompt token. P must retain SWA pages for that
         # same position rather than retire them for the next token's window.
         return uses_compressed_cache or has_state_group or has_sliding_window_group
 
     @staticmethod
     def _get_group_unique_specs(group: Any) -> list[Any]:
-        if not isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
-            return [group.kv_cache_spec]
+        if not isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
+            return [get_group_layout(group)]
 
         specs = []
         for layer_name in group.layer_names:
-            layer_spec = group.kv_cache_spec.kv_cache_specs[layer_name]
+            layer_spec = get_group_layout(group).kv_cache_specs[layer_name]
             if layer_spec not in specs:
                 specs.append(layer_spec)
         return specs
 
     def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
-        """Return prompt blocks while retaining evicted-block padding.
+        """Return transfer blocks clipped to the specified token endpoint.
 
-        Attention groups are clipped by their block size. Circular groups keep
-        their single state page. Mamba groups are not prompt-block aligned, so
-        only their speculative tail blocks are removed.
+        SWA groups retain only their window suffix, including null slots and an
+        unaligned boundary page. Circular groups keep their single state page.
+        Mamba groups only remove speculative tail blocks.
         """
         if not block_ids:
             return block_ids
@@ -504,7 +521,15 @@ class MooncakeBaseConnectorScheduler:
             else:
                 cp_size = max(1, self.dcp_size) if any(spec.dcp_sharded for spec in group_specs) else 1
                 num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
-                transfer_block_ids.append(blocks[:num_prompt_blocks])
+                end = min(len(blocks), num_prompt_blocks)
+                start = 0
+                if all(isinstance(spec, SlidingWindowSpec) for spec in group_specs):
+                    # Cover every layer's window and replay history in a uniform
+                    # group, plus one CP cycle for an unaligned boundary page.
+                    window = max(spec.sliding_window + spec.extra_retained_tokens for spec in group_specs)
+                    keep = cdiv(window, block_size * cp_size) + 1
+                    start = max(0, end - keep)
+                transfer_block_ids.append(blocks[start:end])
         return tuple(transfer_block_ids)
 
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
@@ -534,16 +559,14 @@ class MooncakeBaseConnectorScheduler:
         request._all_token_ids.pop()
         request.num_prompt_tokens -= 1
         request.max_tokens = 1
+        hash_block_size = self.kv_cache_config.hash_block_size
+        assert hash_block_size is not None
+        lookahead = self.vllm_config.num_hash_lookahead_tokens
         truncate_hashes = getattr(request, "truncate_block_hashes", None)
         if callable(truncate_hashes):
-            # The engine resolves hash geometry before creating the connector.
-            hash_block_size = self.kv_cache_config.hash_block_size
-            assert hash_block_size is not None
-            truncate_hashes(hash_block_size, self.vllm_config.num_hash_lookahead_tokens)
+            truncate_hashes(hash_block_size, lookahead)
         else:
-            # Older vLLM versions do not provide incremental hash truncation.
-            request.block_hashes.clear()
-        request.update_block_hashes()
+            truncate_block_hashes_fallback(request, hash_block_size, lookahead)
         params["_p_side_truncated"] = True
 
     def on_new_request(self, request: "Request") -> None:
@@ -560,11 +583,13 @@ class MooncakeBaseConnectorScheduler:
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         raise NotImplementedError
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
-        """Return prompt tokens that will be loaded from a remote producer."""
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
+        """Return remote prompt tokens, allowing subclasses to defer admission."""
         params = request.kv_transfer_params
         logger.debug(
-            "MooncakeConnector get_num_new_matched_tokens: num_computed_tokens=%s, kv_transfer_params=%s",
+            "MooncakeConnector get_num_new_matched_tokens: request_id=%s, num_computed_tokens=%s, "
+            "kv_transfer_params=%s",
+            request.request_id,
             num_computed_tokens,
             params,
         )

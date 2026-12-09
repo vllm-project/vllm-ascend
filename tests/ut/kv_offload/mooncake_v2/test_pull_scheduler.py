@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import threading
 import time
 from dataclasses import replace
@@ -12,8 +13,12 @@ import torch
 import zmq
 from cachetools import TTLCache
 from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import heartbeat as heartbeat_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
@@ -29,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     ACK_MSG,
+    DELAYED_FREE_STATUS_INTERVAL_SECONDS,
     DONE_RECVING_MSG,
     MooncakePullConnectorScheduler,
     MooncakeSchedulerRecvingThread,
@@ -41,6 +47,7 @@ from .helpers import (
     make_full_spec,
     make_mamba_spec,
     make_request,
+    make_sliding_spec,
     make_transfer_metadata,
 )
 
@@ -69,8 +76,8 @@ def make_sending_thread(
     )
 
 
-def make_pull_scheduler() -> MooncakePullConnectorScheduler:
-    scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
+def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
+    scheduler = scheduler_cls.__new__(scheduler_cls)
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
@@ -103,7 +110,9 @@ def test_sending_thread_merges_tp_private_and_pp_common_metadata() -> None:
     second = make_transfer_metadata(te_rpc_port=9001, local_ip="10.0.0.2", base_addrs=[[2000]])
 
     thread = make_sending_thread({0: first, 1: second}, tp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp is False
     pp_metadata = decoded.metadata_by_pp_rank[0]
@@ -139,7 +148,9 @@ def test_sending_thread_merges_layer_split_metadata_by_name() -> None:
     )
 
     thread = make_sending_thread({0: tp0, 1: tp1}, tp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp is True
     pp_metadata = decoded.metadata_by_pp_rank[0]
@@ -188,7 +199,9 @@ def test_sending_thread_aligns_different_tp_layer_orders() -> None:
     )
 
     thread = make_sending_thread({0: tp0, 1: tp1}, tp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     pp_metadata = decoded.metadata_by_pp_rank[0]
     assert pp_metadata.layer_names == ["layer.0", "layer.1"]
@@ -206,7 +219,9 @@ def test_sending_thread_accepts_pp_aware_keys() -> None:
     pp1 = make_transfer_metadata(layer_names=["pp1.layer"], base_addrs=[[3000]])
 
     thread = make_sending_thread({(0, 0): pp0, (1, 0): pp1}, pp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.metadata_by_pp_rank[0].layer_names == ["pp0.layer"]
     assert decoded.metadata_by_pp_rank[1].layer_names == ["pp1.layer"]
@@ -224,7 +239,9 @@ def test_sending_thread_groups_kvpp_layers_across_all_pcp_tp_workers() -> None:
         )
 
     thread = make_sending_thread(metadata, tp_size=2, pcp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     pp_metadata = decoded.metadata_by_pp_rank[0]
     assert decoded.use_kv_pp
@@ -248,9 +265,24 @@ def test_sending_thread_uses_configured_kvpp_when_worker_layers_match() -> None:
     }
 
     thread = make_sending_thread(metadata, tp_size=2, pcp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp
+
+
+def test_shared_host_only_rank_zero_publishes_main():
+    common = dict(hisparse_host_layers=("main",), hisparse_shared_host=True)
+    rank0 = replace(make_transfer_metadata(layer_names=["index", "main"], base_addrs=[[10], [20]]), **common)
+    rank1 = replace(make_transfer_metadata(layer_names=["index"], base_addrs=[[30]]), **common)
+    thread = make_sending_thread({0: rank0, 1: rank1}, tp_size=2)
+    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    pp = decoded.metadata_by_pp_rank[0]
+    assert pp.hisparse_host_layers == ("main",)
+    ranks = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank
+    assert ranks[0].kv_caches_base_addr == [[10], [20]]
+    assert ranks[1].kv_caches_base_addr == [[30], []]
 
 
 def test_sending_thread_rejects_layer_split_when_kvpp_is_disabled() -> None:
@@ -353,6 +385,134 @@ def test_sending_thread_force_frees_expired_request(monkeypatch: pytest.MonkeyPa
     assert thread.get_and_clear_finished_requests() == set()
 
 
+@pytest.fixture
+def status_logger(monkeypatch: pytest.MonkeyPatch) -> tuple[logging.Logger, list[logging.LogRecord]]:
+    """Return an isolated logger plus the records it emits.
+
+    A private Manager keeps the sample independent of a global
+    logging.disable() left behind by another test in the same process.
+    """
+    logger = logging.Logger("mooncake-status-test", logging.DEBUG)
+    logger.manager = logging.Manager(logging.RootLogger(logging.DEBUG))
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger.addHandler(_Capture())
+    monkeypatch.setattr(pull_scheduler, "logger", logger)
+    return logger, records
+
+
+def _pending_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if "pending_release" in r.getMessage()]
+
+
+@pytest.mark.parametrize("debug_enabled", [False, True])
+def test_delayed_free_status_loop_observes_only_in_debug(
+    monkeypatch: pytest.MonkeyPatch,
+    status_logger: tuple[logging.Logger, list[logging.LogRecord]],
+    debug_enabled: bool,
+) -> None:
+    """DEBUG disabled skips the sample entirely; enabled samples once per window.
+
+    The control loop must not pay for the diagnostic when DEBUG is off: no
+    clock read and no queue sampling. When enabled, the first iteration
+    samples a nonzero pending release and logs it exactly once.
+    """
+    logger, records = status_logger
+    thread = make_sending_thread()
+    thread.finished_requests.put("done")
+    logger.setLevel(logging.DEBUG if debug_enabled else logging.INFO)
+    clock = MagicMock(return_value=1000.0)
+    monkeypatch.setattr(pull_scheduler, "time", SimpleNamespace(monotonic=clock))
+    state_lock_mock = MagicMock()
+    thread.state_lock = state_lock_mock  # type: ignore[assignment]
+    finished_mock = MagicMock(wraps=thread.finished_requests)
+    thread.finished_requests = finished_mock  # type: ignore[assignment]
+    thread.stop_event.is_set = MagicMock(side_effect=[False, True])  # type: ignore[method-assign]
+    sock = MagicMock()
+    sock.recv_multipart.side_effect = zmq.Again()  # type: ignore[attr-defined]
+
+    thread._run_busy_loop(sock)
+
+    assert clock.call_count == int(debug_enabled)
+    assert finished_mock.qsize.call_count == int(debug_enabled)
+    assert len(_pending_lines(records)) == int(debug_enabled)
+    state_lock_mock.__enter__.assert_not_called()
+    sock.recv_multipart.assert_called_once()
+    assert finished_mock.get_nowait() == "done"
+
+
+def test_delayed_free_status_cadence_and_read_only(
+    monkeypatch: pytest.MonkeyPatch, status_logger: tuple[logging.Logger, list[logging.LogRecord]]
+) -> None:
+    """The sample runs on its cadence and never reaps, locks or drains.
+
+    An expired lease must stay in the ledger for the normal drain path, the
+    bookkeeping snapshot must not move, and a drain by the hook must still
+    return every queued id.
+    """
+    _, records = status_logger
+    thread = make_sending_thread()
+    clock = MagicMock(return_value=1000.0)
+    monkeypatch.setattr(pull_scheduler, "time", SimpleNamespace(monotonic=clock))
+    thread.add_delayed_request("expired")
+    thread.add_delayed_request("done")
+    thread._handle_finished_request("done")
+    records.clear()  # the lease-finish debug line is not a status sample
+    before = (dict(thread.delayed_free_requests), dict(thread.renewed_requests), thread.finished_requests.qsize())
+    clock.return_value += 40  # The reporter must not reap the expired lease.
+
+    thread._report_delayed_free_status()
+    lines = _pending_lines(records)
+    assert len(lines) == 1
+    assert lines[0].getMessage() == "Mooncake delayed-free status: engine_id=engine-p pending_release=1"
+    clock.return_value += DELAYED_FREE_STATUS_INTERVAL_SECONDS / 2
+    thread._report_delayed_free_status()
+    assert len(_pending_lines(records)) == 1
+    clock.return_value += DELAYED_FREE_STATUS_INTERVAL_SECONDS / 2
+    thread._report_delayed_free_status()
+    assert len(_pending_lines(records)) == 2
+    assert before == (
+        dict(thread.delayed_free_requests),
+        dict(thread.renewed_requests),
+        thread.finished_requests.qsize(),
+    )
+
+    assert thread.get_and_clear_finished_requests() == {"done", "expired"}
+    records.clear()
+    clock.return_value += DELAYED_FREE_STATUS_INTERVAL_SECONDS
+    thread._report_delayed_free_status()
+    assert _pending_lines(records) == []  # Empty queues stay silent.
+
+
+def test_delayed_free_status_failure_keeps_control_loop_running(
+    monkeypatch: pytest.MonkeyPatch, status_logger: tuple[logging.Logger, list[logging.LogRecord]]
+) -> None:
+    """A failing sample is logged and the control loop keeps serving.
+
+    The reporter shares the sending thread with DONE and heartbeat handling,
+    so an observation error must be swallowed and the loop must still reach
+    the socket receive path.
+    """
+    _, records = status_logger
+    thread = make_sending_thread()
+    monkeypatch.setattr(pull_scheduler, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+    finished_mock = MagicMock()
+    finished_mock.qsize.side_effect = RuntimeError("observation failed")
+    thread.finished_requests = finished_mock  # type: ignore[assignment]
+    thread.stop_event.is_set = MagicMock(side_effect=[False, True])  # type: ignore[method-assign]
+    sock = MagicMock()
+    sock.recv_multipart.side_effect = zmq.Again()  # type: ignore[attr-defined]
+
+    thread._run_busy_loop(sock)
+
+    assert [r.getMessage() for r in records] == ["Mooncake delayed-free status report failed"]
+    sock.recv_multipart.assert_called_once()
+
+
 def test_recving_thread_reuses_socket_after_ack_and_discards_it_on_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -437,6 +597,46 @@ def test_base_scheduler_clips_attention_and_keeps_mamba_state_blocks() -> None:
     )
 
     assert result == ([10, 11], [20, 21])
+
+
+@pytest.mark.parametrize(
+    "prompt_len,extra_retained_tokens,expected",
+    [
+        (17, 0, [100, 101]),
+        (128, 0, [103, 104, 105, 106, 107]),
+        (129, 0, [104, 105, 106, 107, 108]),
+        (128, 3, [102, 103, 104, 105, 106, 107]),
+        # Replay needs token 63 (page 3); the ordinary window starts in page 4.
+        (129, 3, [103, 104, 105, 106, 107, 108]),
+    ],
+)
+def test_pull_publishes_swa_tail_after_trimming_speculative_blocks(prompt_len, extra_retained_tokens, expected) -> None:
+    scheduler = make_pull_scheduler()
+    scheduler.group_unique_specs = [[replace(make_sliding_spec(), extra_retained_tokens=extra_retained_tokens)]]
+    assert scheduler._get_transfer_block_ids((list(range(100, 112)),), prompt_len) == (expected,)
+
+
+@pytest.mark.parametrize("extra_retained_tokens,first_block", [(0, 107), (80, 106)])
+def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens, first_block) -> None:
+    scheduler = make_pull_scheduler()
+    scheduler.group_block_size = [16, 16]
+    scheduler.group_unique_specs = [
+        [
+            replace(make_sliding_spec(), extra_retained_tokens=extra_retained_tokens),
+            replace(make_sliding_spec(), sliding_window=128),
+        ],
+        [make_full_spec()],
+    ]
+    blocks = (list(range(100, 120)), list(range(200, 220)))
+    assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
+    # Push and Pull share the same SWA suffix publication contract.
+    assert MooncakeBaseConnectorScheduler._get_transfer_block_ids(scheduler, blocks, 256) == (
+        list(range(first_block, 116)),
+        list(range(200, 216)),
+    )
+    # Intermediate P chunks still publish every allocated page.
+    partial = tuple(group[:4] for group in blocks)
+    assert scheduler._get_transfer_block_ids(partial, 256) == partial
 
 
 def test_get_num_new_matched_tokens_records_local_prefix() -> None:
@@ -714,59 +914,23 @@ class _StopLoop(BaseException):
 def test_base_scheduler_detects_state_and_compressed_prefill_truncation() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace()))
-    scheduler.group_unique_specs = [[make_full_spec()]]
+
+    def set_layouts(*specs):
+        scheduler.kv_cache_groups = [KVCacheGroupSpec([f"layer.{i}"], spec) for i, spec in enumerate(specs)]
+        scheduler.group_unique_specs = [scheduler._get_group_unique_specs(group) for group in scheduler.kv_cache_groups]
+
+    set_layouts(make_full_spec())
     assert scheduler._needs_prefill_token_truncation() is False
 
     scheduler.vllm_config.model_config.hf_config.compress_ratios = [2]
     assert scheduler._needs_prefill_token_truncation() is True
 
     scheduler.vllm_config.model_config.hf_config.compress_ratios = None
-    scheduler.group_unique_specs = [[make_full_spec()], [make_mamba_spec()]]
+    set_layouts(make_full_spec(), make_mamba_spec())
     assert scheduler._needs_prefill_token_truncation() is True
 
-    scheduler.group_unique_specs = [[make_full_spec()], [make_circular_spec()]]
+    set_layouts(make_full_spec(), make_circular_spec())
     assert scheduler._needs_prefill_token_truncation() is False
-
-
-def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
-    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
-    scheduler.need_truncate = True
-    request = make_request(
-        prompt_token_ids=[1, 2, 3],
-        num_prompt_tokens=3,
-        _all_token_ids=[1, 2, 3],
-        kv_transfer_params={},
-        max_tokens=8,
-    )
-
-    request.block_hashes = ["full-prompt-hash"]
-    scheduler._truncate_request_for_prefill(request)
-    scheduler._truncate_request_for_prefill(request)
-
-    assert request.prompt_token_ids == [1, 2]
-    assert request._all_token_ids == [1, 2]
-    assert request.num_prompt_tokens == 2
-    assert request.max_tokens == 1
-    assert request.kv_transfer_params["_p_side_truncated"] is True
-    assert request.block_hashes == [(1, 2)]
-
-
-def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
-    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
-    scheduler.need_truncate = True
-    prompt_embeds = torch.arange(12).reshape(3, 4)
-    request = make_request(
-        prompt_token_ids=None,
-        prompt_embeds=prompt_embeds,
-        num_prompt_tokens=3,
-        _all_token_ids=[1, 2, 3],
-        kv_transfer_params={},
-    )
-
-    scheduler._truncate_request_for_prefill(request)
-
-    assert torch.equal(request.prompt_embeds, prompt_embeds[:2])
-    assert request.num_prompt_tokens == 2
 
 
 def test_sending_busy_loop_serves_metadata_and_completion_ack() -> None:
@@ -866,9 +1030,10 @@ def prefix_connector():
     return result
 
 
-def make_prefix_request(num_tokens, params, use_embeds=False):
+def make_prefix_request(num_tokens, params, use_embeds=False, block_hasher=None):
     request = Request(
         request_id="prefill",
+        block_hasher=block_hasher,
         prompt_token_ids=None if use_embeds else list(range(num_tokens)),
         prompt_embeds=torch.zeros(num_tokens, 4) if use_embeds else None,
         sampling_params=SamplingParams(max_tokens=8),
@@ -905,6 +1070,34 @@ def test_truncation_precedes_prefix_lookup(prefix_connector, num_tokens, use_emb
     prefix_connector.on_new_request(request)
     assert prefix_connector.get_num_new_matched_tokens(request, local_hit) == (0, False)
     assert request.num_prompt_tokens == num_tokens - 1
+
+
+@pytest.mark.parametrize(("lookahead", "tail", "use_embeds"), [(2, 0, True), (0, 1, False)])
+@pytest.mark.parametrize("disable_native_api", [False, True])
+def test_prefill_keeps_valid_prefix_hashes_without_rehashing(
+    prefix_connector, lookahead, tail, use_embeds, disable_native_api, monkeypatch
+):
+    scheduler = prefix_connector.connector_scheduler
+    scheduler.vllm_config.num_hash_lookahead_tokens = lookahead
+    hash_size = scheduler.kv_cache_config.hash_block_size
+    length = 2 * hash_size + lookahead + tail
+    monkeypatch.setattr(kv_cache_utils, "NONE_HASH", sha256("test-seed"), raising=False)
+    hash_prompt = get_request_block_hasher(hash_size, sha256, lookahead)
+    counted_hasher = MagicMock(wraps=hash_prompt)
+    request = make_prefix_request(length, {"do_remote_decode": True}, use_embeds, counted_hasher)
+    expected = make_prefix_request(length - 1, {}, use_embeds, hash_prompt)
+    assert len(request.block_hashes) == 2
+    if disable_native_api:
+        monkeypatch.setattr(request, "truncate_block_hashes", None, raising=False)
+    counted_hasher.reset_mock()
+
+    prefix_connector.on_new_request(request)
+    prefix_connector.on_new_request(request)
+
+    assert request.num_prompt_tokens == length - 1
+    assert request.block_hashes == expected.block_hashes
+    assert not request._prompt_embeds_per_block_hashes
+    counted_hasher.assert_not_called()
 
 
 @pytest.mark.parametrize("params", [None, {}, {"do_remote_prefill": True}, {"do_remote_decode": False}])
@@ -1056,7 +1249,9 @@ def test_sending_thread_aligns_indexer_replication_sizes_by_layer(sizes) -> None
         indexer_replication_sizes=list(reversed(sizes)),
     )
     thread = make_sending_thread({0: first, 1: second}, tp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
     assert decoded.metadata_by_pp_rank[0].indexer_replication_sizes == sizes
 
 
@@ -1077,14 +1272,18 @@ def test_sending_thread_merges_replication_for_split_layers() -> None:
         for rank, layer in enumerate(["layer.0", "layer.1"])
     }
     thread = make_sending_thread(workers, tp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
     assert decoded.metadata_by_pp_rank[0].indexer_replication_sizes == [0, 8]
 
 
 def test_sending_thread_publishes_cp_interleave() -> None:
     metadata = replace(make_transfer_metadata(), cp_kv_cache_interleave_size=128)
     thread = make_sending_thread({0: metadata})
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
     assert decoded.metadata_by_pp_rank[0].cp_kv_cache_interleave_size == 128
 
 
@@ -1844,6 +2043,7 @@ def test_consumer_always_starts_heartbeat_with_configured_interval(monkeypatch, 
     def init_base(self, vllm_config, engine_id, kv_cache_config):
         self.kv_transfer_config = config
         self.engine_id = engine_id
+        self.ascend_config = SimpleNamespace(sparse_kv_offload_config=None)
 
     monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init_base)
     logger = MagicMock()

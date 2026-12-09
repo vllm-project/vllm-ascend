@@ -30,11 +30,18 @@ Refer to [Supported Features List](../../user_guide/support_matrix/supported_mod
 
 Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the feature's configuration.
 
-All deployment examples on this page use Model Runner V2 with
-`VLLM_USE_V2_MODEL_RUNNER=1`. Every PD Prefill role uses PCP8 with TP1;
-Decode keeps PCP1.
+The deployment commands on this page use MTP for speculative decoding. On
+A3, GLM-5.3-Flash also supports DFlash2 speculative decoding with
+Model Runner V2: configure `"method": "dflash"` and use a matching
+`DFlash2DraftModel` checkpoint. See
+the [speculative decoding guide](../../user_guide/feature_guide/speculative_decoding.md)
+for details.
 
-The [A3 series PD example](#glm53-flash-5-3-a3) use Prefill Context
+All deployment examples on this page use Model Runner V2 with
+`VLLM_USE_V2_MODEL_RUNNER=1`. A3 PD deployments use TP1/PCP16 on Prefill.
+The 950DT and A2 PD deployments use TP1/PCP8 on Prefill. Decode uses PCP1.
+
+The [A3 series PD example](#glm53-flash-5-3-a3) uses Prefill Context
 Parallelism (PCP) and BF16 SSM state (`--mamba-ssm-cache-dtype bfloat16`).
 
 With native KDA, enabling PCP shards the KDA attention heads and recurrent
@@ -99,8 +106,30 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 ## 4 Installation
 
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
+
+`-v /root/.cache:/root/.cache` mounts the host's model cache. For weights elsewhere,
+add `-v <HOST_MODEL_PATH>:/models` to `docker run`, replacing `<HOST_MODEL_PATH>`
+with the actual absolute checkpoint directory, such as `/data/models/GLM-5.3-Flash`.
+Inside the container, set `MODEL_PATH=/models` in the serving scripts.
+
+`IMAGE` selects the software build; `NAME` identifies the container on its host.
+
+`--rm` removes the container when its main process exits. For a container that
+you want to reuse, omit `--rm`; resume it with `docker start -ai "$NAME"`.
+To leave an attached session without stopping it, use Ctrl-P followed by Ctrl-Q.
+With a detached container, enter it with `docker exec -it "$NAME" bash`.
+
+Run `npu-smi info` inside each container before starting vLLM. If it reports
+that the device is already used, check for other containers assigned the same
+NPUs using the [Ascend device-occupancy troubleshooting procedure](https://www.hiascend.com/document/detail/en/ModelZoo/releasedmodel/rmtes/rmtes_00014.html).
+Coordinate with their owners before stopping them; an empty compute-process
+list alone does not establish that a container has released its devices.
 
 === "950DT products"
 
@@ -111,30 +140,15 @@ Refer to [Using Docker](../../getting_started/installation.md#installation-prebu
     export NAME=vllm-ascend
 
     docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-7 \
     --name $NAME \
     --net=host \
     --shm-size=1g \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci_manager \
-    --device /dev/hisi_hdc \
-    --device /dev/ummu \
-    --device /dev/uburma \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
     -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
     -v /etc/hixlep/:/etc/hixlep/ \
     -v /root/.cache:/root/.cache \
     -v /usr/local/sbin:/usr/local/sbin \
-    -v /usr/local/dcmi:/usr/local/dcmi \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /usr/bin/urma_admin:/usr/bin/urma_admin \
     -v /lib/route.conf:/lib/route.conf \
     -itd $IMAGE bash
     ```
@@ -151,34 +165,11 @@ Refer to [Using Docker](../../getting_started/installation.md#installation-prebu
     # Run the container using the defined variables
     # If you use Docker bridge networking, expose the required ports for multi-node communication in advance.
     docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-15 \
     --name $NAME \
     --net=host \
     --shm-size=100g \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci8 \
-    --device /dev/davinci9 \
-    --device /dev/davinci10 \
-    --device /dev/davinci11 \
-    --device /dev/davinci12 \
-    --device /dev/davinci13 \
-    --device /dev/davinci14 \
-    --device /dev/davinci15 \
-    --device /dev/davinci_manager \
-    --device /dev/devmm_svm \
-    --device /dev/hisi_hdc \
-    -v /usr/local/dcmi:/usr/local/dcmi \
     -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-    -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
     -v /etc/hccn.conf:/etc/hccn.conf:ro \
     -v /root/.cache:/root/.cache \
     -it $IMAGE bash
@@ -203,21 +194,10 @@ Refer to [Using Docker](../../getting_started/installation.md#installation-prebu
     export MOONCAKE_SSD_PATH=/path/to/host/ssd
 
     docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-7 \
     --name $NAME \
     --net=host \
     --shm-size=500g \
-    --privileged \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci_manager \
-    --device /dev/devmm_svm \
-    --device /dev/hisi_hdc \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
@@ -268,7 +248,7 @@ are not interchangeable.
 | `--max-num-seqs`, `--max-num-batched-tokens` | Scheduler limits for sequences and tokens processed in an iteration, respectively. These are per engine, not aggregate proxy limits; tune them together with context length and memory capacity. |
 | `--gpu-memory-utilization` | Fraction of device memory budgeted to the model executor. Despite the flag name, it also applies to the NPU backend. Leave room for communication buffers and other device allocations. |
 | `--quantization ascend` | Selects the Ascend quantization loader for ModelSlim checkpoints. Use weights matching the selected hardware and quantization format. |
-| `--kv-cache-dtype`, `--attention_config.indexer_kv_dtype` | Select the attention and indexer KV cache formats. Follow the selected checkpoint and hardware example; the supported formats differ across platforms. |
+| `--kv-cache-dtype`, `--attention-config.indexer_kv_dtype` | Select the attention and indexer KV cache formats. Follow the selected checkpoint and hardware example; the supported formats differ across platforms. |
 | `--tool-call-parser glm47`, `--enable-auto-tool-choice` | Parse tool calls and allow automatic tool selection. Configure them on both API-serving roles in a PD deployment. |
 | `--reasoning-parser` | Separates reasoning from the final answer. Use `glm47` for all examples on this page. |
 | `--safetensors-load-strategy prefetch` | Reads checkpoint files into the operating system page cache before workers load them. It can help with network or high-latency storage and needs sufficient host memory; it does not preload weights into NPU memory. See [vLLM weight-loading options](https://docs.vllm.ai/en/latest/configuration/engine_args/#--safetensors-load-strategy). |
@@ -281,7 +261,9 @@ are not interchangeable.
 
     - Quantized model `GLM-5.3-Flash-w8a8-mxfp8` can be deployed on 1 950DT products (96GB × 8).
 
-    Run the following script to execute online inference.
+    Run the following script to execute online inference. AIV selects the HCCL
+    collective expansion mode. The target model uses decode graphs and the MTP
+    draft runs in eager mode.
 
     ```shell
     # Replace with the checkpoint path recorded in Section 3.1.
@@ -289,6 +271,7 @@ are not interchangeable.
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE="AIV"
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -313,7 +296,7 @@ are not interchangeable.
       --enable-auto-tool-choice \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}'
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}'
     ```
 
 === "A3 series"
@@ -333,7 +316,9 @@ are not interchangeable.
     export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_BUFFSIZE=1024
 
-    vllm serve Eco-Tech/GLM-5.3-Flash-w8a8   \
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+
+    vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
       --port 8000 \
       --max-model-len 1048576 \
@@ -505,7 +490,24 @@ Before starting any role script, verify [Multi-node Communication Environment](.
 
 The 950DT products, A3 series and A2 series deployments use the same `launch_online_dp.py` script to
 start one vLLM process per local DP rank. Save it on every Prefill and Decode
-node before following the platform-specific instructions below.
+node before following the platform-specific instructions below. Save the
+code block below as `launch_online_dp.py` in the same working directory as the
+role scripts on each node. Use this tutorial's launcher, rather than a different
+copy found in an older image; its arguments and DP1 handling are part of these
+examples. Use `python3` in the same environment as `vllm`.
+
+With `--net=host`, `LOCAL_IP` is this host's peer-reachable communication IP,
+and `NIC_NAME` is the interface that owns it. Inspect them inside the container:
+
+```shell
+ip -br -4 addr
+ip route get "<PEER_HOST_IP>"
+```
+
+The route's `src` and `dev` identify the selected source IP and interface.
+Confirm they are the intended communication network on both hosts. Use that
+interface for the socket variables and its IP for `HCCL_IF_IP` and
+`VLLM_HOST_IP`.
 
 ```python
 import argparse
@@ -539,7 +541,6 @@ def run(args, devices, port, dp_rank):
         args.dp_address,
         args.dp_rpc_port,
         str(args.tp_size),
-        str(args.pcp_size),
     ]
     if args.dp_size == 1:
         with open(args.template, encoding="utf-8") as f:
@@ -580,8 +581,10 @@ if __name__ == "__main__":
 ```
 
 The launcher passes visible devices, engine port, global DP size, DP rank, DP
-address, DP RPC port, TP size, and PCP size to each role script as `$1` through
-`$8`. Each local DP rank uses TP×PCP devices. `--pcp-size` defaults to `1`.
+address, DP RPC port, and TP size to each role script as `$1` through `$7`.
+Each role script sets its PCP size explicitly. Keep the launcher
+`--pcp-size` equal to that value so each local DP rank receives TP×PCP
+devices. `--pcp-size` defaults to `1`.
 
 When `--dp-size 1` is selected, the launcher removes lines containing
 `--data-parallel-rank` or `--data-parallel-external-lb` before running the role
@@ -635,7 +638,7 @@ For DP>1, the launcher executes the role script without filtering.
               --data-parallel-address $5 \
               --data-parallel-rpc-port $6 \
               --tensor-parallel-size $7 \
-              --prefill-context-parallel-size $8 \
+              --prefill-context-parallel-size 8 \
               --enable-expert-parallel \
               --seed 1024 \
               --served-model-name glm \
@@ -660,8 +663,7 @@ For DP>1, the launcher executes the role script without filtering.
                 "enable_cpu_binding": true,
                 "enable_flashcomm1": true,
                 "enable_fused_mc2": 2,
-                "enable_shared_expert_dp": true,
-                "multistream_overlap_shared_expert": true
+                "enable_shared_expert_dp": true
               }' \
               --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
@@ -703,7 +705,7 @@ For DP>1, the launcher executes the role script without filtering.
               --data-parallel-address $5 \
               --data-parallel-rpc-port $6 \
               --tensor-parallel-size $7 \
-              --prefill-context-parallel-size $8 \
+              --prefill-context-parallel-size 1 \
               --enable-expert-parallel \
               --seed 1024 \
               --served-model-name glm \
@@ -752,7 +754,7 @@ For DP>1, the launcher executes the role script without filtering.
 
         ```shell
         P0_IP="<P0_IP>"
-        python launch_online_dp.py --template ./run_dp_template.sh \
+        python3 launch_online_dp.py --template ./run_dp_template.sh \
             --dp-size 1 --tp-size 1 --pcp-size 8 --dp-size-local 1 \
             --dp-rank-start 0 --dp-address "$P0_IP" --dp-rpc-port 12325 \
             --vllm-start-port 8000
@@ -762,7 +764,7 @@ For DP>1, the launcher executes the role script without filtering.
 
         ```shell
         D0_IP="<D0_IP>"
-        python launch_online_dp.py --template ./run_dp_template.sh \
+        python3 launch_online_dp.py --template ./run_dp_template.sh \
             --dp-size 8 --tp-size 1 --dp-size-local 8 \
             --dp-rank-start 0 --dp-address "$D0_IP" --dp-rpc-port 12325 \
             --vllm-start-port 8000
@@ -776,7 +778,7 @@ For DP>1, the launcher executes the role script without filtering.
     P0_IP="<P0_IP>"
     D0_IP="<D0_IP>"
 
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
         --host 0.0.0.0 --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
@@ -804,7 +806,7 @@ For DP>1, the launcher executes the role script without filtering.
       `--max-num-batched-tokens 32768`; Decode sets `60` and `360`,
       respectively. Tune these per-engine scheduler limits for the workload.
     - Prefill sets CPU binding, FlashComm1, fused MC2 (`2`),
-      shared-expert DP and multistream overlap. Its target and MTP draft
+      shared-expert DP. Its target and MTP draft
       run eagerly. Decode disables fused MC2 (`0`) and enables shared-expert
       multistream overlap and recomputation scheduling through `scheduler_config`.
       Decode uses `FULL_DECODE_ONLY` with `enable_npugraph_ex: true`,
@@ -827,9 +829,9 @@ For DP>1, the launcher executes the role script without filtering.
 
     #### A3 series {: #glm53-flash-5-3-a3 }
 
-    This example uses two A3 series servers. The Prefill node runs two
-    DP ranks with TP1/PCP8 (DP2/TP1/PCP8), and the Decode node runs eight DP ranks
-    with TP2 (DP8/TP2). Both layouts consume all 16 logical devices on their
+    This example uses two A3 series servers. The Prefill node runs one
+    DP rank with TP1/PCP16 (DP1/TP1/PCP16), and the Decode node runs 16 DP ranks
+    with TP1 (DP16/TP1). Both layouts consume all 16 logical devices on their
     respective servers. `MooncakeConnectorV2` transfers KV cache from the
     Prefill engines to the Decode engines.
 
@@ -840,7 +842,11 @@ For DP>1, the launcher executes the role script without filtering.
     communication; the socket interface variables still select the host
     network. Adjust the resource configuration for other network topologies.
 
-    Start Decode first, then Prefill. In another terminal, check `<DECODE_NODE_IP>:9900/health` through port `9907` and `<PREFILL_NODE_IP>:9081/health` through port `9082` with `curl --fail`. Start the proxy only after all ten endpoints respond successfully; inspect each launcher terminal if a rank fails to initialize.
+    Both role scripts enable the fastokens tokenizer backend. Ensure the
+    version of `fastokens` required by your vLLM build is installed in
+    each container.
+
+    In another terminal, check `<DECODE_NODE_IP>:9900/health` through port `9915` and `<PREFILL_NODE_IP>:9081/health` with `curl --fail`. Start the proxy only after all 17 endpoints respond successfully; inspect each launcher terminal if a rank fails to initialize.
 
     ##### A3 series Serving Scripts and Startup Commands
 
@@ -853,7 +859,7 @@ For DP>1, the launcher executes the role script without filtering.
     ```shell
     #!/usr/bin/env bash
     # Usage: bash run_p.sh <visible_devices> <http_port> <dp_size> \
-    #   <dp_rank> <dp_address> <rpc_port> <tp_size> <pcp_size>
+    #   <dp_rank> <dp_address> <rpc_port> <tp_size>
 
     # This A3 series supernode uses HCCS; its device RoCE ports are down.
     export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["hccs:device"]}'
@@ -863,14 +869,18 @@ For DP>1, the launcher executes the role script without filtering.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
     export HCCL_IF_IP="$LOCAL_IP"
+    export VLLM_USE_FASTOKENS=1
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_HOST_IP="$LOCAL_IP"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export ASCEND_RT_VISIBLE_DEVICES="$1"
+    export PYTHONHASHSEED=0
+    export ACL_OP_INIT_MODE=1
 
     exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -880,19 +890,20 @@ For DP>1, the launcher executes the role script without filtering.
       --data-parallel-address "$5" \
       --data-parallel-rpc-port "$6" \
       --tensor-parallel-size "$7" \
-      --prefill-context-parallel-size "$8" \
+      --api-server-count 1 \
+      --prefill-context-parallel-size 16 \
       --enable-expert-parallel \
       --enable-eplb \
-      --eplb-config '{"window_size":3000,"step_interval":3000,"num_redundant_experts":0,"use_async":true,"policy":"stair","communicator":"hixl"}' \
+      --eplb-config '{"window_size":300,"step_interval":300,"num_redundant_experts":0,"use_async":true,"policy":"stair","communicator":"hixl"}' \
       --seed 1024 \
       --served-model-name glm \
       --safetensors-load-strategy prefetch \
-      --max-num-seqs 32 \
+      --max-num-seqs 64 \
       --max-model-len 1048576 \
       --max-num-batched-tokens 16384 \
       --trust-remote-code \
       --quantization ascend \
-      --limit-mm-per-prompt '{"image":1}' \
+      --limit-mm-per-prompt '{"image":7,"video":0}' \
       --gpu-memory-utilization 0.92 \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
@@ -900,8 +911,10 @@ For DP>1, the launcher executes the role script without filtering.
       --kv-cache-dtype int8 \
       --prefix-cache-retention-interval None \
       --enforce-eager \
+      --use-replayssm \
+      --enable-prefix-caching \
       --mamba-ssm-cache-dtype bfloat16 \
-      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}' \
       --additional-config '{"enable_shared_expert_dp": true,"enable_fused_mc2":2}' \
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "engine_id": "0", "kv_port": "36680"}'
@@ -909,15 +922,17 @@ For DP>1, the launcher executes the role script without filtering.
 
     <a id="glm53-flash-a3-prefill-command"></a>
 
-    Start two TP1/PCP8 Prefill engines (total DP2). `--dp-address` uses the Prefill node IP.
-    The launcher assigns API ports `9081-9082`.
+    Start one TP1/PCP16 Prefill engine (total DP1). `--dp-address` uses the Prefill node IP.
+    Pass `--pcp-size 16` to the launcher so it assigns all 16 devices to this
+    engine. It assigns API port `9081` and strips the external DP rank option
+    for DP1.
 
     ```shell
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p.sh \
-      --dp-size 2 \
+      --dp-size 1 \
       --tp-size 1 \
-      --pcp-size 8 \
+      --pcp-size 16 \
       --dp-address "<PREFILL_NODE_IP>" \
       --vllm-start-port 9081
     ```
@@ -926,7 +941,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     On the Decode node, save the following script as `run_d.sh`. Decode uses
     `FULL_DECODE_ONLY` graph mode for the target model, enables graph mode
-    for the MTP draft model, and enables FlashComm1.
+    for the MTP draft model, and disables FlashComm1.
 
     ```shell
     #!/usr/bin/env bash
@@ -940,14 +955,18 @@ For DP>1, the launcher executes the role script without filtering.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
     export HCCL_IF_IP="$LOCAL_IP"
+    export VLLM_USE_FASTOKENS=1
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_HOST_IP="$LOCAL_IP"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export ASCEND_RT_VISIBLE_DEVICES="$1"
+    export PYTHONHASHSEED=0
+    export ACL_OP_INIT_MODE=1
 
     exec vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -966,20 +985,25 @@ For DP>1, the launcher executes the role script without filtering.
       --max-num-batched-tokens 240 \
       --trust-remote-code \
       --quantization ascend \
-      --limit-mm-per-prompt '{"image":1}' \
+      --limit-mm-per-prompt '{"image":7,"video":0}' \
       --gpu-memory-utilization 0.92 \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
       --kv-cache-dtype int8 \
+      --use-replayssm \
+      --enable-prefix-caching \
       --mamba-ssm-cache-dtype bfloat16 \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}' \
       --additional-config '{
-        "multistream_overlap_shared_expert": true,
+        "multistream_overlap_shared_expert": false,
         "scheduler_config": {"recompute_scheduler_enable": true},
         "enable_shared_expert_dp": true,
-        "enable_flashcomm1": true
+        "enable_flashcomm1": false,
+        "enable_fused_mc2": 2,
+        "finegrained_tp_config": {"qkv_iproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":1},
+        "ascend_compilation_config": {"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}
       }' \
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "engine_id": "1", "kv_port": "36580"}'
@@ -987,14 +1011,14 @@ For DP>1, the launcher executes the role script without filtering.
 
     <a id="glm53-flash-a3-decode-command"></a>
 
-    Start eight TP2 Decode engines (total DP8). `--dp-address` uses the Decode node
-    IP. The launcher assigns API ports `9900-9907`.
+    Start 16 TP1 Decode engines (total DP16). `--dp-address` uses the Decode node
+    IP. The launcher assigns API ports `9900-9915`.
 
     ```shell
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d.sh \
-      --dp-size 8 \
-      --tp-size 2 \
+      --dp-size 16 \
+      --tp-size 1 \
       --dp-address "<DECODE_NODE_IP>" \
       --vllm-start-port 9900
     ```
@@ -1006,22 +1030,22 @@ For DP>1, the launcher executes the role script without filtering.
     After all Prefill and Decode engines are ready, open another terminal in
     the Prefill container and start the
     [load-balancing proxy](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
-    The proxy listens on port `8081`, distributes requests across Prefill
-    endpoints `9081-9082`, and then forwards Decode work to endpoints
-    `9900-9907`.
+    The proxy listens on port `8081`, sends Prefill requests to
+    endpoint `9081`, and then forwards Decode work to endpoints
+    `9900-9915`.
 
     ```shell
     #!/usr/bin/env bash
 
     P_IP="${P_IP:-<PREFILL_NODE_IP>}"
-    P_N=${P_N:-2}
+    P_N=${P_N:-1}
     P_PORT0=${P_PORT0:-9081}
     D_IP="${D_IP:-<DECODE_NODE_IP>}"
-    D_N=${D_N:-8}
+    D_N=${D_N:-16}
     D_PORT0=${D_PORT0:-9900}
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
       --host 0.0.0.0 \
       --port 8081 \
       --prefiller-hosts $(printf "$P_IP %.0s" $(seq 1 "$P_N")) \
@@ -1032,36 +1056,48 @@ For DP>1, the launcher executes the role script without filtering.
 
     **Key Parameter Descriptions**
 
-    - Prefill uses DP2/TP1/PCP8: each of its two engines receives eight
-      devices from `launch_online_dp.py`. Decode uses DP8/TP2: each of its
-      eight engines receives two devices. Both roles use all 16 logical devices
+    - Prefill uses DP1/TP1/PCP16: its engine receives 16
+      devices from `launch_online_dp.py`. Decode uses DP16/TP1: each of its
+      16 engines receives one device. Both roles use all 16 logical devices
       on their respective A3 series nodes.
     - `--data-parallel-address` and `--data-parallel-rpc-port` coordinate DP
       ranks within one role. Prefill and Decode use their respective node IPs.
       The default RPC port `12325` can be reused on the separate hosts.
     - `ASCEND_RT_VISIBLE_DEVICES="$1"` selects the launcher-assigned devices
       for each engine.
-    - Prefill API ports are `9081-9082`; Decode API ports are `9900-9907`.
-      All ten endpoints must be reachable from the proxy.
+    - The Prefill API port is `9081`; Decode API ports are `9900-9915`.
+      All 17 endpoints must be reachable from the proxy.
     - Both roles use Model Runner V2, INT8 main KV cache,
-      `--max-model-len 1048576`, MTP3, and
-      `--mamba-ssm-cache-dtype bfloat16`. Prefix caching uses the model default.
+      `--max-model-len 1048576`, MTP5, and
+      `--mamba-ssm-cache-dtype bfloat16`. Both roles explicitly enable ReplaySSM and prefix caching.
     - Prefill runs the target eagerly and enables draft graph execution.
       It enables asynchronous EPLB with the `stair` policy and `hixl`
-      communicator. The Prefill configuration sets `enable_fused_mc2` to `2`
+      communicator, a window and step interval of 300, and zero redundant
+      experts. The Prefill configuration sets `enable_fused_mc2` to `2`
       and `enable_shared_expert_dp` to `true`.
-    - Prefill uses `--max-num-seqs 32` and
+    - The shorter EPLB window and interval give faster feedback in short
+      benchmark or accuracy runs. A smaller window uses fewer load samples,
+      and a shorter interval can increase how often experts are rearranged
+      and reduce stability. For production, use the defaults of
+      `window_size=1000` and `step_interval=3000`. See
+      [Asynchronous EPLB](../../user_guide/feature_guide/expert_parallelism_load_balancer.md#asynchronous-eplb).
+    - Prefill uses `--max-num-seqs 64` and
       `--max-num-batched-tokens 16384`. Decode uses `40` and `240`, respectively.
-    - Decode uses `FULL_DECODE_ONLY` with default capture sizes, FlashComm1,
-      shared-expert DP and multistream
-      overlap. Recompute scheduling is enabled through `scheduler_config`.
-    - Both roles explicitly limit image input to one image per prompt.
+    - Decode uses `FULL_DECODE_ONLY` with default capture sizes and NPUGraph Ex.
+      It sets `enable_shared_expert_dp` to `true` and uses fused MC2 mode 2.
+      Static Kernel, Super Kernel, FlashComm1 and shared-expert multistream
+      overlap are disabled.
+      QKV input-projection TP is 8 and output-projection TP is 1.
+      Recompute scheduling is enabled through
+      `scheduler_config.recompute_scheduler_enable` in `--additional-config`.
+    - Both roles allow up to seven images per prompt and disable video input.
     - `MooncakeConnectorV2` uses `kv_producer` and engine ID `0` on Prefill,
       and `kv_consumer` and engine ID `1` on Decode. These IDs identify the
       roles in this deployment. Base KV ports are `36680` and `36580`.
     - The HCCS resource settings select device communication; `HCCL_IF_IP`
-      and the socket interface variables select the host network. The DP RPC,
-      API, Mooncake and proxy ports must be available on the respective hosts.
+      and the socket interface variables select the host network. Both roles
+      set `HCCL_BUFFSIZE=1024`. The DP RPC, API, Mooncake and proxy ports
+      must be available on the respective hosts.
 
 === "A2 series"
 
@@ -1101,7 +1137,7 @@ For DP>1, the launcher executes the role script without filtering.
     ```shell
     #!/usr/bin/env bash
     # Usage: bash run_p.sh <visible_devices> <http_port> <dp_size> \
-    #   <dp_rank> <dp_address> <rpc_port> <tp_size> <pcp_size>
+    #   <dp_rank> <dp_address> <rpc_port> <tp_size>
 
     : "${LOCAL_IP:?Set LOCAL_IP in the P0 or P1 wrapper}"
     : "${NIC_NAME:?Set NIC_NAME in the P0 or P1 wrapper}"
@@ -1134,7 +1170,7 @@ For DP>1, the launcher executes the role script without filtering.
       --data-parallel-address "$5" \
       --data-parallel-rpc-port "$6" \
       --tensor-parallel-size "$7" \
-      --prefill-context-parallel-size "$8" \
+      --prefill-context-parallel-size 8 \
       --enable-expert-parallel \
       --enable-chunked-prefill \
       --enable-prefix-caching \
@@ -1147,7 +1183,7 @@ For DP>1, the launcher executes the role script without filtering.
       --trust-remote-code \
       --quantization ascend \
       --kv-cache-dtype int8 \
-      --attention_config.indexer_kv_dtype int8 \
+      --attention-config.indexer_kv_dtype int8 \
       --gpu-memory-utilization 0.9 \
       --async-scheduling \
       --tool-call-parser glm47 \
@@ -1203,7 +1239,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     ```shell
     # P0
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p0.sh \
       --dp-size 2 \
       --tp-size 1 \
@@ -1215,7 +1251,7 @@ For DP>1, the launcher executes the role script without filtering.
       --vllm-start-port 9081
 
     # P1
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_p1.sh \
       --dp-size 2 \
       --tp-size 1 \
@@ -1236,7 +1272,7 @@ For DP>1, the launcher executes the role script without filtering.
     ```shell
     #!/usr/bin/env bash
     # Usage: bash run_d.sh <visible_devices> <http_port> <dp_size> \
-    #   <dp_rank> <dp_address> <rpc_port> <tp_size> <pcp_size>
+    #   <dp_rank> <dp_address> <rpc_port> <tp_size>
 
     : "${LOCAL_IP:?Set LOCAL_IP in the D0 or D1 wrapper}"
     : "${NIC_NAME:?Set NIC_NAME in the D0 or D1 wrapper}"
@@ -1286,7 +1322,7 @@ For DP>1, the launcher executes the role script without filtering.
       --trust-remote-code \
       --quantization ascend \
       --kv-cache-dtype int8 \
-      --attention_config.indexer_kv_dtype int8 \
+      --attention-config.indexer_kv_dtype int8 \
       --gpu-memory-utilization 0.92 \
       --async-scheduling \
       --tool-call-parser glm47 \
@@ -1350,7 +1386,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     ```shell
     # D0
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d0.sh \
       --dp-size 8 \
       --tp-size 2 \
@@ -1360,7 +1396,7 @@ For DP>1, the launcher executes the role script without filtering.
       --vllm-start-port 9900
 
     # D1
-    python launch_online_dp.py \
+    python3 launch_online_dp.py \
       --template ./run_d1.sh \
       --dp-size 8 \
       --tp-size 2 \
@@ -1370,24 +1406,9 @@ For DP>1, the launcher executes the role script without filtering.
       --vllm-start-port 9900
     ```
 
-    ##### Startup order
-
-    Start the services in this order: the first node of each group, the
-    remaining nodes, then the proxy.
-
-    1. Complete the container and multi-node communication checks on all
-       four nodes.
-    2. Start P0 with the launcher command above (`--dp-rank-start 0`). P0
-       hosts the Prefill API endpoint and the Prefill DP master.
-    3. Start D0 with its launcher command (`--dp-rank-start 0`). D0 hosts
-       the Decode DP master and four API endpoints.
-    4. Immediately after launching P0 and D0, start P1 and D1 with their
-       commands (`--dp-rank-start 1` and `--dp-rank-start 4`). Each DP group
-       completes initialization after all its ranks have started.
-    5. After all ten engines are ready, verify the API endpoints on P0, D0,
-       and D1 with `curl http://127.0.0.1:<port>/v1/models` and check the
-       headless P1 initialization logs. Start the proxy, then send requests
-       to `<PREFILL_NODE0_IP>:8081`.
+    After all ten engines are ready, verify the API endpoints on P0, D0,
+    and D1 with `curl http://127.0.0.1:<port>/v1/models` and check the
+    headless P1 initialization logs.
 
     <a id="glm53-flash-a2-proxy"></a>
 
@@ -1406,7 +1427,7 @@ For DP>1, the launcher executes the role script without filtering.
     D1_IP="${D1_IP:-<DECODE_NODE1_IP>}"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
       --host 0.0.0.0 \
       --port 8081 \
       --prefiller-hosts "$P0_IP" \
@@ -1419,7 +1440,7 @@ For DP>1, the launcher executes the role script without filtering.
 
     - A2 series uses global DP2/TP1/PCP8 Prefill and DP8/TP2 Decode, with each
       role spread across two nodes with eight devices per node. A3 ordinary PD uses
-      DP2/TP1/PCP8 Prefill and DP8/TP2 Decode, each on one node with 16 logical devices.
+      DP1/TP1/PCP16 Prefill and DP16/TP1 Decode, each on one node with 16 logical devices.
     - P0 and P1 use the shared launcher with one local DP rank each. P0
       exposes the Prefill API with `--api-server-count 1`; P1 is headless.
       D0 and D1 each run four API-serving TP2 engines(total DP8) through their
@@ -1481,29 +1502,23 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     Reuse the Prefill TP1/PCP8/DP1 and Decode TP1/PCP1/DP8 topology,
     launcher and proxy from [Section 5.3](#glm53-flash-5-3-950dt).
     Both roles use EP8, FP8 main KV cache and an FP8 indexer.
-    For this pool example, keep `--max-model-len 133120`,
-    `--limit-mm-per-prompt '{"image": 1, "video": 0}'` and explicit
-    `--enable-chunked-prefill` on both roles. Prefill uses
-    `HCCL_BUFFSIZE=3072`, `--max-num-seqs 256`,
-    `--max-num-batched-tokens 24576`, `--gpu-memory-utilization 0.9` and
-    `multistream_overlap_shared_expert: true`; keep `enable_flashcomm1: false`,
-    `enable_fused_mc2: 0` and `enable_shared_expert_dp: false` on Prefill.
-    Retain `PYTHONHASHSEED=0`, `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`
-    and `--allowed-local-media-path /` on both roles. Decode uses
-    `HCCL_BUFFSIZE=1024`,
-    `--max-num-seqs 30`, `--max-num-batched-tokens 120`,
-    `enable_fused_mc2: 0` and `enable_npugraph_ex: false`.
+    Keep the ordinary PD serving parameters on both roles, including the
+    context length, multimodal limits, scheduling limits, HCCL buffer sizes,
+    memory utilization, MTP and role-specific tuning options. Apply only the
+    pooling changes below.
+    Add `PYTHONHASHSEED=0` and `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`
+    on both roles for the Memcache backend.
 
     Follow [Scenario 2: Memcache Backend](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
     for the Memcache backend configuration.
 
-    Keep prefix caching, chunked prefill and the hybrid KV cache manager
-    enabled. With prefix caching enabled, the model configuration selects
-    `mamba_cache_mode=align`, which is required by `AscendStoreConnector`.
-    Remove `--use-replayssm` from both role scripts for this pooling scenario.
-    Keep `use_layerwise=false` and PP=DCP=1. Do not enable
-    [RecoverSSM](../../user_guide/feature_guide/speculative_decoding.md)
-    for this deployment: its KV-transfer path does not accept `MultiConnector`.
+    Keep `--use-replayssm` and `--enable-prefix-caching` on both roles,
+    as in ordinary PD. Set `use_layerwise=true` for the Prefill
+    `AscendStoreConnector` and `use_layerwise=false` for Decode.
+
+    For cold traffic with a long shared prefix and different suffixes, try adding
+    [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the Prefill command.
+    Check HBM and pool usage, since retaining more checkpoints can increase cache use.
 
     1. On the Prefill node, replace the final `--kv-transfer-config`
        argument in `run_dp_template.sh` with the following fragment.
@@ -1532,7 +1547,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                   "kv_role": "kv_producer",
                   "kv_connector_extra_config": {
                     "backend": "memcache",
-                    "use_layerwise": false,
+                    "use_layerwise": true,
                     "lookup_rpc_port": '"$((37000 + $4))"'
                   }
                 }
@@ -1544,7 +1559,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     2. On the Decode node, replace the final `--kv-transfer-config`
        argument in `run_dp_template.sh` with the following fragment.
        Keep the remaining Decode flags from Section 5.3, including
-       `--device-ids "$1"`, the FP8 indexer, MTP5 and `FULL_DECODE_ONLY`.
+       `ASCEND_RT_VISIBLE_DEVICES="$1"`, the FP8 indexer, MTP5 and `FULL_DECODE_ONLY`.
 
         ```shell
           --kv-transfer-config \
@@ -1569,8 +1584,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                   "kv_connector_extra_config": {
                     "backend": "memcache",
                     "use_layerwise": false,
-                    "consumer_is_to_load": false,
-                    "consumer_is_to_put": false,
+                    "enable_lookup": false,
                     "lookup_rpc_port": '"$((37100 + $4))"'
                   }
                 }
@@ -1583,23 +1597,35 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     is `37000`; the Decode values are `37100-37107`. `lookup_rpc_port`
     identifies the local IPC endpoint between the pooling scheduler and
     worker. Prefill loads and saves pooled prefixes; Decode receives KV
-    cache through `MooncakeConnectorV2` and contributes DDR pool memory.
+    cache through `MooncakeConnectorV2` and contributes DRAM pool memory.
 
 === "A3 series"
 
     #### A3 series {: #glm53-flash-5-4-a3 }
 
-    This KV Cache Pool example uses DP2/TP1/PCP8 Prefill and DP8/TP2 Decode,
+    This KV Cache Pool example uses DP1/TP1/PCP16 Prefill and DP16/TP1 Decode,
     using Model Runner V2 and native KDA. Prepare separate `run_p.sh` and
     `run_d.sh` files for this scenario from the [A3 series PD example](#glm53-flash-5-3-a3).
-    Keep the ordinary PD serving parameters on both roles, including
-    `ASCEND_RT_VISIBLE_DEVICES="$1"`, INT8 main KV cache,
-    BF16 SSM state, MTP3, and the role-specific scheduling and tuning options.
-    Prefill uses 32 sequences and 16384 batched tokens; Decode uses 40
+    Before adding the pool connectors, restore these pool-specific settings:
+
+    - Use Prefill DP1/TP1/PCP16 and Decode DP16/TP1 with the startup commands below.
+    - Set `num_speculative_tokens` to `3` on both roles, remove `--use-replayssm`,
+      and set `--limit-mm-per-prompt` to `'{"image":1}'`.
+    - On Prefill, set EPLB `window_size` and `step_interval` to `3000`,
+      and `num_redundant_experts` to `0`; remove `--api-server-count 1`.
+    - On Decode, set `HCCL_BUFFSIZE=1024`; set `multistream_overlap_shared_expert`
+      to `true` and keep `enable_flashcomm1` at `false` for TP1.
+      Remove `enable_fused_mc2`, `finegrained_tp_config`, and
+      `ascend_compilation_config` from `--additional-config`.
+
+    Keep `ASCEND_RT_VISIBLE_DEVICES="$1"`, INT8 main KV cache,
+    BF16 SSM state, and the role-specific scheduling limits.
+    Prefill uses 64 sequences and 16384 batched tokens; Decode uses 40
     sequences and 240 batched tokens. Both roles limit image input to one image.
     Add `--enable-prefix-caching` for this pooling example.
     Add the Memcache environment settings and replace the connectors as
-    described below. Reuse the ordinary PD launch commands and proxy mapping.
+    described below. Use the pool launch commands below and override the proxy
+    engine counts for this topology.
 
     ##### Prepare the Memcache Backend
 
@@ -1628,9 +1654,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     commands below. Replace `<CONFIG_DIRECTORY>` with the absolute directory
     containing the configuration files on each node.
 
-    This example stores pooled KV cache in DDR memory on both the Prefill
+    This example stores pooled KV cache in DRAM memory on both the Prefill
     and Decode nodes. The Memcache LocalService initializes within each vLLM
-    worker, and each worker contributes `20GB` of DDR memory to the pool.
+    worker, and each worker contributes `20GB` of DRAM memory to the pool.
     Decode receives KV cache through `MooncakeConnectorV2`.
 
     On the Prefill node, create `mmc-meta.conf`:
@@ -1655,10 +1681,10 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    `dram.size` specifies the DDR capacity allocated per worker. Prefill
-    (DP2/TP1/PCP8) and Decode (DP8/TP2) each start 16 workers. At `20GB` per worker,
-    each node contributes `320GB`, for a total DDR pool capacity of `640GB`.
-    Reserve sufficient DDR memory for the operating system and vLLM. For
+    `dram.size` specifies the DRAM capacity allocated per worker. Prefill
+    (DP1/TP1/PCP16) and Decode (DP16/TP1) each start 16 workers. At `20GB` per worker,
+    each node contributes `320GB`, for a total DRAM pool capacity of `640GB`.
+    Reserve sufficient DRAM memory for the operating system and vLLM. For
     `device_sdma`, keep each non-zero size aligned to `1GB`.
 
     `world_size` is the maximum number of LocalServices supported by Memcache.
@@ -1698,9 +1724,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     and `use_layerwise` disabled for this configuration.
 
     Replace the final `--kv-transfer-config` argument in `run_p.sh` with the
-    following fragment. Apart from the prefix-caching change above, keep
-    the remaining A3 series Prefill flags from ordinary PD, including
-    `--max-num-seqs 32`.
+    following fragment. Keep the pool-specific overrides above and
+    the remaining A3 series Prefill flags, including
+    `--max-num-seqs 64`.
 
     ```shell
       --kv-transfer-config \
@@ -1730,9 +1756,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ```
 
     Replace the final `--kv-transfer-config` argument in `run_d.sh` with the
-    following fragment. Apart from the prefix-caching change above, keep
-    the remaining A3 series Decode flags from ordinary PD, including
-    `FULL_DECODE_ONLY` graph mode and the MTP configuration.
+    following fragment. Keep the pool-specific overrides above, including
+    MTP3 without ReplaySSM, and `FULL_DECODE_ONLY` graph mode.
 
     ```shell
       --kv-transfer-config \
@@ -1753,8 +1778,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
               "kv_connector_extra_config": {
                 "backend": "memcache",
                 "use_layerwise": false,
-                "consumer_is_to_load": false,
-                "consumer_is_to_put": false,
+                "enable_lookup": false,
                 "lookup_rpc_port": '"$((37100 + $4))"'
               }
             }
@@ -1764,14 +1788,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ```
 
     `$4` is the DP rank passed by `launch_online_dp.py`. Each engine must have a
-    unique `lookup_rpc_port`. The Prefill lookup values are `37000-37001`, and the
-    Decode lookup values are `37100-37107`. Keep the role-specific Mooncake KV
+    unique `lookup_rpc_port`. The Prefill lookup value is `37000`, and the
+    Decode lookup values are `37100-37115`. Keep the role-specific Mooncake KV
     base ports from [A3 series PD example](#glm53-flash-5-3-a3); its workers and schedulers derive their own
     ports from the topology.
 
     ##### Start the Services
 
-    Start the services in this order: Memcache MetaService → Decode → Prefill → Proxy. 
     Each vLLM worker initializes its Memcache LocalService during startup.
 
     1. In a separate terminal in the Prefill container, start MetaService.
@@ -1786,29 +1809,29 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        python -c "from memcache_hybrid import MetaService; MetaService.main()"
        ```
 
-    2. Start Decode with DP8/TP2. Wait until all eight engines on ports
-       `9900-9907` are ready and their Memcache LocalServices have reserved
-       the configured DDR pool memory.
+    2. Start Decode with DP16/TP1. Wait until all 16 engines on ports
+       `9900-9915` are ready and their Memcache LocalServices have reserved
+       the configured DRAM pool memory.
 
        ```shell
-       python launch_online_dp.py --template ./run_d.sh \
-         --dp-size 8 --tp-size 2 --dp-address "<DECODE_NODE_IP>" \
+       python3 launch_online_dp.py --template ./run_d.sh \
+         --dp-size 16 --tp-size 1 --dp-address "<DECODE_NODE_IP>" \
          --vllm-start-port 9900
        ```
 
-    3. Start Prefill with DP2/TP1/PCP8. Wait until both engines on ports
-       `9081-9082` are ready and their Memcache LocalServices have reserved
-       the configured DDR pool memory.
+    3. Start Prefill with DP1/TP1/PCP16. Wait until the engine on port
+       `9081` is ready and its workers' Memcache LocalServices have reserved
+       the configured DRAM pool memory.
 
        ```shell
-       python launch_online_dp.py --template ./run_p.sh \
-         --dp-size 2 --tp-size 1 --pcp-size 8 --dp-address "<PREFILL_NODE_IP>" \
+       python3 launch_online_dp.py --template ./run_p.sh \
+         --dp-size 1 --tp-size 1 --pcp-size 16 --dp-address "<PREFILL_NODE_IP>" \
          --vllm-start-port 9081
        ```
 
-    4. In a separate terminal, set `export D_N=8`, then run the
-       [A3 series proxy script](#glm53-flash-a3-proxy). It uses Prefill ports
-       `9081-9082` and Decode ports `9900-9907` for this pooling scenario.
+    4. In a separate terminal, set `export P_N=1 D_N=16`, then run the
+       [A3 series proxy script](#glm53-flash-a3-proxy). It uses Prefill port
+       `9081` and Decode ports `9900-9915` for this pooling scenario.
        Send requests to `<PREFILL_NODE_IP>:8081` using
        [Functional Verification](#6-functional-verification).
 
@@ -1821,11 +1844,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     successful pool saves, lookups, loads, and cache hits, and check Decode
     output for successful P→D transfers.
 
-    Capture the Prefill launcher's standard output and standard error when starting the service. Compare `vllm:ascend_store_load_get_keys_total` at each Prefill API's `/metrics` endpoint before and after repeating the prefix on the other Prefill rank: an increase records pool GET keys, unlike a local prefix-cache hit alone. Also verify that requests complete successfully; a GET counter alone does not prove a successful transfer or an accuracy result.
+    Capture the Prefill launcher's standard output and standard error when starting the service. Compare `vllm:ascend_store_load_get_keys_total` at the Prefill API's `/metrics` endpoint before and after repeating the prefix: an increase records pool GET keys, unlike a local prefix-cache hit alone. Also verify that requests complete successfully; a GET counter alone does not prove a successful transfer or an accuracy result.
 
-    The proxy distributes requests across two Prefill engines. A repeated
-    request can also hit an engine's local prefix cache; confirm pool load/hit
-    information on the other Prefill rank to verify shared pool reuse. Only
+    With one Prefill engine, a repeated request can hit its local prefix cache.
+    In an isolated validation deployment, start Prefill with
+    `VLLM_SERVER_DEV_MODE=1`. After the warm-up save completes, send
+    `POST /reset_prefix_cache?reset_external=false` to Prefill port `9081`.
+    Repeat the prefix after the local reset succeeds. Only
     complete, cacheable blocks are reused, so a partial trailing block can
     still require computation.
 
@@ -2033,14 +2058,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     ##### Start and verify the pool
 
-    Start the services in this order: MetaService, Decode, Prefill, then the
-    pool proxy. Start MetaService using Step 4 in the
+    Start MetaService using Step 4 in the
     [MemCache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend),
     with `MMC_META_CONFIG_PATH` pointing to `mmc-meta.conf`. Ensure the configured
     MetaService ports 5000/6000 and metrics port 8009 are reachable from all
     engine nodes.
 
-    Use the Section 5.3 launcher commands for D0/D1, then P0/P1 with the pool
+    Use the Section 5.3 launcher commands for the Prefill and Decode nodes with the pool
     role settings above. Wait for all eight Decode APIs on ports 8000-8003 and
     both Prefill APIs on port 8000 to become ready, and confirm the MemCache
     LocalServices initialize before starting the existing proxy on port 28000.
@@ -2130,24 +2154,24 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Follow the [vLLM-Ascend performance benchmark guide](../../developer_guide/performance_and_debug/performance_benchmark.md) for setup and workload examples. The [upstream vLLM benchmark reference](https://docs.vllm.ai/en/latest/benchmarking/) documents the shared benchmark CLI.
 
 ## 9 Performance Tuning
 
 ### 9.1 Recommended Configurations {: #91-atlas-800i-a3-pd-optimizations }
 
-The following optimizations are already enabled in the A3 series reference
+The following settings are used in the A3 series reference
 configuration in [A3 series PD example](#glm53-flash-5-3-a3). Use the same W8A8 weights
 and role-specific settings when reproducing the deployment.
 
 | Optimization | Role | Configuration | Purpose and constraints |
 | --- | --- | --- | --- |
-| FlashComm1 | Decode | `enable_flashcomm1: true` | Optimizes tensor-parallel communication. |
-| Prefill context parallelism | Prefill | `--prefill-context-parallel-size 8` | Each TP1 Prefill engine uses eight devices. |
+| FlashComm1 | Decode | `enable_flashcomm1: false` | Disabled in this TP1 Decode layout. |
+| Prefill context parallelism | Prefill | `--prefill-context-parallel-size 16` | The TP1 Prefill engine uses all 16 devices. |
 | Prefill MoE communication | Prefill | `enable_fused_mc2: 2`, `--enable-eplb` | Uses fused MoE communication and asynchronous EPLB with the `stair` policy and `hixl` communicator. |
-| Shared-expert overlap | Decode | `multistream_overlap_shared_expert: true` | Overlaps shared-expert execution with other work; the Decode configuration does not enable fused MC2. |
-| Decode execution | Decode | `FULL_DECODE_ONLY` | Reduces decode launch overhead. |
-| MTP | Prefill and Decode | `num_speculative_tokens: 3` | Uses draft graph execution on both roles; the Prefill target is eager. |
+| Shared-expert overlap | Decode | `multistream_overlap_shared_expert: false`, `enable_fused_mc2: 2` | Disables shared-expert overlap and enables fused MC2 mode 2. |
+| Decode execution | Decode | `FULL_DECODE_ONLY`, NPUGraph Ex | Uses graph execution with Static Kernel and Super Kernel disabled. |
+| MTP | Prefill and Decode | `num_speculative_tokens: 5` | Uses draft graph execution on both roles; the Prefill target is eager. |
 | KV capacity | Prefill and Decode | `--kv-cache-dtype int8` | Reduces KV cache memory consumption for long contexts. |
 
 ### 9.2 Tuning Guidelines {: #92-workload-specific-settings }
@@ -2155,16 +2179,29 @@ and role-specific settings when reproducing the deployment.
 The settings below refer to the [A3 series PD example](#glm53-flash-5-3-a3).
 Use the role-specific values in the 950DT products example when deploying on that hardware.
 
+A3 W8A8/INT8 and 950DT MXFP8/FP8 use different execution and memory
+layouts, so do not copy all optimization switches between them. For supported
+options and constraints, see [Additional Configuration](../../user_guide/configuration/additional_config.md),
+[Context Parallelism](../../user_guide/feature_guide/context_parallel.md) and
+[Graph Mode](../../user_guide/feature_guide/graph_mode.md).
+
 - Tune `--max-num-seqs` and `--max-num-batched-tokens` independently on each
-  role. The reference uses 32 sequences and 16384 batched tokens on Prefill,
+  role. The reference uses 64 sequences and 16384 batched tokens on Prefill,
   and 40 sequences and 240 batched tokens on Decode. Measure time to first
   token, time per output token, and throughput before changing these limits.
+- For workloads with stable shapes, consider setting
+  `ascend_compilation_config.enable_static_kernel` to `true` on Decode.
+  Enable it with caution because static kernel compilation can
+  substantially increase service startup time.
+- If chat-template rendering becomes a bottleneck on the Prefill frontend,
+  consider changing `--api-server-count 1` to `--api-server-count 4` in
+  `run_p.sh` to distribute the work across four API server processes.
 - Set `--max-model-len` to the required context length and adjust
   `--gpu-memory-utilization` to the available NPU memory. The reference uses
   1048576 tokens and a utilization of 0.92 on both roles.
-- Decode enables `recompute_scheduler_enable: true` to allow recomputation
-  on Prefill when Decode KV cache is insufficient. Keep it disabled on Prefill.
-- For repeated prefixes, use the DDR KV Cache Pool configuration in
+- Enable `scheduler_config.recompute_scheduler_enable` on Decode. Keep it
+  disabled on Prefill.
+- For repeated prefixes, use the DRAM KV Cache Pool configuration in
   [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool). Both
   Prefill and Decode contribute `20GB` per worker. Confirm pool hits when
   evaluating reuse benefits.
@@ -2177,7 +2214,7 @@ refer to [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blo
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: How to enable function calling for GLM-5.3-Flash?**
 
@@ -2192,3 +2229,7 @@ For common environment, installation, and general parameter issues, please refer
 - **Q: Does GLM-5.3-Flash support `enable_thinking: false`?**
 
   A: No, GLM-5.3-Flash does not support `enable_thinking`.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

@@ -1,10 +1,10 @@
 # Slash Commands
 
-vLLM Ascend supports slash commands in pull request comments to trigger CI workflows. See the [Permission](#permission) section for who can trigger each command.
+vLLM Ascend supports slash commands in pull request and issue comments to trigger CI workflows. See the [Permission](#permission) section for who can trigger each command.
 
 ## Available Commands
 
-### `/e2e`
+### /e2e
 
 Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path.
 
@@ -38,9 +38,9 @@ For doctests, run the **Doc Test** workflow manually in GitHub Actions, or let a
 
 Tests are run against both the community vLLM version and the latest release.
 
-### `/nightly`
+### /nightly
 
-Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `schedule_nightly_test_a2.yaml` and `schedule_nightly_test_a3.yaml`.
+Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `.github/workflows/configs/nightly_config.yaml`.
 
 **Usage:**
 
@@ -91,7 +91,7 @@ multi-node tests, pass a compact JSON map to select paths on each node:
 `--log-path '{"node0":"logs/leader.txt","node1":"/tmp/test-logs"}'`.
 To collect multiple paths from one node, repeat that node in a single
 mapping, for example
-`--log-path '{"node1":"logs/worker.txt","node1":"/tmp/test-logs"}'`.
+`--log-path '[{"node1":"logs/worker.txt"},{"node1":"/tmp/test-logs"}]'`.
 The equivalent list of single-path entries is also supported:
 `--log-path '[{"node1":"logs/worker.txt"},{"node1":"/tmp/test-logs"}]'`.
 Multiple paths from one node are placed under `path-1/`, `path-2/`, etc.
@@ -101,6 +101,13 @@ Single-node tests upload the selected paths as `download-artifact.tar.gz`. Missi
 paths are reported in the workflow log. System and credential directories
 cannot be selected.
 
+Nightly jobs can also upload paths without `--log-path`. Set a JSON array of
+files or directories in `.github/workflows/configs/log_download_defaults.json`,
+for example `["/root/ascend/log", "/tmp/test-logs"]`. Every node checks the
+same paths and archives the ones that exist locally. Missing configured paths
+are skipped on that node. A `--log-path` request adds paths for that run and
+continues to use the requested node mapping.
+
 > **Note**: When commenting on a PR, the tests run on the PR branch automatically in the triggered workflow; the `--branch` flag is primarily used in issue comments.
 
 **Common test case names (A2):**
@@ -109,7 +116,7 @@ cannot be selected.
 
 **Common test case names (A3):**
 
-`multi-node-deepseek-v3.2-W8A8-EP`, `mtpx-deepseek-r1-0528-w8a8`, `deepseek-r1-0528-w8a8`, `kimi-k2-thinking`, `qwen3-vl-235b-a22b-instruct-w8a8`, `custom-multi-ops`, ...
+`multi-node-deepseek-v3.2-W8A8-EP`, `mtpx-deepseek-r1-0528-w8a8`, `deepseek-r1-0528-w8a8`, `kimi-k2-thinking`, `qwen3-vl-235b-a22b-instruct-w8a8`, `custom-multi-ops`, etc.
 
 **Examples:**
 
@@ -163,11 +170,88 @@ cannot be selected.
 /nightly test_custom_op --branch releases/v0.24.0 --vllm-ref 84030bbe3d74d99bad477a3d2e37a973ccd8865c
 ```
 
-This triggers `workflow_dispatch` on both `schedule_nightly_test_a2.yaml` and `schedule_nightly_test_a3.yaml`.
+This triggers `workflow_dispatch` on the `schedule_nightly_test_*.yaml` workflows that carry the selected test cases.
 
 > **Note**: These `schedule_*` workflows do not declare a GitHub Actions `schedule:` (cron) trigger; they are dispatched externally via `workflow_dispatch`. See [CI workflow triggers and the schedule_ prefix](../developer_guide/contribution/testing.md#ci-workflow-triggers-and-the-schedule_-prefix).
 
-### `/cherry-pick`
+### /presmoke
+
+Build a "pre-merge" smoke image of this PR by dispatching the nightly image-build workflow (`schedule_nightly_image_build_with_base.yaml`). Both image layers are built from the PR head ref, so the code and Dockerfiles under review are the ones actually built — image-build breakage is caught before merging.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/presmoke <chip>...` | Build the selected chips: `a2`, `a3`, `310p`, `a5` |
+| `/presmoke all` | Build every chip |
+| `/presmoke ... --branch <name>` | Choose the branch whose standard tag is built (default `main`) |
+| `/presmoke ... --publish` | Also publish into the standard nightly image repositories (maintain/admin only) |
+
+**Examples:**
+
+```text
+# Build the PR image for two chips
+/presmoke a2 a3
+
+# Build every chip
+/presmoke all
+
+# Publish into the standard nightly image repositories (maintain/admin only)
+/presmoke all --publish
+```
+
+Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64). Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
+
+By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires maintain/admin on top of the triage+ the command itself needs.
+
+To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/nightly` (for example `/nightly test_custom_op --presmoke`); the flag only switches the image source, and `/presmoke` is the command that builds those images.
+
+### /weekly
+
+Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/nightly`; see the [`/nightly`](#nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/weekly`. The differences:
+
+| `/nightly` | `/weekly` |
+|---|---|
+| Test case names come from `nightly_config.yaml` | Test case names come from `weekly_config.yaml` |
+| Dispatches the `schedule_nightly_test_*.yaml` workflows | Dispatches the `schedule_weekly_test_*.yaml` workflows |
+
+**Examples:**
+
+```text
+# Run one weekly test case
+/weekly Kimi-K3-W4A8-A3-1M-PD
+
+# All weekly tests on a release branch
+/weekly all --branch releases/v0.24.0
+```
+
+**Permission:** users with triage+ permission on the repository only, like `/nightly`.
+
+> **Note**: `/nightly`, `/presmoke` and `/weekly` are all blocked during the nightly maintenance window (a Beijing-time `HH:MM-HH:MM` window, when enabled via the `NIGHTLY_COMMAND_BLOCK_WINDOW` repository variable). The bot replies that the command is temporarily disabled; retry after the window ends.
+
+### `/download`
+
+Download the models and datasets added by a PR to the CI model caches. Use it for PRs that change `.github/workflows/misc/model_dataset_list.json`: an NPU test cannot run a model that is not on the cluster disk yet, and the download itself is network bound, so it is delegated to the dedicated model-library pipeline instead of an NPU runner.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/download` | Download the models and datasets added by this PR |
+
+The command takes no arguments. It compares `.github/workflows/misc/model_dataset_list.json` at the PR head with `main`, flattens the `models` groups, and requests only the entries that `main` does not list yet. Requests are sent per cluster and only for clusters that receive something, so a PR adding a model to `models.a2` produces a single request and does not touch `a3` or `a5`. Datasets are not per cluster, so a new dataset is requested for every cluster. The pipeline is idempotent, so running the command again is cheap.
+
+The clusters and the `model_dataset_list.json` groups they carry are `a2` → `models.a2`; `a3` (800T disk) → `models.a3` + `models.310p`; `a3-560t` (560T disk used by the accuracy E2E tests) → `models.a3` + `models.310p`; `a5` → `models.a5`. The 310p tests mount the a3 volume, which is why `models.310p` travels with both a3 disks.
+
+The requests are dispatched to `ascend-gha-runners/sync-tools`, which routes each one to the right cluster disks. The workflow itself runs on a CPU runner, so no Ascend runner is occupied, and no repository secret is needed on the PR branch — the command also works for PRs from forks. The run waits up to 3 hours for the dispatched downloads, then comments the per-cluster result with a link to the workflow run.
+
+Adding the `model-dataset-download` label to a PR still triggers the same download. The command is only needed when that run cannot do the work, for example on a PR from a fork (the label-triggered run cannot read the repository secrets), or to retry after the list changed.
+
+**Manual download:** run the **model downloader** workflow from the Actions UI (`workflow_dispatch`). Its inputs are `models` and `datasets` (`org/name` ids, comma or newline separated) and `cluster` (`all`, `a2`, `a3`, `a3-560t` or `a5`). Only the selected clusters are requested, and the items are taken verbatim instead of being diffed against `main`, which makes this the way to repair a cache whose ledger drifted from `model_dataset_list.json`.
+
+> **Note**: unlike most other commands, `/download` does not accept a PR author exception. Only users with triage+ permission can trigger it, because the request is forwarded into another repository's workflow.
+
+### /cherry-pick
 
 Cherry-pick a PR's commits onto a specified target branch and create a new PR. This is useful for backporting fixes to release branches.
 
@@ -191,7 +275,7 @@ A new PR will be created with the title format `[Cherry-pick] <original_title> (
 
 If the cherry-pick encounters merge conflicts, the command will report the failure and the cherry-pick must be done manually.
 
-### `/revert`
+### /revert
 
 Revert a merged PR by creating a new PR that reverses its changes. The revert targets the same base branch the original PR was merged into.
 
@@ -209,7 +293,7 @@ Revert a merged PR by creating a new PR that reverses its changes. The revert ta
 
 A new PR will be created with the title format `[Revert] Revert "original_title" (#PR_NUMBER)` and a body linking back to the original PR and its merge commit.
 
-Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g., because the base branch has diverged significantly), the command will report the failure and the revert must be done manually.
+Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. because the base branch has diverged significantly), the command will report the failure and the revert must be done manually.
 
 ### `/run`
 
@@ -244,7 +328,67 @@ runs; it is evaluated when reviews are submitted instead.
 /run
 ```
 
-### `/rerun`
+### /main2main
+
+Maintain the `main2main` auto pull requests that the scheduled Main2Main flow
+opens from the `submitter-dev` fork. The command only acts on the PR it is
+commented on, and refuses personal `main2main` PRs whose author is not
+`submitter-dev`.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/main2main --rebase` | Rebase this PR onto the latest `main`, resolving conflicts, then request E2E on the new head |
+| `/main2main --fix` | Repair this PR's failing CI through a verified fix chain, then write the verified branch back (see below) |
+| `/main2main --resolve-review` | Address all open AI review findings and unresolved human review threads |
+| `/main2main --resolve-review F001 F002` | Address only the listed AI review findings |
+
+Conflict resolution runs the `main2main_flow` agent under deterministic guards
+(pin files keep their values, `.github/` is not rewritten, no conflict markers or
+Python syntax errors survive). A failed resolution aborts and leaves the branch
+untouched. `--resolve-review` pushes a follow-up commit, replies to every item,
+resolves the human threads it fixed, and asks AI Review to validate the result.
+Both actions request E2E on the new head, because `pr_test.yaml` does not run on
+`synchronize`.
+
+`--fix` runs a four-stage chain inside the shared `_main2main_pr_job.yaml`
+reusable workflow (mode `fix`): **scan** collects the
+PR's failing jobs together with their logs and per-target test-log artifacts,
+and classifies them — rebase-conflict or CSRC-drift signatures stop the chain
+with a pointer to `/main2main --rebase`, infrastructure failures are reported
+only (use `/rerun` for those), and real test/lint failures continue. **apply**
+runs one agent round over that evidence on the fork and publishes the result to
+a `main2main/fix/{pr}/r{round}` verification branch — the PR head does not move
+yet. **verify** reruns exactly the failed targets through the repository's own
+test selection (UT on the CPU groups, E2E on the hardware each test belongs
+to), matrixed over the vLLM versions the failures were seen on. **write-back**
+pushes the verified branch onto the PR head only after that verification is
+green (a round that routed nothing to the runner CI counts as green: its branch
+only carries the locally lint-verified fixes, and the re-armed full CI stays
+the final gate), then requests E2E on the new head. A red verification triggers
+exactly one retry round (the retry continues from the previous verification
+branch, so the earlier fix is never lost); after two rounds without green, the
+chain stops and reports.
+
+Both actions also write the fixed branch back to the fork's `main2main_baseline`
+ref when the branch's vLLM level is at least the baseline's, so the next daily
+Main2Main run inherits the fixes instead of re-hitting the same conflicts.
+
+The same rebase runs automatically for conflicting `submitter-dev` `main2main`
+PRs: the project's external scheduler fires a `main2main-patrol`
+`repository_dispatch` event at the repository every two hours, and the patrol
+jobs of `pr_main2main_command.yml` (which also hosts this command) pick it up.
+PR selection happens server-side, so the scheduler only supplies the event.
+
+The implementation lives in
+[`vllm-ascend/main2main_flow`](https://github.com/vllm-ascend/main2main_flow)
+(`main2main_flow/pr_maintenance`) and is installed by the
+`.github/workflows/scripts/install_main2main_flow.sh` script, which tracks
+that repository's `main` branch: fixes to the maintenance flow take effect
+without a vllm-ascend change.
+
+### /rerun
 
 Re-run failed CI workflows on the current PR commit. Useful when CI jobs failed or were cancelled due to infrastructure issues.
 
@@ -257,9 +401,9 @@ Only jobs that did not complete successfully are re-run (failed, cancelled, time
 /rerun
 ```
 
-### `/cancel`
+### /cancel
 
-Force-cancel all workflow runs on the current PR commit. This cancels runs directly triggered on the PR head commit, such as the automatic E2E CI workflow (`pr_test.yaml`). Workflows triggered by slash commands (e.g., `/e2e`, `/rerun`, `/nightly`) or downstream nightly/weekly workflows are **not** affected, as those run on the `main` branch.
+Force-cancel all workflow runs on the current PR commit. This cancels runs directly triggered on the PR head commit, such as the automatic E2E CI workflow (`pr_test.yaml`). Workflows triggered by slash commands (e.g., `/e2e`, `/rerun`, `/download`, `/nightly`) or downstream nightly/weekly workflows are **not** affected, as those run on the `main` branch.
 
 **Scope:**
 
@@ -269,7 +413,7 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 | `schedule_doc_getting_started_test.yaml` | `/rerun` command runs |
 | `schedule_doc_linkcheck.yaml` | `/nightly` / `/weekly` command runs |
 | `schedule_image_build_and_push.yaml` (if labeled) | Downstream nightly/weekly test workflows |
-| `labeled_download_model_dataset.yaml` | Scheduled / `workflow_dispatch` / `push` runs |
+| `pr_download_command.yml` | `/download` command runs |
 
 **Examples:**
 
@@ -280,11 +424,89 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 > Note: This uses the `force-cancel` API endpoint, which can cancel runs even when they are in a pending or queued state waiting for runners.
 
+### /ignore-owner
+
+Waive files from the [CODEOWNERS approval gate](../developer_guide/contribution/testing.md#codeowners-approval-gate) (the `ci-gate` job). This is a maintainer escape hatch for changes an owner approval would not add value for — for example small docs fixes a maintainer can judge directly — so use it sparingly: a waived file gets no owner review at all.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/ignore-owner <path>...` | Waive the matching files. Arguments are paths — a file, directory, or glob with CODEOWNERS pattern semantics — not an owner's `@handle` |
+| `/ignore-owner` | Waives the whole PR |
+| `/ignore-owner-clear` | Revokes the waiver |
+
+**Examples:**
+
+```text
+# Waive two files
+/ignore-owner docs/a.md docs/b.md
+
+# Waive a directory
+/ignore-owner vllm_ascend/ops/
+
+# Waive the whole PR
+/ignore-owner
+
+# Revoke the waiver
+/ignore-owner-clear
+```
+
+Use a new top-level PR comment with the command on its first line — inline review replies do not trigger it, and anything after the first line is ignored. Semantics:
+
+- Only users with **write** permission or above can use it. Unlike `/run`, the PR-author exemption does not apply: an author without write+ cannot waive their own reviewers.
+- The newest valid command replaces earlier ones. A command from a user without write+ is skipped rather than counted, so a drive-by comment can neither grant nor revoke a waiver.
+- The waiver persists for the lifetime of the PR, across pushes, and the commenter's permission is re-validated on every CI run — a waiver never outlives its author's access.
+- The handler re-runs only the gate — normally the single `ci-gate` job, never the NPU UT/E2E matrix — so a finished gate re-judges in both directions: a waiver turns a red gate green, and `/ignore-owner-clear` or a narrower command turns a stale green gate red again. Failures caused by code or tests stay red.
+- Every waived file is reported as a warning in the gate comment and the job log, so waivers stay visible. The CODEOWNERS health check (entries pointing at deleted paths) is never waivable.
+
+The authoritative decision is made by the `ci-gate` job itself (`.github/workflows/scripts/codeowner_gate.py`), which re-reads the PR comments on every run; the command handler only confirms and triggers the re-run. See the [CODEOWNERS approval gate](../developer_guide/contribution/testing.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
+
+### `/ai-review` family
+
+An allowlisted operator starts AI review by applying the `ai-review` label.
+The PR author or a listed operator can then request another round. See [AI Code Review](ai-review.md).
+
+| Command | Effect |
+|---|---|
+| `/ai-review explanation` | Request one review of the latest code, using the supplied explanation and existing findings |
+| `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Waive the selected open findings for the reviewed commit, update their inline annotations and recalculate the result without calling the model (allowlisted operators only) |
+| `/ai-review-stop` | Stop review and remove the review labels; reapply `ai-review` to restart (allowlisted operators only) |
+
+Use new top-level PR comments; inline replies do not trigger these commands.
+The bot appends feedback and the Actions link directly to your command
+comment. Rejections explain the reason there, including permissions and
+round limits. These messages do not count as review rounds. Review results
+update the bot's separate summary comment.
+
+### /wait-feedback
+
+The only issue-comment command: label an issue that is waiting for the reporter's reply. PR comments do not trigger it.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/wait-feedback` | Add the `wait-feedback` label to this issue (no arguments) |
+
+**Example:**
+
+```text
+/wait-feedback
+```
+
+The label drives stale management (`schedule_stale_manage.yaml`): when the issue receives a new comment, the label is removed automatically; if no feedback arrives for 7 days the issue is marked `stale`, and stale issues are closed after 14 more days of inactivity.
+
+**Permission:** a fixed allowlist of users maintained in the handler workflow, not repository roles — unauthorized users get a rejection reply.
+
 ## Behavior
 
-1. When you comment a slash command, a 👀 reaction is added to your comment to indicate it has been received
-2. The corresponding CI workflow is triggered asynchronously
-3. Upon completion, a 🎉 reaction and a summary comment are added
+The AI review family uses the feedback flow described above. Other commands
+use the general dispatcher flow:
+
+1. When you comment a slash command, a 👀 reaction is added to your comment to indicate it has been received.
+2. The corresponding CI workflow is triggered asynchronously.
+3. Upon completion, a 🎉 reaction and a summary comment are added.
 
 ## Scope
 
@@ -296,7 +518,17 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 | `/cancel` | ✅ | ❌ |
 | `/cherry-pick` | ✅ | ❌ |
 | `/revert` | ✅ | ❌ |
+| `/main2main` | ✅ | ❌ |
 | `/nightly` | ✅ | ❌ |
+| `/ai-review` | ✅ | ❌ |
+| `/ai-review-waive` | ✅ | ❌ |
+| `/ai-review-stop` | ✅ | ❌ |
+| `/download` | ✅ | ❌ |
+| `/presmoke` | ✅ | ❌ |
+| `/weekly` | ✅ | ❌ |
+| `/ignore-owner` | ✅ | ❌ |
+| `/ignore-owner-clear` | ✅ | ❌ |
+| `/wait-feedback` | ❌ | ✅ |
 
 ## Permission
 
@@ -308,6 +540,15 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 | `/cancel` | PR author, or users with triage+ permission on the repository |
 | `/cherry-pick` | PR author, or users with triage+ permission on the repository |
 | `/revert` | PR author, or users with triage+ permission on the repository |
+| `/main2main` | PR author, or users with triage+ permission on the repository |
 | `/nightly` | Users with triage+ permission on the repository only |
+| `/download` | Users with triage+ permission on the repository only |
+| `/presmoke` | Users with triage+ permission on the repository only |
+| `/weekly` | Users with triage+ permission on the repository only |
+| `/ignore-owner` / `/ignore-owner-clear` | Users with write+ permission on the repository only (no PR-author exception) |
+| `/wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
+| `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |
+| `/ai-review-waive` | Allowlisted operators |
+| `/ai-review-stop` | Allowlisted operators |
 
-Permission is verified via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).
+Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).

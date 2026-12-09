@@ -20,6 +20,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     triton_scalar_specialization_rep,
 )
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
@@ -223,7 +224,7 @@ class DsparkSwaIndicesKernel(AscendTritonJitKernel["DsparkSwaIndicesKernel.Compi
             window_size=int(window_size),
             block_size=int(block_size),
             index_w=W,
-            block_w=min(_DEFAULT_BLOCK_W, W),
+            block_w=min(_DEFAULT_BLOCK_W, triton.next_power_of_2(W)),
             row_pow2=triton.next_power_of_2(int(block_table_width)),
             q_pow2=triton.next_power_of_2(int(num_speculative_tokens) + 1),
             bt_stride=triton_scalar_specialization_rep(int(block_table_width)),
@@ -347,12 +348,6 @@ def build_dspark_swa_slot_indices_triton(
     """
 
     num_reqs = query_start_loc.shape[0] - 1
-    if index_width is None:
-        # Same alignment rule as dsa_v1._aligned_dspark_index_width.
-        min_width = int(window_size) + int(num_speculative_tokens)
-        index_width = ((min_width + 127) // 128) * 128
-    W = int(index_width)
-
     # num_decode_tokens avoids the only D2H sync on this path
     # (query_start_loc[num_reqs].item()).
     if num_decode_tokens is not None:
@@ -370,9 +365,15 @@ def build_dspark_swa_slot_indices_triton(
     num_query_per_req = int(num_query_per_req)
     if num_query_per_req < 1:
         raise ValueError(f"dspark_swa_indices num_query_per_req must be >= 1, got {num_query_per_req}")
+    min_width = int(window_size) + num_query_per_req
+    W = round_up(min_width, 128) if index_width is None else int(index_width)
+    if min_width > W:
+        raise ValueError(f"DSpark SWA index_width={W} must cover {min_width} visible positions")
     num_rows_padded = R_alloc * num_query_per_req
 
     if indices_output is not None:
+        if indices_output.shape[1:] != (1, W):
+            raise ValueError(f"DSpark SWA indices_output must have trailing shape (1, {W})")
         if indices_output.dtype != torch.int32:
             raise ValueError(f"dspark_swa_indices indices_output must be int32, got {indices_output.dtype}")
         out_slots = indices_output
@@ -420,7 +421,8 @@ def build_dspark_swa_slot_indices_triton(
 
     num_blocks = block_table.shape[1]
     row_pow2 = triton.next_power_of_2(num_blocks)
-    eff_block_w = min(block_w, W)  # BLOCK_W > INDEX_W would zero NUM_CB
+    # tl.arange needs a power-of-two tile even when the aligned width is 384.
+    eff_block_w = min(block_w, triton.next_power_of_2(W))
     num_cb = triton.cdiv(W, eff_block_w)
 
     # num_slots (R_alloc) stays unclamped so buffer-extent clamping of
