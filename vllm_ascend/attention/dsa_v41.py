@@ -13,8 +13,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-import os
-
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -358,7 +356,7 @@ def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
     return indices.unsqueeze(1).contiguous().int()
 
 
-def _make_turboquant_quantizer(force: bool = False):
+def _make_turboquant_quantizer():
     """Return the V4.1 TQ4 quantizer when this engine selected the TQ4 cache.
 
     ``None`` keeps the BF16 path byte-identical. The import stays local so a
@@ -375,27 +373,9 @@ def _make_turboquant_quantizer(force: bool = False):
         vllm_config = get_current_vllm_config()
     except Exception:  # pragma: no cover - construction outside an engine
         return None
-    if not force and not is_turboquant(vllm_config):
+    if not is_turboquant(vllm_config):
         return None
     return TurboQuantLatent(legacy_hadamard=True)
-
-
-def _make_swa_rotate_quantizer(role):
-    """P-side SWA rotation for a BF16 producer feeding a TQ4 consumer.
-
-    The TQ4 consumer rotates the query before the operator, so its SWA plane
-    must live in the rotated basis. A BF16 producer has no TQ4 cache and
-    therefore no quantizer; this helper creates one **only** for the
-    ``VLLM_ASCEND_DS41_TQ4_PD=1`` export lane and only for ratio 1/2 layers.
-    Ratio 0 layers stay on the untouched BF16 path on both sides.
-    """
-    if role.compress_ratio not in (1, 2):
-        return None
-    if not role.is_kv_source:
-        return None
-    if os.environ.get("VLLM_ASCEND_DS41_TQ4_PD") != "1":
-        return None
-    return _make_turboquant_quantizer(force=True)
 
 
 def _tq4_shadow_buffer(packed: torch.Tensor, head_dim: int) -> torch.Tensor:
@@ -504,13 +484,13 @@ class AscendDSAV41Impl:
             # it to BF16 before the operator. Pure-SWA layers (ratio 0) stay on
             # the untouched BF16 path.
             self.turboquant = _make_turboquant_quantizer()
-        # P-side BF16 -> TQ4 export: the producer has no TQ4 cache, so it gets a
-        # separate rotation object for the SWA plane. Do not reuse
-        # ``self.turboquant``: that would also switch the long-KV writer to the
-        # packed 258B path, which the BF16 producer must not do.
+        # Only the TQ4 consumer rotates its local SWA plane, because it rotates
+        # the query before the fused operator. The BF16 producer keeps its
+        # local SWA cache in the original basis: its own q and long-KV BF16
+        # plane are unrotated, so rotating only the SWA K/V would mix bases
+        # during producer prefill. The decode-side pull converter rotates the
+        # transferred SWA rows instead.
         self.swa_rotate = self.turboquant
-        if self.swa_rotate is None:
-            self.swa_rotate = _make_swa_rotate_quantizer(role)
         # BF16 read-side shadow of the TQ4 plane: allocated on the first
         # forward and shared by page geometry, see _tq4_shadow_buffer.
         self._tq4_token_ids = None
