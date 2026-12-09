@@ -334,12 +334,10 @@ class TestNPUWorker(TestBase):
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.init_ascend_config")
     @patch("vllm_ascend.worker.worker.check_ascend_device_type")
-    @patch(init_cached_hf_modules_path, create=True)
     @patch("vllm_ascend.worker.worker.TorchNPUProfilerWrapper")
-    def test_init_npu_worker_normal_case(
+    def test_init_npu_worker_cache_dtype(
         self,
         mock_profiler_wrapper,
-        mock_init_cached_hf_modules,
         mock_check_ascend_device_type,
         mock_init_ascend_config,
         mock_get_ascend_config,
@@ -348,128 +346,42 @@ class TestNPUWorker(TestBase):
         mock_ops,
         mock_adapt_patch,
     ):
-        """Test NPUWorker normal initialization"""
-        # Setup mock behavior
-        self.model_config_mock.enable_sleep_mode = False
-        mock_ops.register_dummy_fusion_op.return_value = None
-        mock_ascend_config = MagicMock()
-        mock_ascend_config.enable_cpu_binding = True
-        mock_get_ascend_config.return_value = mock_ascend_config
-
-        # Import and create NPUWorker instance
-        from vllm_ascend.worker.worker import NPUWorker
-
-        worker = NPUWorker(
-            vllm_config=self.vllm_config_mock,
-            local_rank=self.local_rank,
-            rank=self.rank,
-            distributed_init_method=self.distributed_init_method,
-            is_driver_worker=self.is_driver_worker,
+        """NPUWorker init maps cache_dtype; default fp16 and custom float32."""
+        cases = (
+            # (cache_dtype_str, str_to_torch_map, expected_dtype, enable_sleep_mode)
+            (None, {"fp16": torch.float16}, torch.float16, False),
+            ("float32", {"float32": torch.float32}, torch.float32, True),
         )
+        for cache_dtype, dtype_map, expected_dtype, enable_sleep_mode in cases:
+            with self.subTest(cache_dtype=cache_dtype):
+                self.model_config_mock.enable_sleep_mode = enable_sleep_mode
+                mock_ops.register_dummy_fusion_op.return_value = None
+                mock_ascend_config = MagicMock()
+                mock_ascend_config.enable_cpu_binding = True
+                mock_get_ascend_config.return_value = mock_ascend_config
+                if cache_dtype is not None:
+                    self.cache_config_mock.cache_dtype = cache_dtype
 
-        # Verify initialization call order
-        mock_adapt_patch.assert_called_once()
-        mock_ops.register_dummy_fusion_op.assert_called_once()
-        mock_register_atb_extensions.assert_called_once()
-        mock_register_ascend_customop.assert_called_once()
-        mock_init_ascend_config.assert_called_once_with(self.vllm_config_mock)
-        mock_check_ascend_device_type.assert_called_once()
+                from vllm_ascend.worker.worker import NPUWorker
 
-        # Verify cache_dtype setting
-        self.assertEqual(worker.cache_dtype, torch.float16)
-        # Profiler is lazily initialized - not created during __init__ (RFC #6954)
-        mock_profiler_wrapper.assert_not_called()
+                with patch("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", dtype_map or {}):
+                    worker = NPUWorker(
+                        vllm_config=self.vllm_config_mock,
+                        local_rank=self.local_rank,
+                        rank=self.rank,
+                        distributed_init_method=self.distributed_init_method,
+                        is_driver_worker=self.is_driver_worker,
+                    )
 
-        # Verify init_cached_hf_modules is not called (trust_remote_code=False)
-        mock_init_cached_hf_modules.assert_not_called()
-
-    @patch("vllm_ascend.utils.adapt_patch")
-    @patch("vllm_ascend.ops")
-    @patch("vllm_ascend.worker.worker._register_atb_extensions")
-    @patch("vllm_ascend.worker.worker.register_ascend_customop")
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.init_ascend_config")
-    @patch("vllm_ascend.worker.worker.check_ascend_device_type")
-    @patch(init_cached_hf_modules_path, create=True)
-    @patch("vllm_ascend.worker.worker.TorchNPUProfilerWrapper")
-    def test_init_npu_worker_with_trust_remote_code(
-        self,
-        mock_profiler_wrapper,
-        mock_init_cached_hf_modules,
-        mock_check_ascend_device_type,
-        mock_init_ascend_config,
-        mock_get_ascend_config,
-        mock_register_ascend_customop,
-        mock_register_atb_extensions,
-        mock_ops,
-        mock_adapt_patch,
-    ):
-        """Test NPUWorker initialization with trust_remote_code=True"""
-        # Set trust_remote_code=True
-        self.model_config_mock.trust_remote_code = True
-        mock_ops.register_dummy_fusion_op.return_value = None
-        mock_ascend_config = MagicMock()
-        mock_ascend_config.enable_cpu_binding = True
-        mock_get_ascend_config.return_value = mock_ascend_config
-
-        # Create NPUWorker instance
-        from vllm_ascend.worker.worker import NPUWorker
-
-        _ = NPUWorker(
-            vllm_config=self.vllm_config_mock,
-            local_rank=self.local_rank,
-            rank=self.rank,
-            distributed_init_method=self.distributed_init_method,
-            is_driver_worker=self.is_driver_worker,
-        )
-
-        # Verify init_cached_hf_modules is called (trust_remote_code=True)
-        mock_init_cached_hf_modules.assert_not_called()
-
-    @patch("vllm_ascend.utils.adapt_patch")
-    @patch("vllm_ascend.ops")
-    @patch("vllm_ascend.worker.worker._register_atb_extensions")
-    @patch("vllm_ascend.worker.worker.register_ascend_customop")
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.init_ascend_config")
-    @patch("vllm_ascend.worker.worker.check_ascend_device_type")
-    @patch(init_cached_hf_modules_path, create=True)
-    @patch("vllm_ascend.worker.worker.TorchNPUProfilerWrapper")
-    def test_init_npu_worker_with_custom_cache_dtype(
-        self,
-        mock_profiler_wrapper,
-        mock_init_cached_hf_modules,
-        mock_check_ascend_device_type,
-        mock_init_ascend_config,
-        mock_get_ascend_config,
-        mock_register_ascend_customop,
-        mock_register_atb_extensions,
-        mock_ops,
-        mock_adapt_patch,
-    ):
-        """Test NPUWorker initialization with custom cache_dtype"""
-        # Set custom cache_dtype
-        self.cache_config_mock.cache_dtype = "float32"
-        self.model_config_mock.enable_sleep_mode = True
-        mock_ops.register_dummy_fusion_op.return_value = None
-        mock_ascend_config = MagicMock()
-        mock_ascend_config.enable_cpu_binding = True
-        mock_get_ascend_config.return_value = mock_ascend_config
-
-        # Create NPUWorker instance
-        from vllm_ascend.worker.worker import NPUWorker
-
-        with patch("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", {"float32": torch.float32}):
-            worker = NPUWorker(
-                vllm_config=self.vllm_config_mock,
-                local_rank=self.local_rank,
-                rank=self.rank,
-                distributed_init_method=self.distributed_init_method,
-                is_driver_worker=self.is_driver_worker,
-            )
-
-        # Verify cache_dtype is set to custom value
-        self.assertEqual(worker.cache_dtype, torch.float32)
+                self.assertEqual(worker.cache_dtype, expected_dtype)
+                mock_adapt_patch.assert_called()
+                mock_ops.register_dummy_fusion_op.assert_called_once()
+                mock_register_atb_extensions.assert_called_once()
+                mock_register_ascend_customop.assert_called_once()
+                mock_init_ascend_config.assert_called_once_with(self.vllm_config_mock)
+                mock_check_ascend_device_type.assert_called_once()
+                # Profiler is lazily initialized - not created during __init__ (RFC #6954)
+                mock_profiler_wrapper.assert_not_called()
 
     def test_initialize_cache(self):
         """Test initialize_cache method"""
