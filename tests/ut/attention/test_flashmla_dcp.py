@@ -1356,8 +1356,9 @@ def test_split_current_and_history_masks_refresh_independently(runtime, monkeypa
     assert replay.current.slots.tolist() == [0, -1, -1]
 
 
+@pytest.mark.parametrize("provider", ["a5", "a3"])
 @pytest.mark.parametrize("interleave", [1, 4, 128])
-def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatch, interleave):
+def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatch, interleave, provider):
     torch.manual_seed(97)
     size, local_heads, window = 8, 8, 1024
     queries, histories = [3, 2, 1], [1028, 129, 0]
@@ -1367,10 +1368,43 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
     query = torch.randn(tokens, size * local_heads, 576, dtype=torch.float16) * 0.2
     positions = torch.cat([torch.arange(history, history + count) for history, count in zip(histories, queries)])
     current_kv = torch.cat([sequence[-count:] for sequence, count in zip(keys, queries)])[:, None]
+    if provider == "a3":
+        a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+        monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
+
+        def a3_metadata(*args, **kwargs):
+            return torch.cat((args[6], kwargs["cu_seqlens_q"])).to(torch.uint8)
+
+        def a3_attention(q_rope, rope_cache, content_cache, **kwargs):
+            cu = kwargs["cu_seqlens_q"]
+            mask_mode = 4 if "window_size" in kwargs else 3 if kwargs["causal"] else 0
+            output, lse = paged_attention(
+                torch.cat((kwargs["qv"], q_rope), dim=-1),
+                torch.cat((content_cache, rope_cache), dim=-1),
+                block_table=kwargs["page_table"],
+                cache_seqlens=kwargs["cache_seqlens"],
+                cu_seqlens_q=cu,
+                seqused_q=cu.diff(),
+                mask_mode=mask_mode,
+                win_left=kwargs.get("window_size", (0, 0))[0],
+                softmax_scale=kwargs["softmax_scale"],
+            )
+            return output.transpose(0, 1).contiguous(), lse, None, None
+
     history_partials = []
     scratch_partials = []
     states = []
     for rank in range(size):
+        provider_op = Mock(side_effect=a3_attention) if provider == "a3" else None
+        a3_adapter = (
+            a3.A3MLAAdapter(
+                a3.A3MLAConfig(local_heads, 0.125, mask_mode=4, sliding_window=window, dtype=torch.float16),
+                provider_op,
+                a3_metadata,
+            )
+            if provider == "a3"
+            else None
+        )
         builder = runtime.builder(
             size=size,
             rank=rank,
@@ -1379,20 +1413,29 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
             dtype=torch.float16,
             sliding_window=window,
             query_capacity=4,
+            a3_adapter=a3_adapter,
         )
         inputs = common(lengths, queries, tokens=tokens)
         inputs.positions = positions
         inputs.block_table_tensor = torch.tensor([[1, 3, 5], [2, 4, 6], [7, 8, 9]], dtype=torch.int32)
         flash = builder.build(inputs, 3, tokens, False)
-        stride = 128 * 576 + 32
-        backing = torch.full((10 * stride + 64,), 17.0, dtype=torch.float16)
-        cache = backing.as_strided((10, 128, 1, 576), (stride, 576, 576, 1), 32)
+        if provider == "a3":
+            cache = a3_adapter.allocate_cache(10, device="cpu")
+            backing = cache
+        else:
+            stride = 128 * 576 + 32
+            backing = torch.full((10 * stride + 64,), 17.0, dtype=torch.float16)
+            cache = backing.as_strided((10, 128, 1, 576), (stride, 576, 576, 1), 32)
         for request, sequence in enumerate(keys):
             owners = torch.arange(sequence.shape[0]) // interleave % size
             local = sequence[owners == rank]
             for index, row in enumerate(local):
                 block = int(inputs.block_table_tensor[request, index // 128])
-                cache[block, index % 128, 0].copy_(row)
+                if provider == "a3":
+                    cache[0][block, index % 128, 0].copy_(row[:512])
+                    cache[1][block, index % 128, 0].copy_(row[512:])
+                else:
+                    cache[block, index % 128, 0].copy_(row)
         impl = runtime.bind(
             SimpleNamespace(
                 kv_lora_rank=512,
@@ -1400,6 +1443,7 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
                 num_kv_heads=1,
                 num_heads=local_heads,
                 use_quant_flashmla=False,
+                use_a3_mla_sink=provider == "a3",
                 dcp_size=size,
                 dcp_rank=rank,
                 dcp_group=SimpleNamespace(unique_name="cpu-dcp"),
@@ -1415,6 +1459,7 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
             current_kv[..., 512:],
             cache,
         )
+        snapshot = tuple(component.clone() for component in backing) if provider == "a3" else backing.clone()
         for request, (sequence, history, count) in enumerate(zip(keys, histories, queries)):
             for offset in range(count):
                 token = sum(queries[:request]) + offset
@@ -1447,18 +1492,26 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
                 scratch_expected = torch.cat(scratch_parts)
                 scratch_length = int(flash.current.cache_lens[token])
                 rows = torch.arange(scratch_length)
-                scratch_actual = flash.current.cache[
-                    flash.current.block_table[token, rows // 128], rows % 128, 0
-                ]
+                scratch_cache = torch.cat(flash.current.cache, dim=-1) if provider == "a3" else flash.current.cache
+                scratch_actual = scratch_cache[flash.current.block_table[token, rows // 128], rows % 128, 0]
                 torch.testing.assert_close(scratch_actual, scratch_expected)
                 full_expected = sequence[global_history[(owners == rank) & (local_indices >= first_full)]]
                 full_rows = torch.arange(int(flash.cache_lens[token]))
-                full_actual = cache[flash.block_table[token, full_rows // 128], full_rows % 128, 0]
+                history_cache = torch.cat(cache, dim=-1) if provider == "a3" else cache
+                full_actual = history_cache[flash.block_table[token, full_rows // 128], full_rows % 128, 0]
                 torch.testing.assert_close(full_actual, full_expected)
-        flash.query.copy_(query)
+        attention_query = query
+        history_kwargs = {}
+        current_kwargs = {}
+        if provider == "a3":
+            attention_query = (query[..., :512], query[..., 512:])
+            history_kwargs = {"output_mask": flash.output_mask, "normalize_output": False}
+            current_kwargs = {"output_mask": flash.current.output_mask, "normalize_output": False}
+        else:
+            flash.query.copy_(query)
         history_partials.append(
             flash.adapter.attention(
-                flash.query,
+                attention_query,
                 cache,
                 block_table=flash.block_table,
                 cache_seqlens=flash.cache_lens,
@@ -1466,11 +1519,12 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
                 seqused_q=flash.used_q,
                 metadata=flash.schedule,
                 attn_mask=None,
+                **history_kwargs,
             )
         )
         scratch_partials.append(
             flash.current.adapter.attention(
-                flash.current.query,
+                attention_query if provider == "a3" else flash.current.query,
                 flash.current.cache,
                 block_table=flash.current.block_table,
                 cache_seqlens=flash.current.cache_lens,
@@ -1478,9 +1532,10 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
                 seqused_q=flash.current.used_q,
                 metadata=flash.current.schedule,
                 attn_mask=flash.current.attn_mask,
+                **current_kwargs,
             )
         )
-        states.append((builder, inputs, flash, cache, backing, backing.clone(), impl, owned))
+        states.append((builder, inputs, flash, cache, backing, snapshot, impl, owned, provider_op))
 
     combined_partials = []
     for (history_output, history_lse), (scratch_output, scratch_lse) in zip(history_partials, scratch_partials):
@@ -1509,7 +1564,7 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
             scores = query[token].double() @ visible.T * 0.125
             expected[token] = scores.softmax(-1) @ visible[:, :512]
 
-    for rank, (builder, inputs, flash, cache, backing, snapshot, impl, owned) in enumerate(states):
+    for rank, (builder, inputs, flash, cache, backing, snapshot, impl, owned, provider_op) in enumerate(states):
 
         def exchange(output, lse, world_size, scatter_dim, group, *, defer_combine, rank=rank, owned=owned, **kwargs):
             assert (world_size, scatter_dim, group, defer_combine) == (size, 1, "cpu-dcp", True)
@@ -1565,14 +1620,33 @@ def test_windowed_dcp_forward_matches_global_dense_reference(runtime, monkeypatc
         )
         result = runtime.forward(impl, preprocessed, cache, SimpleNamespace(external_flashmla=flash, decode=None))
         torch.testing.assert_close(result[:tokens].double(), expected[:, owned], atol=8e-4, rtol=0.02)
-        assert torch.equal(backing, snapshot)
+        if provider == "a3":
+            for component, original in zip(backing, snapshot):
+                torch.testing.assert_close(component, original, rtol=0, atol=0, equal_nan=True)
+            assert provider_op.call_count == 4
+        else:
+            assert torch.equal(backing, snapshot)
+            assert runtime.attention_op.call_count >= 2
         assert flash.current.adapter.config.mask_mode == 4
         assert flash.adapter.config.mask_mode == 0
-        assert runtime.attention_op.call_count >= 2
 
 
-def test_windowed_dcp_replay_refreshes_lengths_without_host_reads(runtime, monkeypatch):
-    builder = runtime.builder(size=8, rank=3, interleave=4, heads=8, sliding_window=1024, query_capacity=4)
+@pytest.mark.parametrize("provider", ["a5", "a3"])
+def test_windowed_dcp_replay_refreshes_lengths_without_host_reads(runtime, monkeypatch, provider):
+    a3_adapter = None
+    if provider == "a3":
+        a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+        monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
+
+        def metadata(*args, **kwargs):
+            return torch.cat((args[6], kwargs["cu_seqlens_q"])).to(torch.uint8)
+
+        a3_adapter = a3.A3MLAAdapter(
+            a3.A3MLAConfig(8, 0.125, mask_mode=4, sliding_window=1024, dtype=torch.float16), None, metadata
+        )
+    builder = runtime.builder(
+        size=8, rank=3, interleave=4, heads=8, sliding_window=1024, query_capacity=4, a3_adapter=a3_adapter
+    )
     inputs = common([1034], [4], tokens=8)
     inputs.positions = torch.arange(1030, 1034)
     flash = builder.build(inputs, 1, 4, False, retain_for_graph=True)
@@ -1598,6 +1672,9 @@ def test_windowed_dcp_replay_refreshes_lengths_without_host_reads(runtime, monke
     assert replay.used_q.tolist() == [1, 1] + [0] * 6
     assert replay.current.used_q.tolist() == replay.used_q.tolist()
     assert replay.slots.tolist() == [-1] * 8
+    if provider == "a3":
+        assert replay.output_mask.tolist() == (replay.cache_lens <= 0).tolist()
+        assert replay.current.output_mask.tolist() == (replay.current.cache_lens <= 0).tolist()
 
     with builder.limit_query_positions(torch.tensor([1030]), 1031):
         clipped = builder.build(inputs, 1, 4, False)

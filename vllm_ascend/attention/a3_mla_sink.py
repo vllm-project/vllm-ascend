@@ -93,7 +93,7 @@ def supports_a3_mla(
     if spec is None:
         return False
     if spec.method == "dflash":
-        if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
+        if not dflash_draft_window or not supports_a3_mla_window():
             return False
     elif spec.method != "dspark":
         return False

@@ -31,19 +31,23 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
 
 
 @pytest.mark.parametrize(
-    ("impl_cls", "causal", "band", "error"),
+    ("impl_cls", "causal", "provider", "error"),
     [
-        (AscendMLAImpl, True, False, None),
-        (AscendMLAImpl, True, True, None),
-        (AscendMLAImpl, False, False, "must be causal"),
-        (AscendMlaDCPImpl, True, False, None),
-        (AscendMlaDCPImpl, True, True, None),
-        (AscendMlaDCPImpl, False, False, "must be causal"),
+        (AscendMLAImpl, True, "fia", None),
+        (AscendMLAImpl, True, "flashmla", None),
+        (AscendMLAImpl, True, "a3", None),
+        (AscendMLAImpl, False, "fia", "must be causal"),
+        (AscendMlaDCPImpl, True, "fia", None),
+        (AscendMlaDCPImpl, True, "flashmla", None),
+        (AscendMlaDCPImpl, True, "a3", None),
+        (AscendMlaDCPImpl, False, "fia", "must be causal"),
     ],
 )
-def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
+def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, error):
     window = impl_cls.__new__(impl_cls)
-    window.sliding_window, window.use_flashmla = 1024, band
+    window.sliding_window = 1024
+    window.use_flashmla = provider == "flashmla"
+    window.use_a3_mla_sink = provider == "a3"
     layers = {"window": SimpleNamespace(impl=window, get_attn_backend=lambda: AscendMLABackend)}
     full = AscendMLAImpl.__new__(AscendMLAImpl)
     full.sliding_window = None
@@ -69,7 +73,9 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
         for name, state in states.items()
     ]
     monkeypatch.setattr(
-        dflash_speculator_module, "detect_draft_attn_architecture", lambda _groups, **_kwargs: ("MLA", band, False)
+        dflash_speculator_module,
+        "detect_draft_attn_architecture",
+        lambda _groups, **_kwargs: ("MLA", provider == "flashmla", provider == "a3"),
     )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[*layers, "target"])])
     monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *_args, **_kwargs: None)
@@ -80,6 +86,7 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
             spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
     else:
         spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
+        band = provider != "fia"
         is_dcp_fia = impl_cls is AscendMlaDCPImpl and not band
         assert spec._windowed_fia_layers == (() if band or is_dcp_fia else ("window",))
         assert spec._windowed_dcp_fia_layers == (("window",) if is_dcp_fia else ())

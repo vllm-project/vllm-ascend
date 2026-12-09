@@ -566,8 +566,6 @@ class FlashMLAMetadataBuilder:
         self._split_dcp_window = False
         if adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE:
             if self.dcp_size > 1:
-                if isinstance(adapter, A3MLAAdapter):
-                    raise ValueError("A3 sliding-window drafts do not support DCP FlashMLA")
                 # A BAND kernel cannot express global positions in a rank-sharded
                 # page. Full local pages use mask 0; the boundary page and current
                 # prefix are compacted per query and retain exact BAND semantics.
@@ -680,17 +678,23 @@ class FlashMLAMetadataBuilder:
         adapter, schedule = self._allocate_schedule(self.current_adapter, tokens, columns, lengths, cu, used)
         pages = torch.arange(tokens, **ints)[:, None] * columns + torch.arange(columns, **ints)
         trash_slot = tokens * columns * FLASHMLA_BLOCK_SIZE
-        return FlashMLACurrent(
-            adapter=adapter,
-            query=torch.empty(
-                (tokens, adapter.config.num_heads, FLASHMLA_QK_DIM), dtype=self.dtype, device=self.device
-            ),
-            schedule=schedule,
-            cache=torch.empty(
+        a3 = isinstance(adapter, A3MLAAdapter)
+        cache = (
+            adapter.allocate_cache(tokens * columns + 1, device=self.device)
+            if a3
+            else torch.empty(
                 (tokens * columns + 1, FLASHMLA_BLOCK_SIZE, 1, FLASHMLA_QK_DIM),
                 dtype=self.dtype,
                 device=self.device,
-            ),
+            )
+        )
+        return FlashMLACurrent(
+            adapter=adapter,
+            query=None
+            if a3
+            else torch.empty((tokens, adapter.config.num_heads, FLASHMLA_QK_DIM), dtype=self.dtype, device=self.device),
+            schedule=schedule,
+            cache=cache,
             block_table=pages,
             slots=torch.full((tokens, self.max_query_len), trash_slot, dtype=torch.int64, device=self.device),
             attn_mask=self.attn_mask,
@@ -698,11 +702,10 @@ class FlashMLAMetadataBuilder:
             cu=cu,
             used_q=used,
             current_sources=torch.zeros((tokens, self.max_query_len), dtype=torch.int64, device=self.device),
-            boundary_slots=torch.full(
-                (tokens, boundary_capacity), trash_slot, dtype=torch.int64, device=self.device
-            ),
+            boundary_slots=torch.full((tokens, boundary_capacity), trash_slot, dtype=torch.int64, device=self.device),
             boundary_sources=torch.zeros((tokens, boundary_capacity), dtype=torch.int64, device=self.device),
             trash_slot=trash_slot,
+            output_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if a3 else None,
         )
 
     def _allocate(self, tokens: int, rows: int, columns: int, causal: bool) -> FlashMLADecode:
@@ -716,7 +719,7 @@ class FlashMLAMetadataBuilder:
         rope_shape = (tokens, 1, 1, FLASHMLA_QK_DIM - FLASHMLA_V_DIM)
         split_current = self.dcp_size > 1 and causal and self.use_spec_decode
         a3 = isinstance(adapter, A3MLAAdapter)
-        use_boundaries = not (a3 and split_current)
+        use_boundaries = self._split_dcp_window or not (a3 and split_current)
         flash = FlashMLADecode(
             adapter=adapter,
             query=torch.empty((tokens, adapter.config.num_heads, FLASHMLA_QK_DIM), dtype=self.dtype, device=self.device)
@@ -866,11 +869,18 @@ class FlashMLAMetadataBuilder:
             cos, sin = get_cos_and_sin_mla(flash.positions)
             flash.cos.copy_(cos)
             flash.sin.copy_(sin)
+        if flash.output_mask is not None:
+            torch.le(flash.cache_lens, 0, out=flash.output_mask)
+        if current.output_mask is not None:
+            torch.le(current.cache_lens, 0, out=current.output_mask)
         self._refresh_schedule(flash, flash.cache_lens, flash.cu, flash.used_q)
         schedule = current.adapter.build_metadata(
             current.cache_lens, current.cu, current.used_q, **self._metadata_bounds(current=True)
         )
-        current.schedule.copy_(schedule)
+        if current.schedule is None:
+            current.schedule = schedule
+        else:
+            current.schedule.copy_(schedule)
 
     def build(
         self, common, num_decodes: int, num_decode_tokens: int, has_prefill: bool, *, retain_for_graph: bool = False

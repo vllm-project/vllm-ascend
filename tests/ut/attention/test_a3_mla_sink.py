@@ -182,6 +182,20 @@ def test_multi_rank_selection_requires_split_dcp_implementation():
     assert sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
 
 
+def test_dflash_window_dcp_uses_split_provider(monkeypatch):
+    impl = selection_impl()
+    impl.use_dcp = True
+    impl.vllm_config.speculative_config.method = "dflash"
+    monkeypatch.setattr(sink, "version", lambda _: "0.5.1.post1")
+    assert not sink.supports_a3_mla(
+        impl, is_a3=True, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True
+    )
+    impl.supports_split_query_dcp = True
+    assert sink.supports_a3_mla(
+        impl, is_a3=True, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True
+    )
+
+
 @pytest.mark.parametrize(
     "reason",
     [

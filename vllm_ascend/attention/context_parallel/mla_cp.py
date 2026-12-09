@@ -633,19 +633,34 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     def _prepare_dcp_flashmla_window(self, flash, q_nope, q_pe, k_nope, k_pe, history_cache):
         """Pack only the partial boundary page and visible current prefix."""
         current = flash.current
-        assert current is not None and isinstance(current.cache, torch.Tensor)
+        assert current is not None
         assert current.current_sources is not None
         assert current.boundary_slots is not None and current.boundary_sources is not None
-        current.query[..., : self.kv_lora_rank].copy_(q_nope)
-        current.query[..., self.kv_lora_rank :].copy_(q_pe)
-        scratch = current.cache.view(-1, self.kv_lora_rank + self.qk_rope_head_dim)
-        block_size = history_cache.shape[1]
+        if current.query is not None:
+            current.query[..., : self.kv_lora_rank].copy_(q_nope)
+            current.query[..., self.kv_lora_rank :].copy_(q_pe)
+        source_cache = history_cache[0] if isinstance(history_cache, tuple) else history_cache
+        block_size = source_cache.shape[1]
         boundary_pages = torch.div(current.boundary_sources.flatten(), block_size, rounding_mode="floor")
         boundary_offsets = current.boundary_sources.flatten() % block_size
+        source_tokens = current.current_sources.flatten()
+        if isinstance(current.cache, tuple):
+            assert isinstance(history_cache, tuple)
+            components = (
+                (current.cache[0], history_cache[0], k_nope[:, 0]),
+                (current.cache[1], history_cache[1], k_pe[:, 0]),
+            )
+            for scratch_cache, persistent_cache, current_kv in components:
+                scratch = scratch_cache.view(-1, scratch_cache.shape[-1])
+                boundary_kv = persistent_cache[boundary_pages, boundary_offsets, 0]
+                scratch.index_copy_(0, current.boundary_slots.flatten(), boundary_kv)
+                scratch.index_copy_(0, current.slots.flatten(), current_kv.index_select(0, source_tokens))
+            return
+        assert isinstance(current.cache, torch.Tensor) and isinstance(history_cache, torch.Tensor)
+        scratch = current.cache.view(-1, self.kv_lora_rank + self.qk_rope_head_dim)
         boundary_kv = history_cache[boundary_pages, boundary_offsets, 0]
         scratch.index_copy_(0, current.boundary_slots.flatten(), boundary_kv)
         current_kv = torch.cat((k_nope, k_pe), dim=-1)[:, 0]
-        source_tokens = current.current_sources.flatten()
         scratch.index_copy_(0, current.slots.flatten(), current_kv.index_select(0, source_tokens))
 
     def _prepare_dcp_flashmla_current(self, flash, q_nope, q_pe, k_nope, k_pe, history_cache=None):
