@@ -973,6 +973,12 @@ class AscendConfig:
             and vc.parallel_config.enable_expert_parallel
             and vc.parallel_config.tensor_parallel_size > 1
         )
+        if self.enable_shared_expert_dp and vc.lora_config is not None:
+            logger.warning_once(
+                "additional_config.enable_shared_expert_dp is incompatible with LoRA token alignment; "
+                "disabling enable_shared_expert_dp."
+            )
+            self.enable_shared_expert_dp = False
         # FlashComm remains the SP MoE switch on Ascend.
         effective_flashcomm = validate_additional_config_bool(
             (vc.additional_config or {}).get("enable_flashcomm1", False),

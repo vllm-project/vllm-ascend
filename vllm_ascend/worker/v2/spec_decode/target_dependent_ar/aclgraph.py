@@ -38,6 +38,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     collect_sorted_captured_token_sizes,
     model_capture_wrapper,
+    uses_ep_lora_alltoall,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -46,14 +47,19 @@ if TYPE_CHECKING:
 
 
 def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CUDAGraphMode) -> CUDAGraphMode:
-    """Keep PCP-sharded draft prefill out of FULL graphs.
+    """Keep PCP-sharded draft prefill out of FULL graphs and EP+LoRA out of capture.
 
     An autoregressive draft keeping the target's PCP size shards its prefill
     through the upstream PCP hooks. Their rank-local input staging and the
     all-gather in ``restore_draft_prefill`` run outside the model forward,
-    which a FULL graph would skip on replay.
+    which a FULL graph would skip on replay. Separately, EP with LoRA forces
+    ALLTOALL MoE dispatch whose host synchronization runs inside MoE (not in
+    piecewise ``splitting_ops``), so neither FULL nor PIECEWISE can capture it.
     """
-    if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
+    if cudagraph_mode != CUDAGraphMode.NONE and uses_ep_lora_alltoall(vllm_config, is_draft_model=True):
+        return CUDAGraphMode.NONE
+    uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+    if not uses_pcp:
         return cudagraph_mode
     return CUDAGraphMode.PIECEWISE if cudagraph_mode.has_piecewise_cudagraphs() else CUDAGraphMode.NONE
 
@@ -75,6 +81,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
     ):
         # Draft prefill also has query length one when the target skips verification.
         self.is_draft_model_prefill = is_draft_model_prefill
+        if cudagraph_mode != CUDAGraphMode.NONE and uses_ep_lora_alltoall(vllm_config, is_draft_model=True):
+            cudagraph_mode = CUDAGraphMode.NONE
         if self.is_draft_model_prefill:
             cudagraph_mode = get_draft_prefill_cudagraph_mode(vllm_config, cudagraph_mode)
         super().__init__(
