@@ -21,7 +21,8 @@ from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
 from vllm_ascend.worker.worker import NPUWorker
 
 
-def test_topk_overlaps_first_main_gather(monkeypatch):
+@pytest.mark.parametrize("second_prefill", [False, True])
+def test_topk_overlaps_first_main_gather(monkeypatch, second_prefill):
     workspace = WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
@@ -45,8 +46,19 @@ def test_topk_overlaps_first_main_gather(monkeypatch):
     monkeypatch.setattr(qsa, "qsa_select_paged_tokens_lightning_v2", select)
     monkeypatch.setattr(qsa, "qsa_gbsa_attention", lambda *args, **kwargs: events.append("gbsa"))
     view = SimpleNamespace(block_table=torch.zeros(1, 1), query_start_loc=torch.arange(2))
+    second_view = SimpleNamespace(**vars(view))
+    if second_prefill:
+        second_view.qsa_request_plan = object()
+
+    def dispatch(query, key, value, compact, table, requests, positions, lengths, output, plan):
+        assert plan is second_view.qsa_request_plan and table is second_view.block_table
+        assert requests.tolist() == [0] and compact[0, 0] == 4
+        events.append("union")
+
+    monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
     batches = [
-        qsa_dcp.QSAGatherBatch(torch.tensor([i]), [(slice(i, i + 1), slice(i, i + 1), view)], 4, 2) for i in range(2)
+        qsa_dcp.QSAGatherBatch(torch.tensor([i]), [(slice(i, i + 1), slice(i, i + 1), item)], 4, 2)
+        for i, item in enumerate((view, second_view))
     ]
     cache = torch.arange(8, dtype=torch.int32).reshape(2, 4, 1, 1)
     indexer = SimpleNamespace(
@@ -59,7 +71,7 @@ def test_topk_overlaps_first_main_gather(monkeypatch):
     metadata = SimpleNamespace(qsa_dcp_batches=batches, num_actual_tokens=2, max_query_len=1)
     args = (torch.arange(2), torch.zeros(2, dtype=torch.long), torch.ones(2, dtype=torch.int32))
     qsa.AscendQSAImpl._dispatch_qsa(None, layer, query, (cache + 10, cache + 20), metadata, query.clone(), *args, topk)
-    assert events == ["topk", "start", "topk", "wait", "gbsa", "gbsa"]
+    assert events == ["topk", "start", "topk", "wait", "gbsa", "union" if second_prefill else "gbsa"]
     assert out[:, 0].tolist() == [0, 4]
 
 
