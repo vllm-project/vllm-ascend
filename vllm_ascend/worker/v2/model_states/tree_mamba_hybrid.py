@@ -149,17 +149,15 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if previous is not None and previous[0] is attn_groups and previous[1] == full_row:
             return previous[2]
         from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBuilder
-        from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch
 
         refresh_builders = {}
         for index, groups in enumerate(attn_groups):
             for group in groups:
                 builder = group.get_metadata_builder(0)
                 if type(builder) is AscendGDNHostMetadataBuilder:
-                    builder.select_full_tree_inputs(
-                        full_row and builder.spec_tree_slots == tree_slots, self._gdn_tree_graph_pools
-                    )
-                    if full_row and tree_slots == GDNTreePageBatch.SLOTS and len(groups) == 1:
+                    use_full_tree_inputs = full_row and builder.spec_tree_slots == tree_slots
+                    builder.select_full_tree_inputs(use_full_tree_inputs, self._gdn_tree_graph_pools)
+                    if use_full_tree_inputs and len(groups) == 1:
                         refresh_builders[index] = builder
         self._gdn_tree_graph_groups = (attn_groups, full_row, refresh_builders)
         return refresh_builders
@@ -467,7 +465,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if (
             not self.vllm_config.scheduler_config.async_scheduling
             and metadata.tree_parents.device.type == "npu"
-            and metadata.tree_parents.shape == (1, GDNTreePageBatch.SLOTS - 1)
+            and metadata.tree_parents.shape == (1, self._tree_slots - 1)
         ):
             if self._gdn_page_pointers is None:
                 self._gdn_page_pointers = GDNTreePagePointers()
