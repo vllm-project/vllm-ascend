@@ -67,19 +67,29 @@ def assert_request_error(raw: bytes, content_type: str) -> None:
         assert isinstance(value, str) and value.strip(), (field, response)
 
 
-def parse_sse(raw: bytes, content_type: str) -> list[dict]:
+def parse_sse(raw: bytes, content_type: str, *, require_event_name: bool = False) -> list[dict]:
     assert content_type.split(";", 1)[0].strip().lower() == "text/event-stream", content_type
     events = []
     data = []
+    event_name = None
     text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     for line in text.removesuffix("\n").split("\n"):
         if line.startswith("data:"):
             data.append(line[5:].removeprefix(" "))
-        elif not line and data:
-            payload = "\n".join(data)
-            if payload != "[DONE]":
-                events.append(json.loads(payload))
-            data.clear()
+        elif line.startswith("event:"):
+            event_name = line[6:].removeprefix(" ")
+        elif not line:
+            if data:
+                payload = "\n".join(data)
+                if payload != "[DONE]":
+                    event = json.loads(payload)
+                    if require_event_name:
+                        assert isinstance(event, dict) and event_name and event_name == event.get("type"), (
+                            f"SSE event name {event_name!r} does not match JSON type in {event!r}"
+                        )
+                    events.append(event)
+                data.clear()
+            event_name = None
     assert not data, "SSE ended with an incomplete frame"
     assert events, "SSE contained no events"
     return events
