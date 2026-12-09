@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
+from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.cpu.connector import (
@@ -91,6 +93,31 @@ def test_offload_validates_effective_p2p_setting(monkeypatch, connector_class, k
         instance = connector(config, ECConnectorRole.WORKER)
         worker_factory.assert_called_once_with(config)
         assert instance.connector_worker is worker_factory.return_value
+
+
+def test_cpu_scheduler_respects_explicit_p2p_disable(monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.cpu import scheduler
+
+    ec_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_enable_p2p": False, "ec_enable_nixl": True},
+    )
+    config = SimpleNamespace(
+        ec_transfer_config=ec_config,
+        ec_events_config=None,
+        model_config=SimpleNamespace(dtype=torch.float32),
+        parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
+    )
+    monkeypatch.setattr(scheduler, "create_ec_shared_region", lambda cfg: SimpleNamespace(num_blocks=1))
+    setup_nixl = Mock()
+    monkeypatch.setattr(scheduler.ECCPUScheduler, "_setup_nixl", setup_nixl)
+
+    connector = AscendECCPUConnector(config, ECConnectorRole.SCHEDULER)
+
+    assert isinstance(connector.connector_scheduler, scheduler.ECCPUScheduler)
+    setup_nixl.assert_not_called()
+    assert config.ec_transfer_config.ec_connector_extra_config == {"ec_enable_p2p": False, "ec_enable_nixl": True}
 
 
 @pytest.mark.parametrize("kind", ["cpu", "tiering"])
