@@ -34,12 +34,17 @@ from torch import nn
 
 # DeepseekV4Config is provided by Transformers on both supported versions.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
-from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
+from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
+from vllm_ascend.attention.dsa_indexer_prefill_shard import (
+    IndexerPrefillRowShardPolicy,
+    declare_indexer_prefill_row_shard,
+    exchange_prefill_shard_topk,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -106,120 +111,6 @@ def _is_mxfp8_dynamic(linear) -> bool:
 # ``DSA_INDEXER_KV_DTYPES`` in ``vllm/v1/attention/backends/mla/indexer.py``.
 _A5_INDEXER_KV_DTYPES = ("fp8",)
 _A3_INDEXER_KV_DTYPES = ("int8",)
-
-# Below this many prefill rows per rank, keep every rank scoring the whole
-# batch: short batches spend more on the extra TP gather than the removed
-# duplicate scoring saves. Chunked prefill caps a single prompt's batch at
-# ``max_num_batched_tokens`` minus the speculative reserve (8186 rows at the
-# 8192/7-token deployment), so the floor must stay below that: at TP8 a
-# 1024/rank floor (8192 rows) would decline every real chunk. 512/rank lets
-# full-size chunks through while the cost floor below still declines the
-# small and first-chunk work.
-MIN_DSV4_INDEXER_TP_SHARD_ROWS_PER_RANK = 512
-
-# Sharding also needs enough cumulative scoring work to amortize the padded
-# TP gather. A boundary fresh 8k-token prompt at the TP8 row floor scores
-# ~8.4Mi compressed-key pairs and measured 2.0% of its prefill window on
-# 910B; twice that boundary work separates batches that gain from batches
-# that only pay the extra collective. TP-independent and conservative.
-MIN_DSV4_INDEXER_TP_SHARD_COST = 16 * 1024 * 1024
-
-# Planner skew cap: reject splits whose padded gather (tp x largest slice)
-# exceeds 2x the batch's row count. Bounds the gather workspace at 2x
-# capacity rows instead of tp x capacity, so the workspace worst case is
-# (1 + 2) * capacity * width * 4B (36 MiB at TP8 / 8192 rows / 512 int32
-# columns) instead of (1 + tp) * ... (144 MiB). No-op at TP2, where the
-# largest possible slice already fits the bound.
-MAX_DSV4_INDEXER_TP_SHARD_SKEW = 2
-
-# One (scratch, gather) pair per device, shared by every C4 indexer layer and
-# the MTP draft layers; layers execute sequentially within a step.
-_PREFILL_SHARD_EXCHANGE_WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
-
-
-def prefill_shard_exchange_supported(parallel_config: typing.Any, cudagraph_mode: typing.Any) -> bool:
-    """Config-level precheck: can the sharded exchange ever run here?
-
-    The per-batch floors (row count, cumulative cost, skew) are judged at
-    planning time; this deployment-shape predicate only gates the workspace
-    reservation made at model-build time.
-    """
-    return (
-        parallel_config.tensor_parallel_size > 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
-        and cudagraph_mode != CUDAGraphMode.FULL
-    )
-
-
-def ensure_prefill_shard_exchange_workspace(
-    device: torch.device, capacity: int, width: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single scratch/gather pair per device, shared by every indexer layer.
-
-    Allocated once per process at builder init -- before the memory profile
-    on every model runner (MRv2 profiles with skip_attn and never executes
-    the exchange), so the KV-cache budget always accounts for the worst
-    sharded step. Gather rows follow the planner skew cap (2x capacity)
-    rather than tp x capacity.
-    """
-    workspace = _PREFILL_SHARD_EXCHANGE_WORKSPACE.get(device)
-    if workspace is None:
-        workspace = (
-            torch.empty((capacity, width), dtype=torch.int32, device=device),
-            torch.empty((MAX_DSV4_INDEXER_TP_SHARD_SKEW * capacity, width), dtype=torch.int32, device=device),
-        )
-        _PREFILL_SHARD_EXCHANGE_WORKSPACE[device] = workspace
-    assert workspace[0].shape[1] == width, "shared prefill-shard exchange workspace width mismatch"
-    return workspace
-
-
-def exchange_prefill_shard_topk(
-    local_topk: torch.Tensor,
-    shard_sizes: tuple[int, ...],
-    leading_topk: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Gather per-rank TopK slices and restore the global row order.
-
-    Ascend's TP communicator has no variadic all_gatherv, so every rank pads
-    its slice to the largest per-rank row count; the regular
-    all_gather_into_tensor then writes straight into the preallocated
-    workspace and each rank trims by rank offsets. The padding rows never
-    leave this exchange. ``leading_topk`` (replicated decode rows) is
-    prepended locally instead of being gathered.
-    """
-    from vllm.distributed import get_tp_group
-
-    world_size = len(shard_sizes)
-    num_rows = local_topk.shape[0]
-    max_rows = max(shard_sizes)
-    assert num_rows <= max_rows, "local TopK rows exceed the prefill shard capacity"
-    tail_shape = local_topk.shape[1:]
-    width = 1
-    for s in tail_shape:
-        width *= s
-    # The planner caps tp * max slice at 2x the batch rows, so sizing a
-    # lazily-created workspace by the batch always satisfies the gather; the
-    # production workspace reserved at builder init (capacity = max batched
-    # tokens) is strictly larger.
-    scratch, gather_out = ensure_prefill_shard_exchange_workspace(local_topk.device, sum(shard_sizes), width)
-    assert gather_out.shape[0] >= world_size * max_rows, "exchange workspace smaller than the planned shard"
-    local = scratch[:max_rows]
-    local[:num_rows].copy_(local_topk.reshape(num_rows, width))
-    if num_rows < max_rows:
-        local[num_rows:].fill_(-1)
-    gathered = gather_out[: world_size * max_rows]
-    torch.distributed.all_gather_into_tensor(gathered, local, group=get_tp_group().device_group)
-    chunks = []
-    total_rows = 0
-    if leading_topk is not None:
-        chunks.append(leading_topk.reshape(leading_topk.shape[0], width))
-        total_rows += leading_topk.shape[0]
-    for rank, size in enumerate(shard_sizes):
-        if size:
-            chunks.append(gathered[rank * max_rows : rank * max_rows + size])
-            total_rows += size
-    return torch.cat(chunks, dim=0).reshape(total_rows, *tail_shape)
 
 
 def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
@@ -433,6 +324,24 @@ class AscendIndexerOps:
         )
 
 
+# ``wq_b`` and ``weights_proj`` are replicated and every rank holds a complete
+# indexer K cache, so any rank can score any prefill row and gather the TopK
+# slices. Declared to the shared DSA backend with the floors measured on 910B:
+#  * rows: below this many prefill rows per rank, short batches spend more on
+#    the extra TP gather than the removed duplicate scoring saves. Chunked
+#    prefill caps a single prompt's batch at ``max_num_batched_tokens`` minus
+#    the speculative reserve (8186 rows at the 8192/7-token deployment), so
+#    the floor must stay below that: at TP8 a 1024/rank floor (8192 rows)
+#    would decline every real chunk. 512/rank lets full-size chunks through
+#    while the cost floor still declines the small and first-chunk work.
+#  * cost: a boundary fresh 8k-token prompt at the TP8 row floor scores
+#    ~8.4Mi compressed-key pairs and measured 2.0% of its prefill window on
+#    910B; twice that boundary work separates batches that gain from batches
+#    that only pay the extra collective. TP-independent and conservative.
+@declare_indexer_prefill_row_shard(
+    "deepseek_v4",
+    IndexerPrefillRowShardPolicy(min_rows_per_rank=512, min_cost=16 * 1024 * 1024),
+)
 class DeepseekV4Indexer(nn.Module):
     def __init__(
         self,

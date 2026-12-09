@@ -34,6 +34,13 @@ from vllm_ascend.attention.dsa_attn_kv_plan import (
     is_a5_bf16_kv_enabled,
     write_dsa_cache,
 )
+from vllm_ascend.attention.dsa_indexer_prefill_shard import (
+    PREFILL_SHARD_GATHER_MAX_SKEW,
+    IndexerPrefillRowShardPolicy,
+    ensure_prefill_shard_exchange_workspace,
+    get_indexer_prefill_row_shard_policy,
+    prefill_shard_exchange_supported,
+)
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,
@@ -59,15 +66,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 from vllm_ascend.distributed.parallel_state import get_otp_group
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
-from vllm_ascend.models.deepseek_v4.indexer import (
-    MAX_DSV4_INDEXER_TP_SHARD_SKEW,
-    MIN_DSV4_INDEXER_TP_SHARD_COST,
-    MIN_DSV4_INDEXER_TP_SHARD_ROWS_PER_RANK,
-    AscendIndexerMetadata,
-    IndexerOverlapPlan,
-    ensure_prefill_shard_exchange_workspace,
-    prefill_shard_exchange_supported,
-)
+from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa
@@ -144,16 +143,17 @@ def balanced_prefill_row_shard(
     compress_ratio: int,
     tp_size: int,
     min_rows_per_rank: int,
+    min_cost: int,
 ) -> tuple[int, ...] | None:
     """Contiguous per-rank prefill row counts balanced by scoring work.
 
     Row cost is the number of compressed keys the row scores,
     ``(first visible key + row offset) // compress_ratio``, so the split
     equalizes scored-key work instead of raw rows; contiguous slices keep the
-    request order intact. Declines (``None``) below the per-rank row floor,
-    below the cumulative-cost floor, or when the padded gather implied by the
-    split (``tp x largest slice``) exceeds the skew cap; declined batches
-    score the whole batch on the original replicated path.
+    request order intact. Declines (``None``) below ``min_rows_per_rank``,
+    below the cumulative-cost floor ``min_cost``, or when the padded gather
+    implied by the split (``tp x largest slice``) exceeds the skew cap;
+    declined batches score the whole batch on the original replicated path.
     """
     query_lens = query_lens_cpu.to(dtype=torch.int64)
     seq_lens = seq_lens_cpu[: query_lens.shape[0]].to(dtype=torch.int64)
@@ -168,7 +168,7 @@ def balanced_prefill_row_shard(
     )
     cumulative_cost = torch.cumsum((first_key + row_in_request) // compress_ratio, dim=0)
     total_cost = int(cumulative_cost[-1].item()) if cumulative_cost.numel() else 0
-    if total_cost < MIN_DSV4_INDEXER_TP_SHARD_COST:
+    if total_cost < min_cost:
         return None
 
     targets = torch.arange(1, tp_size, dtype=torch.int64, device="cpu") * total_cost // tp_size
@@ -179,7 +179,7 @@ def balanced_prefill_row_shard(
     for index in range(tp_size - 1, 0, -1):
         boundaries[index] = min(boundaries[index], boundaries[index + 1] - 1)
     sizes = tuple(boundaries[index + 1] - boundaries[index] for index in range(tp_size))
-    if max(sizes) * tp_size > MAX_DSV4_INDEXER_TP_SHARD_SKEW * num_rows:
+    if max(sizes) * tp_size > PREFILL_SHARD_GATHER_MAX_SKEW * num_rows:
         return None
     return sizes
 
@@ -2124,24 +2124,28 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
 
     _prefill_shard_exchange_eligible = True
 
-    def _prefill_row_sharding_supported(self, full_graph_mode: bool) -> bool:
-        # Pure-TP prefills only: PCP/DCP already shard prefill work by
-        # context, and FULL graphs capture prefill steps. This gate is judged
-        # per batch; the workspace reservation at __init__ uses the coarser
-        # config-level predicate. A config object that does not expose the
-        # parallel sizes (e.g. minimal unit-test fixtures) simply declines.
+    def _prefill_row_shard_policy(self, full_graph_mode: bool) -> IndexerPrefillRowShardPolicy | None:
+        # The model's declared opt-in behind the generic per-batch guards:
+        # pure-TP prefills only, since PCP/DCP already shard prefill work by
+        # context, and FULL graphs capture prefill steps. The workspace
+        # reservation at __init__ uses the coarser config-level predicate. A
+        # config object that does not expose the parallel sizes (e.g. minimal
+        # unit-test fixtures) simply declines.
         parallel_config = getattr(self.vllm_config, "parallel_config", None)
         if parallel_config is None:
-            return False
-        return (
-            self.model_config.hf_config.model_type == "deepseek_v4"
-            and self.compressor_ratio == 4
-            and get_tensor_model_parallel_world_size() > 1
-            and parallel_config.prefill_context_parallel_size == 1
-            and parallel_config.decode_context_parallel_size == 1
-            and self.num_prefills > 0
-            and not full_graph_mode
-        )
+            return None
+        policy = get_indexer_prefill_row_shard_policy(self.model_config.hf_config.model_type)
+        if (
+            policy is None
+            or self.compressor_ratio != 4
+            or get_tensor_model_parallel_world_size() <= 1
+            or parallel_config.prefill_context_parallel_size != 1
+            or parallel_config.decode_context_parallel_size != 1
+            or self.num_prefills <= 0
+            or full_graph_mode
+        ):
+            return None
+        return policy
 
     def _prepare_prefill_row_shard(
         self,
@@ -2157,7 +2161,8 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
         is exactly the history those rows score against on the replicated
         path. Any layout surprise falls back to the replicated path.
         """
-        if not self._prefill_row_sharding_supported(full_graph_mode):
+        policy = self._prefill_row_shard_policy(full_graph_mode)
+        if policy is None:
             return None
         metadata_cache = self.common_ratio_to_sas_metadata
         assert metadata_cache is not None
@@ -2197,7 +2202,8 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             prefill_query_lens_cpu,
             self.compressor_ratio,
             tp_size,
-            MIN_DSV4_INDEXER_TP_SHARD_ROWS_PER_RANK,
+            policy.min_rows_per_rank,
+            policy.min_cost,
         )
         if sizes is None:
             return None

@@ -9,21 +9,25 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend.attention.dsa_indexer_prefill_shard import (
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE,
+    ensure_prefill_shard_exchange_workspace,
+    exchange_prefill_shard_topk,
+    get_indexer_prefill_row_shard_policy,
+    prefill_shard_exchange_supported,
+)
+from vllm_ascend.attention.dsa_v1 import balanced_prefill_row_shard
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import (
-    _PREFILL_SHARD_EXCHANGE_WORKSPACE,
     AscendIndexerMetadata,
     AscendIndexerOps,
     DeepseekV4Indexer,
     IndexerOverlapPlan,
-    ensure_prefill_shard_exchange_workspace,
-    exchange_prefill_shard_topk,
     get_indexer_k_dtype,
     hadamard_linear,
     hadamard_scale,
-    prefill_shard_exchange_supported,
     rotate_activation,
 )
 from vllm_ascend.utils import super_kernel_scope
@@ -565,6 +569,30 @@ class TestGetIndexerKDtype:
             get_indexer_k_dtype(vllm_config)
 
 
+class TestPrefillRowShardPolicy:
+    def test_indexer_declares_its_floors_to_the_shared_backend(self):
+        policy = get_indexer_prefill_row_shard_policy("deepseek_v4")
+        assert policy is not None
+        # A fresh full chunk (8186 rows = mnbt 8192 minus the 7-token
+        # speculative reserve) clears the row floor at TP8 but sits under the
+        # cost floor: a prompt's first chunk keeps the replicated path while
+        # continuation chunks shard.
+        assert policy.min_rows_per_rank * 8 <= 8186
+        assert sum((1 + row) // 4 for row in range(8186)) < policy.min_cost
+        assert (
+            balanced_prefill_row_shard(
+                torch.tensor([8186]), torch.tensor([8186]), 4, 8, policy.min_rows_per_rank, policy.min_cost
+            )
+            is None
+        )
+        assert (
+            balanced_prefill_row_shard(
+                torch.tensor([16372]), torch.tensor([8186]), 4, 8, policy.min_rows_per_rank, policy.min_cost
+            )
+            is not None
+        )
+
+
 class TestPrefillShardExchangeWorkspace:
     def setup_method(self):
         _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
@@ -601,11 +629,14 @@ class TestPrefillShardExchange:
     def setup_method(self):
         _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
 
-    def test_restores_global_order_and_keeps_padding_local(self):
-        sizes = (3, 1, 2, 2)
+    @pytest.mark.parametrize("with_decode_rows", [False, True])
+    def test_restores_global_order_and_keeps_padding_local(self, with_decode_rows):
+        # Beyond the planner skew cap (4 x 5 > 2 x 9), so the lazily created
+        # workspace still has to fit the padded gather.
+        sizes = (5, 2, 1, 1)
         max_rows = max(sizes)
-        local_topk = torch.arange(6, dtype=torch.int32).reshape(3, 1, 2)
-        decode_topk = torch.tensor([[[100, 101]]], dtype=torch.int32)
+        local_topk = torch.arange(10, dtype=torch.int32).reshape(5, 1, 2)
+        decode_topk = torch.tensor([[[100, 101]]], dtype=torch.int32) if with_decode_rows else None
 
         def fake_gather(gathered, local, group=None):
             for rank, size in enumerate(sizes):
@@ -621,44 +652,31 @@ class TestPrefillShardExchange:
             patch(
                 "vllm.distributed.get_tp_group",
                 return_value=SimpleNamespace(device_group="tp-group"),
-            ) as tp_group,
+            ),
         ):
             restored = exchange_prefill_shard_topk(local_topk, sizes, leading_topk=decode_topk)
 
-        assert tp_group.called
         expected = torch.tensor(
             [
-                [100, 101],
                 [1000, 1000],
                 [1001, 1001],
                 [1002, 1002],
+                [1003, 1003],
+                [1004, 1004],
                 [1010, 1010],
+                [1011, 1011],
                 [1020, 1020],
-                [1021, 1021],
                 [1030, 1030],
-                [1031, 1031],
             ],
             dtype=torch.int32,
         )
-        assert restored.shape == (9, 1, 2)
-        assert torch.equal(restored.reshape(9, 2), expected)
+        # Decode rows come first when the batch has any.
+        if with_decode_rows:
+            expected = torch.cat((decode_topk.reshape(1, 2), expected))
+        assert restored.shape == (len(expected), 1, 2)
+        assert torch.equal(restored.reshape(-1, 2), expected)
         # Padded rows never leave the exchange.
         assert (restored != -1).all()
-
-    def test_without_decode_rows_nothing_is_prepended(self):
-        sizes = (2, 2)
-        local_topk = torch.zeros(2, 1, 2, dtype=torch.int32)
-
-        def fake_gather(gathered, local, group=None):
-            gathered.fill_(7)
-
-        with (
-            patch("torch.distributed.all_gather_into_tensor", side_effect=fake_gather),
-            patch("vllm.distributed.get_tp_group", return_value=SimpleNamespace(device_group="g")),
-        ):
-            restored = exchange_prefill_shard_topk(local_topk, sizes)
-        assert restored.shape == (4, 1, 2)
-        assert (restored == 7).all()
 
 
 def _make_prefill_shard(num_decode_tokens: int, start: int, stop: int) -> SimpleNamespace:
@@ -679,16 +697,24 @@ class TestSelectTopkPrefillShard:
     def _ops(self) -> AscendIndexerOps:
         return AscendIndexerOps(index_topk=3)
 
-    def test_slices_prefill_rows_and_swaps_metadata(self):
+    @pytest.mark.parametrize(
+        ("num_decode_tokens", "start", "stop"),
+        [
+            pytest.param(0, 2, 4, id="prefill-only"),
+            pytest.param(2, 4, 6, id="mixed-batch"),
+        ],
+    )
+    def test_scores_the_decode_rows_plus_the_local_prefill_slice(self, num_decode_tokens, start, stop):
         ops = self._ops()
-        query = torch.arange(48, dtype=torch.int8).reshape(8, 1, 6)
-        weights = torch.arange(8, dtype=torch.float16).reshape(8, 1)
-        query_scale = torch.arange(8, dtype=torch.float16).reshape(8, 1)
-        key_cache = torch.empty(1, 1, 1, 6, dtype=torch.int8)
+        query = torch.arange(48, dtype=torch.int8).reshape(6, 1, 8)
+        weights = torch.arange(6, dtype=torch.float16).reshape(6, 1)
+        query_scale = torch.arange(6, dtype=torch.float16).reshape(6, 1)
+        key_cache = torch.empty(1, 1, 1, 8, dtype=torch.int8)
         scale_cache = torch.empty(1, 1, 1, 1, dtype=torch.float16)
-        shard = _make_prefill_shard(num_decode_tokens=0, start=2, stop=4)
-        local_topk = torch.arange(12, dtype=torch.int32).reshape(2, 1, 6)
-        gathered = torch.arange(48, dtype=torch.int32).reshape(8, 1, 6)
+        shard = _make_prefill_shard(num_decode_tokens, start, stop)
+        num_local_rows = num_decode_tokens + stop - start
+        local_topk = torch.arange(num_local_rows * 12, dtype=torch.int32).reshape(num_local_rows, 1, 12)
+        gathered = torch.arange(96, dtype=torch.int32).reshape(8, 1, 12)
 
         with (
             patch.object(DeviceOperator, "prepare_dsa_indexer_weights", side_effect=lambda v: v),
@@ -717,62 +743,21 @@ class TestSelectTopkPrefillShard:
 
         assert actual is gathered
         wait.assert_called_once_with(DeviceMetadataStage.INDEXER, id(shard.qli_metadata))
+        # Decode rows stay replicated in front of this rank's prefill slice,
+        # and the QLI metadata is swapped for the rank-local copy.
+        expected_rows = torch.tensor(list(range(num_decode_tokens)) + list(range(start, stop)))
         kwargs = qli.call_args.kwargs
-        assert torch.equal(kwargs["query"], query[2:4])
-        assert torch.equal(kwargs["weights"], weights[2:4])
-        assert torch.equal(kwargs["query_dequant_scale"], query_scale[2:4])
+        assert torch.equal(kwargs["query"], query.index_select(0, expected_rows))
+        assert torch.equal(kwargs["weights"], weights.index_select(0, expected_rows))
+        assert torch.equal(kwargs["query_dequant_scale"], query_scale.index_select(0, expected_rows))
         assert kwargs["cu_seqlens_q"] is shard.qli_cu_seqlens_q
         assert kwargs["block_table"] is shard.block_table
         assert kwargs["metadata"] is shard.qli_metadata
         gather.assert_called_once()
         gather_args, gather_kwargs = gather.call_args
-        assert torch.equal(gather_args[0], local_topk)
+        assert torch.equal(gather_args[0], local_topk[num_decode_tokens:])
         assert gather_args[1] is shard.sizes
-        assert gather_kwargs["leading_topk"] is None
-
-    def test_packs_decode_rows_before_local_prefill_slice(self):
-        ops = self._ops()
-        query = torch.arange(64, dtype=torch.int8).reshape(8, 1, 8)
-        weights = torch.arange(8, dtype=torch.float16).reshape(8, 1)
-        query_scale = torch.arange(8, dtype=torch.float16).reshape(8, 1)
-        key_cache = torch.empty(1, 1, 1, 8, dtype=torch.int8)
-        scale_cache = torch.empty(1, 1, 1, 1, dtype=torch.float16)
-        shard = _make_prefill_shard(num_decode_tokens=2, start=4, stop=6)
-        local_topk = torch.arange(48, dtype=torch.int32).reshape(4, 1, 12)
-        gathered = torch.arange(96, dtype=torch.int32).reshape(8, 1, 12)
-
-        with (
-            patch.object(DeviceOperator, "prepare_dsa_indexer_weights", side_effect=lambda v: v),
-            patch.object(DeviceOperator, "prepare_dsa_indexer_query_scale", side_effect=lambda v: v),
-            patch.object(DeviceOperator, "prepare_dsa_indexer_key_scale", side_effect=lambda v: v),
-            patch.object(DeviceOperator, "get_dsa_indexer_quant_mode", return_value=2),
-            patch("vllm_ascend.models.deepseek_v4.indexer.wait_for_device_metadata"),
-            patch(
-                "torch.ops._C_ascend.npu_quant_lightning_indexer_v2",
-                create=True,
-                return_value=(local_topk, None),
-            ) as qli,
-            patch(
-                "vllm_ascend.models.deepseek_v4.indexer.exchange_prefill_shard_topk",
-                return_value=gathered,
-            ) as gather,
-        ):
-            actual = ops.select_topk(
-                query,
-                weights,
-                query_scale,
-                key_cache,
-                scale_cache,
-                SimpleNamespace(prefill_row_shard=shard),
-            )
-
-        expected_rows = torch.tensor([0, 1, 4, 5])
-        kwargs = qli.call_args.kwargs
-        assert torch.equal(kwargs["query"], query.index_select(0, expected_rows))
-        assert torch.equal(kwargs["weights"], weights.index_select(0, expected_rows))
-        gather.assert_called_once()
-        gather_args, gather_kwargs = gather.call_args
-        assert torch.equal(gather_args[0], local_topk[2:])
-        assert gather_args[1] is shard.sizes
-        assert torch.equal(gather_kwargs["leading_topk"], local_topk[:2])
-        assert actual is gathered
+        if num_decode_tokens:
+            assert torch.equal(gather_kwargs["leading_topk"], local_topk[:num_decode_tokens])
+        else:
+            assert gather_kwargs["leading_topk"] is None
