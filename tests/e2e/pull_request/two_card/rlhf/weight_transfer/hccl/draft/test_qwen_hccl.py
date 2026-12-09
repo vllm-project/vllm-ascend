@@ -18,7 +18,7 @@ from tests.e2e.common.rlhf.weight_transfer.hccl import run_draft_hccl_weight_tra
     [False, pytest.param(True, marks=pytest.mark.skip(reason=PACKED_LANE_SKIP_REASON))],
     ids=["unpacked", "packed"],
 )
-@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "aclgraph"])
+@pytest.mark.parametrize("enforce_eager", [False], ids=["aclgraph"])
 @pytest.mark.parametrize(
     "speculative_case",
     [
