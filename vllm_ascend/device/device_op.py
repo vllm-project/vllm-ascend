@@ -1095,7 +1095,6 @@ class BaseDeviceAdaptor:
         a: torch.Tensor,
         b: torch.Tensor,
         dt_bias: torch.Tensor,
-        output_head_major: bool = False,
         output_raw_beta: bool = False,
     ):
         return fused_gdn_gating_patch(
@@ -1103,7 +1102,6 @@ class BaseDeviceAdaptor:
             a,
             b,
             dt_bias,
-            output_head_major=output_head_major,
             output_raw_beta=output_raw_beta,
         )
 
@@ -2180,7 +2178,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         a: torch.Tensor,
         b: torch.Tensor,
         dt_bias: torch.Tensor,
-        output_head_major: bool = False,
         output_raw_beta: bool = False,
     ):
         return fused_gdn_gating_patch(
@@ -2188,7 +2185,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             a,
             b,
             dt_bias,
-            output_head_major=output_head_major,
             output_raw_beta=output_raw_beta,
         )
 

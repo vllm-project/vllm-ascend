@@ -101,15 +101,11 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         gate_a,
         gate_b,
         dt_bias,
-        output_head_major=False,
         output_raw_beta=False,
     ):
         assert dt_bias is layer.dt_bias
         gate_g = -A_log.exp() * torch.nn.functional.softplus(gate_a.float() + dt_bias)
         gate_beta = gate_b if output_raw_beta else gate_b.float().sigmoid().to(gate_b.dtype)
-        if output_head_major:
-            gate_g = gate_g.transpose(0, 1)
-            gate_beta = gate_beta.transpose(0, 1)
         return gate_g.unsqueeze(0), gate_beta.unsqueeze(0)
 
     def prefill(**kwargs):

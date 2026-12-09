@@ -1189,8 +1189,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 b_non_spec.contiguous(),
                 self.dt_bias,
                 # Official FLA accepts BTH gates even with BNSD Q/K/V.
-                # Chunk32 applies sigmoid internally, independently of layout.
-                output_head_major=False,
+                # Chunk32 applies sigmoid internally.
                 output_raw_beta=use_chunk32,
             )
             # The built-in fused operator is NPU-only. Keep CPU/unit-test

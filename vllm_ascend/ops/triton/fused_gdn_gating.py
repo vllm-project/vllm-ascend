@@ -23,7 +23,6 @@ def fused_gdn_gating_kernel(
     NUM_BATCHES,
     beta,
     threshold,
-    OUTPUT_HEAD_MAJOR: tl.constexpr,
     OUTPUT_RAW_BETA: tl.constexpr,
     BLK_HEADS: tl.constexpr,
     BLK_BATCHES: tl.constexpr,
@@ -39,10 +38,6 @@ def fused_gdn_gating_kernel(
             head_off = col_idx * BLK_HEADS + tl.arange(0, BLK_HEADS)
 
             input_off = batch_off[:, None] * seq_len * NUM_HEADS + i_s * NUM_HEADS + head_off[None, :]
-            if OUTPUT_HEAD_MAJOR:
-                output_off = head_off[None, :] * NUM_BATCHES * seq_len + batch_off[:, None] * seq_len + i_s
-            else:
-                output_off = input_off
             head_mask = head_off < NUM_HEADS
             mask = head_mask[None, :] & (batch_off[:, None] < NUM_BATCHES)
 
@@ -55,13 +50,13 @@ def fused_gdn_gating_kernel(
             softplus_x = tl.where(beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x)
 
             blk_g = -tl.exp(blk_A_log.to(tl.float32)) * softplus_x
-            tl.store(g + output_off, blk_g.to(g.dtype.element_ty), mask=mask)
+            tl.store(g + input_off, blk_g.to(g.dtype.element_ty), mask=mask)
 
             if OUTPUT_RAW_BETA:
                 blk_beta_output = blk_b
             else:
                 blk_beta_output = tl.sigmoid(blk_b.to(tl.float32))
-            tl.store(beta_output + output_off, blk_beta_output.to(beta_output.dtype.element_ty), mask=mask)
+            tl.store(beta_output + input_off, blk_beta_output.to(beta_output.dtype.element_ty), mask=mask)
 
 
 def fused_gdn_gating_patch(
@@ -71,7 +66,6 @@ def fused_gdn_gating_patch(
     dt_bias: torch.Tensor,
     beta: float = 1.0,
     threshold: float = 20.0,
-    output_head_major: bool = False,
     output_raw_beta: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch, num_heads = a.shape
@@ -86,7 +80,7 @@ def fused_gdn_gating_patch(
     BLK_BATCHES = 64
     ROW_ITER = triton.cdiv(row_per_core, BLK_BATCHES)
 
-    output_shape = (1, num_heads, batch) if output_head_major else (1, batch, num_heads)
+    output_shape = (1, batch, num_heads)
     g = torch.empty(output_shape, dtype=torch.float32, device=a.device)
     beta_output = torch.empty(output_shape, dtype=b.dtype, device=b.device)
 
@@ -103,7 +97,6 @@ def fused_gdn_gating_patch(
         batch,
         beta,
         threshold,
-        OUTPUT_HEAD_MAJOR=output_head_major,
         OUTPUT_RAW_BETA=output_raw_beta,
         BLK_HEADS=BLK_HEADS,
         BLK_BATCHES=BLK_BATCHES,
