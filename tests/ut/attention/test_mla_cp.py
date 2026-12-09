@@ -104,6 +104,39 @@ def test_mla_dcp_consumes_local_lengths_and_only_partitions_history(num_decodes)
     assert result.dcp_mtp_attn_mask is None
 
 
+def test_mla_dcp_derives_host_local_lengths_without_common_cpu_lens() -> None:
+    lengths = torch.tensor([20, 0], dtype=torch.int32)
+    decode = AscendMLADCPDecodeMetadata(
+        input_positions=torch.arange(8),
+        block_table=torch.ones((2, 2), dtype=torch.int32),
+        seq_lens=lengths,
+        max_seq_lens=20,
+        seq_lens_list=lengths.tolist(),
+        actual_seq_lengths_q=[4, 8],
+    )
+    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
+    builder.num_decodes = 2
+    builder.dcp_size = 2
+    builder.dcp_rank = 1
+    builder.cp_local_block_size = 4
+    builder.seq_lens = lengths
+    builder.query_lens = torch.tensor([4, 4], dtype=torch.int32)
+    # Draft-speculator builds (draft DCP=1 reusing target-DCP builders) carry
+    # no device dcp_local_seq_lens, so the common CPU lens stay unset.
+    common = SimpleNamespace(dcp_local_seq_lens_cpu=None)
+    with patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode):
+        result = builder.build_decode_metadata(0, common)
+    expected_total = mla_cp.get_dcp_local_seq_lens(
+        lengths, dcp_size=2, dcp_rank=1, cp_kv_cache_interleave_size=4
+    ).tolist()
+    history = lengths - builder.query_lens
+    expected_history = mla_cp.get_dcp_local_seq_lens(
+        history, dcp_size=2, dcp_rank=1, cp_kv_cache_interleave_size=4
+    ).tolist()
+    assert result.cp_seq_len == expected_total
+    assert result.cp_history_seq_len == expected_history
+
+
 @pytest.mark.parametrize("num_prefills,dcp_size", [(1, 2), (31, 8)])
 def test_mla_dcp_v2_mixed_batch_survives_base_decode_length_slice(num_prefills, dcp_size) -> None:
     builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)

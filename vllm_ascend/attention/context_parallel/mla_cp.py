@@ -302,9 +302,20 @@ class AscendMlaDCPMetadataBuilder(
     ) -> AscendMLADecodeMetadata:
         decode_metadata = super().build_decode_metadata(common_prefix_len, common_attn_metadata)
         assert isinstance(decode_metadata, AscendMLADCPDecodeMetadata)
-        dcp_local_seq_lens_cpu = common_attn_metadata.dcp_local_seq_lens_cpu
-        assert dcp_local_seq_lens_cpu is not None
         seq_lens_cpu = self.seq_lens[: self.num_decodes]
+        dcp_local_seq_lens_cpu = common_attn_metadata.dcp_local_seq_lens_cpu
+        if dcp_local_seq_lens_cpu is None:
+            # Draft-speculator builds have no device dcp_local_seq_lens when
+            # the draft runs replicated (draft DCP=1) while reusing the
+            # target's DCP builders. Derive the local lengths host-side with
+            # this builder's own DCP geometry, same as the common-metadata
+            # path computes from the identical seq_lens_cpu.
+            dcp_local_seq_lens_cpu = get_dcp_local_seq_lens(
+                seq_lens_cpu,
+                dcp_size=self.dcp_size,
+                dcp_rank=self.dcp_rank,
+                cp_kv_cache_interleave_size=self.cp_local_block_size,
+            )
         decode_metadata.update_dcp_seq_lens_cpu(
             seq_lens_cpu,
             dcp_local_seq_lens_cpu[: self.num_decodes],
