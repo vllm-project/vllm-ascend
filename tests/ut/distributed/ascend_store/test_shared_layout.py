@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+from vllm.model_executor.layers.mamba import mamba_utils
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
@@ -87,17 +88,24 @@ def test_hnd_shards_restore_distinct_k_v_and_kernel_pages(writer_tp, reader_tp, 
     assert not backend.leases
 
 
+def gdn_spec(*, block_size, shapes, qk, v):
+    spec = MambaSpec(
+        block_size=block_size,
+        shapes=shapes,
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    if hasattr(mamba_utils, "create_conv_temporal_state_spec"):
+        return mamba_utils.create_conv_temporal_state_spec(spec, {"q": qk, "k": qk, "v": v})
+    return spec
+
+
 def state(tp, rank, source, orientation, store_tp=4):
     qk, v = 8 // tp, 48 // tp
     width = 2 * qk + v
     conv_shape = (3, width) if orientation == "SD" else (width, 3)
     shape = (16 // tp, 3, 2)
-    spec = MambaSpec(
-        block_size=4,
-        shapes=(conv_shape, shape),
-        dtypes=(torch.bfloat16, torch.float32),
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    )
+    spec = gdn_spec(block_size=4, shapes=(conv_shape, shape), qk=qk, v=v)
     size = spec.state_content_size_bytes
     stride = size + 16
     backing = torch.full((3 * stride,), 0xA5, dtype=torch.uint8)
@@ -241,12 +249,7 @@ def test_flash_kda_allocated_page_layout(monkeypatch, layerwise):
             if writing:
                 conv[1].fill_(3)
                 recurrent[1].fill_(7)
-            spec = MambaSpec(
-                block_size=1024,
-                shapes=((3, 3072), (8, 128, 128)),
-                dtypes=(torch.bfloat16, torch.float32),
-                mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-            )
+            spec = gdn_spec(block_size=1024, shapes=((3, 3072), (8, 128, 128)), qk=1024, v=1024)
             layout = SharedPoolLayout(
                 KeyMetadata("flash", 0, 0, 0),
                 {"model.layers.0.self_attn": spec},

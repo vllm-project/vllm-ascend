@@ -391,8 +391,14 @@ class SharedPoolLayout:
         self.layout = self._make_layout(layout_specs)
 
     def _make_layout(self, specs):
+        # Mooncake computes address ranges for this group. AscendStore builds the external keys.
+        metadata_cls = store_layout.KeyMetadata
+        if "layer_range" in metadata_cls.__dataclass_fields__:
+            metadata = metadata_cls(self.metadata.model_name, self.rank, 0, 0, layer_range=(0, len(self.specs)))
+        else:
+            metadata = metadata_cls(self.metadata.model_name, self.rank, 0, 0, pp_rank=0)
         kwargs = dict(
-            metadata=store_layout.KeyMetadata(self.metadata.model_name, self.rank, 0, 0, 0),
+            metadata=metadata,
             block_size=self.block_size,
             hash_block_size=self.hash_block_size,
             local_tp_size=self.local_tp,
