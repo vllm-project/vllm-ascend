@@ -134,11 +134,22 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.enorm.variance_epsilon,
         )
         hidden_states = self.eh_proj(eh_input)
-        # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
-        # its all-reduce, so no collective is needed here. The post-norm result
-        # feeds both draft logits and the next recycled hidden state.
-        hidden_states, residual, _, _ = self.mtp_block(positions=positions, hidden_states=hidden_states, residual=None)
-        hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
+        # Fuse the residual add and final RMSNorm. In SP mode, run shared_head.norm
+        # on the local SP shard before all-gather to halve collective payload.
+        if self.mtp_block.is_sequence_parallel:
+            hidden_states, _, _, _ = self.mtp_block(
+                positions=positions,
+                hidden_states=hidden_states,
+                residual=None,
+                post_norm=self.shared_head.norm,
+            )
+        else:
+            hidden_states, residual, _, _ = self.mtp_block(
+                positions=positions,
+                hidden_states=hidden_states,
+                residual=None,
+            )
+            hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
         return hidden_states, hidden_states
 
 
@@ -180,10 +191,30 @@ class Glm5NextMultiTokenPredictor(nn.Module):
     def compact_topk_indices(self, slot_ids: torch.Tensor):
         """Gather the top-k index rows at ``slot_ids`` to the front of the buffer."""
         num_slots = slot_ids.numel()
+        if num_slots == 0 or not self._mtp_mla_attns:
+            return
+        first_buf = self._mtp_mla_attns[0].topk_indices_buffer
+        assert first_buf is not None
+        scratch = getattr(self, "_topk_compact_scratch", None)
+        if (
+            scratch is None
+            or scratch.shape[0] < num_slots
+            or scratch.shape[1] != first_buf.shape[1]
+            or scratch.device != first_buf.device
+            or scratch.dtype != first_buf.dtype
+        ):
+            scratch = torch.empty(
+                (max(num_slots, first_buf.shape[0]), first_buf.shape[1]),
+                dtype=first_buf.dtype,
+                device=first_buf.device,
+            )
+            self._topk_compact_scratch = scratch
+        staged = scratch[:num_slots]
         for mla_attn in self._mtp_mla_attns:
             topk_indices_buffer = mla_attn.topk_indices_buffer
             assert topk_indices_buffer is not None
-            topk_indices_buffer[:num_slots] = topk_indices_buffer[slot_ids]
+            torch.index_select(topk_indices_buffer, 0, slot_ids, out=staged)
+            topk_indices_buffer[:num_slots].copy_(staged)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

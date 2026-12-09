@@ -105,13 +105,13 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
         return shard(x * TP_SIZE)
 
     def all_gather(x):
-        if x.shape[-1] == HIDDEN_SIZE:
+        assert x.shape[-1] == HIDDEN_SIZE, "SP collectives should gather [S, H], never [S, 2H]"
+        if collectives and collectives[-1] == "rs":
+            collectives.append("ag_output")
+            full_states = expected
+        else:
             collectives.append("ag_attention")
             full_states = norm(combined)
-        else:
-            assert collectives[-1] == "rs"
-            collectives.append("ag_output")
-            full_states = torch.cat([normalized * 0.5, residual], dim=-1)
         torch.testing.assert_close(x, shard(pad(full_states)))
         return pad(full_states)
 
@@ -143,3 +143,24 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
     expected_collectives = ["ag_attention", "rs", "ag_output"] * 3 if use_sp else []
     assert collectives == expected_collectives
     torch.testing.assert_close(embeds, original_embeds)
+
+
+def test_compact_topk_indices_reuses_scratch_buffer():
+    """compact_topk_indices matches advanced indexing and reuses its scratch buffer."""
+    buf = torch.arange(12 * 8, dtype=torch.int32).view(12, 8)
+    expected = buf.clone()
+    slot_ids = torch.tensor([9, 2, 7, 0], dtype=torch.int64)
+    expected[:4] = expected[slot_ids]
+
+    predictor = mtp_module.Glm5NextMultiTokenPredictor.__new__(mtp_module.Glm5NextMultiTokenPredictor)
+    predictor._mtp_mla_attns = [SimpleNamespace(topk_indices_buffer=buf)]
+    predictor.compact_topk_indices(slot_ids)
+    assert torch.equal(buf, expected)
+
+    scratch_ptr = predictor._topk_compact_scratch.data_ptr()
+    slot_ids2 = torch.tensor([3, 1, 2], dtype=torch.int64)
+    expected2 = buf.clone()
+    expected2[:3] = expected2[slot_ids2]
+    predictor.compact_topk_indices(slot_ids2)
+    assert torch.equal(buf, expected2)
+    assert predictor._topk_compact_scratch.data_ptr() == scratch_ptr
