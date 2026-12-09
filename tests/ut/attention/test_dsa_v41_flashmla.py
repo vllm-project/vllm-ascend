@@ -20,7 +20,10 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDy
 
 
 @pytest.mark.parametrize("use_flashmla", [False, True])
-def test_flashmla_epoch_is_created_before_the_compiled_backbone(use_flashmla):
+def test_flashmla_epoch_is_created_before_the_compiled_backbone(monkeypatch, use_flashmla):
+    # The CPU suite exposes a mock NPU, but Dynamo cannot query its streams.
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+
     class Backbone(torch.nn.Module):
         def __init__(self):
             super().__init__()
