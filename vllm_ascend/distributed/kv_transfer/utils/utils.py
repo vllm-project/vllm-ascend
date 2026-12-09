@@ -216,11 +216,19 @@ def get_local_remote_block_port_mappings(
 
     # Find the remote device that holds the logic_block_idx
     d_block_rank_mapping: dict[int, dict[int, dict[str, Any]]] = defaultdict(lambda: defaultdict(dict))
+    # Count prefix blocks omitted by each D rank so suffix-only remote lists can be indexed from zero.
+    transed_idx = math.floor(max(req_meta.remote_cache_tokens, req_meta.local_transed_tokens) / block_size)
+    prefix_block_counts: dict[tuple[int, int], int] = defaultdict(int)
+    d_cp_size = d_parallel_info.pcp_size * d_parallel_info.dcp_size
     for logic_block_idx in range(to_trans_idx):
         pcp_rank = (logic_block_idx // d_parallel_info.dcp_size) % d_parallel_info.pcp_size
+        # dcp_rank is shared by the prefix counter and the block mapping below.
+        dcp_rank = logic_block_idx % d_parallel_info.dcp_size
+        if logic_block_idx < transed_idx:
+            # These prefix blocks are absent from the front of a suffix-only remote list.
+            prefix_block_counts[(pcp_rank, dcp_rank)] += 1
         for d_head_group_rank in range(d_head_group_size):
             if d_head_group_rank in selected_d_cp_group:
-                dcp_rank = logic_block_idx % d_parallel_info.dcp_size
                 world_rank = (
                     pcp_rank * d_head_group_size * d_parallel_info.dcp_size
                     + d_head_group_rank * d_parallel_info.dcp_size
@@ -229,21 +237,26 @@ def get_local_remote_block_port_mappings(
                 world_size = d_parallel_info.pcp_size * d_head_group_size * d_parallel_info.dcp_size
                 host = d_hosts[(len(d_hosts) * world_rank) // world_size]
                 port = d_port + world_rank
-                block_idx = (logic_block_idx - (pcp_rank * d_parallel_info.pcp_size + dcp_rank)) // (
-                    d_parallel_info.pcp_size * d_parallel_info.dcp_size
-                )
+                # Round-robin order is [pcp][head_group][dcp]; this rank owns indices
+                # rank_offset, rank_offset + d_cp_size, ...
+                rank_offset = pcp_rank * d_parallel_info.dcp_size + dcp_rank
+                block_idx = (logic_block_idx - rank_offset) // d_cp_size
+                full_block_count = (to_trans_idx - 1 - rank_offset) // d_cp_size + 1
                 d_block_rank_mapping[logic_block_idx][d_head_group_rank] = {
                     "pcp_rank": pcp_rank,
                     "dcp_rank": dcp_rank,
                     "host": host,
                     "port": port,
                     "block_idx": block_idx,
+                    # Number of blocks this rank holds for the current transfer span.
+                    "full_block_count": full_block_count,
+                    # Number of prefix blocks omitted by this D rank.
+                    "prefix_block_idx": prefix_block_counts[(pcp_rank, dcp_rank)],
                 }
     # Get how many times each device should receive done_single for this request
     d_trans_count_mapping = {}
     trans_block_size = math.ceil(prompt_len / block_size)  # Total number of blocks
     transed_block_size = math.ceil(req_meta.remote_cache_tokens / block_size)  # Number of prefix cache hit blocks
-    d_cp_size = d_parallel_info.pcp_size * d_parallel_info.dcp_size
     for d_pcp_rank in range(d_parallel_info.pcp_size):
         for d_head_group_rank in range(d_head_group_size):
             for d_dcp_rank in range(d_parallel_info.dcp_size):
@@ -304,6 +317,10 @@ def get_local_remote_block_port_mappings(
     return p_rank_block_mapping, d_block_rank_mapping, pd_head_mapping, d_trans_count_mapping
 
 
+class RemoteBlockMappingError(RuntimeError):
+    """Raised when P/D block lists cannot be aligned for a request."""
+
+
 def get_transfer_mappings(
     p_rank_block_mapping: list[list[list[list[int]]]],
     d_block_rank_mapping: dict[int, dict[int, dict[str, Any]]],
@@ -318,6 +335,7 @@ def get_transfer_mappings(
     tp_rank: int,
     pcp_rank: int,
     dcp_rank: int,
+    fail_on_missing: bool = False,
 ):
     transfer_mappings: dict[tuple[str, int], dict[str, Any]] = {}
     p_head_group_rank = (tp_rank - dcp_rank) // p_parallel_info.dcp_size
@@ -327,11 +345,43 @@ def get_transfer_mappings(
     for p_block_idx, logic_block_idx in enumerate(p_block_idxs):
         if logic_block_idx < transed_idx or logic_block_idx >= to_trans_idx:
             continue
+        if p_block_idx >= len(p_block_ids):
+            if fail_on_missing:
+                raise RemoteBlockMappingError(
+                    f"local block mapping out of range: req_id={req_id!r}, "
+                    f"logic_block_idx={logic_block_idx}, p_block_idx={p_block_idx}, "
+                    f"local_block_count={len(p_block_ids)}"
+                )
+            continue
         for d_head_group_rank in pd_head_mapping[p_head_group_rank]:
             p_block_id = p_block_ids[p_block_idx]
-            remote_host = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["host"]
-            remote_port = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["port"]
-            d_block_idx = d_block_rank_mapping[logic_block_idx][d_head_group_rank]["block_idx"]
+            rank_mapping = d_block_rank_mapping[logic_block_idx][d_head_group_rank]
+            remote_host = rank_mapping["host"]
+            remote_port = rank_mapping["port"]
+            d_block_idx = rank_mapping["block_idx"]
+            full_block_count = rank_mapping["full_block_count"]
+            prefix_block_count = rank_mapping["prefix_block_idx"]
+            # In CP, the remote list only contains this rank's local blocks. A suffix-only
+            # list is exactly the current span minus the prefix blocks omitted by this rank.
+            is_suffix_only = prefix_block_count > 0 and len(d_block_ids) == full_block_count - prefix_block_count
+            if is_suffix_only:
+                d_block_idx -= prefix_block_count
+            elif len(d_block_ids) < full_block_count and fail_on_missing:
+                raise RemoteBlockMappingError(
+                    f"ambiguous remote block list: req_id={req_id!r}, logic_block_idx={logic_block_idx}, "
+                    f"remote_block_count={len(d_block_ids)}, full_block_count={full_block_count}, "
+                    f"prefix_block_count={prefix_block_count}"
+                )
+            # D may allocate fewer blocks than P plans to send (for example #13474).
+            if d_block_idx < 0 or d_block_idx >= len(d_block_ids):
+                if fail_on_missing:
+                    raise RemoteBlockMappingError(
+                        f"remote block mapping out of range: req_id={req_id!r}, "
+                        f"logic_block_idx={logic_block_idx}, d_block_idx={d_block_idx}, "
+                        f"remote_block_count={len(d_block_ids)}, transed_idx={transed_idx}, "
+                        f"to_trans_idx={to_trans_idx}"
+                    )
+                continue
             d_block_id = d_block_ids[d_block_idx]
             if (remote_host, remote_port) not in transfer_mappings:
                 transfer_mappings[(remote_host, remote_port)] = {

@@ -60,6 +60,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_ME
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
+    RemoteBlockMappingError,
     align_memory,
     collect_storage_merged_register_regions,
     context_parallel_parameters_check,
@@ -1603,6 +1604,8 @@ class MooncakeLayerwiseConnectorWorker:
         self.virtual_request: set[str] = set()
         self._invalid_block_ids: set[int] = set()
         self._recving_metadata: dict[str, ReqMeta] = {}
+        # Failure signals may arrive before start_load_kv; keep them until request_map is ready.
+        self._pending_failed_recving: set[str] = set()
 
     def _init_layerwise_reuse_state(self) -> None:
         slot_by_addr: dict[int, int] = {}
@@ -1988,7 +1991,9 @@ class MooncakeLayerwiseConnectorWorker:
             if self.vllm_config.kv_transfer_config.is_kv_consumer and self.kv_recv_layer_thread is not None
             else set()
         )
-        failed_recving = {self.request_map[s] for s in failed_recving if s in self.request_map}
+        pending_failed = self._pending_failed_recving | failed_recving
+        self._pending_failed_recving = {s for s in pending_failed if s not in self.request_map}
+        failed_recving = {self.request_map[s] for s in pending_failed if s in self.request_map}
         for req_id in failed_recving:
             if meta := self._recving_metadata.get(req_id):
                 self._invalid_block_ids.update(block_id for group in meta.local_block_ids for block_id in group)
@@ -2121,6 +2126,8 @@ class MooncakeLayerwiseConnectorWorker:
             self.tp_rank,
             self.pcp_rank,
             self.dcp_rank,
+            # Fail fast so the request can fall back to recompute.
+            fail_on_missing=True,
         )
         return transfer_mappings
 
@@ -2236,13 +2243,27 @@ class MooncakeLayerwiseConnectorWorker:
                     update_metadata[req_id] = self._prepare_component_request(req_meta)
                     continue
                 self._align_remote_block_ids(req_meta)
+                # Drop the request if any group fails so no partial transfer is sent.
+                request_failed = False
                 for i, kv_cache_spec in enumerate(self.kv_cache_specs):
-                    if isinstance(kv_cache_spec, MambaSpec):
-                        single_group_transfer_mappings = self._get_kv_split_metadata_for_mamba(
-                            req_meta, req_idx, req_id, i
+                    try:
+                        if isinstance(kv_cache_spec, MambaSpec):
+                            single_group_transfer_mappings = self._get_kv_split_metadata_for_mamba(
+                                req_meta, req_idx, req_id, i
+                            )
+                        else:
+                            single_group_transfer_mappings = self._get_kv_split_metadata(req_meta, req_idx, req_id, i)
+                    except RemoteBlockMappingError as exc:
+                        logger.error(
+                            "MooncakeLayerwiseConnector cannot align remote blocks; "
+                            "falling back to recompute. req_id=%s, group_idx=%s, error=%s",
+                            req_id,
+                            i,
+                            exc,
                         )
-                    else:
-                        single_group_transfer_mappings = self._get_kv_split_metadata(req_meta, req_idx, req_id, i)
+                        self._fail_request_to_recompute(req_id, req_meta, i)
+                        request_failed = True
+                        break
                     for (host, port), block_dict in single_group_transfer_mappings.items():
                         if (host, port) not in transfer_mappings:
                             transfer_mappings[(host, port)] = {
@@ -2259,6 +2280,8 @@ class MooncakeLayerwiseConnectorWorker:
                         transfer_mappings[(host, port)]["trans_count"][i] = single_group_transfer_mappings[
                             (host, port)
                         ]["trans_count"]
+                if request_failed:
+                    continue
                 assert len(transfer_mappings) <= 1, f"Not support add mutil transfer task for req_id:{req_id}"
                 update_req_meta = copy.deepcopy(req_meta)
                 for (host, port), block_dict in transfer_mappings.items():
@@ -2584,6 +2607,15 @@ class MooncakeLayerwiseConnectorWorker:
         req_meta.remote_te_rpc_port = self.remote_te_port[req_meta.remote_engine_id][req_meta.remote_port]
         req_meta.remote_layer_metadata = self.remote_layer_metadata[req_meta.remote_engine_id][req_meta.remote_port]
         return req_meta
+
+    def _fail_request_to_recompute(self, req_id: str, req_meta: ReqMeta, group_idx: int) -> None:
+        """Mark the request for decode-side recomputation."""
+        if req_meta.trans_count is None or len(req_meta.trans_count) <= group_idx:
+            req_meta.trans_count = [0] * self.num_kv_cache_groups
+        for peer in req_meta.peers or [req_meta]:
+            if peer.trans_count is None or len(peer.trans_count) <= group_idx:
+                peer.trans_count = [0] * self.num_kv_cache_groups
+            self.send_done_send_signal(req_id, peer, group_idx, trans_flag=False)
 
     def send_done_send_signal(self, req_id, req_meta, group_idx, trans_flag: bool = True):
         external_req_id = get_external_request_id(req_id)
