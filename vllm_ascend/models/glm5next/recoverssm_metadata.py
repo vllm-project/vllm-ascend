@@ -208,6 +208,18 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        if kv_cache_spec.num_prefill_checkpoint_blocks:
+            # The pure P hybrid cache retains its last verified prompt block.
+            self.checkpoint_builder.drop_eagle_block = False
 
     def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
+        if metadata.checkpoint is not None:
+            from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import build_plan
+
+            chunk = metadata.non_spec_prefill_metadata.chunk
+            metadata.c32_checkpoint_plan = build_plan(
+                metadata.checkpoint, chunk.cu_seqlens_host, metadata.num_decodes,
+                metadata.prefill_state_indices.device,
+            )
+        return metadata
