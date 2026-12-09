@@ -556,6 +556,12 @@ jobs:
           echo "Extracted vllm-ascend/covstub"
           find vllm-ascend/covstub -maxdepth 2 -type d | head -20 || true
 
+      - name: Install python3-venv
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y python3-venv
+
       - name: Recommend tests for current PR with plug
         continue-on-error: true
         uses: lb-actions/precision-test@v1.1.1
