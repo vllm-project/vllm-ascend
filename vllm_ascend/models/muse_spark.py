@@ -676,6 +676,13 @@ class AscendMuseSpark1xDecoderLayer(MuseSpark1xDecoderLayer):
 
 class AscendMuseSpark1xForCausalLM(MuseSpark1xForCausalLM):
     decoder_layer_cls = AscendMuseSpark1xDecoderLayer
+    # Core reads this class mapping for quantization before construction.
+    # The upstream instance still excludes the four-way projection from LoRA.
+    packed_modules_mapping = {
+        **MuseSpark1xForCausalLM.packed_modules_mapping,
+        "qkv_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"],
+        "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
+    }
     # Upstream's __init__ refuses any quantization outside this tuple, and fills
     # it with the ROCm Quark configs. It reads the tuple off ``self``, so naming
     # the ModelSlim config here is how a port declares what it accepts. The

@@ -19,7 +19,6 @@ from tests.ut.base import TestBase
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
-    UPDATED_PACKED_MODULES_MAPPING,
     AscendModelSlimConfig,
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
@@ -1307,19 +1306,6 @@ class TestGetQuantTypeForLayer(TestBase):
         )
 
         self.assertEqual(result, "W8A8_MXFP8")
-
-    def test_muse_spark_mapping_declares_both_fused_modules(self):
-        """Without an ``experts`` key the lookup never treats the routed
-        experts as fused, so the entry is as load-bearing as ``qkv_proj``.
-        """
-        for model_type in ("muse_spark", "muse_spark_text", "musespark1x_text"):
-            mapping = UPDATED_PACKED_MODULES_MAPPING[model_type]
-            self.assertIn("qkv_proj", mapping)
-            self.assertIn("experts", mapping)
-            self.assertEqual(
-                mapping["qkv_proj"],
-                ["q_proj", "k_proj", "v_proj", "gate_proj"],
-            )
 
     def test_packed_experts_reject_partial_split_and_fused_description(self):
         quant_desc = {

@@ -19,6 +19,7 @@ pytest.importorskip("vllm.models.muse_spark.amd.model", reason="vLLM without Mus
 
 import vllm.models.muse_spark.common.layers as upstream_layers  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
+from vllm.model_executor.model_loader.utils import configure_quant_config  # noqa: E402
 from vllm.models.muse_spark.amd.model import MuseSpark1xAttention  # noqa: E402
 from vllm.models.muse_spark.common.layers import (  # noqa: E402
     MuseSpark1xRMSNorm,
@@ -28,6 +29,40 @@ from vllm.models.muse_spark.common.layers import (  # noqa: E402
 import vllm_ascend.models.muse_spark as muse_spark  # noqa: E402
 from vllm_ascend import models  # noqa: E402
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner  # noqa: E402
+from vllm_ascend.quantization.configs.modelslim_config import (  # noqa: E402
+    AscendModelSlimConfig,
+    get_quant_type_for_layer,
+)
+
+
+@pytest.mark.parametrize(
+    ("adapter", "model_type"),
+    [
+        (muse_spark.AscendMuseSpark1xForCausalLM, "muse_spark_text"),
+        (muse_spark.AscendMuseSpark1xForCausalLM, "musespark1x_text"),
+        (muse_spark.AscendMuseSparkForConditionalGeneration, "muse_spark"),
+    ],
+)
+def test_modelslim_resolves_muse_packed_modules(adapter, model_type):
+    attention = "model.layers.0.self_attn"
+    mlp = "model.layers.0.mlp"
+    config = AscendModelSlimConfig()
+    configure_quant_config(config, adapter)
+    config.quant_description = {
+        **{f"{attention}.{shard}.weight": "W4A8_DYNAMIC" for shard in ("q_proj", "k_proj", "v_proj", "gate_proj")},
+        f"{mlp}.experts.w13_weight": "W4A8_DYNAMIC",
+        f"{mlp}.experts.w2_weight": "W4A8_DYNAMIC",
+    }
+    config._update_packed_modules_mapping(model_type)
+    assert config.packed_modules_mapping["qkv_proj"] == ["q_proj", "k_proj", "v_proj", "gate_proj"]
+    assert config.packed_modules_mapping["experts"] == [
+        "experts.0.gate_proj",
+        "experts.0.up_proj",
+        "experts.0.down_proj",
+    ]
+    for prefix in (f"{attention}.qkv_proj", f"{mlp}.experts"):
+        assert get_quant_type_for_layer(config.quant_description, prefix, config.packed_modules_mapping) == "W4A8_DYNAMIC"
+
 
 NUM_TOKENS = 5
 NUM_HEADS = 2
