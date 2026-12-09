@@ -228,7 +228,15 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
     model_cls = MiniMaxFlashDSparkModel
 
     def __init__(self, *, vllm_config, prefix=""):
-        config = vllm_config.speculative_config.draft_model_config.hf_config
+        # The parent fills in draft_vocab_size. Keep the shared config used
+        # for the pool key identical on the scheduler and every PP stage.
+        vllm_config = copy(vllm_config)
+        vllm_config.speculative_config = copy(vllm_config.speculative_config)
+        speculative_config = vllm_config.speculative_config
+        speculative_config.draft_model_config = copy(speculative_config.draft_model_config)
+        draft_model_config = speculative_config.draft_model_config
+        draft_model_config.hf_config = copy(draft_model_config.hf_config)
+        config = draft_model_config.hf_config
         if not config.use_gemma_norm:
             raise ValueError("Unexpected MiniMax draft decoder semantics")
         if getattr(config, "dspark_hybrid_context_fusion", False):

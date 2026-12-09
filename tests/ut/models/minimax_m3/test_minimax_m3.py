@@ -256,7 +256,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         text_config = SimpleNamespace(vocab_size=16, hidden_size=4, num_hidden_layers=6, rms_norm_eps=1e-6)
         for method in (None, "eagle3", "dspark"):
             config = SimpleNamespace(
-                model_config=SimpleNamespace(hf_text_config=text_config),
+                model_config=SimpleNamespace(hf_text_config=text_config, max_model_len=16384),
                 cache_config=None,
                 quant_config=None,
                 speculative_config=SimpleNamespace(method=method) if method else None,
@@ -271,6 +271,8 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 patch(f"{module}.make_pp_empty_intermediate_tensors"),
             ):
                 model = MiniMaxM3Model(vllm_config=config)
+                self.assertEqual(model.config.max_model_len, 16384)
+                self.assertFalse(hasattr(text_config, "max_model_len"))
                 model.set_aux_hidden_state_layers((1, 2, 3, 4, 5, 6))
                 result = model.forward(None, torch.arange(2), None, inputs_embeds=torch.ones(2, 4))
 

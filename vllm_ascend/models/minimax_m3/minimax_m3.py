@@ -24,6 +24,7 @@
 """Inference-only MiniMaxM3 model."""
 
 from collections.abc import Iterable, MutableSequence, Sequence
+from copy import copy
 from itertools import islice
 from typing import Any
 
@@ -98,11 +99,13 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -528,9 +531,17 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         attn_output: torch.Tensor,
     ) -> None:
         """Insert KV, build sparse top-k indices, then run sparse attention."""
+        wait_for_kv_layer_from_connector(self.layer_name)
         self._insert_kv(key, value, index_key)
-        topk_idx = self.indexer(index_query)
-        self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
+        self._attend_to_sparse_cache(query, index_query, attn_output)
+
+    def _attend_to_sparse_cache(
+        self, query: torch.Tensor, index_query: torch.Tensor, attn_output: torch.Tensor
+    ) -> None:
+        with attention_transfer_window():
+            topk_idx = self.indexer(index_query)
+            self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
+        maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
     def _can_fuse_sparse_prepare(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> bool:
         # The kernel launches one program per token. A3 measurements keep it
@@ -572,6 +583,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_cache = self.indexer.index_cache.kv_cache
         if isinstance(index_cache, (tuple, list)):
             index_cache = index_cache[0]
+        wait_for_kv_layer_from_connector(self.layer_name)
         query, index_query = minimax_qknorm_rope_cache(
             qkv,
             self.rotary_emb.cos_sin_cache,
@@ -592,8 +604,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.q_norm.variance_epsilon,
             index_packed=index_qk,
         )
-        topk_idx = self.indexer(index_query)
-        self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
+        self._attend_to_sparse_cache(query, index_query, attn_output)
 
     def forward(
         self,
@@ -1194,10 +1205,11 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
-        # config = vllm_config.model_config.hf_config
-        config = _get_text_config(vllm_config)
-        text_config = config
         model_config = vllm_config.model_config
+        # Keep the HF config used for KV pool keys identical across processes.
+        config = copy(_get_text_config(vllm_config))
+        config.max_model_len = model_config.max_model_len
+        text_config = config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
         self.config = config
@@ -1560,13 +1572,11 @@ class MiniMaxM3SparseForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
-        config = _get_text_config(vllm_config)
+        self.model = MiniMaxM3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
+        config = self.model.config
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
-        if hasattr(vllm_config.model_config, "max_model_len"):
-            self.config.max_model_len = vllm_config.model_config.max_model_len
-        self.model = MiniMaxM3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
