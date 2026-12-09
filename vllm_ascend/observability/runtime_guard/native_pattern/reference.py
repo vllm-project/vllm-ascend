@@ -275,7 +275,7 @@ class _RefState:
                 self.sentence_len = 0
                 self.signature[:] = [((1 << 64) - 1)] * 4
                 for j, rule in enumerate(tables.feature):
-                    if any(4 <= atom["f"] <= 7 for atom in rule["atoms"][:rule["n_atoms"]]):
+                    if any(4 <= atom["f"] <= 7 for atom in rule["atoms"][: rule["n_atoms"]]):
                         self.streak[3 + j] = 0
             norm = int(tables.norm[id_])
             ch = int(tables.chars[id_])

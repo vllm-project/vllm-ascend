@@ -111,7 +111,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
         # Monotonic counter written only under ``_lock``; a plain int read is
         # GIL-atomic. The engine thread snapshots this every decode step
         # (after_sample_hot_path), so it must not take the lock: native
-        # batches and warmup hold it for far longer than a step.
+        # batches can hold it for longer than a step.
         return self._epoch
 
     @property
@@ -143,8 +143,6 @@ class TokenRepeatDetector(ConfigBackedDetector):
         validate_detector_section(self.schema, candidate)
         was_enabled, epoch = self.enabled, self._epoch
         super()._apply_detector_section(candidate)
-        if was_enabled and not self.enabled and epoch == self._epoch:
-            self.on_disabled()
         if self.enabled and (not was_enabled or epoch != self._epoch):
             self._enable_pattern()
 
@@ -213,7 +211,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
     def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
         think_end = int(getter("think_end", -1))
         if think_end != self._think_end:
-            self.on_disabled()
+            if self.enabled:
+                self.on_disabled()
             self._think_end = think_end
 
     def retain_native_states(self, req_ids: list[str]) -> list[Any]:
@@ -260,6 +259,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
         req_ids=None,
         skip_req_ids=None,
         *,
+        output_ends=None,
         expected_epoch=None,
         expected_states=None,
     ) -> list[Incident]:
@@ -274,7 +274,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 return []
             if sampled_token_ids is not None:
                 RequestIoSnapshotManager.get().append_batch(req_ids, sampled_token_ids, expected_states=expected_states)
-            return self._check_pattern(req_ids, skip_req_ids, expected_states)
+            return self._check_pattern(req_ids, skip_req_ids, expected_states, output_ends)
 
     def _incident(self, rid, idx, fired_at, reason, rule="", finish=False):
         self._alerted.add(rid)
@@ -327,7 +327,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 rid,
             )
 
-    def _snapshot_output(self, req_ids, skip_req_ids, expected_states):
+    def _snapshot_output(self, req_ids, skip_req_ids, expected_states, output_ends):
         rows = []
         seen: set[str] = set()
         with RequestGuardStore.get().read_states() as live:
@@ -353,19 +353,26 @@ class TokenRepeatDetector(ConfigBackedDetector):
                         # Keep the consumed endpoint: finish may still flag its partial block.
                         while owner.output_waves and owner.output_waves[0][1] < cursor:
                             owner.output_waves.popleft()
-                if not reset and previous is not None and (cursor == total or rid in self._failed):
+                if output_ends is not None:
+                    end = output_ends.get(rid)
+                    if end is None:
+                        continue
+                    total = min(total, end)
+                if not reset and previous is not None and (cursor >= total or rid in self._failed):
                     continue
                 skip = bool(skip_req_ids and rid in skip_req_ids) or (not reset and rid in self._alerted)
-                suffix = [] if skip else owner.output_token_ids[0 if reset else cursor :]
+                suffix = [] if skip else owner.output_token_ids[0 if reset else cursor : total]
                 rows.append((idx, rid, owner, reset, total, skip, suffix))
         return rows
 
-    def _check_pattern(self, req_ids, skip_req_ids, expected_states):
+    def _check_pattern(self, req_ids, skip_req_ids, expected_states, output_ends):
         backend = self._backend
         if backend is None or self.warmup_failed:
             return []  # Warmup failed or not ready; enqueue is gated by token_repeat_enabled().
         keys, states, inputs, indices = [], [], [], []
-        for idx, rid, owner, reset, total, skip, ids in self._snapshot_output(req_ids, skip_req_ids, expected_states):
+        for idx, rid, owner, reset, total, skip, ids in self._snapshot_output(
+            req_ids, skip_req_ids, expected_states, output_ends
+        ):
             if reset:
                 self.clear_finished(rid)
             self._owners[rid] = ref(owner)
@@ -426,7 +433,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
         while pending and self._backend is not None:
             previous = [self._consumed_len.get(rid, 0) for rid in pending]
             self._retry_armed = False
-            alerts.extend(self._check_pattern(pending, skipped, None))
+            alerts.extend(self._check_pattern(pending, skipped, None, None))
             next_pending = []
             with RequestGuardStore.get().read_states() as live:
                 for rid in pending:

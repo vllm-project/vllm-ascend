@@ -1,0 +1,9 @@
+pr: 23802
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Runtime Guard dumps that could contain another request's token IDs
+      or KV pages after a batch reorder. If the original pages have been
+      released or remapped, the dump now records why those pages were skipped.
+      Dumps also include registered draft-model KV layers that were previously
+      missing when only the target model appeared in the forward context.

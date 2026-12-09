@@ -62,6 +62,7 @@ class Incident:
     block_ids: list[int] = field(default_factory=list)
     wave: int | None = None
     log_context: dict[str, Any] = field(default_factory=dict)
+    block_ids_read_waves: tuple[int, int] | None = None
 
     @property
     def ill_type_name(self) -> str:
@@ -73,9 +74,7 @@ class Incident:
             out.setdefault("ill_type", self.ill_type)
             out.setdefault("ill_type_name", self.ill_type_name)
         out.setdefault("is_ill", self.is_ill)
-        # ``block_ids`` is emitted solely by RuntimeGuardProcessor
-        # ``_enrich_detail_with_block_meta`` (always attached). Emitting it
-        # here would duplicate / race the processor enrichment path.
+        # The processor adds the group-0 pages observed while handling the alert.
         return out
 
 
@@ -83,22 +82,32 @@ MANUAL_TRIGGER_REQ_ID = "__manual_trigger__"
 MANUAL_TRIGGER_TYPE = "manual_trigger"
 
 
-def batch_row_by_id(batch: Any, req_id: str) -> int | None:
-    mapping = getattr(batch, "req_id_to_index", None)
-    ids = getattr(batch, "req_ids", None)
-    if isinstance(mapping, dict):
-        idx = mapping.get(req_id)
-        if idx is None or idx < 0:
-            return None
-        if isinstance(ids, (list, tuple)) and (idx >= len(ids) or ids[idx] != req_id):
-            return None
-        return idx
-    if isinstance(ids, (list, tuple)):
-        try:
-            return ids.index(req_id)
-        except ValueError:
-            pass
-    return None
+def request_state_index(owner: Any, req_id: str) -> int | None:
+    """Read the live mapping. A released state slot can already belong to another request."""
+    mapping = getattr(owner, "req_id_to_index", None)
+    if not isinstance(mapping, dict):
+        return None
+    try:
+        row = int(mapping[req_id])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return row if row >= 0 else None
+
+
+def request_row_index(owner: Any, req_id: str, hint: int | None = None) -> int | None:
+    """Locate a batch row using the IDs in that batch even when the index is incomplete."""
+    mapped = request_state_index(owner, req_id)
+    ids = getattr(owner, "req_ids", None)
+    if ids is None:
+        return mapped
+    if mapped is not None:
+        hint = mapped
+    if hint is not None and 0 <= hint < len(ids) and ids[hint] == req_id:
+        return hint
+    try:
+        return ids.index(req_id)
+    except ValueError:
+        return None
 
 
 def iter_local_request_rows(
@@ -260,17 +269,52 @@ class DumpQuota:
     def max_times(self) -> int:
         return self._max_times
 
+    def reject_reason(self, *, consume_quota: bool = True) -> str | None:
+        """Why ``try_consume`` would fail, or ``None`` if allowed.
+
+        Distinguishes ``quota_exceeded`` from ``cooldown_active`` so arm skips
+        and reports are attributable (avoid a merged ``quota_or_cooldown_blocked``).
+        """
+        if not consume_quota:
+            return None
+        with self._lock:
+            return self._reject_reason_unlocked()
+
+    def _reject_reason_unlocked(self) -> str | None:
+        if self._max_times <= 0:
+            return "quota_exceeded"
+        # Allow exactly ``auto_max_times`` successful consumes (count 0..N-1).
+        if self._total_count >= self._max_times:
+            return "quota_exceeded"
+        if self._last_ts is not None and self._cooldown > 0:
+            if time.time() - self._last_ts < self._cooldown:
+                return "cooldown_active"
+        return None
+
     def can_consume(self, *, consume_quota: bool = True) -> bool:
         if not consume_quota:
             return True
-        if self._max_times <= 0:
-            return False
-        if self._total_count >= self._max_times:
-            return False
-        if self._last_ts is not None and self._cooldown > 0:
-            if time.time() - self._last_ts < self._cooldown:
-                return False
-        return True
+        with self._lock:
+            return self._reject_reason_unlocked() is None
+
+    def try_consume_reason(self, *, consume_quota: bool = True) -> tuple[bool, str | None]:
+        """Atomic check + consume, returning the reject reason on failure.
+
+        Same atomic unit as :meth:`try_consume`, but callers that log / report
+        *why* the consume failed get the reason captured under the same lock.
+        A separate :meth:`reject_reason` call after a failed
+        :meth:`try_consume` races refunds / hot reloads between the two lock
+        acquisitions and can attribute the wrong reason.
+        """
+        with self._lock:
+            if not consume_quota:
+                return True, None
+            reason = self._reject_reason_unlocked()
+            if reason is not None:
+                return False, reason
+            self._total_count += 1
+            self._last_ts = time.time()
+            return True, None
 
     def try_consume(self, *, consume_quota: bool = True) -> bool:
         """Atomic check + consume (B'4).
@@ -278,14 +322,11 @@ class DumpQuota:
         ``can_consume()`` followed by a separate ``consume()`` leaves a window
         where a hot-reloaded quota/cooldown boundary flips between the two —
         snapshots already captured then get dropped without being counted.
+
+        Allows exactly ``auto_max_times`` units (``total_count`` ends at N after
+        N successful consumes; the N+1-st is ``quota_exceeded``).
         """
-        with self._lock:
-            if not self.can_consume(consume_quota=consume_quota):
-                return False
-            if consume_quota:
-                self._total_count += 1
-                self._last_ts = time.time()
-            return True
+        return self.try_consume_reason(consume_quota=consume_quota)[0]
 
     def refund(self, *, consume_quota: bool = True) -> None:
         """Give back one unit when a consumed dump captured nothing.
@@ -643,18 +684,34 @@ class RequestGuardStore:
             if req_id:
                 self.clear(str(req_id), detectors=detectors)
 
+    def reset_detect_io_keep_prompts(self) -> list[str]:
+        """Clear cumulative outputs / stop flags; keep Store rows and prompts.
+
+        Used when hot-reload turns all detectors off. Mid-flight re-enable can
+        still report the cached prompt; new samples append as a suffix. Finished
+        rows stay so the next sync wave can reap them.
+        """
+        with self._lock:
+            ids = list(self._by_req)
+            for state in self._by_req.values():
+                state.output_token_ids.clear()
+                state.output_waves = None
+                state.detection_stopped = False
+            return ids
+
     # ---- IO helpers -------------------------------------------------------
 
     def append_output_ids(
         self, req_id: str, token_ids: list[int], *, expected_state=None, wave: int | None = None
-    ) -> None:
+    ) -> int | None:
+        """Return the cumulative length of this sample under the append lock."""
         if not req_id or not token_ids:
-            return
+            return None
         rid = str(req_id)
         with self._lock:
             state = self._by_req.get(rid)
             if expected_state is not None and (state is None or state is not expected_state()):
-                return
+                return None
             if state is None:
                 # New live request, or post-reap late async append (zombie).
                 state = RequestGuardState(req_id=rid)
@@ -668,9 +725,14 @@ class RequestGuardStore:
             state.output_token_ids.extend(token_ids)
             if wave is not None or state.output_waves:
                 state.record_output_wave(len(token_ids), wave)
+            return len(state.output_token_ids)
 
     def append_single_token_batch(
-        self, rows: list[tuple[str, int]], *, wave_by_req: dict[str, int] | None = None
+        self,
+        rows: list[tuple[str, int]],
+        *,
+        output_ends: dict[str, int] | None = None,
+        wave_by_req: dict[str, int] | None = None,
     ) -> dict[str, RequestGuardState] | None:
         """Append to existing rows as one operation, or defer the entire batch."""
         with self._lock:
@@ -681,10 +743,12 @@ class RequestGuardStore:
                 owner = owners[rid]
                 owner.output_token_ids.append(token)
                 owner.record_output_wave(1, wave_by_req.get(rid) if wave_by_req else None)
+                if output_ends is not None:
+                    output_ends[rid] = len(owner.output_token_ids)
             return owners
 
-    def new_output_ids_since(self, req_id: str, consumed: int) -> tuple[int, list[int]]:
-        """Return ``(total_len, ids[consumed:])``, copying only the new tail.
+    def new_output_ids_since(self, req_id: str, consumed: int, end: int | None = None) -> tuple[int, list[int]]:
+        """Return the end offset and new tail, bounded by the sample's recorded end.
 
         Detectors fold the cumulative output stream with a per-req cursor; a
         full ``list(output_token_ids)`` copy every step is O(total) per step.
@@ -699,11 +763,11 @@ class RequestGuardStore:
             if state is None:
                 return 0, []
             ids = state.output_token_ids
-            total = len(ids)
+            total = len(ids) if end is None else min(end, len(ids))
             if consumed >= total:
                 return total, []
             start = max(consumed, 0)
-            return total, ids[start:]
+            return total, ids[start:total]
 
     # ---- prompt token ids cache (Bug #9 fix) -----------------------------
 

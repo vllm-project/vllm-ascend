@@ -69,12 +69,16 @@ struct Ngrams {
   std::deque<std::pair<int64_t, uint64_t>> history;
   // A3, A5, P, N. The 4-gram uses A3/A5/N and the 8-gram uses P.
   std::array<Ring, 4> counts;
-  explicit Ngrams(int size) : ng(size), counts{
-    Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0), Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0),
-    Ring(size == 8 ? cumulative_capacity(NGRAM_WINDOW) : 0), Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0)} {
+  explicit Ngrams(int size)
+      : ng(size),
+        counts{Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0),
+               Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0),
+               Ring(size == 8 ? cumulative_capacity(NGRAM_WINDOW) : 0),
+               Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0)} {
     for (int i = 1; i < ng; ++i) outgoing_weight *= HASH_BASE;
     positions.reserve(H + BLOCK);
-    for (auto& r : counts) if (!r.a.empty()) r.push(0);
+    for (auto& r : counts)
+      if (!r.a.empty()) r.push(0);
   }
   void push(int32_t id, int64_t answer) {
     if (m >= (int64_t(1) << 24)) throw std::length_error("pattern position limit 2^24");

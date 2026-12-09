@@ -28,6 +28,7 @@ from __future__ import annotations
 import sys
 import types
 import weakref
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -36,13 +37,20 @@ import torch
 
 from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+    NPUPackedIpcChunk,
     packed_broadcast_consumer,
     packed_broadcast_producer,
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
+from vllm_ascend.utils import vllm_version_is
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.packed_tensor"
+_ALIGNED_CAPACITY = 16
+
+
+def _hccl_stream_count(producer, num_buffers):
+    return num_buffers if producer or vllm_version_is("0.34.0") else num_buffers + 1
 
 
 # ---------------------------------------------------------------------------
@@ -57,8 +65,17 @@ class _FakeNpuStream:
     ``with torch.npu.stream(s):`` context manager to work.
     """
 
+    def __init__(self, *args, **kwargs):
+        self.sync_calls = 0
+
+    def wait_stream(self, stream):
+        pass
+
+    def wait_event(self, event):
+        pass
+
     def synchronize(self) -> None:
-        return None
+        self.sync_calls += 1
 
     def __enter__(self) -> _FakeNpuStream:
         return self
@@ -79,13 +96,25 @@ def _stub_torch_npu():
     to redirect ``device="npu"`` to ``device="cpu"`` (the packing logic under test
     is dtype/shape/byte-correctness, which is device-agnostic).
     """
-    fake_npu = types.SimpleNamespace(
+    caller = _FakeNpuStream()
+    active = caller
+
+    @contextmanager
+    def stream_context(stream):
+        nonlocal active
+        previous, active = active, stream
+        try:
+            yield
+        finally:
+            active = previous
+
+    fake_npu = MagicMock(
         Stream=_FakeNpuStream,
-        current_stream=_FakeNpuStream,
+        Event=MagicMock,
+        current_device=lambda: 0,
+        current_stream=lambda device=None: active,
         synchronize=lambda *a, **kw: None,
-        # ``torch.npu.stream(s)`` returns a context manager; the fake stream
-        # already implements ``__enter__``/``__exit__`` so just return it.
-        stream=lambda s: s,
+        stream=stream_context,
     )
     original_empty = torch.empty
 
@@ -95,18 +124,26 @@ def _stub_torch_npu():
             kwargs["device"] = "cpu"
         return original_empty(*args, **kwargs)
 
-    with patch.object(torch, "npu", fake_npu, create=True), patch.object(torch, "empty", _fake_empty):
-        yield
+    from vllm.distributed.weight_transfer import packed_tensor as upstream
 
+    from vllm_ascend.worker.v2 import utils as v2_utils
 
-@pytest.mark.parametrize(
-    "device",
-    ["npu", "npu:0", types.SimpleNamespace(type="npu")],
-    ids=["unindexed-string", "indexed-string", "device-type"],
-)
-def test_cpu_fixture_redirects_all_npu_device_forms(device):
-    """Guard test infrastructure against indexed/device-object allocations."""
-    assert torch.empty(1, device=device).device.type == "cpu"
+    upstream._get_streams.cache_clear()
+    try:
+        with (
+            patch.dict(torch.cuda.__dict__),
+            patch.dict(v2_utils.breakable_cudagraph.__dict__),
+            patch.object(torch, "npu", fake_npu, create=True),
+            patch.object(torch, "empty", _fake_empty),
+            patch.object(torch.accelerator, "current_device_index", return_value=0),
+            patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
+            patch.object(torch, "Event", MagicMock()),
+            patch.object(torch.Tensor, "record_stream", return_value=None),
+        ):
+            yield
+    finally:
+        # Do not leak cached fake streams into later tests.
+        upstream._get_streams.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -169,13 +206,13 @@ def test_packed_broadcast_producer_multiple_tensors_one_buffer():
 
 def test_packed_broadcast_producer_splits_when_exceeding_buffer():
     """Tensors larger than ``buffer_size_bytes`` trigger an extra broadcast."""
-    # buffer = 32 bytes (8 float32). Two tensors of 12 floats each (48 bytes)
-    # → first tensor fills past the threshold and triggers a broadcast after it.
+    # Two 48-byte tensors exercise whole-tensor and split-tensor packing.
     tensors = [
         ("a", torch.full((12,), 1.0, dtype=torch.float32)),
         ("b", torch.full((12,), 2.0, dtype=torch.float32)),
     ]
-    group = _make_group_mock()
+    payloads = []
+    group = types.SimpleNamespace(broadcast=lambda tensor, **kwargs: payloads.append(tensor.clone()))
 
     packed_broadcast_producer(
         iterator=iter(tensors),
@@ -185,14 +222,13 @@ def test_packed_broadcast_producer_splits_when_exceeding_buffer():
         buffer_size_bytes=32,
     )
 
-    assert group.broadcast.call_count == 2
-    first_payload = group.broadcast.call_args_list[0].args[0]
-    second_payload = group.broadcast.call_args_list[1].args[0]
-    # First buffer holds only the first tensor (it already exceeds the 32-byte
-    # threshold, so the loop breaks right after appending it).
-    assert torch.equal(first_payload.view(torch.float32), tensors[0][1])
-    # Second buffer holds the second tensor.
-    assert torch.equal(second_payload.view(torch.float32), tensors[1][1])
+    first, second = (tensor for _, tensor in tensors)
+    expected = (
+        [first, second] if vllm_version_is("0.34.0") else [first[:8], torch.cat([first[8:], second[:4]]), second[4:]]
+    )
+    assert len(payloads) == len(expected)
+    for payload, values in zip(payloads, expected, strict=True):
+        assert torch.equal(payload.view(torch.float32), values)
 
 
 def test_packed_broadcast_producer_empty_iterator():
@@ -207,23 +243,6 @@ def test_packed_broadcast_producer_empty_iterator():
     group.broadcast.assert_not_called()
 
 
-def test_packed_broadcast_producer_uses_num_buffers_to_rotate():
-    """The producer cycles through ``num_buffers`` streams."""
-    tensors = [(f"w{i}", torch.zeros(1, dtype=torch.float32)) for i in range(6)]
-    group = _make_group_mock()
-    # Small buffer so each tensor triggers its own broadcast.
-    packed_broadcast_producer(
-        iterator=iter(tensors),
-        group=group,
-        src=0,
-        post_iter_func=lambda item: item[1],
-        buffer_size_bytes=1,  # 1 byte → every 4-byte tensor overflows immediately
-        num_buffers=2,
-    )
-    # Each tensor is broadcast alone because each one (4 bytes) > 1 byte buffer.
-    assert group.broadcast.call_count == 6
-
-
 def test_packed_broadcast_producer_passes_src_rank():
     """``src`` is forwarded to ``group.broadcast`` unchanged."""
     group = _make_group_mock()
@@ -232,7 +251,7 @@ def test_packed_broadcast_producer_passes_src_rank():
         group=group,
         src=3,
         post_iter_func=lambda item: item[1],
-        buffer_size_bytes=1,
+        buffer_size_bytes=_ALIGNED_CAPACITY,
     )
     assert group.broadcast.call_args.kwargs.get("src") == 3
 
@@ -324,7 +343,10 @@ def test_packed_broadcast_consumer_handles_multiple_dtypes():
     """Consumer correctly restores tensors of different dtypes from one buffer."""
     f16 = torch.tensor([1.5, 2.5], dtype=torch.float16)
     f32 = torch.tensor([3.0, 4.0], dtype=torch.float32)
-    packed = torch.cat([f16.view(torch.uint8).view(-1), f32.view(torch.uint8).view(-1)])
+    prefix = f16.view(torch.uint8)
+    if not vllm_version_is("0.34.0"):
+        prefix = torch.nn.functional.pad(prefix, (0, _ALIGNED_CAPACITY - prefix.numel()))
+    packed = torch.cat([prefix, f32.view(torch.uint8)])
     group = _make_group_mock()
     group.broadcast = MagicMock(side_effect=lambda t, **kw: t.copy_(packed))
 
@@ -374,11 +396,11 @@ def test_packed_npu_ipc_producer_single_chunk():
 
     assert len(chunks) == 1
     chunk = chunks[0]
-    assert chunk["names"] == ["w"]
-    assert chunk["shapes"] == [[4]]
-    assert chunk["dtype_names"] == ["float32"]
-    assert chunk["tensor_sizes"] == [16]  # 4 float32 = 16 bytes
-    assert chunk["ipc_handle"] == {"node-0": args_sentinel}
+    assert chunk.names == ["w"]
+    assert chunk.shapes == [[4]]
+    assert chunk.dtype_names == ["float32"]
+    assert chunk.tensor_sizes == [16]  # 4 float32 = 16 bytes
+    assert chunk.ipc_handle == {"node-0": args_sentinel}
 
 
 def test_packed_npu_ipc_producer_empty_iterator():
@@ -415,13 +437,13 @@ def test_packed_npu_ipc_producer_splits_when_exceeding_buffer():
 
     assert len(chunks) == 2
     # First chunk holds the first tensor only.
-    assert chunks[0]["names"] == ["a"]
-    assert chunks[0]["tensor_sizes"] == [16]
+    assert chunks[0].names == ["a"]
+    assert chunks[0].tensor_sizes == [16]
     # Second chunk holds the second tensor.
-    assert chunks[1]["names"] == ["b"]
-    assert chunks[1]["tensor_sizes"] == [16]
+    assert chunks[1].names == ["b"]
+    assert chunks[1].tensor_sizes == [16]
     # Every chunk carries the same IPC handle (reusable single buffer).
-    assert all(c["ipc_handle"] == {"node-0": args_sentinel} for c in chunks)
+    assert all(c.ipc_handle == {"node-0": args_sentinel} for c in chunks)
 
 
 def test_packed_npu_ipc_producer_raises_when_single_tensor_exceeds_buffer():
@@ -458,7 +480,7 @@ def test_packed_npu_ipc_producer_dtype_name_extraction():
             )
         )
     assert len(chunks) == 1
-    assert chunks[0]["dtype_names"] == ["float16", "bfloat16", "int64"]
+    assert chunks[0].dtype_names == ["float16", "bfloat16", "int64"]
 
 
 # ---------------------------------------------------------------------------
@@ -667,7 +689,10 @@ def test_packed_broadcast_consumer_unpacks_multiple_dtypes_in_one_buffer():
     """
     f16 = torch.tensor([1.5, 2.5], dtype=torch.float16)
     i32 = torch.tensor([10, 20, 30], dtype=torch.int32)
-    packed = torch.cat([f16.view(torch.uint8).view(-1), i32.view(torch.uint8).view(-1)])
+    prefix = f16.view(torch.uint8)
+    if not vllm_version_is("0.34.0"):
+        prefix = torch.nn.functional.pad(prefix, (0, _ALIGNED_CAPACITY - prefix.numel()))
+    packed = torch.cat([prefix, i32.view(torch.uint8)])
     group = _make_group_mock()
     group.broadcast = MagicMock(side_effect=lambda t, **kw: t.copy_(packed))
 
@@ -770,7 +795,7 @@ def test_packed_broadcast_roundtrip_single_tensor():
 def test_packed_npu_ipc_producer_post_iter_func_transforms_tensor():
     """``post_iter_func`` may transform the tensor before packing in IPC mode."""
     patcher, _ = _install_fake_reduce_tensor()
-    with patcher:
+    with patcher as reduce_mock:
         original = torch.full((4,), 1.0, dtype=torch.float32)
         chunks = list(
             packed_npu_ipc_producer(
@@ -783,8 +808,10 @@ def test_packed_npu_ipc_producer_post_iter_func_transforms_tensor():
 
     assert len(chunks) == 1
     # Chunk metadata records the original shape/dtype, not the transformed one.
-    assert chunks[0]["shapes"] == [[4]]
-    assert chunks[0]["dtype_names"] == ["float32"]
+    assert chunks[0].shapes == [[4]]
+    assert chunks[0].dtype_names == ["float32"]
+    packed = reduce_mock.call_args.args[0][:16].view(torch.float32)
+    assert torch.equal(packed, original * 3)
 
 
 def test_packed_npu_ipc_producer_handles_multiple_tensors_one_chunk():
@@ -803,9 +830,9 @@ def test_packed_npu_ipc_producer_handles_multiple_tensors_one_chunk():
         )
 
     assert len(chunks) == 1
-    assert chunks[0]["names"] == ["a", "b"]
-    assert chunks[0]["shapes"] == [[2], [3]]
-    assert chunks[0]["tensor_sizes"] == [8, 12]
+    assert chunks[0].names == ["a", "b"]
+    assert chunks[0].shapes == [[2], [3]]
+    assert chunks[0].tensor_sizes == [8, 12]
 
 
 def test_packed_npu_ipc_producer_ipc_handle_key_matches_npu_uuid():
@@ -825,8 +852,8 @@ def test_packed_npu_ipc_producer_ipc_handle_key_matches_npu_uuid():
             )
         )
 
-    assert "physical-npu-7" in chunks[0]["ipc_handle"]
-    assert chunks[0]["ipc_handle"]["physical-npu-7"] == args_sentinel
+    assert "physical-npu-7" in chunks[0].ipc_handle
+    assert chunks[0].ipc_handle["physical-npu-7"] == args_sentinel
 
 
 # ---------------------------------------------------------------------------
@@ -908,10 +935,11 @@ def _assert_packed_roundtrip(backend, tensors, buffer_size):
     buffers: list[torch.Tensor] = []
     received: list[tuple[str, torch.Tensor]] = []
     if backend == "hccl":
-        group = _make_group_mock()
+        sent = []
+        group = types.SimpleNamespace(broadcast=lambda tensor, **kwargs: sent.append(tensor.clone()))
         packed_broadcast_producer(iter(tensors), group, 0, lambda item: item[1], buffer_size)
-        payloads = iter(call.args[0].clone() for call in group.broadcast.call_args_list)
-        chunk_count = group.broadcast.call_count
+        payloads = iter(sent)
+        chunk_count = len(sent)
 
         def receive(packed, **kwargs):
             packed.copy_(next(payloads))
@@ -935,15 +963,15 @@ def _assert_packed_roundtrip(backend, tensors, buffer_size):
         assert len(chunks) == 1  # IPC callers here deliberately fit in one chunk.
         chunk_count = len(chunks)
         chunk = chunks[0]
-        assert isinstance(chunk, dict)  # Keep the existing IPC wire representation.
+        assert isinstance(chunk, NPUPackedIpcChunk)
         with _install_fake_rebuild_npu_tensor(buffers[0]):
             received = packed_npu_ipc_consumer(
-                chunk["ipc_handle"],
+                chunk.ipc_handle,
                 "node-0",
-                chunk["names"],
-                chunk["shapes"],
-                chunk["dtype_names"],
-                chunk["tensor_sizes"],
+                chunk.names,
+                chunk.shapes,
+                chunk.dtype_names,
+                chunk.tensor_sizes,
                 0,
             )
     for buffer in buffers:
@@ -956,7 +984,7 @@ def _assert_packed_roundtrip(backend, tensors, buffer_size):
     return chunk_count
 
 
-@pytest.mark.parametrize("buffer_size", [1, 8, 128])
+@pytest.mark.parametrize("buffer_size", [1, 8, 128] if vllm_version_is("0.34.0") else [16, 32, 128])
 def test_packed_broadcast_roundtrip_mixed_scalar_empty_and_unaligned(buffer_size):
     tensors = [
         ("byte", torch.tensor([7], dtype=torch.uint8)),
@@ -965,6 +993,11 @@ def test_packed_broadcast_roundtrip_mixed_scalar_empty_and_unaligned(buffer_size
         ("matrix", torch.arange(6, dtype=torch.bfloat16).reshape(2, 3).t()),
     ]
     _assert_packed_roundtrip("hccl", tensors, buffer_size)
+
+
+def test_packed_broadcast_roundtrip_with_split_tensor_and_slot_reuse():
+    tensors = [("matrix", torch.arange(48, dtype=torch.float32).reshape(6, 8))]
+    assert _assert_packed_roundtrip("hccl", tensors, 32) == (1 if vllm_version_is("0.34.0") else 6)
 
 
 @pytest.mark.parametrize("empty_only", [False, True])
@@ -1014,14 +1047,16 @@ def test_packed_transfer_drains_storage_before_propagating_error(producer):
         pytest.raises(ValueError, match="transfer rejected"),
     ):
         if producer:
-            packed_broadcast_producer(iter([("w", torch.ones(1))]), group, 0, lambda item: item[1], 4, 1)
+            packed_broadcast_producer(
+                iter([("w", torch.ones(1))]), group, 0, lambda item: item[1], _ALIGNED_CAPACITY, 1
+            )
         else:
             packed_broadcast_consumer(
                 iter([("w", ([1], torch.float32))]),
                 group,
                 0,
                 reject_load,
-                4,
+                _ALIGNED_CAPACITY,
                 1,
             )
     assert events == ["error", "drain"]
@@ -1056,7 +1091,7 @@ def test_packed_consumer_waits_for_receive_before_unpacking():
 
     with patch.object(torch.npu, "Stream", return_value=stream):
         packed_broadcast_consumer(
-            iter([("w", ([1], torch.float32))]), types.SimpleNamespace(broadcast=receive), 0, load, 4, 1
+            iter([("w", ([1], torch.float32))]), types.SimpleNamespace(broadcast=receive), 0, load, _ALIGNED_CAPACITY, 1
         )
     assert events == ["receive", "ready", "load"]
 
@@ -1129,7 +1164,7 @@ def test_packed_ipc_consumer_rejects_invalid_metadata_before_rebuild(changes):
 def test_packed_hccl_consumer_rejects_negative_shape_before_broadcast():
     group = _make_group_mock()
     with pytest.raises(ValueError, match="negative shape"):
-        packed_broadcast_consumer(iter([("w", ([-1], torch.float32))]), group, 0, MagicMock(), 4)
+        packed_broadcast_consumer(iter([("w", ([-1], torch.float32))]), group, 0, MagicMock(), _ALIGNED_CAPACITY)
     group.broadcast.assert_not_called()
 
 
@@ -1171,9 +1206,13 @@ def test_packed_drain_failure_keeps_storage_and_original_error(producer, logging
     ):
         group = types.SimpleNamespace(broadcast=broadcast)
         if producer:
-            packed_broadcast_producer(iter([("w", torch.ones(1))]), group, 0, lambda item: item[1], 4, num_buffers)
+            packed_broadcast_producer(
+                iter([("w", torch.ones(1))]), group, 0, lambda item: item[1], _ALIGNED_CAPACITY, num_buffers
+            )
         else:
-            packed_broadcast_consumer(iter([("w", ([1], torch.float32))]), group, 0, MagicMock(), 4, num_buffers)
+            packed_broadcast_consumer(
+                iter([("w", ([1], torch.float32))]), group, 0, MagicMock(), _ALIGNED_CAPACITY, num_buffers
+            )
     if logging_error is None or isinstance(logging_error, Exception):
         assert error.value is original_error
     else:
@@ -1213,14 +1252,17 @@ def test_packed_transfer_rejects_nonpositive_capacity(backend, capacity):
 def test_packed_hccl_rejects_nonpositive_buffer_count(producer, num_buffers):
     with pytest.raises(ValueError, match="positive"):
         if producer:
-            packed_broadcast_producer(iter([]), _make_group_mock(), 0, lambda item: item[1], 4, num_buffers)
+            packed_broadcast_producer(
+                iter([]), _make_group_mock(), 0, lambda item: item[1], _ALIGNED_CAPACITY, num_buffers
+            )
         else:
-            packed_broadcast_consumer(iter([]), _make_group_mock(), 0, MagicMock(), 4, num_buffers)
+            packed_broadcast_consumer(iter([]), _make_group_mock(), 0, MagicMock(), _ALIGNED_CAPACITY, num_buffers)
 
 
 @pytest.mark.parametrize("num_buffers", [1, 2, 3])
 def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     pending: list[_FakeNpuStream] = []
+    packed_items = 0
 
     class BroadcastStream(_FakeNpuStream):
         def synchronize(self):
@@ -1245,19 +1287,34 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
         assert not pending, "previous broadcast must complete before the next collective"
         pending.append(stream)
 
+    def prepare(item):
+        nonlocal packed_items
+        # Another slot can pack while the previous transfer is still pending.
+        # A single slot must finish its own transfer before it can be reused.
+        if vllm_version_is("0.34.0"):
+            assert bool(pending) == (packed_items > 0 and num_buffers > 1)
+        else:
+            assert not active  # Native producer prepares on the caller stream.
+        packed_items += 1
+        return item[1]
+
     group = types.SimpleNamespace(broadcast=MagicMock(side_effect=broadcast))
     with (
         patch.object(torch.npu, "Stream", side_effect=streams),
         patch.object(torch.npu, "stream", side_effect=StreamContext) as context,
+        patch.object(torch.npu, "current_stream", side_effect=lambda device=None: active[-1] if active else streams[0]),
     ):
-        packed_broadcast_producer(
-            iter((f"w{i}", torch.ones(1)) for i in range(7)), group, 0, lambda item: item[1], 1, num_buffers
-        )
+        width = 1 if vllm_version_is("0.34.0") else 4
+        capacity = 1 if vllm_version_is("0.34.0") else _ALIGNED_CAPACITY
+        weights = ((f"w{i}", torch.ones(width)) for i in range(7))
+        packed_broadcast_producer(weights, group, 0, prepare, capacity, num_buffers)
     expected = [streams[i % num_buffers] for i in range(7)]
     assert [call.kwargs["stream"] for call in group.broadcast.call_args_list] == expected
-    assert [call.args[0] for call in context.call_args_list[:7]] == expected
+    contexts = [call.args[0] for call in context.call_args_list]
+    assert contexts[:7] == expected if vllm_version_is("0.34.0") else contexts[1::2] == expected
     assert active == []
     assert pending == []
+    assert packed_items == 7
 
 
 @pytest.mark.parametrize("producer", [False, True])
@@ -1278,6 +1335,8 @@ def test_packed_cleanup_drains_all_slots_reports_retention_and_prioritizes_signa
 
     failure = RuntimeError("cleanup failed")
     failures = [failure, second_error, None]
+    if _hccl_stream_count(producer, 3) > len(failures):
+        failures.append(None)
     drained = []
     armed = False
 
@@ -1291,7 +1350,7 @@ def test_packed_cleanup_drains_all_slots_reports_retention_and_prioritizes_signa
                 if failures[self.index] is not None:
                     raise failures[self.index]
 
-    streams = [CleanupStream(index) for index in range(3)]
+    streams = [CleanupStream(index) for index in range(len(failures))]
     pinned: list[torch.Tensor] = []
 
     def finish(*args, **kwargs):
@@ -1311,11 +1370,13 @@ def test_packed_cleanup_drains_all_slots_reports_retention_and_prioritizes_signa
     ):
         # One tensor below the threshold reaches finally without another slot wait.
         if producer:
-            packed_broadcast_producer(iter([("w", torch.ones(1))]), group, 0, lambda item: item[1], 8, 3)
+            packed_broadcast_producer(
+                iter([("w", torch.ones(1))]), group, 0, lambda item: item[1], _ALIGNED_CAPACITY, 3
+            )
         else:
-            packed_broadcast_consumer(iter([("w", ([1], torch.float32))]), group, 0, finish, 8, 3)
+            packed_broadcast_consumer(iter([("w", ([1], torch.float32))]), group, 0, finish, _ALIGNED_CAPACITY, 3)
     assert error.value is expected
-    assert drained == [0, 1, 2]
+    assert drained[-len(streams) :] == list(range(len(streams)))
     assert len(pinned) == 1
     assert pinned[0].numel() == 4
     log_error.assert_called_once()
@@ -1337,9 +1398,9 @@ def test_packed_drain_failure_does_not_retain_unused_empty_slots(producer):
         pytest.raises(RuntimeError, match="stream unavailable"),
     ):
         if producer:
-            packed_broadcast_producer(iter([]), _make_group_mock(), 0, lambda item: item[1], 4, 2)
+            packed_broadcast_producer(iter([]), _make_group_mock(), 0, lambda item: item[1], _ALIGNED_CAPACITY, 2)
         else:
-            packed_broadcast_consumer(iter([]), _make_group_mock(), 0, MagicMock(), 4, 2)
+            packed_broadcast_consumer(iter([]), _make_group_mock(), 0, MagicMock(), _ALIGNED_CAPACITY, 2)
     assert pinned == []
 
 
@@ -1349,3 +1410,111 @@ def test_packed_roundtrip_odd_bf16_followed_by_unaligned_int64(backend):
     # Three BF16 elements put int64 at byte offset 6, not divisible by 8.
     assert tensors[0][1].numel() * tensors[0][1].element_size() == 6
     assert _assert_packed_roundtrip(backend, tensors, 32) == 1
+
+
+@pytest.mark.parametrize(
+    "buffer_size", [4, 32] if vllm_version_is("0.34.0") else [32, 48], ids=["full-chunk", "final-chunk"]
+)
+def test_packed_consumer_does_not_retry_receive_when_loader_raises_stop_iteration(buffer_size):
+    failure = StopIteration("loader failed")
+    loaded = []
+
+    def load(weights):
+        loaded.append([name for name, _ in weights])
+        raise failure
+
+    group = MagicMock()
+    with pytest.raises(RuntimeError, match="post_unpack_func raised StopIteration") as error:
+        packed_broadcast_consumer(
+            iter([("a", ([1], torch.float32)), ("b", ([1], torch.float32))]),
+            group,
+            0,
+            load,
+            buffer_size,
+            2,
+        )
+    assert error.value.__cause__ is failure
+    assert loaded == [["a", "b"]]
+    assert group.broadcast.call_count == 1
+
+
+@pytest.mark.parametrize("producer", [False, True], ids=["consumer", "producer"])
+@pytest.mark.parametrize("num_buffers", [1, 3])
+def test_packed_normal_path_drains_every_slot_stream(producer, num_buffers):
+    stream_count = _hccl_stream_count(producer, num_buffers)
+    streams = [_FakeNpuStream() for _ in range(stream_count)]
+    before_drain: list[int] = []
+
+    def last_work(*args, **kwargs):
+        before_drain[:] = [stream.sync_calls for stream in streams]
+
+    with patch.object(torch.npu, "Stream", side_effect=streams):
+        if producer:
+            packed_broadcast_producer(
+                iter([("w", torch.ones(1))]),
+                types.SimpleNamespace(broadcast=last_work),
+                0,
+                lambda item: item[1],
+                _ALIGNED_CAPACITY,
+                num_buffers,
+            )
+        else:
+            packed_broadcast_consumer(
+                iter([("w", ([1], torch.float32))]),
+                _make_group_mock(),
+                0,
+                last_work,
+                _ALIGNED_CAPACITY,
+                num_buffers,
+            )
+    assert len(before_drain) == stream_count
+    assert all(stream.sync_calls > count for stream, count in zip(streams, before_drain))
+
+
+@pytest.mark.parametrize("change", ["missing", "signature", "count"])
+def test_incompatible_upstream_stream_api_fails_before_collective(monkeypatch, change):
+    from vllm.distributed.weight_transfer import packed_tensor as upstream
+
+    if change == "missing":
+        monkeypatch.delattr(upstream, "_get_streams")
+    elif change == "signature":
+        monkeypatch.setattr(upstream, "_get_streams", lambda device: ())
+    else:
+        monkeypatch.setattr(upstream, "_get_streams", lambda device, count: ())
+    group = MagicMock()
+    with pytest.raises(RuntimeError, match="Incompatible vLLM packed stream"):
+        packed_broadcast_producer(iter([("w", torch.ones(1))]), group, 0, lambda item: item[1], _ALIGNED_CAPACITY, 2)
+    group.broadcast.assert_not_called()
+
+
+@pytest.mark.parametrize("producer", [False, True])
+def test_overlapping_hccl_transfer_is_rejected_and_guard_recovers(producer):
+    group = _make_group_mock()
+
+    def transfer():
+        if producer:
+            packed_broadcast_producer(
+                iter([("w", torch.ones(1))]), group, 0, lambda item: item[1], _ALIGNED_CAPACITY, 2
+            )
+        else:
+            packed_broadcast_consumer(
+                iter([("w", ([1], torch.float32))]), group, 0, lambda weights: None, _ALIGNED_CAPACITY, 2
+            )
+
+    def overlapping_broadcast(*args, **kwargs):
+        with pytest.raises(RuntimeError, match="must be serialized across communicators"):
+            transfer()
+        raise ValueError("active transfer failed")
+
+    with pytest.raises(ValueError, match="active transfer failed"):
+        packed_broadcast_producer(
+            iter([("active", torch.ones(1))]),
+            types.SimpleNamespace(broadcast=overlapping_broadcast),
+            0,
+            lambda item: item[1],
+            _ALIGNED_CAPACITY,
+            1,
+        )
+    group.broadcast.assert_not_called()
+    transfer()
+    group.broadcast.assert_called_once()

@@ -146,6 +146,29 @@ class ProductionPatternTests(_PatternFixture):
         self.det.on_disabled()
         self.assertIsNone(owner.output_waves)
 
+    def test_delayed_job_reads_and_reports_only_its_sampling_step(self):
+        first = self.snapshot(["a"], [[1]])
+        hit = self.snapshot(["a"], [[9]])
+        self.snapshot(["a"], [[7]])
+        self.assertEqual(self.manager.run_after_sample_cpu(first), [])
+        (alert,) = self.manager.run_after_sample_cpu(hit)
+        self.assertEqual((alert.req_id, alert.detail["fired_at"]), ("a", 2))
+        self.assertEqual(self.manager.run_after_sample_cpu(first), [])
+        self.assertEqual(self.det._consumed_len["a"], 2)
+        processor = self.processor()
+        del processor._handle_alert
+        processor.runner = SimpleNamespace()
+        processor.runtime_config.report_save_sensitive_info.return_value = True
+        processor.runtime_config.report_decode_token_ids.return_value = False
+        processor._handle_alert(alert)
+        detail = processor.action_executor.handle.call_args.kwargs["detail"]
+        self.assertEqual((detail["output_token_ids"], detail["output_token_count"]), ([1, 9], 2))
+
+    def test_empty_chunk_does_not_allocate_native_state(self):
+        for row in ([], ()):
+            self.assertEqual(self.det.check_all([row], ["new"]), [])
+        self.assertNotIn("new", self.det._states)
+
     def test_old_row_keeps_other_snapshot_indices(self):
         snap = self.snapshot(["old", "live", "clean"], [[4], [9], [2]])
         store = RequestGuardStore.get()
@@ -182,7 +205,10 @@ class ProductionPatternTests(_PatternFixture):
             (["b", "a"], [22, 11], [11]),
             (["b"], [22], []),
         ]:
-            processor.runner = SimpleNamespace(input_batch=batch(live_ids, values))
+            processor.runner = SimpleNamespace(
+                input_batch=batch(live_ids, values),
+                requests={rid: SimpleNamespace(block_ids=([value],)) for rid, value in zip(live_ids, values)},
+            )
             for idx in (0, None):  # queued CPU incident and terminal flush
                 alert = Incident(incident_type="token_repeat", req_id="a", req_idx=idx)
                 processor._handle_alert(alert)
@@ -1021,16 +1047,21 @@ class NativePatternTests(_PatternFixture):
             processor.check_after_sample([[30], [31]], ids)
             tracker.advance()
             tracker.record_sample_waves(ids)
-            # The queue is full. The earlier job will consume both waves.
+            # The wave 11 job is dropped. The queued wave 10 job must stop at its own end.
             processor.check_after_sample([[31, -1, 0], [0, 1]], ids)
             release.set()
+            queue._queue.join()
+            self.assertEqual([call.args[0].req_id for call in processor._handle_alert.call_args_list], ["early"])
+            tracker.advance()
+            tracker.record_sample_waves(ids)
+            processor.check_after_sample([[1], [1]], ids)
             queue._queue.join()
             self.assertEqual(
                 [
                     (call.args[0].req_id, call.args[0].detail["fired_at"], call.kwargs["arm_wave"])
                     for call in processor._handle_alert.call_args_list
                 ],
-                [("late", 128, 11), ("early", 128, 10)],
+                [("early", 128, 10), ("late", 128, 11)],
             )
         finally:
             release.set()
@@ -1060,6 +1091,13 @@ class NativePatternTests(_PatternFixture):
         alert = processor._handle_alert.call_args.args[0]
         self.assertEqual((alert.detail["fired_at"], alert.detail["finish_only"], alert.wave), (96, True, 2))
         self.assertIsNone(store.get_state("reused"))
+
+    def test_burst_alert_survives_a_clean_tail_in_the_same_sample(self):
+        self.det._backend = self.native(self.tables)
+        tokens = list(range(32)) * 4 + list(range(128, 190))
+        (alert,) = self.sampled(["a"], [tokens])
+        self.assertEqual((alert.detail["reason"], alert.detail["fired_at"]), ("exact_x3", 128))
+        self.assertEqual(alert.detail["output_token_count"], len(tokens))
 
     def test_reaper_recovers_first_native_tail_alert(self):
         detector = self.native(self.tables)

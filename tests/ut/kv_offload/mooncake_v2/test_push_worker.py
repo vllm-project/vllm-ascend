@@ -4,6 +4,7 @@
 
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import msgspec
 import pytest
@@ -14,6 +15,35 @@ from zmq.sugar.context import Context
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
+
+
+@pytest.mark.parametrize("options,expected", [({}, 64), ({"transfer_max_workers": 32}, 32)])
+def test_push_executor_uses_configured_max_workers(monkeypatch, options, expected):
+    worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    worker._transfer_partition_cache = {}
+    worker.kv_transfer_config = SimpleNamespace(is_kv_producer=True, get_from_extra_config=options.get)
+    worker.vllm_config = SimpleNamespace(
+        kv_transfer_config=worker.kv_transfer_config,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="llama")),
+    )
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.transfer_metadata = SimpleNamespace(
+        layer_names=["model.layers.0.attn"], kv_caches_base_addr=[], block_shapes=[], block_strides=[], block_lens=[]
+    )
+    monkeypatch.setattr(MooncakeBaseConnectorWorker, "register_kv_caches", lambda *args: None)
+    monkeypatch.setattr(push_worker.torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(push_worker, "Context", MagicMock())
+    executor = MagicMock()
+    monkeypatch.setattr(push_worker, "ThreadPoolExecutor", executor)
+    worker.register_kv_caches({})
+    executor.assert_called_once_with(
+        max_workers=expected,
+        initializer=push_worker.torch.npu.set_device,
+        initargs=(0,),
+        thread_name_prefix="MooncakePushSending",
+    )
+    assert worker._sender_executor is executor.return_value
 
 
 @pytest.fixture(params=[1, 2])
@@ -90,17 +120,38 @@ def finish(worker):
 
 
 @pytest.mark.parametrize("early", [False, True])
-def test_completion_before_or_after_allocation_and_duplicates(worker, early):
+@pytest.mark.parametrize("batched", [False, True])
+def test_completion_before_or_after_allocation_and_duplicates(worker, early, batched):
     meta = metadata()
+    message = completion()
+    expected = {"d-request"}
+    expected_failed = set()
+    reply: dict[str, object] = {"kind": "done_ack", "request_id": "d-request"}
+    if batched:
+        meta.add_new_push_req("other", ([3, 4],), 32, {"num_computed_tokens": 0})
+        message.pop("request_id")
+        message.pop("status")
+        message.update(
+            kind="done_batch",
+            requests=[
+                {"request_id": "d-request", "status": "ok"},
+                {"request_id": "other", "status": "error", "error": "WRITE failed"},
+            ],
+        )
+        expected.add("other")
+        expected_failed.add("other")
+        reply = {"kind": "done_batch_ack", "request_ids": ["d-request", "other"]}
     if not early:
         worker.start_load_kv(meta)
-    assert send(worker, completion()) == {"kind": "done_ack", "request_id": "d-request"}
+    assert send(worker, message) == reply
     if early:
         assert not worker.get_transfer_results().finished_recving
         worker.start_load_kv(meta)
     worker.start_load_kv(meta)
-    assert finish(worker).finished_recving == {"d-request"}
-    send(worker, completion())
+    result = finish(worker)
+    assert result.finished_recving == expected
+    assert result.failed_recving == expected_failed
+    send(worker, message)
     worker.start_load_kv(meta)
     assert not worker.get_transfer_results().finished_recving
 
@@ -177,8 +228,28 @@ def test_failed_done_is_not_lost_when_same_source_reports_success(worker, early)
         [b"\x91" * 10000 + b"\xc0"],
         [msgspec.msgpack.encode({"kind": "done"})],
         [b"extra", b"payload"],
+        [msgspec.msgpack.encode(dict(completion(), kind="done_batch", requests=[]))],
+        [
+            msgspec.msgpack.encode(
+                dict(
+                    completion(),
+                    kind="done_batch",
+                    requests=[
+                        {"request_id": "d-request", "status": "ok"},
+                        {"request_id": "other", "status": "invalid"},
+                    ],
+                )
+            )
+        ],
     ],
-    ids=["malformed-msgpack", "decoder-recursion", "missing-fields", "multipart-payload"],
+    ids=[
+        "malformed-msgpack",
+        "decoder-recursion",
+        "missing-fields",
+        "multipart-payload",
+        "empty-batch",
+        "invalid-batch-entry",
+    ],
 )
 def test_invalid_done_does_not_stop_listener_or_finish_request(worker, frames):
     worker.start_load_kv(metadata())

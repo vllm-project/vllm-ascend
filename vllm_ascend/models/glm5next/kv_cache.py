@@ -19,6 +19,10 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
 
 def is_glm5_next_cache_spec(spec: KVCacheSpec) -> bool:
@@ -90,8 +94,8 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
                 f"and {compress_ratio}."
             )
         self.head_dim = head_dim
-        if dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-            raise ValueError(f"GLM KPool cache requires BF16 or FP8, got {dtype}.")
+        if dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8):
+            raise ValueError(f"GLM KPool cache requires BF16, FP8 or INT8, got {dtype}.")
         self.dtype = dtype
         self.cache_role = cache_role
         self.cache_config = cache_config
@@ -104,20 +108,25 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            spec = self.get_kv_cache_spec(vllm_config)
+            return FullAttentionManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
-        ratio_kwargs: dict[str, Any] = {"tokens_per_state": self.compress_ratio}
         return AscendMLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
-            scale_dim=1 if self.dtype == torch.float8_e4m3fn else 0,
-            scale_dtype=torch.float32 if self.dtype == torch.float8_e4m3fn else torch.int8,
+            scale_dim=1 if self.dtype in (torch.float8_e4m3fn, torch.int8) else 0,
+            scale_dtype={torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8),
             cache_dtype_str=None,
             model_version="glm5_next",
             indexes_kv_by_block_stride=True,
-            **ratio_kwargs,
+            tokens_per_state=self.compress_ratio,
         )
 
     def get_attn_backend(self):
@@ -163,6 +172,12 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            spec = self.get_kv_cache_spec(vllm_config)
+            return KpoolTailManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
         return AscendIndexerKPoolTailSpec(
@@ -185,7 +200,7 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
     def forward(self): ...
 
 
-class KpoolTailManager(FullAttentionManager):
+class _LegacyKpoolTailManager(FullAttentionManager):
     """Own one unshared ring block until request completion or preemption.
 
     Prefix hits never initialize this transient cache. Logical pool-aligned
@@ -291,3 +306,13 @@ class KpoolTailManager(FullAttentionManager):
         # An asynchronous connector load initializes the ring; zeroing it after
         # the transfer starts would race with and overwrite the received state.
         self._claim_ring_block(request_id, record_for_zeroing)
+
+
+if vllm_version_is("0.34.0"):
+    KpoolTailManager = _LegacyKpoolTailManager
+else:
+
+    class KpoolTailManager(CircularBufferManager):  # type: ignore[no-redef]
+        """Reserve one zeroed ring block per request."""
+
+        zeroes_new_blocks = True
