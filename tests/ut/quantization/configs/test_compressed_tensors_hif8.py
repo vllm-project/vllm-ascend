@@ -88,8 +88,8 @@ class TestCompressedTensorsReadHif8ScaleLayers(TestBase):
         self.assertEqual(
             flags,
             {
-                "0": {"fa_q": True, "fa_k": True},
-                "1": {"fa_q": True, "fa_k": False},
+                (0, False): {"fa_q": True, "fa_k": True},
+                (1, False): {"fa_q": True, "fa_k": False},
             },
         )
 
@@ -124,7 +124,42 @@ class TestCompressedTensorsReadHif8ScaleLayers(TestBase):
                 return_value=self._vllm_config(tmp),
             ):
                 flags = _make_config()._read_hif8_scale_layers()
-        self.assertEqual(flags, {"40": {"fa_q": True, "fa_k": True}})
+        self.assertEqual(flags, {(40, True): {"fa_q": True, "fa_k": True}})
+
+    def test_namespaces_never_share_a_scale_pair(self):
+        # Backbone and MTP layers can carry the same layer index. The scan keys
+        # by namespace, so a Q scale from one must never pair with a K scale
+        # from the other and enable HiF8 for a layer that has no full recipe.
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_index(
+                {
+                    "model.layers.7.self_attn.fa_q.scale": "shard0.safetensors",
+                    "model.layers.7.mtp_block.self_attn.fa_k.scale": "shard0.safetensors",
+                    # Control: layer 8 exports both scales in the backbone.
+                    "model.layers.8.self_attn.fa_q.scale": "shard0.safetensors",
+                    "model.layers.8.self_attn.fa_k.scale": "shard0.safetensors",
+                },
+                tmp,
+            )
+            config = _make_config()
+            with patch(
+                f"{_CT_MODULE}.get_current_vllm_config_or_none",
+                return_value=self._vllm_config(tmp),
+            ):
+                config._hif8_scale_layers_cache = config._read_hif8_scale_layers()
+        self.assertEqual(
+            config._hif8_scale_layers_cache,
+            {
+                (7, False): {"fa_q": True, "fa_k": False},
+                (7, True): {"fa_q": False, "fa_k": True},
+                (8, False): {"fa_q": True, "fa_k": True},
+            },
+        )
+        # The runtime prefix carries no ``mtp_block.`` marker, so both spellings
+        # of layer 7 must stay off while layer 8 is selected.
+        self.assertFalse(config._is_hif8_quant_layer("model.layers.7.self_attn"))
+        self.assertFalse(config._is_hif8_quant_layer("model.layers.7.mtp_block.self_attn"))
+        self.assertTrue(config._is_hif8_quant_layer("model.layers.8.self_attn"))
 
     def test_corrupted_index_returns_empty(self):
         # A corrupted index must not crash the load; it degrades to "no HiF8
@@ -180,7 +215,7 @@ class TestCompressedTensorsHif8Validation(TestBase):
     def test_validation_runs_once_across_attention_layers(self):
         config = _make_config()
         # Pre-seed the checkpoint scan so the guard sees exactly one HiF8 layer.
-        config._hif8_scale_layers_cache = {"0": {"fa_q": True, "fa_k": True}}
+        config._hif8_scale_layers_cache = {(0, False): {"fa_q": True, "fa_k": True}}
         vllm_config = self._vllm_config()
         with (
             patch(f"{_CT_MODULE}.get_current_vllm_config_or_none", return_value=vllm_config),

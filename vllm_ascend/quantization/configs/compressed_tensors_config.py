@@ -56,8 +56,10 @@ _GLM5NEXT_SELF_ATTN = re.compile(
 )
 
 # Checkpoint tensor name of a HiF8 DSA scale exported by llm-compressor:
-# ``<hf-prefix>.layers.<idx>.(mtp_block.)?self_attn.(fa_q|fa_k).scale``.
-_HIF8_SCALE_KEY_RE = re.compile(r"layers\.(\d+)\.(?:mtp_block\.)?self_attn\.(fa_q|fa_k)\.scale$")
+# ``<hf-prefix>.layers.<idx>.(mtp_block.)?self_attn.(fa_q|fa_k).scale``. The
+# ``mtp_block.`` marker is captured: the MTP namespace is a separate set of
+# decoder layers, so its scales must never complete a pair with the backbone's.
+_HIF8_SCALE_KEY_RE = re.compile(r"layers\.(\d+)\.((?:mtp_block\.)?)self_attn\.(fa_q|fa_k)\.scale$")
 
 
 @register_quantization_config(COMPRESSED_TENSORS_METHOD)
@@ -81,12 +83,13 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         # Map from [target -> scheme]
         self.target_scheme_map = target_scheme_map
         self.quant_description = config
-        # Lazily-resolved set of decoder layers that carry a HiF8 DSA recipe in
-        # the checkpoint (``fa_q.scale``/``fa_k.scale``). Compressed-tensors
-        # config.json has no per-layer HiF8 metadata, so the checkpoint's
-        # safetensors key list is the authoritative source (see
-        # ``_hif8_scale_layer_flags``).
-        self._hif8_scale_layers_cache: dict[str, dict[str, bool]] | None = None
+        # Lazily-resolved HiF8 DSA recipe exported by the checkpoint, keyed by
+        # ``(layer_index, is_mtp_block)``. Compressed-tensors config.json has no
+        # per-layer HiF8 metadata, so the checkpoint's safetensors key list is
+        # the authoritative source (see ``_hif8_scale_layer_flags``). The MTP
+        # namespace is tracked separately so its scales cannot pair up with the
+        # backbone's.
+        self._hif8_scale_layers_cache: dict[tuple[int, bool], dict[str, bool]] | None = None
         # Set once the HiF8 hardware/parallel guard has run. The guard inputs are
         # global (hardware profile, PCP/DCP sizes, the cached layer scan), so it
         # must not be re-evaluated for every attention layer.
@@ -253,11 +256,13 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             return
         from ..methods.kv_cache.hif8_c8 import validate_sparse_sfa_hif8
 
-        hif8_layers = [
-            int(layer_idx)
-            for layer_idx, flags in self._hif8_scale_layer_flags().items()
-            if flags["fa_q"] and flags["fa_k"]
-        ]
+        hif8_layers = sorted(
+            {
+                layer_idx
+                for (layer_idx, _is_mtp), flags in self._hif8_scale_layer_flags().items()
+                if flags["fa_q"] and flags["fa_k"]
+            }
+        )
         validate_sparse_sfa_hif8(vllm_config, hif8_layers)
         self._hif8_validated = True
 
@@ -268,19 +273,32 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         The runtime ``prefix`` must name the sparse-MLA attention itself, not a
         sibling submodule (e.g. the indexer/tail cache layers also register as
         ``AttentionLayerBase`` under ``self_attn.indexer`` / ``self_attn.tail``).
+
+        The runtime prefix never carries the ``mtp_block.`` marker (the MTP
+        decoder is built with the plain ``...layers.<idx>`` prefix), so the
+        index is resolved against both namespaces: a layer is HiF8 only when a
+        single namespace exported both scales.
         """
         match = _GLM5NEXT_SELF_ATTN.match(prefix)
         if match is None:
             return False
         if prefix[match.end() :] not in ("", ".attn", ".mla_attn.mla_attn"):
             return False
-        flags = self._hif8_scale_layer_flags().get(match.group(1))
-        return flags is not None and flags["fa_q"] and flags["fa_k"]
+        return self._has_hif8_scale_pair(int(match.group(1)))
 
-    def _hif8_scale_layer_flags(self) -> dict[str, dict[str, bool]]:
-        """Return ``{layer_index: {"fa_q": bool, "fa_k": bool}}`` for every
-        decoder layer that exports HiF8 DSA scale tensors, resolved lazily and
-        cached (the safetensors metadata is read at most once)."""
+    def _has_hif8_scale_pair(self, layer_idx: int) -> bool:
+        """Whether one namespace of ``layer_idx`` exported both DSA scales."""
+        flags = self._hif8_scale_layer_flags()
+        for is_mtp in (False, True):
+            layer_flags = flags.get((layer_idx, is_mtp))
+            if layer_flags is not None and layer_flags["fa_q"] and layer_flags["fa_k"]:
+                return True
+        return False
+
+    def _hif8_scale_layer_flags(self) -> dict[tuple[int, bool], dict[str, bool]]:
+        """Return ``{(layer_index, is_mtp_block): {"fa_q": bool, "fa_k": bool}}``
+        for every decoder layer that exports HiF8 DSA scale tensors, resolved
+        lazily and cached (the safetensors metadata is read at most once)."""
         if self._hif8_scale_layers_cache is None:
             self._hif8_scale_layers_cache = self._read_hif8_scale_layers()
         return self._hif8_scale_layers_cache
@@ -342,13 +360,17 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             )
             return {}
 
-        flags: dict[str, dict[str, bool]] = {}
+        flags: dict[tuple[int, bool], dict[str, bool]] = {}
         for key in keys:
             match = _HIF8_SCALE_KEY_RE.search(key)
             if match is None:
                 continue
-            layer_flags = flags.setdefault(match.group(1), {"fa_q": False, "fa_k": False})
-            layer_flags[match.group(2)] = True
+            # Key by namespace: an MTP ``fa_q.scale`` must not complete a
+            # backbone ``fa_k.scale`` just because the indices happen to match.
+            layer_flags = flags.setdefault(
+                (int(match.group(1)), bool(match.group(2))), {"fa_q": False, "fa_k": False}
+            )
+            layer_flags[match.group(3)] = True
         if not flags:
             logger.warning(
                 "--kv-cache-dtype hif8 is set, but %s carries no fa_q.scale/fa_k.scale tensors, "
