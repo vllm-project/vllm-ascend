@@ -262,11 +262,7 @@ def init_git_repos(tmp_path: Path):
             ".github/vllm-main-verified.commit": upstream_sha + "\n",
             ".github/vllm-release-tag.commit": "v0.9.0\n",
             ".github/agent-review/domains.yaml": (
-                "domains:\n"
-                "  - name: core\n"
-                "    paths: ['src/*.py']\n"
-                "  - name: doc-quality\n"
-                "    paths: ['docs/*.md']\n"
+                "domains:\n  - name: core\n    paths: ['src/*.py']\n  - name: doc-quality\n    paths: ['docs/*.md']\n"
             ),
             ".github/agent-review/L0/general.md": "- `general#bug` [Default: MUST-FIX]: Bug.\n",
             ".github/agent-review/L1/checklist.md": "- `L1#rule` [Default: SHOULD-FIX]: Rule.\n",
@@ -852,8 +848,8 @@ def test_run_agent_archives_and_streams_progress(tmp_path, monkeypatch, capsys, 
     [
         ("import sys; print('gateway 502', file=sys.stderr); sys.exit(2)", subprocess.CalledProcessError, ""),
         ("pass", RuntimeError, "emitted no DSH events"),
-        ("print('{\"type\":\"status\"}')", RuntimeError, "without a final DSH event"),
-        ("print('{\"type\":\"final\",\"reason\":{\"kind\":\"max_steps\"},\"text\":\"\"}')", RuntimeError, "max_steps"),
+        ('print(\'{"type":"status"}\')', RuntimeError, "without a final DSH event"),
+        ('print(\'{"type":"final","reason":{"kind":"max_steps"},"text":""}\')', RuntimeError, "max_steps"),
     ],
 )
 def test_run_agent_failure_modes(tmp_path, monkeypatch, capsys, env_gh, script, exc_type, pattern):
@@ -937,13 +933,7 @@ def test_diff_anchors_check_note_and_validate_cli(tmp_path, monkeypatch, capsys)
     (out / "lead").mkdir()
     (out / "reporter").mkdir()
     (ctx / "pr/raw.diff").write_text(
-        "diff --git a/a.py b/a.py\n"
-        "--- a/a.py\n"
-        "+++ b/a.py\n"
-        "@@ -1,2 +1,3 @@\n"
-        " x = 1\n"
-        "+y = 2\n"
-        " z = 3\n"
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n x = 1\n+y = 2\n z = 3\n"
     )
     pr_meta = {"raw_diff": "pr/raw.diff", "changed_files": [{"path": "a.py", "status": "M"}]}
     anchors = ai.diff_anchors(pr_meta, ctx)
