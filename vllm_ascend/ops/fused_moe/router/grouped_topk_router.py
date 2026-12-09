@@ -63,7 +63,7 @@ class AscendGroupedTopKRouter(BaseRouter):
         num_expert_group = 0 if self.num_expert_group is None else self.num_expert_group
         # Selecting all groups (e.g., n_group=1, topk_group=1) is an exact
         # identity; skip 7 redundant view/max/topk/scatter/mask ops.
-        if num_expert_group <= 1 or topk_group >= num_expert_group:
+        if num_expert_group <= 0 or topk_group >= num_expert_group:
             return topk_weights
 
         num_token = topk_weights.shape[0]

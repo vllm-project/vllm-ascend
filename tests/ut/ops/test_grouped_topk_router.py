@@ -39,3 +39,10 @@ def test_native_grouped_topk_masks_unselected_groups():
     assert out.shape == weights.shape
     zero_groups = (out.view(16, 8, 36).abs().sum(dim=-1) == 0).sum(dim=-1)
     assert torch.all(zero_groups == 4)
+
+
+def test_native_grouped_topk_masks_all_groups_when_topk_group_is_zero():
+    weights = torch.randn(16, 64, dtype=torch.bfloat16).sigmoid() + 0.1
+    router = _make_router(num_expert_group=1, topk_group=0)
+    out = router._native_grouped_topk(weights)
+    assert torch.all(out == 0.0)
