@@ -44,29 +44,24 @@ def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
         and all(t.device == query.device for t in (cache, table, selected, seq_lens, sink))
     ):
         return None
-    from .sparse_catlass_kernel import _run_quant_mode2
+    from .sparse_catlass_kernel import paged_sparse_attention
 
     if block_size == 128:
         table = torch.stack((table * 2, table * 2 + 1), dim=-1).flatten(1)
-    offsets = torch.arange(batch + 1, dtype=torch.int32, device=query.device) * queries
     lengths = seq_lens.to(torch.int32).contiguous()
     # Causal visibility advances separately for every speculative query.
     # Keep validity checks: short sequences and graph-padding requests may
     # have -1 indices anywhere, unlike the Prefill full-history guarantee.
-    result, _ = _run_quant_mode2(
+    result = paged_sparse_attention(
         query.contiguous(),
         cache.view(-1, 64, 1, cache.shape[-1]),
         selected.reshape(batch * queries, 1, width).to(torch.int32).contiguous(),
         table.contiguous(),
-        offsets,
-        None,
         lengths,
-        None,
         sink.contiguous(),
         scale,
-        3,
-        False,
-        host_query_offsets=list(range(0, (batch + 1) * queries, queries)),
+        queries,
+        causal=True,
         full_history=False,
     )
     logger.info_once("HYV4 sparse Decode uses direct-paged CATLASS: B=%d Q=%d H=32 K=2048", batch, queries)

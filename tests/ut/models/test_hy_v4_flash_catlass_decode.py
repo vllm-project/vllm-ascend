@@ -33,10 +33,6 @@ class DeviceView:
 def test_multiple_requests_keep_causal_lengths_and_padding(monkeypatch, block_size):
     monkeypatch.setattr(decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=True))
     monkeypatch.setattr(decode, "is_950", lambda: True)
-    arange = torch.arange
-    monkeypatch.setattr(
-        decode.torch, "arange", lambda *args, **kw: arange(*args, **{k: v for k, v in kw.items() if k != "device"})
-    )
     query = DeviceView(torch.zeros(12, 32, 576, dtype=torch.bfloat16))
     cache = DeviceView(torch.zeros(4 * block_size, 688, dtype=torch.uint8))
     table = DeviceView(torch.tensor([[3, 1], [2, 0]], dtype=torch.int32))
@@ -45,20 +41,19 @@ def test_multiple_requests_keep_causal_lengths_and_padding(monkeypatch, block_si
     sink = DeviceView(torch.zeros(32, dtype=torch.float32))
     calls = []
 
-    def kernel(q, kv, indices, pages, offsets, used_q, used_kv, topk, sinks, scale, mask, lse, **kwargs):
+    def kernel(q, kv, indices, pages, used_kv, sinks, scale, queries_per_request, **kwargs):
         calls.append(True)
         assert kv.shape == (4 * block_size // 64, 64, 1, 688)
         expected = torch.tensor([[6, 7, 2, 3], [4, 5, 0, 1]]) if block_size == 128 else table.tensor
         torch.testing.assert_close(pages, expected.to(torch.int32))
-        torch.testing.assert_close(offsets, torch.tensor([0, 6, 12], dtype=torch.int32))
+        assert queries_per_request == 6
         torch.testing.assert_close(used_kv, torch.tensor([130, 0], dtype=torch.int32))
         assert (indices == -1).all()
-        assert used_q is None and topk is None and mask == 3 and not lse
-        assert kwargs == {"host_query_offsets": [0, 6, 12], "full_history": False}
-        return torch.ones(12, 32, 512, dtype=torch.bfloat16), None
+        assert kwargs == {"causal": True, "full_history": False}
+        return torch.ones(12, 32, 512, dtype=torch.bfloat16)
 
     name = decode.__package__ + ".sparse_catlass_kernel"
-    with patch.dict(sys.modules, {name: SimpleNamespace(_run_quant_mode2=kernel)}):
+    with patch.dict(sys.modules, {name: SimpleNamespace(paged_sparse_attention=kernel)}):
         result = decode.attend(query, cache, table, block_size, selected, lengths, sink, 0.1)
     assert calls == [True]
     assert result[:6].eq(1).all()

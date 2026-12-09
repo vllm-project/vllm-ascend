@@ -25,7 +25,7 @@ def validate_backend() -> None:
             "enable_sparse_prefill_catlass requires ascend-catlass 2.3.0 in the HY4 producer environment. "
             "Install a compatible ascend-catlass runtime or disable the option to use CANN."
         ) from exc
-    if not callable(getattr(kernel, "_run_quant_mode2", None)):
+    if not callable(getattr(kernel, "paged_sparse_attention", None)):
         raise RuntimeError("HY4 CATLASS is missing its quant_mode=2 kernel entry point.")
 
 
@@ -61,35 +61,26 @@ def supports_layout(query, cache, table, block_size, seq_len, sink):
 
 
 @lru_cache(maxsize=32)
-def _lengths(device, rows, seq_len):
-    return (
-        torch.tensor([0, rows], dtype=torch.int32, device=device),
-        torch.tensor([seq_len], dtype=torch.int32, device=device),
-    )
+def _kv_length(device, seq_len):
+    return torch.tensor([seq_len], dtype=torch.int32, device=device)
 
 
 def attend(query, cache, table, selected, seq_len, sink, scale, block_size=64):
-    from .sparse_catlass_kernel import _run_quant_mode2
+    from .sparse_catlass_kernel import paged_sparse_attention
 
     pages = (seq_len + 63) // 64
     if block_size == 128:
         physical = table[: (seq_len + 127) // 128]
         table = torch.stack((physical * 2, physical * 2 + 1), dim=-1).flatten()
-    offsets, lengths = _lengths(query.device, query.shape[0], seq_len)
-    result, _ = _run_quant_mode2(
+    return paged_sparse_attention(
         query.contiguous(),
         cache.view(-1, 64, 1, cache.shape[-1]),
         selected.to(torch.int32).unsqueeze(1).contiguous(),
         table[:pages].view(1, -1),
-        offsets,
-        None,
-        lengths,
-        None,
+        _kv_length(query.device, seq_len),
         sink.contiguous(),
         scale,
-        0,
-        False,
-        host_query_offsets=[0, query.shape[0]],
+        query.shape[0],
+        causal=False,
         full_history=True,
     )
-    return result

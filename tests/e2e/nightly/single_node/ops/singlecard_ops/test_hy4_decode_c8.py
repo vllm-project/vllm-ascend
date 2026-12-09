@@ -74,6 +74,56 @@ def test_c8_graph_replay_matches_fp32_attention(rows, heads, width):
         assert torch.count_nonzero(actual[lengths == 0]) == 0
 
 
+@pytest.mark.parametrize("batch,queries,causal", [(2, 6, True), (8, 6, True), (24, 6, True), (1, 2048, False)])
+def test_catlass_paged_attention_matches_fp32(batch, queries, causal):
+    pytest.importorskip("catlass")
+    from vllm_ascend.models.hy_v4_flash.sparse_catlass_kernel import paged_sparse_attention
+
+    rows = batch * queries
+    length = 2112
+    pages = length // 64
+    table = torch.stack([torch.randperm(pages) for _ in range(batch)]).int()
+    latent = (torch.randn(length, 512) * 0.25).to(torch.float8_e4m3fn)
+    scales = torch.rand(length, 4) + 0.5
+    rope = (torch.randn(length, 64) * 0.25).bfloat16()
+    record = torch.cat((latent.view(torch.uint8), rope.view(torch.uint8), scales.view(torch.uint8)), -1)
+    cache = torch.nn.functional.pad(record, (0, 1000 - record.shape[-1])).view(pages, 64, 1, 1000)
+    q = (torch.randn(rows, 32, 576) * 0.25).bfloat16()
+    lens = torch.full((batch,), length, dtype=torch.int32)
+    ids = torch.arange(2048, dtype=torch.int32).repeat(rows, 1)
+    if causal:
+        lens[::2] = 89
+        if batch > 2:
+            lens[-1] = 0
+        ids[:, ::17] = -1
+        ids[:, -1] = length - 1
+    sinks = torch.linspace(-1, 2, 32)
+    scale = 576**-0.5
+    result = paged_sparse_attention(
+        q.npu(),
+        cache.npu(),
+        ids.npu(),
+        table.npu(),
+        lens.npu(),
+        sinks.npu(),
+        scale,
+        queries,
+        causal=causal,
+        full_history=not causal,
+    ).cpu()
+    latent = (latent.float() * scales.repeat_interleave(128, -1)).bfloat16().float()
+    key = torch.cat((latent, rope.float()), -1)
+    for row in {0, queries - 1, rows // 2, rows - 1}:
+        request, step = divmod(row, queries)
+        visible = int(lens[request]) - (queries - 1 - step if causal else 0)
+        selected = ids[row].long()
+        selected = selected[(selected >= 0) & (selected < visible)]
+        slots = table[request, selected // 64].long() * 64 + selected % 64
+        scores = q[row].float() @ key[slots].T * scale
+        prob = torch.cat((scores, sinks[:, None]), dim=1).softmax(1)[:, :-1]
+        torch.testing.assert_close(result[row].float(), prob @ latent[slots], rtol=0.02, atol=0.002)
+
+
 @pytest.mark.parametrize("batch", [2, 4, 8])
 def test_paged_indexer_replays_short_long_reused_and_updated_pages(batch):
     groups = 65536
