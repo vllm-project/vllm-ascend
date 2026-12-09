@@ -135,7 +135,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
         "protocol": "ascend",
         "device_name": "",
         "master_server_address": "<master_ip>:50088",
-        "global_segment_size": "30GB",
+        "global_segment_size": "0",
         "preferred_segment": false,
         "prefer_alloc_in_same_node": true,
         "enable_ssd_offload": false,
@@ -143,6 +143,10 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
         "tenant_id": "default"
     }
     ```
+
+    AscendStore requires a standalone Mooncake pool. Start the separate
+    `mooncake_client` holders before vLLM; the vLLM client must contribute no
+    global segment. `MOONCAKE_GLOBAL_SEGMENT_SIZE` overrides the JSON value.
 
     <details markdown="1">
     <summary>mooncake.json Parameters</summary>
@@ -667,6 +671,11 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
+AscendStore requires a standalone MemCache pool. Start the separate MemCache
+processes before vLLM and set `ock.mmc.local_service.dram.size = 0GB` in the
+vLLM client's `MMC_LOCAL_CONFIG_PATH`. See [Memcache and vLLM Separated
+Deployment](#Memcache-and-vLLM-Separated-Deployment).
+
 With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Configuration Examples
@@ -814,7 +823,7 @@ ock.mmc.local_service.config_store_url = tcp://<meta_service_ip>:6000
 ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
-ock.mmc.local_service.dram.size = 1GB
+ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1TB
 # SSD feature related parameters below
 ock.mmc.local_service.storage.enabled = false
