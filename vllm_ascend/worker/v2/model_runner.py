@@ -183,6 +183,8 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
+    runtime_guard: RuntimeGuardProcessor | None
+    _in_kernel_warmup: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -366,6 +368,29 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
+
+    def supports_v2_triton_warmup(self) -> bool:
+        # Upstream warmup_kernels sends prompt_logprobs=1 (unsupported with
+        # lmhead TP) and dispatches in eager mode before capture_model()
+        # (rejected when fine-grained TP requires captured graphs).
+        return not lmhead_tp_enable() and not self._finegrained_tp_requires_graph
+
+    @contextmanager
+    def kernel_warmup_context(self):
+        # Warmup steps are real forwards over synthetic requests: keep their
+        # compute paths, but keep them out of msprobe dumps and the runtime
+        # guard, whose sample waves upstream warmup never retires. The guard
+        # hooks run the bare step when the runner has no guard; every rank
+        # warms up together, so the skipped guard collectives stay in lockstep.
+        prev_warmup = self._in_kernel_warmup
+        prev_guard = getattr(self, "runtime_guard", None)
+        self._in_kernel_warmup = True
+        self.runtime_guard = None
+        try:
+            yield
+        finally:
+            self.runtime_guard = prev_guard
+            self._in_kernel_warmup = prev_warmup
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
@@ -876,7 +901,7 @@ class NPUModelRunner(GPUModelRunner):
         # Eager PrecisionDebugger is started only for real scheduler steps.
         # Graph dumping is already active from load_model(), so dummy forwards
         # only need to flush the graph dumper below without writing a step.
-        if dump_forward and not dummy_run:
+        if dump_forward and not dummy_run and not self._in_kernel_warmup:
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
@@ -938,7 +963,7 @@ class NPUModelRunner(GPUModelRunner):
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
-        if not getattr(self, "pd_dspark_aux_layer_ids", ()) or not self.is_last_pp_rank:
+        if not getattr(self, "pd_dspark_aux_layer_ids", ()) or not self.is_last_pp_rank or not has_kv_transfer_group():
             return
         connector, metadata = find_dspark_context_connector(
             get_kv_transfer_group(), scheduler_output.kv_connector_metadata
@@ -1767,6 +1792,8 @@ class NPUModelRunner(GPUModelRunner):
     def _finalize_dump_data(self, **kwargs) -> None:
         if self.debugger is None or not self._debugger_started:
             return
+        if self._in_kernel_warmup:
+            kwargs.setdefault("dump", False)
         if hasattr(self.debugger, "stop"):
             self.debugger.stop()
             self._debugger_started = False

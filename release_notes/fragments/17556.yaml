@@ -8,4 +8,11 @@ entries:
       stalls on the first request (for example, cutting DeepSeek-V4 TP8 `dspark`
       first-content-token latency from 87.0s to 28.5s on 8x Ascend 910B). Pass
       `--kernel-config.enable_jit_warmup=False` to skip this startup warmup pass.
+      The warmup is skipped automatically, keeping the previous first-request
+      compilation behavior, when `finegrained_tp_config.lmhead_tensor_parallel_size`
+      is greater than 1, or when data parallel size is greater than 1 and any of
+      `oproj_tensor_parallel_size`, `mlp_tensor_parallel_size`,
+      `shared_expert_tensor_parallel_size`, `gproj_tensor_parallel_size` (or
+      `qkv_iproj_tensor_parallel_size` on Kimi KDA models) in
+      `finegrained_tp_config` is greater than 1.
     hardware: [A2, A3, A5]

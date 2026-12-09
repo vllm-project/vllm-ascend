@@ -458,6 +458,7 @@ def test_runner_writes_draft_kv_on_p_then_sends_only_page_metadata(monkeypatch, 
     pd_meta = SimpleNamespace(requests={"request": request_meta})
     wrapper = SimpleNamespace(_connectors=[SimpleNamespace(), pd])
     metadata = SimpleNamespace(metadata=(SimpleNamespace(), pd_meta))
+    monkeypatch.setattr(module, "has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(module, "get_kv_transfer_group", lambda: wrapper)
 
     runner = module.NPUModelRunner.__new__(module.NPUModelRunner)

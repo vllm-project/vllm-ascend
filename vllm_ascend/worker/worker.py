@@ -1215,14 +1215,20 @@ class NPUWorker(GPUWorker):
         if get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
             logger.info_once("Skip V2 Triton kernel warm-up for compatibility device adaptor.")
             return
+        supports_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
+        if supports_warmup is not None and not supports_warmup():
+            logger.info_once("Skip V2 Triton kernel warm-up for incompatible fine-grained TP configuration.")
+            return
         from vllm.v1.worker.gpu.warmup import warmup_kernels
 
         logger.info("Warming up V2 prefill/decode Triton kernels.")
-        # Warmup runs real prefill/decode steps via execute_model, so suppress
-        # EPLB load recording and stepping as upstream GPUWorker does.
+        # Warmup runs synthetic prefill/decode steps via execute_model, so
+        # suppress EPLB load recording, msprobe dumps and the runtime guard.
         eplb = getattr(self.model_runner, "eplb", None)
         suppress = eplb.suppress() if eplb is not None else nullcontext()
-        with suppress:
+        warmup_ctx_fn = getattr(self.model_runner, "kernel_warmup_context", None)
+        warmup_ctx = warmup_ctx_fn() if warmup_ctx_fn is not None else nullcontext()
+        with suppress, warmup_ctx:
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
     def _warm_up_atb(self):

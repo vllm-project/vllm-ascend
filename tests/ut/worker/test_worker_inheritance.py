@@ -389,17 +389,26 @@ def test_real_npu_worker_constructor_initializes_parent_and_npu_state(worker_con
 
 
 @pytest.mark.parametrize(
-    ("worker_kind", "adaptor_family", "has_triton", "enable_jit_warmup", "expect_warmup"),
+    (
+        "worker_kind",
+        "adaptor_family",
+        "has_triton",
+        "enable_jit_warmup",
+        "runner_supports_warmup",
+        "expect_warmup",
+    ),
     [
-        ("default", "standard", True, True, True),
-        ("default", "standard", True, False, False),
-        ("default", "standard", False, True, False),
-        ("default", "compatibility", True, True, False),
-        ("310p", "compatibility", False, True, False),
-        ("310p", "standard", True, True, False),
+        ("default", "standard", True, True, True, True),
+        ("default", "standard", True, True, False, False),
+        ("default", "standard", True, False, True, False),
+        ("default", "standard", False, True, True, False),
+        ("default", "compatibility", True, True, True, False),
+        ("310p", "compatibility", False, True, True, False),
+        ("310p", "standard", True, True, True, False),
     ],
     ids=[
         "triton-enabled",
+        "runner-unsupported-finegrained-tp",
         "jit-disabled",
         "without-triton",
         "compatibility-profile",
@@ -414,6 +423,7 @@ def test_prefill_decode_warmup_before_capture(
     adaptor_family,
     has_triton,
     enable_jit_warmup,
+    runner_supports_warmup,
     expect_warmup,
 ):
     from vllm.config import CUDAGraphMode
@@ -456,9 +466,19 @@ def test_prefill_decode_warmup_before_capture(
         finally:
             startup.eplb_suppress_exit()
 
+    @contextmanager
+    def warmup_context():
+        startup.warmup_ctx_enter()
+        try:
+            yield
+        finally:
+            startup.warmup_ctx_exit()
+
     worker.model_runner = SimpleNamespace(
         capture_model=startup.capture_model,
         eplb=SimpleNamespace(suppress=suppress_eplb),
+        supports_v2_triton_warmup=lambda: runner_supports_warmup,
+        kernel_warmup_context=warmup_context,
     )
     registry_warmup = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
     monkeypatch.setattr(registry_warmup, "kernel_warmup", startup.kernel_warmup)
@@ -472,7 +492,9 @@ def test_prefill_decode_warmup_before_capture(
         expected.extend(
             [
                 call.eplb_suppress_enter(),
+                call.warmup_ctx_enter(),
                 call.warmup_kernels(worker.model_runner, worker.execute_model, worker.sample_tokens),
+                call.warmup_ctx_exit(),
                 call.eplb_suppress_exit(),
             ]
         )

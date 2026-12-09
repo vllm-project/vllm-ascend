@@ -775,6 +775,87 @@ def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate)
     debugger.step.assert_called_once_with(dump=False)
 
 
+@pytest.mark.parametrize(
+    ("lmhead_tp", "requires_graph", "expected"),
+    [(False, False, True), (True, False, False), (False, True, False)],
+    ids=["supported", "lmhead-tp", "finegrained-tp-requires-graph"],
+)
+def test_supports_v2_triton_warmup_rejects_incompatible_finegrained_tp(
+    monkeypatch, lmhead_tp, requires_graph, expected
+):
+    runner = _make_runner(need_timing=False)
+    runner._finegrained_tp_requires_graph = requires_graph
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: lmhead_tp)
+
+    assert runner.supports_v2_triton_warmup() is expected
+
+
+def test_kernel_warmup_context_detaches_guard_and_restores_on_error():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    # Class default covers runners built without __init__.
+    assert runner._in_kernel_warmup is False
+    guard = object()
+    runner.runtime_guard = guard
+
+    with pytest.raises(RuntimeError, match="boom"), runner.kernel_warmup_context():
+        with runner.kernel_warmup_context():
+            assert runner._in_kernel_warmup is True
+            assert runner.runtime_guard is None
+        assert runner._in_kernel_warmup is True
+        assert runner.runtime_guard is None
+        raise RuntimeError("boom")
+
+    assert runner._in_kernel_warmup is False
+    assert runner.runtime_guard is guard
+
+
+def test_finalize_dump_data_skips_write_during_kernel_warmup():
+    # Graph dumping is active from load_model(), so warmup's sample_tokens()
+    # reaches the graph dumper and must flush without writing a step.
+    debugger = Mock(spec=["start", "step"])
+    runner = _make_dump_runner(debugger)
+    runner._debugger_started = True
+
+    with runner.kernel_warmup_context():
+        runner._finalize_dump_data()
+
+    debugger.step.assert_called_once_with(dump=False)
+
+
+def test_execute_model_kernel_warmup_skips_eager_dump_but_keeps_real_step_paths(stub_dp_skip_gate, monkeypatch):
+    debugger = Mock(spec=["start", "step"])
+    runner = _make_dump_runner(debugger)
+    runner._maybe_send_draft_kv = Mock()
+    seen_kvpp_dummy: list[bool] = []
+
+    def forward(_self, _scheduler_output, **_kwargs):
+        seen_kvpp_dummy.append(runner.model_state.kvpp_is_dummy_run)
+
+    monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=2, num_scheduled_tokens={"r0": 2})
+    with runner.kernel_warmup_context():
+        runner.execute_model(scheduler_output)
+
+    debugger.start.assert_not_called()
+    # Warmup must compile the same kernels as a real step.
+    assert seen_kvpp_dummy == [False]
+    runner._maybe_send_draft_kv.assert_called_once_with(scheduler_output)
+
+
+def test_maybe_send_draft_kv_skips_without_kv_transfer_group(monkeypatch):
+    module = "vllm_ascend.worker.v2.model_runner."
+    get_group = Mock(side_effect=AssertionError("disabled KV connector"))
+    monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(module + "get_kv_transfer_group", get_group)
+    runner = _make_runner(need_timing=False)
+    runner.pd_dspark_aux_layer_ids = (3,)
+    runner.is_last_pp_rank = True
+
+    runner._maybe_send_draft_kv(SimpleNamespace(kv_connector_metadata=None, total_num_scheduled_tokens=2))
+
+    get_group.assert_not_called()
+
+
 @pytest.mark.parametrize("graph_dump", [False, True])
 def test_pp_decoding_dump_finalizes_once_per_sampled_step(graph_dump, stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"] if graph_dump else ["start", "stop", "step"])

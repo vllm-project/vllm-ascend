@@ -200,6 +200,7 @@ def test_layerwise_prefetch_waits_for_load_before_every_broadcast(monkeypatch, s
         events.append(("load_ready", name))
 
     connector.wait_for_layer_load_ready.side_effect = wait_for_load
+    monkeypatch.setattr(kvpp, "has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(kvpp, "get_kv_transfer_group", lambda: connector)
     monkeypatch.setattr(kvpp, "ThreadPoolExecutor", ThreadPoolExecutor)
     transport = Mock()
@@ -238,6 +239,7 @@ def test_layerwise_prefetch_waits_for_load_before_every_broadcast(monkeypatch, s
 def test_layerwise_load_failure_prevents_broadcast(monkeypatch, scheduler_device):
     connector = Mock()
     connector.wait_for_layer_load_ready.side_effect = RuntimeError("external load failed")
+    monkeypatch.setattr(kvpp, "has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(kvpp, "get_kv_transfer_group", lambda: connector)
     transport = Mock()
     scheduler = kvpp.KVPPScheduler(transport, (layer_name(0),), layerwise=True)
@@ -245,3 +247,17 @@ def test_layerwise_load_failure_prevents_broadcast(monkeypatch, scheduler_device
     with pytest.raises(RuntimeError, match="external load failed"):
         scheduler.run_layer_prefetch(layer_name(0), Mock())
     transport.prefetch.assert_not_called()
+
+
+def test_layerwise_prefetch_broadcasts_without_waiting_when_connector_disabled(monkeypatch, scheduler_device):
+    get_group = Mock(side_effect=AssertionError("disabled KV connector"))
+    monkeypatch.setattr(kvpp, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(kvpp, "get_kv_transfer_group", get_group)
+    transport = Mock()
+    scheduler = kvpp.KVPPScheduler(transport, (layer_name(0),), layerwise=True)
+    cache_ready = Mock()
+
+    scheduler.run_layer_prefetch(layer_name(0), cache_ready)
+
+    get_group.assert_not_called()
+    transport.prefetch.assert_called_once_with(layer_name(0), cache_ready, scheduler._kv_transfer_stream)
