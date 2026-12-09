@@ -12,6 +12,7 @@ key per-size graph state by token count, so a replay graph and a model graph of
 the same width may collide.
 """
 
+import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -63,3 +64,61 @@ def replay_bucket(sizes: list[int], num_rows: int) -> int | None:
         if size >= num_rows:
             return size
     return None
+
+
+class ReplayInputBuffers:
+    """Static inputs of one replay graph bucket.
+
+    A captured graph reads its inputs from these buffers, so each step gathers
+    the step's rows into them instead of allocating. The tail past `num_rows`
+    stays cleared: padding rows must never carry a previous step's data.
+    """
+
+    def __init__(
+        self,
+        bucket: int,
+        *,
+        hc: int,
+        hidden: int,
+        dtype: torch.dtype,
+        ids_dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        self.bucket = bucket
+        self.hidden_states = torch.zeros(bucket, hc, hidden, dtype=dtype, device=device)
+        self.pre_mix = torch.zeros(bucket, hc, dtype=torch.float32, device=device)
+        self.positions = torch.zeros(bucket, dtype=torch.int64, device=device)
+        self.input_ids = torch.zeros(bucket, dtype=ids_dtype, device=device)
+
+    def gather(
+        self,
+        rows: torch.Tensor,
+        hidden_states: torch.Tensor,
+        pre_mix: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> list[torch.Tensor | None]:
+        """Copy `rows` of each input into this bucket, and return the views."""
+        num_rows = rows.shape[0]
+        if num_rows > self.bucket:
+            raise ValueError(f"replay batch of {num_rows} rows exceeds its {self.bucket}-row graph bucket")
+        torch.index_select(hidden_states, 0, rows, out=self.hidden_states[:num_rows])
+        torch.index_select(pre_mix, 0, rows, out=self.pre_mix[:num_rows])
+        torch.index_select(positions, 0, rows, out=self.positions[:num_rows])
+        if input_ids is not None:
+            torch.index_select(input_ids, 0, rows, out=self.input_ids[:num_rows])
+        return [
+            self.hidden_states[:num_rows],
+            self.pre_mix[:num_rows],
+            self.positions[:num_rows],
+            None if input_ids is None else self.input_ids[:num_rows],
+        ]
+
+    def clear_padding(self, num_rows: int) -> None:
+        """Drop the rows a previous step left past `num_rows`."""
+        if num_rows >= self.bucket:
+            return
+        self.hidden_states[num_rows:].zero_()
+        self.pre_mix[num_rows:].zero_()
+        self.positions[num_rows:].zero_()
+        self.input_ids[num_rows:].zero_()

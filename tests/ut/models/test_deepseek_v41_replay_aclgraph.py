@@ -63,3 +63,69 @@ def test_bucket_picks_the_smallest_size_that_holds_the_rows():
     assert replay_bucket(sizes, 129) == 256
     assert replay_bucket(sizes, 384) == 384
     assert replay_bucket(sizes, 513) is None
+
+
+def _buffers(bucket=8, hc=2, hidden=4):
+    import torch
+
+    from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import ReplayInputBuffers
+
+    return ReplayInputBuffers(
+        bucket,
+        hc=hc,
+        hidden=hidden,
+        dtype=torch.float32,
+        ids_dtype=torch.int32,
+        device=torch.device("cpu"),
+    )
+
+
+def test_gather_copies_the_selected_rows_into_the_bucket():
+    import torch
+
+    buffers = _buffers()
+    hidden = torch.arange(5 * 2 * 4, dtype=torch.float32).reshape(5, 2, 4)
+    pre_mix = torch.arange(5 * 2, dtype=torch.float32).reshape(5, 2)
+    positions = torch.arange(5, dtype=torch.int64)
+    input_ids = torch.arange(100, 105, dtype=torch.int32)
+    rows = torch.tensor([3, 1])
+
+    views = buffers.gather(rows, hidden, pre_mix, positions, input_ids)
+
+    torch.testing.assert_close(views[0], hidden[rows])
+    torch.testing.assert_close(views[1], pre_mix[rows])
+    torch.testing.assert_close(views[2], positions[rows])
+    torch.testing.assert_close(views[3], input_ids[rows])
+    # The views alias the persistent buffers: the graph reads those addresses.
+    assert views[0].data_ptr() == buffers.hidden_states.data_ptr()
+
+
+def test_clear_padding_drops_rows_from_the_previous_step():
+    buffers = _buffers()
+
+    buffers.hidden_states.fill_(7.0)
+    buffers.pre_mix.fill_(7.0)
+    buffers.positions.fill_(7)
+    buffers.input_ids.fill_(7)
+
+    buffers.clear_padding(3)
+
+    # The kept rows survive; the tail is zeroed so the graph never reads a
+    # previous step's padding rows.
+    assert buffers.hidden_states[:3].count_nonzero() == 3 * 2 * 4
+    assert not buffers.hidden_states[3:].count_nonzero()
+    assert not buffers.pre_mix[3:].count_nonzero()
+    assert not buffers.positions[3:].count_nonzero()
+    assert not buffers.input_ids[3:].count_nonzero()
+
+
+def test_gather_rejects_more_rows_than_the_bucket():
+    import pytest
+    import torch
+
+    buffers = _buffers(bucket=4)
+    hidden = torch.zeros(5, 2, 4)
+    pre_mix = torch.zeros(5, 2)
+
+    with pytest.raises(ValueError, match="exceeds its 4-row graph bucket"):
+        buffers.gather(torch.arange(5), hidden, pre_mix, torch.zeros(5, dtype=torch.int64), None)
