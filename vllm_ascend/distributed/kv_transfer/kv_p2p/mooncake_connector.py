@@ -1034,22 +1034,18 @@ class KVCacheRecvingThread(threading.Thread):
                     else:
                         if not has_group_blocks:
                             continue
-                        if remote_block_stride == block_stride == inner_block_len:
-                            transfer_remote_block_ids = grouped_remote_block_ids
-                            transfer_local_block_ids = grouped_local_block_ids
-                        else:
-                            layout = (remote_block_stride, block_stride, inner_block_len)
-                            split = splits_by_layout.get(layout)
-                            if split is None:
-                                split = split_if_not_byte_contiguous(
-                                    grouped_remote_block_ids,
-                                    grouped_local_block_ids,
-                                    src_block_stride=remote_block_stride,
-                                    dst_block_stride=block_stride,
-                                    block_len=inner_block_len,
-                                )
-                                splits_by_layout[layout] = split
-                            transfer_remote_block_ids, transfer_local_block_ids = split
+                        layout = (remote_block_stride, block_stride, inner_block_len)
+                        split = splits_by_layout.get(layout)
+                        if split is None:
+                            split = split_if_not_byte_contiguous(
+                                grouped_remote_block_ids,
+                                grouped_local_block_ids,
+                                src_block_stride=remote_block_stride,
+                                dst_block_stride=block_stride,
+                                block_len=inner_block_len,
+                            )
+                            splits_by_layout[layout] = split
+                        transfer_remote_block_ids, transfer_local_block_ids = split
                     for remote_block_id, local_block_id in zip(transfer_remote_block_ids, transfer_local_block_ids):
                         src = src_layer_base_addr + local_block_id[0] * block_stride + inner_offset * inner_block_len
                         dst = dst_layer_base_addr + remote_block_id[0] * remote_block_stride

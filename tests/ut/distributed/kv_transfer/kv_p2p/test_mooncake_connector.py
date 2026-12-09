@@ -1203,8 +1203,8 @@ class TestCoreFunctionality(unittest.TestCase):
     def test_split_mixed_plane_layouts(self):
         self._check_attention_splits([[32, 64], [64, 32]], [0, 0], [[1, 2]], [[3, 4]], 2)
 
-    def test_compact_planes_skip_split(self):
-        self._check_attention_splits([[16, 16]], [0], [[1, 5]], [[3, 8]], 0)
+    def test_reuse_split_across_compact_planes(self):
+        self._check_attention_splits([[16, 16]], [0], [[1, 5]], [[3, 8]], 1)
 
     def test_split_is_scoped_to_group_pull(self):
         self._check_attention_splits([[32], [32]], [0, 1], [[1], [2]], [[3], [4]], 2)
