@@ -234,6 +234,13 @@ template <typename SFAT> __aicore__ inline void SparseFlashAttentionVllmMla<SFAT
     constInfo.syncC2V2 = SYNC_C2_V2_FLAG;
     constInfo.syncC2V1 = SYNC_C2_V1_FLAG;
     constInfo.syncV1NupdateC2 = SYNC_V1_NUPDATE_C2_FLAG;
+    constInfo.enableS512Fast = false;
+    if constexpr (TEMPLATE_MODE == V_TEMPLATE && !FLASH_DECODE && sizeof(Q_T) == 2 && sizeof(KV_T) == 2) {
+        if (constInfo.mBaseSize <= 16 && constInfo.nBufferMBaseSize >= 16 &&
+            constInfo.headDim == 512 && constInfo.headDimRope == 64 && constInfo.s2BaseSize == 512) {
+            constInfo.enableS512Fast = true;
+        }
+    }
 }
 
 template <typename SFAT> __aicore__ inline void SparseFlashAttentionVllmMla<SFAT>::InitBuffers()
