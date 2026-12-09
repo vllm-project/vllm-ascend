@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+    AttentionLoadGate,
     get_attention_load_gate,
     reset_attention_load_gate,
 )
@@ -56,6 +57,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_kv_cache_specs,
     get_layerwise_reuse_layout,
     has_shared_kv_sources,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_completion import (
+    LayerLoadCompletion,
+    abort_npu_load_protocol,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBlockRange,
@@ -114,13 +119,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
-        # Limit early submission to eager forward with independent KV sources.
-        self._enable_early_tail_save = (
-            use_layerwise
-            and backend_name == "memcache"
-            and not self.has_shared_kv
-            and vllm_config.model_config.enforce_eager
-        )
         self._step_load_keys: set[str] = set()
         # Request ID -> cache group ID -> request block index -> private pool key.
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
@@ -320,6 +318,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.layer_load_tasks: list[list[LayerTransferTask]] = [[] for _ in range(self.num_layers)]
         self.layer_save_tasks: list[list[LayerTransferTask]] = [[] for _ in range(self.num_layers)]
         self.layer_load_finished_events: list[threading.Event] | None = None
+        self._load_done_event: torch.npu.ExternalEvent | None = None
+        self._load_done_stream: torch.npu.Stream | None = None
+        self._layer_load_completions: dict[int, LayerLoadCompletion] = {}
         self.layer_save_finished_events: list[threading.Event] | None = None
 
         self.next_layer_to_submit = 0
@@ -473,21 +474,29 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def shutdown(self) -> None:
         if self._closed:
             return
-        threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
-        for thread in threads:
-            thread.stop()
-        for thread in threads:
-            if thread.is_alive():
-                thread.join()
         try:
-            if self._step_load_keys:
-                result = self.m_store.batch_remove_lease(list(self._step_load_keys))
-                if result != 0:
-                    logger.error("AscendStore shutdown lease cleanup returned %s", result)
-                self._step_load_keys.clear()
+            # stop() discards queued tasks. First consume every submitted
+            # ExternalEvent signal, including prefetch without a layer hook,
+            # while the receiver is still alive to record those signals.
+            self._finish_npu_layer_loads()
         finally:
-            self.m_store.close()
-        self._closed = True
+            # A deferred GET error is reported only after consumers have been
+            # released, so resource cleanup must still run in that case.
+            threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
+            for thread in threads:
+                thread.stop()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join()
+            try:
+                if self._step_load_keys:
+                    result = self.m_store.batch_remove_lease(list(self._step_load_keys))
+                    if result != 0:
+                        logger.error("AscendStore shutdown lease cleanup returned %s", result)
+                    self._step_load_keys.clear()
+            finally:
+                self.m_store.close()
+            self._closed = True
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
         """Accept the MultiConnector composite slot-release waiter.
@@ -516,7 +525,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         if self._transfer_threads_started:
             return
-        self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
+        if self._can_use_npu_load_wait():
+            self._load_done_event = torch.npu.ExternalEvent()
+            # GET is synchronous, but the completion signal must be issued on
+            # a separate stream: the compute stream may already wait for it.
+            self._load_done_stream = torch.npu.Stream()
+            self.layer_load_finished_events = None
+        else:
+            self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.layer_save_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.sync_save_events = [torch.npu.Event() for i in range(self.num_layers)]
         can_save = is_kv_save_role(self.kv_role, self.save_decode_cache)
@@ -563,6 +579,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             invalid_block_ids_lock=self._invalid_block_ids_lock,
             load_abort_event=self._layer_load_aborted,
             load_session_lock=self._load_session_lock,
+            abort_on_load_failure=getattr(self, "layerwise_offload", False) and self._load_done_event is not None,
         )
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
@@ -570,6 +587,22 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.kv_recv_thread.start()
         ready_event.wait()
         self._transfer_threads_started = True
+
+    def _can_use_npu_load_wait(self) -> bool:
+        # Reused GVA buffers require fail-before-compute: the receiver must
+        # terminate on a failed transfer instead of signaling incomplete KV.
+        # Hybrid state/KVPP have other consumers; graph replay skips these hooks.
+        return (
+            self.use_layerwise_transfer
+            and self.vllm_config.model_config.enforce_eager is True
+            and self.num_kv_cache_groups == 1
+            and not self.use_hybrid
+            and not self.has_shared_kv
+            and not self.use_kvpp
+            and not self._recurrent_layers
+            and not self.dflash_draft_layer_names
+            and not self._dspark_draft_layer_names
+        )
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.use_recoverssm:
@@ -618,13 +651,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
-        if self._step_load_keys:
-            if self.kv_recv_thread is not None:
-                self._drain_attention_transfers(full=True)
-            keys, self._step_load_keys = list(self._step_load_keys), set()
-            result = self.m_store.batch_remove_lease(keys)
-            if result != 0:
-                logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
+        try:
+            self._finish_npu_layer_loads()
+        finally:
+            if self._step_load_keys:
+                if self.kv_recv_thread is not None:
+                    self._drain_attention_transfers(full=True)
+                keys, self._step_load_keys = list(self._step_load_keys), set()
+                result = self.m_store.batch_remove_lease(keys)
+                if result != 0:
+                    logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
         if self.use_block_key_layerwise:
             self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
         return super().get_finished(finished_req_ids, meta)
@@ -670,6 +706,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
         self.next_layer_to_submit = 0
+        self._layer_load_completions.clear()
         reset_attention_load_gate()
         if self.use_kvpp:
             assert self.layer_load_finished_events is not None
@@ -1531,11 +1568,50 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def wait_for_previous_save(self) -> None:
         """Complete pending saves before reusing KV buffers."""
+        self._finish_npu_layer_loads()
         if not self._attention_saved_layers:
             return
         assert self.kv_send_thread is not None
         self._wait_for_final_layer_save(self._get_num_local_layers())
         self._attention_saved_layers.clear()
+
+    def _finish_npu_layer_loads(self) -> None:
+        """Publish CPU load errors only after all consumers have been released."""
+        if not getattr(self, "_layer_load_completions", None):
+            return
+        self._check_npu_reuse_forward_complete()
+        recv_thread = self.kv_recv_thread
+        assert isinstance(recv_thread, KVCacheStoreLayerRecvingThread)
+        # An interrupted forward can leave prefetched layers without a hook.
+        # Consume their signals too, so receiver teardown cannot wait forever
+        # and the shared ExternalEvent is reset before the next step.
+        for completion in self._layer_load_completions.values():
+            completion.wait()
+        queue = recv_thread.request_queue
+        with queue.all_tasks_done:
+            while queue.unfinished_tasks:
+                recv_thread.raise_if_failed()
+                queue.all_tasks_done.wait(timeout=0.1)
+        recv_thread.raise_if_failed()
+        recv_thread.raise_if_async_load_failed()
+
+    def _check_npu_reuse_forward_complete(self) -> None:
+        """Do not drain device waits whose required save hooks never ran."""
+        if (
+            getattr(self, "layerwise_offload", False)
+            and getattr(self, "_layer_load_completions", None)
+            and self.current_layer < self._get_num_local_layers()
+        ):
+            # A prefetched GET can wait for a source save that an interrupted
+            # forward never submitted. Neither queue draining nor NPU teardown
+            # can service that wait; do not release inference with stale KV.
+            abort_npu_load_protocol(f"incomplete buffer-reuse forward at layer {self.current_layer}")
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        # Core must observe every failed GET before it builds this step's
+        # scheduler feedback, even if it polls errors before get_finished().
+        self._finish_npu_layer_loads()
+        return super().get_block_ids_with_load_errors()
 
     def process_layer_data(
         self, requests: list[ReqMeta], *, store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None
@@ -1584,7 +1660,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             raise
 
     def _submit_layer_save(self, layer_id: int) -> None:
-        """Queue this layer's PUT after its cache writes, without advancing the layer."""
+        """Record the layer-end fence and queue this layer's PUT."""
         if layer_id in self._attention_saved_layers:
             return
         assert self.sync_save_events is not None
@@ -1592,7 +1668,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         assert self.kv_send_thread is not None
         send_thread = cast(KVCacheStoreLayerSendingThreadBase, self.kv_send_thread)
         send_thread.raise_if_failed()
-        self.sync_save_events[layer_id].record()
+        kv_ready_for_save = self.sync_save_events[layer_id]
+        kv_ready_for_save.record()
         self._attention_saved_layers.add(layer_id)
         tasks = self.layer_save_tasks[layer_id]
         if not tasks:
@@ -1602,10 +1679,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for block_range in task.block_ranges:
                 send_thread.add_stored_request(block_range.request.req_id)
         send_thread.add_request(tasks)
-
-    def _submit_tail_save_at_attention(self, layer_id: int) -> None:
-        if layer_id == self.current_layer:
-            self._submit_layer_save(layer_id)
 
     def _drain_attention_transfers(self, drain_recv: bool | None = None, full: bool = False) -> None:
         """Apply the configured transfer policy at an attention boundary.
@@ -1668,10 +1741,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if not self.layer_load_tasks[layer_id] and not reuse_sources:
                 return False
             load_gate = None
+            completion = None
+            if getattr(self, "_load_done_event", None) is not None:
+                assert self._load_done_stream is not None
+                load_gate = get_attention_load_gate() if layer_id == self.current_layer else AttentionLoadGate()
+                completion = LayerLoadCompletion(self._load_done_event, self._load_done_stream, load_gate)
+                self._layer_load_completions[layer_id] = completion
             if (
                 self.layer_load_tasks[layer_id]
                 and layer_id != self.current_layer
                 and not getattr(self, "has_shared_kv", False)
+                and completion is None
             ):
                 load_gate = get_attention_load_gate()
             recv_thread.add_request(
@@ -1681,6 +1761,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     layer_id=layer_id,
                     load_gate=load_gate,
                     compute_boundary=boundary,
+                    completion=completion,
                 )
             )
             return True
@@ -1773,9 +1854,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         num_local = self._get_num_local_layers()
         if self.current_layer >= num_local:
             return
-        assert self.layer_load_finished_events is not None
+        assert self.layer_load_finished_events is not None or getattr(self, "_load_done_event", None) is not None
         assert self.kv_recv_thread is not None
-        load_gate = reset_attention_load_gate()
+        completion = (
+            self._layer_load_completions.get(self.current_layer)
+            if getattr(self, "_load_done_event", None) is not None
+            else None
+        )
+        # A prefetched layer already owns its gate. Bind that same gate to the
+        # attention hooks so their record cannot create a second signal.
+        load_gate = reset_attention_load_gate(completion.load_gate) if completion else reset_attention_load_gate()
         try:
             self.kv_recv_thread.raise_if_failed()
             should_wait = (
@@ -1800,15 +1888,21 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     boundary.synchronize()
             self._submit_ready_layer_loads(compute_boundary)
             if should_wait:
-                while not self.layer_load_finished_events[self.current_layer].wait(timeout=10):
-                    self.kv_recv_thread.raise_if_failed()
-                    logger.info("Layerwise %d load not done, keep waiting", self.current_layer)
+                if getattr(self, "_load_done_event", None) is not None:
+                    self._layer_load_completions[self.current_layer].wait()
+                else:
+                    assert self.layer_load_finished_events is not None
+                    while not self.layer_load_finished_events[self.current_layer].wait(timeout=10):
+                        self.kv_recv_thread.raise_if_failed()
+                        logger.info("Layerwise %d load not done, keep waiting", self.current_layer)
                 self.kv_recv_thread.raise_if_failed()
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
             if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):
                 self._check_hybrid_load_errors()
         except Exception:
+            if getattr(self, "layerwise_offload", False) and getattr(self, "_load_done_event", None) is not None:
+                abort_npu_load_protocol(f"buffer-reuse load hook at layer {self.current_layer}")
             if hasattr(self, "_layer_load_aborted"):
                 self._layer_load_aborted.set()
             if getattr(self, "block_key_hybrid", False):
@@ -1819,17 +1913,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if getattr(self, "use_block_key_layerwise", False):
                 self._data_plane.finish_sessions()
             raise
-        if (
-            self._enable_early_tail_save
-            and self.can_put
-            and self.current_layer == num_local - 1
-            and self.current_layer not in self._recurrent_layers
-            and self.layer_save_tasks[self.current_layer]
-        ):
-            layer_id = self.current_layer
-            load_gate.on_attention_enter = lambda: self._submit_tail_save_at_attention(layer_id)
         # KVPP can observe completion after attention; reset at the next bind.
-        if not self.use_kvpp:
+        if not self.use_kvpp and self.layer_load_finished_events is not None:
             self.layer_load_finished_events[self.current_layer].clear()
         if (
             getattr(self, "block_key_hybrid", False) or (self.use_kvpp and self.use_block_key_layerwise)
@@ -1850,7 +1935,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         layer_id = self.current_layer
         if layer_id >= num_local:
             return
-        self._submit_layer_save(layer_id)
+        try:
+            self._submit_layer_save(layer_id)
+        except Exception:
+            if getattr(self, "layerwise_offload", False) and getattr(self, "_load_done_event", None) is not None:
+                abort_npu_load_protocol(f"buffer-reuse save hook at layer {layer_id}")
+            raise
         if self.block_key_hybrid:
             # Apply the send backlog policy after this layer's put is enqueued.
             self._finish_attention_window()

@@ -922,20 +922,20 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
 
 
 class TestLayerwiseAttentionSave(unittest.TestCase):
-    def test_memcache_early_save_uses_pp_local_tail_and_submits_once(self):
+    def test_memcache_saves_only_at_pp_local_layer_end(self):
         full_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
         gdn_spec = LegacyMambaSpec(
             block_size=16, shapes=((8,), (8,)), dtypes=(torch.float32, torch.float32), mamba_cache_mode="align"
         )
-        cases = {
-            # layer ID, tail spec, has save tasks, enters window, early save
-            "non_tail": (0, full_spec, True, True, False),
-            "tail_window": (1, full_spec, True, True, True),
-            "tail_without_window": (1, full_spec, True, False, False),
-            "tail_gdn": (1, gdn_spec, True, True, False),
-            "tail_no_tasks": (1, full_spec, False, True, False),
+        cases: dict[str, tuple[int, FullAttentionSpec | LegacyMambaSpec, bool, bool]] = {
+            # layer ID, tail spec, has save tasks, enters window
+            "non_tail": (0, full_spec, True, True),
+            "tail_window": (1, full_spec, True, True),
+            "tail_without_window": (1, full_spec, True, False),
+            "tail_gdn": (1, gdn_spec, True, True),
+            "tail_no_tasks": (1, full_spec, False, True),
         }
-        for name, (layer_id, tail_spec, has_tasks, enters_window, early) in cases.items():
+        for name, (layer_id, tail_spec, has_tasks, enters_window) in cases.items():
             with self.subTest(name=name):
                 plan = SimpleNamespace(
                     kv_cache_groups=[
@@ -984,7 +984,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                     worker.kv_send_thread.add_request.assert_not_called()
                     if enters_window:
                         with attention_transfer_window():
-                            self.assertEqual(worker.kv_send_thread.add_request.call_count, int(early))
+                            worker.kv_send_thread.add_request.assert_not_called()
                     worker.save_kv_layer(AscendConnectorMetadata(set()))
 
                 save_event.record.assert_called_once()
@@ -1693,7 +1693,6 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker = cls.__new__(cls)
         worker.pp_size = 1
         worker.use_block_key_layerwise = False
-        worker._enable_early_tail_save = False
         worker.use_kvpp = False
         worker.current_layer = 0
         worker.num_layers = 1

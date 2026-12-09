@@ -979,6 +979,10 @@ Expected output: MetaService starts successfully with no errors.
 
     `use_layerwise` can be set to `true` to enable per-layer KV access, supported by both the Mooncake and Memcache backends. Decode nodes can use it with `save_decode_cache` to save generated KV. Set `enable_lookup: true` separately if Decode should load from the pool.
 
+    With Memcache, `use_layerwise=true` and `--enforce-eager`, ordinary single-group attention waits for loaded KV on the NPU stream, allowing the host to continue dispatching layers while GET runs. Both independent KV buffers and cross-layer HBM buffer reuse support this path. Recurrent state, shared KV sources, KVPP, companion draft caches, and graph execution retain their existing load synchronization. With independent buffers, failed loads still report invalid blocks for recomputation; unexpected GET exceptions are reported before this step's transfer results are returned. With reused buffers, the receive thread still waits for the old layer's save and computation before restoring KV into its buffer. Any PUT/GET failure detected while restoring reused buffers terminates the worker before releasing the affected layer's computation; an interrupted forward with pending reuse loads also terminates the worker. Failures in the NPU load event protocol terminate the worker to avoid leaving inference or shutdown waiting indefinitely.
+
+    Saves are submitted through `save_kv_layer()` at the layer-end boundary for both independent and reused KV buffers. The sender waits for the layer's NPU event before reading KV. With reused buffers, the receiver also waits for the old layer's save to finish before restoring the next layer into the same buffer. Pending saves finish before the next step reuses their HBM pages.
+
     To start proxy_server and run inference, refer to the corresponding sub-steps in "PD Disaggregation Scenario" of [Scenario 1: Mooncake Backend](#scenario-1-mooncake-backend).
 
     Expected output: Same as Mooncake scenario, returns OpenAI Completions API JSON response.
