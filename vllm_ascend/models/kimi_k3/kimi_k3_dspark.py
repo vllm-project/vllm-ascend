@@ -288,50 +288,41 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
             and context_states.dim() == 2
             and context_slot_mapping is not None
         ):
-            num_layers = len(self.layers)
-            shared_slots: torch.Tensor | None = None
-            if isinstance(context_slot_mapping, torch.Tensor):
-                shared_slots = context_slot_mapping
-            elif isinstance(context_slot_mapping, (list, tuple)) and len(context_slot_mapping) == num_layers:
-                first = context_slot_mapping[0]
-                if first is not None and all(
-                    slots is first
-                    or (
-                        slots is not None
-                        and slots.data_ptr() == first.data_ptr()
-                        and slots.shape == first.shape
-                        and slots.stride() == first.stride()
-                        and slots.dtype == first.dtype
-                    )
-                    for slots in context_slot_mapping[1:]
-                ):
-                    shared_slots = first
-            if shared_slots is not None and shared_slots.dim() == 1 and shared_slots.numel() == context_states.shape[0]:
-                raw_caches = [layer.self_attn.kv_cache for layer in self.layers]
-                if all(
+            writes = []
+            for idx, layer in enumerate(self.layers):
+                slots = (
+                    context_slot_mapping[idx]
+                    if isinstance(context_slot_mapping, (list, tuple))
+                    else context_slot_mapping
+                )
+                if slots is None:
+                    continue
+                cache = layer.self_attn.kv_cache
+                impl = layer.self_attn.impl
+                if not (
                     isinstance(cache, torch.Tensor)
                     and cache.dtype == torch.float8_e4m3fn
                     and cache.shape[1:] in ((128, 1, 576), (1, 18, 128, 32))
-                    and layer.self_attn.impl.use_quant_flashmla
-                    and layer.self_attn.impl.use_mla_rope
-                    and not layer.self_attn.impl.use_pcp
-                    and layer.self_attn.impl._flashmla_writer_buffers is not None
-                    and layer.self_attn.impl._flashmla_writer_buffers[2].numel() >= context_states.shape[0]
-                    and layer.self_attn.impl._quant_flashmla_writer_scales is not None
-                    for cache, layer in zip(raw_caches, self.layers)
+                    and slots.ndim == 1
+                    and slots.numel() == context_states.shape[0]
+                    and impl.use_mla_rope
+                    and not impl.use_pcp
+                    and impl._flashmla_writer_buffers is not None
+                    and impl._flashmla_writer_buffers[2].numel() >= context_states.shape[0]
+                    and impl._quant_flashmla_writer_scales is not None
                 ):
-                    packed_kv = torch.matmul(context_states, self._ctx_kv_w_kn_nz)
-                    for layer, cache, kv in zip(self.layers, raw_caches, packed_kv.split(576, dim=-1)):
-                        cache_views = split_flashmla_cache(cache, 512, quantized=True)
-                        layer.self_attn.impl.exec_kv_prefill(
-                            kv.contiguous(),
-                            cos,
-                            sin,
-                            cache_views,
-                            shared_slots,
-                            return_bf16_kv=False,
-                        )
+                    break
+                writes.append((idx, impl, cache, slots))
+            else:
+                if not writes:
                     return
+                kv_by_layer = torch.matmul(context_states, self._ctx_kv_w_kn_nz).split(576, dim=-1)
+                for idx, impl, cache, slots in writes:
+                    cache_views = split_flashmla_cache(cache, 512, quantized=True)
+                    impl.exec_kv_prefill(
+                        kv_by_layer[idx].contiguous(), cos, sin, cache_views, slots, return_bf16_kv=False
+                    )
+                return
 
         store_mla_draft_context_kv(self.layers, context_states, cos, sin, context_slot_mapping)
 
