@@ -70,21 +70,33 @@ Ordinary component registration does not require adding the operator to a centra
 
 ## Example: Q-RMS
 
-The existing [Q-RMS implementation](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/rms_norm.py) shows the complete wrapper and runtime call:
-
-1. `TritonQRmsKernel.CompileKey` contains `dim`, `block_m` and `dtype`.
-2. `get_warmup_keys` enumerates reachable power-of-two `block_m` values up to the UB-derived bound.
-3. `warmup_inputs` supplies tensor metadata and all launcher arguments, including `num_vectorcore`.
-4. `triton_q_rms` calculates the runtime tile, allocates the output and calls `_TRITON_Q_RMS_KERNEL`.
-
-[AscendDSAMetadataBuilder](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/dsa_v1.py) receives `vllm_config` (a `VllmConfig` instance) as an argument to `__init__`. The runner constructs the builder while its warmup registry is active. The following excerpt is from that constructor.
+The pseudocode below follows the same [Q-RMS wrapper](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/rms_norm.py) from registration to inference. Indented comments show calls made inside the preceding call.
 
 ```python
-from vllm_ascend.ops.triton.rms_norm import _TRITON_Q_RMS_KERNEL
+_TRITON_Q_RMS_KERNEL = TritonQRmsKernel()  # Shared by the builder and triton_q_rms.
 
-# Register the Q-RMS variants for the worker to compile during warmup.
-_TRITON_Q_RMS_KERNEL.register_warmup(vllm_config)
+# 1. The runner constructs the attention metadata builder during KV cache setup.
+with runner.jit_warmup_registry.activate():
+    AscendDSAMetadataBuilder(..., vllm_config=vllm_config, ...)
+    # Inside __init__, vllm_config is the builder's VllmConfig argument:
+    #   _TRITON_Q_RMS_KERNEL.register_warmup(vllm_config)
+
+# 2. During startup, the worker requests compilation when JIT warmup is enabled.
+kernel_warmup(worker)
+#   registry.warmup()
+#     wrapper.get_warmup_keys(vllm_config) -> CompileKey(dim, block_m, dtype) variants
+#     For each distinct key:
+#       wrapper.compile(key)
+#         wrapper.warmup_inputs(key) -> tensor metadata and launch arguments
+#         wrapper(...) -> Triton kernel.warmup(...)  # Compile only.
+
+# 3. During inference, the operator calls the same wrapper with real tensors.
+output = triton_q_rms(q, variance_epsilon)
+#   _TRITON_Q_RMS_KERNEL(..., BLOCK_M=runtime_tile, num_vectorcore=...)
+#     Launch the Triton kernel, reusing a cached variant when it matches.
 ```
+
+Here `wrapper` denotes the registered `_TRITON_Q_RMS_KERNEL` instance. See the [builder constructor](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/dsa_v1.py) for registration and the [worker warmup helper](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/model_executor/warmup/kernel_warmup.py) for the call to `registry.warmup()`.
 
 ## Validation
 
