@@ -5,7 +5,6 @@
 from collections.abc import Callable
 from typing import NamedTuple
 
-import numpy as np
 import torch
 import torch_npu
 from vllm.config import CUDAGraphMode
@@ -26,6 +25,7 @@ from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     build_swa_rows,
     map_long_rows,
 )
+from vllm_ascend.models.deepseek_v41.flashmla_kv.prefill import build_plan, pack_indices
 from vllm_ascend.models.deepseek_v41.input_projections import (
     MX_GROUP_SIZE,
     load_deepgemm,
@@ -185,50 +185,6 @@ def _prefill_groups(geometry, budget):
     if rows:
         groups.append((geometry[start:], rows))
     return groups
-
-
-def _logical_indices(indices, lengths):
-    rows = indices.shape[0]
-    indices = indices.reshape(rows, -1).to(torch.int32)
-    if lengths is not None:
-        cols = torch.arange(indices.shape[-1], device=indices.device, dtype=torch.int32)
-        indices = indices.masked_fill(cols >= lengths.reshape(-1, 1), -1)
-    return indices
-
-
-def _gather_ranges(cache, pages, ranges, output, workspace):
-    from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import gather
-
-    if not ranges:
-        return
-    page_rows = cache.shape[1]
-    key = (pages.data_ptr(), pages.shape, pages.stride(), page_rows, tuple(ranges))
-    if key not in workspace:
-        # Each page segment writes directly to its request's rows in the batch buffer.
-        page_ranges = [(first // page_rows, triton.cdiv(end, page_rows)) for _, first, end, _ in ranges]
-        descriptors = np.empty((sum(stop - start for start, stop in page_ranges), 4), dtype=np.int32)
-        cursor = 0
-        for (req, first, end, base), (start, stop) in zip(ranges, page_ranges):
-            block_ids = np.arange(start, stop, dtype=np.int32)
-            offsets = block_ids * page_rows
-            chunk = descriptors[cursor : cursor + len(block_ids)]
-            chunk[:, 0] = req * pages.shape[1] + block_ids
-            chunk[:, 1] = np.maximum(0, first - offsets)
-            chunk[:, 2] = np.minimum(page_rows, end - offsets)
-            chunk[:, 3] = base + np.maximum(first, offsets) - first
-            cursor += len(block_ids)
-        segments = torch.from_numpy(descriptors).to(pages.device, non_blocking=True)
-        physical = pages.reshape(-1).index_select(0, segments[:, 0].contiguous())
-        segments[:, 0].copy_(physical)
-        workspace.clear()
-        workspace[key] = (pages, segments)
-    else:
-        segments = workspace[key][1]
-    gather(cache, segments, output)
-
-
-def _rebase(indices, first, end, output_offset):
-    return torch.where((indices >= first) & (indices < end), indices - first + output_offset, -1)
 
 
 class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
@@ -601,19 +557,24 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         )
 
     def _prefill(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output):
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import gather
+
         swa = metadata.swa
-        positions = positions.to(torch.int32).contiguous()
         requests = swa.num_actual_reqs or swa.num_reqs
         boundaries = swa.query_start_loc_cpu[: requests + 1].tolist()
         seq_lens = swa.seq_lens_cpu[:requests].tolist()
-        swa_indices = _logical_indices(*_resolve_window_indices(q, metadata, attn.window_size))
-        long_indices = None if long_cache is None else _logical_indices(selected, lengths)
+        swa_indices, swa_lengths = _resolve_window_indices(q, metadata, attn.window_size)
+        swa_indices = swa_indices.reshape(swa_indices.shape[0], -1)
+        swa_lengths = swa_lengths.reshape(-1) if swa_lengths is not None else None
+        long_indices = None if long_cache is None else selected.reshape(selected.shape[0], -1)
+        long_lengths = lengths.reshape(-1) if long_cache is not None and lengths is not None else None
         long_table = metadata.attention.block_table if long_cache is not None else None
+        ratio = metadata.attention.compress_ratio if long_table is not None else 0
         geometry = []
         for req, end in enumerate(seq_lens):
             start, stop = boundaries[req : req + 2]
             first = max(0, end - (stop - start) - attn.window_size + 1)
-            long_rows = end // metadata.attention.compress_ratio if long_table is not None else 0
+            long_rows = end // ratio if ratio else 0
             if start < stop:
                 geometry.append((req, start, stop, first, end, long_rows))
 
@@ -629,11 +590,31 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
         shared = attn.shared_state
         manager = current_workspace_manager()
+        stream = torch.npu.current_stream(q.device).npu_stream
+        position_key = (stream, positions.data_ptr(), positions.shape, positions.stride(), positions.dtype)
+        position_pair = shared.flashmla_prefill_positions.get(position_key)
+        if position_pair is None:
+            position_pair = (positions, positions.to(dtype=torch.int32, memory_format=torch.contiguous_format))
+            shared.flashmla_prefill_positions[position_key] = position_pair
+        positions = position_pair[1]
+        swa_page_rows = swa_cache.shape[1]
+        long_page_rows = long_cache.shape[1] if long_cache is not None else 1
+        plan_inputs = (swa.query_start_loc, swa.seq_lens, swa.block_table)
+        if long_table is not None:
+            plan_inputs = (*plan_inputs, long_table)
+        plan_key = (
+            stream,
+            attn.window_size,
+            ratio,
+            swa_page_rows,
+            long_page_rows,
+            tuple((tensor.data_ptr(), tensor.shape, tensor.stride()) for tensor in plan_inputs),
+        )
         source = None
         if long_table is not None:
             source = (
                 shared.flashmla_prefill_epoch,
-                torch.npu.current_stream(q.device).npu_stream,
+                stream,
                 q.dtype,
                 q.shape[-1],
                 tuple((t.data_ptr(), t.shape, t.stride()) for t in (long_cache, long_table)),
@@ -653,6 +634,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
         for group_index, (group, total_rows) in indexed_groups:
             start, stop = group[0][1], group[-1][2]
+            group_geometry = tuple(group)
             index_spec = ((stop - start, padded_width), torch.int32)
             kv_shape = (total_rows, q.shape[-1])
             reuse_long = False
@@ -661,28 +643,38 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             else:
                 # The manager tracks whether scratch at the head has overwritten the retained KV tail.
                 (indices,) = manager.get_simultaneous(index_spec)
-                group_geometry = tuple(group)
                 gathered, intact = manager.get_retained((source, group_geometry), kv_shape, q.dtype)
                 reuse_long = intact and not self.role.is_kv_source
 
-            indices[:, width:].fill_(-1)
-            base = 0
-            swa_ranges, long_ranges = [], []
-            for req, row_start, row_end, first, end, long_rows in group:
-                long_base = base + end - first
-                swa_ranges.append((req, first, end, base))
-                target = indices[row_start - start : row_end - start]
-                target[:, :swa_width].copy_(_rebase(swa_indices[row_start:row_end], first, end, base))
-                if long_indices is not None:
-                    if long_rows and not reuse_long:
-                        long_ranges.append((req, 0, long_rows, long_base))
-                    target[:, swa_width:width].copy_(_rebase(long_indices[row_start:row_end], 0, long_rows, long_base))
-                base = long_base + long_rows
-
-            swa_segments, long_segments = shared.flashmla_prefill_segments
-            _gather_ranges(swa_cache, swa.block_table, swa_ranges, gathered, swa_segments)
-            if long_ranges:
-                _gather_ranges(long_cache, long_table, long_ranges, gathered, long_segments)
+            key = (plan_key, group_geometry)
+            plan = shared.flashmla_prefill_plans.get(key)
+            if plan is None:
+                plan = build_plan(
+                    swa.query_start_loc,
+                    swa.seq_lens,
+                    swa.block_table,
+                    long_table,
+                    group,
+                    attn.window_size,
+                    ratio,
+                    swa_page_rows,
+                    long_page_rows,
+                )
+                shared.flashmla_prefill_plans[key] = plan
+            pack_indices(
+                swa_indices[start:stop],
+                swa_lengths[start:stop] if swa_lengths is not None else None,
+                long_indices[start:stop] if long_indices is not None else None,
+                long_lengths[start:stop] if long_lengths is not None else None,
+                swa.query_start_loc,
+                plan,
+                group[0][0],
+                start,
+                indices,
+            )
+            gather(swa_cache, plan.swa_segments, gathered)
+            if plan.long_segments is not None and not reuse_long:
+                gather(long_cache, plan.long_segments, gathered)
             values, scale = self._call_fused(
                 self.flashmla.prefill,
                 attn,

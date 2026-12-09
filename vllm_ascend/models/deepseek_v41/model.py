@@ -151,6 +151,7 @@ from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
+    from .flashmla_kv.prefill import PrefillPlan
 
 
 def _retain_local_engram_tables(model):
@@ -610,7 +611,8 @@ class DeepseekV41SharedAttentionState:
         self.topk_lengths = topk_lengths
         self.flashmla_prefill_epoch = object()
         self.flashmla_prefill_last_group: tuple | None = None
-        self.flashmla_prefill_segments: tuple[dict[tuple, tuple[torch.Tensor, torch.Tensor]], ...] = ({}, {})
+        self.flashmla_prefill_plans: dict[tuple, PrefillPlan] = {}
+        self.flashmla_prefill_positions: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
         self.flashmla_decode_long_slots: dict[tuple, torch.Tensor] = {}
 
     def begin_flashmla_forward(self) -> None:
@@ -619,8 +621,8 @@ class DeepseekV41SharedAttentionState:
 
     def reset(self):
         self.flashmla_prefill_last_group = None
-        for segments in self.flashmla_prefill_segments:
-            segments.clear()
+        self.flashmla_prefill_plans.clear()
+        self.flashmla_prefill_positions.clear()
         self.flashmla_decode_long_slots.clear()
         # Source layers overwrite the active rows before any consumer reads
         # them. Keeping the storage intact avoids replay depending on Python
