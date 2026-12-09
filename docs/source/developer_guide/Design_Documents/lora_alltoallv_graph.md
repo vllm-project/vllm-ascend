@@ -19,6 +19,8 @@ The kernel server type and host MC2 resource engine must agree. A5 tiling also
 supplies the payload datatype when preparing CCU resources. Adding the A5
 hardware capability alone is insufficient: the `ascend950` operator registration
 and the A5 custom-OPP build list must include `DeviceAllToAllV` as well.
+The host tiling value is the `HcclCommConfig::hcclOpExpansionMode` encoding
+(`6`, CCU scheduling), distinct from the kernel's `HCCL_SERVER_TYPE_CCU` value.
 
 ## Counts and capacity
 
@@ -77,3 +79,10 @@ performance and peak memory still require measurement. A3/BF16 evidence does
 not establish A5 or quantized FULL acceptance. A5 validation must use the CCU
 operator and real two-device capture/replay; compiling the A3 AICPU kernel for
 an A5 target does not establish that its communication resources can run.
+
+The A5 follow-up passed 66 focused CPU tests and built the custom OPP and Torch
+binding on CANN 9.3.0.P253. Its two-device native call reached CCU allocation but
+failed before capture: `CcuJettyMgr::GetAvailableBatch` reported unavailable CCU
+channels, and `HcclAllocComResourceByTilingV2` returned 4. A5 graph replay and
+model FULL decode acceptance remain incomplete; package build success is not
+a runtime pass.
