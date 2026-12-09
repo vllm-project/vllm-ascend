@@ -427,13 +427,14 @@ def run_pool_hit_sequence(
     # the DRAM tier past its eviction watermark, spilling the oldest pages -
     # the shared prefix - down to the storage tier. The pressure prompts are
     # disjoint content, so they add no external hits to the R1->R2 delta.
-    for index, pressure_ids in enumerate(pressure_prompts or []):
+    prompts: list[list[int]] = pressure_prompts or []
+    for index, pressure_ids in enumerate(prompts):
         _generate(pressure_ids)
         print(
-            f"[kv_pool_pressure] {tag} {index + 1}/{len(pressure_prompts)} tokens={len(pressure_ids)}",
+            f"[kv_pool_pressure] {tag} {index + 1}/{len(prompts)} tokens={len(pressure_ids)}",
             flush=True,
         )
-    if pressure_prompts and pressure_settle_seconds > 0:
+    if prompts and pressure_settle_seconds > 0:
         time.sleep(pressure_settle_seconds)
 
     # R2: first hit
