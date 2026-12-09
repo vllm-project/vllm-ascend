@@ -86,6 +86,8 @@ def split_qkv_rmsnorm_rope_vnorm_kernel(
     batch_size_per_vec = tl.cdiv(batch_size, num_vectorcore)
     iter_num_per_vec = tl.cdiv(batch_size_per_vec, batch_size_per_iter_per_vec)
     input_batch_offset = row_pid * batch_size_per_vec
+    if input_batch_offset >= batch_size:
+        return
     mblk_idx = tl.arange(0, batch_size_per_iter_per_vec) + input_batch_offset
     nblk_idx = tl.arange(0, total_hidden_size)
     nmask = nblk_idx < total_hidden_size
@@ -103,7 +105,9 @@ def split_qkv_rmsnorm_rope_vnorm_kernel(
     for iter in tl.range(iter_num_per_vec):
         pos_offset = iter * batch_size_per_iter_per_vec
         x = tl.load(
-            positions_gm_ptr + pos_indices + pos_offset, mask=(pos_indices + pos_offset) < input_batch_offset_end
+            positions_gm_ptr + pos_indices + pos_offset,
+            mask=(pos_indices + pos_offset) < input_batch_offset_end,
+            other=0,
         )
         mmask = (mblk_idx + pos_offset) < input_batch_offset_end
         mask = (mmask[:, None]) & (nmask[None, :])
