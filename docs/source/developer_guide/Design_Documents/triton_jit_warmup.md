@@ -77,11 +77,12 @@ The existing [Q-RMS implementation](https://github.com/vllm-project/vllm-ascend/
 3. `warmup_inputs` supplies tensor metadata and all launcher arguments, including `num_vectorcore`.
 4. `triton_q_rms` calculates the runtime tile, allocates the output and calls `_TRITON_Q_RMS_KERNEL`.
 
-[AscendDSAMetadataBuilder](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/dsa_v1.py) registers that instance during construction:
+[AscendDSAMetadataBuilder](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/dsa_v1.py) receives `vllm_config` (a `VllmConfig` instance) as an argument to `__init__`. The runner constructs the builder while its warmup registry is active. The following excerpt is from that constructor.
 
 ```python
 from vllm_ascend.ops.triton.rms_norm import _TRITON_Q_RMS_KERNEL
 
+# Register the Q-RMS variants for the worker to compile during warmup.
 _TRITON_Q_RMS_KERNEL.register_warmup(vllm_config)
 ```
 
