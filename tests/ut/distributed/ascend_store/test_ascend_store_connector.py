@@ -195,6 +195,15 @@ class TestLookupKeyServer(unittest.TestCase):
                 socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = response
                 self.assertEqual(client.lookup(48, [b"hash"], [0, 1]), result)
+                # Feed the actual client-generated multipart frame back through the server.
+                self.assertEqual(client.lookup(48, [b"hash"], [0, 1], draft_suffixes=[17]), result)
+                frames = socket.send_multipart.call_args.args[0]
+                socket.recv_multipart.side_effect = [frames, ZMQError("receive failed")]
+                thread.call_args.kwargs["target"]()
+                worker.lookup_scheduler.assert_called_with(
+                    48, [b"hash".hex()], [0, 1], use_layerwise=False, hbm_hit_tokens=0, draft_suffixes=[17]
+                )
+                socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = [b"\x00"]
                 with self.assertRaises(ValidationError):
                     client.lookup(48, [b"hash"])

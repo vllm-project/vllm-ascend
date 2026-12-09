@@ -992,7 +992,49 @@ class TestKVPoolScheduler(unittest.TestCase):
 
 
 class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
-    def _build_connector_meta(self, scheduler, output):
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_shared_pool_prefix_survives_save_only_chunk(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+        scheduler.shared_pool_enabled = True
+        tracker = RequestTracker("r1", 48, allocated_block_ids=[[1, 2, 3, 4]])
+        tokens = list(range(64))
+        request = SimpleNamespace(block_hashes=[b"hash"] * 4, all_token_ids=tokens)
+        first = scheduler._build_req_meta(tracker, request, LoadSpec(0, 32, True), tokens, False)
+        self.assertFalse(first.can_save)
+        self.assertEqual(first.shared_pool_prefix_end, 32)
+
+        tracker.token_len = 64
+        second = scheduler._build_req_meta(tracker, request, None, tokens, False)
+        self.assertTrue(second.can_save)
+        self.assertIsNone(second.load_spec)
+        self.assertEqual(second.shared_pool_prefix_end, 32)
+
+    @patch(
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.get_shared_groups",
+        return_value={"prefix_groups": [0], "target_groups": [0], "stateful": False},
+    )
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_shared_pool_publishes_chunk_without_a_new_allocation(self, mock_client_cls, mock_groups):
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                extra = {"store_tp_size": 4, "cache_prefix": "weights-v1"} if shared else {}
+                config = self._make_config(extra_config=extra)
+                scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+                self._set_running_chunk(scheduler)
+                # The entire prompt was allocated already; the second chunk
+                # completes another block without allocating a new one.
+                scheduler._request_trackers["r1"].allocated_block_ids_by_group = [[1, 2, 3, 4]]
+                meta = self._build_connector_meta(scheduler, self._make_running_chunk_output(None))
+                if not shared:
+                    self.assertEqual(meta.requests, [])
+                    continue
+                self.assertEqual(len(meta.requests), 1)
+                self.assertEqual(meta.requests[0].save_start_token, 16)
+                self.assertEqual(meta.requests[0].save_end_token, 32)
+                self.assertFalse(meta.requests[0].is_last_chunk)
+
+    def _build_connector_meta(self, scheduler, output, **kwargs):
         # Core offers current tables lazily after allocation, including updates
         # made while processing cached/new requests in this scheduler step.
         output.kv_connector_block_state = KVConnectorBlockState(
@@ -1000,7 +1042,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             resolve_block_ids=lambda req_id: tuple(scheduler._request_trackers[req_id].allocated_block_ids_by_group),
             boundary_state_offloads={},
         )
-        return scheduler.build_connector_meta(output)
+        return scheduler.build_connector_meta(output, **kwargs)
 
     def _make_config(self, kv_role="kv_producer", block_size=16, extra_config=None, num_layers=2):
         config = MagicMock()
@@ -1209,6 +1251,47 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertTrue(req_meta.can_save)
         self.assertEqual((req_meta.save_start_token, req_meta.save_end_token), (0, 48))
         self.assertEqual(req_meta.token_ids, list(range(48)))
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_pd_consumer_skips_published_prompt_and_saves_completed_tail(self, mock_client_cls):
+        config = self._make_config(kv_role="kv_consumer", extra_config={"save_decode_cache": True})
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+        request = MagicMock(
+            request_id="r1",
+            prompt_token_ids=list(range(35)),
+            block_hashes=[b"h0", b"h1"],
+            all_token_ids=list(range(36)),
+        )
+        scheduler._unfinished_requests["r1"] = (request, [[1, 2, 3]])
+        new = MagicMock(
+            req_id="r1",
+            prompt_token_ids=request.prompt_token_ids,
+            prefill_token_ids=None,
+            num_computed_tokens=34,
+            block_ids=[1, 2, 3],
+        )
+        output = self._make_running_chunk_output([])
+        output.scheduled_cached_reqs.req_ids = []
+        output.scheduled_new_reqs = [new]
+        output.num_scheduled_tokens = {"r1": 1}
+
+        meta = self._build_connector_meta(scheduler, output, writeback_starts={"r1": 34})
+        self.assertFalse(meta.requests)
+        self.assertEqual(scheduler._request_trackers["r1"].num_saved_tokens, 32)
+
+        output = self._make_running_chunk_output([], num_computed_tokens=35)
+        output.num_scheduled_tokens = {"r1": 1}
+        request.num_computed_tokens = 35
+        self.assertFalse(self._build_connector_meta(scheduler, output).requests)
+
+        request.num_computed_tokens = 47
+        request.all_token_ids = list(range(48))
+        request.block_hashes.append(b"h2")
+        output = self._make_running_chunk_output([], num_computed_tokens=47)
+        output.num_scheduled_tokens = {"r1": 1}
+        meta = self._build_connector_meta(scheduler, output)
+        self.assertEqual(len(meta.requests), 1)
+        self.assertEqual((meta.requests[0].save_start_token, meta.requests[0].save_end_token), (32, 48))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_layerwise_consumer_skips_pd_prefill_until_decode(self, mock_client_cls):
