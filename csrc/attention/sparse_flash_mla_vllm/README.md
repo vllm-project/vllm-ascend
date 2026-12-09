@@ -2,10 +2,6 @@
 
 直接调用 ACLNN 的代码需使用 `aclnn_sparse_flash_mla_vllm.h`、`aclnnSparseFlashMlaVllmGetWorkspaceSize` 和 `aclnnSparseFlashMlaVllm`，并重新编译自定义算子。
 
-开发者学习入口：[算子设计与开发指南](./docs/design.md)，包含 tiling、Metadata 分核、内存分配、计算流水、架构差异与验证建议。
-
-倍率扩展：[A2/A3 cmp_ratio=1/2 适配说明](./docs/ratio2_a2a3.md)。
-
 ## 产品支持情况
 
 | 产品                                                          | 是否支持 |
@@ -21,12 +17,12 @@
 
 - 算子功能：
 
-  `SparseFlashMlaVllm`算子旨在完成以下公式描述的Attention计算，支持SWA（Sliding Window Attention）、CSA（Compressed Sparse Attention）、HCA（Heavily Compressed Attention）三类Attention计算场景。调用时需要使用`SparseFlashMlaMetadata`生成的任务列表`metadata`。
+  `SparseFlashMlaVllm`算子旨在完成以下公式描述的Attention计算，支持SWA（Sliding Window Attention）、CSA（Compressed Sparse Attention）、HCA（Heavily Compressed Attention）三类Attention计算场景。调用时需要使用`SparseFlashMlaMetadataVllm`生成的任务列表`metadata`。
 
   典型调用流程如下：
 
   1. 准备`q`、`ori_kv`、`cmp_kv`、序列长度、`block table`、`sinks`等输入。
-  2. 调用`SparseFlashMlaMetadata`生成`metadata`。
+  2. 调用`SparseFlashMlaMetadataVllm`生成`metadata`。
   3. 调用`SparseFlashMlaVllm`，将上一步得到的`metadata`传入主算子。
 
 - 计算公式：
