@@ -543,8 +543,6 @@ class AscendPCPManager(PCPManager):
                 default=-1,
             )
             if owner == -1:
-            )
-            if owner is None:
                 # Whole requests may not fit this budget, even if each one
                 # fits individually. Dispatch will size the fallback layout;
                 # only physical capacities remain hard limits in that case.
