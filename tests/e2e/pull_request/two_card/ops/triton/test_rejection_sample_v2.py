@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import unconditional_to_co
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 VOCAB_SIZE = 4096
@@ -486,6 +487,24 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(counts, expected_counts)
     valid = torch.arange(4, device="npu")[None, :] < counts[:, None]
     torch.testing.assert_close(sampled[valid], expected[valid])
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Independent draft temperature was added after v0.34.0")
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@torch.inference_mode()
+def test_independent_draft_temperature(use_block_verification):
+    torch.manual_seed(23)
+    target = torch.randn(1024, device="npu")
+    draft = torch.randn_like(target)
+    inputs = _build_rejection_sample_inputs(target, draft, num_speculative_steps=3, temperature=1.0, num_trials=256)
+    options = dict(num_speculative_steps=3, use_block_verification=use_block_verification, use_entropy_verify=False)
+    expected, expected_counts = rejection_sample(**inputs, **options)
+    # Doubling both logits and draft temperature preserves the proposal distribution.
+    inputs["draft_logits_cache"] = inputs["draft_logits_cache"] * 2
+    sampled, counts = rejection_sample(**inputs, draft_temperature=inputs["temperature"] * 2, **options)
+    assert torch.equal(counts, expected_counts)
+    valid = torch.arange(4, device="npu").unsqueeze(0) < counts.unsqueeze(1)
+    assert torch.equal(sampled[valid], expected[valid])
 
 
 def _accepted_prefix(target_probs, draft_probs, draft_tokens, uniforms, *, thresholds=None):

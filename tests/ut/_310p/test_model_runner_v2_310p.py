@@ -752,11 +752,23 @@ def test_config_rejects_non_tp_parallelism(setting: str) -> None:
         NPUModelRunner310V2._validate_config(config)
 
 
-def test_config_accepts_mtp_and_rejects_non_mtp() -> None:
-    """310P MRv2 allows method=mtp only."""
-    NPUModelRunner310V2._validate_config(
-        _make_vllm_config(speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=1))
-    )
+@pytest.mark.parametrize("scale", [None, 0.0])
+def test_config_accepts_greedy_mtp(scale):
+    spec = SimpleNamespace(method="mtp")
+    if not model_runner_module.vllm_version_is("0.34.0"):
+        spec.draft_temperature_scale = scale
+    NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
+
+
+@pytest.mark.skipif(model_runner_module.vllm_version_is("0.34.0"), reason="release has no draft_temperature_scale")
+@pytest.mark.parametrize("scale", [0.5, 1.0])
+def test_runner_rejects_positive_mtp_draft_temperature_scale(scale):
+    spec = SimpleNamespace(method="mtp", draft_temperature_scale=scale, draft_sample_method="probabilistic")
+    with pytest.raises(NotImplementedError, match="positive draft_temperature_scale.*310P"):
+        NPUModelRunner310V2(_make_vllm_config(speculative_config=spec), torch.device("cpu"))
+
+
+def test_config_rejects_non_mtp() -> None:
     with pytest.raises(NotImplementedError, match="only supported via MTP"):
         NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=SimpleNamespace(method="eagle")))
 
@@ -796,6 +808,16 @@ def test_copy_kv_cache_blocks_flattens_mamba_lists() -> None:
     assert tensors_arg == [t0, t1]
     assert num_blocks == 4
     assert copies_arg is copies
+
+
+@pytest.mark.parametrize("scale, expected", [(None, 0.8), (0.0, 0.0), (0.5, 0.4), (0.001, 0.01)])
+def test_sampler_stages_draft_temperature(scale, expected):
+    sampler = Ascend310PSampler(max_num_reqs=2, device="cpu", vocab_size=4, draft_temperature_scale=scale)
+    _add_request(sampler, 0, 4, SamplingParams(temperature=0.0))
+    _add_request(sampler, 1, 4, SamplingParams(temperature=0.8))
+    sampler.apply_staged_writes()
+    assert sampler.sampling_states.temperature.gpu.tolist() == pytest.approx([0.0, 0.8])
+    assert sampler.sampling_states.draft_temperature.gpu.tolist() == pytest.approx([0.0, expected])
 
 
 def test_sampler_accepts_temperature_min_p_penalties_allowed_bias_logprobs() -> None:
