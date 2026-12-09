@@ -197,7 +197,7 @@ def resolve_current_node_index(config: ExternalDPConfig) -> int:
 
 
 class ExternalDPConfigLoader:
-    """Load, normalize, and validate external DP YAML files."""
+    """Load, normalize, and validate external DP configs."""
 
     @classmethod
     def from_yaml(
@@ -207,6 +207,18 @@ class ExternalDPConfigLoader:
         cluster_ips: list[str] | None = None,
     ) -> ExternalDPConfig:
         raw_config = cls._load_yaml(yaml_path)
+        return cls.from_mapping(raw_config, cluster_ips=cluster_ips)
+
+    @classmethod
+    def from_mapping(
+        cls,
+        raw_config: dict[str, Any],
+        *,
+        cluster_ips: list[str] | None = None,
+    ) -> ExternalDPConfig:
+        """Build the deployment config from an already parsed mapping."""
+        if not isinstance(raw_config, dict):
+            raise TypeError(f"config must be a mapping, got {type(raw_config).__name__}")
         cls._validate_root(raw_config)
 
         num_nodes = int(raw_config["num_nodes"])

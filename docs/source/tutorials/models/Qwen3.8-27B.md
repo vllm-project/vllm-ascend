@@ -48,6 +48,8 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image based on your machine type and start the docker container on your node. Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 > **Model weight path**: If you plan to use local weight later, mount the weight path into the container using the -v option.
@@ -195,6 +197,9 @@ Before starting the service:
         --mm-encoder-tp-mode data \
         --mm-processor-cache-type shm \
         --enable-prefix-caching \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
+        --reasoning-parser qwen3 \
         --gpu-memory-utilization 0.85 \
         --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
         --compilation-config '{"cudagraph_capture_sizes": [1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode": "FULL_DECODE_ONLY"}' \
@@ -215,6 +220,7 @@ Before starting the service:
     - `--kv-cache-dtype mxfp8` enables the C8 (MXFP8 KV cache) and is required by the `Qwen3.8-27B-w8a8c8-mxfp8` weights. It stores the KV cache of the full-attention layers as FP8 (E4M3) with E8M0 scales, and runs the full-attention layers on the dedicated QFA (quant flash attention) kernel. The W8A8C8 weights bring performance gains in long-sequence scenarios. With this option, `--block-size` must be a multiple of `512` (it defaults to `512` if unset).
     - For short-sequence scenarios (e.g., 16k input length), the W8A8 weights (e.g., `Qwen3.8-27B-w8a8-mxfp8`) are recommended instead. When serving a W8A8 weight, remove `--kv-cache-dtype mxfp8` from the startup command. Note that C8 quantization is only supported on 950PR&950DT Products.
     - `--enable-prefix-caching` enables prefix caching, which is the default behavior. To disable it, use `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--enable-prefix-caching --prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
+    - `--enable-auto-tool-choice` allows the model to select a tool, `--tool-call-parser qwen3_coder` parses tool calls, and `--reasoning-parser qwen3` separates reasoning from the final answer.
     - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
@@ -298,6 +304,7 @@ Before starting the service:
     export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
+    export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
@@ -351,6 +358,7 @@ Before starting the service:
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
+    - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
 
 === "Atlas 300I Duo"
 
@@ -894,6 +902,12 @@ Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 for cold requests that share a long prefix and have different suffixes.
 Check HBM usage, since retaining more checkpoints can increase cache use.
 
+**Hybrid block size and prefix-cache hit rate.** For hybrid models such as Qwen3.8-27B, the effective block size is derived at startup so that one attention page can index the recurrent-state (mamba) cache page: it is computed from the per-NPU ssm/conv state size and the per-token attention KV size, and the `--block-size` CLI value acts only as a lower bound. For Qwen3.8-27B the resolved value is `896` when the KV cache uses the default bf16 dtype; with `--kv-cache-dtype mxfp8` the C8 kernel block is `512` tokens, so the value is a multiple of `512` and is not `896`. The startup log line `Setting attention block size to <N> tokens to ensure that attention page size is >= mamba page size.` reports the value for the current configuration (for the default bf16 case, `<N>` is `896`). Check this log line instead of assuming the CLI value took effect.
+
+By default, prefix caching matches whole blocks only, so the resolved block size decides how much of a shared prefix is reused: a prefix aligned to the block boundary (a multiple of the resolved block size) achieves the maximum hit rate, while a prefix just inside a block boundary leaves a residual that must be recomputed on every request. When `--prefix-match-unit` is set, hits can also land inside a physical block, so aligning the shared prefix to that unit is enough and the residual can be reused. When the shared prefix is a system prompt under your control, size it to a multiple of the resolved block size (or of the configured prefix match unit).
+
+The derivation can change between releases (it depends on the mamba state size, the attention page layout, and the alignment rules of each version). When upgrading, compare the `Setting attention block size to ...` value across versions and re-baseline prefix-cache-sensitive benchmarks before drawing performance conclusions — a hit-structure change can mask or offset other optimizations.
+
 #### 9.2.1 General Tuning Reference
 
 Please refer to the [Public Performance Tuning Documentation](../../developer_guide/performance_and_debug/optimization_and_tuning.md) for tuning methods.
@@ -921,3 +935,7 @@ The following optimizations are enabled by default and require no additional con
 ## 10 FAQ
 
 For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

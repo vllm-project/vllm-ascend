@@ -39,6 +39,106 @@ from vllm.transformers_utils.config import AutoConfig
 
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 
+# Non-weight repository assets copied alongside generated safetensors so the
+# reference startup server loads the same config, tokenizer and processor files.
+CHECKPOINT_ASSET_PATTERNS: tuple[str, ...] = (
+    "config.json",
+    "*token*.json",
+    "*preprocessor*.json",
+    "vocab.json",
+    "merges.txt",
+    "*.jinja",
+    "generation_config.json",
+)
+
+
+def _resolve_checkpoint_asset_dir(model: str) -> Path:
+    """Return a local directory holding config.json and available model assets."""
+    model_dir = Path(model)
+    if (model_dir / "config.json").is_file():
+        return model_dir
+    patterns = list(CHECKPOINT_ASSET_PATTERNS)
+    if envs.VLLM_USE_MODELSCOPE:
+        from modelscope import snapshot_download as ms_snapshot_download  # type: ignore[import-untyped]
+
+        return Path(ms_snapshot_download(model, allow_file_pattern=patterns))
+    from huggingface_hub import snapshot_download
+
+    return Path(snapshot_download(model, allow_patterns=patterns))
+
+
+def _copy_checkpoint_assets(asset_dir: Path, target: Path) -> None:
+    """Copy config.json and available tokenizer/processor assets without reading weights."""
+    config_path = asset_dir / "config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"{config_path} is required to build the reference checkpoint")
+    copied: set[str] = set()
+    for pattern in CHECKPOINT_ASSET_PATTERNS:
+        for asset in sorted(asset_dir.glob(pattern)):
+            if asset.is_file() and asset.name not in copied:
+                shutil.copyfile(asset, target / asset.name)
+                copied.add(asset.name)
+
+
+def _write_sharded_safetensors(
+    target: Path,
+    tensors: Iterator[tuple[str, torch.Tensor]],
+    shard_limit: int,
+    *,
+    filename_prefix: str = "model",
+    required_bytes: int | None = None,
+) -> None:
+    """Stream tensors into size-bounded safetensors shards and write index.json."""
+    from safetensors.torch import save_file
+
+    if shard_limit <= 0:
+        raise ValueError("Checkpoint shard size must be positive")
+    if required_bytes is not None and shutil.disk_usage(target).free < required_bytes + shard_limit:
+        raise OSError("Insufficient space for the generated reference checkpoint and shard headroom")
+
+    state: dict[str, torch.Tensor] = {}
+    weight_map: dict[str, str] = {}
+    total_bytes = shard_bytes = shard_index = 0
+
+    def flush() -> None:
+        nonlocal shard_bytes, shard_index
+        if not state:
+            return
+        shard_index += 1
+        filename = f"{filename_prefix}-{shard_index:05d}.safetensors"
+        save_file(state, str(target / filename), metadata={"format": "pt"})
+        weight_map.update(dict.fromkeys(state, filename))
+        state.clear()
+        shard_bytes = 0
+
+    for name, tensor in tensors:
+        cpu_tensor = tensor.detach().to("cpu").contiguous()
+        size_bytes = cpu_tensor.numel() * cpu_tensor.element_size()
+        if state and shard_bytes + size_bytes > shard_limit:
+            flush()
+        state[name] = cpu_tensor
+        shard_bytes += size_bytes
+        total_bytes += size_bytes
+    flush()
+
+    (target / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": total_bytes}, "weight_map": weight_map}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _release_device_cache(device: torch.device, *, synchronize: bool = False) -> None:
+    """Return transient trainer allocations to the NPU caching allocator."""
+    if device.type != "npu":
+        return
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return
+    with npu.device(device):
+        if synchronize:
+            npu.synchronize()
+        npu.empty_cache()
+
 
 def resize_expert_shape(name: str, shape: tuple[int, ...], intermediate_size: int | None) -> tuple[int, ...]:
     """Force expert MLP tensors to the checkpoint's intermediate dimension.
@@ -171,6 +271,10 @@ class FixedRandomWeightSource(WeightSource):
             meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
 
         persistent_state_names = set(meta_model.state_dict())
+        self._buffer_values: dict[str, torch.Tensor] = {
+            self._apply_name_map(self._checkpoint_name(name, case), case): tensor
+            for name, tensor in self._fixed_buffer_values(meta_model).items()
+        }
 
         # Two distinct steps: ``_checkpoint_name`` applies the namespace prefix
         # to the raw meta-model name (once), then the checkpoint rename map runs
@@ -222,6 +326,10 @@ class FixedRandomWeightSource(WeightSource):
             else None
         )
 
+    def _fixed_buffer_values(self, meta_model: torch.nn.Module) -> dict[str, torch.Tensor]:
+        """Optional fixed CPU buffers, keyed by raw meta-model names."""
+        return {}
+
     @staticmethod
     def _checkpoint_name(name: str, case: WeightUpdateModelCase) -> str:
         """Apply the case's checkpoint namespace prefix exactly once."""
@@ -237,6 +345,11 @@ class FixedRandomWeightSource(WeightSource):
         return name
 
     def _make_tensor(self, name: str, shape: tuple[int, ...], dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        if name in self._buffer_values:
+            buffer = self._buffer_values[name]
+            if tuple(buffer.shape) != shape or buffer.dtype != dtype:
+                raise ValueError(f"Buffer metadata mismatch: {name}")
+            return buffer.to(device=self._device, dtype=dtype, copy=True)
         return _sampled_tensor(
             name,
             shape,
@@ -269,8 +382,8 @@ class FixedRandomWeightSource(WeightSource):
     def write_checkpoint(self, directory: str | Path) -> None:
         """Materialize this source's payload as a normally-loadable checkpoint.
 
-        Writes the repository's *own* ``config.json`` (byte for byte) next to one
-        safetensors file holding exactly what iteration yields: the same
+        Writes the repository's *own* ``config.json`` (byte for byte) next to a
+        safetensors payload holding exactly what iteration yields: the same
         checkpoint-facing names — including the language-model prefix, the
         DeepSeek-V4 rename map and the fused-expert expansion — the same
         corrected expert shapes, and the same integer tables. Nothing is
@@ -292,16 +405,25 @@ class FixedRandomWeightSource(WeightSource):
         """
         from safetensors.torch import save_file
 
-        if envs.VLLM_USE_MODELSCOPE:
-            from modelscope import model_file_download as download_config  # type: ignore[import-untyped]
-        else:
-            from huggingface_hub import hf_hub_download as download_config
-
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(download_config(self._case.model, "config.json"), target / "config.json")
-        state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self}
-        save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
+        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
+        shard_size = self._case.checkpoint_shard_size_bytes
+        if shard_size is None:
+            state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self}
+            save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
+        else:
+            required_bytes = sum(math.prod(meta.shape) * meta.dtype.itemsize for meta in self.metadata)
+            _write_sharded_safetensors(
+                target,
+                self.iter_full(),
+                shard_size,
+                filename_prefix="generated",
+                required_bytes=required_bytes,
+            )
+            # Release transient trainer tensors before the reference server measures
+            # free memory on the same chips. Parameters are regenerated for IPC.
+            _release_device_cache(self._device, synchronize=True)
         if self.draft_source is not None:
             draft_directory = target / "draft"
             self.draft_source.write_checkpoint(draft_directory)
@@ -311,6 +433,35 @@ class FixedRandomWeightSource(WeightSource):
                 config = json.loads(config_path.read_text())
                 config.update(overrides)
                 config_path.write_text(json.dumps(config))
+
+
+class Qwen38WeightSource(FixedRandomWeightSource):
+    """Fixed-seed Qwen3.8-Flash-Next source with initialized PLE hash buffers."""
+
+    def _fixed_buffer_values(self, meta_model: torch.nn.Module) -> dict[str, torch.Tensor]:
+        """Materialize only PLE hash constants; learned parameters stay on meta."""
+        # Each trainer process loads the optional PLE implementation when it builds
+        # this case's source. Reuse its hash initialization instead of duplicating it.
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+            Qwen4ExpTextNGramEmbedding,
+            _build_layer_multipliers,
+        )
+
+        values: dict[str, torch.Tensor] = {}
+        with torch.device("cpu"):
+            for module_name, module in meta_model.named_modules():
+                if not isinstance(module, Qwen4ExpTextNGramEmbedding):
+                    continue
+                buffers = {
+                    "layer_multipliers": _build_layer_multipliers(
+                        module.unigram_vocab_size, module.ngram_size, module.ple_layer_index, module.seed
+                    ),
+                    "ngram_heads_vocab_sizes": torch.tensor(module.head_vocab_sizes, dtype=torch.int64),
+                    "ngram_heads_offsets": torch.tensor(module.head_offsets, dtype=torch.int64),
+                }
+                for leaf, tensor in buffers.items():
+                    values[f"{module_name}.{leaf}"] = tensor
+        return values
 
 
 # ---------------------------------------------------------------------------
@@ -694,63 +845,18 @@ class DeepseekV41WeightSource(WeightSource):
         object holds, which matches neither the published file nor survives
         validation once the layer count is reduced.
         """
-        from safetensors.torch import save_file
-
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"):
-            source = _model_file(self._case.model, name)
-            if source is not None:
-                shutil.copyfile(source, target / name)
-            elif name == "config.json":
-                raise FileNotFoundError(f"{self._case.id}: {name} is required to build the reference")
-
-        weight_map: dict[str, str] = {}
-        total_size = 0
-        shard: dict[str, torch.Tensor] = {}
-        shard_bytes = 0
-        shard_index = 0
-
-        def flush() -> None:
-            nonlocal shard, shard_bytes, shard_index
-            if not shard:
-                return
-            shard_index += 1
-            filename = f"model-{shard_index:05d}.safetensors"
-            save_file(shard, str(target / filename), metadata={"format": "pt"})
-            for tensor_name in shard:
-                weight_map[tensor_name] = filename
-            shard = {}
-            shard_bytes = 0
-
+        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
         # A few GiB per shard, so the 49 GiB payload never has to sit in host
         # memory all at once.
-        for name, tensor in self:
-            tensor = tensor.detach().to("cpu").contiguous()
-            shard[name] = tensor
-            size = tensor.numel() * tensor.element_size()
-            shard_bytes += size
-            total_size += size
-            if shard_bytes >= _DSV41_SHARD_BYTES:
-                flush()
-        flush()
-
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {"metadata": {"total_size": total_size}, "weight_map": weight_map},
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-
+        _write_sharded_safetensors(target, iter(self), _DSV41_SHARD_BYTES, filename_prefix="model")
         # Every tensor above was materialised on the NPU and then copied to CPU.
         # The caching allocator keeps those blocks, and at 40 layers the retained
         # total is enough to starve the server that starts next on the same chip
         # ("Free memory on device ... is less than desired GPU memory
         # utilization"), so hand the memory back explicitly.
-        if self._device.type == "npu":
-            torch.npu.empty_cache()
+        _release_device_cache(self._device)
 
 
 def packed_buffer_size_for(source: WeightSource) -> int:

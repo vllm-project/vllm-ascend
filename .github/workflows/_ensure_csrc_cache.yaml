@@ -48,6 +48,13 @@ on:
         required: false
         default: ''
         description: 'Fixed base commit to rebase onto.'
+    outputs:
+      keys:
+        description: 'JSON map of cache target ID to the csrc cache key.'
+        value: ${{ jobs.prepare-cache-checks.outputs.keys }}
+      images:
+        description: 'JSON map of cache target ID to the container image to pull.'
+        value: ${{ jobs.prepare-cache-checks.outputs.images }}
     secrets:
       HW_OBS_AK:
         required: false
@@ -66,6 +73,9 @@ env:
   AWS_REGION: ap-southeast-1
   RUNS_ON_RUNNER_NAME: ""
 
+permissions:
+  contents: read
+
 jobs:
   prepare-cache-checks:
     name: Prepare csrc cache checks
@@ -77,6 +87,8 @@ jobs:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
+      keys: ${{ steps.targets.outputs.keys }}
+      images: ${{ steps.targets.outputs.images }}
       has_targets: ${{ steps.targets.outputs.has_targets }}
       csrc_hash: ${{ steps.hash.outputs.csrc_hash }}
       missing_targets: ${{ steps.misses.outputs.missing_targets }}
@@ -164,9 +176,11 @@ jobs:
         id: targets
         env:
           TARGET_IDS: ${{ inputs.target_ids }}
+          CSRC_HASH: ${{ steps.hash.outputs.csrc_hash }}
         run: |
           python3 .csrc-cache-workflow/.github/workflows/scripts/resolve_csrc_cache_targets.py \
-            --target-ids "$TARGET_IDS"
+            --target-ids "$TARGET_IDS" \
+            --csrc-hash "$CSRC_HASH"
 
       - name: Detect OBS writer credentials
         id: writer-credentials
@@ -192,7 +206,7 @@ jobs:
             vllm_ascend/*.so
             vllm_ascend/lib
             vllm_ascend/include
-          key: vllm-ascend-build-v2-ARM64-9.2.1-910b-ubuntu22.04-py3.12-${{ steps.hash.outputs.csrc_hash }}
+          key: ${{ fromJSON(steps.targets.outputs.keys)['a2-arm64-ubuntu'] }}
           lookup-only: 'true'
 
       - name: Look up csrc cache (a3-arm64-ubuntu)
@@ -205,7 +219,7 @@ jobs:
             vllm_ascend/*.so
             vllm_ascend/lib
             vllm_ascend/include
-          key: vllm-ascend-build-v2-ARM64-9.3.0_20261128161700-a3-ubuntu22.04-py3.12-${{ steps.hash.outputs.csrc_hash }}
+          key: ${{ fromJSON(steps.targets.outputs.keys)['a3-arm64-ubuntu'] }}
           lookup-only: 'true'
 
       - name: Look up csrc cache (310p-arm64-ubuntu)
@@ -218,7 +232,7 @@ jobs:
             vllm_ascend/*.so
             vllm_ascend/lib
             vllm_ascend/include
-          key: vllm-ascend-build-v2-ARM64-9.2.1-310p-ubuntu22.04-py3.12-${{ steps.hash.outputs.csrc_hash }}
+          key: ${{ fromJSON(steps.targets.outputs.keys)['310p-arm64-ubuntu'] }}
           lookup-only: 'true'
 
       - name: Look up csrc cache (a5-arm64-ubuntu)
@@ -231,7 +245,7 @@ jobs:
             vllm_ascend/*.so
             vllm_ascend/lib
             vllm_ascend/include
-          key: vllm-ascend-build-v2-ARM64-9.2.1-950-ubuntu22.04-py3.12-${{ steps.hash.outputs.csrc_hash }}
+          key: ${{ fromJSON(steps.targets.outputs.keys)['a5-arm64-ubuntu'] }}
           lookup-only: 'true'
 
       - name: Summarize csrc cache results

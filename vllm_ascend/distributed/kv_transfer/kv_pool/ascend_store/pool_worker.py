@@ -25,16 +25,29 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupRole,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_compat import (
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_group_cache_family,
+    get_sharded_mamba_group_ids,
+    infer_cache_transfer_granularity,
+    infer_cacheable_group_ids,
+    infer_group_block_sizes,
+    infer_group_cache_families,
+    infer_tp_mismatch_info,
+    uses_hybrid_kv_cache,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
     ExternalCachedBlockPool,
@@ -62,30 +75,27 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
-    ChunkedTokenDatabase,
-    KeyMetadata,
     ReqMeta,
     StoreLookupResult,
     TailKeyBoundary,
-    block_hash_to_bytes,
-    block_hash_to_str,
-    get_block_hashes,
-    get_group_cache_family,
-    get_sharded_mamba_group_ids,
-    infer_cache_transfer_granularity,
-    infer_cacheable_group_ids,
-    infer_group_block_sizes,
-    infer_group_cache_families,
-    infer_tp_mismatch_info,
-    uses_hybrid_kv_cache,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
+    KeyMetadata,
+    block_hash_to_bytes,
+    block_hash_to_str,
+    get_block_hashes,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
+    ChunkedTokenDatabase,
 )
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
+from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -227,8 +237,11 @@ class BaseKVPoolWorker(ABC):
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
         speculative_config = getattr(vllm_config, "speculative_config", None)
-        use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-        self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.use_eagle = False
+        if vllm_version_is("0.34.0"):
+            use_eagle_fn = getattr(speculative_config, "use_eagle", None)
+            self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         self.grouped_block_size = infer_group_block_sizes(
@@ -253,7 +266,6 @@ class BaseKVPoolWorker(ABC):
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
-        self.h2d_stagger_us = int(extra_config.get("h2d_stagger_us", 0))
 
         logger.info(
             "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, hash_block_size: %s, lcm_block_size: %s",
@@ -354,9 +366,9 @@ class BaseKVPoolWorker(ABC):
         assert self.kv_cache_config is not None
         groups = []
         for group_id in self.cacheable_group_ids:
-            role = self.kv_cache_config.kv_cache_groups[group_id].role
-            if role not in (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER):
-                raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={role}")
+            group = self.kv_cache_config.kv_cache_groups[group_id]
+            if not group.host_resident and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+                raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={group.role}")
             groups.append((group_id, self.get_group_tp_size(group_id)))
         return tuple(groups)
 
@@ -482,6 +494,7 @@ class BaseKVPoolWorker(ABC):
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _infer_group_uses_align_state(self) -> list[bool]:
@@ -490,7 +503,7 @@ class BaseKVPoolWorker(ABC):
 
         group_uses_align_state: list[bool] = []
         for group in self.kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 specs = [kv_cache_spec.kv_cache_specs[layer_name] for layer_name in group.layer_names]
             else:
@@ -507,7 +520,7 @@ class BaseKVPoolWorker(ABC):
         if not use_hybrid or kv_cache_config is None:
             return False
         for group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 if any(isinstance(spec, MambaSpec) for spec in kv_cache_spec.kv_cache_specs.values()):
                     return True
@@ -701,6 +714,25 @@ class BaseKVPoolWorker(ABC):
         self.group_cache_entry_segments[group_id] = group_cache_entry_segments
         self.group_num_layers[group_id] = len(layer_names_by_physical)
 
+    def _include_registration_range(
+        self, regions: dict[int, tuple[int, int]], cache: torch.Tensor, address: int, size: int
+    ) -> None:
+        start, end = address, address + size
+        alignment = getattr(type(self.m_store), "direct_registration_alignment", None)
+        if self._transfer_layout is not None and isinstance(alignment, int):
+            # The transport registers whole pages. PyTorch storage bounds establish
+            # ownership, including when several layer views share one allocation.
+            owner = cache.untyped_storage()
+            storage_key = owner.data_ptr()
+            start -= start % alignment
+            end += (-end) % alignment
+            if size <= 0 or start < storage_key or end > storage_key + owner.nbytes():
+                raise ValueError("Aligned HiSparse registration exceeds the owning cache storage")
+        else:
+            storage_key = self._get_storage_key(cache)
+        old_start, old_end = regions.get(storage_key, (start, end))
+        regions[storage_key] = (min(old_start, start), max(old_end, end))
+
     def _align_kv_ptrs(self, registered_regions: dict[int, tuple[int, int]]):
         """
         In hybrid scenario, where a KVCacheTensor is shared by multiple layers,
@@ -712,6 +744,12 @@ class BaseKVPoolWorker(ABC):
         if not self.use_hybrid:
             return
         alignment = DEVICE_BUFFER_ALIGNMENT
+        if (
+            self._transfer_layout is not None
+            and getattr(type(self.m_store), "direct_registration_alignment", None) == alignment
+        ):
+            # _include_registration_range already aligned both ends within the owning storage.
+            return
         for storage_key in registered_regions:
             if self._transfer_layout is not None and storage_key in self._transfer_layout.host_storage_base_ptrs:
                 continue
@@ -729,7 +767,7 @@ class BaseKVPoolWorker(ABC):
         result = dict(kv_caches)
         copy_funcs = None
         for group in self.kv_cache_config.kv_cache_groups:
-            specs = group.kv_cache_spec
+            specs = get_group_layout(group)
             for name in group.layer_names:
                 spec = specs.kv_cache_specs[name] if isinstance(specs, UniformTypeKVCacheSpecs) else specs
                 if not isinstance(spec, MambaSpec):
@@ -837,14 +875,7 @@ class BaseKVPoolWorker(ABC):
                 if not isinstance(region_len, int):
                     region_len = 0
                 self.kv_caches_base_addr.append(base_addr)
-                storage_key = self._get_storage_key(cache)
-                start = base_addr
-                end = base_addr + region_len
-                if storage_key in registered_regions:
-                    old_start, old_end = registered_regions[storage_key]
-                    registered_regions[storage_key] = (min(old_start, start), max(old_end, end))
-                else:
-                    registered_regions[storage_key] = (start, end)
+                self._include_registration_range(registered_regions, cache, base_addr, region_len)
 
         self._align_kv_ptrs(registered_regions)
 
@@ -1255,7 +1286,9 @@ class BaseKVPoolWorker(ABC):
             if not keys:
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
-            pool = ExternalCachedBlockPool(self.hash_block_size, present)
+            pool = ExternalCachedBlockPool(
+                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+            )
             hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
@@ -1525,7 +1558,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.tp_rank,
-                self.tp_size,
                 # KVPP owners hold different layers, not PCP replicas.
                 0 if self.use_kvpp else self.pcp_rank,
                 1 if self.use_kvpp else self.pcp_size,
@@ -1534,6 +1566,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.kv_role,
                 group_uses_align_state=self.group_uses_align_state,
                 enable_kv_event=self.enable_kv_events,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
@@ -1544,7 +1577,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank,
-                self.tp_size,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,

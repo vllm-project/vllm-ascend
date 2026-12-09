@@ -23,8 +23,11 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
+from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
@@ -51,7 +54,16 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
-        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(model)
+        if self.uses_ngram_embedding:
+            # MRV2 constructs model state inside the discardable weights pool.
+            # Expose immutable PLE offsets to the worker's level-2 buffer backup.
+            model.register_buffer("_qwen4_exp_ngram_context_offsets", self.ngram_context_offsets, persistent=False)
+        from vllm.config import get_layers_from_vllm_config
+
+        from .qsa import AscendQwen4ExpQSAAttention
+
+        layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
+        self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -105,15 +117,24 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             layer.ngram_embedding.clear_prepared_rows()
         return model_inputs
 
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        if is_qsa_hisparse_enabled(self.vllm_config):
+            from .hisparse import bind_qsa_hisparse_kv_caches
+
+            layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
+            bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+
     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        metadata = super().prepare_attn(*args, **kwargs)
+        from .qsa import qsa_metadata_build_scope
+
         cudagraph_mode = kwargs.get("cudagraph_mode")
         if cudagraph_mode is None and len(args) > 1:
             cudagraph_mode = args[1]
-        self.qsa_prepared_input_adapter.prepare_attention_metadata(
-            metadata,
-            full_graph=cudagraph_mode == CUDAGraphMode.FULL,
-        )
+        full_graph = cudagraph_mode == CUDAGraphMode.FULL
+        with qsa_metadata_build_scope(full_graph=full_graph):
+            metadata = super().prepare_attn(*args, **kwargs)
+        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:

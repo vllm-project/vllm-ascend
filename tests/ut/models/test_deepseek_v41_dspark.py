@@ -15,8 +15,8 @@ pytest.importorskip(
 
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
+from vllm_ascend.core.kv_cache_compat import KVCacheSpecRegistry
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec, register_ascend_kv_cache_specs
 from vllm_ascend.models.common.ops import sequence_parallel as sp
 from vllm_ascend.models.deepseek_v41 import dspark as deepseek_v41_dspark_module
@@ -89,7 +89,7 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
             self.layer_idx = index
             self.engram = None
 
-        def __call__(self, positions, hidden, pre_mix, unused, input_ids):
+        def __call__(self, positions, hidden, pre_mix, unused, input_ids, **kwargs):
             return hidden + self.layer_idx + 1, pre_mix
 
         @staticmethod
@@ -205,7 +205,7 @@ def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypat
         def hc_collapse(hidden, pre_mix):
             return hidden.mean(dim=1)
 
-        def __call__(self, positions, hidden, pre_mix, llama_4_scaling, input_ids):
+        def __call__(self, positions, hidden, pre_mix, llama_4_scaling, input_ids, **kwargs):
             return hidden, pre_mix
 
     hidden = torch.arange(16, dtype=torch.float32).reshape(4, 4)
@@ -296,7 +296,7 @@ def test_v41_draft_shard_before_hc_expansion(
         assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
 
     class Layer:
-        def __call__(self, actual_positions, actual_hidden, pre_mix, llama_4_scaling, input_ids):
+        def __call__(self, actual_positions, actual_hidden, pre_mix, llama_4_scaling, input_ids, **kwargs):
             assert actual_positions is positions
             assert llama_4_scaling is None
             assert_bits(actual_hidden, expected_hidden)
