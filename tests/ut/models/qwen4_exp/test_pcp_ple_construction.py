@@ -89,3 +89,4 @@ def test_qwen4_exp_prepares_causal_conv_indices_once(monkeypatch):
     model.AscendQwen4ExpModel(vllm_config=config, prefix="model")
 
     assert linear_attn.use_contiguous_conv_indices is True
+    assert linear_attn.use_packed_gdn is True

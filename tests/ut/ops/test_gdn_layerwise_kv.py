@@ -16,6 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 from torch import nn
 from vllm.forward_context import ForwardContext, override_forward_context
@@ -119,6 +120,54 @@ def _run_gdn_forward(
     output: torch.Tensor,
 ) -> torch.Tensor:
     return model(hidden_states)
+
+
+@pytest.mark.parametrize(("use_packed_gdn", "num_tokens"), [(False, 1), (False, 2), (True, 2)])
+def test_non_interleaved_gdn_requires_model_opt_in_for_packed_path(use_packed_gdn, num_tokens):
+    model = _GDNForwardWrapper()
+    del model.in_proj_qkv
+    model.in_proj_qkvz = _Linear(8)
+    model.gqa_interleaved_layout = False
+    model.key_dim = model.value_dim = 2
+    if use_packed_gdn:
+        model.use_packed_gdn = True
+
+    hidden_states = torch.arange(num_tokens * 8, dtype=torch.float32).reshape(num_tokens, 8)
+    qkv, z = hidden_states.split([6, 2], dim=-1)
+    z = z.view(num_tokens, 1, 2)
+    ba = hidden_states[:, :2]
+    b, a = model.split_ba(ba)
+    core_out = torch.zeros(num_tokens, 1, 2)
+
+    with (
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=SimpleNamespace(attn_metadata={})),
+        patch.object(torch.compiler, "is_compiling", return_value=True),
+        patch("vllm_ascend.attention.gdn.supports_gdn_prepare", return_value=True) as supports_prepare,
+        patch("vllm_ascend.attention.gdn.fla_fused_gdn_prepare", return_value=(qkv, z, b, a, core_out)) as fla_prepare,
+        patch.object(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output") as generic_core,
+        patch.object(
+            torch.ops.vllm,
+            "qwen_gdn_packed_attention_core_norm_with_output",
+            side_effect=lambda _qkvz, _ba, out, *_: out.zero_(),
+        ) as packed_core,
+    ):
+        result = model(hidden_states)
+
+    if use_packed_gdn:
+        packed_core.assert_called_once()
+        generic_core.assert_not_called()
+        fla_prepare.assert_not_called()
+    else:
+        packed_core.assert_not_called()
+        generic_core.assert_called_once()
+        if num_tokens == 1:
+            supports_prepare.assert_not_called()
+            fla_prepare.assert_not_called()
+            torch.testing.assert_close(generic_core.call_args.args[0], qkv)
+        else:
+            fla_prepare.assert_called_once()
+            assert generic_core.call_args.args[4] is core_out
+    torch.testing.assert_close(result, torch.zeros(num_tokens, 2))
 
 
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():

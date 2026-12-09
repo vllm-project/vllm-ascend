@@ -53,6 +53,8 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
@@ -596,7 +598,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             b = b.contiguous()
             a = a.contiguous()
         else:
-            if not self.gqa_interleaved_layout:
+            if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
                 if torch.compiler.is_compiling():
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.
@@ -615,6 +617,28 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     packed_ba.record_stream(main_stream)
                     main_stream.wait_event(ba_ready)
                 num_tokens = packed_qkvz.size(0)
+            elif not self.gqa_interleaved_layout:
+                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                num_tokens = mixed_qkvz.size(0)
+                qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
+                z_size = self.value_dim // self.tp_size
+                ba, _ = self.in_proj_ba(hidden_states)
+                local_v_heads = self.num_v_heads // self.tp_size
+                # A single token already provides contiguous QKV/B/A views.
+                if (
+                    num_tokens > 1
+                    and mixed_qkvz.dtype == hidden_states.dtype
+                    and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
+                ):
+                    mixed_qkv, z, b, a, core_attn_out = fla_fused_gdn_prepare(
+                        mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
+                    )
+                else:
+                    mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+                    z = z.reshape(num_tokens, -1, self.head_v_dim)
+                    b, a = self._split_ba_for_tp(ba)
+                    b = b.contiguous()
+                    a = a.contiguous()
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -673,11 +697,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     False,
                 )
         else:
-            core_attn_out = torch.zeros(
-                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
-            )
+            if core_attn_out is None:
+                core_attn_out = torch.zeros(
+                    (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
             torch.ops.vllm.qwen_gdn_attention_core_norm_with_output(
                 mixed_qkv,
                 b,
