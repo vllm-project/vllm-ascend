@@ -700,3 +700,267 @@ def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, sa
     model_state.add_request(1, request)
     assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7
+
+
+def _lossless_state(monkeypatch, *, dp_size: int = 1, pp_size: int = 1, window: int = 2816, swa_window: int = 128):
+    monkeypatch.setattr(replay_mod, "get_mrv2_in_profile_run", lambda: False)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=6144),
+        cache_config=SimpleNamespace(block_size=128),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=dp_size,
+            pipeline_parallel_size=pp_size,
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+    )
+    layers = AscendDecoderReplayLayers(
+        window,
+        lambda *states: states,
+        [],
+        swa_window=swa_window,
+        lossless=True,
+    )
+    state = replay_mod.DecoderReplayState(config, layers, torch.device("cpu"))
+    state.slots = torch.empty((1, 6144), dtype=torch.int64)
+    monkeypatch.setattr(state, "_gather", Mock())
+    monkeypatch.setattr(state, "_build_metadata", Mock(return_value={}))
+    return state
+
+
+def test_lossless_nonfinal_chunk_skips_all_on_dp1_and_compacts_to_one_row_on_dp2(monkeypatch):
+    def _chunk_inputs():
+        batch = SimpleNamespace(
+            num_reqs=1,
+            num_tokens_after_padding=6144,
+            query_start_loc_np=np.array([0, 6144], dtype=np.int32),
+            is_prefilling_np=np.array([True]),
+            idx_mapping_np=np.array([0]),
+            seq_lens_np=np.array([6144], dtype=np.int32),
+            is_dummy=False,
+        )
+        return replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 6144), [], torch.zeros(1, dtype=torch.int32))
+
+    state_dp1 = _lossless_state(monkeypatch, dp_size=1)
+    state_dp1.prefill_ends[0] = 30000
+    state_dp1.prepare(_chunk_inputs(), CUDAGraphMode.NONE)
+    assert state_dp1.layers.skip_all is True
+    assert state_dp1.layers.rows is None
+
+    state_dp2 = _lossless_state(monkeypatch, dp_size=2)
+    state_dp2.prefill_ends[0] = 30000
+    plan = state_dp2._build_replay_plan(_chunk_inputs())
+    assert plan.skip_all is False
+    assert plan.requires_compaction is True
+    assert plan.kept_lens.tolist() == [1]
+    assert plan.replay_inputs.encoder_replay_start.tolist() == [6143]
+
+
+def test_lossless_boundary_clamping_vs_warm_prefix_continuation(monkeypatch):
+    state = _lossless_state(monkeypatch)
+    # Cold prompt P=30000 -> win_start=27184. Chunk [24576, 30000) keeps 2816 rows with floor=27184.
+    state.prefill_ends[0] = 30000
+    state.prefill_prefix_hits[0] = 0
+    batch_tail = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=5424,
+        query_start_loc_np=np.array([0, 5424], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([30000], dtype=np.int32),
+        is_dummy=False,
+    )
+    plan_tail = state._build_replay_plan(
+        replay_mod.DecoderReplayInputs(batch_tail, (), torch.empty(1, 5424), [], torch.zeros(1, dtype=torch.int32))
+    )
+    assert plan_tail.skip_all is False
+    assert plan_tail.requires_compaction is True
+    assert plan_tail.kept_lens.tolist() == [2816]
+    assert plan_tail.replay_inputs.encoder_replay_start.tolist() == [27184]
+
+    # Exact-boundary chunk [27184, 30000): kept == query_len, still needs floor clamp!
+    batch_exact = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=2816,
+        query_start_loc_np=np.array([0, 2816], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([30000], dtype=np.int32),
+        is_dummy=False,
+    )
+    plan_exact = state._build_replay_plan(
+        replay_mod.DecoderReplayInputs(batch_exact, (), torch.empty(1, 2816), [], torch.zeros(1, dtype=torch.int32))
+    )
+    assert plan_exact.requires_compaction is True
+    assert plan_exact.kept_lens.tolist() == [2816]
+    assert plan_exact.replay_inputs.encoder_replay_start.tolist() == [27184]
+
+    # Warm continuation: P=30500 (win_start=27684), prefix hit=29952 >= win_start -> NO floor clamp!
+    state.prefill_ends[1] = 30500
+    state.prefill_prefix_hits[1] = 29952
+    batch_warm = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=548,
+        query_start_loc_np=np.array([0, 548], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([1]),
+        seq_lens_np=np.array([30500], dtype=np.int32),
+        is_dummy=False,
+    )
+    plan_warm = state._build_replay_plan(
+        replay_mod.DecoderReplayInputs(batch_warm, (), torch.empty(1, 548), [], torch.zeros(1, dtype=torch.int32))
+    )
+    assert plan_warm.requires_compaction is False
+    assert plan_warm.kept_lens.tolist() == [548]
+    assert plan_warm.replay_inputs.encoder_replay_start.tolist() == [0]
+
+    # Unknown prompt end in lossless mode keeps all rows untouched (100% lossless fallback).
+    state.prefill_ends[2] = 0
+    batch_unknown = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=4096,
+        query_start_loc_np=np.array([0, 4096], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([2]),
+        seq_lens_np=np.array([4096], dtype=np.int32),
+        is_dummy=False,
+    )
+    plan_unknown = state._build_replay_plan(
+        replay_mod.DecoderReplayInputs(batch_unknown, (), torch.empty(1, 4096), [], torch.zeros(1, dtype=torch.int32))
+    )
+    assert plan_unknown.requires_compaction is False
+    assert plan_unknown.kept_lens.tolist() == [4096]
+
+
+def test_lossless_gather_passes_swa_window_not_replay_window(monkeypatch):
+    gather = Mock()
+    monkeypatch.setattr(replay_mod, "gather_replay_batch", gather)
+    state = _lossless_state(monkeypatch, window=2816, swa_window=128)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([3], dtype=torch.int32),
+        positions=torch.arange(3),
+    )
+    replay_mod.DecoderReplayState._gather(
+        state,
+        replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 3), [], torch.zeros(1, dtype=torch.int32)),
+        warmup=True,
+    )
+    assert gather.call_args.args[12] == 128
+
+
+def test_lossless_warmup_ramp_cache_guard():
+    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import _LosslessDecoderReplayCacheGuard
+
+    class _BaseCoordinator:
+        def __init__(self, groups, managers):
+            self.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
+            self.single_type_managers = managers
+            self.cached_ranges: list[tuple[int, int]] = []
+
+        def allocate_new_computed_blocks(self, request_id, new_computed_blocks, num_local, num_ext):
+            for mgr in self.single_type_managers:
+                mgr.num_cached_block[request_id] = (num_local + num_ext) // mgr.block_size
+
+        def cache_blocks(self, request, num_computed_tokens):
+            for mgr in self.single_type_managers:
+                start = mgr.num_cached_block.get(request.request_id, 0)
+                end = num_computed_tokens // mgr.block_size
+                if start < end:
+                    self.cached_ranges.append((start, end))
+                    mgr.num_cached_block[request.request_id] = end
+
+        def free(self, request_id):
+            for mgr in self.single_type_managers:
+                mgr.num_cached_block.pop(request_id, None)
+
+    class _GuardedCoordinator(_LosslessDecoderReplayCacheGuard, _BaseCoordinator):
+        pass
+
+    dec_spec = SimpleNamespace(lossless_decoder_replay_window=2816, lossless_decoder_warmup_tokens=2413)
+    draft_spec = SimpleNamespace(lossless_decoder_replay_window=2816, lossless_decoder_warmup_tokens=2540)
+    groups = [SimpleNamespace(kv_cache_spec=dec_spec), SimpleNamespace(kv_cache_spec=draft_spec)]
+    dec_mgr = SimpleNamespace(enable_caching=True, block_size=128, num_cached_block={})
+    draft_mgr = SimpleNamespace(enable_caching=True, block_size=128, num_cached_block={})
+    coord = _GuardedCoordinator(groups, [dec_mgr, draft_mgr])
+
+    # Cold request P=30000: win_start=27184 -> target exact [232, 234), draft exact [233, 234).
+    cold_req = SimpleNamespace(request_id="cold", num_prompt_tokens=30000)
+    coord.allocate_new_computed_blocks("cold", ((), ()), 0, 0)
+    coord.cache_blocks(cold_req, 6144)  # non-final chunk (48 blocks) -> must cache nothing
+    assert coord.cached_ranges == []
+    assert dec_mgr.num_cached_block["cold"] == 48
+    assert draft_mgr.num_cached_block["cold"] == 48
+    coord.cache_blocks(cold_req, 30000)  # final chunk -> only exact tail blocks
+    assert coord.cached_ranges == [(232, 234), (233, 234)]
+    coord.free("cold")
+    assert "cold" not in coord._lossless_replay_hit_tokens
+
+    # Warm continuation P=30500, hit=29952 >= win_start=27684 -> caches all new blocks [234, 238).
+    coord.cached_ranges.clear()
+    warm_req = SimpleNamespace(request_id="warm", num_prompt_tokens=30500)
+    coord.allocate_new_computed_blocks("warm", ((), ()), 29952, 0)
+    coord.cache_blocks(warm_req, 30500)
+    assert coord.cached_ranges == [(234, 238), (234, 238)]
+
+    # Requests with prompt_logprobs keep all decoder rows and remain fully cacheable.
+    coord.cached_ranges.clear()
+    lp_req = SimpleNamespace(
+        request_id="lp",
+        num_prompt_tokens=30000,
+        sampling_params=SimpleNamespace(prompt_logprobs=1, prompt_logprob_token_ids=None),
+    )
+    coord.allocate_new_computed_blocks("lp", ((), ()), 0, 0)
+    coord.cache_blocks(lp_req, 6144)
+    assert coord.cached_ranges == [(0, 48), (0, 48)]
+
+    # Preempted+resumed request (P=20000, P+O=24000, hit=19968 < win_start=21184):
+    # guard must use resumed length (24000), blocking unwarmed [156, 185)/[156, 186)
+    # while caching exact tail [185, 187)/[186, 187) and later decode blocks [187, 189).
+    coord.cached_ranges.clear()
+    resumed_req = SimpleNamespace(request_id="resumed", num_prompt_tokens=20000, num_tokens=24000, num_preemptions=1)
+    coord.allocate_new_computed_blocks("resumed", ((), ()), 19968, 0)
+    coord.cache_blocks(resumed_req, 24000)
+    assert coord.cached_ranges == [(185, 187), (186, 187)]
+    coord.cached_ranges.clear()
+    resumed_req.num_tokens = 29000
+    coord.cache_blocks(resumed_req, 24256)
+    assert coord.cached_ranges == [(187, 189), (187, 189)]
+    coord.free("resumed")
+    assert "resumed" not in coord._lossless_replay_hit_tokens
+    assert "resumed" not in coord._lossless_replay_prefill_ends
+
+
+def test_engram_add_request_prefers_prefill_token_ids_for_preempted_resumption(monkeypatch):
+    from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    monkeypatch.setattr(AscendModelState, "add_request", lambda *_args, **_kwargs: None)
+    engram_state = EngramModelState.__new__(EngramModelState)
+    engram_state._replay_start_np = np.zeros(4, dtype=np.int32)
+    engram_state.decoder_replay_state = SimpleNamespace(
+        keeps_rows=np.zeros(4, dtype=np.bool_),
+        prefill_ends=np.zeros(4, dtype=np.int32),
+        prefill_prefix_hits=np.zeros(4, dtype=np.int32),
+    )
+
+    resumed_req = SimpleNamespace(
+        sampling_params=None,
+        prompt_token_ids=[1] * 20000,
+        prefill_token_ids=[1] * 24000,
+        num_computed_tokens=19968,
+        replay_start=0,
+    )
+    engram_state.add_request(0, resumed_req)
+    assert int(engram_state.decoder_replay_state.prefill_ends[0]) == 24000
+    assert int(engram_state.decoder_replay_state.prefill_prefix_hits[0]) == 19968
+
+    fresh_req = SimpleNamespace(
+        sampling_params=None,
+        prompt_token_ids=[1] * 12000,
+        num_computed_tokens=0,
+        replay_start=0,
+    )
+    engram_state.add_request(1, fresh_req)
+    assert int(engram_state.decoder_replay_state.prefill_ends[1]) == 12000

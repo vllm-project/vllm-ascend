@@ -57,6 +57,9 @@ class _DecoderReplayPlan:
     requires_compaction: bool
     # Whether PCP replay is active, not merely whether a PCP context exists.
     uses_pcp_replay: bool
+    # True when every request in the step is a non-final prefill chunk outside
+    # the lossless replay window (DP=1, PP=1 only).
+    skip_all: bool = False
 
 
 class DecoderReplayState:
@@ -67,6 +70,9 @@ class DecoderReplayState:
         local_reqs = num_reqs * (2 if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1 else 1)
         capacity = round_up(config.scheduler_config.max_num_batched_tokens, config.parallel_config.tensor_parallel_size)
         self.keeps_rows = np.zeros(num_reqs, dtype=np.bool_)
+        self.prefill_ends = np.zeros(num_reqs, dtype=np.int32)
+        self.prefill_prefix_hits = np.zeros(num_reqs, dtype=np.int32)
+        self._decoder_floor = CpuGpuBuffer(local_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self.rows = torch.zeros(capacity, dtype=torch.int64, device=device)
         self.positions = torch.zeros_like(self.rows)
         self.padding = torch.ones(capacity, dtype=torch.bool, device=device)
@@ -240,13 +246,14 @@ class DecoderReplayState:
             self.slots,
             self.replay_start,
             self.num_tokens,
-            self.layers.window,
+            self.layers.swa_window,
             warmup=warmup,
         )
 
     def prepare(self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False) -> None:
         # Default to the original batch so no replay state leaks across steps.
         self.layers.rows = None
+        self.layers.skip_all = False
         self.layers.context_factory = None
         self.layers.num_padded_rows = None
         self.replay_pcp_context = None
@@ -285,6 +292,9 @@ class DecoderReplayState:
         if not plan.requires_compaction:
             self.layers.context_factory = self.forward_context
             return
+        if plan.skip_all:
+            self.layers.skip_all = True
+            return
 
         # PCP retains its existing order because compaction performs device collectives.
         if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None:
@@ -313,8 +323,59 @@ class DecoderReplayState:
         if batch.is_dummy or inputs.pcp_context is not None:
             # Without a PCP replay plan, do not independently trim each rank's local tail.
             trim_requests = np.zeros(num_reqs, dtype=np.bool_)
-        kept_lens = np.where(trim_requests, np.minimum(query_lens, self.layers.window), query_lens)
-        requires_compaction = bool((kept_lens < query_lens).any())
+
+        replay_inputs = inputs
+        skip_all = False
+        needs_floor_clamp = False
+        if self.layers.lossless and trim_requests.any() and not batch.is_dummy and inputs.pcp_context is None:
+            seq_lens_np = batch.seq_lens_np[:num_reqs]
+            chunk_starts = seq_lens_np - query_lens
+            prompt_ends = self.prefill_ends[request_indices]
+            win = self.layers.window
+            # In lossless mode, only trim requests with a known prompt length.
+            has_end = trim_requests & (prompt_ends > 0)
+            win_starts = np.maximum(0, prompt_ends - win)
+            overlaps = np.maximum(0, np.minimum(seq_lens_np, prompt_ends) - np.maximum(chunk_starts, win_starts))
+            kept_lens = np.where(has_end, overlaps, query_lens)
+            parallel = self.config.parallel_config
+            dp_size = getattr(parallel, "data_parallel_size", 1)
+            pp_size = getattr(parallel, "pipeline_parallel_size", 1)
+            if int(kept_lens.sum()) == 0 and dp_size == 1 and pp_size == 1:
+                skip_all = True
+            else:
+                # Mixed batches and DP/PP>1 keep one dummy trailing row for
+                # non-final chunks outside the window so every request has
+                # q_len >= 1 and collectives stay synchronized.
+                kept_lens = np.where((kept_lens == 0) & (query_lens > 0), 1, kept_lens)
+                prefix_hits = self.prefill_prefix_hits[request_indices]
+                # Clamp replay_start to win_start only when the prefix cache hit
+                # did not reach win_start; warm continuations (hit >= win_start)
+                # attend across the cached exact SWA boundary without clamping.
+                floors = np.where(
+                    has_end & (prompt_ends > win) & (overlaps > 0) & (win_starts > prefix_hits),
+                    win_starts,
+                    0,
+                ).astype(np.int32)
+                # Retained single dummy rows from skipped chunks attend only to
+                # themselves and never read unwritten KV below them.
+                dummy_nonfinal = has_end & (prompt_ends > win) & (overlaps == 0) & (kept_lens == 1) & (seq_lens_np > 0)
+                if dummy_nonfinal.any():
+                    floors = np.where(dummy_nonfinal, seq_lens_np - 1, floors).astype(np.int32)
+                if floors.any():
+                    self._decoder_floor.np[:num_reqs] = floors
+                    self._decoder_floor.copy_to_gpu(num_reqs)
+                    replay_start = torch.maximum(
+                        inputs.encoder_replay_start[:num_reqs],
+                        self._decoder_floor.gpu[:num_reqs],
+                    )
+                    replay_inputs = replace(inputs, encoder_replay_start=replay_start)
+                    needs_floor_clamp = bool(
+                        ((floors > 0) & (chunk_starts < floors + self.layers.swa_window - 1)).any()
+                    )
+        else:
+            kept_lens = np.where(trim_requests, np.minimum(query_lens, self.layers.window), query_lens)
+
+        requires_compaction = bool(skip_all or (kept_lens < query_lens).any() or needs_floor_clamp)
 
         if not requires_compaction:
             # Preserve collective width, including padding on empty PCP ranks and idle DP replicas.
@@ -324,10 +385,11 @@ class DecoderReplayState:
 
         return _DecoderReplayPlan(
             kept_lens=kept_lens,
-            replay_inputs=inputs,
+            replay_inputs=replay_inputs,
             num_tokens=num_tokens,
             requires_compaction=requires_compaction,
             uses_pcp_replay=False,
+            skip_all=skip_all,
         )
 
     def _coordinate_replay_across_dp(self, plan: _DecoderReplayPlan) -> bool:
