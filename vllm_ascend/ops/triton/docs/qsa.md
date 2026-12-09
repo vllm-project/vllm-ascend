@@ -48,15 +48,17 @@ separate code and scale views. See [indexer cache views](../../../models/qwen4_e
 The caller dynamically quantizes K in groups of 32 channels and quantizes V
 with the reciprocal of the checkpoint's per-channel scale. The Triton kernel
 copies the resulting bytes in one launch. Here `P` counts 128-token kernel
-pages and `D` is the head dimension. Each TP rank owns one KV head.
+pages and `D` is the head dimension. `H` counts local KV heads. The table shows NHD.
+HND swaps the token and head axes of K, V and K scales. V scales use
+`[P, H, 2, D, 2]` in HND and `[P, 2, H, D, 2]` in NHD.
 
 | Parameter | Direction | Shape and dtype | Layout |
 | --- | --- | --- | --- |
-| `key`, `value` | Input | E4M3 `[N, 1, D]` each | Contiguous |
-| `scale` | Input | E8M0 bytes (uint8) `[N, 1, D/32]` | Contiguous dynamic K scales |
+| `key`, `value` | Input | E4M3 `[N, H, D]` each | Contiguous |
+| `scale` | Input | E8M0 bytes (uint8) `[N, H, D/32]` | Contiguous dynamic K scales |
 | `slots` | Input | Integer `[S]` | Physical token IDs, made contiguous before launch |
-| `key_cache`, `value_cache` | In-place output | E4M3 `[P, 128, 1, D]` each | Contiguous within a page. Each tensor supplies its own page stride. |
-| `scale_cache` | In-place output | uint8 `[P, 128, 1, D/32]` | Contiguous K scale region |
+| `key_cache`, `value_cache` | In-place output | E4M3 `[P, 128, H, D]` each | Contiguous within a page. Each tensor supplies its own page stride. |
+| `scale_cache` | In-place output | uint8 `[P, 128, H, D/32]` | Contiguous K scale region |
 
 For the first `min(N, S)` rows, slot `s` addresses page `s // 128` and token
 `s % 128`. The kernel skips slots outside `[0, 128 * P)`. Valid destinations
@@ -69,17 +71,17 @@ cache layouts before launch and skips the launch for an empty update.
 The allocator exposes K and V as strided views and reserves two contiguous
 scale regions. A manager block may span multiple kernel pages. Use the view
 strides when addressing payloads. The scale regions have these byte layouts
-for one kernel page.
+for one KV head in a kernel page.
 
 | Region | Bytes per page | Interpretation |
 | --- | ---: | --- |
 | K scales | `128 * D / 32` | One exponent per token and 32 channels. GBSA views the last axis as `[D/64, 2]`. |
-| V scales | `4 * D` | Two 64-token groups, each holding two copies of each channel exponent. GBSA sees `[2, 1, D, 2]` per page. |
+| V scales | `4 * D` | Two 64-token groups, each holding two copies of each channel exponent. |
 
 An E8M0 byte `b` represents `2 ** (b - 127)` for `0 <= b <= 254`. Byte
 255 denotes NaN. During V calibration loading, QSA rejects 255 and maps
 zero-absmax channels encoded as byte 0 to unit scale (127) before computing
-reciprocals. D256 uses 2,048 K-scale bytes and 1,024
+reciprocals. Per head, D256 uses 2,048 K-scale bytes and 1,024
 V-scale bytes per page, in addition to 32,768 bytes each for K and V.
 The decode query is dynamically quantized with the same grouping as K.
 

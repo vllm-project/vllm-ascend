@@ -7,7 +7,12 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP8_GROUP_SIZE, MXFP8_HEAD_DIM
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_PAGE_SIZE,
+    MXFP8_GROUP_SIZE,
+    MXFP8_HEAD_DIM,
+    resolve_qsa_kv_layout,
+)
 
 _FUSED_INDEX_HEAD_DIM = 128
 _FUSED_ROPE_DIM = 64
@@ -665,23 +670,28 @@ def _store_qsa_mxfp8_kv_kernel(
     capacity: tl.constexpr,
     K_PAGE: tl.constexpr,
     V_PAGE: tl.constexpr,
+    HEADS: tl.constexpr,
+    HND: tl.constexpr,
     PAGE_SIZE: tl.constexpr = GBSA_PAGE_SIZE,
     HEAD_DIM: tl.constexpr = MXFP8_HEAD_DIM,
     K_SCALES_PER_HEAD: tl.constexpr = _MXFP8_K_SCALES_PER_HEAD,
 ):
     row = tl.program_id(0)
-    slot = tl.load(slots + row)
+    head = row % HEADS
+    slot = tl.load(slots + row // HEADS)
     valid = (slot >= 0) & (slot < capacity)
     slot = tl.minimum(tl.maximum(slot, 0), capacity - 1).to(tl.int64)
     dims = tl.arange(0, HEAD_DIM)
     scale_dims = tl.arange(0, K_SCALES_PER_HEAD)
     page = slot // PAGE_SIZE
-    offset = (slot % PAGE_SIZE) * HEAD_DIM
+    token = slot % PAGE_SIZE
+    index = head * PAGE_SIZE + token if HND else token * HEADS + head
+    offset = index * HEAD_DIM
     src = row * HEAD_DIM + dims
     tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + src, valid, 0), valid)
     tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + src, valid, 0), valid)
     scales = tl.load(scale + row * K_SCALES_PER_HEAD + scale_dims, valid, 0)
-    tl.store(scale_cache + slot * K_SCALES_PER_HEAD + scale_dims, scales, valid)
+    tl.store(scale_cache + (page * PAGE_SIZE * HEADS + index) * K_SCALES_PER_HEAD + scale_dims, scales, valid)
 
 
 def store_qsa_mxfp8_kv(
@@ -693,29 +703,30 @@ def store_qsa_mxfp8_kv(
     scale_cache: torch.Tensor,
     slots: torch.Tensor,
 ) -> None:
-    """Store quantized K, V and K scales in one launch for page-internally contiguous single-head caches."""
+    """Store quantized K, V and K scales in one launch for page-internally contiguous NHD or HND caches."""
     if key.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA MXFP8 cache writes require NPU and Triton")
+    heads, layout = resolve_qsa_kv_layout(key_cache)
     if (
         key.ndim != 3
-        or key.shape[1:] != (1, MXFP8_HEAD_DIM)
+        or key.shape[1:] != (heads, MXFP8_HEAD_DIM)
         or value.shape != key.shape
-        or scale.shape != (key.shape[0], 1, _MXFP8_K_SCALES_PER_HEAD)
+        or scale.shape != (key.shape[0], heads, _MXFP8_K_SCALES_PER_HEAD)
         or key_cache.ndim != 4
-        or key_cache.shape[1:] != (GBSA_PAGE_SIZE, 1, MXFP8_HEAD_DIM)
-        or any(t.stride(1) != MXFP8_HEAD_DIM or t.stride(3) != 1 for t in (key_cache, value_cache))
+        or key_cache.shape[-1] != MXFP8_HEAD_DIM
+        or any(not t[:1].is_contiguous() for t in (key_cache, value_cache))
         or value_cache.shape != key_cache.shape
-        or scale_cache.shape != (*key_cache.shape[:2], 1, _MXFP8_K_SCALES_PER_HEAD)
+        or scale_cache.shape != (*key_cache.shape[:3], _MXFP8_K_SCALES_PER_HEAD)
         or not all(t.is_contiguous() for t in (key, value, scale, scale_cache))
     ):
         raise ValueError(
-            f"QSA MXFP8 requires one D{MXFP8_HEAD_DIM} KV head, "
+            f"QSA MXFP8 requires D{MXFP8_HEAD_DIM} KV heads, "
             f"packed {GBSA_PAGE_SIZE}-token pages and contiguous K scales"
         )
     slots = slots.reshape(-1).contiguous()
     updates = min(slots.numel(), key.shape[0])
     if updates:
-        _store_qsa_mxfp8_kv_kernel[(updates,)](
+        _store_qsa_mxfp8_kv_kernel[(updates * heads,)](
             key.view(torch.uint8),
             value.view(torch.uint8),
             scale,
@@ -726,6 +737,8 @@ def store_qsa_mxfp8_kv(
             key_cache.shape[0] * GBSA_PAGE_SIZE,
             key_cache.stride(0),
             value_cache.stride(0),
+            heads,
+            layout == "PA_BNBD",
             num_warps=1,
         )
 

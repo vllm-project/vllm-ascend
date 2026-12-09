@@ -39,23 +39,27 @@ def test_qsa_indexer_fp8_rounding(tokens, heads):
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 FP8")
-def test_qsa_mxfp8_store_across_pages():
-    # Different page strides expose accidental writes into padding or the adjacent page.
-    rows = [torch.randint(1, 255, (4, 1, width), dtype=torch.uint8) for width in (256, 256, 8)]
-    caches = [
-        torch.zeros((2, size, 1, width), dtype=torch.uint8, device="npu")
+@pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
+def test_qsa_mxfp8_store_across_pages(heads, hnd):
+    # Keep different K/V page pitches and check untouched padding as well.
+    rows = [torch.randint(1, 255, (4, heads, width), dtype=torch.uint8) for width in (256, 256, 8)]
+    backing = [
+        torch.zeros((2, size, heads, width), dtype=torch.uint8, device="npu")
         for size, width in ((129, 256), (130, 256), (128, 8))
     ]
+    axes = (heads, 128) if hnd else (128, heads)
+    caches = [x[:, :128].view(2, *axes, x.shape[-1]) for x in backing]
     key, value, scale = (row.npu() for row in rows)
-    k_cache, v_cache, scales = caches
     fp8 = torch.float8_e4m3fn
     slots = torch.tensor([127, -1, 256, 128], device="npu")
     store_qsa_mxfp8_kv(
-        key.view(fp8), value.view(fp8), scale, k_cache[:, :128].view(fp8), v_cache[:, :128].view(fp8), scales, slots
+        key.view(fp8), value.view(fp8), scale, caches[0].view(fp8), caches[1].view(fp8), caches[2], slots
     )
-    for cache, row in zip(caches, rows):
+    for cache, row in zip(backing, rows):
         expected = torch.zeros(cache.shape, dtype=torch.uint8)
-        expected[0, 127], expected[1, 0] = row[0], row[3]
+        view = expected[:, :128].view(2, *axes, row.shape[-1])
+        tokens = view.transpose(1, 2) if hnd else view
+        tokens[0, 127], tokens[1, 0] = row[0], row[3]
         assert torch.equal(cache.cpu(), expected)
 
 

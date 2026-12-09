@@ -169,3 +169,22 @@ def test_shared_prefix_union_matches_distinct_page_reference():
         layout.request_plan,
     )
     torch.testing.assert_close(actual_output, expected_output, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("hnd", [False, True])
+def test_union_restores_distinct_kv_heads(hnd):
+    def pack(x):
+        return (x.transpose(1, 2) if hnd else x).contiguous().npu()
+
+    payload = torch.full((2, 128, 2, 256), 0x38, dtype=torch.uint8)
+    ks = torch.tensor([127, 128], dtype=torch.uint8).view(1, 1, 2, 1).expand(2, 128, 2, 8)
+    vs = torch.tensor([129, 130], dtype=torch.uint8).view(1, 1, 2, 1).expand(2, 2, 2, 512)
+    cache = tuple(map(pack, (payload, payload, ks, vs)))
+    fresh = torch.arange(512, dtype=torch.bfloat16, device="npu").view(1, 2, 256)
+    restored = materialize_prepared_pages(
+        cache, (fresh, -fresh), torch.tensor([1], device="npu"), torch.tensor([17], device="npu")
+    )
+    for actual, scales, overlay in zip(restored, ([1, 2], [4, 8]), (fresh, -fresh)):
+        expected = torch.tensor(scales, dtype=torch.bfloat16).view(1, 1, 2, 1).expand(1, 128, 2, 256).clone()
+        expected[:, 17] = overlay.cpu()
+        torch.testing.assert_close(actual, pack(expected), rtol=0, atol=0)

@@ -1223,8 +1223,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             # later updates the shared block size after sizing the GDN state.
             self.indexer.raw_key_cache.cache_config = vllm_config.cache_config
             self.indexer.compressed_key_cache.cache_config = vllm_config.cache_config
-            if self.num_kv_heads != 1:
-                raise ValueError("QSA cache store currently requires one KV head per TP rank")
             self._qsa_model_dtype = vllm_config.model_config.dtype
             self.kv_cache_dtype = "mxfp8"
             self.kv_cache_torch_dtype = torch.float8_e4m3fn
@@ -1266,10 +1264,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         else:
             self.register_buffer("v_cache_scale_reciprocal", reciprocal, persistent=False)
         if kv_resident:
-            fill_mxfp_v_scale_cache(scale, self._v_scale_view(self.kv_cache[3]))
+            fill_mxfp_v_scale_cache(scale, self._v_scale_view(self.kv_cache))
 
-    def _v_scale_view(self, pages: torch.Tensor) -> torch.Tensor:
+    def _v_scale_view(self, cache: QSAKVCache) -> torch.Tensor:
         """Expose QSA channel pairs in the axis order expected by fill_mxfp_v_scale_cache."""
+        pages = cache[3]
+        if resolve_qsa_kv_layout(cache[0])[1] == "PA_BNBD":
+            pages = pages.transpose(1, 2)
         return pages.unflatten(-1, (self.head_dim // 16, 16, 2)).permute(0, 2, 3, 1, 4, 5)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
@@ -1293,7 +1294,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         """Expose the GBSA scale storage in the axis order used by the page restorer."""
         if layer_kv_format(self) is not QSAKVCacheFormat.MXFP8_C8:
             return None
-        return self.attn.v_cache_scale, self._v_scale_view(self.kv_cache[3]), self._refresh_mxfp_v_scale
+        return self.attn.v_cache_scale, self._v_scale_view(self.kv_cache), self._refresh_mxfp_v_scale
 
     def _main_fused_norm_rope_eligible(
         self,
@@ -1350,7 +1351,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8:
             if isinstance(kv_cache, torch.Tensor) or len(kv_cache) != 4:
                 raise ValueError("QSA MXFP8 requires K/V and two scale caches")
-            fill_mxfp_v_scale_cache(self.attn.v_cache_scale, self._v_scale_view(kv_cache[3]))
+            fill_mxfp_v_scale_cache(self.attn.v_cache_scale, self._v_scale_view(kv_cache))
         elif isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
             # Core reserves both slots in every dense MTP cache block. GBSA
             # needs contiguous rows in each K and V page, even under BLNHC.

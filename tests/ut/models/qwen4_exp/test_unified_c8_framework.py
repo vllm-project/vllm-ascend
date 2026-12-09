@@ -49,7 +49,7 @@ def test_int8_recipe_is_recognized_but_rejected_before_allocation():
         qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
 
 
-def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False):
+def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
     prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
     quant = SimpleNamespace(
         quant_description={
@@ -75,7 +75,7 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False):
     def init_attention(self, *, prefix, quant_config, **kwargs):
         torch.nn.Module.__init__(self)
         self.head_dim = 256
-        self.num_kv_heads = 1
+        self.num_kv_heads = heads
         self.kv_cache_dtype = "auto"
         self.kv_cache_torch_dtype = torch.bfloat16
         self.attn_backend = qsa.AscendQSABackend
@@ -173,7 +173,7 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
 
 def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> None:
     groups = _groups()
-    layer, config = _make_qsa(monkeypatch)
+    layer, config = _make_qsa(monkeypatch, heads=2)
     main = groups[0]
     bf16 = replace(main.kv_cache_spec, head_size=256, head_size_v=256)
     specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_spec(config))
@@ -186,9 +186,11 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
     config = _three_block_config(groups)
     monkeypatch.setattr(config, "kv_cache_layout", "HND", raising=False)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
-    assert caches[main.layer_names[0]][0].shape[1:3] == (128, 1)
+    k, v, ks, vs = caches[main.layer_names[0]]
+    assert k.shape == v.shape == (6, 2, 128, 256)
+    assert ks.shape == (6, 2, 128, 8)
+    assert vs.shape == (6, 2, 2, 512)
     assert layout.slot_backing_size == all_c8.slot_backing_size
-    assert len(caches[main.layer_names[0]]) == 4
     for name in main.layer_names[1:]:
         key, value = caches[name]
         assert key.shape[2] == value.shape[2] == 128
@@ -199,22 +201,29 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
         _allocate_mrv2_kv_cache(config, monkeypatch)
 
 
-def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch):
+@pytest.mark.parametrize("hnd", [False, True])
+def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
-    owner, _ = _make_qsa(monkeypatch)
+    owner, _ = _make_qsa(monkeypatch, heads=2)
     with pytest.raises(ValueError, match="static E8M0"):
         owner.process_weights_after_loading()
     scale = owner.attn.v_cache_scale
-    channels = (torch.arange(owner.head_dim) % 8 + 120).to(torch.uint8)
+    channels = (torch.arange(scale.numel()) % 11 + 120).to(torch.uint8)
     scale.copy_(channels)
     owner.process_weights_after_loading()
-    cache = torch.zeros(6, 2, 1, 512, dtype=torch.uint8)
-    expected = channels.repeat_interleave(2).expand_as(cache)
+    cache = torch.zeros(6, 2, 2, 512, dtype=torch.uint8)
+    key = torch.empty((6, 2, 128, 256) if hnd else (6, 128, 2, 256), device="meta")
+
+    def packed(values):
+        paired = values.view(2, owner.head_dim).repeat_interleave(2, dim=-1)
+        return paired.unsqueeze(1 if hnd else 0).expand_as(cache)
+
+    expected = packed(channels)
     context = {"gbsa": owner}
-    bind_kv_cache_to_layers({"gbsa": (torch.empty(1), torch.empty(1), torch.empty(1), cache)}, context)
+    bind_kv_cache_to_layers({"gbsa": (key, key, torch.empty(1), cache)}, context)
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.kv_cache_config = SimpleNamespace(num_blocks=3)
     runner.compilation_config = SimpleNamespace(static_forward_context=context)
@@ -230,7 +239,7 @@ def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch):
     assert reciprocal[0] == 1 and torch.equal(reciprocal[1:], before[1:] / 2)
     updated = channels + 1
     updated[0] = 127
-    assert torch.equal(cache, updated.repeat_interleave(2).expand_as(cache))
+    assert torch.equal(cache, packed(updated))
 
     # A weights-only wake must defer page writes until the KV pool is mapped.
     cache.zero_()

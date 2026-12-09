@@ -14,16 +14,8 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_PAGE_SIZE,
     GBSA_RESIDUAL_TOKENS,
     MXFP8_HEAD_DIM,
+    resolve_qsa_kv_layout,
 )
-
-
-def resolve_qsa_kv_layout(key_cache: torch.Tensor) -> tuple[int, str]:
-    """Return ``(num_kv_heads, layout_kv)`` for paged QSA NHD or HND caches."""
-    if key_cache.shape[1] == GBSA_PAGE_SIZE:
-        return key_cache.shape[2], "PA_BBND"
-    if key_cache.shape[2] == GBSA_PAGE_SIZE:
-        return key_cache.shape[1], "PA_BNBD"
-    raise ValueError("QSA GBSA requires 128-token paged KV cache in NHD or HND layout")
 
 
 def qsa_gbsa_attention(
@@ -63,7 +55,12 @@ def qsa_gbsa_attention(
         expected_shapes = (
             (*query.shape[:-1], query.shape[-1] // 64, 2),
             (*key_cache.shape[:-1], query.shape[-1] // 64, 2),
-            (key_cache.shape[0], 2, num_kv_heads, query.shape[-1], 2),
+            (
+                key_cache.shape[0],
+                *((num_kv_heads, 2) if layout_kv == "PA_BNBD" else (2, num_kv_heads)),
+                query.shape[-1],
+                2,
+            ),
         )
         if output.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("QSA MXFP8 output must be FP16/BF16")

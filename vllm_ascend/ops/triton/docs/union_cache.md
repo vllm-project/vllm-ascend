@@ -49,22 +49,24 @@ tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
-| `cache` | Input | Four tensors | E4M3 K/V `[P, 128, 1, D]`, uint8 K scales `[P, 128, 1, D/32]` and V scales `[P, 2, 1, 2D]` |
-| `current_kv` | Input | Two BF16 tensors `[N, 1, D]` | Current K/V before cache quantization. Row and channel strides may differ between tensors. |
+| `cache` | Input | Four tensors | E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]` |
+| `current_kv` | Input | Two BF16 tensors `[N, H, D]` | Current K/V before cache quantization. Row and channel strides may differ between tensors. |
 | `pages`, `destinations`, `restore_indices` | Input | Contiguous integer vectors | Mapping from the planner. The bounded single-request path also permits padded entries. |
-| Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, 1, D]` | Temporary storage owned by this call |
+| Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, H, D]` | Temporary storage owned by this call |
 
 For channel `d`, restore K by multiplying the E4M3 payload by the E8M0
 scale at `d // 32` for that token. Restore V using the first copy of the
 static scale at channel `d`. Multiplication uses FP32 before conversion to
-BF16. Four programs restore a page in tiles of 32 tokens. The scatter then
+BF16. Four programs per KV head restore a page in tiles of 32 tokens. The scatter then
 copies each current row to its nonnegative destination, overwriting any
 restored value there. Only visible rows can be consumed. An empty page list
 returns a single zero page for each output.
 
 ## Constraints
 
-- Each TP rank has one KV head with `D = 256`. K and V share the
+- `H` is the local KV head count and `D = 256`. The table shows NHD.
+  HND swaps the two axes after the page axis for all four cache tensors
+  and both restored outputs. Current rows stay token-major. K and V share the
   same page stride and each page is internally contiguous. Scale regions are
   contiguous.
 - The planner can use request pages when `N * G >= 16384` and either the

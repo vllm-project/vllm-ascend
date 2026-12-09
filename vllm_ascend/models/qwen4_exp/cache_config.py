@@ -242,12 +242,21 @@ class Qwen4KVCacheLayout:
             head_size_v=spec.head_size_v,
             storage_offset=storage_offset,
             block_stride=region.block_stride,
-            # Single-head C8 has identical physical ordering in both layouts.
-            # Keep the token-major view expected by fused stores and scale consumers.
-            kv_cache_layout="NHD" if isinstance(spec, QSAMXFP8Spec) else kv_cache_layout,
+            kv_cache_layout=kv_cache_layout,
         )
         if isinstance(spec, QSAMXFP8Spec):
-            return (*views, *make_qsa_mxfp_scale_views(backing, spec, self, base, self.num_blocks, kernel_block_size))
+            return (
+                *views,
+                *make_qsa_mxfp_scale_views(
+                    backing,
+                    spec,
+                    self,
+                    base,
+                    self.num_blocks,
+                    kernel_block_size,
+                    is_hnd=views[0].shape[1] != kernel_block_size,
+                ),
+            )
         return views
 
     def region(self, name: str) -> SlabRegion:
@@ -646,6 +655,8 @@ def make_qsa_mxfp_scale_views(
     slot_offset: int,
     num_blocks: int,
     kernel_block_size: int,
+    *,
+    is_hnd: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Create contiguous E8M0 K/V scale views for A5 MXFP8 QSA caches."""
     pages = num_blocks * kv_cache_spec.block_size // kernel_block_size
@@ -663,7 +674,7 @@ def make_qsa_mxfp_scale_views(
                 raw_slab,
                 dtype=torch.uint8,
                 num_blocks=pages,
-                item_shape=shape,
+                item_shape=(shape[1], shape[0], shape[2]) if is_hnd else shape,
                 storage_offset=slot_offset + scale_region.offset,
             )
         )
