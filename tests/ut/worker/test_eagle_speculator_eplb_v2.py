@@ -4,10 +4,13 @@
 
 ``ParallelConfig`` validation rejects a non-zero ``num_redundant_experts`` once
 ``enable_eplb`` is off, so the dense EAGLE draft has to zero the count when it
-turns EPLB off. The draft config is rebuilt with ``vllm.config.replace``, which
-feeds every current value back through ``ParallelConfig.__post_init__``, and
-``replace`` also walks ``__dict__`` and raises for keys that are not dataclass
-fields. The helper under test therefore copies only the dataclass fields.
+turns EPLB off.
+
+The draft config is rebuilt with ``vllm.config.replace``, which feeds every
+current value back through ``ParallelConfig.__post_init__``, and that helper also
+walks ``__dict__`` and raises for keys that are not dataclass fields. The draft
+``EPLBConfig`` is therefore copied with ``dataclasses.replace``, which carries
+the declared fields only.
 
 These tests drive the real ``_create_draft_vllm_config`` path and compare the
 resulting draft config against the target, rather than re-deriving the copy in
@@ -20,14 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from vllm.config import (
-    DeviceConfig,
-    ModelConfig,
-    ParallelConfig,
-    SchedulerConfig,
-    VllmConfig,
-    replace,
-)
+from vllm.config import DeviceConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig, replace
 from vllm.config.parallel import EPLBConfig
 
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
@@ -72,19 +68,13 @@ def _target_parallel_config(*, num_redundant_experts, **eplb_overrides):
     after validation: ``compute_eplb_num_redundant_experts`` mutates
     ``eplb_config.num_redundant_experts`` in place.
     """
-    parallel_config = ParallelConfig(
-        tensor_parallel_size=8,
-        enable_expert_parallel=True,
-        is_moe_model=True,
-    )
+    parallel_config = ParallelConfig(tensor_parallel_size=8, enable_expert_parallel=True, is_moe_model=True)
     # ``EPLBConfig`` defaults the count to None but rejects an explicit None,
     # so the unset case must come from the field default.
     if num_redundant_experts is None:
         eplb_config = EPLBConfig(**eplb_overrides)
     else:
-        eplb_config = EPLBConfig(
-            num_redundant_experts=num_redundant_experts, **eplb_overrides
-        )
+        eplb_config = EPLBConfig(num_redundant_experts=num_redundant_experts, **eplb_overrides)
     parallel_config.eplb_config = eplb_config
     parallel_config.enable_eplb = True
     return parallel_config
@@ -138,9 +128,7 @@ def _build_draft_config(speculator):
 @pytest.fixture
 def make_speculator(tmp_path):
     def _make(*, num_redundant_experts=16, **eplb_overrides):
-        parallel_config = _target_parallel_config(
-            num_redundant_experts=num_redundant_experts, **eplb_overrides
-        )
+        parallel_config = _target_parallel_config(num_redundant_experts=num_redundant_experts, **eplb_overrides)
         with patch(
             "vllm.model_executor.models.ModelRegistry.inspect_model_cls",
             return_value=(MODEL_INFO, MODEL_INFO.architecture),
@@ -156,9 +144,7 @@ def make_speculator(tmp_path):
 
 def _with_auto_selected(speculator):
     """Mirror the config-stage tag that dynamic EPLB leaves on ``EPLBConfig``."""
-    speculator.vllm_config.parallel_config.eplb_config.__dict__[
-        AUTO_SELECTED_ATTR
-    ] = True
+    speculator.vllm_config.parallel_config.eplb_config.__dict__[AUTO_SELECTED_ATTR] = True
     return speculator
 
 
@@ -190,22 +176,14 @@ def test_target_parallel_config_is_not_mutated(make_speculator):
 
 def test_disabling_eplb_without_zeroing_redundant_experts_raises(make_speculator):
     """Guard the regression: this is what the draft config used to do."""
-    target_parallel = make_speculator(
-        num_redundant_experts=16
-    ).vllm_config.parallel_config
+    target_parallel = make_speculator(num_redundant_experts=16).vllm_config.parallel_config
 
     with pytest.raises(Exception, match="num_redundant_experts is set to 16"):
-        replace(
-            target_parallel,
-            enable_expert_parallel=False,
-            enable_eplb=False,
-        )
+        replace(target_parallel, enable_expert_parallel=False, enable_eplb=False)
 
 
 @pytest.mark.parametrize("num_redundant_experts", [0, None])
-def test_draft_config_is_valid_when_target_has_no_redundancy(
-    make_speculator, num_redundant_experts
-):
+def test_draft_config_is_valid_when_target_has_no_redundancy(make_speculator, num_redundant_experts):
     """A target without redundancy still yields a clean draft config."""
     speculator = make_speculator(num_redundant_experts=num_redundant_experts)
 
@@ -215,9 +193,7 @@ def test_draft_config_is_valid_when_target_has_no_redundancy(
     assert draft_parallel.eplb_config.num_redundant_experts == 0
 
 
-def test_draft_config_survives_bookkeeping_attribute_on_eplb_config(
-    make_speculator,
-):
+def test_draft_config_survives_bookkeeping_attribute_on_eplb_config(make_speculator):
     """A non-field attribute on ``EPLBConfig`` must not break the zeroing.
 
     Ascend's ``ParallelConfig`` post-init hook stamps
@@ -254,15 +230,11 @@ def test_draft_eplb_config_preserves_every_other_field(make_speculator):
     target_eplb_config.use_async = False
     target_eplb_config.communicator = "torch_gloo"
     target_eplb_config.enable_migration_batching = True
-    before = {
-        name: getattr(target_eplb_config, name) for name in _eplb_field_names()
-    }
+    before = {name: getattr(target_eplb_config, name) for name in _eplb_field_names()}
 
     draft_eplb_config = _build_draft_config(speculator).parallel_config.eplb_config
 
-    after = {
-        name: getattr(draft_eplb_config, name) for name in _eplb_field_names()
-    }
+    after = {name: getattr(draft_eplb_config, name) for name in _eplb_field_names()}
     before["num_redundant_experts"] = 0
     assert after == before
     # The target keeps its own count; only the draft copy was zeroed.
