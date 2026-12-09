@@ -223,7 +223,7 @@ def test_window_continuation_reuses_committed_private_key_across_three_chunks(mo
         save_start_token=0,
         can_save=True,
         block_ids_by_group=[[10, 11]],
-        store_masks=[[True, False]],
+        transfer=NS(store_masks=[[True, False]]),
         load_spec=None,
         block_hashes=[b"first", b"second"],
     )
@@ -237,7 +237,7 @@ def test_window_continuation_reuses_committed_private_key_across_three_chunks(mo
     request.target_token_len = 96
     request.save_start_token = 64
     request.block_ids_by_group = [[10, 11, 12]]
-    request.store_masks = [[True, False, True]]
+    request.transfer.store_masks = [[True, False, True]]
     request.block_hashes = [b"first", b"second", b"third"]
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=64)
     block_key_offload.prepare_offload_sessions(worker, [request], "second")
@@ -279,7 +279,7 @@ def test_pcp_replica_tracks_same_private_snapshot_without_puts(monkeypatch):
             save_start_token=0,
             can_save=True,
             block_ids_by_group=[block_ids],
-            store_masks=[[False, True]],
+            transfer=NS(store_masks=[[False, True]]),
             load_spec=None,
             block_hashes=[b"first", b"second"],
         )
@@ -329,12 +329,12 @@ def test_aligned_prefill_saves_live_window_outside_public_store_mask():
         save_start_token=0,
         can_save=True,
         block_ids_by_group=[[0] * 251 + [320, 321, 322, 323, 324]],
-        store_masks=[[False] * 255 + [True]],
+        transfer=NS(store_masks=[[False] * 255 + [True]]),
         load_spec=None,
     )
     hashes = [index.to_bytes(2, "big") for index in range(256)]
     snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
-    view = NS()
+    view = NS(transfer=NS())
     saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "incarnation")
     assert view.partial_block_index is None
     assert set(snapshots) == {252, 253, 254}
@@ -362,7 +362,7 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(last_chunk):
         save_start_token=0,
         can_save=True,
         block_ids_by_group=[list(range(1, complete_pages + 2))],
-        store_masks=[[True] * hit_pages + [False] * (complete_pages + 1 - hit_pages)],
+        transfer=NS(store_masks=[[True] * hit_pages + [False] * (complete_pages + 1 - hit_pages)]),
         load_spec=None
         if last_chunk
         else NS(
@@ -372,24 +372,25 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(last_chunk):
     )
     hashes = [index.to_bytes(2, "big") for index in range(hit_pages + 1)]
     snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
-    view = NS()
+    view = NS(transfer=NS())
     saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "scope")
 
     expected_public: list[tuple[str, int | None]] = (
         [(key.hex(), index) for index, key in enumerate(hashes[:hit_pages])] if last_chunk else []
     )
-    assert view.save_key_block_offset == (0 if last_chunk else hit_pages)
+    assert view.transfer.save_key_block_offset == (0 if last_chunk else hit_pages)
     assert view.partial_block_index == complete_pages
     assert set(snapshots) == set(range(first_live_page, complete_pages + 1))
     assert saved == expected_public + [
-        (snapshots[index].key, index - view.save_key_block_offset) for index in range(first_live_page, complete_pages)
+        (snapshots[index].key, index - view.transfer.save_key_block_offset)
+        for index in range(first_live_page, complete_pages)
     ] + [(snapshots[complete_pages].key, None)]
 
     if not last_chunk:
         worker._block_key_snapshots = {"request": {0: snapshots}}
         request.target_token_len = request.num_prompt_tokens
         request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=endpoint)
-        assert block_key_offload._load_entries(worker, request, 0, hashes, request.store_masks[0]) == [
+        assert block_key_offload._load_entries(worker, request, 0, hashes, request.transfer.store_masks[0]) == [
             (snapshots[index].key, index) for index in range(first_live_page, complete_pages + 1)
         ]
 
