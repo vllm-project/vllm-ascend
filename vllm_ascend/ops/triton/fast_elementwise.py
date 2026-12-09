@@ -160,6 +160,9 @@ def npu_fast_add_rms_norm_impl(
                 out,
                 out_res,
                 m,
+                h,
+                feps,
+                ncores,
             )
     return out, out_res
 
@@ -214,6 +217,9 @@ def npu_fast_swiglu_impl(x: torch.Tensor) -> torch.Tensor:
                     x,
                     out,
                     m,
+                    h,
+                    ncores,
+                    bh,
                 )
         return out
     return torch_npu.npu_swiglu(x)

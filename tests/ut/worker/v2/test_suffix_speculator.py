@@ -83,16 +83,22 @@ def test_disabled_corpus_does_not_allocate_emit_scratch(config, make_speculator)
     assert spec.num_docs == 0
 
 
-def test_emit_scratch_is_configuration_sized(make_speculator):
-    spec = make_speculator(_config())
-    assert spec.emit_p == 2048
-    assert spec.emit_c_max == 2 * 3 * 2048
-    for buffer in (spec.emit_keys, spec.emit_values, spec.emit_prefixes):
-        assert buffer.shape == (spec.emit_c_max,)
-    assert spec.emit_keys.dtype == torch.float32
-    assert spec.emit_values.dtype == spec.emit_prefixes.dtype == torch.int64
-    assert spec.emit_summary_values.shape == (12,)
-    assert spec.emit_summary_heads.shape == spec.emit_carries.shape == (12,)
+@pytest.mark.parametrize(
+    ("corpus_tokens", "model_len", "slots", "record_bytes"),
+    [
+        (4096, 131072, 128, 20 * 1024 * 1024),
+        (4096, 1025, 3, 2 * 3 * 2048 * 20),
+        (1, 1025, 3, 2 * 3 * 1024 * 20),
+    ],
+)
+def test_emit_scratch_fits_the_largest_retained_document(
+    make_speculator, corpus_tokens, model_len, slots, record_bytes
+):
+    config = _config(corpus_tokens=corpus_tokens)
+    config.model_config.max_model_len = model_len
+    config.scheduler_config.max_num_seqs = slots
+    spec = make_speculator(config)
+    assert sum(buffer.nbytes for buffer in (spec.emit_keys, spec.emit_values, spec.emit_prefixes)) == record_bytes
 
 
 def test_unknown_or_empty_finished_requests_do_not_ingest(make_speculator):

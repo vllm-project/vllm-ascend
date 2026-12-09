@@ -586,7 +586,7 @@ def test_ingestion_reuses_poisoned_scratch_across_batch_sizes():
     )
     scratch = (spec.emit_keys, spec.emit_values, spec.emit_prefixes)
     addresses = [buffer.data_ptr() for buffer in scratch]
-    for burst, size in enumerate([8, 1, 5, 2, 8, 1]):
+    for burst, size in enumerate([8, 1, 5, 2, 8, 1, 7]):
         # Bad old keys/payloads must not leak into a smaller batch's sort.
         spec.emit_keys.fill_(0)
         spec.emit_values.fill_(torch.iinfo(torch.int64).max)
@@ -673,7 +673,7 @@ def test_segmented_max_preserves_exact_payloads_and_sentinel(count, all_padding)
         summaries,
         heads,
         carries,
-        NUM_TILES=tiles,
+        tiles,
         CARRY_BLOCK=triton.next_power_of_2(tiles),
         num_warps=4,
     )

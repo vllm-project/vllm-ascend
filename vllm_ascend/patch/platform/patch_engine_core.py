@@ -99,20 +99,18 @@ def _patch_sync_draft_d2h_skip() -> None:
             ):
                 num_spec = getattr(scheduler_output, "num_spec_tokens_to_schedule", 0)
                 if num_spec > 0:
-                    req_id_to_index = model_runner_output.req_id_to_index
                     sampled_token_ids = model_runner_output.sampled_token_ids
-                    for req_id in model_runner_output.req_ids:
+                    for req_id, token_ids in zip(model_runner_output.req_ids, sampled_token_ids, strict=False):
                         request = self.requests.get(req_id)
                         if (
-                            request is None
+                            not token_ids
+                            or request is None
                             or request.is_finished()
                             or request.is_prefill_chunk
                             or request.use_structured_output
                         ):
                             continue
-                        req_idx = req_id_to_index.get(req_id)
-                        if req_idx is not None and sampled_token_ids[req_idx]:
-                            request.spec_token_ids = [-1] * num_spec
+                        request.spec_token_ids = [-1] * num_spec
             return result
 
         _patched_update_from_output._vllm_ascend_sync_draft_skip_patched = True  # type: ignore[attr-defined]

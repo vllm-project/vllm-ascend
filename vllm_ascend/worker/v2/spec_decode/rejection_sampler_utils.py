@@ -371,6 +371,10 @@ def _greedy_rejection_sample(
                 all_token_ids_ptr,
                 all_token_ids_stride,
                 total_len_ptr,
+                use_fused_reject,
+                has_chunked_prefill_check,
+                use_fused_post_update,
+                has_penalties,
             )
     return sampled, num_sampled
 

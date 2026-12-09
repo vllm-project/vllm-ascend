@@ -59,24 +59,24 @@ def segment_local_scan(
     tl.store(summary_heads_ptr + tile, summary_head)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tiles"])
 def segment_scan_carries(
     summary_values_ptr,
     summary_heads_ptr,
     exclusive_carries_ptr,
-    NUM_TILES: tl.constexpr,
+    num_tiles,
     CARRY_BLOCK: tl.constexpr,
 ):
     indices = tl.arange(0, CARRY_BLOCK).to(tl.int64)
-    valid = indices < NUM_TILES
-    previous = tl.minimum(tl.maximum(indices - 1, 0), NUM_TILES - 1)
+    valid = indices < num_tiles
+    previous = tl.minimum(tl.maximum(indices - 1, 0), num_tiles - 1)
     has_previous = valid & (indices > 0)
     # Scan shifted summaries: lane t receives the global last-segment max
     # through tile t-1. This handles segments spanning ANY number of tiles.
     values = tl.load(summary_values_ptr + previous, mask=has_previous, other=-1)
     heads = tl.load(summary_heads_ptr + previous, mask=has_previous, other=0)
     carries, _ = tl.associative_scan((values, heads), axis=0, combine_fn=_segmented_max_combine)
-    safe_indices = tl.minimum(indices, NUM_TILES - 1)
+    safe_indices = tl.minimum(indices, num_tiles - 1)
     tl.store(exclusive_carries_ptr + safe_indices, carries, mask=valid)
 
 
@@ -138,7 +138,7 @@ def _suffix_ingest_emit_kernel(
     NUM_BUCKETS: tl.constexpr,
     SLOTS: tl.constexpr,
     BLOCK: tl.constexpr,
-    P: tl.constexpr,  # per-doc record plane = cdiv(max_model_len, BLOCK)*BLOCK
+    P: tl.constexpr,  # active per-document record plane, padded to BLOCK
     SENTINEL: tl.constexpr,  # == 2 * NUM_BUCKETS * SLOTS, float32-exact
 ):
     """Append finished responses to the corpus and EMIT index records.

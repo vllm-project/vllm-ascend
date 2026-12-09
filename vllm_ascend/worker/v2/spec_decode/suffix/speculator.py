@@ -119,6 +119,9 @@ def _suffix_local_scan_kernel(
             tl.store(scratch_ptr + scratch_off, 0)
             return
         best1 = tl.max(tl.where(act0, Lp1 + pos.to(tl.int64), 0), axis=0)
+        if MAX_DEPTH == 1:
+            tl.store(scratch_ptr + scratch_off, best1)
+            return
         tail1 = tl.load(row + seq_len - 2)
         tok1 = tl.load(row + (base_pos - 2) + offs)
         active = act0 & (tok1 == tail1)
@@ -157,7 +160,7 @@ def _suffix_local_scan_kernel(
         return
 
     best1 = tl.max(tl.where(act0, Lp1 + pos.to(tl.int64), 0), axis=0)
-    if seq_len < 2:
+    if (MAX_DEPTH == 1) | (seq_len < 2):
         tl.store(scratch_ptr + scratch_off, best1)
         return
 
@@ -615,7 +618,10 @@ class SuffixSpeculator(BaseSpeculator):
         # runs the ingest chain, so no full-size buffers are held.
         c_slots = 2 * _BUCKET_SLOTS
         if self.has_corpus:
-            self.emit_p = triton.cdiv(self.max_model_len, _INGEST_BLOCK) * _INGEST_BLOCK
+            # Each retained document leaves one corpus slot for its separator.
+            # Keep tile zero for the separator and counters even at capacity one.
+            max_tokens = max(1, min(self.max_model_len, self.corpus_len - 1))
+            self.emit_p = triton.cdiv(max_tokens, _INGEST_BLOCK) * _INGEST_BLOCK
             self.emit_c_max = 2 * self.max_num_reqs * self.emit_p
             cmax = max(self.emit_c_max, 1)
             self.emit_keys = torch.zeros(cmax, dtype=torch.float32, device=device)
@@ -745,8 +751,8 @@ class SuffixSpeculator(BaseSpeculator):
             docs += [slot, start]
         if not docs:
             return
-        max_n = min(max_n, self.corpus_len - 1 if self.corpus_len > 1 else max_n)
-        max_emit_blocks = triton.cdiv(self.max_model_len, _INGEST_BLOCK)
+        max_n = min(max_n, self.corpus_len - 1)
+        max_emit_blocks = self.emit_p // _INGEST_BLOCK
         needed_emit_blocks = max(1, triton.cdiv(max_n, _INGEST_BLOCK))
         ingest_blocks = max_emit_blocks
         for _b in (1, 2, 3, 4, 6, 8, 10, 12):
@@ -754,7 +760,7 @@ class SuffixSpeculator(BaseSpeculator):
                 ingest_blocks = _b
                 break
         ingest_blocks = min(ingest_blocks, max_emit_blocks)
-        active_emit_p = min(self.emit_p, ingest_blocks * _INGEST_BLOCK)
+        active_emit_p = ingest_blocks * _INGEST_BLOCK
 
         num_docs = len(docs) // 2
         if self.num_docs + num_docs >= 1 << 31:
@@ -826,7 +832,7 @@ class SuffixSpeculator(BaseSpeculator):
                 esv,
                 esh,
                 eca,
-                NUM_TILES=T,
+                T,
                 CARRY_BLOCK=carry_block,
                 num_warps=4,
             )
@@ -870,6 +876,7 @@ class SuffixSpeculator(BaseSpeculator):
                 self._triton_kcache[emit_key] = k_emit
             else:
                 st = get_raw_stream(dev_idx)
+                # The Ascend launcher takes positional slots for constexpr arguments too.
                 k_emit.run(
                     num_docs,
                     ingest_blocks,
@@ -893,6 +900,12 @@ class SuffixSpeculator(BaseSpeculator):
                     doc_seq_out,
                     ek,
                     ev,
+                    _HASH_MUL,
+                    self.num_buckets,
+                    _BUCKET_SLOTS,
+                    _INGEST_BLOCK,
+                    active_emit_p,
+                    sentinel,
                 )
             sorted_keys, permutation = torch.sort(ek)
             sort_align = (((sorted_keys.data_ptr() & 15) == 0) << 0) | (((permutation.data_ptr() & 15) == 0) << 1)
@@ -931,15 +944,17 @@ class SuffixSpeculator(BaseSpeculator):
                     esv,
                     esh,
                     C,
+                    sentinel,
+                    _INGEST_BLOCK,
                 )
-            ssc_key = ("ssc", dev_idx, T, carry_block)
+            ssc_key = ("ssc", dev_idx, carry_block)
             k_ssc = self._triton_kcache.get(ssc_key)
             if k_ssc is None:
                 k_ssc = segment_scan_carries[(1,)](
                     esv,
                     esh,
                     eca,
-                    NUM_TILES=T,
+                    T,
                     CARRY_BLOCK=carry_block,
                     num_warps=4,
                 )
@@ -959,6 +974,8 @@ class SuffixSpeculator(BaseSpeculator):
                     esv,
                     esh,
                     eca,
+                    T,
+                    carry_block,
                 )
             stm_key = ("stm", dev_idx, (sorted_keys.data_ptr() & 15) == 0)
             k_stm = self._triton_kcache.get(stm_key)
@@ -991,6 +1008,8 @@ class SuffixSpeculator(BaseSpeculator):
                     eca,
                     self.table,
                     C,
+                    sentinel,
+                    _INGEST_BLOCK,
                 )
         # Publish staged state for the next batch only after the whole chain.
         self._corpus_state.copy_(self.ingest_out)
@@ -1202,6 +1221,8 @@ class SuffixSpeculator(BaseSpeculator):
                     self.scratch,
                     scr_stride,
                     lp1,
+                    self.max_depth,
+                    self.block_l,
                 )
 
             lf_key = ("lf", dev_idx, active_n_blocks == 1, active_nb_po2, write_req_drafts, p_align & 7)
@@ -1266,6 +1287,13 @@ class SuffixSpeculator(BaseSpeculator):
                     self.last_valid,
                     self.draft_token_confidence_probs,
                     self._corpus_llen,
+                    req_drafts_stride,
+                    self.has_corpus,
+                    self.enable_adaptive_verification,
+                    write_req_drafts,
+                    self.num_speculative_steps,
+                    k_po2,
+                    active_nb_po2,
                 )
 
             if self.has_corpus:
@@ -1322,6 +1350,13 @@ class SuffixSpeculator(BaseSpeculator):
                         self._corpus_vals,
                         self._corpus_cont_t,
                         self._corpus_llen,
+                        _HASH_MUL,
+                        self.num_buckets,
+                        _BUCKET_SLOTS,
+                        self.max_depth,
+                        depth_po2,
+                        self.num_speculative_steps,
+                        k_po2,
                     )
                 cb_key = ("cb", dev_idx, write_req_drafts, p_align & 5)
                 k_cb = self._triton_kcache.get(cb_key)
@@ -1374,5 +1409,11 @@ class SuffixSpeculator(BaseSpeculator):
                         self.last_bucket,
                         self.last_valid,
                         self.draft_token_confidence_probs,
+                        req_drafts_stride,
+                        self.enable_adaptive_verification,
+                        write_req_drafts,
+                        _BUCKET_SLOTS,
+                        self.num_speculative_steps,
+                        k_po2,
                     )
         return self.drafts[:num_reqs]
