@@ -20,12 +20,16 @@ from collections.abc import Iterable
 from copy import copy
 
 import torch
+import torch_npu
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.models.utils import maybe_prefix
 
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.utils import SWA_INT_MAX
 from vllm_ascend.models.dmtp2_residual import T1HiddenResidual, anchor_window_attention, target_mtp_weights
 from vllm_ascend.models.qwen3_dflash2 import (
     DFlash2Qwen3DecoderLayer,
@@ -35,6 +39,113 @@ from vllm_ascend.models.qwen3_dflash2 import (
 from vllm_ascend.worker.v2.spec_decode.dmtp2.config import DMTP2SpeculatorConfig
 
 _SUPPORTED_MTP_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"})
+_FIA_PAGE_SIZE = 128
+
+
+def _fia_window_inputs(anchors, tables, lengths, slots, window, page_size, pitch, slot_mapping):
+    """Trim whole pages and mask the partial first page equally for every query."""
+    batch = anchors.shape[0]
+    # Ascend parallel drafting already materializes the post-rejection
+    # seq_lens_list. Slice the common single-request case without device indexing.
+    kv_lengths = [end - max(0, end - slots - window) // page_size * page_size for end in lengths]
+    width = (max(kv_lengths) + page_size - 1) // page_size
+    if batch == 1:
+        start = max(0, lengths[0] - slots - window)
+        first = start // page_size
+        pages = tables[:1, first : first + width]
+        live = (lengths[0] - slots) // page_size
+        live_page = tables[:1, live : live + 1]
+        left_skip = start % page_size
+    else:
+        starts = (anchors[:, None] - window).clamp_min(0)
+        first = starts // page_size
+        columns = first + torch.arange(width, device=anchors.device)
+        pages = tables.gather(1, columns.clamp_max(tables.shape[1] - 1).long())
+        live_page = tables.gather(1, (anchors[:, None] // page_size).long())
+        left_skip = starts % page_size
+    # Page 0 is a sentinel and may contain NaNs. Redirect masked holes to
+    # a real page in this row before FIA reads K/V, even when the mask is set.
+    null = pages <= 0
+    pages = torch.where(null, live_page, pages)
+    lanes = torch.arange(width * page_size, device=anchors.device)
+    masked = lanes[None, :] < left_skip
+    masked |= null.unsqueeze(-1).expand(-1, -1, page_size).reshape(batch, -1)
+    mask = masked[:, None, None, :].expand(-1, 1, slots, -1).contiguous()
+    mapping = slot_mapping[: batch * slots]
+    if pitch != 1:
+        # The physical view spans both K and V pages. Only touch this
+        # component's pages and preserve PAD_SLOT_ID for inactive writes.
+        pages = pages * pitch
+        positions = anchors[:, None] + torch.arange(slots, device=anchors.device)
+        physical = pages.gather(1, (positions // page_size - first).long()).long()
+        mapping = torch.where(mapping < 0, mapping, (physical * page_size + positions % page_size).flatten())
+    return pages.int().contiguous(), kv_lengths, mask, mapping
+
+
+def _physical_pages(cache: torch.Tensor, pitch: int) -> torch.Tensor:
+    """Expose interleaved pages without a full-cache contiguous copy."""
+    if pitch == 1:
+        return cache
+    count = (cache.shape[0] - 1) * pitch + 1
+    return cache.as_strided((count, *cache.shape[1:]), (cache[0].numel(), *cache.stride()[1:]))
+
+
+def _paged_anchor_attention(
+    query, key, value, anchors, key_pages, value_pages, metadata, window, max_model_len, head_first, plans
+):
+    """Run non-causal FIA on the same anchor-relative prefix for all live slots."""
+    batch, slots, heads, dim = query.shape
+    page_size = key_pages.shape[2 if head_first else 1]
+    lengths = getattr(metadata, "seq_lens_list", None)
+    mapping = getattr(metadata, "slot_mapping", None)
+    # The runner clips positions and drops writes at the model limit. The
+    # dense path keeps all live K/V visible even for such a partial block.
+    if (
+        not lengths
+        or len(lengths) != batch
+        or min(lengths) < slots
+        or max(lengths) >= max_model_len
+        or mapping is None
+        or mapping.numel() < batch * slots
+        or page_size != _FIA_PAGE_SIZE
+        or key_pages.shape[0] == 0
+        or max(lengths) > metadata.block_tables.shape[1] * page_size
+        or key_pages.stride() != value_pages.stride()
+        or not key_pages[0].is_contiguous()
+    ):
+        return None
+    pitch, remainder = divmod(key_pages.stride(0), key_pages[0].numel())
+    if remainder or pitch < 1:
+        return None
+    tables = metadata.block_tables
+    plan_key = (id(metadata), window, page_size, pitch)
+    if plan_key not in plans:
+        plans[plan_key] = _fia_window_inputs(anchors, tables, lengths, slots, window, page_size, pitch, mapping)
+    pages, kv_lengths, mask, mapping = plans[plan_key]
+    k_cache = _physical_pages(key_pages, pitch)
+    v_cache = _physical_pages(value_pages, pitch)
+    # DFlash allocates these lookahead slots and refreshes accepted rows
+    # from verifier hidden states before the next proposal.
+    DeviceOperator.reshape_and_cache(
+        key.flatten(0, 1), value.flatten(0, 1), k_cache, v_cache, mapping, use_bnsd=head_first
+    )
+    output, _ = torch_npu.npu_fused_infer_attention_score(
+        query=query.transpose(1, 2).contiguous(),
+        key=k_cache if head_first else k_cache.flatten(2),
+        value=v_cache if head_first else v_cache.flatten(2),
+        input_layout="BNSD",
+        num_heads=heads,
+        num_key_value_heads=key.shape[2],
+        scale=dim**-0.5,
+        block_table=pages,
+        block_size=page_size,
+        actual_seq_lengths_kv=kv_lengths,
+        atten_mask=mask,
+        sparse_mode=0,
+        pre_tokens=SWA_INT_MAX,
+        next_tokens=SWA_INT_MAX,
+    )
+    return output.transpose(1, 2)
 
 
 class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
@@ -50,6 +161,7 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
         # when only a short sliding window is attended. Keep scaled RoPE's
         # original frequency parameters; its cache may already include scaling.
         max_model_len = vllm_config.model_config.max_model_len
+        self.max_model_len = max_model_len
         rope_parameters = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
         if rope_parameters.get("rope_type", rope_parameters.get("type", "default")) == "default":
             layer_config.max_position_embeddings = max(config.max_position_embeddings, max_model_len)
@@ -64,7 +176,8 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
     def attend(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         attention = self.self_attn
         layer = attention.attn
-        metadata = get_forward_context().attn_metadata
+        context = get_forward_context()
+        metadata = context.attn_metadata
         if metadata is None:  # memory profiling before pages have been allocated
             return super().attend(positions, hidden_states)
         tables = metadata[layer.layer_name].block_tables
@@ -83,19 +196,33 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
         key_pages, value_pages = layer.kv_cache
         if key_pages.dtype != k.dtype or value_pages.dtype != v.dtype:
             raise ValueError("T1 residual window attention requires unquantized draft KV matching the draft dtype")
-        if getattr(layer.impl, "use_bnsd_kv_cache", False):
-            key_pages, value_pages = key_pages.transpose(1, 2), value_pages.transpose(1, 2)
+        head_first = getattr(layer.impl, "use_bnsd_kv_cache", False)
         rows = (requests, self.slots, -1, dim)
-        output = anchor_window_attention(
-            q.reshape(rows),
-            k.reshape(rows),
-            v.reshape(rows),
-            positions[: active : self.slots],
-            key_pages,
-            value_pages,
-            tables[:requests],
-            self.window,
-        )
+        q, k, v = q.reshape(rows), k.reshape(rows), v.reshape(rows)
+        anchors = positions[: active : self.slots]
+        output = None
+        if q.device.type == "npu" and q.dtype in (torch.float16, torch.bfloat16):
+            # Scoped to this proposal: tables and sequence lengths change on rejection.
+            plans = getattr(context, "additional_kwargs", {}).setdefault("dmtp_window_plans", {})
+            output = _paged_anchor_attention(
+                q,
+                k,
+                v,
+                anchors,
+                key_pages,
+                value_pages,
+                metadata[layer.layer_name],
+                self.window,
+                self.max_model_len,
+                head_first,
+                plans,
+            )
+            if output is not None:
+                logger.info_once("DMTP2 anchor attention is using paged FIA.")
+        if output is None:
+            if head_first:
+                key_pages, value_pages = key_pages.transpose(1, 2), value_pages.transpose(1, 2)
+            output = anchor_window_attention(q, k, v, anchors, key_pages, value_pages, tables[:requests], self.window)
         output, _ = attention.o_proj(output.reshape(active, attention.q_size))
         return nn.functional.pad(output, (0, 0, 0, tokens - active))
 

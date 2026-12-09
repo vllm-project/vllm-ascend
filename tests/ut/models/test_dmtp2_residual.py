@@ -205,3 +205,83 @@ def test_window_layer_reads_current_page_table_and_ignores_padded_tail(monkeypat
         torch.testing.assert_close(got[:3], expected.reshape(3, 8))
         assert got[3].count_nonzero() == 0
         tables = tables.flip(1)
+
+
+@pytest.mark.parametrize("head_first", [False, True])
+@pytest.mark.parametrize("pitch", [1, 2, 3])
+@pytest.mark.parametrize("batch", [1, 4])
+def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, batch):
+    """Emulate paged BNSD reads and scatter, including a rejected proposal."""
+    torch.manual_seed(29)
+    slots, heads, dim, page_size = 8, 2, 8, 128
+    window = 2048
+    tables = torch.randperm(batch * 20).reshape(batch, 20).int() + 1
+    tables[0, 3] = 0
+    shape = (heads, page_size, dim) if head_first else (page_size, heads, dim)
+    if pitch == 1:
+        kp, vp = torch.randn(2, tables.numel() + 1, *shape)
+    else:
+        storage = torch.randn(tables.numel() + 1, pitch, *shape)
+        kp, vp = storage[:, 0], storage[:, 1]
+    kp[0].fill_(torch.nan)
+    vp[0].fill_(torch.nan)
+
+    def token_major(cache):
+        return cache.transpose(1, 2) if head_first else cache.reshape(-1, page_size, heads, dim)
+
+    def scatter(k, v, k_cache, v_cache, mapping, *, use_bnsd):
+        assert use_bnsd == head_first
+        assert k_cache.is_contiguous() and v_cache.is_contiguous()
+        pages, lanes = mapping // page_size, mapping % page_size
+        token_major(k_cache)[pages, lanes] = k
+        token_major(v_cache)[pages, lanes] = v
+
+    def fia(*, query, key, value, block_table, actual_seq_lengths_kv, atten_mask, **kwargs):
+        assert kwargs["input_layout"] == "BNSD" and kwargs["sparse_mode"] == 0
+        assert kwargs["block_size"] == page_size
+        assert block_table.dtype == torch.int32
+        assert atten_mask.shape == (batch, 1, slots, block_table.shape[1] * page_size)
+        assert not (block_table == 0).any()
+        outputs = []
+
+        def read(cache, row, count):
+            rows = token_major(cache)[block_table[row].long()].flatten(0, 1)[:count]
+            return rows.transpose(0, 1).repeat_interleave(2, dim=0)
+
+        for i, length in enumerate(actual_seq_lengths_kv):
+            outputs.append(
+                F.scaled_dot_product_attention(
+                    query[i],
+                    read(key, i, length),
+                    read(value, i, length),
+                    attn_mask=~atten_mask[i, :, :, :length],
+                    scale=kwargs["scale"],
+                )
+            )
+        return torch.stack(outputs), None
+
+    monkeypatch.setattr(qwen3_dmtp2.DeviceOperator, "reshape_and_cache", scatter)
+    monkeypatch.setattr(qwen3_dmtp2.torch_npu, "npu_fused_infer_attention_score", fia)
+    # Include a short sequence, a live block crossing a page, a non-aligned
+    # left edge, and an aligned window. Reuse the cache after partial rejection.
+    for step in (0, 2):
+        anchors = torch.tensor([2173, 125, 0, 2304][:batch]) + step
+        positions = anchors[:, None] + torch.arange(slots)
+        mapping = (tables.gather(1, positions // page_size).long() * page_size + positions % page_size).flatten()
+        meta = SimpleNamespace(block_tables=tables, slot_mapping=mapping, seq_lens_list=(anchors + slots).tolist())
+        q = torch.randn(batch, slots, heads * 2, dim)
+        k, v = torch.randn(2, batch, slots, heads, dim)
+        expected = anchor_window_attention(q, k, v, anchors, token_major(kp), token_major(vp), tables, window)
+        before_k, before_v = kp.clone(), vp.clone()
+        actual = qwen3_dmtp2._paged_anchor_attention(q, k, v, anchors, kp, vp, meta, window, 4096, head_first, {})
+        torch.testing.assert_close(actual, expected)
+        for before, cache, live in ((before_k, kp, k), (before_v, vp, v)):
+            token_major(before)[mapping // page_size, mapping % page_size] = live.flatten(0, 1)
+            torch.testing.assert_close(cache, before, equal_nan=True)
+
+
+def test_paged_anchor_declines_clipped_query_before_cache_write():
+    q, k, v = torch.randn(3, 1, 8, 2, 8)
+    kp, vp = torch.randn(2, 3, 128, 2, 8)
+    meta = SimpleNamespace(seq_lens_list=[256], slot_mapping=torch.full((8,), -1), block_tables=torch.tensor([[1, 2]]))
+    assert qwen3_dmtp2._paged_anchor_attention(q, k, v, torch.tensor([253]), kp, vp, meta, 128, 256, False, {}) is None
