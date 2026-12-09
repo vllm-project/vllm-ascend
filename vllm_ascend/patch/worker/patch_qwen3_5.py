@@ -21,7 +21,6 @@ import os
 from functools import wraps
 
 import torch
-import torch_npu
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
@@ -144,9 +143,6 @@ def _install_dense_sp_fused_op(proj, op_cls) -> bool:
         return False
     weight = getattr(proj, "weight", None)
     if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.dtype not in _DENSE_SP_FUSED_DTYPES:
-        return False
-    fused_op_name = "npu_all_gather_base_mm" if op_cls is DenseSpAllGatherMmOp else "npu_mm_reduce_scatter_base"
-    if not callable(getattr(torch_npu, fused_op_name, None)):
         return False
     proj.custom_op = op_cls(proj)
     return True

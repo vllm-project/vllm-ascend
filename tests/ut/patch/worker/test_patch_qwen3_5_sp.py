@@ -620,8 +620,6 @@ class TestInstallDenseSpFusedOps:
     @pytest.fixture(autouse=True)
     def _install_env(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: _make_fake_tp_group(2))
-        monkeypatch.setattr(patch_qwen3_5.torch_npu, "npu_all_gather_base_mm", lambda *a, **k: None, raising=False)
-        monkeypatch.setattr(patch_qwen3_5.torch_npu, "npu_mm_reduce_scatter_base", lambda *a, **k: None, raising=False)
 
     def _eligible_proj(self, **overrides):
         weight = torch.randn(4, 6, dtype=torch.bfloat16)
@@ -656,19 +654,12 @@ class TestInstallDenseSpFusedOps:
         proj.gather_output = True
         assert patch_qwen3_5._install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpAllGatherMmOp) is False
 
-    def test_skips_when_the_fused_kernel_is_unavailable(self, monkeypatch):
-        monkeypatch.delattr(patch_qwen3_5.torch_npu, "npu_mm_reduce_scatter_base", raising=False)
-        proj = self._eligible_proj()
-        assert patch_qwen3_5._install_dense_sp_fused_op(proj, patch_qwen3_5.DenseSpMmReduceScatterOp) is False
-
 
 class TestDenseSpLayerInitFusedOps:
     @pytest.fixture(autouse=True)
     def _init_env(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(patch_qwen3_5, "get_tp_group", lambda: _make_fake_tp_group(2))
         monkeypatch.setattr(patch_qwen3_5, "enable_dense_sp", lambda vllm_config=None: True)
-        monkeypatch.setattr(patch_qwen3_5.torch_npu, "npu_all_gather_base_mm", lambda *a, **k: None, raising=False)
-        monkeypatch.setattr(patch_qwen3_5.torch_npu, "npu_mm_reduce_scatter_base", lambda *a, **k: None, raising=False)
 
     def _make_layer_with_fusable_projections(self, layer_type: str):
         layer = _make_layer(layer_type)
