@@ -95,6 +95,24 @@ if(SOC_VERSION MATCHES "ascend910_93.*")
   find_package(OpenMP REQUIRED)
 endif()
 
+if(SOC_VERSION MATCHES "ascend910_93.*")
+  find_program(A3_VERIFY_BISHENG bisheng
+    HINTS "${ASCEND_HOME_PATH}/compiler/ccec_compiler/bin" "${ASCEND_HOME_PATH}/bin")
+  if(NOT A3_VERIFY_BISHENG)
+    message(FATAL_ERROR "bisheng is required to build A3 KDA Verify")
+  endif()
+  set(A3_VERIFY_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kda_verify/a3_paged_verify.asc")
+  set(A3_VERIFY_LIBRARY "${CMAKE_CURRENT_BINARY_DIR}/libvllm_ascend_a3_kda_verify.so")
+  add_custom_command(
+    OUTPUT "${A3_VERIFY_LIBRARY}"
+    COMMAND "${A3_VERIFY_BISHENG}" -O2 --cce-auto-sync=off --npu-arch=dav-2201
+            -shared -fPIC -Wl,-soname,libvllm_ascend_a3_kda_verify.so
+            "${A3_VERIFY_SOURCE}" -o "${A3_VERIFY_LIBRARY}"
+    DEPENDS "${A3_VERIFY_SOURCE}"
+    VERBATIM)
+  add_custom_target(a3_kda_verify_kernel DEPENDS "${A3_VERIFY_LIBRARY}")
+endif()
+
 include_directories(
   ${pybind11_INCLUDE_DIRS}
   ${PYTHON_INCLUDE_PATH}
@@ -116,6 +134,13 @@ pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+if(TARGET a3_kda_verify_kernel)
+  target_sources(vllm_ascend_C PRIVATE csrc/kda_verify/a3_paged_verify.cpp)
+  add_dependencies(vllm_ascend_C a3_kda_verify_kernel)
+  target_link_libraries(vllm_ascend_C PRIVATE "${A3_VERIFY_LIBRARY}")
+  install(FILES "${A3_VERIFY_LIBRARY}" DESTINATION "${VLLM_ASCEND_INSTALL_PATH}")
 endif()
 
 # Detect aclrtMemcpyBatchAsync availability (CANN 8.5+)

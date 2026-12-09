@@ -418,6 +418,21 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}'
         ```
 
+        **Native RecoverSSM Verify on A3**
+
+        For an A/B test, use the same wheel and DSpark settings for both runs. Keep the
+        Prefill configuration fixed and add
+        `"ascend_fusion_config":{"enable_native_kda_recoverssm_verify":true}` to the Decode
+        `--additional-config` JSON for the enabled run. The flag defaults to `false`.
+
+        Include a Decode graph capture size of 64 tokens and exercise a batch with 16
+        requests in Verify (four tokens per request). If setting `cudagraph_capture_sizes`
+        explicitly, include the other capture sizes needed by your workload. Confirm
+        `PagedRawVerify` or `A3KDAVerify` in the Decode trace using the
+        [service profiling guide](../../developer_guide/performance_and_debug/service_profiling_guide.md).
+        Run the performance comparison with profiling disabled and compare generated tokens,
+        DSpark acceptance, output-token throughput, and inter-token latency.
+
 === "950DT Products"
 
     On 950DT Products, the Prefill instance uses DP1 / PP4 / PCP8 / DCP8 / TP1 with layer partition `24,24,24,21`. The Decode instance uses DP4 / TP8 / DCP8. Only P0 exposes a Prefill API; P1–P3 use `--headless`, and all four Decode nodes expose APIs.

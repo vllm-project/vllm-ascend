@@ -683,6 +683,7 @@ def kda_recoverssm_verify(
     normalized_key_cache: torch.Tensor | None = None,
     *,
     store_raw_gate: bool = True,
+    allow_a3_fused: bool = False,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
@@ -756,6 +757,50 @@ def kda_recoverssm_verify(
     ):
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
     if total_tokens == 0:
+        return out
+
+    # ACLGraph replays can change page IDs and row lengths. Use metadata shapes
+    # and strides here so selection stays fixed for the life of the captured graph.
+    if (
+        allow_a3_fused
+        and device.type == "npu"
+        and spec_query_len == 4
+        and key_dim == value_dim == 128
+        and num_heads == 6
+        and 10 <= batch <= 32
+        and total_tokens == batch * spec_query_len
+        and store_raw_gate
+        and decay_cache is None
+        and normalized_key_cache is None
+        and lower_bound is not None
+        and q.dtype == k.dtype == v.dtype == raw_g.dtype == raw_beta.dtype == out.dtype == torch.bfloat16
+        and checkpoint_state.dtype == A_log.dtype == dt_bias.dtype == torch.float32
+        and query_start_loc.dtype == state_indices.dtype == torch.int32
+        and query_start_loc.ndim == state_indices.ndim == 1
+        and q.stride(1) == k.stride(1) == v.stride(1)
+        and min(q.stride(1), raw_beta.stride(1), state_indices.stride(0)) > 0
+        and all(
+            tensor.is_contiguous()
+            for tensor in (raw_g, out, checkpoint_state, correction_cache, kg_cache, query_start_loc)
+        )
+        and hasattr(torch.ops._C_ascend, "a3_kda_verify")
+    ):
+        torch.ops._C_ascend.a3_kda_verify(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            dt_bias,
+            checkpoint_state,
+            query_start_loc,
+            state_indices,
+            lower_bound,
+            out,
+            correction_cache,
+            kg_cache,
+        )
         return out
 
     block_k = triton.next_power_of_2(key_dim)
