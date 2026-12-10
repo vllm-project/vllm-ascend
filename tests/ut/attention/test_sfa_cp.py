@@ -32,7 +32,6 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     PreprocessType,
 )
-from vllm_ascend.attention.utils import split_decodes_and_prefills
 from vllm_ascend.quantization.methods import (
     AscendLinearScheme,
     AscendW8A8DynamicLinearMethod,
@@ -2448,55 +2447,53 @@ def test_sfa_pcp_dcp_shared_index_and_empty_ranks(has_indexer, num_actual_tokens
     assert events == ["cache_write", "kv_gather", "wait"] + after_wait
 
 
-def test_sfa_pcp_dcp_draft_verification_gathers_weights_after_merge():
+@pytest.mark.parametrize("capture_state", [AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding])
+def test_sfa_pcp_dcp_draft_verification_uses_decode_capture_projection(capture_state):
     # MRv2 verifies one draft token alongside the regular decode token.
     scheduled = np.array([2], dtype=np.int32)
+    common = _make_sfa_split_common([2], [False], actual=2, threshold=2)
+    common.seq_lens.fill_(10)
+    common.positions += 8
+    common.dcp_local_seq_lens = None
     state = build_attn_state(
         SimpleNamespace(model_config=SimpleNamespace(runner_type="generate")),
-        np.array([10], dtype=np.int32),
+        common.seq_lens.numpy(),
         1,
         scheduled,
         scheduled - 1,
     )
     assert state is AscendAttentionState.ChunkedPrefill
-    common = SimpleNamespace(
-        num_reqs=1,
-        num_actual_tokens=2,
-        max_query_len=2,
-        query_start_loc_cpu=torch.tensor([0, 2]),
-        is_prefilling=torch.tensor([False]),
-    )
-    _, num_prefills, _, _ = split_decodes_and_prefills(common, decode_threshold=2, treat_short_extends_as_decodes=False)
-    assert num_prefills == 0
-    events, mode = _run_sfa_forward(attn_state=state)
-    assert mode is OProjectionMode.FULL_WEIGHT
-    assert events == [
-        "cache_write",
-        "query_gather",
-        "indexer",
-        "wait",
-        "attention",
-        "merge",
-        "o_proj_gather",
-        "o_proj_forward",
-    ]
+    builder = _make_builder()
+    builder.dcp_size = 4
+    builder.use_dcp = True
+    builder.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    builder.decode_threshold = 2
+    builder.max_local_block_table_cols = 1
+    builder.dcp_local_seq_lens_buf = torch.empty_like(common.seq_lens)
+    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.seq_lens = common.seq_lens
+    builder._build_with_metadata_view(common, lambda: metadata)
+    assert metadata.num_prefills == 0 and metadata.dcp_context.kv_gather_block_ids is None
+
+    eager = _run_sfa_forward(attn_state=state, dcp_context=metadata.dcp_context)
+    capture = _run_sfa_forward(attn_state=capture_state, dcp_context=metadata.dcp_context)
+    assert eager == capture
+    events, mode = eager
+    assert mode is OProjectionMode.LOCAL_WEIGHT
+    assert events == ["cache_write", "query_gather", "indexer", "wait", "attention", "merge", "o_proj_forward"]
 
 
-def test_sfa_pcp_dcp_attention_failure_skips_deferred_weight_gather():
+def test_sfa_pcp_dcp_history_wait_failure_skips_weight_gather():
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     projection = Mock(uses_full_weight=True)
     impl._parallel_o_proj = projection
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.dcp_context = SimpleNamespace(kv_gather_block_ids=None)
-    error = RuntimeError("DCP output merge failed")
-    with (
-        patch("vllm_ascend.attention.sfa_v1.attention_transfer_window") as transfer_window,
-        pytest.raises(RuntimeError) as caught,
-        impl._attention_window(metadata),
-    ):
-        raise error
+    error = RuntimeError("DCP history gather failed")
+    metadata.dcp_context = SimpleNamespace(kv_gather_block_ids=torch.tensor([0]), gather_context=Mock())
+    metadata.dcp_context.gather_context.wait.side_effect = error
+    with pytest.raises(RuntimeError) as caught:
+        impl._prefetch_o_proj_before_attention(metadata)
     assert caught.value is error
-    transfer_window.return_value.__exit__.assert_called_once()
     projection.all_gather_weights.assert_not_called()
 
 
@@ -2508,6 +2505,7 @@ def _run_sfa_forward(
     prefill=False,
     global_prefill=False,
     attn_state=None,
+    dcp_context=None,
     has_indexer=True,
     num_actual_tokens=2,
 ):
@@ -2558,6 +2556,15 @@ def _run_sfa_forward(
     metadata.uses_pcp_sharded_layout = True
     if attn_state is None:
         attn_state = AscendAttentionState.ChunkedPrefill if prefill else AscendAttentionState.DecodeOnly
+    if dcp_context is None:
+        dcp_context = SimpleNamespace(
+            slot_mapping=slots,
+            block_table=torch.tensor([[0, 1]]),
+            seq_lens=lengths,
+            kv_gather_block_ids=torch.arange(2) if prefill or global_prefill else None,
+            kv_gather_block_table=torch.tensor([[0, 1]]),
+            gather_context=None,
+        )
     vars(metadata).update(
         num_actual_tokens=num_actual_tokens,
         num_input_tokens=2,
@@ -2571,14 +2578,7 @@ def _run_sfa_forward(
         cum_query_lens=lengths,
         seq_lens=lengths,
         attn_state=attn_state,
-        dcp_context=SimpleNamespace(
-            slot_mapping=slots,
-            block_table=torch.tensor([[0, 1]]),
-            seq_lens=lengths,
-            kv_gather_block_ids=torch.arange(2) if prefill or global_prefill else None,
-            kv_gather_block_table=torch.tensor([[0, 1]]),
-            gather_context=None,
-        ),
+        dcp_context=dcp_context,
     )
     impl._compose_sfa_kv_cache = Mock(return_value=cache)
     impl._get_indexer_attn_metadata = Mock(

@@ -74,17 +74,20 @@ def sfa_impl(request, monkeypatch):
 def _metadata(attn_state, *, global_prefill=False):
     lengths = torch.tensor([1])
     slots = torch.tensor([0])
+    prefill = attn_state is AscendAttentionState.ChunkedPrefill
     metadata = object.__new__(AscendSFADCPMetadata)
     vars(metadata).update(
         attn_state=attn_state,
         pcp_has_global_prefill=global_prefill,
-        num_prefills=int(global_prefill),
+        num_prefills=int(prefill),
         num_input_tokens=1,
         cum_query_lens=lengths,
         seq_lens=lengths,
         slot_mapping=slots,
         pcp_slot_mapping=slots,
-        dcp_context=SimpleNamespace(slot_mapping=slots),
+        dcp_context=SimpleNamespace(
+            slot_mapping=slots, kv_gather_block_ids=slots if prefill or global_prefill else None
+        ),
     )
 
     return metadata
