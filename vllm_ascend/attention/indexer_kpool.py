@@ -340,6 +340,11 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # AttentionGroup.create_metadata_builders() passes a copied spec whose
         # block_size is the final per-group kernel block size.
         self.kernel_block_size = kv_cache_spec.block_size
+        if self.kernel_block_size <= 0 or self.logical_block_size % self.kernel_block_size:
+            raise ValueError(
+                "GLM-Next logical block size must contain whole kernel blocks: "
+                f"logical={self.logical_block_size}, kernel={self.kernel_block_size}."
+            )
         self.compress_ratio = compress_ratio
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -352,11 +357,6 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         spec_config = getattr(vllm_config, "speculative_config", None)
         self.decode_threshold = 1 + (spec_config.num_speculative_tokens if spec_config is not None else 0)
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
-        if self.kernel_block_size <= 0 or self.logical_block_size % self.kernel_block_size:
-            raise ValueError(
-                "GLM-Next logical block size must contain whole kernel blocks: "
-                f"logical={self.logical_block_size}, kernel={self.kernel_block_size}."
-            )
         if self.kernel_block_size % self.compress_ratio:
             raise ValueError(
                 "GLM-Next kernel block size must be divisible by the compression "
@@ -1148,7 +1148,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         global_pools = (metadata.positions[: rows.numel()] + 1) // self.index_kpool
         cycle = group.world_size * interleave
         local_pools = global_pools // cycle * interleave
-        local_pools += (global_pools % cycle - group.rank_in_group * interleave).clamp(0, interleave)
+        # The unfinished cycle contributes zero pools until it reaches this rank's stripe.
+        local_pools += (global_pools % cycle - group.rank_in_group * interleave).clamp(min=0, max=interleave)
         local_pools.masked_fill_(request_ids == query_ends.numel(), 0)
         block_table = metadata.block_table.index_select(0, request_ids.clamp(max=query_ends.numel() - 1))
         # The nonempty adapter reads one pool even for an empty rank or padding.
