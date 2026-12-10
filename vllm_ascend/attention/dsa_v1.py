@@ -766,13 +766,17 @@ def build_vision_bidirectional_swa_indices(
         and block_table.dtype == torch.int32
         and block_table.stride(1) == 1
         and block_table.shape[1] > 0
+        and query_start_loc.dtype == seq_lens.dtype == torch.int32
         and block_size in (32, 64, 128)
         and num_tokens > 0
     ):
+        # The runner uses int32 sequence lengths and query offsets. The token
+        # index arange widens these derived intervals to int64 in the tensor path.
+        lengths_i32 = visible_lens.to(torch.int32)
         indices = expand_vision_swa_indices(
-            block_table, req_ids, start_positions, visible_lens, block_size, index_width
+            block_table, req_ids.to(torch.int32), start_positions.to(torch.int32), lengths_i32, block_size, index_width
         )
-        return indices, visible_lens.to(torch.int32)
+        return indices, lengths_i32
 
     columns = torch.arange(index_width, device=block_table.device)
     visible = columns.unsqueeze(0) < visible_lens.unsqueeze(1)

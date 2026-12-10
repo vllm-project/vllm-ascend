@@ -40,7 +40,7 @@ def _expand_vision_swa_indices_kernel(
     left = tl.load(table_row + left_page, live_group, other=0)
     right = tl.load(table_row + right_page, live_group, other=0)
 
-    offset = (start & (page_size - 1)).to(tl.int32)
+    offset = start & (page_size - 1)
     shifted = offset[:, None, None] + lane[None, None, :]
     block = tl.where(shifted < page_size, left[:, :, None], right[:, :, None])
     slot = block * page_size + (shifted & (page_size - 1))
@@ -58,7 +58,7 @@ def expand_vision_swa_indices(
     block_size: int,
     width: int,
 ) -> torch.Tensor:
-    """Expand contiguous int64 token metadata into int32 paged KV indices.
+    """Expand contiguous int32 token metadata into int32 paged KV indices.
 
     The int32 block table must have contiguous columns. The caller supplies
     valid request IDs and a power-of-two page size. The output is [tokens, 1,

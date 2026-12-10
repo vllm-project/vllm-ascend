@@ -15,6 +15,7 @@ def test_vision_swa_indices(block_size, graph, monkeypatch):
     calls = []
 
     def record_launch(*args):
+        assert args[1].dtype == args[2].dtype == args[3].dtype == torch.int32
         calls.append(True)
         return expand(*args)
 
@@ -51,6 +52,22 @@ def test_vision_swa_indices(block_size, graph, monkeypatch):
 
     expected = build(table, starts, lengths)
     assert len(calls) == 1 + graph
+    for tensor, reference in zip(actual, expected):
+        torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+
+
+def test_vision_swa_indices_wide_sequence_fallback(monkeypatch):
+    def unexpected_launch(*args):
+        pytest.fail("wide sequence lengths must use the tensor path")
+
+    monkeypatch.setattr(dsa_v1, "expand_vision_swa_indices", unexpected_launch)
+    table = torch.tensor([[2, 4]], dtype=torch.int32)
+    starts = torch.tensor([0, 8], dtype=torch.int32)
+    lengths = torch.tensor([2**31 + 256], dtype=torch.int64)
+    expected = dsa_v1.build_vision_bidirectional_swa_indices(table, 128, 1024, 32, starts, lengths, {}, 8)
+    actual = dsa_v1.build_vision_bidirectional_swa_indices(
+        table.npu(), 128, 1024, 32, starts.npu(), lengths.npu(), {}, 8
+    )
     for tensor, reference in zip(actual, expected):
         torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 

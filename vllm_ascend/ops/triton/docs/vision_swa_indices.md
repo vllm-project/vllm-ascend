@@ -19,9 +19,9 @@ It was validated on Ascend 910B3 with eager execution and ACLGraph replay.
 | Parameter | Input/output | Dtype | Shape or value |
 | --- | --- | --- | --- |
 | `block_table` | Input | int32 | `[requests, pages]`, unit column stride |
-| `request_ids` | Input | int64 | `[tokens]`, valid block-table row for each query |
-| `starts` | Input | int64 | `[tokens]`, first visible logical token |
-| `lengths` | Input | int64 | `[tokens]`, visible interval length |
+| `request_ids` | Input | int32 | `[tokens]`, valid block-table row for each query |
+| `starts` | Input | int32 | `[tokens]`, first visible logical token |
+| `lengths` | Input | int32 | `[tokens]`, visible interval length |
 | `block_size` | Input | int | 32, 64, or 128 |
 | `width` | Input | int | SWA window size plus maximum image-token count |
 | Return value | Output | int32 | `[tokens, 1, width]`, contiguous |
@@ -29,8 +29,10 @@ It was validated on Ascend 910B3 with eager execution and ACLGraph replay.
 ## Constraints
 
 The builder passes nonempty token and page dimensions and contiguous per-token
-metadata on the same device. The table can have a padded row stride. Other
-layouts and page sizes use the builder's tensor implementation. The kernel uses
+metadata on the same device. The table can have a padded row stride. The
+builder enables Triton for int32 query offsets and sequence lengths. It converts
+the derived token metadata to int32 before launch and uses its tensor path for
+wider inputs, unsupported layouts and other page sizes. The kernel uses
 fixed tile sizes and runtime token counts, widths, and row strides. Page size
 determines the compile-time shift and mask. Graph replay allows metadata values
 to change while the captured tensor shapes and addresses are fixed.
