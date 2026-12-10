@@ -52,7 +52,6 @@ from vllm_ascend.utils import (
     model_uses_kpool_indexer,
     vllm_version_is,
 )
-from vllm_ascend.worker.spec_decode_utils import get_num_scheduled_spec_tokens
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
@@ -554,15 +553,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        verification_width = (
-            self.vllm_config.num_speculative_tokens
-            if vllm_version_is("0.35.0")
-            else self.vllm_config.num_spec_tokens_for_verification
-        )
-        num_scheduled_spec_tokens = min(
-            verification_width,
-            get_num_scheduled_spec_tokens(self.vllm_config, verification_width),
-        )
+        num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
         if not for_capture and num_scheduled_spec_tokens > 0:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
