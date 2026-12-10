@@ -412,7 +412,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             scale_slots.reshape(-1, 1),
             scale.reshape(-1, 1),
         )
-        value_int8 = (value / self.int8_v_scale.to(value.dtype)).round().clamp(-127, 127).to(torch.int8)
+        # Divide in FP32 (bf16/fp32 promotion): the operator restores with the
+        # same unrounded FP32 table, so the division must see it unrounded —
+        # a bf16 downcast would bias dequantized V once calibrated scales
+        # dock, and the fused kernel divides in FP32 too.
+        value_int8 = (value / self.int8_v_scale).round().clamp(-127, 127).to(torch.int8)
         return key_int8.view_as(key), value_int8
 
     def get_attn_backend(self) -> type[AscendMiniMaxM3SparseBackend]:

@@ -195,20 +195,14 @@ def test_minimax_qknorm_rope_cache_int8_main_kv(num_tokens, nq, nkv, nih):
     _assert_int8_near_tie(got_k, ref_k, krows, ref_s)
 
     # V: divide out the static per-channel table before the same rounding.
-    # Match _quantize_kv_int8's eager semantics: the FP32 table is cast to the
-    # value dtype and the division happens in BF16, so the reference quotient
-    # must round-trip through BF16 as well (a pure-FP32 quotient rounds
-    # 66.666 -> 67 where the BF16 quotient 66.5 rounds to 66).
-    vrows = vc0.view(-1, nkv, head_dim)[sl]
-    v_s_bf = v_scale.to(vrows.dtype)
-    q_bf = vrows / v_s_bf
-    ref_v = torch.round(q_bf).clamp_(min=-127, max=127).to(torch.int8)
+    # Both writers divide in FP32 (bf16/fp32 promotion) against the unrounded
+    # table, symmetric with the GBSA reader that restores int8 * FP32 table —
+    # a BF16 detour would round 3.125 / 0.046875 as 66.5 -> 66 instead of the
+    # FP32 66.666 -> 67 and bias dequantized V once calibrated scales dock.
+    vrows = vc0.view(-1, nkv, head_dim)[sl].to(torch.float32)
+    ref_v = torch.round(vrows / v_scale.unsqueeze(0)).clamp_(min=-127, max=127).to(torch.int8)
     got_v = vc8.view(-1, nkv, head_dim)[sl]
-    _assert_int8_near_tie(
-        got_v, ref_v,
-        q_bf.to(torch.float32),
-        v_s_bf.to(torch.float32).unsqueeze(0).expand_as(vrows),
-    )
+    _assert_int8_near_tie(got_v, ref_v, vrows, v_scale.unsqueeze(0).expand_as(vrows))
 
     # 3) K-scale ledger lands at the [page, head, token] address of each slot.
     page, off = sl // block_size, sl % block_size
@@ -237,14 +231,16 @@ def test_minimax_qknorm_rope_cache_int8_main_kv(num_tokens, nq, nkv, nih):
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="Requires Ascend A2/A3",
 )
-def test_minimax_qknorm_rope_cache_int8_v_matches_eager_bf16_division():
-    """The fused V writer must match _quantize_kv_int8's BF16 division.
+def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
+    """Both V writers must divide in FP32 against the unrounded table.
 
     Review example: v = 3.125, scale = 0.046875. The exact quotient is
-    66.666...; the BF16 division result is 66.5, which round() (RNE) maps
-    to 66, while a pure-FP32 quotient 66.666 rounds to 67. The eager writer
-    and the fused kernel share one static per-channel V table, so both must
-    agree element-for-element.
+    66.666..., which FP32 rounds to 67. A BF16 detour (table downcast or
+    quotient on the BF16 grid) lands on 66.5 and rounds to 66. GBSA restores
+    V as int8 * the unrounded FP32 table, so quantizing against anything but
+    the unrounded table biases dequantized V; the eager writer and the fused
+    kernel share one static per-channel table and must agree element-for-
+    element.
     """
     head_dim, rotary_dim = 128, 64
     num_blocks, block_size = 64, 128
@@ -278,10 +274,12 @@ def test_minimax_qknorm_rope_cache_int8_v_matches_eager_bf16_division():
 
     got = vc.view(-1, nkv, head_dim)[:num_tokens]
     # Eager reference: BF16 value / BF16-cast table, round in BF16.
+    # FP32 reference: exact quotient 66.666... rounds to 67; a BF16 detour
+    # would produce 66.
     expected = torch.round(
-        torch.full_like(got, 3.125, dtype=torch.bfloat16) / v_scale.to(torch.bfloat16)
+        torch.full_like(got, 3.125, dtype=torch.float32) / v_scale.to(torch.float32)
     ).clamp_(min=-127, max=127).to(torch.int8)
     assert torch.equal(got, expected), (
-        "fused V quantization must match the eager BF16 division "
+        "fused V quantization must divide in FP32 against the unrounded table "
         f"(expected all {expected.flatten()[0].item()}, got {got.flatten()[0].item()} for the review pair)"
     )
