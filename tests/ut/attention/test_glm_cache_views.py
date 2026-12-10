@@ -65,7 +65,6 @@ def _make_glm_runtime(
             hf_config=text_config,
             hf_text_config=text_config,
             use_mla=True,
-            runner_type="generate",
             supports_kv_cache_grouping=False,
             get_total_num_hidden_layers=lambda: text_config.num_hidden_layers,
         ),
@@ -93,7 +92,7 @@ def _make_glm_runtime(
             else None
         ),
         speculative_config=None,
-        compilation_config=SimpleNamespace(static_forward_context={}, cudagraph_mode=None),
+        compilation_config=SimpleNamespace(static_forward_context={}),
     )
 
 
@@ -148,7 +147,7 @@ def _allocate_unified(
         patch.object(attn_utils, "_allocate_kv_cache", side_effect=AssertionError("Must not use legacy allocator")),
         patch.object(attn_utils, "_reshape_kv_cache_v2", side_effect=AssertionError("Must not use legacy reshape")),
     ):
-        caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, sizes)
+        caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
         allocator.assert_called_once_with(size, 2 * 1024 * 1024, torch.device("cpu"))
     return raw, caches
 
@@ -525,12 +524,12 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
         "store_on_host",
         "kvpp",
         "blhnc_non_dense_main",
-        "unmigrated_draft_backend",
-        "padded_overlay_draft",
+        "dspark_mla_draft",
+        "multi_group_layerwise",
     ],
 )
 def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
-    from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
+    from vllm_ascend.attention.mla_v1 import AscendMLABackend
 
     model_type = scenario if scenario in ("kimi_linear", "glm5_next_text") else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
@@ -549,16 +548,22 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         "main.0": main,
         "main.1": main,
     }
-    if scenario == "unmigrated_draft_backend":
-        specs["draft.0"] = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    elif scenario == "padded_overlay_draft":
-        specs["draft.0"] = replace(main, page_size_padded=256)
+    if scenario == "dspark_mla_draft":
+        runtime.speculative_config = SimpleNamespace(
+            method="dspark",
+            draft_model_config=SimpleNamespace(use_mla=True),
+        )
+    elif scenario == "multi_group_layerwise":
+        specs["draft.0"] = replace(main, is_draft=True)
     config = _build_glm_plan(runtime, specs, num_blocks=3)
+    if scenario == "multi_group_layerwise":
+        config.kv_cache_groups = [config.kv_cache_groups[0], config.kv_cache_groups[0]]
+        monkeypatch.setattr(attn_utils, "get_layerwise_reuse_layout", lambda *_: SimpleNamespace())
     layers = {
         name: SimpleNamespace(
             get_attn_backend=lambda name=name, spec=spec: (
-                CacheOnlyAttentionBackend
-                if scenario == "unmigrated_draft_backend" and name == "draft.0"
+                AscendMLABackend
+                if scenario == "dspark_mla_draft" and name == "draft.0"
                 else (AscendSFABackend if isinstance(spec, AscendMLAAttentionSpec) else AscendAttentionBackend)
             ),
             num_heads=1,
@@ -575,6 +580,45 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
     legacy.assert_called_once()
+
+
+def test_unified_models_fail_fast_on_unmigrated_backend_and_padded_contiguous_plane(monkeypatch):
+    """Unmigrated backends and padded contiguous planes fail fast in unified allocation."""
+    from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
+
+    runtime = _make_glm_runtime(model_type="glm_moe_dsa")
+    main = AscendMLAAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+        kv_lora_rank=4,
+        qk_rope_head_dim=4,
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+
+    # Unmigrated backend raises NotImplementedError.
+    unmigrated_specs = {"main.0": main, "draft.0": FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)}
+    unmigrated_cfg = _build_glm_plan(runtime, unmigrated_specs, num_blocks=3)
+    unmigrated_layers = {
+        "main.0": SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1),
+        "draft.0": SimpleNamespace(get_attn_backend=lambda: CacheOnlyAttentionBackend, num_heads=1),
+    }
+    runtime.compilation_config.static_forward_context = unmigrated_layers
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: unmigrated_layers)
+    sizes = [get_group_layout(group).block_size for group in unmigrated_cfg.kv_cache_groups]
+    with pytest.raises(NotImplementedError):
+        attn_utils.allocate_kv_cache_main(unmigrated_cfg, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
+
+    # Padded contiguous SFA plane raises ValueError.
+    padded_specs = {"main.0": replace(main, page_size_padded=256)}
+    padded_cfg = _build_glm_plan(runtime, padded_specs, num_blocks=3)
+    padded_layers = {"main.0": SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1)}
+    runtime.compilation_config.static_forward_context = padded_layers
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: padded_layers)
+    sizes = [get_group_layout(group).block_size for group in padded_cfg.kv_cache_groups]
+    with pytest.raises(ValueError, match="Contiguous cache components"):
+        attn_utils.allocate_kv_cache_main(padded_cfg, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa"])
@@ -603,7 +647,7 @@ def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, mo
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", MagicMock(side_effect=AssertionError("unexpected fallback")))
     with pytest.raises(ValueError, match="share one backing allocation"):
-        attn_utils.allocate_kv_cache_main(bad_config, torch.device("cpu"), None, [4])
+        attn_utils.allocate_kv_cache_main(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4])
 
 
 @pytest.mark.parametrize("offset,message", [(1, "aligned"), (900, "exceeds")])

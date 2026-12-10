@@ -53,7 +53,6 @@ from vllm_ascend.attention.utils import (
     _select_seq_lens,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
-    requires_contiguous_pa_kv_cache,
     split_decodes_and_prefills,
     uses_pcp_sharded_layout,
     using_paged_attention,
@@ -65,7 +64,6 @@ from vllm_ascend.compilation.updatable_graph import (
 from vllm_ascend.core.kv_cache_compat import (
     CrossAttentionSpec,
     EncoderOnlyAttentionSpec,
-    FullAttentionSpec,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -85,26 +83,6 @@ class AscendAttentionBackend(AttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-
-    @classmethod
-    def uses_contiguous_cache_components(
-        cls,
-        spec: AttentionSpec | None = None,
-        *,
-        layer: Any = None,
-        vllm_config: VllmConfig | None = None,
-    ) -> bool:
-        if cls is not AscendAttentionBackend or type(spec) is not FullAttentionSpec or spec.head_size != spec.head_size_v:
-            return False
-        vllm_config = vllm_config or get_current_vllm_config_or_none()
-        if vllm_config is None or spec.page_size_bytes != spec.real_page_size_bytes:
-            return False
-        if layer is not None and getattr(layer, "impl", None) is not None:
-            return requires_contiguous_pa_kv_cache(layer, vllm_config, spec)
-        return (
-            vllm_config.model_config.runner_type != "pooling"
-            and using_paged_attention(None, vllm_config, spec.head_size)
-        )
 
     @classmethod
     def get_runtime_shapes_and_dtypes(
@@ -695,7 +673,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self._use_bnsd_kv_cache is not None:
             return self._use_bnsd_kv_cache
         layout = self.vllm_config.cache_config.kv_cache_layout
-        return (layout if isinstance(layout, str) else self.kv_cache_layout) in ("LBHNC", "HND", "BLHNC")
+        return (self.kv_cache_layout if layout is None else layout) in ("LBHNC", "HND", "BLHNC")
 
     @use_bnsd_kv_cache.setter
     def use_bnsd_kv_cache(self, value: bool) -> None:

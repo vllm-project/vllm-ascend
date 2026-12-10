@@ -82,14 +82,13 @@ class AscendFlashAttentionBackend(AttentionBackend):
         """Describe FA3 K/V components in physical [B, N, H, C] or [B, H, N, C] order."""
         tokens = kernel_block_size or spec.num_states
         blocks = num_blocks * (spec.num_states // tokens)
-        head_size_v = getattr(spec, "head_size_v", spec.head_size)
         if layout is KVCacheLayout.LBHNC:
             prefix = (blocks, spec.num_kv_heads, tokens)
         elif layout is KVCacheLayout.LBNHC:
             prefix = (blocks, tokens, spec.num_kv_heads)
         else:
             raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
-        return ((*prefix, spec.head_size), (*prefix, head_size_v)), (spec.dtype, spec.dtype)
+        return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
 
     @staticmethod
     def get_name() -> str:
