@@ -69,7 +69,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    AscendStoreKVConnectorWorkerMetadata,
     ReqMeta,
+    SchedulerGvaReadLease,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
@@ -122,6 +124,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             and vllm_config.model_config.enforce_eager
         )
         self._step_load_keys: set[str] = set()
+        self._scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
+        self._uses_scheduler_lease = False
+        # Pending scheduler read lease completions: event_id -> 1 for this worker.
+        # build_connector_worker_meta() drains these so each completion is reported once.
+        self._completed_scheduler_read_leases: dict[int, int] = {}
         # Request ID -> cache group ID -> request block index -> private pool key.
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
@@ -618,16 +625,27 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
+        if (self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None:
+            self._drain_attention_transfers(full=True)
         if self._step_load_keys:
-            if self.kv_recv_thread is not None:
-                self._drain_attention_transfers(full=True)
             keys, self._step_load_keys = list(self._step_load_keys), set()
             result = self.m_store.batch_remove_lease(keys)
             if result != 0:
                 logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
         if self.use_block_key_layerwise:
             self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
+        scheduler_lease = meta.scheduler_gva_read_lease
+        if scheduler_lease is not None:
+            self._completed_scheduler_read_leases[scheduler_lease.event_id] = 1
+            meta.scheduler_gva_read_lease = None
         return super().get_finished(finished_req_ids, meta)
+
+    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        if self._completed_scheduler_read_leases:
+            completed_events = self._completed_scheduler_read_leases
+            self._completed_scheduler_read_leases = {}
+            return AscendStoreKVConnectorWorkerMetadata(completed_events)
+        return super().build_connector_worker_meta()
 
     def _build_lookup_keys(
         self,
@@ -679,6 +697,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
         self._snapshot_batch_id = metadata.snapshot_batch_id
+        self._scheduler_gva_read_lease = metadata.scheduler_gva_read_lease
+        # This step may use none of the addresses in the scheduler lease.
+        # _lease_step_load_gvas sets the flag when a request is ready to load and uses one of them.
+        self._uses_scheduler_lease = False
         self.process_layer_data(metadata.requests, store_masks=store_masks)
 
     def _is_layerwise_save_leader(self) -> bool:
@@ -1681,6 +1703,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     layer_id=layer_id,
                     load_gate=load_gate,
                     compute_boundary=boundary,
+                    uses_scheduler_lease=self._uses_scheduler_lease,
                 )
             )
             return True
