@@ -478,6 +478,53 @@ class TestNPUWorkerV2(TestBase):
                 worker.model_runner, worker.execute_model, worker.sample_tokens
             )
 
+    def test_compile_or_warm_up_model_skips_v2_warmup_for_encoder_only_runner(self):
+        """Encoder-only workers use the upstream MMEncoderModelRunner.
+
+        That runner has no supports_v2_triton_warmup(), so the capability gate
+        must default to False instead of raising AttributeError at startup.
+        """
+        from vllm_ascend.worker.worker import NPUWorker
+
+        ascend_config = SimpleNamespace(
+            ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
+            enable_cpu_binding=False,
+        )
+        with (
+            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+            patch.object(NPUWorker, "_warm_up_atb"),
+            patch.object(kw_module, "kernel_warmup"),
+            patch("vllm.triton_utils.HAS_TRITON", True),
+            patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as mock_warmup_kernels,
+            patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
+            patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
+            patch("vllm_ascend.worker.worker.set_random_seed"),
+        ):
+            profile.return_value = get_hardware_profile(AscendDeviceType.A2)
+            worker = NPUWorker()
+            # Shaped like the upstream MMEncoderModelRunner: no warmup capability.
+            worker.model_runner = SimpleNamespace(
+                _dummy_run=lambda size: None,
+                capture_model=lambda: 0,
+            )
+            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.kernel_config = MagicMock()
+            worker.vllm_config.kernel_config.enable_jit_warmup = True
+            worker.model_config = MagicMock()
+            worker.model_config.enforce_eager = True
+            worker.model_config.seed = 12345
+            worker.cache_config = MagicMock()
+            worker.cache_config.kv_cache_memory_bytes = 1024
+            worker.vllm_config.compilation_config = MagicMock()
+            worker.vllm_config.compilation_config.compile_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+
+            worker.compile_or_warm_up_model()
+
+            mock_warmup_kernels.assert_not_called()
+
 
 
 class TestNPUWorkerV2WeightUpdate(TestBase):

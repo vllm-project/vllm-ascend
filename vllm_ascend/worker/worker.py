@@ -1164,7 +1164,16 @@ class NPUWorker(GPUWorker):
             # Guard with HAS_TRITON: on platforms without Triton (such as
             # Ascend 310P) importing or running warmup_kernels crashes at
             # runtime, so the warmup must stay behind the capability gate.
-            if HAS_TRITON and self.model_runner.supports_v2_triton_warmup():
+            # An encoder-only worker builds the upstream MMEncoderModelRunner,
+            # which has no supports_v2_triton_warmup(); default to not warming.
+            supports_v2_triton_warmup = getattr(
+                self.model_runner, "supports_v2_triton_warmup", None
+            )
+            if (
+                HAS_TRITON
+                and supports_v2_triton_warmup is not None
+                and supports_v2_triton_warmup()
+            ):
                 from contextlib import nullcontext
 
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
