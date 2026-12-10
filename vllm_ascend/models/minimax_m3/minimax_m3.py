@@ -133,7 +133,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
 )
-from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
+from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _index_key_scale, _quantize_index_int8
 from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
@@ -623,11 +623,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # backends retain their existing BF16 query contract.
             query_fp8=key_cache.dtype == torch.float8_e4m3fn
             and (main_meta.num_prefills == 0 or getattr(self.impl, "use_union_attention", False)),
-            index_scale=(
-                index_pair[1]
-                if index_int8 and isinstance(index_pair, (tuple, list))
-                else None
-            ),
+            # _index_key_scale raises a clear error on a bare int8 tensor
+            # (which has no scale companion) instead of failing the kernel
+            # wrapper's paired-mode assertion downstream.
+            index_scale=_index_key_scale(index_pair) if index_int8 else None,
             # the packed scale lane view from get_packed_cache_layout keeps a
             # trailing singleton dim; the kernel asserts a strict 3D scale
             k_scale=self.kv_cache[2].squeeze(-1) if kv_int8 else None,

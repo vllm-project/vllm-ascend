@@ -613,7 +613,7 @@ def minimax_m3_index_prefill(
     TopK and sort helpers. Preserve device counts when the fused operator
     returns them; indices-only toolchains keep the single-tensor contract.
     """
-    key = index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache
+    key = index_kv_cache[0] if isinstance(index_kv_cache, (tuple, list)) else index_kv_cache
     if _can_use_index_score_topk_fusion(topk, int8=key.dtype == torch.int8):
         indices, counts = _minimax_m3_index_score_topk(
             idx_q,
@@ -682,7 +682,7 @@ def minimax_m3_index_decode(
     straight through and the separate sort helper is only used on the score path.
 
     """
-    key = index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache
+    key = index_kv_cache[0] if isinstance(index_kv_cache, (tuple, list)) else index_kv_cache
     if sort_indices and _can_use_index_score_topk_fusion(topk, int8=key.dtype == torch.int8):
         return _minimax_m3_index_score_topk(
             idx_q,
