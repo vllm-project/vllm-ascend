@@ -484,6 +484,20 @@ class AscendKimiMoE(nn.Module):
 
         # Use the factory's validated counts, including its effective EP size.
         moe_config = self.experts.moe_config
+        # Kimi's latent expert projection normalizes the completed TP sum.
+        # Preserve its weighted partials through the reduction on A5.
+        moe_config.kimi_fp32_expert_combine = (
+            self.use_latent_moe
+            and is_950()
+            and quant_config is None
+            and use_sequence_parallel
+            and parallel_config.enable_expert_parallel
+            and (
+                parallel_config.data_parallel_size == 1
+                or (parallel_config.data_parallel_size == 2 and parallel_config.tensor_parallel_size == 2)
+            )
+            and vllm_config.model_config.dtype == torch.bfloat16
+        )
         self.n_routed_experts = num_experts
         self.n_logical_experts = moe_config.num_logical_experts
         self.n_physical_experts = moe_config.num_experts

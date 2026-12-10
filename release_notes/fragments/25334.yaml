@@ -1,0 +1,4 @@
+pr: 25334
+entries:
+  - category: bugfix
+    text: Kimi K3.1 BF16 LoRA inference on A5 uses consistent expert accumulation for the validated DP2/TP2 topology in eager and full decode graph modes.

@@ -369,6 +369,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
 class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadata]):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self.moe_config = kwargs.get("moe_config")
         self.max_num_tokens = kwargs.get("max_num_tokens")
         num_experts_local = kwargs.get("num_local_experts", 0)
         self.num_experts_local = (
@@ -470,6 +471,20 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
+        if (
+            getattr(self.moe_config, "kimi_fp32_expert_combine", False) is True
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            # expanded_row_idx maps each (token, top-k slot) to its expert row.
+            # Remote slots already have zero routing weight on this rank.
+            weights = combine_metadata.topk_weights.float()
+            valid = weights.ne(0)
+            rows = torch.where(valid.flatten(), combine_metadata.expanded_row_idx.flatten().long(), 0)
+            if hidden_states.shape[0] == 0:
+                return hidden_states.new_zeros(combine_metadata.restore_shape, dtype=torch.float32)
+            local = hidden_states.index_select(0, rows).reshape(*weights.shape, -1)
+            local = torch.where(valid.unsqueeze(-1), local, 0)
+            return (local.float() * weights.unsqueeze(-1)).sum(dim=1).reshape(combine_metadata.restore_shape)
         final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
             permuted_tokens=hidden_states,
             sorted_indices=combine_metadata.expanded_row_idx,
