@@ -227,6 +227,10 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         self.dcp_q_replicate_enabled = getattr(q_projection, "qrep_active", False) is True
         # Register the projection aliases on the module tree so vLLM's LoRA
         # replacement pass rewires the container the backend reads.
+        # TODO: vLLM v0.34.0 applies target filtering before alias rewiring, so
+        # fully qualified LoRA targets can leave this container bound to the
+        # original layers and silently bypass LoRA. Track/backport the upstream fix:
+        # https://github.com/vllm-project/vllm/pull/70634
         projections = None
         if getattr(get_current_vllm_config(), "lora_config", None) is not None:
             self.projections = projections = nn.ModuleDict()
