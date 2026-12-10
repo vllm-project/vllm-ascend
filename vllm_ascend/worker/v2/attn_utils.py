@@ -2114,6 +2114,15 @@ def _reshape_kv_cache_v2(
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )
+                elif (
+                    is_draft
+                    and isinstance(kv_cache_spec, SlidingWindowSpec)
+                    and getattr(group.backend, "uses_contiguous_cache_components", False)
+                ):
+                    if kv_cache_spec.page_size_padded is not None:
+                        raise ValueError("Contiguous draft K/V requires unpadded kernel blocks.")
+                    key, value = raw_cache.view(k_dtype).split((math.prod(k_shape), math.prod(v_shape)))
+                    k_cache, v_cache = key.view(k_shape), value.view(v_shape)
                 else:
                     k_cache, v_cache = _reshape_combined_attention_kv_cache(
                         raw_cache,
