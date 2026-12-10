@@ -371,15 +371,15 @@ def test_layers_whose_views_only_differ_in_npu_storage_format_get_their_own_buff
     formats: dict[int, int] = {}
     monkeypatch.setattr(eplb_communicator, "_npu_storage_format", lambda tensor: formats.get(id(tensor)))
     nz = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
-    nd = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    nd_list = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
     for tensor, fmt in [(tensor, ACL_FORMAT_FRACTAL_NZ) for tensor in nz[0]] + [
-        (tensor, ACL_FORMAT_FRACTAL_ND) for tensor in nd[0]
+        (tensor, ACL_FORMAT_FRACTAL_ND) for tensor in nd_list[0]
     ]:
         formats[id(tensor)] = fmt
     own = [torch.empty(2, 4, dtype=torch.int8) for _ in range(2)]
     monkeypatch.setattr(eplb_communicator, "_allocate_receive_buffer", lambda _layer_views: own)
 
-    communicator = AscendGlooEplbCommunicator(cpu_group=MagicMock(), expert_buffer=nz, all_expert_weights=[nz, nd])
+    communicator = AscendGlooEplbCommunicator(cpu_group=MagicMock(), expert_buffer=nz, all_expert_weights=[nz, nd_list])
 
     assert communicator.expert_buffer_for_layer(0) is nz
     assert communicator.expert_buffer_for_layer(1) is own
