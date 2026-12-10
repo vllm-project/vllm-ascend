@@ -191,6 +191,16 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             current_node_index=self.current_node_index,
         )
         store_config["master_server_address"] = self.master_address
+        ssd_offload_root = store_config.get("ssd_offload_path")
+        if ssd_offload_root:
+            # Tier-3 (DRAM + SSD): every contributing worker creates its own
+            # rank_<id> subdirectory under this root when its store initialises
+            # (mooncake_backend "Mode A"), so the root itself has to exist and be
+            # writable on BOTH nodes before any rank starts. Each node's manager
+            # materialises its own copy of this config, so each one prepares its
+            # local root; a missing or read-only directory would otherwise only
+            # surface as an opaque store-setup failure inside the worker.
+            self._prepare_ssd_offload_root(str(ssd_offload_root))
         self._write_text_atomic(
             self.config_path,
             json.dumps(store_config, indent=2, ensure_ascii=False),
@@ -205,6 +215,19 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             self.config_path,
         )
 
+    def _prepare_ssd_offload_root(self, root: str) -> None:
+        os.makedirs(root, exist_ok=True)
+        probe = Path(root) / ".kv_pool_pd_offload_probe"
+        try:
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+        except OSError as exc:
+            raise RuntimeError(
+                f"mooncake tier-3 SSD offload root {root!r} is not writable on this node ({exc}); "
+                "point kv_pool.config.ssd_offload_path at a writable host directory"
+            ) from exc
+        logger.info("Mooncake SSD offload root ready on node %d: %s", self.current_node_index, root)
+
     def _start_service(self) -> None:
         cmd = [
             "mooncake_master",
@@ -218,6 +241,11 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             str(MOONCAKE_EVICTION_RATIO),
             "--default_kv_lease_ttl",
             str(MOONCAKE_DEFAULT_KV_LEASE_TTL),
+            # Tier-3 cases append their own master flags here, e.g.
+            # --enable_offload=true for the SSD-offload storage tier: without
+            # it every worker's disk-segment mount fails with UNABLE_OFFLOAD
+            # and the store init aborts.
+            *self.mooncake_config.master_extra_args,
         ]
         inherited_library_path = os.environ.get("LD_LIBRARY_PATH", "")
         library_path_parts = [*MOONCAKE_LIBRARY_PATHS]
