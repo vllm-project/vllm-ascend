@@ -88,43 +88,48 @@ class TestBatchInvariant:
     def test_override_envs_for_invariance(self):
         """Test Config and environment variable override"""
         mock_config = MagicMock()
-        with patch("vllm_ascend.ascend_config.get_ascend_config", return_value=mock_config):
+        with (
+            patch("vllm_ascend.ascend_config.get_ascend_config", return_value=mock_config),
+            patch.dict(os.environ),
+        ):
             batch_invariant.override_envs_for_invariance()
 
-        assert mock_config.weight_nz_mode == 0
-        assert os.environ["HCCL_DETERMINISTIC"] == "strict"
-        assert os.environ["LCCL_DETERMINISTIC"] == "1"
+            assert mock_config.weight_nz_mode == 0
+            assert os.environ["HCCL_DETERMINISTIC"] == "strict"
+            assert os.environ["LCCL_DETERMINISTIC"] == "1"
 
-    @patch("vllm_ascend.batch_invariant.torch")
     @patch("vllm_ascend.batch_invariant.torch_npu")
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", True)
-    def test_enable_batch_invariant_mode_ascendc_path(self, mock_torch_npu, mock_torch):
+    def test_enable_batch_invariant_mode_ascendc_path(self, mock_torch_npu):
         """Test enable_batch_invariant_mode with AscendC ops available"""
-        mock_library = mock_torch.library.Library.return_value
+        # batch_invariant.torch is the real global torch module, so every
+        # attribute the function mutates must be restored afterwards to avoid
+        # leaking mocked registrations into later tests in the same worker.
+        mock_library = MagicMock()
+        mock_ops = MagicMock()
+        with (
+            patch.object(batch_invariant.torch.library, "Library", return_value=mock_library) as mock_library_cls,
+            patch.object(batch_invariant.torch.ops, "batch_invariant_ops", mock_ops, create=True),
+            patch.object(batch_invariant.torch, "sum"),
+            patch.object(batch_invariant.torch.Tensor, "sum"),
+        ):
+            # Call function
+            batch_invariant.enable_batch_invariant_mode()
 
-        # Call function
-        batch_invariant.enable_batch_invariant_mode()
+            # Verify library created
+            mock_library_cls.assert_called_once_with("aten", "IMPL")
 
-        # Verify library created
-        mock_torch.library.Library.assert_called_once_with("aten", "IMPL")
+            # Verify operator registrations
+            assert mock_library.impl.call_count == 2
+            mock_library.impl.assert_any_call("aten::mm", mock_ops.npu_mm_batch_invariant, "NPU")
+            mock_library.impl.assert_any_call("aten::matmul", mock_ops.npu_matmul_batch_invariant, "NPU")
 
-        # Verify operator registrations
-        assert mock_library.impl.call_count == 2
-        mock_library.impl.assert_any_call(
-            "aten::mm", batch_invariant.torch.ops.batch_invariant_ops.npu_mm_batch_invariant, "NPU"
-        )
-        mock_library.impl.assert_any_call(
-            "aten::matmul", batch_invariant.torch.ops.batch_invariant_ops.npu_matmul_batch_invariant, "NPU"
-        )
-
-        # Verify torch_npu function patching
-        assert (
-            mock_torch_npu.npu_fused_infer_attention_score
-            == batch_invariant.torch.ops.batch_invariant_ops.npu_fused_infer_attention_score_batch_invariant
-        )
-        assert batch_invariant.torch.sum is batch_invariant.reduce_sum
-        assert batch_invariant.torch.Tensor.sum is batch_invariant.reduce_sum
+            # Verify torch_npu function patching
+            expected_fia = mock_ops.npu_fused_infer_attention_score_batch_invariant
+            assert mock_torch_npu.npu_fused_infer_attention_score == expected_fia
+            assert batch_invariant.torch.sum is batch_invariant.reduce_sum
+            assert batch_invariant.torch.Tensor.sum is batch_invariant.reduce_sum
 
     @patch("vllm_ascend.batch_invariant.torch")
     @patch("vllm_ascend.batch_invariant.torch_npu")
@@ -157,43 +162,57 @@ class TestBatchInvariant:
             bound()
         assert "cudagraph_mm_encoder" in str(excinfo.value)
 
-    @patch("vllm_ascend.batch_invariant.torch")
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", True)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", False)
     @patch("vllm_ascend.batch_invariant.torch_npu")
-    def test_enable_batch_invariant_mode_triton_path(self, mock_torch_npu, mock_torch, monkeypatch):
+    def test_enable_batch_invariant_mode_triton_path(self, mock_torch_npu):
         """Test enable_batch_invariant_mode with only Triton available"""
-        mock_library = mock_torch.library.Library.return_value
+        mock_library = MagicMock()
+        kernels = {
+            name: MagicMock()
+            for name in (
+                "addmm_batch_invariant",
+                "bmm_batch_invariant",
+                "mm_batch_invariant",
+                "matmul_batch_invariant",
+                "linear_batch_invariant",
+                "softmax_batch_invariant",
+            )
+        }
+        with (
+            patch.object(batch_invariant.torch.library, "Library", return_value=mock_library),
+            patch.object(batch_invariant, "addmm_batch_invariant", kernels["addmm_batch_invariant"], create=True),
+            patch.object(batch_invariant, "bmm_batch_invariant", kernels["bmm_batch_invariant"], create=True),
+            patch.object(batch_invariant, "mm_batch_invariant", kernels["mm_batch_invariant"], create=True),
+            patch.object(batch_invariant, "matmul_batch_invariant", kernels["matmul_batch_invariant"], create=True),
+            patch.object(batch_invariant, "linear_batch_invariant", kernels["linear_batch_invariant"], create=True),
+            patch.object(batch_invariant, "softmax_batch_invariant", kernels["softmax_batch_invariant"], create=True),
+        ):
+            # Call function
+            batch_invariant.enable_batch_invariant_mode()
 
-        # Mock triton imports
-        for name in ("addmm", "bmm", "mm", "matmul", "linear", "softmax"):
-            monkeypatch.setattr(batch_invariant, f"{name}_batch_invariant", MagicMock(), raising=False)
+            # Verify operator registrations
+            assert mock_torch_npu.npu_add_rms_norm is batch_invariant.add_rms_norm
+            assert mock_library.impl.call_count == 7
+            mock_library.impl.assert_any_call("aten::addmm", kernels["addmm_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::bmm", kernels["bmm_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::mm", kernels["mm_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::matmul", kernels["matmul_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::linear", kernels["linear_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::softmax", kernels["softmax_batch_invariant"], "NPU")
+            mock_library.impl.assert_any_call("aten::_softmax", kernels["softmax_batch_invariant"], "NPU")
 
-        # Call function
-        batch_invariant.enable_batch_invariant_mode()
-
-        # Verify operator registrations
-        assert mock_torch_npu.npu_add_rms_norm is batch_invariant.add_rms_norm
-        assert mock_library.impl.call_count == 7
-        mock_library.impl.assert_any_call("aten::addmm", batch_invariant.addmm_batch_invariant, "NPU")
-        mock_library.impl.assert_any_call("aten::bmm", batch_invariant.bmm_batch_invariant, "NPU")
-        mock_library.impl.assert_any_call("aten::mm", batch_invariant.mm_batch_invariant, "NPU")
-        mock_library.impl.assert_any_call("aten::matmul", batch_invariant.matmul_batch_invariant, "NPU")
-        mock_library.impl.assert_any_call("aten::linear", batch_invariant.linear_batch_invariant, "NPU")
-        mock_library.impl.assert_any_call("aten::softmax", batch_invariant.softmax_batch_invariant, "NPU")
-        mock_library.impl.assert_any_call("aten::_softmax", batch_invariant.softmax_batch_invariant, "NPU")
-
-    @patch("vllm_ascend.batch_invariant.torch")
-    @patch("vllm_ascend.batch_invariant.torch_npu")
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", False)
-    def test_enable_batch_invariant_mode_no_backend(self, mock_torch_npu, mock_torch):
+    def test_enable_batch_invariant_mode_no_backend(self):
         """Test enable_batch_invariant_mode with no backends available"""
-        # Call function
-        batch_invariant.enable_batch_invariant_mode()
+        mock_library = MagicMock()
+        with patch.object(batch_invariant.torch.library, "Library", return_value=mock_library):
+            # Call function
+            batch_invariant.enable_batch_invariant_mode()
 
-        # Verify no operators registered
-        mock_torch.library.Library.return_value.impl.assert_not_called()
+            # Verify no operators registered
+            mock_library.impl.assert_not_called()
 
     @pytest.mark.parametrize(
         "batch_invariant_enabled, has_backend, expected_logger_call",
@@ -204,25 +223,25 @@ class TestBatchInvariant:
         # Mock dependencies
         import vllm.envs as envs
 
-        envs.VLLM_BATCH_INVARIANT = batch_invariant_enabled
-        batch_invariant.HAS_TRITON = has_backend
-        batch_invariant.HAS_ASCENDC_BATCH_INVARIANT = has_backend
-        batch_invariant.override_envs_for_invariance = MagicMock()
-        batch_invariant.enable_batch_invariant_mode = MagicMock()
+        mock_override = MagicMock()
+        mock_enable = MagicMock()
+        with (
+            patch.object(envs, "VLLM_BATCH_INVARIANT", batch_invariant_enabled),
+            patch.object(batch_invariant, "HAS_TRITON", has_backend),
+            patch.object(batch_invariant, "HAS_ASCENDC_BATCH_INVARIANT", has_backend),
+            patch.object(batch_invariant, "override_envs_for_invariance", mock_override),
+            patch.object(batch_invariant, "enable_batch_invariant_mode", mock_enable),
+        ):
+            # Call function
+            batch_invariant.init_batch_invariance()
 
-        # Call function
-        batch_invariant.init_batch_invariance()
-
-        # Verify function calls based on conditions
-        if batch_invariant_enabled and has_backend:
-            batch_invariant.override_envs_for_invariance.assert_called_once()
-            batch_invariant.enable_batch_invariant_mode.assert_called_once()
-        elif batch_invariant_enabled and not has_backend:
-            batch_invariant.override_envs_for_invariance.assert_not_called()
-            batch_invariant.enable_batch_invariant_mode.assert_not_called()
-        else:
-            batch_invariant.override_envs_for_invariance.assert_not_called()
-            batch_invariant.enable_batch_invariant_mode.assert_not_called()
+            # Verify function calls based on conditions
+            if batch_invariant_enabled and has_backend:
+                mock_override.assert_called_once()
+                mock_enable.assert_called_once()
+            else:  # disabled, or enabled without any backend
+                mock_override.assert_not_called()
+                mock_enable.assert_not_called()
 
     @patch("vllm_ascend.batch_invariant.torch_npu")
     def test_add_rms_norm(self, mock_torch_npu):
