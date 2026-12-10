@@ -53,6 +53,19 @@ def _as_ascendc_index_kv_cache(
     return index_kv_cache.unsqueeze(2)
 
 
+def _index_key_scale(index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...] | list[torch.Tensor]) -> torch.Tensor:
+    """Return the INT8 index cache's scale companion.
+
+    A bare int8 cache tensor carries no scale: indexing [1] would silently
+    slice block 1 of the cache and feed it to the operator as key_scale.
+    """
+    if isinstance(index_kv_cache, torch.Tensor):
+        raise ValueError(
+            "INT8 index cache requires the (cache, scale) pair, got a bare tensor"
+        )
+    return index_kv_cache[1]
+
+
 def _quantize_index_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     quantized, scale = torch_npu.npu_dynamic_quant(x.contiguous())
     # MsaIndexScoreV2 requires positive scales, including for all-zero rows.
@@ -408,7 +421,7 @@ def _minimax_m3_index_score(
             start_loc,
             block_table=block_table,
             query_scale=query_scale,
-            key_scale=index_kv_cache[1].transpose(1, 2),
+            key_scale=_index_key_scale(index_kv_cache).transpose(1, 2),
             atten_mask=causal_mask,
             actual_seq_qlen=cu_seqlens_q,
             actual_seq_klen=seq_lens,
@@ -459,15 +472,8 @@ def _minimax_m3_index_score_topk(
     """
     from cann_ops_transformer.ops import msa_index_score
 
-    index_pair = index_kv_cache
-    index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
-    if index_kv_cache.dtype == torch.int8:
-        if isinstance(index_pair, torch.Tensor):
-            # A bare int8 cache has no scale companion; index_pair[1] would
-            # silently slice block 1 of the cache instead of the scale.
-            raise ValueError(
-                "INT8 index cache requires the (cache, scale) pair, got a bare tensor"
-            )
+    index_kv_cache_bbnd = _as_ascendc_index_kv_cache(index_kv_cache)
+    if index_kv_cache_bbnd.dtype == torch.int8:
         # INT8 C8 index cache: score through the A8C8 operator and ride its
         # fused TopK output, mirroring the BF16 route below.
         from cann_ops_transformer.ops import msa_index_score_v2
@@ -475,13 +481,13 @@ def _minimax_m3_index_score_topk(
         idx_q_int8, query_scale = _quantize_index_int8(idx_q)
         output = msa_index_score_v2(
             idx_q_int8,
-            index_kv_cache,
+            index_kv_cache_bbnd,
             start_loc,
             return_choice=1,  # 1: only ``sparse_indices``; 0: the plain score
             topk=topk,
             block_table=block_table,
             query_scale=query_scale,
-            key_scale=index_pair[1].transpose(1, 2),
+            key_scale=_index_key_scale(index_kv_cache).transpose(1, 2),
             atten_mask=causal_mask,
             actual_seq_qlen=cu_seqlens_q,
             actual_seq_klen=seq_lens,
@@ -492,11 +498,11 @@ def _minimax_m3_index_score_topk(
             local_blocks=local_blocks,
         )
         return _split_fused_index_score_output(output, need_counts=need_counts)
-    if index_kv_cache.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache.dtype:
+    if index_kv_cache_bbnd.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache_bbnd.dtype:
         idx_q = _to_fp8_e4m3(idx_q)
     output = msa_index_score(
         idx_q,
-        index_kv_cache,
+        index_kv_cache_bbnd,
         start_loc,
         return_choice=1,  # 1: only ``sparse_indices``; 0: the plain score
         topk=topk,

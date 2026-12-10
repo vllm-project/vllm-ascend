@@ -54,6 +54,7 @@ from vllm_ascend.models.minimax_m3.ops import msa_m3_union as union_module
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _as_ascendc_index_kv_cache,
     _decode_gbsa_block_counts,
+    _index_key_scale,
     _minimax_m3_index_score,
     _minimax_m3_index_score_topk,
     minimax_m3_index_decode,
@@ -4132,3 +4133,21 @@ def test_gbsa_reuse_rejects_nonuniform_shape_contract(mock_gbsa_ops):
             gbsa_metadata_cache=cache,
         )
     assert not cache and metadata_op.call_count == 2
+
+
+def test_index_cache_helpers_unpack_lists_and_reject_bare_int8_tensor() -> None:
+    """List-typed index caches unpack like tuples; bare int8 tensors cannot
+    yield a scale and must fail loudly instead of slicing a cache block.
+
+    Guards both v2 call sites, which read the scale via _index_key_scale.
+    """
+    cache = torch.zeros(4, 128, 64, dtype=torch.int8)
+    scale = torch.ones(4, 128, 1, dtype=torch.float32)
+    for pair in ((cache, scale), [cache, scale]):
+        out = _as_ascendc_index_kv_cache(pair)
+        assert out.shape == (4, 128, 1, 64)
+        assert _index_key_scale(pair) is scale
+    # A bare tensor passes the BBND reshape but has no scale companion.
+    assert _as_ascendc_index_kv_cache(cache).shape == (4, 128, 1, 64)
+    with pytest.raises(ValueError, match="bare tensor"):
+        _index_key_scale(cache)
