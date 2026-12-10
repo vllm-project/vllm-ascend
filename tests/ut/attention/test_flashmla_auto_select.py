@@ -97,6 +97,9 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
     monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
 
     assert AscendMLAImpl._can_use_flashmla(impl)
+    impl.use_pcp = True
+    assert AscendMLAImpl._can_use_flashmla(impl)
+    impl.use_pcp = False
 
     monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: None)
     assert not AscendMLAImpl._can_use_flashmla(impl)

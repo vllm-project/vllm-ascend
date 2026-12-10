@@ -609,7 +609,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             # Mixed eager batches retain the original prefill slot slice.
             if not self.num_prefills:
                 self.slot_mapping = flash.slots
-        return self.metadata_cls(
+        metadata = self.metadata_cls(
             num_actual_tokens=self.num_actual_tokens,
             num_input_tokens=common.num_input_tokens,
             num_decodes=self.num_decodes,
@@ -626,6 +626,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             causal=common.causal,
             external_flashmla=flash,
         )
+        if uses_pcp_sharded_layout(common, self.use_pcp):
+            self._finalize_pcp_metadata(metadata, common.slot_mapping, common.positions)
+        return metadata
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -792,19 +795,14 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             seq_lens_cpu=self.seq_lens,
         )
         if pcp_shard_slot_mapping is not None:
-            self._finalize_pcp_metadata(metadata, pcp_shard_slot_mapping)
-            if self.is_pcp_decode_sharded:
-                # Decode rows lead the local positions, so a decode-only batch
-                # can refresh the graph-stable RoPE buffer that decode uses.
-                metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(
-                    common_attn_metadata.positions.long(), use_cache=self.num_prefills == 0
-                )
+            self._finalize_pcp_metadata(metadata, pcp_shard_slot_mapping, common_attn_metadata.positions)
         return metadata
 
     def _finalize_pcp_metadata(
         self,
         metadata: AscendMLAMetadata,
         expanded_slot_mapping: torch.Tensor,
+        positions: torch.Tensor,
     ) -> None:
         if expanded_slot_mapping.numel() % self.pcp_size != 0:
             raise RuntimeError(
@@ -821,6 +819,10 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         metadata.uses_pcp_sharded_layout = True
         metadata.slot_mapping = expanded_slot_mapping
+        if self.is_pcp_decode_sharded:
+            # Decode rows lead the local positions, so a decode-only batch
+            # can refresh the graph-stable RoPE buffer that decode uses.
+            metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(positions.long(), use_cache=self.num_prefills == 0)
         if metadata.num_prefills > 0:
             prefill_metadata = metadata.prefill
             assert prefill_metadata is not None
@@ -1269,14 +1271,13 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
             and not self.enable_kv_nz
-            and not self.use_pcp
             and use_component_major_mla_pd_layout(self.vllm_config)
         )
 
     def _can_use_quant_flashmla(self) -> bool:
         config = self.vllm_config
         supported_heads = QuantFlashMLAConfig.SUPPORTED_Q_HEADS
-        if not self._is_k3_dspark_draft or not self.support_fp8_attention:
+        if self.use_pcp or not self._is_k3_dspark_draft or not self.support_fp8_attention:
             return False
         if not self._supports_flashmla(supported_heads):
             return False
@@ -1300,7 +1301,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         if self.sliding_window is not None:
             # Only DFlash supplies the valid per-request Q prefix for BAND.
             # DCP's history pass uses a different, non-causal mask.
-            return dflash_draft_window and self.sliding_window > 0 and dcp_size == 1 and get_flashmla_ops() is not None
+            return (
+                dflash_draft_window
+                and self.sliding_window > 0
+                and not self.use_pcp
+                and dcp_size == 1
+                and get_flashmla_ops() is not None
+            )
         # Replicated DSpark queries keep PCP=1 in their config, but reuse the
         # physical PCP group. Its ranks carry the same Q heads, so history
         # gathers only distinct TP heads, as _dcp_all_gather_fragments does.
