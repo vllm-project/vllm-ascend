@@ -282,6 +282,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --dtype bfloat16 \
       --quantization mxfp8 \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --max-num-batched-tokens 16384 \
       --kv-cache-dtype fp8 \
       --max-num-seqs 500 \
@@ -989,6 +990,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --max-num-seqs 128 \
         --max-num-batched-tokens 32768 \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --enable-expert-parallel \
         --quantization mxfp8 \
         --gpu-memory-utilization 0.92 \
@@ -1074,6 +1076,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --safetensors-load-strategy prefetch \
         --distributed-executor-backend mp \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 32768 \
         --trust-remote-code \
         --max-num-seqs 256 \
@@ -1268,7 +1271,7 @@ Key Parameter Descriptions:
 
 **Mooncake KV transfer configuration (`--kv-transfer-config`):**
 
-- `--disable-hybrid-kv-cache-manager` (A3 DSpark PD, both roles): Uses non-hybrid KV-cache allocation and Mooncake memory registration in Sections 5.3.1 and 5.3.2. This is a KV-transfer compatibility setting for these examples, not a general DSpark requirement.
+- Both Prefill and Decode use `--disable-hybrid-kv-cache-manager` for non-hybrid KV cache allocation with Mooncake. This applies to direct PD and pooled PD on A3 and 950DT (Sections 5.3.1 and 5.3.2) and to A3 1M PD (Section 5.4.2).
 - `"kv_connector": "MooncakeConnectorV1"`: Uses Mooncake as the KV cache transfer connector between prefill and decode nodes.
 - `"kv_role": "kv_producer"` / `"kv_consumer"`: `kv_producer` on prefill nodes, `kv_consumer` on decode nodes.
 - `"kv_port"`: Port for Mooncake KV transfer. Use different ports for prefill and decode. The verified values are A3 `36000`/`36100` and 950DT products `30000`/`26900`.
@@ -1739,6 +1742,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
       --max-num-seqs 128 \
       --max-num-batched-tokens 32768 \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --enable-expert-parallel \
       --quantization mxfp8 \
       --gpu-memory-utilization 0.92 \
@@ -1849,6 +1853,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --safetensors-load-strategy prefetch \
         --distributed-executor-backend mp \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 32768 \
         --trust-remote-code \
         --max-num-seqs 256 \
@@ -2029,7 +2034,7 @@ MiniMax-M3 supports 1M-token contexts with single-node deployment on Atlas 800I 
 
 #### 5.4.1 Single-Node Deployment
 
-The following single-node examples use the previously verified long-context deployment layouts with `FULL_DECODE_ONLY` as the graph mode.
+The single-node examples use `FULL_DECODE_ONLY` as the graph mode. All examples in Section 5.4 pass `--disable-hybrid-kv-cache-manager`. After startup, check that the reported KV cache capacity covers the configured `--max-model-len` before sending a 1M-token request.
 
 | Platform / weights | NPUs per node | TP / PP / DP | `max-model-len` | `max-num-batched-tokens` | KV cache dtype |
 | --- | --- | --- | --- | --- | --- |
@@ -2075,6 +2080,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
         --quantization ascend \
         --block-size 128 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 8192 \
         --long-prefill-token-threshold 8192 \
         --max-num-seqs 1 \
@@ -2130,6 +2136,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
             --dtype bfloat16 \
             --quantization mxfp8 \
             --max-model-len 1048576 \
+            --disable-hybrid-kv-cache-manager \
             --max-num-seqs 1 \
             --max-num-batched-tokens 2048 \
             --gpu-memory-utilization 0.92 \
@@ -2181,6 +2188,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
             --dtype bfloat16 \
             --quantization mxfp8 \
             --max-model-len 1048576 \
+            --disable-hybrid-kv-cache-manager \
             --max-num-seqs 1 \
             --max-num-batched-tokens 8192 \
             --gpu-memory-utilization 0.92 \
@@ -2218,7 +2226,7 @@ This example uses three Atlas 800I A3 nodes (16 × 64GB NPUs per node) with W8A8
 
 Both roles use Model Runner V2, `--max-model-len 1049600`, `--max-num-seqs 1`, `--kv-cache-dtype auto`, FLASHCOMM1, chunked prefill, and text-only serving. Prefix caching, asynchronous scheduling, shared-expert DP, static kernels, and speculative decoding are disabled. Prefill splits the 60 layers as `30,30` and enables shared-expert multistream overlap; Decode disables that overlap.
 
-Both P and D use `--enforce-eager` with `cudagraph_mode=NONE` in this PD configuration. The earlier Decode candidate using `FULL_DECODE_ONLY` and an automatically sized KV cache failed during allocation in the tested environment. The successful configuration uses a Decode token budget and long-prefill threshold of `8`, plus an explicit KV cache budget of `47620449894` bytes (about 44.35 GiB) per worker. This is a functional long-context deployment example; tune performance separately.
+Both P and D use `--enforce-eager` with `cudagraph_mode=NONE` in this PD configuration. The earlier Decode candidate using `FULL_DECODE_ONLY` and an automatically sized KV cache failed during allocation in the tested environment. The Decode script retains a Decode token budget and long-prefill threshold of `8`, plus an explicit KV cache budget of `47620449894` bytes (about 44.35 GiB) per worker. This is a functional long-context deployment example. Tune performance separately.
 
 ##### 5.4.2.1 Preparation
 
@@ -2287,6 +2295,7 @@ The four Decode engines share one global DP group. Each process serves one DP ra
         --enable-expert-parallel \
         --seed 1024 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-seqs 1 \
         --max-num-batched-tokens 8192 \
         --long-prefill-token-threshold 8192 \
@@ -2386,6 +2395,7 @@ The four Decode engines share one global DP group. Each process serves one DP ra
         --enable-expert-parallel \
         --seed 1024 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-seqs 1 \
         --max-num-batched-tokens 8 \
         --long-prefill-token-threshold 8 \
