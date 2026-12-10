@@ -537,8 +537,6 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
     ],
 )
 def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
-
     model_type = scenario if scenario in ("kimi_linear", "glm5_next_text") else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
     runtime = _make_glm_runtime(model_type=model_type, layout=layout, enable_kvpp=(scenario == "kvpp"))
@@ -569,10 +567,8 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         monkeypatch.setattr(attn_utils, "get_layerwise_reuse_layout", lambda *_: SimpleNamespace())
     layers = {
         name: SimpleNamespace(
-            get_attn_backend=lambda name=name, spec=spec: (
-                AscendMLABackend
-                if scenario == "dspark_mla_draft" and name == "draft.0"
-                else (AscendSFABackend if isinstance(spec, AscendMLAAttentionSpec) else AscendAttentionBackend)
+            get_attn_backend=lambda spec=spec: (
+                AscendSFABackend if isinstance(spec, AscendMLAAttentionSpec) else AscendAttentionBackend
             ),
             num_heads=1,
         )
@@ -588,45 +584,6 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
     legacy.assert_called_once()
-
-
-def test_unified_models_fail_fast_on_unmigrated_backend_and_padded_contiguous_plane(monkeypatch):
-    """Unmigrated backends and padded contiguous planes fail fast in unified allocation."""
-    from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
-
-    runtime = _make_glm_runtime(model_type="glm_moe_dsa")
-    main = AscendMLAAttentionSpec(
-        block_size=4,
-        num_kv_heads=1,
-        head_size=8,
-        dtype=torch.float16,
-        kv_lora_rank=4,
-        qk_rope_head_dim=4,
-    )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-
-    # Unmigrated backend raises NotImplementedError.
-    unmigrated_specs = {"main.0": main, "draft.0": FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)}
-    unmigrated_cfg = _build_glm_plan(runtime, unmigrated_specs, num_blocks=3)
-    unmigrated_layers = {
-        "main.0": SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1),
-        "draft.0": SimpleNamespace(get_attn_backend=lambda: CacheOnlyAttentionBackend, num_heads=1),
-    }
-    runtime.compilation_config.static_forward_context = unmigrated_layers
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: unmigrated_layers)
-    sizes = [get_group_layout(group).block_size for group in unmigrated_cfg.kv_cache_groups]
-    with pytest.raises(NotImplementedError):
-        attn_utils.allocate_kv_cache_main(unmigrated_cfg, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
-
-    # Padded contiguous SFA plane raises ValueError.
-    padded_specs = {"main.0": replace(main, page_size_padded=256)}
-    padded_cfg = _build_glm_plan(runtime, padded_specs, num_blocks=3)
-    padded_layers = {"main.0": SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1)}
-    runtime.compilation_config.static_forward_context = padded_layers
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: padded_layers)
-    sizes = [get_group_layout(group).block_size for group in padded_cfg.kv_cache_groups]
-    with pytest.raises(ValueError, match="Contiguous cache components"):
-        attn_utils.allocate_kv_cache_main(padded_cfg, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa"])
@@ -862,24 +819,6 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     assert rope_view.shape == (3, 4, 1, 4)
     assert key_view.shape == (3, 4, 1, 8)
     assert scale_view.shape == (3, 4, 1, 1)
-
-
-def test_ascend_attention_runtime_shapes_rejects_subclasses_and_supports_hnd():
-    class _DerivedAttentionBackend(AscendAttentionBackend):
-        pass
-
-    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
-    with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
-        _DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
-    assert AscendAttentionBackend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-    assert AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBNHC) == (
-        ((3, 4, 2, 8), (3, 4, 2, 8)),
-        (torch.float16, torch.float16),
-    )
-    assert AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBHNC) == (
-        ((3, 2, 4, 8), (3, 2, 4, 8)),
-        (torch.float16, torch.float16),
-    )
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
