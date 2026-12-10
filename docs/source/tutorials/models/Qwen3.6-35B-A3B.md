@@ -6,13 +6,13 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Qwen3.6-35B-A3B is a sparse MoE model in the Qwen3.6 family, with 35B total parameters and about 3B activated parameters per token. It uses the hybrid attention architecture used by Qwen3.5-style models, and is suitable for long-context online serving on Ascend hardware.
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-The `Qwen3.6-35B-A3B` model has been supported since vLLM-Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM-Ascend `v0.30.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
+The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM Ascend `v0.30.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
 
 ## 2 Supported Features
 
@@ -44,7 +44,7 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 === "950DT Products"
 
@@ -122,7 +122,7 @@ Refer to [using docker](../../getting_started/installation.md#installation-prebu
     -it $IMAGE bash
     ```
 
-After entering the container, verify that vLLM and vLLM-Ascend can be imported:
+After entering the container, verify that vLLM and vLLM Ascend can be imported:
 
 ```shell
 python -c "import vllm, vllm_ascend; print('vllm and vllm_ascend are ready')"
@@ -130,11 +130,11 @@ python -c "import vllm, vllm_ascend; print('vllm and vllm_ascend are ready')"
 
 ### 4.2 Source Code Installation
 
-You can also build and install `vllm-ascend` from source. Refer to [set up using python](../../getting_started/installation.md#installation-existing-cann-install).
+You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-existing-cann-install).
 
 !!! note
 
-    For Atlas 300I Duo, source installation may pull in `triton` and `triton-ascend`. Uninstall them before running vLLM-Ascend on Atlas 300I Duo:
+    For Atlas 300I Duo, source installation may pull in `triton` and `triton-ascend`. Uninstall them before running vLLM Ascend on Atlas 300I Duo:
 
     ```bash
     pip uninstall -y triton-ascend triton
@@ -327,9 +327,9 @@ This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a
 | Prefill | 0 | 1 | 1 | 30060 | 55440 |
 | Decode | 1 | 1 | 1 | 30050 | 56460 |
 
-The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM-Ascend version on both sides and keep their KV transfer topology settings consistent.
+The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM Ascend version on both sides and keep their KV transfer topology settings consistent.
 
-Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM-Ascend version:
+Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
 ```bash
 -v /path/to/vllm-ascend:/workspace/vllm-ascend \
@@ -420,7 +420,7 @@ bash run_p.sh
 
 When the Prefill service starts, its terminal output includes lines similar to these. The process ID varies between runs:
 
-```text
+```output
 INFO:     Started server process [1817626]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
@@ -511,7 +511,7 @@ bash run_d.sh
 
 When the Decode service starts, its terminal output includes lines similar to these. The process ID varies between runs:
 
-```text
+```output
 INFO:     Started server process [1817724]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
@@ -570,9 +570,9 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     | Prefill | 4,5 | 2 | 1 | 30060 | 55440 |
     | Decode | 6,7 | 2 | 1 | 30050 | 56460 |
 
-    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM-Ascend, CANN, and Mooncake versions on both sides.
+    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM Ascend, CANN, and Mooncake versions on both sides.
 
-    Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM-Ascend version:
+    Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
     ```bash
     -v /path/to/vllm-ascend:/workspace/vllm-ascend \
@@ -670,7 +670,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     If the Prefill service starts successfully, information similar to the following example is displayed (the process ID varies):
 
-    ```text
+    ```output
     INFO:     Started server process [44611]
     INFO:     Waiting for application startup.
     INFO:     Application startup complete.
@@ -773,7 +773,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     If the Decode service starts successfully, information similar to the following example is displayed (the process ID varies):
 
-    ```text
+    ```output
     INFO:     Started server process [44612]
     INFO:     Waiting for application startup.
     INFO:     Application startup complete.
