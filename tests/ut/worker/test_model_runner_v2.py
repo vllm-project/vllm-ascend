@@ -2109,6 +2109,25 @@ def test_prepare_inputs_common_path():
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
 
+def test_prepare_inputs_forwards_scheduler_draft_tokens_to_pivot_confidence():
+    runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner(draft=True)
+    local_batch = SimpleNamespace(req_ids=["r1"], positions=torch.zeros(2, dtype=torch.int32))
+    runner.pcp_manager = Mock()
+    runner.pcp_manager.get_global_graph_num_reqs.return_value = None
+    runner.pcp_manager.partition_batch.return_value = local_batch
+    runner.pivot_draft_confidence = Mock()
+
+    prepared, global_batch = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
+
+    assert prepared is local_batch
+    runner.pcp_manager.partition_batch.assert_called_once_with(global_batch, batch_desc)
+    prepare_verification = runner.pivot_draft_confidence.prepare_verification
+    prepare_verification.assert_called_once()
+    batch, draft_tokens = prepare_verification.call_args.args
+    assert batch is local_batch
+    assert draft_tokens is scheduler_output.scheduled_spec_decode_tokens
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled):
     monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", enabled)
