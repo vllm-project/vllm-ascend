@@ -9,18 +9,16 @@ import torch_npu
 from torch import nn
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.models.hy_v4_flash.nvidia.indexpool_ops import (  # type: ignore[import-not-found]
-    INDEX_DIM,
-    expand_groups,
-    fwht_quantize,
-    gated_pool,
-    rotate_indexer,
-    select_groups,
-)
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear, ReplicatedLinear
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.models.hy4_flash.indexpool import (
+    INDEX_DIM,
+    pool_index_keys,
+    prepare_indexpool_vectors,
+    select_expand_groups,
+)
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
 
 _SCORE_CHUNK_SIZE = 128
@@ -66,11 +64,6 @@ def _write_cache_rows(cache, slots, values):
     cache[slots // block_size, slots % block_size, 0] = values
 
 
-def _quantized_vectors(vectors):
-    quantized, scales = fwht_quantize(vectors.reshape(-1, INDEX_DIM).bfloat16())
-    return (quantized.float() * scales[:, None]).to(torch.bfloat16).view_as(vectors)
-
-
 def _swa_indices(positions, window):
     first = (positions + 1 - window).clamp_min(0)
     recent = first[:, None] + torch.arange(window, device=positions.device)
@@ -105,8 +98,17 @@ class AscendHYV4FlashIndexPool(nn.Module):
                 ),
             )
         self.token_key_norm = nn.RMSNorm(INDEX_DIM, eps=self.eps)
-        self.key_value_projection = nn.Linear(INDEX_DIM, INDEX_DIM, bias=False, dtype=torch.float32)
-        self.key_gate_projection = nn.Linear(INDEX_DIM, INDEX_DIM, bias=False, dtype=torch.float32)
+        # The vLLM checkpoint mapper loads value then gate in the two shards.
+        self.key_projection = MergedColumnParallelLinear(
+            INDEX_DIM,
+            [INDEX_DIM, INDEX_DIM],
+            bias=False,
+            params_dtype=torch.float32,
+            prefix=f"{prefix}.key_projection",
+            return_bias=False,
+            disable_tp=True,
+        )
+        self.key_projection.skip_weight_nz_conversion = True
         self.key_norm = nn.RMSNorm(INDEX_DIM, eps=self.eps, dtype=torch.float32)
         self.intra_group_ape = nn.Parameter(torch.empty(self.ratio, INDEX_DIM, dtype=torch.float32))
         self.cache = make_paged_cache(vllm_config, f"{prefix}.paged_keys", INDEX_DIM, INDEX_DIM)
@@ -135,14 +137,15 @@ class AscendHYV4FlashIndexPool(nn.Module):
         block_size = raw_cache.shape[1]
         raw_blocks = block_tables[owners[:, None], group_tokens // block_size].long()
         raw = raw_cache[raw_blocks, group_tokens % block_size, 0].float()
-        pooled = gated_pool(
-            self.key_value_projection(raw),
-            self.key_gate_projection(raw),
+        pooled = pool_index_keys(
+            self.key_projection(raw),
             self.intra_group_ape,
             self.key_norm.weight,
             self.eps,
-        ).bfloat16()
-        pooled = _quantized_vectors(rotate_indexer(pooled, starts, self.rope_dim, self.rope_parameters))
+            starts,
+            self.rope_dim,
+            self.rope_parameters,
+        )
         block_size = pool_cache.shape[1]
         blocks = block_tables[owners, groups // block_size].long()
         pool_cache[blocks, groups % block_size, 0] = pooled
@@ -154,14 +157,11 @@ class AscendHYV4FlashIndexPool(nn.Module):
         for start in range(0, query.shape[0], _SCORE_CHUNK_SIZE):
             end = start + _SCORE_CHUNK_SIZE
             q, w, pos = query[start:end], weights[start:end], positions[start:end]
+            scores = None
             if score_keys is not None:
                 projected = q.reshape(-1, INDEX_DIM).float() @ score_keys
                 scores = (projected.view(q.shape[0], self.num_heads, -1).relu_() * w[..., None]).sum(1)
-                chosen = select_groups(scores, pos // self.ratio, self.group_budget)
-            else:
-                # Every complete group fits in the selection budget.
-                chosen = torch.arange(self.group_budget, device=q.device, dtype=torch.int32).expand(q.shape[0], -1)
-            output.append(expand_groups(chosen, pos, self.ratio))
+            output.append(select_expand_groups(scores, pos, self.ratio, self.group_budget))
         return torch.cat(output)
 
     def forward(self, hidden, q_c, positions):
@@ -186,7 +186,7 @@ class AscendHYV4FlashIndexPool(nn.Module):
             return _swa_indices(positions, width)
 
         query = self.query_projection(q_c)[0].reshape(-1, self.num_heads, INDEX_DIM)
-        query = _quantized_vectors(rotate_indexer(query, positions, self.rope_dim, self.rope_parameters))
+        query = prepare_indexpool_vectors(query, positions, self.rope_dim, self.rope_parameters)
         weights = self.head_weight_projection(hidden)[0].float() * (self.num_heads * INDEX_DIM) ** -0.5
         outputs = []
         for request, start, end, _, length in ranges:
