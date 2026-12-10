@@ -2348,16 +2348,23 @@ def test_ascendc_index_prefill_preserves_operator_counts(fused_index_ops: MagicM
     derive.assert_not_called()
 
 
-def test_ascendc_index_prefill_falls_back_for_unaligned_topk(
+@pytest.mark.parametrize("cache_kind", ["bf16", "int8", "int8_with_scale"])
+def test_ascendc_index_prefill_falls_back_for_unaligned_topk_or_int8(
     fused_index_ops: MagicMock,
+    cache_kind: str,
 ) -> None:
-    # topk=4 is not a multiple of the write-back alignment, so the fused path
-    # rejects it and falls back to the separate TopK. Forced blocks are
+    # Unaligned topk and INT8 caches both require the separate TopK. The INT8
+    # cases use aligned topk so their cache-type gate is exercised. Forced blocks are
     # unrelated here: they are forwarded to the operator as-is (see the
     # multi-token test below).
     operands = _index_score_test_operands()
+    topk = 4
+    if cache_kind != "bf16":
+        key = operands["index_kv_cache"].to(torch.int8)
+        operands["index_kv_cache"] = (key, torch.ones(key.shape[:-1])) if cache_kind == "int8_with_scale" else key
+        topk = 8
     score = torch.zeros(2, 2, 16)
-    expected = torch.zeros(2, 2, 4, dtype=torch.int32)
+    expected = torch.zeros(2, 2, topk, dtype=torch.int32)
 
     with (
         patch(
@@ -2373,7 +2380,7 @@ def test_ascendc_index_prefill_falls_back_for_unaligned_topk(
             **operands,
             max_query_len=2,
             max_seq_len=512,
-            topk=4,
+            topk=topk,
             init_blocks=0,
             local_blocks=1,
         )
