@@ -52,6 +52,7 @@ def _make_wrapper(
     wrapper._seq_start_locs = torch.tensor([0])
     wrapper._seq_lengths = torch.tensor([1])
     wrapper._lora_indices_per_batch = torch.tensor([0])
+    wrapper._force_lora_bmm_expand_slice = False
     wrapper._token_lora_indices = torch.tensor([0, 1, 2, 3])
     wrapper._sampler_indices = torch.tensor([1, 0, 1, 0])
     wrapper.indices_len = [2, 2, 2, 2]
@@ -476,3 +477,125 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+def test_bmm_expand_slice_fallback():
+    """rank > slice width routes to the matmul fallback and stays correct."""
+    wrapper = _make_wrapper()
+    wrapper._force_lora_bmm_expand_slice = True
+
+    wrapper._token_lora_indices = torch.zeros(8, dtype=torch.int64)
+
+    T, R, SLICE, Y = 8, 32, 24, 64
+    torch.manual_seed(0)
+    x = torch.randn(T, R, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, SLICE, R, dtype=torch.bfloat16)
+    y = torch.randn(T, Y, dtype=torch.bfloat16)
+    y_ref = y.clone()
+
+    wrapper._bmm_expand_slice(y, x, w, 16, SLICE, add_inputs=True)
+
+    delta = (x.to(torch.float32).unsqueeze(1) * w[0, 0].to(torch.float32)).sum(-1)
+    y_ref[:, 16 : 16 + SLICE] += delta.to(torch.bfloat16)
+    diff = (y[:, 16 : 16 + SLICE].float() - y_ref[:, 16 : 16 + SLICE].float()).abs().max()
+    assert diff < 0.5
+
+    # inactive tokens (index -1) must not be written
+    wrapper._token_lora_indices = torch.tensor([0, 0, 0, -1, 0, 0, 0, 0])
+    y2 = torch.zeros(T, Y, dtype=torch.bfloat16)
+    wrapper._bmm_expand_slice(y2, x, w, 16, SLICE, add_inputs=True)
+    assert (y2[3] == 0).all()
+
+    # the guard is static shape arithmetic: forced, then unforced
+    assert wrapper._requires_bmm_expand_slice(torch.empty(1, 32), 24) is True
+    wrapper._force_lora_bmm_expand_slice = False
+    assert wrapper._requires_bmm_expand_slice(torch.empty(1, 16), 24) is False
+    # rank == slice width is the boundary the fused kernel accepts (9B TP1)
+    assert wrapper._requires_bmm_expand_slice(torch.empty(1, 32), 32) is False
+    wrapper._force_lora_bmm_expand_slice = True
+    assert wrapper._requires_bmm_expand_slice(torch.empty(1, 16), 24) is True
+
+
+def test_bmm_expand_slice_empty_rows_is_noop():
+    wrapper = _make_wrapper()
+    wrapper._token_lora_indices = torch.zeros(0, dtype=torch.int64)
+    x = torch.empty(0, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, 24, 32, dtype=torch.bfloat16)
+    y = torch.randn(0, 64, dtype=torch.bfloat16)
+    wrapper._bmm_expand_slice(y, x, w, 16, 24, add_inputs=True)
+    assert y.shape == (0, 64)
+
+
+def test_bmm_expand_slice_multi_adapter_selects_per_token_weights():
+    wrapper = _make_wrapper()
+    T, R, SLICE, Y = 8, 32, 24, 64
+    wrapper._token_lora_indices = torch.tensor([0, 1, 0, 1, -1, 1, 0, 1])
+    torch.manual_seed(1)
+    x = torch.randn(T, R, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, SLICE, R, dtype=torch.bfloat16)
+    y = torch.zeros(T, Y, dtype=torch.bfloat16)
+
+    wrapper._bmm_expand_slice(y, x, w, 16, SLICE, add_inputs=True)
+
+    xf = x.to(torch.float32)
+    for row, idx in enumerate(wrapper._token_lora_indices.tolist()):
+        if idx < 0:
+            assert (y[row] == 0).all()
+            continue
+        delta = xf[row] @ w[idx, 0].to(torch.float32).t()
+        torch.testing.assert_close(y[row, 16 : 16 + SLICE], delta.to(torch.bfloat16), rtol=2e-2, atol=2e-2)
+        assert (y[row, :16] == 0).all() and (y[row, 16 + SLICE :] == 0).all()
+
+
+def test_bmm_expand_slice_rejects_inconsistent_shapes():
+    from vllm_ascend.lora.punica_npu import _lora_bmm_expand_slice_op
+
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, 24, 32, dtype=torch.bfloat16)
+    y = torch.zeros(4, 64, dtype=torch.bfloat16)
+    indices = torch.zeros(4, dtype=torch.int64)
+
+    with pytest.raises(AssertionError, match="indices has 3 rows"):
+        _lora_bmm_expand_slice_op(y, x, w, indices[:3], 16, 24, True)
+
+    with pytest.raises(AssertionError, match="does not match weight rank"):
+        _lora_bmm_expand_slice_op(y, torch.randn(4, 16, dtype=torch.bfloat16), w, indices, 16, 24, True)
+
+    with pytest.raises(AssertionError, match="single-layer weight view"):
+        _lora_bmm_expand_slice_op(y, x, torch.randn(2, 3, 24, 32, dtype=torch.bfloat16), indices, 16, 24, True)
+
+    with pytest.raises(AssertionError, match="y has 2 rows"):
+        _lora_bmm_expand_slice_op(torch.zeros(2, 64, dtype=torch.bfloat16), x, w, indices, 16, 24, True)
+
+
+def test_lora_linear_multi_lora_bad_shape_routes_to_kernel_guarded_fallback() -> None:
+    # max_loras > 1: no single-adapter mask exists, but rank > slice width
+    # must still avoid the fused expand kernels (they TORCH_CHECK and crash).
+    wrapper = _make_wrapper()
+    wrapper._single_lora_slot = False
+    wrapper._single_lora_mask = None
+    wrapper._force_lora_bmm_expand_slice = False
+    wrapper._lora_linear_kernel = Mock()
+    wrapper._lora_linear_matmul = Mock()
+    wrapper._wrapper_id = next(lora_ops._LORA_WRAPPER_IDS)
+    lora_ops._LORA_WRAPPERS[wrapper._wrapper_id] = wrapper
+
+    y = torch.zeros(2, 32, dtype=torch.bfloat16)
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    a = [torch.zeros(2, 1, 32, 8, dtype=torch.bfloat16) for _ in range(2)]
+    b = [torch.zeros(2, 1, 16, 32, dtype=torch.bfloat16) for _ in range(2)]
+
+    lora_ops.lora_linear(wrapper._wrapper_id, y, x, a, b, 1.0, [16, 16], None, None, True)
+
+    wrapper._lora_linear_kernel.assert_called_once()
+    wrapper._lora_linear_matmul.assert_not_called()
+
+    # the kernel path then dispatches per slice through the guarded fallback:
+    # x here is the shrink buffer [tokens, rank=32], wider than the 16 slice
+    wrapper._token_lora_indices = torch.zeros(2, dtype=torch.int64)
+    wrapper._bmm_expand_slice = Mock()
+    shrink = torch.zeros(2, 32, dtype=torch.bfloat16)
+    wrapper._apply_expand(y, shrink, b[0], 0, 16, True)
+    wrapper._bmm_expand_slice.assert_called_once()
+    wrapper.bgmv_expand_slice.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()

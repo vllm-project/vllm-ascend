@@ -10,9 +10,70 @@ from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_li
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-
 # The platforms that are compatible with the PyTorch-native implementation can
 # inherit this class
+
+
+@torch.library.custom_op("vllm_ascend::lora_bmm_expand_slice", mutates_args={"y"})
+def _lora_bmm_expand_slice_op(
+    y: torch.Tensor,
+    x: torch.Tensor,
+    w_t_all: torch.Tensor,
+    indices: torch.Tensor,
+    y_offset: int,
+    y_slice_size: int,
+    add_inputs: bool,
+) -> None:
+    # Equivalent to sgmv_expand_slice/bgmv_expand_slice:
+    # y[:, y_offset : y_offset + y_slice_size] += x @ w_t_all[indices].
+    # The fused Ascend expand kernels reject this shape family, so compute
+    # it with a batched matmul fallback.
+    rows = x.shape[0]
+    # Mirror the TORCH_CHECKs the fused kernels apply to these mismatches
+    # (csrc/torch_binding.cpp): failing loudly beats silently truncating.
+    assert indices.shape[0] == rows, f"lora_bmm_expand_slice: indices has {indices.shape[0]} rows but x has {rows}"
+    assert w_t_all.shape[1] == 1, (
+        "lora_bmm_expand_slice expects a single-layer weight view [num_adapters, 1, slice, rank], "
+        f"got {tuple(w_t_all.shape)}"
+    )
+    active_rank = w_t_all.shape[-1]
+    assert x.shape[-1] == active_rank, (
+        f"lora_bmm_expand_slice: x rank {x.shape[-1]} does not match weight rank {active_rank}"
+    )
+    y_slice = y.narrow(1, y_offset, y_slice_size)
+    assert y_slice.shape[0] == rows, f"lora_bmm_expand_slice: y has {y_slice.shape[0]} rows but x has {rows}"
+    if rows == 0 or y_slice_size == 0:
+        return
+    safe_indices = indices.clamp(min=0).to(torch.long)
+    gathered = w_t_all[safe_indices, 0]
+    # Accumulate in fp32 and cast once, like _lora_linear_matmul and the
+    # Triton expand kernels, instead of rounding the shrink buffer to bf16
+    # before the matmul.
+    delta = torch.bmm(
+        x.to(torch.float32).unsqueeze(1),
+        gathered.to(torch.float32).transpose(1, 2),
+    ).squeeze(1)
+    delta.masked_fill_((indices < 0).unsqueeze(-1), 0)
+    delta = delta.to(y.dtype)
+    if add_inputs:
+        y_slice.add_(delta)
+    else:
+        y_slice.copy_(delta)
+
+
+@_lora_bmm_expand_slice_op.register_fake
+def _lora_bmm_expand_slice_fake(
+    y,
+    x,
+    w_t_all,
+    indices,
+    y_offset,
+    y_slice_size,
+    add_inputs,
+) -> None:
+    return None
+
+
 class PunicaWrapperNPU(PunicaWrapperBase):
     """
     PunicaWrapperNPU is designed to manage and provide metadata for the punica
@@ -77,6 +138,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 dtype=lora_dtype,
                 device=device,
             )
+        self._force_lora_bmm_expand_slice = False
 
     def _update_base_metadata(
         self,
@@ -178,6 +240,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # No LoRA request, so return directly
         if self.no_lora:
             return
+        if self._requires_bmm_expand_slice(x, y_slice_size):
+            self._bmm_expand_slice(y, x, w_t_all, y_offset, y_slice_size, add_inputs)
+            return
         self.sgmv_expand_slice(
             x,
             w_t_all,
@@ -197,10 +262,39 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         y_slice_size: int,
         add_inputs: bool,
     ):
+        if self._requires_bmm_expand_slice(x, y_slice_size):
+            self._bmm_expand_slice(y, x, w_t_all, y_offset, y_slice_size, add_inputs)
+            return
         self.bgmv_expand_slice(
             x,
             w_t_all,
             y,
+            self._get_token_lora_indices(x),
+            y_offset,
+            y_slice_size,
+            add_inputs,
+        )
+
+    def _requires_bmm_expand_slice(self, x: torch.Tensor, y_slice_size: int) -> bool:
+        # The fused Ascend expand kernels assert rank <= output slice width.
+        # Narrow TP-sharded projections (e.g. the Qwen3.5 GDN in_proj_ba with
+        # output_sizes=[num_v_heads] * 2) can slice below the rank, so fall
+        # back to the matmul path by static shape.
+        return self._force_lora_bmm_expand_slice or x.shape[-1] > y_slice_size
+
+    def _bmm_expand_slice(
+        self,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        w_t_all: torch.Tensor,
+        y_offset: int,
+        y_slice_size: int,
+        add_inputs: bool,
+    ):
+        _lora_bmm_expand_slice_op(
+            y,
+            x,
+            w_t_all,
             self._get_token_lora_indices(x),
             y_offset,
             y_slice_size,
