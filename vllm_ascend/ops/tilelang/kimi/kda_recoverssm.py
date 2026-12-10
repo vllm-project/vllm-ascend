@@ -53,7 +53,6 @@ class VerifyCompileKey:
     index_stride: int
     gate_stride: int
     bounded: bool
-    store_raw_gate: bool
 
 
 class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
@@ -84,7 +83,6 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 num_heads=layout.heads,
                 state_row_stride=layout.state_row_stride,
                 use_lower_bound=key.bounded,
-                store_raw_gate=key.store_raw_gate,
                 num_cube_cores=layout.cube_cores,
                 packed_qkv=key.packed,
                 index_stride=key.index_stride,
@@ -197,7 +195,7 @@ class KDAParallelVerify:
         # The window-strided view also covers eager/spec metadata variants.
         self.kernel.register_warmup(
             tuple(
-                VerifyCompileKey(batch, True, stride, self.heads * HEAD_DIM, bounded, False)
+                VerifyCompileKey(batch, True, stride, self.heads * HEAD_DIM, bounded)
                 for batch in range(1, self.capacity + 1)
                 for stride in (1, self.window)
             )
@@ -221,7 +219,6 @@ class KDAParallelVerify:
         out,
         decay,
         normalized_key,
-        store_raw_gate,
     ):
         layout = self.layout(state)
         if layout is None or not self._eligible(
@@ -235,9 +232,7 @@ class KDAParallelVerify:
             self.kernel = kernel = VerifyKernel(layout)
         batch, tokens = indices.shape[0], q.shape[1]
         packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
-        key = VerifyCompileKey(
-            batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None, store_raw_gate
-        )
+        key = VerifyCompileKey(batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
         executor = kernel.executor(key)
         if executor is None:
             return None
@@ -352,7 +347,6 @@ def _launch_kda_recoverssm_verify(
     decay_cache: torch.Tensor | None = None,
     normalized_key_cache: torch.Tensor | None = None,
     *,
-    store_raw_gate: bool = True,
     owner: KDAParallelVerify,
 ) -> torch.Tensor | None:
     """Launch TileLang Verify, or return None for the Kimi caller to fall back.
@@ -379,7 +373,6 @@ def _launch_kda_recoverssm_verify(
         out,
         decay_cache,
         normalized_key_cache,
-        store_raw_gate,
     )
 
 
@@ -442,13 +435,12 @@ def kda_recoverssm_verify(
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     spec_query_len: int,
-    out: torch.Tensor | None = None,
-    decay_cache: torch.Tensor | None = None,
-    normalized_key_cache: torch.Tensor | None = None,
     *,
-    store_raw_gate: bool = True,
+    out: torch.Tensor | None = None,
+    decay_cache: torch.Tensor,
+    normalized_key_cache: torch.Tensor,
 ) -> torch.Tensor:
-    """Verify with the prepared worker backend, preserving the existing ABI.
+    """Verify with the prepared worker backend or the Triton fallback.
 
     Worker setup attaches private Python metadata to the correction tensor;
     no addresses or process-global registry are used. Views/clones without
@@ -481,7 +473,6 @@ def kda_recoverssm_verify(
                 out=out,
                 decay_cache=decay_cache,
                 normalized_key_cache=normalized_key_cache,
-                store_raw_gate=store_raw_gate,
                 owner=owner,
             )
             if result is not None:
@@ -491,30 +482,10 @@ def kda_recoverssm_verify(
         out=out,
         decay_cache=decay_cache,
         normalized_key_cache=normalized_key_cache,
-        store_raw_gate=store_raw_gate,
     )
 
 
-def _make_record_pack_source(window_size: int, store_raw_gate: bool) -> str:
-    if store_raw_gate:
-        lines = [
-            "{",
-            "  __ubuf__ bfloat16_t* kp = (__ubuf__ bfloat16_t*)k_bf.data();",
-            "  __ubuf__ bfloat16_t* gp = (__ubuf__ bfloat16_t*)g_bf.data();",
-            "  __ubuf__ bfloat16_t* kgp = (__ubuf__ bfloat16_t*)kg_bf.data();",
-            "  __VEC_SCOPE__ {",
-            "    auto pg16 = pset_b16(PAT_ALL);",
-            "    pto::RegTensor<bfloat16_t> vk, vg;",
-        ]
-        for t in range(window_size):
-            lines.append(f"    vlds(vk, kp, {t * 128}, NORM);")
-            lines.append(f"    vlds(vg, gp, {t * 128}, NORM);")
-            lines.append(f"    vsts(vk, kgp, {t * 256}, NORM_B16, pg16);")
-            lines.append(f"    vsts(vg, kgp, {t * 256 + 128}, NORM_B16, pg16);")
-        lines.append("  }")
-        lines.append("}")
-        return "\n".join(lines)
-    # store_raw_gate=False: pack only K (128 bf16/row) into k_out_bf
+def _make_record_pack_source(window_size: int) -> str:
     lines = [
         "{",
         "  __ubuf__ bfloat16_t* kp = (__ubuf__ bfloat16_t*)k_bf.data();",
@@ -784,7 +755,6 @@ def _make_kda_verify_kernel(
     num_heads: int,
     state_row_stride: int,
     use_lower_bound: bool,
-    store_raw_gate: bool,
     num_cube_cores: int,
     packed_qkv: bool = False,
     index_stride: int = 1,
@@ -838,7 +808,7 @@ def _make_kda_verify_kernel(
     qkv_heads = 3 * num_heads if packed_qkv else num_heads
     k_head_off = num_heads if packed_qkv else 0
     v_head_off = 2 * num_heads if packed_qkv else 0
-    PACK_SOURCE = _make_record_pack_source(window_size, store_raw_gate)
+    PACK_SOURCE = _make_record_pack_source(window_size)
     PREPROCESS_SOURCE = _make_preprocess_source(window_size, use_lower_bound)
     GRAM_SOURCE = _make_gram_source(window_size)
     SOLVE_SOURCE = _make_correction_solve_source(window_size)
@@ -847,7 +817,7 @@ def _make_kda_verify_kernel(
     source = source + _source_function(
         "kda_pack_records",
         PACK_SOURCE,
-        [("k_bf", "bfloat16_t"), ("g_bf", "bfloat16_t"), ("kg_bf", "bfloat16_t"), ("k_out_bf", "bfloat16_t")],
+        [("k_bf", "bfloat16_t"), ("k_out_bf", "bfloat16_t")],
     )
     source = source + _source_function(
         "kda_preprocess",
@@ -944,7 +914,6 @@ def _make_kda_verify_kernel(
             v_bf_1 = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             g_bf_1 = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             dt_ub_1 = T.alloc_shared((1, HEAD_DIM), "float32")
-            kg_bf = T.alloc_shared((window_size, 2 * HEAD_DIM), "bfloat16")
             k_out_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             o_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             zero_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
@@ -1191,8 +1160,6 @@ def _make_kda_verify_kernel(
                                             "handle",
                                             "kda_pack_records",
                                             T.access_ptr(k_bf_0, "rw"),
-                                            T.access_ptr(g_bf_0, "rw"),
-                                            T.access_ptr(kg_bf, "rw"),
                                             T.access_ptr(k_out_bf, "rw"),
                                         )
                                     )
@@ -1210,8 +1177,6 @@ def _make_kda_verify_kernel(
                                             "handle",
                                             "kda_pack_records",
                                             T.access_ptr(k_bf_1, "rw"),
-                                            T.access_ptr(g_bf_1, "rw"),
-                                            T.access_ptr(kg_bf, "rw"),
                                             T.access_ptr(k_out_bf, "rw"),
                                         )
                                     )
@@ -1222,22 +1187,7 @@ def _make_kda_verify_kernel(
                                     _cast(v_f_1, v_bf_1, window_size * HEAD_DIM)
                                     _cast(g_raw, g_bf_1, window_size * HEAD_DIM)
                                 T.ascend_wait_flag("V_MTE3", 0)
-                                if store_raw_gate:
-                                    if current_length == window_size:
-                                        T.copy(
-                                            kg_bf,
-                                            key_gate_ptr[
-                                                current_request, current_head, 0:window_size, 0 : 2 * HEAD_DIM
-                                            ],
-                                        )
-                                    else:
-                                        for t in T.serial(window_size):
-                                            if t < current_length:
-                                                T.copy(
-                                                    kg_bf[t, 0 : 2 * HEAD_DIM],
-                                                    key_gate_ptr[current_request, current_head, t, 0 : 2 * HEAD_DIM],
-                                                )
-                                elif current_length == window_size:
+                                if current_length == window_size:
                                     T.copy(
                                         k_out_bf, key_gate_ptr[current_request, current_head, 0:window_size, 0:HEAD_DIM]
                                     )
