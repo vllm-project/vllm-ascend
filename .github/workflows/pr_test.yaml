@@ -558,7 +558,7 @@ jobs:
 
       - name: Recommend tests for current PR with plug
         continue-on-error: true
-        uses: lb-actions/precision-test@v1.1.3
+        uses: lb-actions/precision-test@v1.1.4
         with:
           operator-repo-root: ${{ github.workspace }}
           repo: vllm_ascend
