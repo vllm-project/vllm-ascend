@@ -802,8 +802,10 @@ class TestNPUPlatform(TestBase):
         config = self.mock_vllm_config()
         config.parallel_config.enable_eplb = True
         config.parallel_config.pipeline_parallel_size = 2
-        config.parallel_config.eplb_config.use_async = False
-        config.parallel_config.eplb_config._vllm_ascend_eplb_auto_selected = True
+        eplb = SimpleNamespace(use_async=False, communicator=None, _vllm_ascend_eplb_auto_selected=True)
+        config.parallel_config.eplb_config = eplb
+        if not vllm_version_is("0.34.0"):
+            eplb.rebalance = False
         config.speculative_config = SimpleNamespace()
         config.additional_config = {
             "eplb_config": {
@@ -818,8 +820,14 @@ class TestNPUPlatform(TestBase):
         self.assertNotIn("_vllm_ascend_eplb_auto_selected", config.parallel_config.eplb_config.__dict__)
         self.assertEqual(config.additional_config["eplb_config"]["expert_placement_path"], "deployment.json")
 
+        if not vllm_version_is("0.34.0"):
+            config.additional_config = {}
+            with self.assertRaisesRegex(ValueError, "rebalance=True"):
+                _validate_eplb_config(config)
+            eplb.rebalance = True
+
         # Dynamic mode also accepts expert_placement_path (for placement export).
-        config.parallel_config.eplb_config.use_async = True
+        eplb.use_async = True
         config.additional_config = {"eplb_config": {"mode": "dynamic", "expert_placement_path": "deployment.json"}}
         _validate_eplb_config(config)
 
