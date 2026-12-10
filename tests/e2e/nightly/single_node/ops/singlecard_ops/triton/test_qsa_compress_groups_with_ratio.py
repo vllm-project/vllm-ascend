@@ -2,15 +2,23 @@
 
 import pytest
 import torch
-from vllm.triton_utils import HAS_TRITON
+from vllm.triton_utils import HAS_TRITON, triton
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.linearnorm.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
-from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
+from vllm_ascend.ops.triton.qwen4_exp import qsa as qsa_module
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+    _compress_qsa_groups_kernel,
+    qsa_compress_groups_with_ratio,
+    qsa_store_cache_rows,
+)
 
 pytestmark = [
-    pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3"),
+    pytest.mark.skipif(
+        get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+        reason="Requires Ascend A2/A3/A5",
+    ),
     pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available"),
 ]
 
@@ -47,9 +55,12 @@ def _unfused(args, weight, rotary, cache):
 
 @pytest.mark.parametrize("with_positions", [False, True])
 @pytest.mark.parametrize("chunk", [1, 4, 7])
+@pytest.mark.parametrize("contiguous_raw", [False, True], ids=["strided-raw", "contiguous-burst"])
 @torch.inference_mode()
-def test_compress_norm_store_matches_decomposition(with_positions, chunk):
+def test_compress_norm_store_matches_decomposition(with_positions, chunk, contiguous_raw):
     args, weight, rotary, cache = _inputs(with_positions, chunk)
+    if contiguous_raw:
+        args = (args[0].contiguous(), *args[1:])
     expected = cache.clone()
     old_ring = args[2].clone()
     _unfused(args, weight, rotary, expected)
@@ -124,3 +135,26 @@ def test_compression_transaction_preserves_ring_across_steps():
         torch.testing.assert_close(cache, expected, rtol=0, atol=0, msg=f"compressed state at step {step}")
         torch.testing.assert_close(args[2], reference_args[2], rtol=0, atol=0)
         torch.testing.assert_close(args[9], reference_args[9], rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_compress_qsa_groups_row_counts_reuse_compilation(monkeypatch: pytest.MonkeyPatch) -> None:
+    isolated = triton.jit(
+        _compress_qsa_groups_kernel.fn,
+        do_not_specialize=_compress_qsa_groups_kernel.do_not_specialize,
+    )
+    compile_events: list[object] = []
+    original_compile = isolated._do_compile
+
+    def record_compile(*args, **kwargs):
+        compile_events.append(args[0])
+        return original_compile(*args, **kwargs)
+
+    monkeypatch.setattr(isolated, "_do_compile", record_compile)
+    monkeypatch.setattr(qsa_module, "_compress_qsa_groups_kernel", isolated)
+
+    for chunk in (1, 4, 7, 64):
+        args, weight, rotary, cache = _inputs(True, chunk)
+        qsa_compress_groups_with_ratio(*args, norm_weight=weight, rotary_cache=rotary, compressed_cache=cache)
+        torch.npu.synchronize()
+        assert len(compile_events) == 1, (chunk, compile_events)
