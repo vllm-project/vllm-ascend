@@ -191,6 +191,9 @@ both endpoints must use the sharded KPool indexer layout. Prefill and Decode
 may have different DCP sizes. Their handshake describes the per-layer page
 layout so that Decode can locate the producer's KPool shards.
 
+With Mooncake Push (`use_layerwise=true`), Prefill uses the same layout
+metadata to send each KPool shard to its owner on Decode.
+
 - **Automatic.** Omit `--cp-kv-cache-interleave-size` and the legacy `--dcp-kv-cache-interleave-size`. vLLM Ascend uses the final KV cache block size.
 
     ```shell
