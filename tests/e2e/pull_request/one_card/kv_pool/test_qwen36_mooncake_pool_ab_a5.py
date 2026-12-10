@@ -18,6 +18,8 @@ hybrid KV groups share an 896-token lcm, which the engine block size divides.
 """
 
 import os
+import threading
+import time
 from contextlib import ExitStack, contextmanager
 from typing import Any
 from unittest.mock import patch
@@ -52,6 +54,20 @@ POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 # Pilot floor: the exact hit-token count is calibrated after the first run.
 MIN_POOL_HIT_TOKENS = 8 * POOL_BLOCK_SIZE
 CASE_NAME = "qwen36_27b_w8a8_tp2_mooncake"
+# The workflow job allows 120 minutes. A hung pool or engine start would hold
+# the a5-8 runner that long, so end the case after 30 minutes and keep the
+# partial log instead.
+CASE_TIMEOUT_SECONDS = 30 * 60
+
+
+def _start_case_timeout(seconds: int) -> None:
+    def _watch() -> None:
+        time.sleep(seconds)
+        print(f"[kv_pool_timeout] case exceeded {seconds}s, exiting", flush=True)
+        os._exit(4)
+
+    threading.Thread(name="kv-pool-timeout", target=_watch, daemon=True).start()
+
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
@@ -142,6 +158,7 @@ def _leg(use_pool: bool, case_name: str):
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_qwen36_27b_w8a8_tp2_mooncake_pool_ab_a5() -> None:
+    _start_case_timeout(CASE_TIMEOUT_SECONDS)
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
