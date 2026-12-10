@@ -204,7 +204,7 @@ class AscendMLAAttention(MLAAttention):
                     manager_config = FullAttentionManager.config()
             return replace(config, spec=spec, manager_config=manager_config, is_draft=is_draft)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendMLAAttentionSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpec:
         """Publish the complete cache demand using the selected execution format."""
         if not vllm_version_is("0.34.0"):
             return self.get_kv_cache_config(vllm_config).spec
@@ -212,8 +212,9 @@ class AscendMLAAttention(MLAAttention):
         return self._get_ascend_cache_layout(vllm_config, spec, spec.is_draft)
 
     def _get_ascend_cache_layout(self, vllm_config: VllmConfig, spec: MLAAttentionSpec, is_draft: bool):
-        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-            return spec
+        if (hisparse_cache := getattr(self, "hisparse_cache", None)) is not None:
+            assert isinstance(spec, MLAAttentionSpec)
+            return self._get_hisparse_kv_cache_spec(spec, hisparse_cache)
         values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
         if isinstance(spec, SlidingWindowMLASpec):
             # DFlash precomputes every context row. Retain the full KV cache
@@ -271,6 +272,22 @@ class AscendMLAAttention(MLAAttention):
             cache_dtype_str=cache_dtype_str,
         )
         return AscendMLAAttentionSpec(**values)
+
+    def _get_hisparse_kv_cache_spec(self, spec: MLAAttentionSpec, hisparse_cache: Any) -> MLAAttentionSpec:
+        """Publish Core's row-packed source spec and index-group leadership."""
+        head_size = spec.head_size
+        dtype = spec.dtype
+        if getattr(self.impl, "enable_sparse_sfa_c8", False):
+            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+            head_size = C8_ROW_BYTES
+            dtype = self.impl.c8_cache_dtype
+        return replace(
+            spec,
+            head_size=head_size,
+            dtype=dtype,
+            is_index_group_leader=hisparse_cache.runtime.is_group_leader,
+        )
 
     def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:
         """Resolve cache dimensions, dtype and SFA flags from the execution format."""

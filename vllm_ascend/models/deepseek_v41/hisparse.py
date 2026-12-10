@@ -58,12 +58,7 @@ def _index_topk(vllm_config) -> int:
     return text_config.index_topk
 
 
-def cache_groups(vllm_config, specs):
-    """Separate long-lived GPU KV from reclaimable source copies and SWA."""
-
-    def _group(subset):
-        return KVCacheGroupSpec(list(subset), UniformTypeKVCacheSpecs.from_specs(subset), enable_kv_transfer=False)
-
+def _select_source_specs(vllm_config, specs):
     owners = offloaded_sources(vllm_config)
     topk = _index_topk(vllm_config)
     main = {
@@ -71,13 +66,23 @@ def cache_groups(vllm_config, specs):
         for name, spec in specs.items()
         if name.endswith(".long_kv_cache") and owner_number(name) in owners
     }
-    if not main:
-        raise ValueError("Selected DSV4.1 HiSparse owners are absent from this model")
-    selected = main | {
+    missing = owners - {owner_number(name) for name in main}
+    if missing:
+        raise ValueError(f"Selected DSV4.1 HiSparse owners are absent from this model: {sorted(missing)}")
+    return main, main | {
         name: spec
         for name, spec in specs.items()
         if isinstance(spec, AscendMLAAttentionSpec) and spec.cache_role is SparseCacheRole.INDEXER
     }
+
+
+def cache_groups(vllm_config, specs):
+    """Separate long-lived GPU KV from reclaimable source copies and SWA."""
+
+    def _group(subset):
+        return KVCacheGroupSpec(list(subset), UniformTypeKVCacheSpecs.from_specs(subset), enable_kv_transfer=False)
+
+    main, selected = _select_source_specs(vllm_config, specs)
     groups = get_hisparse_kv_cache_groups(vllm_config, selected)
     if groups is None:
         raise RuntimeError("Expected HiSparse KV cache groups for DeepSeek-V4.1")
@@ -98,7 +103,7 @@ def cache_groups(vllm_config, specs):
         if storage_rows >= logical_rows:
             continue
         resolved = ResolvedHiSparseConfig.from_vllm_config(
-            vllm_config, max(s.topk_buffer_width or topk for s in source_specs), logical_rows
+            vllm_config, max(s.topk_buffer_width or _index_topk(vllm_config) for s in source_specs), logical_rows
         )
         if resolved is not None and group.kv_cache_spec.blocks_per_request < (
             min_blocks := cdiv(resolved.device_buffer_size, storage_rows)
@@ -157,6 +162,25 @@ def resolve_specs(vllm_config, specs):
     }
 
 
+def resolve_native_specs(vllm_config, specs, configs):
+    """Build Core-owned managers for derived native Resident and Hot entries."""
+    from vllm.v1.hisparse.layout import get_hisparse_page_layer_configs
+
+    sources, selected = _select_source_specs(vllm_config, specs)
+    layouts = {
+        name: replace(spec, cache_role=None)
+        if isinstance(spec, AscendMLAAttentionSpec) and spec.cache_role is SparseCacheRole.SPARSE
+        else spec
+        for name, spec in specs.items()
+    }
+    layouts.update(selected)
+    layouts.update({name: replace(spec, cache_role=SparseCacheRole.SPARSE) for name, spec in sources.items()})
+    configs = {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
+    derived = get_hisparse_page_layer_configs(vllm_config, {name: configs[name] for name in selected})
+    configs.update(derived)
+    return {name: config.spec for name, config in configs.items()}, configs
+
+
 def _bind_compressed_storage(handle, storage_block_size: int) -> None:
     """Adapt Core's logical block_size binding to compressed rows on this handle."""
     runtime = handle.runtime
@@ -188,6 +212,7 @@ def create_source_handle(vllm_config, layer_number, spec):
     handle = create_hisparse_cache_handle(vllm_config, _index_topk(vllm_config), **kwargs)
     if not supports_storage_block_size and spec.num_states != spec.block_size:
         _bind_compressed_storage(handle, spec.num_states)
+    handle.runtime._ascend_v41_legacy_runtime = not supports_storage_block_size
     handle.runtime._ascend_post_create_cache_ops = lambda h=handle: prepare_source_attention(h)
     handle.runtime._ascend_prepare_cache_views = prepare_cache_views
     return handle

@@ -37,6 +37,7 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
+from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 from vllm.v1.worker.utils import extract_layer_index
 from xlite._C import (
@@ -53,7 +54,7 @@ from xlite._C import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec, get_group_layout
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_kv_cache_compression_ratio
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.xlite.utils import (
@@ -75,6 +76,13 @@ if TYPE_CHECKING:
     from vllm_ascend.xlite.xlite_model_runner import XliteModelRunnerV2
 
     XliteModelRunner: TypeAlias = XliteModelRunnerV2
+
+
+def _legacy_group_specs(group: Any) -> tuple[Any, ...]:
+    group_spec = group.kv_cache_spec
+    per_layer_specs = getattr(group_spec, "kv_cache_specs", None)
+    return tuple(per_layer_specs.values()) if per_layer_specs is not None else (group_spec,)
+
 
 KVCacheInput: TypeAlias = list[torch.Tensor] | dict[str, Any]
 XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
@@ -841,13 +849,17 @@ class HybridXliteBase(StandardXliteModel):
 
     def _resolve_attn_group_ids(self, kv_cache_groups: Sequence[Any]) -> tuple[int, list[int]]:
         """Resolve the main full-attention group id and extra Mamba/kpool family group ids."""
-        layouts = [get_group_layout(group) for group in kv_cache_groups]
-        groups = list(enumerate(layouts))
+        groups = list(enumerate(kv_cache_groups))
+
+        def is_mamba(group: Any) -> bool:
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            return any(isinstance(spec, MambaSpec) for spec in specs)
+
         main_gid = next(
-            (gid for gid, spec in groups if not isinstance(spec, LegacyMambaSpec)),
-            groups[0][0],
+            (gid for gid, group in groups if not is_mamba(group)),
+            groups[0][0] if groups else 0,
         )
-        extra_gids = [gid for gid, spec in groups if isinstance(spec, LegacyMambaSpec)]
+        extra_gids = [gid for gid, group in groups if is_mamba(group)]
         return main_gid, extra_gids
 
     # ---- structured KV cache ---------------------------------------------------------------
@@ -1497,29 +1509,38 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
 
     # ---- attention metadata ----------------------------------------------------------------
 
-    @staticmethod
-    def _glm5_cache_layout(kv_cache_groups: Sequence[Any]) -> Any:
-        from vllm_ascend.models.glm5next.cache_config import _get_glm5_next_cache_layout
-
-        layout = _get_glm5_next_cache_layout(list(kv_cache_groups))
-        if layout is None:
-            raise ValueError("xlite: unrecognized KV cache group layout")
-        return layout
-
     def _resolve_attn_group_ids(self, kv_cache_groups: Sequence[Any]) -> tuple[int, list[int]]:
-        layout = self._glm5_cache_layout(kv_cache_groups)
-        groups = list(layout.mamba_groups)
+        mamba_gids: list[int] = []
+        full_gid: int | None = None
+        tail_gid: int | None = None
+
+        for gid, group in enumerate(kv_cache_groups):
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            if any(isinstance(spec, MambaSpec) for spec in specs):
+                mamba_gids.append(gid)
+            elif any(
+                isinstance(spec, AscendIndexerKPoolTailSpec) and getattr(spec, "model_version", None) == "glm5_next"
+                for spec in specs
+            ):
+                tail_gid = gid
+            elif any(
+                isinstance(spec, MLAAttentionSpec)
+                and getattr(spec, "model_version", None) == "glm5_next"
+                and get_kv_cache_compression_ratio(spec) == 1
+                for spec in specs
+            ):
+                full_gid = gid
+
+        if full_gid is None:
+            raise ValueError("xlite glm5next: full-attention KV cache group not found")
+
+        extra_gids = list(mamba_gids)
         # The tail-ring family exists only for kpool compression (indexKpool > 1).
         if self.xlite_config.index_kpool > 1:
-            groups.append(layout.tail_group)
-
-        def gid_for(group: Any) -> int:
-            gid = next((i for i, candidate in enumerate(kv_cache_groups) if candidate is group), None)
-            if gid is None:
-                raise ValueError("xlite glm5next: KV cache group not found")
-            return gid
-
-        return gid_for(layout.full_group), [gid_for(group) for group in groups]
+            if tail_gid is None:
+                raise ValueError("xlite glm5next: compressor tail KV cache group not found")
+            extra_gids.append(tail_gid)
+        return full_gid, extra_gids
 
     # ---- structured KV cache ---------------------------------------------------------------
 
@@ -1815,16 +1836,20 @@ class XliteWrapper:
         return common.block_table_tensor
 
     @staticmethod
-    def _mamba_state_table(table: torch.Tensor, seq_lens: torch.Tensor, spec: LegacyMambaSpec) -> torch.Tensor:
+    def _mamba_state_table(
+        table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        spec: MambaSpec,
+        align: bool,
+        num_speculative_blocks: int,
+    ) -> torch.Tensor:
         """Resolve each request's active mamba state page using the native align rules."""
         from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 
         if vllm_version_is("0.34.0"):
-            state_table = mamba_get_block_table_tensor(table, seq_lens, spec, spec.mamba_cache_mode)
+            state_table = mamba_get_block_table_tensor(table, seq_lens, spec, "align" if align else "none")
         else:
-            state_table = mamba_get_block_table_tensor(
-                table, seq_lens, spec, spec.mamba_cache_mode == "align", spec.num_speculative_blocks
-            )
+            state_table = mamba_get_block_table_tensor(table, seq_lens, spec, align, num_speculative_blocks)
         return state_table[:, :1].to(dtype=torch.int32).contiguous()
 
     def _append_extra_block_tables(
@@ -1857,20 +1882,30 @@ class XliteWrapper:
             assert all(g.kernel_block_size is None for g in group_list), (
                 f"xlite hybrid: extra group {gid} gained a kernel block expansion; its table needs mapping"
             )
-            spec = get_group_layout(kv_cache_groups[gid])
-            if isinstance(spec, LegacyMambaSpec) and spec.mamba_cache_mode == "align":
-                common = by_group.get(gid)
-                table = common.block_table_tensor if common is not None else None
-                if common is not None and table is not None and table.shape[0] >= batch:
-                    table = table[:batch]
-                    seq_lens = common.seq_lens[:batch].to(dtype=torch.int32)
+            group = kv_cache_groups[gid]
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            mamba_spec = next((spec for spec in specs if isinstance(spec, MambaSpec)), None)
+            if mamba_spec is not None:
+                if vllm_version_is("0.34.0"):
+                    align = mamba_spec.mamba_cache_mode == "align"
+                    num_speculative_blocks = getattr(mamba_spec, "num_speculative_blocks", 0)
                 else:
-                    if input_block_tables is None or gid >= len(input_block_tables):
-                        raise ValueError(f"xlite hybrid: extra group {gid} has no block table")
-                    table = input_block_tables[gid][:batch]
-                    seq_lens = (meta.cached_lens + meta.lens)[:batch].to(dtype=torch.int32)
-                tables.append(self._mamba_state_table(table, seq_lens, spec))
-                continue
+                    params = group.manager_config.params
+                    align = bool(params.enable_prefix_caching)
+                    num_speculative_blocks = int(params.num_speculative_blocks)
+                if align:
+                    common = by_group.get(gid)
+                    table = common.block_table_tensor if common is not None else None
+                    if common is not None and table is not None and table.shape[0] >= batch:
+                        table = table[:batch]
+                        seq_lens = common.seq_lens[:batch].to(dtype=torch.int32)
+                    else:
+                        if input_block_tables is None or gid >= len(input_block_tables):
+                            raise ValueError(f"xlite hybrid: extra group {gid} has no block table")
+                        table = input_block_tables[gid][:batch]
+                        seq_lens = (meta.cached_lens + meta.lens)[:batch].to(dtype=torch.int32)
+                    tables.append(self._mamba_state_table(table, seq_lens, mamba_spec, align, num_speculative_blocks))
+                    continue
             if gid in by_group:
                 tables.append(by_group[gid].block_table_tensor)
                 continue

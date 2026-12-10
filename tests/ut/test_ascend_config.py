@@ -63,14 +63,20 @@ def test_shared_engram_config_schema():
     import pytest
     from pydantic import TypeAdapter
 
-    config = SharedEngramConfig(backend="a3", endpoint="owner:29500")
-    assert config.backend == "a3" and config.endpoint == "owner:29500"
+    config = SharedEngramConfig(backend="a3", endpoints=["owner:29500"])
+    assert config.backend == "a3" and config.endpoints == ["owner:29500"]
+    # `endpoint` remains accepted as the legacy single-owner spelling.
+    assert SharedEngramConfig(backend="a3", endpoint="owner:29500").endpoints == ["owner:29500"]
     for values in (
         {"endpoint": "owner:29500"},
         {"backend": "a3"},
-        {"backend": "unknown", "endpoint": "owner:29500"},
-        {"backend": "a3", "endpoint": "owner:0"},
-        {"backend": "a3", "endpoint": "owner:29500", "unexpected": True},
+        {"backend": "unknown", "endpoints": ["owner:29500"]},
+        {"backend": "a3", "endpoints": ["owner:0"]},
+        {"backend": "a3", "endpoints": []},
+        {"backend": "a3", "endpoints": ["owner:29500", "owner:29500"]},
+        {"backend": "a3", "endpoints": ["owner:29500"], "endpoint": "other:29500"},
+        {"backend": "a3", "endpoint": ["owner:29500", "other:29500"]},
+        {"backend": "a3", "endpoints": ["owner:29500"], "unexpected": True},
     ):
         with pytest.raises(ValueError):
             TypeAdapter(SharedEngramConfig).validate_python(values)
@@ -1018,6 +1024,25 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_torch_npu_profiler_with_stack_defaults_off(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+
+        ascend_config = init_ascend_config(test_vllm_config)
+
+        self.assertFalse(ascend_config.torch_npu_profiler_with_stack)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_torch_npu_profiler_with_stack_uses_additional_config(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {"torch_npu_profiler_with_stack": True}
+
+        ascend_config = init_ascend_config(test_vllm_config)
+
+        self.assertTrue(ascend_config.torch_npu_profiler_with_stack)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_sequence_parallel_and_shared_expert_dp_are_independent(self, mock_check_and_update_config):
         for use_sequence_parallel_moe, enable_shared_expert_dp in (
             (False, False),
@@ -1578,6 +1603,34 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             (1, 1, 1, 1, 1),
         )
 
+    def test_finegrained_tp_rejects_pipeline_parallelism(self):
+        for field_name in (
+            "oproj_tensor_parallel_size",
+            "lmhead_tensor_parallel_size",
+            "embedding_tensor_parallel_size",
+            "mlp_tensor_parallel_size",
+        ):
+            with self.subTest(field_name=field_name):
+                config = FinegrainedTPConfig(**{field_name: 2})
+                with self.assertRaisesRegex(ValueError, "not supported with pipeline_parallel_size > 1"):
+                    config._validate_preconditions(self._oproj_tp_vllm_config(pipeline_parallel_size=2))
+
+    def test_finegrained_tp_allows_pipeline_parallelism_when_disabled(self):
+        vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2)
+        FinegrainedTPConfig()._validate_preconditions(vc)
+        FinegrainedTPConfig(embedding_tensor_parallel_size=0, lmhead_tensor_parallel_size=0)._validate_preconditions(vc)
+
+    def test_finegrained_tp_pipeline_check_uses_effective_sizes(self):
+        vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2, max_cudagraph_capture_size=128)
+        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=2)
+        config._validate_preconditions(vc)
+        self.assertEqual(config.oproj_tensor_parallel_size, 1)
+        self.assertEqual(config.mlp_tensor_parallel_size, 1)
+
+        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, embedding_tensor_parallel_size=2)
+        with self.assertRaisesRegex(ValueError, "not supported with pipeline_parallel_size > 1"):
+            config._validate_preconditions(vc)
+
     def _oproj_tp_vllm_config(
         self,
         max_num_batched_tokens=8192,
@@ -1587,6 +1640,7 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         cudagraph_capture_sizes=None,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         prefill_context_parallel_size=1,
+        pipeline_parallel_size=1,
     ):
         speculative_config = None
         if num_speculative_tokens:
@@ -1596,6 +1650,7 @@ class TestSubconfigPydanticTypeValidation(TestBase):
                 tensor_parallel_size=1,
                 data_parallel_size=8,
                 prefill_context_parallel_size=prefill_context_parallel_size,
+                pipeline_parallel_size=pipeline_parallel_size,
             ),
             compilation_config=SimpleNamespace(
                 cudagraph_mode=cudagraph_mode,
@@ -2664,23 +2719,30 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
-    def test_shared_tables_are_derived_for_mrv2_dp_or_pcp(self):
-        topologies = (
-            (1, 1, False),
-            (2, 1, True),
-            (1, 2, True),
-            (2, 4, True),
-        )
-        for dp, pcp, auto_shared in topologies:
-            for shared in (False, True):
+    def test_deepseek_cpu_tables_require_sharing_with_dp_or_pcp(self):
+        from vllm.config import EngramConfig
+
+        import vllm_ascend.patch.platform.patch_engram_config  # noqa: F401
+
+        for dp, pcp in ((2, 1), (1, 2)):
+            for shared in (None, False, True):
                 with self.subTest(dp=dp, pcp=pcp, shared=shared):
                     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                    assert isinstance(config.model_config, SimpleNamespace)
+                    config.model_config.architecture = "DeepseekV41ForCausalLM"
+                    config.model_config.hf_text_config.engram_layer_ids = [1]
                     config.parallel_config.data_parallel_size = dp
                     config.parallel_config.prefill_context_parallel_size = pcp
-                    config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=shared)
+                    config.engram_config = None if shared is None else EngramConfig(dp_shared_memory=shared)
+                    config._resolve_and_verify_engram_config()
                     ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
-                    ascend_config.derive_and_validate(config)
-                    self.assertEqual(config.engram_config.dp_shared_memory, shared or auto_shared)
+                    if shared is False:
+                        with self.assertRaisesRegex(ValueError, rf"dp_shared_memory=true.*DP={dp}, PCP={pcp}"):
+                            ascend_config.derive_and_validate(config)
+                    else:
+                        assert config.engram_config is not None
+                        self.assertTrue(config.engram_config.dp_shared_memory)
+                        ascend_config.derive_and_validate(config)
 
     def test_dp_shared_memory_not_set_when_cpu_offload_false(self):
         """dp_shared_memory requires cpu_offload=True (upstream constraint).
