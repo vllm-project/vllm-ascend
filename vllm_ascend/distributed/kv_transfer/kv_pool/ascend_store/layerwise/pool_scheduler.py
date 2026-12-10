@@ -1,4 +1,6 @@
+import time
 from collections.abc import Sequence
+from itertools import count
 from typing import Any
 from uuid import uuid4
 
@@ -7,27 +9,38 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_sharded_mamba_group_ids,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LAYERWISE_READ_LEASE_TTL_MS,
+    MEMCACHE_SSD_HIT_GVA,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    AscendStoreKVConnectorWorkerMetadata,
     LoadSpec,
     ReqMeta,
-    RequestTracker,
+    SchedulerGvaReadLease,
     StoreLookupResult,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
-    get_sharded_mamba_group_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
@@ -72,7 +85,22 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         if self.use_block_key_layerwise and self.tp_mismatch:
             raise ValueError("Mooncake layerwise does not yet support prefill/decode TP mismatch")
-        self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
+        parallel_config = vllm_config.parallel_config
+        self.use_scheduler_lookup = (
+            extra_config.get("use_scheduler_lookup") is True
+            and self.use_layerwise_transfer
+            and backend_name == "memcache"
+            and parallel_config.distributed_executor_backend == "mp"
+        )
+        self._read_lease_ids = count()
+        self._read_lease_worker_count = parallel_config.world_size
+        # event_id -> (leased keys, remaining worker completions, local expiry on the monotonic clock).
+        self._scheduler_read_leases: dict[int, tuple[list[str], int, float]] = {}
+        if extra_config.get("use_scheduler_lookup") is True:
+            logger.info(
+                "AscendStore layerwise read leases are acquired by the %s.",
+                "scheduler when possible" if self.use_scheduler_lookup else "worker",
+            )
         cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
         if (
             self.use_layerwise
@@ -82,13 +110,142 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
 
+    def _scheduler_read_keys(self, metadata: AscendConnectorMetadata) -> list[str]:
+        public_keys: set[str] = set()
+        seen_hashes_by_group: dict[int, set[BlockHash | str]] = {
+            group_id: set() for group_id in self.cacheable_group_ids
+        }
+        for request in metadata.requests:
+            load_spec = request.load_spec
+            if load_spec is None or not load_spec.can_load:
+                continue
+            pool_hit_tokens = load_spec.kvpool_cached_tokens if self.use_eagle else load_spec.pool_hit_tokens
+            if pool_hit_tokens <= 0:
+                continue
+            load_masks_by_group = (
+                self.cache_coordinator.load_mask(request.block_hashes, pool_hit_tokens)
+                if self.cache_coordinator is not None and pool_hit_tokens % self.cache_transfer_granularity == 0
+                else None
+            )
+            for group_id in self.cacheable_group_ids:
+                block_size = self.grouped_block_size[group_id]
+                first_block = 0 if self.layerwise_offload else load_spec.vllm_cached_tokens // block_size
+                block_hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
+                end_block = min(pool_hit_tokens // block_size, len(block_hashes))
+                load_mask = load_masks_by_group[group_id] if load_masks_by_group is not None else None
+                for block_index in range(first_block, end_block):
+                    if load_mask is not None and block_index < len(load_mask) and not load_mask[block_index]:
+                        continue
+                    block_hash = block_hashes[block_index]
+                    if block_hash in seen_hashes_by_group[group_id]:
+                        continue
+                    seen_hashes_by_group[group_id].add(block_hash)
+                    public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
+        return list(public_keys)
+
+    def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
+        prepare_start_monotonic = time.monotonic()
+        for event_id, (leased_keys, remaining_workers, cleanup_deadline) in list(self._scheduler_read_leases.items()):
+            if prepare_start_monotonic >= cleanup_deadline:
+                self._scheduler_read_leases.pop(event_id)
+                logger.warning(
+                    "Skipped scheduler lease release for event %d (%d keys) at its cleanup deadline "
+                    "with %d worker completions outstanding.",
+                    event_id,
+                    len(leased_keys),
+                    remaining_workers,
+                )
+
+        lookup_keys = self._scheduler_read_keys(metadata)
+        if not lookup_keys:
+            return None
+
+        try:
+            key_info_results = self.store_scheduler.batch_get_key_info(lookup_keys)
+            if key_info_results is None or len(key_info_results) != len(lookup_keys):
+                return None
+            key_gva_map: dict[str, int] = {}
+            for key, key_info in zip(lookup_keys, key_info_results, strict=True):
+                if key_info is None or key_info.size() <= 0:
+                    continue
+                gva = next((addr for addr in key_info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+                if gva:
+                    key_gva_map[key] = gva
+            if not key_gva_map:
+                return None
+            keys_to_lease = list(key_gva_map)
+            lease_start_wall_time = time.time()
+            lease_statuses = self.store_scheduler.batch_add_lease(keys_to_lease, LAYERWISE_READ_LEASE_TTL_MS)
+            if lease_statuses is None or len(lease_statuses) != len(keys_to_lease):
+                # We cannot tell which adds succeeded. Removing a key here could release
+                # a lease an earlier step still needs. Let any successful adds expire.
+                return None
+            # The queried address must stay valid until the key's lease is acquired.
+            leased_gva_map = {
+                key: key_gva_map[key] for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0
+            }
+        except Exception:
+            logger.warning("Scheduler GVA read preparation failed; using worker lookup", exc_info=True)
+            return None
+        if not leased_gva_map:
+            return None
+        event_id = next(self._read_lease_ids)
+        cleanup_deadline = prepare_start_monotonic + LAYERWISE_READ_LEASE_TTL_MS / 1000
+        self._scheduler_read_leases[event_id] = (
+            list(leased_gva_map),
+            self._read_lease_worker_count,
+            cleanup_deadline,
+        )
+        return SchedulerGvaReadLease(
+            event_id,
+            leased_gva_map,
+            lease_start_wall_time + LAYERWISE_READ_LEASE_TTL_MS / 1000,
+        )
+
+    def _release_scheduler_read_keys(self, leased_keys: list[str]) -> None:
+        try:
+            release_status = self.store_scheduler.batch_remove_lease(leased_keys)
+            if release_status != 0:
+                logger.warning("Scheduler GVA read lease cleanup returned %s", release_status)
+        except Exception:
+            logger.warning("Scheduler GVA read lease cleanup failed", exc_info=True)
+
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        super().update_connector_output(connector_output)
+        worker_meta = connector_output.kv_connector_worker_meta
+        if not self.use_scheduler_lookup or not isinstance(worker_meta, AscendStoreKVConnectorWorkerMetadata):
+            return
+        for event_id, completed_workers in worker_meta.completed_events.items():
+            pending_lease = self._scheduler_read_leases.get(event_id)
+            if pending_lease is None:
+                continue
+            leased_keys, remaining_workers, cleanup_deadline = pending_lease
+            if completed_workers >= remaining_workers:
+                self._scheduler_read_leases.pop(event_id)
+                # A late completion must not remove a newer pin on a reused key.
+                if time.monotonic() < cleanup_deadline:
+                    self._release_scheduler_read_keys(leased_keys)
+                else:
+                    logger.warning(
+                        "Skipped scheduler lease release for event %d (%d keys) because its final worker "
+                        "completion arrived after the cleanup deadline.",
+                        event_id,
+                        len(leased_keys),
+                    )
+            else:
+                self._scheduler_read_leases[event_id] = (
+                    leased_keys,
+                    remaining_workers - completed_workers,
+                    cleanup_deadline,
+                )
+
     def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
         return store_skip_tokens > 0
 
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
-        block_hashes: list[BlockHash],
+        request: Request,
         load_spec: LoadSpec | None,
         prompt_token_ids: list[int],
         skip_save: bool | None,
@@ -97,7 +254,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        return super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
@@ -115,11 +272,15 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             )
         return None
 
-    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> AscendConnectorMetadata:
-        metadata = super().build_connector_meta(scheduler_output)
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
+    ) -> AscendConnectorMetadata:
+        metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
         if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
             # All ranks need the same keys, including ranks that share a writer.
             metadata.snapshot_batch_id = uuid4().hex
+        if self.use_scheduler_lookup:
+            metadata.scheduler_gva_read_lease = self._prepare_scheduler_read_lease(metadata)
         return metadata
 
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
@@ -367,19 +528,17 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        keys_per_block = max(len(block_keys) for block_keys in keys_by_block)
-        batch_size = (
-            self.layerwise_max_transfer_blocks * keys_per_block
-            if self.layerwise_max_transfer_blocks > 0
-            else len(all_keys)
-        )
-        readable: list[bool] = []
-        for start in range(0, len(all_keys), batch_size):
-            batch = all_keys[start : start + batch_size]
-            batch_readable = self.store_scheduler.batch_is_readable(batch)
-            if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
+        if getattr(self, "use_scheduler_lookup", False):
+            # Probe committed keys here and resolve the leased addresses once when building the step.
+            existence_statuses = self.store_scheduler.exists(all_keys)
+            if existence_statuses is None or len(existence_statuses) != len(all_keys):
+                logger.warning("MemCache existence probe failed for %d keys; treating them as misses", len(all_keys))
+                return [False] * len(keys_by_block)
+            readable = [status == 1 for status in existence_statuses]
+        else:
+            readable = self.store_scheduler.batch_is_readable(all_keys)
+            if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
                 raise RuntimeError("Layerwise readability probe returned invalid results")
-            readable.extend(batch_readable)
 
         block_hits = []
         offset = 0

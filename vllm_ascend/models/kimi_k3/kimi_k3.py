@@ -96,12 +96,14 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
 from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear, HeadParallelRowLinear, get_head_sharded_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
+from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -120,6 +122,11 @@ class AscendKimiK3RoutedLinear(ReplicatedLinear):
         # MXFP8 NZ weights need a leading single-group dimension before the
         # format cast so GroupedMatmulWeightNz receives its 5-D contract.
         self._single_group_gmm_nz = True
+
+    def prepare_moe_overlap_input(self, x: torch.Tensor) -> PreparedLinearInput | None:
+        scheme = getattr(self.quant_method, "quant_method", self.quant_method)
+        prepare_input = getattr(scheme, "prepare_input_for_overlap", None)
+        return prepare_input(self, x) if prepare_input is not None else None
 
     @staticmethod
     def apply_projection(
@@ -419,6 +426,7 @@ class AscendKimiMoE(nn.Module):
                 activation_situ_beta=activation_situ_beta,
                 activation_situ_linear_beta=activation_situ_linear_beta,
             )
+            _configure_shared_expert_mxfp8(self.shared_experts)
         else:
             self.shared_experts = None
 
@@ -1002,6 +1010,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The fused O-projection also returns a token shard on its fallback
         # path. Reducing it again would shrink the prefix relative to the bank.
         if self.use_sequence_parallel and not self.fuse_o_proj_mm_reduce_scatter:
+            if isinstance(self.self_attn, AscendKimiK3DeltaAttention):
+                tp_size = get_tensor_model_parallel_world_size()
+                num_pad_rows = (-hidden_states.shape[0]) % tp_size
+                if num_pad_rows > 0:
+                    hidden_states = pad_rows(hidden_states, num_pad_rows)
             hidden_states = sp_reduce_scatter(hidden_states)
 
         if prefix_sum is None:

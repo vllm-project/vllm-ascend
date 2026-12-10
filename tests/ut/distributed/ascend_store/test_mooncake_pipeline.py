@@ -170,6 +170,7 @@ class TestMooncakePipeline(unittest.TestCase):
                 pass
             if request.can_save:
                 worker.save_kv_layer(meta)
+        worker.wait_for_previous_save()
 
     def make_scheduler(self: unittest.TestCase, worker, store):
         # Construct the real scheduler from stage 0's projected config, as vLLM

@@ -49,7 +49,10 @@ def test_target_and_draft_use_their_own_ready_hooks(draft_alias, target_name):
         )
     load(PUSH, "_register_composite_layer_aliases", {}, OWNER)(obj)
     state = SimpleNamespace(
-        error=None, metadata=SimpleNamespace(num_computed_tokens=16, num_scheduled_tokens=16), available_layers={}
+        error=None,
+        metadata=SimpleNamespace(num_computed_tokens=16, num_scheduled_tokens=16),
+        available_layers={},
+        layers_to_send={},
     )
     obj._reqs_send_state = {"r": state}
     save = load(PUSH, "save_kv_layer", {"torch": SimpleNamespace(npu=SimpleNamespace(Event=Mock))}, OWNER)
@@ -68,7 +71,14 @@ def test_hbm_prefix_is_ready_while_external_prefix_waits_in_same_batch(num_exter
     obj = worker()
     load(PUSH, "_register_composite_layer_aliases", {}, OWNER)(obj)
     states = {
-        name: SimpleNamespace(destinations={1: object()}, available_layers={}, local_request_id=name, error=None)
+        name: SimpleNamespace(
+            destinations={1: SimpleNamespace(block_mapping_cache={})},
+            available_layers={},
+            layers_to_send={},
+            metadata=None,
+            local_request_id=name,
+            error=None,
+        )
         for name in ("hbm", "pool")
     }
     obj._reqs_send_state = states
@@ -117,6 +127,8 @@ def test_push_advertises_the_worker_layout(configuration):
             "threading": threading,
             "queue": queue,
             "SizedDict": Mock(),
+            "LRUCache": Mock(),
+            "REMOTE_ENGINE_CACHE_MAX_SIZE": 16000,
         },
         OWNER,
     )
@@ -154,10 +166,14 @@ def test_last_shared_hook_submits_writes_once():
     metadata_future = Mock()
     metadata_future.done.return_value = False
     destination = SimpleNamespace(
-        metadata_future=metadata_future, required_layers={shared, resident}, pending_layers=set(), completion=None
+        metadata_future=metadata_future,
+        required_layers=dict.fromkeys((shared, resident), (0, 0, 1)),
+        pending_layers=set(),
+        completion=None,
     )
     state = SimpleNamespace(
         available_layers={resident: (32, event)},
+        layers_to_send={resident: None},
         destinations={target: destination},
         metadata=SimpleNamespace(num_computed_tokens=16, num_scheduled_tokens=16),
         consumer_engine_id="d",
