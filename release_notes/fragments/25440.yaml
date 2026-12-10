@@ -1,7 +1,0 @@
-pr: 25440
-entries:
-  - category: performance
-    text: >-
-      Asynchronous Stair EPLB on fixed multi-rank expert-parallel deployments
-      stores only the expert load history for each rank. In a 16-NPU Ascend A3
-      DeepSeek-V4.1-Flash prefill run, this saved 57.22 MiB of history per rank.
