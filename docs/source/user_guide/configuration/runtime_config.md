@@ -103,73 +103,38 @@ Per-req INFO short-log throttle is a fixed internal interval (2s), not a JSON fi
 
 ### token_repeat
 
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `enabled` | bool | `false` | Master switch |
-| `think_end` | int | `-1` | `-1` chat mode, or explicit `</think>` token id for reasoning |
-
-`token_repeat` uses a fixed pattern-based rule set with 64 raw-token check
-boundaries and a final partial-block flush. The native CPU extension lives
-in-tree at `vllm_ascend/.../native_pattern/` and ships in normal compiled
-installs. Source installs with `COMPILE_CUSTOM_KERNELS=0` skip this extension.
-
-On startup or hot reload, a token_repeat section containing `window`,
-`repeat_sum_threshold`, `min_tokens`, `consecutive_hits`, `ignore_token_ids`,
-or the former `algorithm` selector disables this detector and logs a migration
-warning. Other valid settings still apply. Remove those keys and explicitly
-enable token_repeat to select pattern detection.
-
-Alert thresholds, short on-call titles, and long rule ids live in packaged
-`native_pattern/resources/pattern.json` (loaded once at detector init; not a
-`runtime_config` hot-reload field). Feature share windows and the feature-rule
-list are also JSON-driven. Hot-reload still applies when
-`runtime_config_hot_reload` is on (enable/disable and `think_end`).
+Enable `detector.token_repeat` to flag repetitive output, including looping token sequences,
+repeated words, and duplicate sentences. Merge this example into your runtime configuration.
 
 ```json
-"token_repeat": {
-  "enabled": true,
-  "think_end": -1
+{
+  "detector": {
+    "token_repeat": {"enabled": true, "think_end": -1}
+  }
 }
 ```
 
-Use `-1` for chat mode, or the model's explicit `</think>` token ID for
-reasoning. The boundary limits previous n-gram matches to the answer region
-once seen. A boundary token with a normalized content ID occupies the first
-position in that region. Checks run during thinking too, and rolling feature
-windows for n-grams can include tokens from both sides. At the boundary, word-repeat,
-marker, and sentence-duplicate history and their rule streaks restart.
-Enable-time warmup builds tables
-from the served model's `tokenizer.json`. ByteLevel BPE is supported; remote model IDs require
-tokenizer.json in the local HF cache. The table stays in memory and is
-released when the detector is disabled. Warmup logs vocabulary size and
-elapsed time, with a warning above the 5-second target.
+| Parameter | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Enable repetition detection. |
+| `think_end` | int | `-1` | Use `-1` for chat. For reasoning models, set the token ID of `</think>` to mark the start of the answer. Detection also runs during thinking. |
 
-Warmup failure is logged once for that enable attempt and latches detection
-off (no CPU enqueue) until disable/re-enable; inference continues. Fix the
-tokenizer/resources and disable/re-enable to retry. Rebinding to a different
-model rebuilds the tables.
+**Requirements.** Use a build with `_pattern_native`. Source builds with `COMPILE_CUSTOM_KERNELS=0`
+omit it. The model needs a local ByteLevel BPE `tokenizer.json`. For Hugging Face model IDs, cache
+this file locally.
 
-Detection uses the existing CPU ActionQueue and Incident actions. If the
-queue is full or stopping, that step's detect job may be dropped (warning
-logged). Terminal tails are checked before Store cleanup after CPU jobs
-drain. Forced cleanup at the deferred-wave limit can skip the terminal check
-for outstanding jobs; this is explicitly logged.
+**Hot reload and recovery.** Set `runtime_config_hot_reload=true` at startup to change `enabled` and
+`think_end` while serving. Rule thresholds are fixed. If warmup fails, inference continues with
+detection disabled. Check the warning, fix the cause, then disable and re-enable the detector.
 
-Incident `detail` carries a short on-call `reason` (JSON `title`) and a long
-`rule` id (JSON `reason`), in native evaluation order:
+**Migrating an existing configuration.** Any of `window`, `repeat_sum_threshold`, `min_tokens`,
+`consecutive_hits`, `ignore_token_ids`, or `algorithm` in `detector.token_repeat` disables this
+detector. Remove these keys and set `enabled` to `true`.
 
-| reason (title) | rule (long id) | meaning (short) |
-|----------------|----------------|-----------------|
-| `exact_x5` / `exact_x3` | `vllm[32,500]x5` / `vllm[32,2000]x3` | exact raw-token period copies |
-| `run_char` | `run>=500` | long same-char run |
-| `a3_dense` / `a5_*` / `p_n8` | `A3_*` / `A5_*` / `P_*` | n-gram density features |
-| `wrep_*` | `wrep_*` | word-repeat share |
-| `sdup_*` | `sdup_*` | sentence-duplicate share |
-
-Focused regression tests:
-`tests/ut/runtime_guard/test_token_repeat_pattern.py`. Native cases and
-Python-gold parity need the `_pattern_native` extension from a normal
-vllm-ascend build/install and skip when that extension is absent.
+**Reading alerts.** In an incident report, `detail.reason` names the pattern and `detail.rule` gives
+the full rule ID. For example, `exact_x3` with `vllm[32,2000]x3` means a sequence of 32–2,000 raw
+tokens appeared three times in a row. The full rule list is in
+`native_pattern/resources/pattern.json`.
 
 ### logits_finite
 
