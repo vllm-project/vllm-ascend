@@ -88,6 +88,11 @@ on:
         type: string
         default: ''
         description: "Optional git ref the whole source tree is built from (e.g. refs/pull/<n>/head). /presmoke passes the triggering PR so both layers are built from the code and Dockerfiles under review ('pre-merge'), while vllm_ascend_branch still decides the branch and the published tag. Default '' builds vllm_ascend_branch."
+      publish:
+        required: false
+        type: boolean
+        default: false
+        description: "When true (isolated build only), add a patch tag for the built image in atlas_inference using the unique -cann...-r<run> tag. Stable tags, sync and build-info are unchanged."
     secrets:
       SWR_USERNAME:
         required: false
@@ -133,6 +138,7 @@ jobs:
       should_push: ${{ inputs.should_push }}
       soc: ${{ inputs.soc }}
       isolated_build: ${{ inputs.isolated_build }}
+      publish: ${{ inputs.publish }}
       source_ref: ${{ inputs.source_ref }}
     secrets:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
