@@ -1,0 +1,21 @@
+pr: 23937
+entries:
+  - category: breaking
+    text: >-
+      Removed Balance scheduling and its cross-DP admission gate.
+      Remove `scheduler_config.enable_balance_scheduling` and the legacy
+      top-level `enable_balance_scheduling` key from `additional_config`;
+      retaining either key now fails at startup, even when its value is `false`.
+  - category: breaking
+    text: >-
+      Synchronous ShortRequestFirst now fails at startup when combined with
+      a custom `scheduler_cls` or diffusion scheduling.
+      Set `additional_config.scheduler_config.short_request_first_config.enabled=false`
+      to use a custom or diffusion scheduler.
+  - category: breaking
+    text: >-
+      Remove the
+      `vllm_ascend.patch.platform.patch_balance_schedule:BalanceScheduler.schedule`
+      entry from saved profiling-symbols YAML files before restarting the
+      service, because that profiling target no longer exists.
+      Existing symbols files are not overwritten automatically.
