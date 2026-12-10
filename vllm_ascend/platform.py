@@ -1457,6 +1457,12 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                 raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
         else:
             upstream_eplb_config = vllm_config.parallel_config.eplb_config
+            if not vllm_version_is("0.34.0") and not upstream_eplb_config.rebalance:
+                raise ValueError(
+                    "Dynamic EPLB on Ascend requires eplb_config.rebalance=True. "
+                    "For fixed placement, set additional_config.eplb_config.mode='static' "
+                    "and provide additional_config.eplb_config.expert_placement_path."
+                )
             if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
                 raise ValueError(
                     "Async EPLB on Ascend requires the torch_gloo or hixl communicator "

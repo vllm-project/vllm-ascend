@@ -842,6 +842,7 @@ class NPUWorker(GPUWorker):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
+        release_peak_increase = None
         with (
             memory_profiling(
                 self.init_snapshot,
@@ -851,15 +852,14 @@ class NPUWorker(GPUWorker):
         ):
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
-            # Record torch peak INSIDE the context and BEFORE graph capture,
-            # so that graph pool allocations don't inflate the activation peak.
-            # The memory_profiling context will also compute torch_peak_increase
-            # on exit, but we override it below with this pre-graph value.
-            profile_torch_peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
+            if vllm_version_is("0.34.0"):
+                peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
+                release_peak_increase = peak - profile_result.before_profile.torch_peak
 
-        # Override torch_peak_increase with the pre-graph-capture value to
-        # avoid double-counting graph pool memory as activation memory.
-        profile_result.torch_peak_increase = profile_torch_peak - profile_result.before_profile.torch_peak
+        # On main, memory_profiling has already included any pre-compile peak.
+        # Graph capture runs later in compile_or_warm_up_model().
+        if release_peak_increase is not None:
+            profile_result.torch_peak_increase = release_peak_increase
         if self.vllm_config.attention_config.hisparse_config is None:
             profile_result.non_kv_cache_memory = (
                 profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
@@ -1505,7 +1505,11 @@ class NPUWorker(GPUWorker):
             # Keeping the record gate alive feeds that load to the
             # rearrangement instead of treating the idle replicas as empty.
             self.model_runner._dummy_run(
-                num_tokens, uniform_decode=True, skip_gdn_state_update=True, keep_eplb_recording=True
+                num_tokens,
+                uniform_decode=True,
+                skip_gdn_state_update=True,
+                keep_eplb_recording=True,
+                **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
             )
 
     def probe_forward(self) -> str | None:
