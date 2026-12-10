@@ -101,9 +101,7 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
         // every mTile reads from the persistent buffer at offset
         // (batchIdx*M + mStart). Skips per-mTile MTE2 setup entirely.
         if (hasPertoken_ && pertokenCoalesce_) {
-            // pertokenLT[0..B*M-1] <- pt[0..B*M-1]  (one MTE2, full pertoken vector)
-            DataCopy<float>(pertokenLT_, pertokenGm_,
-                            AlignUp(batch_ * M_, 8U));
+            LoadTokenScales(0, batch_ * M_);
             SetFlag<HardEvent::MTE2_S>(EVENT_ID3);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID3);
         }
@@ -200,8 +198,7 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
             uint32_t ptOff = batchIdx * M_ + mStart;
             if (hasPertoken_ && !pertokenCoalesce_) {
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
-                DataCopy<float>(pertokenLT_, pertokenGm_[ptOff],
-                                AlignUp(mSize, 8U));
+                LoadTokenScales(ptOff, mSize);
                 SetFlag<HardEvent::MTE2_S>(EVENT_ID3);
             }
 

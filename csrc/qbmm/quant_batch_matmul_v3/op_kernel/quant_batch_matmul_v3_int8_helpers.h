@@ -21,6 +21,22 @@
 
 namespace QBM {
 
+template <int SCALE_TYPE>
+__aicore__ inline void QBMInt8Compute<SCALE_TYPE>::LoadTokenScales(uint32_t gmOffset, uint32_t count)
+{
+    // MTE2 transfers whole 32-byte blocks. Keep the final partial block
+    // on the scalar pipe so a short tensor or an offset view can end at
+    // the last address in its allocation.
+    constexpr uint32_t scalesPerBlock = 32 / sizeof(float);
+    const uint32_t dmaCount = count - count % scalesPerBlock;
+    if (dmaCount != 0) {
+        DataCopy<float>(pertokenLT_, pertokenGm_[gmOffset], dmaCount);
+    }
+    for (uint32_t i = dmaCount; i < count; ++i) {
+        pertokenLT_.SetValue(i, pertokenGm_.GetValue(gmOffset + i));
+    }
+}
+
     // MTE2 read: ubDst[r, k] <- X1[b, mStart+r, gmKOff + k]
     //   r in [0, mSize), k in [0, chunkBytes).
     // Per-row UB stride = AlignUp(chunkBytes, 32) so the burst is

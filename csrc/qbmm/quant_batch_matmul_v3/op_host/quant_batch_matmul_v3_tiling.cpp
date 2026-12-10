@@ -542,6 +542,9 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
     auto* pertokenShape = context->GetOptionalInputShape(5);
     if (pertokenShape != nullptr &&
         pertokenShape->GetStorageShape().GetShapeSize() > 0) {
+        if (pertokenShape->GetStorageShape().GetShapeSize() != static_cast<int64_t>(batch) * M) {
+            return ge::GRAPH_FAILED;
+        }
         hasPertoken = 1;
     }
 

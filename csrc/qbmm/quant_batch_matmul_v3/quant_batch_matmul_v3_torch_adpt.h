@@ -39,6 +39,12 @@ at::Tensor quant_batch_matmul_v3(
     // Kernel output is FP16 (op_def declares DT_FLOAT16 for all variants).
     at::Tensor out = at::empty(out_shape, x1.options().dtype(at::kHalf));
 
+    // The device kernel indexes token scales densely by batch and row.
+    auto token_scales = pertoken_scale;
+    if (token_scales.has_value() && !token_scales->is_contiguous()) {
+        token_scales = token_scales->contiguous();
+    }
+
     // The generated aclnn wrapper selects the FRACTAL_NZ / ND kernel variant
     // from x2's storage format, so no format dispatch is needed here.
     // dtype is the output dtype code: 1 = FP16. It must be an lvalue --
@@ -50,7 +56,7 @@ at::Tensor quant_batch_matmul_v3(
                  scale,
                  offset,
                  bias,
-                 pertoken_scale,
+                 token_scales,
                  dtype,
                  transpose_x1,
                  transpose_x2,
