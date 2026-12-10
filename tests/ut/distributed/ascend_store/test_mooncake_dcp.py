@@ -4,6 +4,8 @@
 """DCP session ownership, publication and byte-exact shard restores."""
 
 import unittest
+from itertools import product
+from unittest.mock import patch
 
 import numpy as np
 
@@ -17,56 +19,79 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import Lo
 
 class TestMooncakeDCP(unittest.TestCase):
     def test_single_group_dcp_roundtrip_and_incomplete_rank_miss(self):
+        self.check_mla_roundtrip(tp=2, pcp=1, dcp=2)
+
+    @patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "3,4"})
+    def test_stacked_pcp_dcp_roundtrip(self):
+        for tp, pcp, dcp in ((4, 2, 8), (2, 8, 16), (2, 4, 4)):
+            with self.subTest(tp=tp, pcp=pcp, dcp=dcp):
+                self.check_mla_roundtrip(tp, pcp, dcp)
+                self.doCleanups()
+
+    def check_mla_roundtrip(self, tp, pcp, dcp):
         store = hybrid_tests.MemoryRangeStore()
         workers = []
-        for stage in range(2):
-            for dcp_rank in range(2):
-                worker, arrays = pipeline_tests.TestMooncakePipeline.make_stage(
-                    self,
-                    stage,
-                    store,
-                    hybrid=False,
-                    draft=False,
-                    mla=True,
-                    tp_rank=dcp_rank,
-                    dcp_size=2,
-                    dcp_rank=dcp_rank,
+        for stage, pcp_rank, tp_rank in product(range(2), range(pcp), range(tp)):
+            dcp_rank = pcp_rank if dcp == pcp else pcp_rank * tp + tp_rank
+            worker, arrays = pipeline_tests.TestMooncakePipeline.make_stage(
+                self,
+                stage,
+                store,
+                hybrid=False,
+                mla=True,
+                tp_size=tp,
+                tp_rank=tp_rank,
+                pcp_size=pcp,
+                pcp_rank=pcp_rank,
+                dcp_size=dcp,
+                dcp_rank=dcp_rank,
+            )
+            for layer, array in enumerate(arrays.values()):
+                array[:] = np.arange(array.size, dtype=np.uint8).reshape(array.shape) ^ np.uint8(
+                    (stage * 67 + dcp_rank * 41 + layer) % 256
                 )
-                # Each DCP rank owns a distinct shard.
-                for array in arrays.values():
-                    array ^= np.uint8(41 * dcp_rank)
-                workers.append((worker, arrays, {name: array.copy() for name, array in arrays.items()}))
+            workers.append((worker, arrays, {name: array.copy() for name, array in arrays.items()}))
 
-        scheduler = pipeline_tests.TestMooncakePipeline.make_scheduler(self, workers[0][0], store)
+        first = workers[0][0]
+        scheduler = pipeline_tests.TestMooncakePipeline.make_scheduler(self, first, store)
         keys = scheduler._make_layerwise_hit_check_keys(0, b"h0".hex())
-        self.assertEqual(len(set(keys)), 4)
+        writer_keys = [
+            worker._make_layerwise_full_key(0, b"h0".hex())
+            for worker, _, _ in workers
+            if worker._is_layerwise_save_owner()
+        ]
+        self.assertEqual(len(keys), 2 * dcp)
+        self.assertCountEqual(writer_keys, keys)
+        tokens = 2 * first.block_size
+        written = set()
         for worker, _, _ in workers:
-            self.assertIn(worker._make_layerwise_full_key(0, b"h0".hex()), keys)
-
-        save_request = ReqMeta(
-            "save",
-            token_len_chunk=64,
-            block_ids=[1, 2],
-            block_hashes=[b"h0", b"h1"],
-            can_save=True,
-            is_last_chunk=True,
-        )
-        for index, (worker, _, _) in enumerate(workers):
+            save_request = ReqMeta(
+                "save",
+                token_len_chunk=tokens,
+                block_ids=[1, 2],
+                block_hashes=[b"h0", b"h1"],
+                can_save=True,
+                is_last_chunk=True,
+            )
             pipeline_tests.TestMooncakePipeline.run_step(worker, save_request)
-            # Every PP stage and DCP shard is required for a complete block.
-            self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [index == len(workers) - 1])
+            if worker._is_layerwise_save_owner():
+                written.add(worker._make_layerwise_full_key(0, b"h0".hex()))
+            self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [len(written) == len(keys)])
+        for key in keys:
+            store.complete.remove(key)
+            self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [False])
+            store.complete.add(key)
 
-        # Different block IDs prove each rank restores its own shard.
         for worker, arrays, saved in workers:
             for array in arrays.values():
                 array.fill(0)
             worker.kv_role = "kv_consumer"
             load_request = ReqMeta(
                 "load",
-                token_len_chunk=64,
+                token_len_chunk=tokens,
                 block_ids=[3, 4],
                 block_hashes=[b"h0", b"h1"],
-                load_spec=LoadSpec(0, 64, can_load=True),
+                load_spec=LoadSpec(0, tokens, can_load=True),
                 is_last_chunk=True,
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, load_request)
