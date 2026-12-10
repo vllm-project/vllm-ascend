@@ -162,7 +162,13 @@ def _minimax_qknorm_rope_cache_kernel(
                        tl.where(kfl % 2.0 != 0.0, 1.0, 0.0)))
                 k = tl.minimum(tl.maximum(kfl + kadj, -127.0), 127.0).to(tl.int8)
                 v_s = tl.load(v_scale + tl.arange(0, KV_HEADS)[:, None] * HEAD_DIM + dim[None, :])
-                vr = v.to(tl.float32) / v_s
+                # Match _quantize_kv_int8's eager writer: the FP32 table is
+                # cast to the value dtype first and the division result lands
+                # on the BF16 grid before rounding. FP32-only math disagrees
+                # on near-tie quotients (v=3.125, s=0.046875: eager rounds
+                # BF16 66.5 -> 66, FP32 rounds 66.666 -> 67).
+                v_s = v_s.to(packed.dtype.element_ty).to(tl.float32)
+                vr = (v.to(tl.float32) / v_s).to(packed.dtype.element_ty).to(tl.float32)
                 vfl = tl.floor(vr)
                 vfrac = vr - vfl
                 vadj = tl.where(vfrac > 0.5, 1.0,
