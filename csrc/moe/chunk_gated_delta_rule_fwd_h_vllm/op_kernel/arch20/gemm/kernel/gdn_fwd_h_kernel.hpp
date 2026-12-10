@@ -382,7 +382,7 @@ public:
             copy.blockLen = static_cast<uint16_t>(rowCount);
             copy.srcStride = 0;
             copy.dstStride = static_cast<uint16_t>(kHeadDim - rowCount);
-            const uint32_t hOffset = offsets.hDstOffset + kHeadDim * offsets.vTileStart + rowStart * 16;
+            const uint64_t hOffset = offsets.hDstOffset + kHeadDim * offsets.vTileStart + rowStart * 16;
             AscendC::DataCopy(gmH[hOffset], h16, copy);
         }
     }
@@ -453,7 +453,7 @@ public:
 
             // VEC1: v_new epilogue
             if (cubeBlockScheduler.NeedProcessStage1()) {
-                const uint32_t valueOffset = stage1Offsets.uvOffset + stage1Offsets.vTileStart;
+                const uint64_t valueOffset = stage1Offsets.uvOffset + stage1Offsets.vTileStart;
                 epilogueGDNFwdHVnew(
                     gmV[valueOffset], gmVUpdateWorkspace[stage1Offsets.vWorkOffset],
                     gmG[stage1Offsets.gOffset], gmU[valueOffset], HM_ND_OFFSET,

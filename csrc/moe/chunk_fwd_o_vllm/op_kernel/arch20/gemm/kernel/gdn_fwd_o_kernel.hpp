@@ -314,7 +314,7 @@ public:
     // elements and explicitly fill the remaining NZ rows; never over-read the
     // next sequence/head to obtain a padded DMA block.
     __aicore__ inline void LoadGate(AscendC::LocalTensor<ElementG> dst,
-                                   uint32_t offset, uint32_t tokens) {
+                                   uint64_t offset, uint32_t tokens) {
         constexpr uint32_t perBlock = 32 / sizeof(ElementG);
         const uint32_t dmaTokens = tokens / perBlock * perBlock;
         const uint32_t alignedTokens = M200Gemm::HmRoundUp16(tokens);
@@ -342,7 +342,7 @@ public:
     // for perfectly valid cumulative log-decays (e.g. g_j < -89), and
     // multiplying the resulting Inf by the causal mask produces NaN.
     // Compute exp(min(g_i - g_j, 0)) in the same NZ layout instead.
-    __aicore__ inline void Vec1NZ(uint32_t gOffset, uint32_t bt) {
+    __aicore__ inline void Vec1NZ(uint64_t gOffset, uint32_t bt) {
         const uint32_t alignedTokens = M200Gemm::HmRoundUp16(bt);
         if (maskAlignedTokens != alignedTokens) {
             InitCausalMaskNZ(alignedTokens);
