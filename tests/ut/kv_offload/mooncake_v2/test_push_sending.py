@@ -526,7 +526,8 @@ def test_abort_before_dispatch_notifies_every_d_rank(worker, monkeypatch):
     worker.start_load_kv(meta)
     worker.wait_for_save()
     wait_for_completions(worker)
-    assert worker._send_done.call_count == 2
+    # Concurrent Mock.call_count increments can be lost; count recorded calls.
+    assert len(worker._send_done.call_args_list) == 2
     assert {
         (tuple(call.args[0]["consumer_rank"]), call.args[0]["completion_address"])
         for call in worker._send_done.call_args_list
@@ -909,7 +910,7 @@ def test_kvpp_push_writes_every_decode_replica_and_deduplicates_mtp(monkeypatch)
                     p.save_kv_layer(name)
                 p.wait_for_save()
                 wait_for_completions(p)
-                assert p._send_done.call_count == len(d_caches)
+                assert len(p._send_done.call_args_list) == len(d_caches)
                 assert all(call.args[1] is None for call in p._send_done.call_args_list)
             finally:
                 p.shutdown()
@@ -1062,7 +1063,7 @@ def test_failed_layer_waits_for_other_submitted_writes_before_done(worker, monke
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] == "first layer failed"
     assert not worker._pending_sends
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
 
 
 @pytest.mark.parametrize("worker", ["multi_cache", "longcat"], indirect=True)
@@ -1093,11 +1094,11 @@ def test_layer_hook_sends_all_caches_across_groups(worker, monkeypatch):
     }
     # Another hook for the same physical layer must not send the caches twice.
     worker.save_kv_layer(indexer)
-    assert worker.engine.batch_transfer_sync_write.call_count == 2
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 2
     worker.save_kv_layer(next_layer)
     worker.wait_for_save()
     wait_for_completions(worker)
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     assert build_request.call_count == 3
 
 
@@ -1134,7 +1135,7 @@ def test_draft_namespace_does_not_share_target_readiness(worker, monkeypatch, dr
     worker.wait_for_save()
     wait_for_completions(worker)
     assert set(destination.sent_tokens) == {attention, indexer, draft}
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] is None
 
@@ -1165,7 +1166,7 @@ def test_shared_layer_event_preserves_final_chunk_only_state(worker, monkeypatch
         worker,
         lambda: all(state.destinations[(0, 0, 0)].sent_tokens.get(layer) == 8 for layer in (attention, circular)),
     )
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     assert any(
         call.args[1:] == ([2096], [20640], [32]) for call in worker.engine.batch_transfer_sync_write.call_args_list
     )
@@ -1271,7 +1272,7 @@ def test_ack_wait_does_not_block_next_step(worker, monkeypatch, request_count, a
             worker.start_load_kv(next_meta)
             executor.submit(worker.wait_for_save).result(timeout=1)
             wait_for_writes(worker)
-            assert worker.engine.batch_transfer_sync_write.call_count == 4
+            assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 4
             assert not pending.done()
             assert not worker.get_transfer_results().finished_sending
         finally:
@@ -1279,6 +1280,105 @@ def test_ack_wait_does_not_block_next_step(worker, monkeypatch, request_count, a
     wait_for_completions(worker)
     assert worker.get_transfer_results().finished_sending == set(meta.push_send_requests)
     assert set(worker._reqs_send_state) == {"next-d"}
+
+
+def test_blocked_done_does_not_block_another_decoder(worker, monkeypatch):
+    monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
+    entered, release = threading.Event(), threading.Event()
+
+    def done(params, error):
+        if params["request_id"] == "d-request":
+            entered.set()
+            assert release.wait(5)
+        return True
+
+    monkeypatch.setattr(worker, "_send_done", done)
+    with ThreadPoolExecutor(max_workers=1) as step:
+        try:
+            worker.start_load_kv(source_meta(0, 8))
+            step.submit(worker.wait_for_save).result(timeout=2)
+            assert entered.wait(2)
+
+            queued = dict(destination_message(), request_id="queued-d")
+            meta = source_meta(0, 8, target=queued)
+            healthy = dict(
+                target_params(),
+                remote_engine_id="healthy",
+                remote_request_id="healthy-d",
+                remote_worker_addresses=[[0, 0, 0, "tcp://127.0.0.1:9003"]],
+            )
+            meta.add_new_push_send_req("healthy-p", ([5, 6],), 8, 0, 8, healthy)
+            worker.start_load_kv(meta)
+            step.submit(worker.wait_for_save).result(timeout=2)
+
+            states = worker._reqs_send_state
+            assert states["healthy-d"].destinations[(0, 0, 0)].completion.result(timeout=2)
+            assert not states["queued-d"].destinations[(0, 0, 0)].completion.done()
+            # The healthy decoder's DONE does not wait for the queued decoder's WRITE.
+            wait_for_writes(worker)
+            assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
+        finally:
+            release.set()
+    wait_for_completions(worker)
+
+
+def test_done_executor_retires_idle_addresses(worker, monkeypatch):
+    monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
+    idle_timeout = 10.0
+    monkeypatch.setattr(push_worker, "_DONE_EXECUTOR_IDLE_TIMEOUT", idle_timeout, raising=False)
+    now = time.monotonic()
+    monkeypatch.setattr(push_worker, "time", SimpleNamespace(monotonic=lambda: now))
+    entered, release = threading.Event(), threading.Event()
+
+    def done(params, error):
+        if params["request_id"] == "blocked":
+            entered.set()
+            assert release.wait(5)
+        return True
+
+    def submit_done(request_id, address):
+        target = dict(destination_message(), request_id=request_id, completion_address=address)
+        metadata = MooncakeConnectorMetadata()
+        metadata.push_aborted_requests[request_id] = target_params(target)
+        worker.start_load_kv(metadata)
+        worker.wait_for_save()
+        return worker._reqs_send_state[request_id].destinations[(0, 0, 0)].completion
+
+    monkeypatch.setattr(worker, "_send_done", done)
+    busy_address = "tcp://127.0.0.1:9001"
+    try:
+        blocked = submit_done("blocked", busy_address)
+        assert entered.wait(2)
+        queued = submit_done("queued", busy_address)
+        busy_pool = worker._done_executors[busy_address]
+        for port in (9002, 9003, 9004):
+            address = f"tcp://127.0.0.1:{port}"
+            assert submit_done("complete", address).result(timeout=2)
+            assert worker.get_transfer_results().finished_sending == {"complete"}
+            pool = worker._done_executors[address]
+            now += idle_timeout / 2
+            assert submit_done("reused", address).result(timeout=2)
+            assert worker._done_executors[address] is pool
+            assert worker.get_transfer_results().finished_sending == {"reused"}
+            now += idle_timeout / 2
+            worker.get_transfer_results()
+            assert worker._done_executors[address] is pool
+            now += idle_timeout / 2
+            assert not worker.get_transfer_results().finished_sending
+            assert worker._done_executors == {busy_address: busy_pool}
+            with pytest.raises(RuntimeError, match="after shutdown"):
+                pool.executor.submit(lambda: None)
+            assert not blocked.done()
+            assert not queued.done()
+    finally:
+        release.set()
+
+    assert blocked.result(timeout=2)
+    assert queued.result(timeout=2)
+    assert worker.get_transfer_results().finished_sending == {"blocked", "queued"}
+    now += idle_timeout
+    worker.get_transfer_results()
+    assert not worker._done_executors
 
 
 @pytest.mark.parametrize("worker", ["multi_cache"], indirect=True)
@@ -1310,10 +1410,10 @@ def test_last_layer_flushes_backlog_after_metadata_arrives(worker, monkeypatch):
     for batch, future in worker._pending_sends:
         future.result(timeout=3)
     state.destinations[(0, 0, 0)].completion.result(timeout=3)
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     worker._send_done.assert_called_once()
     worker.wait_for_save()
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     assert set(state.destinations[(0, 0, 0)].sent_tokens) == {attention, indexer, next_layer}
     worker._send_done.assert_called_once()
 
@@ -1438,7 +1538,7 @@ def test_busy_engine_defers_middle_layer_but_last_layer_submits(worker, monkeypa
     worker.save_kv_layer(last)
     worker.wait_for_save()
     worker.wait_for_save()
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     assert not worker._sending_futures
     worker._send_done.assert_called_once()
 
@@ -1484,7 +1584,7 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
         release.set()
     worker.wait_for_save()
     wait_for_completions(worker)
-    assert worker._send_done.call_count == 2
+    assert len(worker._send_done.call_args_list) == 2
 
 
 @pytest.mark.parametrize("mode", ["heads", "whole", "empty", "mismatch"])

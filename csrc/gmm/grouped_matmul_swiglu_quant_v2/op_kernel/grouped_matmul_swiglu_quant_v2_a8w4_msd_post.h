@@ -125,6 +125,10 @@ __aicore__ inline void GMMA8W4PostProcess::customDataCopyIn(uint32_t outLoopIdx,
     // 1. fp16 -> fp32
     Cast(_inMMLocal_1.ReinterpretCast<float>(), _inMMLocal_1[processNum], RoundMode::CAST_NONE, processNum);
 
+    // In customDataCopyIn(), vector Cast writes FP32 values into _inMMLocal_1.ReinterpretCast<float>().
+    // The same function dequeues that buffer as _inMMLocal_2 and uses vector Muls to scale the high-part rows by 16.
+    PipeBarrier<PIPE_V>();
+
     mmOutQueue.EnQue(_inMMLocal_1);
     LocalTensor<float> _inMMLocal_2 = mmOutQueue.DeQue<float>();
     int32_t eventIdSToV = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
@@ -163,6 +167,9 @@ __aicore__ inline void GMMA8W4PostProcess::MergeAuxiliaryMatrix(uint32_t loopIdx
     LocalTensor<float> weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
     Add(mmLocal[loopIdx * gmmSwigluQuantV2->tokenLen], mmLocal[loopIdx * gmmSwigluQuantV2->tokenLen],
         weightAuxiliaryMatrixLocal, gmmSwigluQuantV2->tokenLen);
+    // MergeAuxiliaryMatrix() uses vector Add to write the corrected row into mmLocal.
+    // MulPertokenScale() dequeues the same buffer from mmOutQueue and uses vector Muls to scale that row in place.
+    PipeBarrier<PIPE_V>();
     vecConfig.nextUpdateInterVal--;
     mmOutQueue.EnQue(mmLocal);
     weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
@@ -172,16 +179,15 @@ __aicore__ inline void GMMA8W4PostProcess::MulPertokenScale(uint32_t loopIdx, Ve
                                                             WorkSpaceSplitConfig &workspaceSplitConfig)
 {
     LocalTensor<float> mmLocal = mmOutQueue.DeQue<float>();
-    int32_t eventIdSToV = static_cast<int32_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
-    SetFlag<HardEvent::S_V>(eventIdSToV);
-    WaitFlag<HardEvent::S_V>(eventIdSToV);
     float scale = perTokenScaleGM.GetValue(loopIdx + workspaceSplitConfig.leftMatrixStartIndex + vecConfig.startIdx);
-    SetFlag<HardEvent::S_V>(eventIdSToV);
-    WaitFlag<HardEvent::S_V>(eventIdSToV);
+    // MulPertokenScale() reads scale on S before vector Muls consumes it.
+    GmmsqSetWaitFlag<HardEvent::S_V>();
     Muls(mmLocal[loopIdx * gmmSwigluQuantV2->tokenLen], mmLocal[loopIdx * gmmSwigluQuantV2->tokenLen], scale,
          gmmSwigluQuantV2->tokenLen);
-    SetFlag<HardEvent::S_V>(eventIdSToV);
-    WaitFlag<HardEvent::S_V>(eventIdSToV);
+    // MulPertokenScale() uses vector Muls to update the current row of mmLocal.
+    // Swiglu() dequeues the same buffer as _inMMLocal and reads its two halves
+    // through src0Local and src1Local for vector clipping or SwiGLU.
+    PipeBarrier<PIPE_V>();
 }
 
 __aicore__ inline void GMMA8W4PostProcess::Swiglu(uint32_t loopIdx, VecConfig &vecConfig)
@@ -207,6 +213,10 @@ __aicore__ inline void GMMA8W4PostProcess::Swiglu(uint32_t loopIdx, VecConfig &v
     DataCopyParams repeatParams{
         1, static_cast<uint16_t>((gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR) / ALIGN_8_ELE), 0, 0};
     DataCopy(_inMMLocal[loopIdx * gmmSwigluQuantV2->tokenLen], workspaceLocal, repeatParams);
+    // Swiglu() uses DataCopy on V to copy workspaceLocal into the first half of the current _inMMLocal row.
+    // Quant() dequeues the same buffer from mmOutQueue and uses vector Abs
+    // to read the copied values from _inMMLocal[preOffset].
+    PipeBarrier<PIPE_V>();
 
     mmOutQueue.EnQue(_inMMLocal);
 }

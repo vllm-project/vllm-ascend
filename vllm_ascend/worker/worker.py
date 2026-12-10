@@ -36,6 +36,7 @@ from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
@@ -54,6 +55,7 @@ from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, 
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -196,6 +198,9 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
 
 
 class NPUWorker(GPUWorker):
+    # A weights-only wake can leave bound KV views pointing at unmapped memory.
+    _kv_cache_suspended = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -406,6 +411,7 @@ class NPUWorker(GPUWorker):
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
         backend.suspend(discardable)
+        self._kv_cache_suspended = True
         free_bytes_after_sleep, total = torch.npu.mem_get_info()
         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
         used_bytes = total - free_bytes_after_sleep
@@ -434,17 +440,20 @@ class NPUWorker(GPUWorker):
                 drain()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
         wake_weights = tags is None or "weights" in tags
         if wake_weights:
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
+        if wake_weights and isinstance(self.model_runner, NPUModelRunner):
+            self.model_runner.restore_c8_mxfp_scale_weights()
         if tags is None or "kv_cache" in tags:
-            from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
             if isinstance(self.model_runner, NPUModelRunner):
                 self.model_runner.restore_c8_mxfp_v_scale_caches()
+            self._kv_cache_suspended = False
             # Reverse the sleep/discard unregister order (and match future
             # super().wake_up() in RFC #22572 P6): restore KV connector caches
             # before re-registering Mooncake buffers.
@@ -474,6 +483,8 @@ class NPUWorker(GPUWorker):
             self.synchronize_device()
             global_te.unregister_buffer()
         super().discard(tags)
+        if "kv_cache" in tags:
+            self._kv_cache_suspended = True
 
     def _check_nz_disabled(self) -> None:
         if get_ascend_config().weight_nz_mode:
@@ -1130,6 +1141,17 @@ class NPUWorker(GPUWorker):
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
 
+        if not self.model_runner.is_pooling_model:
+            # Warm up sampler buffers at max batch after capture_model() empty_cache (vllm#62560).
+            max_num_reqs = min(
+                self.scheduler_config.max_num_seqs,
+                self.scheduler_config.max_num_batched_tokens,
+            )
+            _, sample_hidden_states = self.model_runner._dummy_run(num_tokens=max_num_reqs, skip_eplb=True)
+            if get_pp_group().is_last_rank:
+                self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
+            del sample_hidden_states
+
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
         # pre-specified) so that peak_activation_memory etc. are available.
@@ -1199,6 +1221,8 @@ class NPUWorker(GPUWorker):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
+        # Skip startup objects in cyclic collections during inference, as GPUWorker does.
+        freeze_gc_heap()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall
@@ -1413,6 +1437,7 @@ class NPUWorker(GPUWorker):
         if is_start:
             from vllm.distributed.utils import get_worker_rank_suffix
 
+            validate_profile_prefix(profile_prefix)
             rank_suffix = get_worker_rank_suffix(global_rank=self.rank)
             trace_name = f"{profile_prefix}_{rank_suffix}" if profile_prefix else rank_suffix
 
@@ -1420,10 +1445,7 @@ class NPUWorker(GPUWorker):
                 profiler = TorchNPUProfilerWrapper(self.profiler_config, trace_name)
                 self.profiler = profiler
                 logger.debug("Starting torch profiler with trace name: %s", trace_name)
-            # Else: profiler already initialized. Restart profiling but keep the
-            # original trace name from the first initialization.
-            # vLLM main supports per-session profiler kwargs; the release
-            # wrapper has no slot for them.
+            profiler.set_output_name(trace_name)
             profiler.set_profiler_kwargs(profiler_kwargs)
             profiler.start(delay_iterations=delay_iterations, max_iterations=max_iterations)
         else:
@@ -1459,6 +1481,7 @@ class NPUWorker(GPUWorker):
     # Lockstep wave sync for idle DP ranks (never burns manual_dump);
     # lives in the runtime_guard hook, see runtime_guard_idle_step.
     @runtime_guard_idle_step
+    @fault_barrier_wrapper
     def execute_dummy_batch(self) -> None:
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len
@@ -1535,9 +1558,15 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
         if isinstance(self.model_runner, NPUModelRunner):
-            self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies()
+            self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        if vllm_version_is("0.34.0"):
+            # This release predates WeightReloadValidator in the upstream loader.
+            for module in self.model_runner.get_model().modules():
+                validate = getattr(module, "validate_weight_reload", None)
+                if validate is not None:
+                    validate()
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()

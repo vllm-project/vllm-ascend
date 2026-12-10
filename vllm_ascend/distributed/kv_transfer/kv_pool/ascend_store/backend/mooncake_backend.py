@@ -437,6 +437,17 @@ class MooncakeBackend(Backend):
             self.store = self._setup_store()
             self._store_initialized = True
 
+    def close(self) -> None:
+        """Release the store's engine reference after its transfer threads exit."""
+        with self._store_init_lock:
+            if self.store is not None:
+                result = self.store.close()
+                if result not in (None, 0):
+                    raise RuntimeError(f"Mooncake store close failed: {result}")
+                self.store = None
+                self.local_seg = None
+                self._store_initialized = False
+
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
         _validate_store_qos()
@@ -675,10 +686,12 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             return [0] * len(keys)
-        assert self.store is not None
-        if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
-            return self.store.batch_is_exist(keys, self._prefetch_conf.options)
-        return self.store.batch_is_exist(keys)
+        with self._store_init_lock:
+            if self.store is None:
+                return [0] * len(keys)
+            if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
+                return self.store.batch_is_exist(keys, self._prefetch_conf.options)
+            return self.store.batch_is_exist(keys)
 
     def remove_all(self) -> None:
         """Delete every object on the Mooncake master. The client stays open."""
