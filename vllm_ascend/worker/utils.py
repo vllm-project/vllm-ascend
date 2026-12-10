@@ -104,6 +104,8 @@ def prepare_kv_cache_copy_pages(
         if not enclosed:
             selected.append(tensor)
     cache_tensors = selected
+    if not cache_tensors:
+        return []
 
     page_views = []
     device = cache_tensors[0].device
