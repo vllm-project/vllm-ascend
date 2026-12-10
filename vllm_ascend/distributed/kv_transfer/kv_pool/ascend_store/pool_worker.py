@@ -1297,7 +1297,16 @@ class BaseKVPoolWorker(ABC):
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )
-            hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            # Pure P/D prefill uses verified prompt state and already skips
+            # the legacy EAGLE drop for both HBM lookup and GDN chunking.
+            # Use that boundary here too: a GDN checkpoint cannot be rolled back.
+            hit = coordinator.find_partial_hit_tokens(
+                hashes,
+                token_len,
+                pool,
+                hbm_hit_tokens=hbm_hit_tokens,
+                apply_eagle=self.kv_role != "kv_producer",
+            )
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
