@@ -387,7 +387,7 @@ def build_qwen4_kv_cache_layout(
         for layer_name, spec in get_group_layer_layouts(group).items():
             owner_group_ids[layer_name] = group_id
             if is_dflash_window and type(spec) is AttentionSpec:
-                role = HIDDEN
+                role: str | None = HIDDEN
             else:
                 role = _classify_spec(layer_name, spec, is_draft or is_dflash_window)
             if role is None:
