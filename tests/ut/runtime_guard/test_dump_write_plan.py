@@ -71,6 +71,23 @@ def test_page_zero_stats_uint8_pool():
     assert _page_zero_stats(t) == (32, 1)
 
 
+def test_page_zero_stats_none_when_content_cannot_be_scanned():
+    # Both scan attempts fail (content unreadable): the answer is None so the
+    # caller records a content_check error. ``(0, 0)`` would be read by
+    # offline consumers as "this shard holds no written page".
+    class _Unreadable:
+        def dim(self):
+            raise RuntimeError("content unreadable")
+
+        def reshape(self, *shape):
+            raise RuntimeError("content unreadable")
+
+        def __eq__(self, other):
+            raise RuntimeError("content unreadable")
+
+    assert _page_zero_stats(_Unreadable()) is None  # type: ignore[arg-type]
+
+
 # ---- _pool_tokens_per_state ------------------------------------------------
 
 
@@ -248,6 +265,33 @@ def test_slice_blocks_zero_stats_falls_back_to_full_scan_when_block_stats_fail()
     assert torch.equal(payload, t[[1, 3]])
 
 
+def test_slice_blocks_zero_stats_none_when_every_scan_fails():
+    # Defensive contract: when the per-block stats and the full-page fallback
+    # both fail, the third element is None — never ``(0, 0)``, which would
+    # claim "nothing written" about a payload copied regardless. The fallback
+    # is patched with its documented failure mode (None), not an exception.
+    t = torch.zeros(8, 64, 1, 16, dtype=torch.bfloat16)
+    t[1, 0] = 1.0
+    t[3, 5] = 1.0
+
+    with (
+        patch(
+            "vllm_ascend.observability.runtime_guard.dump._block_zero_stats",
+            side_effect=RuntimeError("block stats unavailable"),
+        ),
+        patch(
+            "vllm_ascend.observability.runtime_guard.dump._page_zero_stats",
+            return_value=None,
+        ),
+    ):
+        sliced = _slice_blocks(t, [1, 3], collect_zero_stats=True)
+    assert sliced is not None
+    payload, used_ids, stats = sliced
+    assert used_ids == [1, 3]
+    assert stats is None
+    assert torch.equal(payload, t[[1, 3]])
+
+
 # ---- iter_request_snapshots payload fields ---------------------------------
 
 
@@ -264,6 +308,29 @@ def _pool_tensor(nonzero_states: int) -> torch.Tensor:
     for i in range(nonzero_states):
         t[1, i] = 1.0  # block 1 is the one the dump slices
     return t
+
+
+def _write_plan_shard(tensor: torch.Tensor, computed_tokens: int | None) -> dict:
+    """Payload of the single C128 shard sliced from block 1 of ``tensor``."""
+    reader = KvCacheReader(_fake_runner())
+    yielded = [
+        ("static_forward_context", "model.layers.11.self_attn.attn", tensor, 1, [1], False),
+    ]
+    with (
+        patch.object(KvCacheReader, "_request_tensors", return_value=iter(yielded)),
+        patch(
+            "vllm_ascend.observability.runtime_guard.dump._pool_tokens_per_state",
+            return_value=128,
+        ),
+    ):
+        return list(
+            reader.iter_request_snapshots(
+                req_id="cmpl-x",
+                manager_block_ids_by_group=[[1]],
+                out_dir=Path("/tmp/ut-dump-write-plan"),
+                computed_tokens_at_dump=computed_tokens,
+            )
+        )[0].payload
 
 
 @pytest.mark.parametrize(
@@ -331,6 +398,76 @@ def test_iter_request_snapshots_write_plan_unknown_without_computed_tokens():
     assert plan["expected_written_states"] is None
     # Content check is still recorded so consumers can fall back to it.
     assert snaps[0].payload["content_check"]["pages_nonzero"] == 1
+
+
+def test_iter_request_snapshots_all_zero_pool_is_consistent_when_no_state_expected():
+    # End-to-end #24607: 70 computed tokens on a 128-token pool → no complete
+    # state yet, and the dumped pages are all zero. The documented consumer
+    # comparison classifies this as consistent, not as a lost write.
+    payload = _write_plan_shard(_pool_tensor(nonzero_states=0), 70)
+    plan = payload["write_plan"]
+    check = payload["content_check"]
+    assert plan["expected_written_states"] == 0
+    assert plan["states_dumped"] == 64
+    assert check == {"pages_total": 64, "pages_nonzero": 0}
+    assert check["pages_nonzero"] >= min(plan["expected_written_states"], plan["states_dumped"])
+
+
+def test_iter_request_snapshots_zero_page_inside_expected_prefix_is_flagged():
+    # 256 computed tokens → 2 states expected, but state 0 is a zero page
+    # inside the expected prefix (only state 1 was written). The documented
+    # comparison must flag it — that anomaly is what the metadata exists for.
+    tensor = _pool_tensor(nonzero_states=0)
+    tensor[1, 1] = 1.0
+    payload = _write_plan_shard(tensor, 256)
+    plan = payload["write_plan"]
+    check = payload["content_check"]
+    assert plan["expected_written_states"] == 2
+    assert check["pages_nonzero"] == 1
+    assert check["pages_nonzero"] < min(plan["expected_written_states"], plan["states_dumped"])
+
+
+def test_iter_request_snapshots_records_scan_failure_instead_of_zero_counts():
+    # The shard is still produced when the zero scan fails, but the failure is
+    # recorded as such and states_dumped (shape-derived) stays truthful — a
+    # saved shard must never be described as holding zero written pages.
+    tensor = _pool_tensor(nonzero_states=1)
+    yielded = [
+        ("static_forward_context", "model.layers.11.self_attn.attn", tensor, 1, [1], False),
+    ]
+    with (
+        patch.object(KvCacheReader, "_request_tensors", return_value=iter(yielded)),
+        patch(
+            "vllm_ascend.observability.runtime_guard.dump._pool_tokens_per_state",
+            return_value=128,
+        ),
+        patch(
+            "vllm_ascend.observability.runtime_guard.dump._block_zero_stats",
+            side_effect=RuntimeError("block stats unavailable"),
+        ),
+        patch(
+            "vllm_ascend.observability.runtime_guard.dump._page_zero_stats",
+            return_value=None,
+        ),
+    ):
+        snaps = list(
+            KvCacheReader(_fake_runner()).iter_request_snapshots(
+                req_id="cmpl-x",
+                manager_block_ids_by_group=[[1]],
+                out_dir=Path("/tmp/ut-dump-write-plan"),
+                computed_tokens_at_dump=128,
+            )
+        )
+    assert len(snaps) == 1
+    payload = snaps[0].payload
+    assert torch.equal(payload["tensor"], tensor[[1]])
+    assert payload["content_check"] == {"pages_total": None, "pages_nonzero": None, "error": "zero_scan_failed"}
+    assert payload["write_plan"] == {
+        "tokens_per_state": 128,
+        "computed_tokens_at_dump": 128,
+        "expected_written_states": 1,
+        "states_dumped": 64,
+    }
 
 
 # ---- request_computed_tokens -----------------------------------------------

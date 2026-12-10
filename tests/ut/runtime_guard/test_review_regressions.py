@@ -1414,6 +1414,76 @@ def test_kv_drain_computed_tokens_captured_once_per_request(tmp_path: Path):
         assert info["detail"]["computed_tokens_at_dump"] == 128
 
 
+def test_kv_drain_prefers_arm_time_snapshot_over_live_read(tmp_path: Path):
+    """Finish-wave dumps free the request slot before the drain runs, so a live
+    boundary read would answer ``None`` (#24776 review). The arm-time snapshot
+    on the job must win: no live lookup, and the same count stamped into the
+    shard write_plan and request_info.json."""
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
+
+    cache = torch.randn(2, 4, 1, 8)
+    runner = SimpleNamespace(
+        kv_caches={"L0": cache},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["L0"])],
+        ),
+        requests={"r1": SimpleNamespace(block_ids=([0],))},
+        block_tables=SimpleNamespace(blocks_per_kv_block=[1]),
+        compilation_config=None,
+        input_batch=None,
+        execute_model_state=None,
+        req_states=None,
+        tp_rank=0,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
+    proc = SimpleNamespace(
+        runner=runner,
+        runtime_config=SimpleNamespace(
+            dump_root=lambda: str(tmp_path / "kv_cache"),
+            report_save_sensitive_info=lambda: False,
+            report_decode_token_ids=lambda: True,
+            report_max_prompt_token_ids=lambda: 100000,
+            report_max_output_token_ids=lambda: 100000,
+        ),
+        action_executor=SimpleNamespace(
+            _kv_reader=KvCacheReader(runner),
+            submit_heavy=None,
+        ),
+        quota=MagicMock(),
+        wave_tracker=SimpleNamespace(current_wave=lambda: 2),
+    )
+    jobs = [
+        {
+            "req_id": "r1",
+            "dump_block_table_wave": 1,
+            "incident_type": "manual_trigger",
+            "computed_tokens_at_arm": 128,
+        }
+    ]
+    with patch(
+        "vllm_ascend.observability.runtime_guard.processor_dump.request_computed_tokens",
+        return_value=999,
+    ) as computed:
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
+
+    # The snapshot is authoritative: a live read is never issued for a job
+    # that carries one, so a slot freed after mark_finished cannot turn the
+    # boundary into "unknown".
+    assert computed.call_count == 0
+    req_dir = tmp_path / "kv_cache" / "manual_trigger" / "r1"
+    shard = req_dir / "wave_unknown" / dump_rank_tag(runner)
+    payload = torch.load(next(shard.glob("*.pt")), weights_only=True)
+    assert payload["write_plan"]["computed_tokens_at_dump"] == 128
+    infos = list(req_dir.glob("*/request_info.json"))
+    assert len(infos) == 1
+    info = json.loads(infos[0].read_text(encoding="utf-8"))
+    assert info["detail"]["computed_tokens_at_dump"] == 128
+
+
 def test_v18e_local_stash_drops_when_dump_inactive():
     """dump_enabled=False: local stash drops pending jobs (no TP collective)."""
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor

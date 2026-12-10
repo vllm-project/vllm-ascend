@@ -401,17 +401,21 @@ def request_computed_tokens(runner: Any, req_id: str) -> int | None:
     Known caveats (documented for offline consumers):
 
     - **Timing skew vs saved rows (≤1 wave).** Dump jobs freeze their block
-      rows at trigger time, but this count is read at drain time. If the
-      request grows between trigger and drain (growing prefill/decode), the
-      count can exceed what the frozen rows can prove, so
-      ``expected_written_states`` may overestimate. Consumers should compare
+      rows at trigger time, and the drain records the arm-time snapshot
+      (``computed_tokens_at_arm`` on the job, read while the request is
+      guaranteed present) so trigger and drain share one basis. Only jobs
+      armed without a snapshot fall back to a live drain-time read; there a
+      request growing between trigger and drain can make the count exceed
+      what the frozen rows can prove, so consumers should compare
       ``min(expected_written_states, states_dumped)`` against
       ``pages_nonzero`` rather than ``expected_written_states`` alone.
     - **Speculative decoding is a conservative lower bound.** Draft/retract
       accounting may over- or under-count relative to physical KV; treat the
       value as approximate under MTP until verified live.
     - ``None`` means "unknown" (layout drift, hot reload, request slot
-      already freed) — never interpret it as "nothing written".
+      already freed) — never interpret it as "nothing written". Finish-wave
+      dumps free the slot after ``mark_finished``, which is precisely why
+      the snapshot is taken at arm time rather than at drain time.
     """
     req_states = getattr(runner, "req_states", None)
     if not isinstance(getattr(req_states, "req_id_to_index", None), dict):
@@ -846,7 +850,7 @@ def _slice_blocks(
     block_ids: list[int],
     *,
     collect_zero_stats: Literal[True],
-) -> tuple[torch.Tensor, list[int], tuple[int, int]] | None: ...
+) -> tuple[torch.Tensor, list[int], tuple[int, int] | None] | None: ...
 
 
 def _slice_blocks(
@@ -854,7 +858,7 @@ def _slice_blocks(
     block_ids: list[int],
     *,
     collect_zero_stats: bool = False,
-) -> tuple[torch.Tensor, list[int]] | tuple[torch.Tensor, list[int], tuple[int, int]] | None:
+) -> tuple[torch.Tensor, list[int]] | tuple[torch.Tensor, list[int], tuple[int, int] | None] | None:
     """Select blocks along dim0, keeping ``[n_sel_blocks, block_size, ...]``.
 
     Copies each selected block to host with scalar indexing so dump never
@@ -871,6 +875,8 @@ def _slice_blocks(
     ``(pages_total, pages_nonzero)`` — exactly what :func:`_page_zero_stats`
     computes over the returned payload — counted per block as the copy
     completes so the caller never scans the whole payload a second time.
+    The third element is ``None`` only when every scan attempt failed; the
+    copied payload itself is unaffected.
     """
     if not block_ids:
         return None
@@ -948,10 +954,13 @@ def _slice_blocks(
             except Exception:
                 stats_failed = True
     if collect_zero_stats:
+        stats: tuple[int, int] | None = (pages_total, pages_nonzero)
         if stats_failed:
-            # Degrade exactly like the up-front full-payload count.
-            pages_total, pages_nonzero = _page_zero_stats(out)
-        return out, valid, (pages_total, pages_nonzero)
+            # Degrade exactly like the up-front full-payload count; a second
+            # failure surfaces as ``None`` so the caller records it instead
+            # of claiming zero pages for a shard that was copied anyway.
+            stats = _page_zero_stats(out)
+        return out, valid, stats
     return out, valid
 
 
@@ -966,13 +975,17 @@ def _block_payload_bytes(tensor: torch.Tensor, block_ids: list[int]) -> int:
     return (nbytes // nblocks) * valid
 
 
-def _page_zero_stats(tensor: torch.Tensor) -> tuple[int, int]:
+def _page_zero_stats(tensor: torch.Tensor) -> tuple[int, int] | None:
     """Count (pages_total, pages_nonzero) for a sliced CPU payload tensor.
 
     ``_slice_blocks`` returns ``[n_blocks, block_size, ...]``; one *page* here
     is one row of ``block_size`` (one KV state / token slot), so the counts
     line up with the state indices used by :func:`_pool_tokens_per_state`.
     Degrades to a single page for exotic 0/1/2-D pools.
+
+    Returns ``None`` when the content cannot be scanned at all. Callers must
+    record that as a ``content_check`` error: answering ``(0, 0)`` would
+    claim "nothing written" about a shard that was saved regardless.
     """
     try:
         if tensor.dim() >= 3:
@@ -988,7 +1001,21 @@ def _page_zero_stats(tensor: torch.Tensor) -> tuple[int, int]:
             all_zero = bool((tensor == 0).all())
             return 1, 0 if all_zero else 1
         except Exception:
-            return 0, 0
+            return None
+
+
+def _payload_state_count(tensor: torch.Tensor) -> int:
+    """States (rows) in a sliced payload, from shape alone.
+
+    Mirrors the row grouping of :func:`_page_zero_stats` without reading the
+    content, so ``write_plan.states_dumped`` stays truthful even when the
+    zero scan fails — the shard was still written to disk.
+    """
+    if tensor.dim() >= 3:
+        return int(tensor.shape[0]) * int(tensor.shape[1])
+    if tensor.dim() == 2:
+        return int(tensor.shape[0])
+    return 1
 
 
 def _pool_tokens_per_state(runner: Any, kv_cache_group: int, layer_name: str | None = None) -> int | None:
@@ -1176,13 +1203,18 @@ class KvCacheReader:
 
         - ``content_check``: ``pages_total`` / ``pages_nonzero`` over the
           dumped states (heuristic — non-zero pages may also hold stale data
-          from earlier users of a recycled block).
+          from earlier users of a recycled block). If the scan itself fails,
+          both counts are ``None`` and ``error`` records the failure — the
+          shard is still saved, so the counts must never degrade to 0.
         - ``write_plan``: pool geometry (``tokens_per_state``) plus
           ``computed_tokens_at_dump`` — the runner-side KV-written token
-          count at drain time (see ``request_computed_tokens`` for the
-          timing-skew and spec-decode caveats) — and the resulting
+          count, preferably the arm-time snapshot (``computed_tokens_at_arm``
+          on the job; see ``request_computed_tokens`` for the fallback and
+          spec-decode caveats) — and the resulting
           ``expected_written_states`` (authoritative — derived from the kv
-          cache spec, not from tensor content). Compressed pools only gain a
+          cache spec, not from tensor content). ``states_dumped`` is derived
+          from the payload shape, independent of the content scan.
+          Compressed pools only gain a
           state every ``tokens_per_state`` tokens, so a dump early in a
           request's life legitimately reads all-zero pages (issue #24607:
           DeepSeek-V4 C128 ``…self_attn.attn`` with a 128-token ratio).
@@ -1219,7 +1251,7 @@ class KvCacheReader:
                     ids,
                 )
                 continue
-            payload_tensor, used_ids, (pages_total, pages_nonzero) = sliced
+            payload_tensor, used_ids, stats = sliced
             safe_layer = layer_name.replace("/", "_")
             path = out_dir / f"{req_id}_{safe_layer}_req.pt"
             produced = True
@@ -1229,6 +1261,17 @@ class KvCacheReader:
                 expected_written_states = computed_tokens_at_dump // tokens_per_state
             else:
                 expected_written_states = None
+            if stats is None:
+                # The shard below is saved regardless; only its content scan
+                # failed. Record the failure instead of ``(0, 0)``, which an
+                # offline consumer would misread as "nothing written".
+                content_check: dict[str, Any] = {
+                    "pages_total": None,
+                    "pages_nonzero": None,
+                    "error": "zero_scan_failed",
+                }
+            else:
+                content_check = {"pages_total": stats[0], "pages_nonzero": stats[1]}
             payload: dict[str, Any] = {
                 "req_id": req_id,
                 "block_ids": used_ids,
@@ -1242,15 +1285,15 @@ class KvCacheReader:
                 "dcp_rank": dcp_rank,
                 "num_kv_heads": num_kv_heads,
                 "tensor": payload_tensor,
-                "content_check": {
-                    "pages_total": pages_total,
-                    "pages_nonzero": pages_nonzero,
-                },
+                "content_check": content_check,
                 "write_plan": {
                     "tokens_per_state": tokens_per_state,
                     "computed_tokens_at_dump": computed_tokens_at_dump,
                     "expected_written_states": expected_written_states,
-                    "states_dumped": pages_total,
+                    # Shape-derived, independent of the content scan: the
+                    # sliced extent is a fact about the saved shard even
+                    # when the zero scan failed.
+                    "states_dumped": _payload_state_count(payload_tensor),
                 },
             }
             if expansion_unknown:

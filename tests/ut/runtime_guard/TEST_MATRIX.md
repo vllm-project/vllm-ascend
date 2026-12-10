@@ -97,7 +97,12 @@ Throughput / µs budgets need Ascend hardware and are not gated here.
 Related behavior contracts changed by the review fixes (mirrored in old UTs):
 `_slice_blocks` returns `(tensor, used_ids)` (payload metadata matches blocks actually copied);
 with `collect_zero_stats=True` it additionally returns `(pages_total, pages_nonzero)` computed
-during the copy (strictly equal to `_page_zero_stats` on the sliced payload); ActionQueue
+during the copy (strictly equal to `_page_zero_stats` on the sliced payload; when every scan
+attempt fails the count is `None`, never `(0, 0)` — `iter_request_snapshots` then records
+`content_check={"pages_total": None, "pages_nonzero": None, "error": "zero_scan_failed"}` while
+`states_dumped` stays shape-derived via `_payload_state_count`); KV dump jobs carry an arm-time
+`computed_tokens_at_arm` snapshot which the drain prefers over a live read (finish-wave slots
+are freed before the drain, so a live read would answer `None`); ActionQueue
 `submit(job, heavy=)` replaces `sync_fallback=` (light → inline fallback, heavy → drop);
 Store-side `sample_waves` FIFO removed — drain gating via `WaveTracker.pending` probe.
 

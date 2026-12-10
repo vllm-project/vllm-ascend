@@ -365,11 +365,14 @@ class RuntimeGuardDumpMixin:
                             )
                     return queued_any
 
-                # Capture the dump boundary once per request so the shard
-                # payloads and request_info.json below record the same
-                # computed-token count (a second lookup could observe a
-                # token count advanced by the time the info is written).
-                computed_tokens = request_computed_tokens(self.runner, req_id)
+                # Prefer the arm-time snapshot (request guaranteed present
+                # when the job was queued); fall back to a live read only
+                # for jobs armed without one. Capture it once per request
+                # so the shard payloads and request_info.json below record
+                # the same count.
+                computed_tokens = job.get("computed_tokens_at_arm")
+                if computed_tokens is None:
+                    computed_tokens = request_computed_tokens(self.runner, req_id)
                 try:
                     for snap in reader.iter_request_snapshots(
                         req_id=req_id,
