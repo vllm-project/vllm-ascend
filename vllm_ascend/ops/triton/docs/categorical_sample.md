@@ -10,11 +10,11 @@
     - For numerical stability, each coarse block `b` uses `m_b = max_{i in b} x_i` and `S_b = sum_{i in b} exp(x_i - m_b)`. With `M = max_b m_b`, the global block mass is `W_b = S_b * exp(m_b - M)`.
     - A stateless uniform draw keyed by the request seed and position defines `threshold = u * sum_b W_b`. Draft sampling also uses the cache column as the speculative step when provided, so a position revisited at a different step receives a fresh draw. The same threshold is propagated through coarse-block, fine-block, and token-level cumulative masses.
 - **Algorithm flow** (processed row by row, independently):
-  1. Split each vocabulary row into 8192-element coarse blocks. Flatten `(token, coarse_block)` tasks and distribute them across at most the available Vector Cores.
-  2. `_categorical_prepare_mass_kernel` loads each coarse block, optionally stores raw pre-temperature logits into `logits_cache`, applies temperature when requested, computes the block max/argmax, and computes probability masses. Each 8192-element block is further reduced into eight 1024-element fine-block masses.
-  3. `_categorical_sample_kernel` processes token rows across at most the available Vector Cores. For random rows, it uses the prepared block masses to select one 8192-element coarse block, then uses the eight prepared fine-block masses to select one 1024-element fine block.
-  4. Reload only the selected 1024 logits, apply the same temperature rule, compute the token masses and cumulative sum, and return the token whose cumulative mass crosses the propagated threshold.
-  5. For greedy rows, use the prepared block maxima/argmax metadata to return the global argmax.
+  1. Split each vocabulary row into coarse blocks (`8192` elements for BF16/FP16 without `logits_cache`, or `4096` elements for FP32 logits or when `logits_cache` is provided so Stage 1 stays within the 192 KiB UB budget). Flatten `(token, coarse_block)` tasks and distribute them across at most the available Vector Cores.
+  2. `_categorical_prepare_mass_kernel` loads each coarse block, optionally stores raw pre-temperature logits into `logits_cache`, applies temperature when requested (`logits * (1.0 / temp)`), and computes value-only `tl.max(logits, axis=0)`. For random rows (`temp != 0`), it also reduces each coarse block into `256`-element fine-block masses (`32` fine blocks for `8192`, `16` for `4096`) and stores `block_mass` and `fine_mass`; greedy rows skip `tl.exp` and mass writes.
+  3. `_categorical_sample_kernel` processes token rows across at most the available Vector Cores. For random rows, it uses the prepared block masses to select one coarse block, then uses the prepared fine-block masses to select one `256`-element fine block.
+  4. Reload only the selected `256` logits, apply the same temperature rule, compute token masses, and run a two-level `8 x 32` (`_SUB_GROUPS=8, _SUB_SIZE=32`) prefix scan to return the first token whose cumulative mass crosses the propagated threshold.
+  5. For greedy rows, sanitize NaN block maxima to `-inf`, pick the lowest-index coarse block matching the global maximum, and reload only that single winning coarse block to resolve the exact lowest-index argmax.
 - **Supported modes**: Atlas A2, Atlas A3, and Ascend 950
 
 ## Parameters
@@ -43,7 +43,7 @@
 - `temperature.shape[0]` and `seed.shape[0]` must cover every non-negative request index referenced by `expanded_idx_mapping`. Temperature values are expected to be non-negative.
 - `temperature == 0` is greedy mode. For non-zero temperature, random sampling is categorical. `apply_temperature=False` means the caller has already applied any required temperature scaling.
 - `pos.shape == [num_tokens]`. The NPU RNG path converts positions to int32; inference positions must therefore remain within the supported int32 range.
-- The vocabulary size does not need to be divisible by 8192 or 1024. Tail elements are masked. The long-vocabulary inference shape `vocab_size=151936` therefore exercises both coarse and fine tail handling.
+- The vocabulary size does not need to be divisible by the coarse block size (`8192` or `4096`) or the `256`-element fine block size. Tail elements are masked. The long-vocabulary inference shape `vocab_size=151936` therefore exercises both coarse and fine tail handling.
 - `logits_cache`, when provided, must satisfy `logits_cache.size(-1) >= vocab_size`. Cache values are written before temperature scaling.
 - `logits_cache_col`, when provided, must be either a 0-D scalar tensor or a tensor with one column index per token. If multiple tokens map to the same `(request, cache_col)` location, their cache writes alias; callers requiring deterministic cache contents must avoid that mapping.
 - `use_fp64=True` is not supported and raises `NotImplementedError`.
@@ -55,7 +55,7 @@
 
 - **Origin**: Replaces the `gumbel_sample` path from `vllm/v1/worker/gpu/sample/gumbel.py` for Ascend NPU. Gumbel-Max and direct categorical sampling represent the same categorical distribution for non-zero temperature.
 - **Differences**:
-    - NPU adaptation for performance: replaces per-vocabulary Gumbel RNG and two logarithms with one stateless uniform draw per sampled row plus hierarchical probability-mass selection. The prepare stage uses 8192-element coarse blocks and stores eight 1024-element fine-block masses so the final sampling stage reloads only one 1024-element block.
+    - NPU adaptation for performance: replaces per-vocabulary Gumbel RNG and two logarithms with one stateless uniform draw per sampled row plus hierarchical probability-mass selection. Stage 1 computes value-only `tl.max` (avoiding full-vocabulary `return_indices=True` reductions and `block_argmax_workspace`) over `8192`-element (`4096` for FP32/`logits_cache`) coarse blocks and stores `256`-element fine-block masses; Stage 2 uses a two-level `8 x 32` prefix scan on the selected `256`-element fine block for random rows and reloads only the single winning coarse block for greedy rows.
     - NPU adaptation for performance: flattens `(token, coarse_block)` work and limits launches to the available Vector Core count; the sampling stage similarly distributes token rows over the available Vector Cores.
     - Modified for vllm-ascend logic: preserves the existing sampling call contract, including per-request temperature/seed, request-index mapping, optional pre-temperature `logits_cache`, scalar or per-token cache columns, and greedy rows mixed with random rows.
     - Random sampling is distribution-equivalent to Gumbel-Max but does not consume random numbers in the same way. Therefore the same `seed`/`pos` is deterministic within `categorical_sample`, but is not required to return the exact same token sequence as the previous Gumbel implementation.
@@ -63,7 +63,7 @@
 
 ## Test Cases
 
-The single-operator tests use the long-vocabulary inference shape `vocab_size=151936`, which is not divisible by either the 8192 coarse block or the 1024 fine block and therefore covers hierarchy-tail masking. Batch/token counts include `1`, `16`, and `64`, matching the operator's long-vocabulary performance validation range. Greedy and cache results are checked bit-exact. Random sampling cannot be validated by exact token equality against Gumbel-Max because the RNG consumption pattern is intentionally different; the tests instead cover deterministic replay, mixed greedy/random rows, exact single-support sampling across hierarchy boundaries, temperature-scaling equivalence, cache semantics, and an equal-mass finite-support distribution sanity check.
+The single-operator tests use the long-vocabulary inference shape `vocab_size=151936`, which is not divisible by either the `8192`/`4096` coarse block or the `256` fine block and therefore covers hierarchy-tail masking. Batch/token counts include `1`, `16`, and `64`, matching the operator's long-vocabulary performance validation range. Greedy and cache results are checked bit-exact. Random sampling cannot be validated by exact token equality against Gumbel-Max because the RNG consumption pattern is intentionally different; the tests instead cover deterministic replay, mixed greedy/random rows, exact single-support sampling across hierarchy boundaries, temperature-scaling equivalence, cache semantics, and an equal-mass finite-support distribution sanity check.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_categorical_sample.py
