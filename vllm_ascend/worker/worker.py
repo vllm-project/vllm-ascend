@@ -396,13 +396,16 @@ class NPUWorker(GPUWorker):
 
         rl_config = get_ascend_config().rl_config
         cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
-        # Graph offload relies on the original captures and communicators.
-        if cleanup_enabled and not graph_offload_requested(self.vllm_config):
-            # Set first so the worker-side pending state survives a partial
-            # teardown failure and is ready for wake_up() recovery once the
-            # caller invokes it.
-            self._extra_cleanup_pending = True
-            self.sleep_wakeup_manager.sleep()
+        if cleanup_enabled:
+            if graph_offload_requested(self.vllm_config):
+                logger.warning_once(
+                    "ACL graph offload takes precedence over rl_config.sleep_mode_extra_cleanup. "
+                    "Ignoring extra cleanup to preserve captured ACL graphs and HCCL communicators."
+                )
+            else:
+                # Preserve the pending state if teardown fails partway through.
+                self._extra_cleanup_pending = True
+                self.sleep_wakeup_manager.sleep()
         self.synchronize_device()
 
         # Unregister Mooncake before the KV connector hook, matching discard()

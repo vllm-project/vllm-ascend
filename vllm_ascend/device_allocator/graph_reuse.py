@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Capture eligibility for sleep-managed ACL graphs."""
+"""Validated configurations for sleep-managed ACL graphs."""
 
 from typing import Any
 
@@ -36,7 +36,7 @@ def graph_offload_requested(config: VllmConfig) -> bool:
 
 
 def reuse_unsupported_reason(config: VllmConfig, runner: Any) -> str | None:
-    """A support boundary, rather than a claim about other model combinations."""
+    """Return the first diagnostic outside the currently validated range."""
     if not get_current_hardware_profile().supports(HardwareCapability.SLEEP_GRAPH_REUSE):
         return "hardware_not_validated"
     if config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
@@ -64,7 +64,7 @@ def reuse_unsupported_reason(config: VllmConfig, runner: Any) -> str | None:
         or parallel.data_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
-        or parallel.tensor_parallel_size not in (1, 2)
+        or parallel.tensor_parallel_size != 1
     ):
         return "parallel_configuration_not_validated"
     if config.kv_transfer_config is not None:
@@ -80,7 +80,6 @@ def reuse_unsupported_reason(config: VllmConfig, runner: Any) -> str | None:
     ascend = get_ascend_config()
     if parallel.enable_eplb or ascend.ascend_compilation_config.enable_super_kernel:
         return "dynamic_eplb_or_super_kernel_not_validated"
-    # Keep graphs resident until the attention backend is known.
     attn_groups = getattr(runner, "attn_groups", None) or ()
     backends = {group.backend.__module__ for groups in attn_groups for group in groups}
     if backends != {"vllm_ascend.attention.attention_v1"}:

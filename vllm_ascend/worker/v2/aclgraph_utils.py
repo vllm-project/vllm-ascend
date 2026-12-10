@@ -244,16 +244,20 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
-        reusable = (
-            graph_offload_requested(self.vllm_config)
-            and not getattr(self.model_runner, "_sleep_graph_profile_only", False)
-            and reuse_unsupported_reason(self.vllm_config, self.model_runner) is None
-        )
-        # The pinned vLLM capture-pool predicate selects cuMem only on CUDA.
-        # Supply the NPU pool ID to the existing capture implementation.
-        pool_context = CaMemAllocator.get_instance().cudagraph_pool() if reusable else nullcontext(self.pool)
         original_pool = self.pool
         try:
+            pool_context = nullcontext(original_pool)
+            if graph_offload_requested(self.vllm_config) and not getattr(
+                self.model_runner, "_sleep_graph_profile_only", False
+            ):
+                reason = reuse_unsupported_reason(self.vllm_config, self.model_runner)
+                if reason is not None:
+                    logger.warning_once(
+                        "ACL graph offload is outside the validated range (%s). Continuing with the CaMem graph pool.",
+                        reason,
+                    )
+                # The upstream capture-pool predicate selects cuMem only on CUDA.
+                pool_context = CaMemAllocator.get_instance().cudagraph_pool()
             with pool_context as pool, communicator_switch():
                 self.pool = pool
                 return super().capture(

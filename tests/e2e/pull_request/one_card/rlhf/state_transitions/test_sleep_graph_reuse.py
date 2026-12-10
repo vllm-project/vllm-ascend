@@ -185,31 +185,14 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, tmp_path, level):
     assert release["after"]["allocations"] == 0 and release["after"]["pool_bytes"] == 0
 
 
-def test_mrv2_unsupported_capture_sizes_keep_graphs_resident(monkeypatch):
+def test_mrv2_unvalidated_capture_sizes_use_camem_graph_pool(monkeypatch):
     model = _make_model(monkeypatch, capture_sizes=(1, 2, 4, 8, 16))
-    sampling = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
     try:
         model.collective_rpc("sleep_graph_reuse_install_probe")
-        baseline = _generate(model, 4, sampling)
-        for level in (1, 2):
-            before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-            assert before["graphs"] and before["pool_bytes"] == 0
-            model.sleep(level=level)
-            asleep = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-            assert asleep["graphs"] == before["graphs"]
-            if level == 2:
-                model.wake_up(tags=["weights"])
-                model.collective_rpc("reload_weights")
-                model.wake_up(tags=["kv_cache"])
-            else:
-                model.wake_up()
-            restored = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-            assert restored["graphs"] == before["graphs"]
-            assert restored["capture_calls"] == before["capture_calls"]
-            assert restored["lower_captures"] == before["lower_captures"]
-            assert _generate(model, 4, sampling) == baseline
-            assert model.collective_rpc("sleep_graph_reuse_snapshot")[0]["replays"] > before["replays"]
+        snapshot = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
+        assert sorted(size for size, _ in snapshot["graphs"]) == [1, 2, 4, 8, 16]
+        assert snapshot["pool_bytes"] > 0
     finally:
-        model.llm_engine.engine_core.shutdown()
+        model.llm_engine.engine_core.shutdown(timeout=20)
         del model
         gc.collect()

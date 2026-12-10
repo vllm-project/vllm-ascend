@@ -105,23 +105,29 @@ llm = LLM(
 
 With this option, sleep keeps the graph objects, their virtual addresses and
 their HCCL communicators alive. The capture pool lives until worker shutdown.
+If `rl_config.sleep_mode_extra_cleanup` is also enabled, graph offload takes
+precedence. The worker logs a warning once and skips extra cleanup to preserve
+the captured ACL graphs and HCCL communicators.
 
-- **At capture**, supported configurations allocate their graph pages in the
-  CaMem graph pool. Other configurations use the ordinary resident pool.
-- **During sleep**, CaMem copies eligible graph pages to pinned host memory and
-  releases their NPU mappings. Graphs captured in the ordinary pool stay resident.
+- **At capture**, the opt-in allocates graph pages in the CaMem graph pool. The
+  worker logs a warning once with the diagnostic reason when the configuration
+  is outside the validated range, then still uses the CaMem pool. Capture
+  errors propagate to the caller.
+- **During sleep**, CaMem copies graph pages to pinned host memory and
+  releases their NPU mappings.
 - **On wake**, CaMem restores allocations at their original virtual addresses.
   For a staged level-2 wake, restore weights, reload them in place, then wake
   KV. The next decode replays the original graphs. Restore exceptions propagate
   through the worker RPC.
 
-Graph offload requires both a Qwen2, Qwen3 or Qwen3 MoE text configuration and
-its matching validated runtime implementation. Custom model implementations use
-the resident pool. Eligible runs use A5 MRV2, BF16, the Ascend `attention_v1` backend, `FULL_DECODE_ONLY`, capture sizes drawn from
-`[1, 2, 4, 8]`, and tensor parallel size 1 or 2. Expert parallelism, MLA,
+The validation checks cover A5 MRV2, BF16 Qwen2, Qwen3 or Qwen3 MoE with a matching
+runtime implementation, the Ascend `attention_v1` backend, `FULL_DECODE_ONLY`,
+capture sizes drawn from `[1, 2, 4, 8]`, and `TP=1`. Configurations with `TP>1`
+are outside the validated range until captured cross-device HCCL collectives
+have been tested across sleep and wake.
+The checks also flag custom model implementations, expert parallelism, MLA,
 multimodal models, speculative decoding, LoRA, quantization, weight offload,
-transfer connectors, PP/CP/DP parallelism, dynamic EPLB and super kernels keep
-graph pages resident.
+transfer connectors, PP/CP/DP parallelism, dynamic EPLB, and super kernels.
 
 ## Prepare Model Weights
 

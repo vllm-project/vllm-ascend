@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""CPU coverage for the ACL graph capture eligibility rules."""
+"""CPU coverage for the ACL graph validation diagnostics."""
 
 from types import SimpleNamespace
 
@@ -34,7 +34,7 @@ def case(monkeypatch):
         parallel_config=SimpleNamespace(
             enable_eplb=False,
             enable_expert_parallel=False,
-            tensor_parallel_size=2,
+            tensor_parallel_size=1,
             pipeline_parallel_size=1,
             data_parallel_size=1,
             prefill_context_parallel_size=1,
@@ -57,7 +57,7 @@ def case(monkeypatch):
     return SimpleNamespace(config=config, runner=runner)
 
 
-def test_undeclared_model_keeps_graphs_resident(case):
+def test_undeclared_model_reports_validation_diagnostic(case):
     # A plugin subclass does not inherit the application's validation.
     case.runner.model = type("ExtendedQwen2", (_QWEN2,), {})()
     assert reuse_unsupported_reason(case.config, case.runner) == "model_not_validated"
@@ -78,9 +78,15 @@ def test_qwen_config_must_match_loaded_implementation(case):
     [{}, {"attn_groups": []}, {"attn_groups": None}],
     ids=["missing", "empty", "unset"],
 )
-def test_uninitialized_attention_groups_keep_graphs_resident(case, attn_metadata):
+def test_uninitialized_attention_groups_report_validation_diagnostic(case, attn_metadata):
     runner = SimpleNamespace(model=case.runner.model, **attn_metadata)
     assert reuse_unsupported_reason(case.config, runner) == "attention_backend_not_validated"
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tensor_parallelism_above_one_is_not_validated(case, tp):
+    case.config.parallel_config.tensor_parallel_size = tp
+    assert reuse_unsupported_reason(case.config, case.runner) == "parallel_configuration_not_validated"
 
 
 @pytest.mark.parametrize(
