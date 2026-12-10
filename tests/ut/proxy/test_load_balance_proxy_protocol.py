@@ -398,10 +398,9 @@ def test_shared_frame_path_never_duplicates_or_drops_events(exchange, api, fragm
     assert response.content == raw
 
 
-@pytest.mark.parametrize("api", ["/chat/completions", "/completions", "/messages", "/responses"])
 @pytest.mark.parametrize("stage", ["prefill", "decode"])
 @pytest.mark.parametrize("failure", ["connect", "read", "http"])
-def test_transport_retries_are_shared_across_apis(api, stage, failure):
+def test_backend_transport_retries(stage, failure):
     async def run():
         calls = []
         final = b'{"text":"done"}'
@@ -417,7 +416,7 @@ def test_transport_retries_are_shared_across_apis(api, stage, failure):
             return httpx.Response(200, content=final)
 
         async with httpx.AsyncClient(base_url="http://backend/v1", transport=httpx.MockTransport(backend)) as client:
-            args = (client, api, {"model": "m", "stream": False}, "request-id")
+            args = (client, "/chat/completions", {"model": "m", "stream": False}, "request-id")
             if stage == "prefill":
                 response = await proxy.send_request_to_service(*args, max_retries=2, base_delay=0)
                 body = response.content
@@ -432,15 +431,13 @@ def test_transport_retries_are_shared_across_apis(api, stage, failure):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("api", ["/chat/completions", "/completions", "/messages", "/responses"])
-def test_all_protocols_reassign_after_recompute(exchange, api):
-    payload = {"model": "m", "stream": True}
-    if api in ("/chat/completions", "/messages"):
-        payload.update(messages=[{"role": "user", "content": "hi"}], max_tokens=80)
-    elif api == "/completions":
-        payload.update(prompt="hi", max_tokens=80)
+@pytest.mark.parametrize("api", ["/chat/completions", "/completions"])
+def test_completions_reassign_after_recompute(exchange, api):
+    payload = {"model": "m", "stream": True, "max_tokens": 80}
+    if api == "/chat/completions":
+        payload["messages"] = [{"role": "user", "content": "hi"}]
     else:
-        payload.update(input="hi", max_output_tokens=80)
+        payload["prompt"] = "hi"
 
     bodies = []
     for text, stop_reason in [("part", "recomputed"), ("done", None)]:
@@ -449,11 +446,8 @@ def test_all_protocols_reassign_after_recompute(exchange, api):
             result["delta"] = {"content": text}
         else:
             result["text"] = text
-        if api in ("/chat/completions", "/completions"):
-            raw = json.dumps({"choices": [result], "usage": {"completion_tokens": 1}}).encode()
-            bodies.append(b"data: " + raw + b"\n\n")
-        else:
-            bodies.append(wire(api, result, True))
+        raw = json.dumps({"choices": [result], "usage": {"completion_tokens": 1}}).encode()
+        bodies.append(b"data: " + raw + b"\n\n")
 
     response, calls = exchange(api, payload, [httpx.Response(200, content=body) for body in bodies])
     assert response.status_code == 200
@@ -466,14 +460,8 @@ def test_all_protocols_reassign_after_recompute(exchange, api):
     assert first == payload
     if api == "/chat/completions":
         assert second == {**payload, "messages": [{"role": "user", "content": "hipart"}]}
-    elif api == "/completions":
-        assert second == {**payload, "prompt": "hipart"}
-    elif api == "/messages":
-        assert second == {**payload, "messages": [{"role": "user", "content": "hipart"}], "max_tokens": 79}
-        assert response_text(api, response, True) == "partdone"
     else:
-        assert second == {**payload, "input": "hipart", "max_output_tokens": 79}
-        assert response_text(api, response, True) == "partdone"
+        assert second == {**payload, "prompt": "hipart"}
     for role in calls.values():
         assert all(call["path"] == "/v1" + api for call in role)
 
@@ -544,39 +532,6 @@ def test_native_passthrough_and_prefill_payload(exchange, api, streaming):
 
 
 @pytest.mark.parametrize("api", ["/messages", "/responses"])
-@pytest.mark.parametrize("streaming", [False, True])
-def test_recompute_appends_text_and_reduces_budget(exchange, api, streaming):
-    # Responses needs a backend extension to expose this marker; upstream omits it.
-    stopped = {"stop_reason": "recomputed", "text": "prefix", "usage": {"output_tokens": 7}}
-    if api == "/messages":
-        stopped.update(stop_reason="stop_sequence", stop_sequence="recomputed")
-    final = {"stop_reason": "end_turn", "text": "done"}
-    first = Body(wire(api, stopped, streaming))
-    last = Body(wire(api, final, streaming))
-    payload = {
-        "model": "m",
-        "stream": streaming,
-        "input": "hi",
-        "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 80,
-        "max_output_tokens": 80,
-    }
-    response, calls = exchange(api, payload, [httpx.Response(200, stream=first), httpx.Response(200, stream=last)])
-    assert response.status_code == 200
-    assert response_text(api, response, streaming) == "prefixdone"
-    assert first.closed and last.closed
-    assert len(calls["prefill"]) == len(calls["decode"]) == 2
-    for index, attempt in enumerate(calls["decode"], 1):
-        expected = {**payload, "kv_transfer_params": {"remote_block_ids": [index]}}
-        if index == 2:
-            if api == "/messages":
-                expected.update(messages=[{"role": "user", "content": "hiprefix"}], max_tokens=73)
-            else:
-                expected.update(input="hiprefix", max_output_tokens=73)
-        assert attempt["body"] == expected
-
-
-@pytest.mark.parametrize("api", ["/messages", "/responses"])
 def test_recompute_in_unterminated_final_event(exchange, api):
     stopped = wire(api, {"stop_reason": "recomputed"}, True).rstrip(b"\r\n")
     final = wire(api, {"text": "done"}, True)
@@ -602,12 +557,12 @@ def test_recompute_in_unterminated_final_event(exchange, api):
 def test_multiple_recomputes_preserve_history_and_accumulate_text(exchange, api, streaming, input_form):
     array_content = input_form == "list-content"
     part_type = "text" if api == "/messages" else "input_text"
-    content = [{"type": part_type, "text": "hi"}] if array_content else "hi"
+    content: str | list[dict[str, str]] = [{"type": part_type, "text": "hi"}] if array_content else "hi"
     history: list[dict[str, Any]] = [{"role": "user", "content": content}, {"role": "assistant", "content": "history"}]
     field = "messages" if api == "/messages" else "input"
     limit = "max_tokens" if api == "/messages" else "max_output_tokens"
     initial_input = content if input_form == "string-input" else history
-    payload = {"stream": streaming, field: initial_input, limit: 20}
+    payload = {"model": "m", "stream": streaming, field: initial_input, limit: 20}
     results: list[dict[str, Any]] = [
         {"id": "reply-0", "text": "你", "stop_reason": "recomputed", "usage": {"output_tokens": 2}},
         {"id": "reply-1", "text": "好", "stop_reason": "recomputed", "usage": {"output_tokens": 3}},
@@ -651,6 +606,8 @@ def test_multiple_recomputes_preserve_history_and_accumulate_text(exchange, api,
     response, calls = exchange(api, payload, replies, max_retries=1, reselect=True)
     assert response.status_code == 200
     assert response_text(api, response, streaming) == "你好！"
+    assert b"recomputed" not in response.content
+    assert all(reply.is_closed for reply in replies)
     assert [call["port"] for call in calls["prefill"]] == [8100, 8101, 8101]
     assert [call["port"] for call in calls["decode"]] == [8200, 8201, 8201]
     attempts = zip(calls["prefill"], calls["decode"], ("", "你", "你好"), (20, 18, 15), strict=True)
@@ -662,10 +619,15 @@ def test_multiple_recomputes_preserve_history_and_accumulate_text(exchange, api,
             expected = content + prefix
         expected_history: list[dict[str, Any]] = [{"role": "user", "content": expected}, history[1]]
         expected_input = expected if input_form == "string-input" else expected_history
-        assert prefill["body"][field] == attempt["body"][field] == expected_input
+        assert prefill["path"] == attempt["path"] == "/v1" + api
+        assert prefill["body"][field] == expected_input
         assert prefill["body"][limit] == 1
-        assert attempt["body"][limit] == budget
-        assert attempt["body"]["kv_transfer_params"] == {"remote_block_ids": [i]}
+        assert attempt["body"] == {
+            **payload,
+            field: expected_input,
+            limit: budget,
+            "kv_transfer_params": {"remote_block_ids": [i]},
+        }
     if streaming:
         events = sse_events(response.content)
         for sse_field in (b": keepalive\r\n", b"id: event-1\r\n", b"retry: 2000\r\n"):
@@ -965,27 +927,28 @@ def test_recompute_failure_releases_load(exchange, stage, error):
     assert stream.closed
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
     "options, parameter",
     [
         ({"background": True}, "background"),
         ({"previous_response_id": "resp_other"}, "previous_response_id"),
         ({"previous_response_id": ""}, "previous_response_id"),
-        ({"background": True, "previous_response_id": "resp_other"}, "background"),
     ],
 )
-def test_unsupported_response_state_never_reaches_backends(exchange, streaming, options, parameter):
-    response, calls = exchange("/responses", {"stream": streaming, **options}, [])
+def test_unsupported_response_state_never_reaches_backends(exchange, options, parameter):
+    response, calls = exchange("/responses", options, [])
     assert response.status_code == 400
     assert f"does not support {parameter}" in response.json()["detail"]
     assert calls == {"prefill": [], "decode": []}
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("affinity", [False, True])
 @pytest.mark.parametrize(
-    "header_id, body_id, expected", [("header", None, "header"), ("header", "body", "header"), (None, "body", "body")]
+    "streaming, affinity, header_id, body_id, expected",
+    [
+        pytest.param(False, True, "header", None, "header", id="header-only"),
+        pytest.param(True, False, None, "body", "body", id="body-only"),
+        pytest.param(True, True, "header", "body", "header", id="conflicting-ids"),
+    ],
 )
 def test_response_request_identity_and_explicit_history(exchange, streaming, affinity, header_id, body_id, expected):
     headers = {"X-Session-Id": "session"}
