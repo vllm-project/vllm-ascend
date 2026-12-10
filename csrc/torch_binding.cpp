@@ -33,6 +33,7 @@
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
+#include "attention/key_pool/key_pool_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
@@ -3625,5 +3626,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int cache_mode=1, int mask_mode=3, int sort_mode=1, *, Tensor(a!) selected_region_ids) -> ()"
     );
     ops.impl("npu_indexer_region_score.ids_out", torch::kPrivateUse1, &vllm_ascend::npu_indexer_region_score_ids_out);
+
+    ops.def(
+        "key_pool(Tensor hidden_states, Tensor wk, Tensor gate_weight, Tensor ape, "
+        "Tensor(a!) state_cache, Tensor cache_block_table, Tensor start_pos, *, "
+        "Tensor? norm_weight=None, Tensor? norm_bias=None, Tensor? cos=None, "
+        "Tensor? sin=None, Tensor? cu_seqlens=None, Tensor? seqused=None, "
+        "int cmp_ratio=4, float norm_eps=1e-6, int rotary_mode=1) -> Tensor"
+    );
+    ops.impl("key_pool", torch::kPrivateUse1, &vllm_ascend::npu_key_pool);
 }
 #endif

@@ -7,6 +7,7 @@
 #include "acl/acl_base_rt.h"
 #include "utils.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
+#include "attention/key_pool/key_pool_torch_adpt.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -778,6 +779,35 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> compressor_metadata_meta(
     }
     at::Tensor slot_mapping = at::empty_symint(slot_mapping_size, kv_block_table.options().dtype(at::kInt));
     return std::make_tuple(compress_cos, compress_sin, slot_mapping);
+}
+
+std::tuple<at::Tensor> key_pool_meta(
+    const at::Tensor &hidden_states, const at::Tensor &wk,
+    const at::Tensor &gate_weight, const at::Tensor &ape,
+    at::Tensor &state_cache, const at::Tensor &cache_block_table,
+    const at::Tensor &start_pos,
+    const c10::optional<at::Tensor> &norm_weight,
+    const c10::optional<at::Tensor> &norm_bias,
+    const c10::optional<at::Tensor> &cos,
+    const c10::optional<at::Tensor> &sin,
+    const c10::optional<at::Tensor> &cu_seqlens,
+    const c10::optional<at::Tensor> &seqused, int64_t cmp_ratio,
+    double norm_eps, int64_t rotary_mode)
+{
+    (void)gate_weight;
+    (void)ape;
+    (void)state_cache;
+    (void)start_pos;
+    (void)norm_weight;
+    (void)norm_bias;
+    (void)cos;
+    (void)sin;
+    (void)cu_seqlens;
+    (void)seqused;
+    (void)norm_eps;
+    (void)rotary_mode;
+    return ConstructKeyPoolOutput(hidden_states, wk, cache_block_table,
+                                  cmp_ratio);
 }
 
 std::tuple<at::Tensor, at::Tensor> construct_quant_lightning_indexer_v2_output_tensor(const at::Tensor& query, const at::Tensor& key,
@@ -1737,6 +1767,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);
     ops.impl("compressor", &vllm_ascend::meta::compressor_meta);
     ops.impl("compressor_metadata", &vllm_ascend::meta::compressor_metadata_meta);
+    ops.impl("key_pool", &vllm_ascend::meta::key_pool_meta);
     ops.impl("npu_quant_lightning_indexer_v2", &vllm_ascend::meta::npu_quant_lightning_indexer_v2_meta);
     ops.impl("npu_quant_lightning_indexer_v2_metadata", &vllm_ascend::meta::npu_quant_lightning_indexer_v2_metadata_meta);
     ops.impl("npu_quant_sparse_lightning_indexer_metadata",
