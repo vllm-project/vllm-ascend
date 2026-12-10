@@ -188,7 +188,14 @@ def sparse_mla(
 ):
     """Attend to original latent KV, using the platform's NoPE operator."""
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
-    cu_seqlens_q = metadata.query_start_loc.clamp(max=query.shape[0])
+    cu_seqlens_q = metadata.query_start_loc
+    # DCP's FIA dummy requests can extend beyond the local query even at full buffer size.
+    if (
+        metadata.smla_metadata is None
+        or query.shape[0] != metadata.smla_topk_length.shape[0]
+        or getattr(metadata, "dcp_context", None) is not None
+    ):
+        cu_seqlens_q = cu_seqlens_q.clamp(max=query.shape[0])
     hif8 = hif8_scales is not None
     if hif8 and metadata.smla_metadata is None:
         raise RuntimeError("HIF8 sparse MLA requires a QuantSparseFlashMla metadata buffer.")
@@ -275,10 +282,11 @@ def sparse_mla(
             has_local_keys &= metadata.smla_valid_mask[: query.shape[0]].unsqueeze(-1)
         output = result[0].masked_fill(~has_local_keys, 0)
         if metadata.smla_metadata is not None:
-            # SparseFlashMla returns LSE directly; SFA returns max and sum.
+            # A keyless SMLA shard still owns its share of the sink's softmax denominator.
             lse = result[1].permute(1, 2, 0)
             sink_values = metadata.smla_sinks if sinks is None else sinks
             return output, torch.where(has_local_keys, lse, sink_values.view(1, -1, 1))
+        # SFA has no sink. A keyless shard contributes zero mass (log mass = -inf).
         lse = (result[1] + torch.log(result[2])).permute(1, 0, 2).reshape(query.shape[0], query.shape[1], 1)
         return output, lse.masked_fill(~has_local_keys, -torch.inf)
     return result[0]

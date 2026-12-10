@@ -42,6 +42,7 @@ def test_nope_attention_bounds_dummy_query_lengths_to_query_capacity(monkeypatch
     cache = torch.zeros(1, 128, 1, 128)
     indices = torch.full((6, 1, 2051), -1, dtype=torch.int32)
     metadata = SimpleNamespace(
+        dcp_context=SimpleNamespace(),
         block_size=128,
         block_table=torch.zeros(2, 1, dtype=torch.int32),
         query_start_loc=torch.tensor([0, 6, 12], dtype=torch.int32),

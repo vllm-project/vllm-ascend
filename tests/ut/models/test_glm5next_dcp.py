@@ -72,6 +72,14 @@ def _spec(block_size, pool):
 
 
 @pytest.mark.parametrize("dcp_size", [1, 8])
+def test_kpool_builder_rejects_zero_kernel_block_before_interleave(dcp_size):
+    with pytest.raises(ValueError, match=r"logical=128, kernel=0"):
+        AscendIndexerKPoolMetadataBuilder(
+            _spec(0, 4), ["model.layers.0.indexer.k_cache"], _config(128, dcp_size), torch.device("cpu")
+        )
+
+
+@pytest.mark.parametrize("dcp_size", [1, 8])
 def test_kpool_backend_initializes_with_dcp(monkeypatch, dcp_size):
     monkeypatch.setattr(
         kpool, "get_current_hardware_profile", lambda: SimpleNamespace(attention_backend_family=object())
@@ -307,10 +315,11 @@ def test_kpool_dcp_writer_keeps_owner_mask_and_global_positions(monkeypatch):
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
-def test_kpool_dcp_decode_passes_per_query_causal_pool_lengths(monkeypatch, world_size):
-    # Four MTP rows include a pool and a stripe boundary. The second
-    # request is short, and the last query row is graph padding.
-    positions = torch.tensor([6, 7, 8, 9, 3, 0])
+@pytest.mark.parametrize("first_position", [0, 6, 30])
+def test_kpool_dcp_decode_passes_per_query_causal_pool_lengths(monkeypatch, world_size, first_position):
+    # Four MTP rows straddle pool and stripe boundaries. The second request
+    # is short; the last row has a stale padding position.
+    positions = torch.tensor([*range(first_position, first_position + 4), 3, -7])
     metadata = SimpleNamespace(
         positions=positions,
         cum_query_lens=torch.tensor([4, 5]),
@@ -428,14 +437,16 @@ def test_nope_dcp_uses_single_cache_and_the_correct_attention_view(monkeypatch, 
 
 
 @pytest.mark.parametrize("a5", [False, True])
-@pytest.mark.parametrize("shards", [([0, 1], [2]), ([], [0, 1, 2])], ids=["split", "single-owner"])
+@pytest.mark.parametrize(
+    "shards", [([0, 1], [2]), ([], [0, 1, 2]), ([], [], [0, 1, 2], [])], ids=["split", "single-owner", "three-empty"]
+)
 def test_nope_dcp_lse_merge_matches_unsharded_attention(monkeypatch, a5, shards):
     # An empty local selection must contribute zero output, not NaNs. On A5
     # each shard contributes only 1/D of the original sink's denominator.
     scores = torch.tensor([0.3, -0.8, 1.2])
     values = torch.randn(3, 128)
     query = torch.zeros(2, 2, 128)
-    sinks = torch.full((2,), sfa.SMLA_DEFAULT_SINK_VALUE - math.log(2))
+    sinks = torch.full((2,), sfa.SMLA_DEFAULT_SINK_VALUE - math.log(len(shards)))
     metadata = SimpleNamespace(
         block_size=128,
         block_table=torch.zeros(1, 2, dtype=torch.int32),
