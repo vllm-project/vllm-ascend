@@ -237,7 +237,7 @@ def postprocess_mamba_fused_kernel(
             dim_row_count = tl.load(state_dim_row_count_ptr + state_idx)
             dim_row_stride = tl.load(state_dim_row_stride_ptr + state_idx)
             src_block_addr = state_base_addr + src_block_id * state_block_stride
-            bias_bytes = accept_token_bias.to(tl.int64) * state_inner_size * state_elem_size
+            bias_bytes = accept_token_bias.to(tl.int64) * state_elem_size
             _copy_ds_conv_state(
                 src_block_addr,
                 dst_addr,

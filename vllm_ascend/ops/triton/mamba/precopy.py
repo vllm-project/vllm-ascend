@@ -30,10 +30,11 @@ def _copy_ds_conv_state(
     is_fast_full = (bias_i32 == 0) & (per_row_i32 == row_stride_i32)
     is_fast_u16_4 = (
         (row_stride_i32 == 8)
+        & (bias_i32 >= 0)
         & ((bias_i32 & 1) == 0)
         & ((per_row_i32 & 1) == 0)
         & (per_row_i32 > 0)
-        & (per_row_i32 <= 8)
+        & (bias_i32 + per_row_i32 <= 8)
         & (((src_block_addr | dst_addr) & 1) == 0)
     )
 
@@ -68,6 +69,8 @@ def _copy_ds_conv_state(
         dst_u16 = dst_addr.to(tl.pointer_type(tl.uint16))
         lane = tl.arange(0, TILE_U16)
         keep_mask = (lane & 3) < keep_u16
+        # Blend unchanged tail lanes in registers so both load and store keep
+        # a contiguous prefix mask (in_dst) for 8 KiB MTE bursts on Ascend.
         for base in range(0, total_u16, TILE_U16):
             idx = base + lane
             in_dst = idx < total_u16
