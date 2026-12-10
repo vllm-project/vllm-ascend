@@ -5,7 +5,7 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
+from vllm_ascend.ops.triton.sample.temperature import apply_temperature
 
 # Common vocab sizes from mainstream models
 VOCAB_SIZES = [
