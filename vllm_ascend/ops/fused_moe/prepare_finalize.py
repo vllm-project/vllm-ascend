@@ -31,6 +31,7 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
@@ -267,18 +268,28 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         Equal slices (including empty owners) keep the output gather collective
         uniform inside each PCP group; EP peers may have different live counts.
         """
-        if self.tp_size != 1 or self.replace_allreduce or not _EXTRA_CTX.use_mega_moe:
-            raise ValueError("Replicated PCP MC2 requires CANN MegaMoE, TP=1 and no sequence parallelism")
+        if not _EXTRA_CTX.use_mega_moe:
+            raise ValueError("Replicated PCP MC2 requires CANN MegaMoE")
         group = get_pcp_group()
         self.num_tokens = hidden_states.shape[0]
-        self.pcp_source_rows = max(1, (self.num_tokens + group.world_size - 1) // group.world_size)
+        if self.replace_allreduce:
+            # MoE SP already supplies a disjoint TP slice. Exclude its tail padding.
+            self.pcp_tp_rows = self.num_tokens
+            tp_start = 0
+            live_tp_rows = min(self.pcp_tp_rows, max(0, _EXTRA_CTX.num_tokens - self.tp_rank * self.pcp_tp_rows))
+        else:
+            self.pcp_tp_rows = cdiv(self.num_tokens, self.tp_size)
+            tp_start = self.tp_rank * self.pcp_tp_rows
+            live_tp_rows = min(self.pcp_tp_rows, max(0, self.num_tokens - tp_start))
+        self.pcp_source_rows = max(1, cdiv(self.pcp_tp_rows, group.world_size))
         start = group.rank_in_group * self.pcp_source_rows
-        local_hidden = hidden_states[start : start + self.pcp_source_rows]
-        local_logits = router_logits[start : start + self.pcp_source_rows]
+        end = min(start + self.pcp_source_rows, live_tp_rows)
+        local_hidden = hidden_states[tp_start + start : tp_start + end]
+        local_logits = router_logits[tp_start + start : tp_start + end]
         live_rows = local_hidden.shape[0]
         # Retain the runner's EP-wide MC2 padding contract even when DP peers
         # have different logical lengths. Only source rows are gathered below.
-        local_rows = max(self.pcp_source_rows, _EXTRA_CTX.padded_num_tokens)
+        local_rows = max(self.pcp_source_rows, _EXTRA_CTX.padded_num_tokens // self.tp_size)
         hidden_states = nn.functional.pad(local_hidden, (0, 0, 0, local_rows - live_rows))
         router_logits = nn.functional.pad(local_logits, (0, 0, 0, local_rows - live_rows))
         mask = torch.arange(local_rows, device=hidden_states.device) < live_rows
@@ -416,9 +427,13 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
     ) -> torch.Tensor:
         if is_pcp_block_replicated():
             # MegaMoE already combines expert contributions for each source.
-            # Concatenate unique source slices; summing would duplicate results.
+            # Reassemble each TP slice across PCP, then undo only the TP split
+            # introduced by prepare. SP consumers still expect their TP slice.
             source_output = hidden_states[: self.pcp_source_rows].contiguous()
-            return get_pcp_group().all_gather(source_output, dim=0)[: self.num_tokens]
+            output = get_pcp_group().all_gather(source_output, dim=0)[: self.pcp_tp_rows]
+            if not self.replace_allreduce and self.tp_size > 1:
+                output = get_tp_group().all_gather(output, dim=0)[: self.num_tokens]
+            return output
         if self.replace_allreduce:
             # Return the original SP shard to the residual/shared-expert path.
             return hidden_states[: self.num_tokens]

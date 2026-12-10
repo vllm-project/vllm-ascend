@@ -138,7 +138,15 @@ class HeadParallelRowLinear(RowParallelLinear):
         """Whether the combined TP x PCP group can split this row extent."""
         return num_rows % self.head_parallel_group.world_size == 0
 
-    def forward(self, input_, scatter_idx=None, scatter_mask=None, input_is_scatter_ordered: bool = False):
+    def forward(
+        self,
+        input_,
+        scatter_idx=None,
+        scatter_mask=None,
+        input_is_scatter_ordered: bool = False,
+        *,
+        all_reduce_heads: bool = False,
+    ):
         if not self.input_is_parallel:
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
         if input_is_scatter_ordered and scatter_idx is not None:
@@ -170,6 +178,11 @@ class HeadParallelRowLinear(RowParallelLinear):
 
             output = pcp_index_mask(output, scatter_idx, scatter_mask)
             output = self.head_parallel_group.reduce_scatter(output, dim=0)
+            if not self.return_bias:
+                return output
+            return output, self.bias if self.skip_bias_add else None
+        if all_reduce_heads:
+            output = self.head_parallel_group.all_reduce(output)
             if not self.return_bias:
                 return output
             return output, self.bias if self.skip_bias_add else None

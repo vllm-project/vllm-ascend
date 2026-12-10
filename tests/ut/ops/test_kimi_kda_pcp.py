@@ -290,13 +290,14 @@ def test_pcp_scatter_extent_pads_to_combined_group_without_valid_rows():
         local_num_tokens=3,
         global_batch=SimpleNamespace(num_tokens=5),
         hidden_restore_idx=torch.tensor([0, 1, 3, 4, 5]),
-        local_token_indices=torch.tensor([0, 1, 3]),
+        local_token_indices=torch.tensor([0, 1]),
     )
 
     metadata = builder._attach_pcp(SimpleNamespace(), context)
 
     assert metadata.pcp_scatter_idx.numel() == 8
-    assert metadata.pcp_scatter_mask.tolist() == [True, True, False, True, True, True, False, False]
+    assert metadata.pcp_scatter_idx.tolist() == [0, 1, 0, 0, 2, 3, 4, 0]
+    assert metadata.pcp_scatter_mask.tolist() == [True, True, False, False, True, True, True, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
