@@ -1342,14 +1342,13 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self._set_aux_hidden_state_layers(layers)
 
-    def get_expert_mapping(self, *, num_redundant_experts: int = 0) -> list[tuple[str, str, int, str]]:
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="w1",
             ckpt_down_proj_name="w2",
             ckpt_up_proj_name="w3",
             num_experts=self.config.num_local_experts,
-            num_redundant_experts=num_redundant_experts,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1368,10 +1367,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         # Params for weights, fp8 weight scales, fp8 activation scales
         # (param_name, weight_name, expert_id, shard_id)
-        local_moe = next((module for module in self.modules() if isinstance(module, MiniMaxM3MoE)), None)
-        expert_params_mapping = self.get_expert_mapping(
-            num_redundant_experts=local_moe.n_redundant_experts if local_moe is not None else 0
-        )
+        expert_params_mapping = self.get_expert_mapping()
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()

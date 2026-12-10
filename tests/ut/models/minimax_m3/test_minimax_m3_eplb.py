@@ -155,36 +155,6 @@ class TestMiniMaxM3EPLB(unittest.TestCase):
         self.assertTrue(kwargs["enable_eplb"])
         self.assertEqual(kwargs["num_redundant_experts"], 2)
 
-    def test_checkpoint_populates_local_replica_after_remote_expert(self) -> None:
-        # EP=2, one logical expert and one replica. This rank owns physical ID 1.
-        model = minimax_module.MiniMaxM3Model.__new__(minimax_module.MiniMaxM3Model)
-        nn.Module.__init__(model)
-        model.config = SimpleNamespace(num_local_experts=1)
-        moe = minimax_module.MiniMaxM3MoE.__new__(minimax_module.MiniMaxM3MoE)
-        nn.Module.__init__(moe)
-        moe.n_redundant_experts = 1
-        moe.experts = nn.Module()
-        routed = moe.experts.routed_experts = nn.Module()
-        routed.w13_weight = nn.Parameter(torch.full((2,), -1.0), requires_grad=False)
-        model.layers = nn.ModuleList([_FakeDecoderLayer(), _FakeDecoderLayer(moe)])
-
-        def write_shard(param, value, name, *, expert_id, shard_id, return_success):
-            self.assertTrue(return_success)
-            if expert_id == 0:
-                return False
-            self.assertEqual(expert_id, 1)
-            param.data[{"w1": 0, "w3": 1}[shard_id]].copy_(value)
-            return True
-
-        routed.w13_weight.weight_loader = write_shard
-        self.assertEqual({entry[2] for entry in model.get_expert_mapping()}, {0})
-        prefix = "model.layers.1.block_sparse_moe.experts.0"
-        loaded = model.load_weights(
-            [(f"{prefix}.w1.weight", torch.tensor(3.0)), (f"{prefix}.w3.weight", torch.tensor(7.0))]
-        )
-        self.assertEqual(loaded, {"layers.1.block_sparse_moe.experts.routed_experts.w13_weight"})
-        torch.testing.assert_close(routed.w13_weight, torch.tensor([3.0, 7.0]))
-
     def test_moe_forward_selects_router_input(self) -> None:
         hidden_states = torch.arange(6, dtype=torch.float32).reshape(2, 3)
 
