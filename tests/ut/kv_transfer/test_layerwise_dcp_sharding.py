@@ -20,6 +20,7 @@ GVA_ALIGN = 2 * 1024 * 1024
 
 def _bare_worker(**attrs) -> LayerwiseKVPoolWorker:
     """Construct a LayerwiseKVPoolWorker without running __init__."""
+    attrs.setdefault("pcp_size", 1)
     worker = object.__new__(LayerwiseKVPoolWorker)
     for key, value in attrs.items():
         setattr(worker, key, value)
