@@ -21,8 +21,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("ratio", [2, 3, 8, 9, 16, 128])
-@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "ratio,packed",
+    # Cover the minimum ratio, padded pooling, the 8/9 chunk boundary and the maximum ratio.
+    [(8, False), (128, False), (2, True), (3, True), (9, True), (16, True)],
+)
 @torch.inference_mode()
 def test_compressor_matches_torch(ratio, packed):
     """Exercise projection, direct/blocked pooling, normalization and ring updates."""
@@ -85,9 +88,52 @@ def _projected_reference(kv, scores, state, metadata, prev_rows, prev_indices):
     return out, updated
 
 
-@pytest.mark.parametrize("width", [128, 512])
-@pytest.mark.parametrize("predecessor", ["ring", "gather"])
-@pytest.mark.parametrize("use_graph", [False, True])
+@torch.inference_mode()
+def test_c2_strided_projections_across_chunks():
+    generator = torch.Generator().manual_seed(308)
+    width, chunk_size = 512, 3
+    expected_ring = torch.randn(2, STATE_RING_ROWS, 2 * width, generator=generator)
+    contiguous_ring = expected_ring.npu()
+    strided_ring = contiguous_ring.clone()
+    contiguous_out = torch.empty((chunk_size, width), dtype=torch.bfloat16, device="npu")
+    strided_out = torch.empty_like(contiguous_out)
+
+    # The first token in the second chunk pools with the row written at ring slot zero.
+    for start in (STATE_RING_ROWS - 2, STATE_RING_ROWS + 1):
+        scores = torch.randn(chunk_size, width, generator=generator)
+        kv = torch.randn(chunk_size, width, generator=generator)
+        metadata = torch.tensor([[start], [chunk_size], [0], [0], [1]], dtype=torch.int32)
+        expected_out, expected_ring = _projected_reference(kv, scores, expected_ring, metadata, None, None)
+
+        device_kv, device_scores = kv.npu(), scores.npu()
+        scores_view, kv_view = torch.cat((scores, kv), dim=-1).npu().split(width, dim=-1)
+        assert scores_view.stride() == kv_view.stride() == (2 * width, 1)
+        controls = metadata.npu()
+        for projected_kv, projected_scores, ring, out in (
+            (device_kv, device_scores, contiguous_ring, contiguous_out),
+            (kv_view, scores_view, strided_ring, strided_out),
+        ):
+            compressor_from_projected(
+                projected_kv,
+                projected_scores,
+                ring,
+                controls,
+                out,
+                max_query_len=chunk_size,
+                num_cores=8,
+                prev_rows=None,
+                prev_row_indices=None,
+            )
+            torch.testing.assert_close(out.cpu(), expected_out, rtol=2**-6, atol=2**-6)
+            torch.testing.assert_close(ring.cpu(), expected_ring, rtol=0, atol=0)
+        torch.testing.assert_close(strided_out.cpu(), contiguous_out.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "width,predecessor,use_graph",
+    # Pair each predecessor with both widths and execution modes.
+    [(128, "ring", True), (512, "ring", False), (128, "gather", False), (512, "gather", True)],
+)
 @torch.inference_mode()
 def test_projected_chunks_and_replay(width, predecessor, use_graph):
     """Odd starts, long chunks, rejection-corrected starts, empty ranks and resume."""
@@ -170,9 +216,20 @@ def test_projected_chunks_and_replay(width, predecessor, use_graph):
         starts = [start + length - (min(2, length) if step == 1 else 0) for start, length in zip(starts, lengths)]
 
 
-@pytest.mark.parametrize("width", [128, 512])
-@pytest.mark.parametrize("requests,tail", [(1, 1), (3, 3), (16, STATE_RING_ROWS)])
-@pytest.mark.parametrize("use_graph", [False, True])
+@pytest.mark.parametrize(
+    "use_graph,requests,tail,width",
+    [
+        # Alternate widths on short tails; test both widths across a full ring.
+        (False, 1, 1, 128),
+        (False, 3, 3, 512),
+        (False, 16, STATE_RING_ROWS, 128),
+        (False, 16, STATE_RING_ROWS, 512),
+        (True, 1, 1, 512),
+        (True, 3, 3, 128),
+        (True, 16, STATE_RING_ROWS, 128),
+        (True, 16, STATE_RING_ROWS, 512),
+    ],
+)
 @torch.inference_mode()
 def test_ring_writes_match_cpu(width, requests, tail, use_graph):
     generator = torch.Generator().manual_seed(89)

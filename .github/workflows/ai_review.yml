@@ -1,0 +1,104 @@
+name: AI Review
+on:
+  pull_request_target:
+    types: [labeled, unlabeled, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    if: >-
+      (
+        github.event_name == 'pull_request_target' &&
+        (
+          (github.event.action == 'synchronize' &&
+            contains(github.event.pull_request.labels.*.name, 'ai-review')) ||
+          ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+            github.event.label.name == 'ai-review')
+        )
+      ) ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        startsWith(github.event.comment.body, '/ai-review')
+      )
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: ${{ vars.AI_REVIEW_IMAGE || 'quay.io/ascend-ci/vllm-ascend:ai-review' }}
+    outputs:
+      request: ${{ steps.authorize.outputs.request }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/ai_review.py
+            .github/agent-review/allowlist.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Authorize the event before it can affect a running review
+        id: authorize
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 .github/workflows/scripts/ai_review.py authorize
+
+  review:
+    needs: authorize
+    if: needs.authorize.outputs.request != ''
+    runs-on: linux-amd64-cpu-2-hk
+    container:
+      image: ${{ vars.AI_REVIEW_IMAGE || 'quay.io/ascend-ci/vllm-ascend:ai-review' }}
+    # Lightweight actions (push, unlabel, quota reset, waive, clean) finish in authorize.
+    # AI review runs execute one at a time per PR.
+    # Keep one pending job; a later queued job replaces it without canceling the running job.
+    concurrency:
+      group: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Review the PR and publish findings
+        shell: bash
+        timeout-minutes: 60
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          AI_REVIEW_REQUEST: ${{ needs.authorize.outputs.request }}
+          AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}
+          AI_REVIEW_API: ${{ secrets.AI_REVIEW_API }}
+          AI_REVIEW_MODEL: deepseek-v4.1-flash
+          AI_REVIEW_MAX_REVIEWERS: ${{ vars.AI_REVIEW_MAX_REVIEWERS || '5' }}
+          DOC_QUALITY_USERNAME: ${{ vars.DOC_QUALITY_USERNAME }}
+          DOC_QUALITY_TOKEN: ${{ secrets.DOC_QUALITY_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          output="$RUNNER_TEMP/ai-review/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$output"
+          python3 -u .github/workflows/scripts/ai_review.py review 2>&1 | tee "$output/review.log"
+
+      - name: Mask the gateway key in the review artifact
+        id: redact
+        if: always()
+        env:
+          AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}
+        run: python3 .github/workflows/scripts/ai_review.py redact-artifact "$RUNNER_TEMP/ai-review/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+      - name: Upload all review outputs and DSH sessions
+        if: always() && steps.redact.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ai-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ai-review/${{ github.run_id }}-${{ github.run_attempt }}/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7

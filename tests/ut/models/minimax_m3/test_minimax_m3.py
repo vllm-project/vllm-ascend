@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 from transformers import PretrainedConfig
-from vllm.config import CompilationMode
+from vllm.config import CompilationConfig, CompilationMode
 
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.models.minimax_m3 import (
     MiniMaxM3Attention,
     MiniMaxM3MoE,
@@ -20,11 +20,42 @@ from vllm_ascend.models.minimax_m3 import (
     _sparse_attention_layer_ids,
 )
 from vllm_ascend.models.minimax_m3.minimax_m3 import (
+    _MMRS_MAX_TOKENS,
+    _MMRS_MIN_TOKENS,
     MiniMaxM3DecoderLayer,
     MiniMaxM3MLP,
     MiniMaxM3Model,
+    MiniMaxM3SparseAttention,
     MiniMaxM3SwiGLUOAI,
 )
+
+
+def test_c8_key_scales_follow_physical_page_stride():
+    raw = torch.zeros(3, 20)
+    cache = raw.as_strided((3, 2, 4, 1), (20, 4, 1, 1), storage_offset=8)
+    slots = torch.tensor([0, -1, 5, 11])
+    scales = torch.arange(1, 9, dtype=torch.float32)
+    key = torch.zeros(4, 2, 2)
+    layer = SimpleNamespace(head_dim=2, num_kv_heads=2, int8_v_scale=torch.ones(2, 2))
+
+    def scatter(destination, indices, updates):
+        rows = indices.flatten()
+        valid = rows >= 0
+        destination[rows[valid]] = updates[valid]
+
+    with (
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.torch_npu.npu_dynamic_quant",
+            return_value=(key.to(torch.int8), scales),
+            create=True,
+        ),
+        patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", side_effect=scatter, create=True),
+    ):
+        MiniMaxM3SparseAttention._quantize_kv_int8(layer, key, key, cache, slots)
+
+    expected = torch.zeros_like(raw)
+    expected[[0, 0, 1, 1, 2, 2], [8, 12, 9, 13, 11, 15]] = scales[[0, 1, 4, 5, 6, 7]]
+    torch.testing.assert_close(raw, expected)
 
 
 class _FakeQKVProj(nn.Module):
@@ -128,10 +159,43 @@ def _make_decoder_layer(*, use_sequence_parallel: bool, is_moe: bool = True) -> 
 
 
 class TestMiniMaxM3Modeling(unittest.TestCase):
+    def test_dspark_last_stage_loads_target_embedding(self):
+        pp = SimpleNamespace(world_size=4, is_first_rank=False, is_last_rank=True)
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=PretrainedConfig(
+                    vocab_size=4, hidden_size=2, num_hidden_layers=4, rms_norm_eps=1e-6, num_local_experts=0
+                )
+            ),
+            cache_config=None,
+            compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+            quant_config=None,
+            speculative_config=SimpleNamespace(
+                method="dspark",
+                uses_target_hidden_states=True,
+                draft_model_config=SimpleNamespace(may_use_target_embed=True),
+            ),
+        )
+        module = "vllm_ascend.models.minimax_m3.minimax_m3"
+        with (
+            patch(f"{module}.get_pp_group", return_value=pp),
+            patch("vllm.distributed.parallel_state.get_pp_group", return_value=pp),
+            patch(f"{module}.make_layers", return_value=(3, 4, nn.ModuleList())),
+            patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
+            patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
+            patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
+        ):
+            model = MiniMaxM3Model(vllm_config=config)
+            weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+            assert model.load_weights([("embed_tokens.weight", weight)]) == {"embed_tokens.weight"}
+            torch.testing.assert_close(model.embed_tokens.weight, weight)
+
+    def test_mmrs_token_limits(self):
+        self.assertEqual(_MMRS_MIN_TOKENS, 256)
+        self.assertEqual(_MMRS_MAX_TOKENS, 16384)
+
     def test_pp_auxiliary_states_match_unsplit_target(self):
         from vllm.v1.worker.gpu.pp_utils import PPHandler
-
-        from vllm_ascend.utils import vllm_version_is
 
         class TargetLayer(nn.Module):
             use_sequence_parallel = False
@@ -168,10 +232,12 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                     )
                     if not group.is_last_rank:
                         incoming = PPHandler.relay_aux_hidden_states(handler, incoming, output)
-                    elif vllm_version_is("0.33.0"):
-                        return output
-                    else:
+                    elif hasattr(PPHandler, "add_upstream_aux_hidden_states"):
+                        # vLLM main merges the earlier stages' slots in the runner.
                         return PPHandler.add_upstream_aux_hidden_states(handler, incoming, output)
+                    else:
+                        # v0.34.0 already collects them through the model's forward.
+                        return output
 
         expected = run((0, 6))
         for cuts in ((0, 2, 4, 6), (0, 0, 3, 6), (0, 3, 6, 6)):
@@ -218,16 +284,13 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                         torch.testing.assert_close(state, torch.full((2, 4), 12.0 + 11 * index))
 
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_shard")
-    @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_reduce_scatter")
     def test_decoder_enters_sequence_parallel(
         self,
-        reduce_scatter: Mock,
         shard: Mock,
     ) -> None:
         layer = _make_decoder_layer(use_sequence_parallel=True)
         hidden_states = torch.arange(6, dtype=torch.float32).reshape(3, 2)
         residual = hidden_states + 10
-        reduce_scatter.side_effect = lambda value: torch.nn.functional.pad(value, (0, 0, 0, 1))[:2]
         shard.side_effect = lambda value: torch.nn.functional.pad(value, (0, 0, 0, 1))[:2]
 
         output, output_residual = layer(
@@ -236,25 +299,23 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             residual=residual,
         )
 
-        reduce_scatter.assert_called_once()
+        # The O-projection custom op owns the hidden-states ReduceScatter on
+        # every path, so the decoder only shards the residual.
         shard.assert_called_once()
         torch.testing.assert_close(shard.call_args.args[0], residual)
         self.assertEqual(layer.self_attn.input_shapes, [torch.Size([3, 2])])
-        self.assertEqual(output.shape, torch.Size([2, 2]))
+        self.assertEqual(output.shape, torch.Size([3, 2]))
         self.assertEqual(output_residual.shape, torch.Size([2, 2]))
 
-    @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_reduce_scatter")
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_all_gather")
     def test_consecutive_moe_keeps_residual_sharded(
         self,
         all_gather: Mock,
-        reduce_scatter: Mock,
     ) -> None:
         layer = _make_decoder_layer(use_sequence_parallel=True)
         hidden_states = torch.arange(4, dtype=torch.float32).reshape(2, 2)
         residual = hidden_states + 10
         all_gather.side_effect = lambda value: torch.cat((value, value + 100), dim=0)
-        reduce_scatter.side_effect = lambda value: value[:2]
 
         output, output_residual = layer(
             positions=torch.arange(3),
@@ -264,25 +325,21 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         )
 
         # Only the normalized attention input is gathered. The residual stays
-        # sharded and the attention partial output is reduce-scattered.
+        # sharded and the O-projection owns the hidden ReduceScatter.
         all_gather.assert_called_once()
-        reduce_scatter.assert_called_once()
         self.assertEqual(layer.self_attn.input_shapes, [torch.Size([3, 2])])
         torch.testing.assert_close(output_residual, residual)
-        self.assertEqual(output.shape, torch.Size([2, 2]))
+        self.assertEqual(output.shape, torch.Size([3, 2]))
 
-    @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_reduce_scatter")
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_all_gather")
     def test_dense_decoder_keeps_sequence_parallel_region(
         self,
         all_gather: Mock,
-        reduce_scatter: Mock,
     ) -> None:
         layer = _make_decoder_layer(use_sequence_parallel=True, is_moe=False)
         hidden_states = torch.arange(4, dtype=torch.float32).reshape(2, 2)
         residual = hidden_states + 10
         all_gather.side_effect = lambda value: torch.cat((value, value + 100), dim=0)
-        reduce_scatter.side_effect = lambda value: value[:2]
 
         output, output_residual = layer(
             positions=torch.arange(3),
@@ -292,9 +349,8 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         )
 
         all_gather.assert_called_once()
-        reduce_scatter.assert_called_once()
         self.assertEqual(layer.self_attn.input_shapes, [torch.Size([3, 2])])
-        self.assertEqual(output.shape, torch.Size([2, 2]))
+        self.assertEqual(output.shape, torch.Size([3, 2]))
         self.assertEqual(output_residual.shape, torch.Size([2, 2]))
 
     @patch("vllm_ascend.models.minimax_m3.minimax_m3.sp_reduce_scatter")
@@ -360,36 +416,108 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         self.assertEqual(output["hidden_states"].shape, torch.Size([3, 2]))
         self.assertEqual(output["residual"].shape, torch.Size([3, 2]))
 
-    def test_mxfp8_swiglu_uses_small_ops_then_dynamic_quant(self) -> None:
+    def test_swiglu_without_fusion_uses_clipped_swiglu(self) -> None:
+        activation = MiniMaxM3SwiGLUOAI(
+            alpha=1.702,
+            beta=1.0,
+            limit=7.0,
+        )
+        gate_up = torch.tensor(
+            [[-2.0, 8.0, -9.0, 3.0]],
+            dtype=torch.bfloat16,
+        )
+        activated = torch.randn(1, 2, dtype=torch.bfloat16)
+
+        with patch.object(torch.ops.npu, "npu_clipped_swiglu", return_value=activated, create=True) as clipped_swiglu:
+            output = activation(gate_up)
+
+        clipped_swiglu.assert_called_once_with(gate_up, dim=-1, alpha=1.702, limit=7.0, bias=1.0, interleaved=False)
+        self.assertIs(output, activated)
+
+    def test_mxfp8_swiglu_uses_fused_op_and_normalizes_scale(self) -> None:
         activation = MiniMaxM3SwiGLUOAI(
             alpha=1.702,
             beta=1.0,
             limit=7.0,
             use_mx_quant=True,
         )
-        gate_up = torch.tensor(
-            [[-2.0, 8.0, -9.0, 3.0]],
-            dtype=torch.bfloat16,
-        )
-        quantized = torch.randn(1, 2)
-        output_scale = torch.randn(1, 1)
+        gate_up = torch.randn(4, 256, dtype=torch.bfloat16)
+        quantized = torch.zeros(4, 128, dtype=torch.float8_e4m3fn)
+        raw_scale_2d = torch.arange(16, dtype=torch.uint8).reshape(4, 4)
+        module = MiniMaxM3SwiGLUOAI.__module__
 
-        with patch.object(
-            DeviceOperator,
-            "npu_dynamic_quant",
-            return_value=(quantized, output_scale),
-        ) as dynamic_quant:
+        with (
+            patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=0),
+            patch(
+                f"{module}.torch_npu.npu_swiglu_mx_quant",
+                return_value=(quantized, raw_scale_2d),
+                create=True,
+            ) as fused_op,
+            patch.object(
+                torch.ops.npu,
+                "npu_clipped_swiglu",
+                side_effect=AssertionError("unexpected fallback to clipped_swiglu"),
+                create=True,
+            ),
+        ):
             output, actual_scale = activation(gate_up)
 
-        gate = gate_up[..., :2].clamp(max=7.0)
-        up = gate_up[..., 2:].clamp(min=-7.0, max=7.0)
-        expected_activation = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
-        actual_activation = dynamic_quant.call_args.args[0]
-        torch.testing.assert_close(actual_activation, expected_activation)
-        self.assertEqual(dynamic_quant.call_args.kwargs["act_quant_type"], torch.float8_e4m3fn)
-        self.assertTrue(dynamic_quant.call_args.kwargs["use_mxfp_quant"])
+        fused_op.assert_called_once_with(
+            gate_up,
+            activate_left=True,
+            swiglu_mode=2,
+            clamp_limit=7.0,
+            glu_alpha=1.702,
+            glu_bias=1.0,
+            dst_type=torch.float8_e4m3fn,
+            scale_alg=0,
+        )
         self.assertIs(output, quantized)
-        self.assertIs(actual_scale, output_scale)
+        self.assertEqual(actual_scale.shape, torch.Size([4, 2, 2]))
+        torch.testing.assert_close(actual_scale, raw_scale_2d.reshape(4, 2, 2))
+
+        raw_scale_3d = torch.arange(16, dtype=torch.uint8).reshape(4, 2, 2)
+        gate_up_fp16 = gate_up.to(torch.float16)
+        with (
+            patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=1),
+            patch(
+                f"{module}.torch_npu.npu_swiglu_mx_quant",
+                return_value=(quantized, raw_scale_3d),
+                create=True,
+            ) as fused_op,
+        ):
+            _, actual_scale_3d = activation(gate_up_fp16)
+        self.assertIs(fused_op.call_args.args[0], gate_up_fp16)
+        self.assertEqual(fused_op.call_args.kwargs["scale_alg"], 1)
+        self.assertIs(actual_scale_3d, raw_scale_3d)
+
+    def test_mlp_uses_hardware_profile_to_enable_mxfp8_swiglu(self) -> None:
+        module = MiniMaxM3MLP.__module__
+        scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
+        gate_up_proj = Mock(quant_method=SimpleNamespace(quant_method=scheme_cls()))
+        down_proj = Mock(quant_method=SimpleNamespace(quant_method=scheme_cls()))
+
+        config = PretrainedConfig(
+            hidden_size=512,
+            intermediate_size=1536,
+            hidden_act="swigluoai",
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+        )
+
+        for supports_mxfp8 in (True, False):
+            profile = Mock()
+            profile.supports_weight_format.return_value = supports_mxfp8
+            with (
+                self.subTest(supports_mxfp8=supports_mxfp8),
+                patch(f"{module}.get_current_hardware_profile", return_value=profile),
+                patch(f"{module}.MergedColumnParallelLinear", return_value=gate_up_proj),
+                patch(f"{module}.RowParallelLinear", return_value=down_proj),
+            ):
+                activation = MiniMaxM3MLP(config=config).act_fn
+                profile.supports_weight_format.assert_called_once_with(WeightFormat.MXFP8)
+                self.assertEqual(activation.use_mx_quant, supports_mxfp8)
 
     def test_moe_passes_swigluoai_config_during_construction(self) -> None:
         config = PretrainedConfig(

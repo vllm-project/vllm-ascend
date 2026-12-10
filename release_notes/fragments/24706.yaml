@@ -1,0 +1,12 @@
+pr: 24706
+entries:
+  - category: bugfix
+    text: >-
+      Fixed the `detector.token_repeat.consecutive_hits` option counting
+      over-threshold tokens instead of over-threshold steps: under speculative
+      decoding a single step could satisfy `consecutive_hits > 1` by itself and
+      fire premature repetition alerts. A step now counts once regardless of
+      chunk length, and a step is over threshold when any of its tokens (or its
+      end state) pushes the sliding-window repeat_sum over the threshold —
+      deployments relying on `consecutive_hits > 1` as an anti-jitter margin
+      should re-tune after upgrade.

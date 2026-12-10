@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
 from tests.ut.distributed.ascend_store import test_mooncake_hybrid as hybrid_tests
@@ -42,7 +43,6 @@ class TestMooncakePCP(unittest.TestCase):
                 is_last_chunk=True,
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
-            worker._drain_deferred_last_save()
             if worker.pcp_rank != 0:
                 self.assertEqual(set(store.objects), before)
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [index == 3])
@@ -103,7 +103,9 @@ class TestMooncakePCP(unittest.TestCase):
                     ),
                 ):
                     scheduler = create_kv_pool_scheduler(
-                        first.vllm_config, use_layerwise=True, kv_cache_config=first.kv_cache_config
+                        first.vllm_config,
+                        use_layerwise=True,
+                        kv_cache_config=make_resolved_cache_config(first.vllm_config, first.kv_cache_config),
                     )
                 scheduler.store_scheduler = store
                 self.assertEqual(first.grouped_block_size, first.original_block_size)

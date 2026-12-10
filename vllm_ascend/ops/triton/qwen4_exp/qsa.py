@@ -7,10 +7,24 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_PAGE_SIZE,
+    MXFP8_GROUP_SIZE,
+    MXFP8_HEAD_DIM,
+    resolve_qsa_kv_layout,
+)
+
 _FUSED_INDEX_HEAD_DIM = 128
 _FUSED_ROPE_DIM = 64
-_FUSED_COMPRESS_RATIO = 4
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
+_E4M3_MAX = 448.0
+_MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MXFP8_GROUP_SIZE
+
+# Each index head contributes one independent row. Small tiles limit padding
+# on short decode batches, while larger tiles reduce program count on prefill.
+_INDEXER_SMALL_TILE_ROWS = 8
+_INDEXER_LARGE_TILE_ROWS = 32
+_INDEXER_LARGE_TILE_THRESHOLD = 1024
 
 
 @triton.jit
@@ -22,6 +36,7 @@ def _pack_qsa_group_indices_kernel(
     output_ptr,
     stride_blocks_row,
     stride_blocks_column,
+    stride_sequence_lengths,
     stride_output_row,
     stride_output_column,
     rows,
@@ -36,7 +51,7 @@ def _pack_qsa_group_indices_kernel(
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     sequence_length = tl.load(
-        sequence_lengths_ptr + safe_request,
+        sequence_lengths_ptr + safe_request * stride_sequence_lengths,
         mask=(request >= 0) & (request < num_requests),
         other=0,
     )
@@ -70,19 +85,22 @@ def _pack_qsa_group_indices_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_rows", "num_blocks"))
 def _store_qsa_rows_kernel(
     cache_ptr,
     slots_ptr,
     rows_ptr,
     stride_cache_block,
+    stride_cache_head,
     stride_cache_token,
     stride_cache_dim,
     stride_rows_row,
+    stride_rows_head,
     stride_rows_dim,
     num_rows,
     num_blocks,
     PAGE_SIZE: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ) -> None:
@@ -91,6 +109,7 @@ def _store_qsa_rows_kernel(
     slot = tl.load(slots_ptr + row)
     cache_capacity = num_blocks * PAGE_SIZE
     valid = (row < num_rows) & (slot >= 0) & (slot < cache_capacity)
+    mask = valid & (dims < WIDTH)
     # Triton-Ascend can validate addresses before applying the store mask.
     # Keep every lane in bounds even when graph padding supplies an invalid
     # positive slot. Cast before multiplying by a potentially large stride so
@@ -98,16 +117,11 @@ def _store_qsa_rows_kernel(
     safe_slot = tl.minimum(tl.maximum(slot, 0), cache_capacity - 1).to(tl.int64)
     block = safe_slot // PAGE_SIZE
     token = safe_slot % PAGE_SIZE
-    values = tl.load(
-        rows_ptr + row * stride_rows_row + dims * stride_rows_dim,
-        mask=valid & (dims < WIDTH),
-        other=0,
-    )
-    tl.store(
-        cache_ptr + block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim,
-        values,
-        mask=valid & (dims < WIDTH),
-    )
+    base_cache = block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim
+    base_row = row * stride_rows_row + dims * stride_rows_dim
+    for h in tl.static_range(NUM_HEADS):
+        values = tl.load(rows_ptr + base_row + h * stride_rows_head, mask=mask, other=0)
+        tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
 
 
 @triton.jit
@@ -286,7 +300,8 @@ def _compress_qsa_groups_kernel(
         values = tl.where(dims < ROTARY_DIM, rotated, normalized)
         # Match the old store mask, including zero results for invalid owners.
         valid_slot = (compressed_slot >= 0) & (compressed_slot < COMPRESSED_NUM_SLOTS)
-        slot = tl.maximum(compressed_slot, 0).to(tl.int64)
+        # Keep masked addresses in bounds, as in _store_qsa_rows_kernel.
+        slot = tl.minimum(tl.maximum(compressed_slot, 0), COMPRESSED_NUM_SLOTS - 1).to(tl.int64)
         destination = (
             compressed_cache_ptr
             + slot // COMPRESSED_PAGE_SIZE * COMPRESSED_STRIDE_BLOCK
@@ -314,11 +329,14 @@ def pack_qsa_group_indices_npu(
     """Pack LI-v2 groups and the open-group tail into one fixed buffer.
 
     This index-only operation is independent of attention head/rotary width.
+    Sequence lengths may be a strided one-dimensional view.
     The compact output width is token_topk // compress_ratio + compress_ratio - 1;
     the caller supplies group IDs selected by the indexer, not Q/K vectors.
     """
     if block_indices.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA NPU compact packing requires Triton")
+    if sequence_lengths.ndim != 1:
+        raise ValueError("QSA group packing requires one-dimensional sequence lengths")
     if token_topk % compress_ratio:
         raise ValueError("QSA token top-k must be divisible by compression ratio")
     block_topk = token_topk // compress_ratio
@@ -345,6 +363,7 @@ def pack_qsa_group_indices_npu(
         out,
         block_indices.stride(0),
         block_indices.stride(1),
+        sequence_lengths.stride(0),
         out.stride(0),
         out.stride(1),
         block_indices.shape[0],
@@ -361,20 +380,28 @@ def qsa_store_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     rows: torch.Tensor,
+    *,
+    is_hnd: bool = False,
 ) -> None:
-    """Store fixed-width rows in a strided QSA cache."""
+    """Store fixed-width rows in a strided QSA cache (NHD or HND)."""
     if cache.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA NPU cache stores require Triton")
-    if cache.ndim != 4 or cache.shape[2] != 1:
-        raise ValueError("QSA cache must be [pages, page_size, 1, width]")
+    if cache.ndim != 4:
+        raise ValueError("QSA cache must be 4-D [pages, page_size, heads, width] or [pages, heads, page_size, width]")
     if not all(cache.shape):
         raise ValueError("QSA cache dimensions must be nonzero")
-    if rows.ndim == 3:
-        if rows.shape[1] != 1:
-            raise ValueError("QSA cache rows must have one head")
-        rows = rows[:, 0]
-    if rows.ndim != 2 or rows.shape[1] != cache.shape[3]:
-        raise ValueError("QSA cache rows have an incompatible width")
+    if is_hnd:
+        num_blocks, num_heads, page_size, width = cache.shape
+        stride_cache_head = cache.stride(1)
+        stride_cache_token = cache.stride(2)
+    else:
+        num_blocks, page_size, num_heads, width = cache.shape
+        stride_cache_token = cache.stride(1)
+        stride_cache_head = cache.stride(2)
+    if rows.ndim == 2:
+        rows = rows.unsqueeze(1)
+    if rows.ndim != 3 or rows.shape[1:] != (num_heads, width):
+        raise ValueError("QSA cache rows have an incompatible shape")
 
     slot_mapping = slot_mapping.reshape(-1)
     num_updates = min(slot_mapping.shape[0], rows.shape[0])
@@ -387,16 +414,48 @@ def qsa_store_cache_rows(
         slot_mapping,
         rows,
         cache.stride(0),
-        cache.stride(1),
+        stride_cache_head,
+        stride_cache_token,
         cache.stride(3),
         rows.stride(0),
         rows.stride(1),
+        rows.stride(2),
         num_updates,
-        cache.shape[0],
-        PAGE_SIZE=cache.shape[1],
-        WIDTH=cache.shape[3],
-        BLOCK_D=triton.next_power_of_2(cache.shape[3]),
+        num_blocks,
+        PAGE_SIZE=page_size,
+        NUM_HEADS=num_heads,
+        WIDTH=width,
+        BLOCK_D=triton.next_power_of_2(width),
         num_warps=4,
+    )
+
+
+def can_fuse_qsa_compress_norm_store(
+    raw_keys: torch.Tensor,
+    norm_weight: torch.Tensor,
+    compressed_cache: torch.Tensor,
+) -> bool:
+    """Check the tensor contract shared by fusion dispatch and the wrapper.
+
+    The caller selects compatible RoPE semantics; the wrapper checks its rotary
+    table and compression metadata. Any positive ratio fitting the state ring
+    uses the same parameterized pooling loop in both kernel modes.
+    """
+    if raw_keys.dtype != torch.bfloat16:
+        return False
+    # TODO(A2/A3): Validate the INT8 indexer layout here when adding fused INT8 stores.
+    return (
+        raw_keys.ndim == 3
+        and raw_keys.shape[1:] == (1, _FUSED_INDEX_HEAD_DIM)
+        and norm_weight.shape == (_FUSED_INDEX_HEAD_DIM,)
+        and norm_weight.is_contiguous()
+        and norm_weight.dtype == raw_keys.dtype
+        and norm_weight.device == raw_keys.device
+        and compressed_cache.ndim == 4
+        and compressed_cache.shape[2:] == (1, _FUSED_INDEX_HEAD_DIM)
+        and all(compressed_cache.shape)
+        and compressed_cache.dtype == raw_keys.dtype
+        and compressed_cache.device == raw_keys.device
     )
 
 
@@ -419,9 +478,10 @@ def qsa_compress_groups_with_ratio(
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Pool groups, optionally normalizing and storing directly into the cache.
 
-    The fused ABI is BF16, head_dim=128, ratio=4, rotary_dim=64 and
+    The fused ABI is BF16, head_dim=128, rotary_dim=64 and
     interleaved MRoPE sections [11, 11, 10]. Raw rings remain read-only in
     this launch: their updates must follow completion of all group readers.
+    Both modes support positive compression ratios up to the state-ring size.
     """
     if raw_keys.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA NPU compression requires Triton")
@@ -462,14 +522,11 @@ def qsa_compress_groups_with_ratio(
     if compressed_cache is not None:
         if norm_weight is None or rotary_cache is None:
             raise ValueError("QSA fused compression requires norm weight and rotary cache")
-        if (
-            raw_keys.dtype != torch.bfloat16
-            or raw_keys.shape[2] != _FUSED_INDEX_HEAD_DIM
-            or compress_ratio != _FUSED_COMPRESS_RATIO
-        ):
-            raise ValueError("QSA fused compression requires BF16 width 128 and ratio 4")
-        if norm_weight.shape != (_FUSED_INDEX_HEAD_DIM,) or not norm_weight.is_contiguous():
-            raise ValueError("QSA fused compression requires a contiguous 128-element norm weight")
+        if not can_fuse_qsa_compress_norm_store(raw_keys, norm_weight, compressed_cache):
+            raise ValueError(
+                "QSA fused compression requires BF16 width 128, a contiguous matching norm weight "
+                "and a nonempty matching compressed-key cache"
+            )
         if (
             rotary_cache.ndim != 2
             or rotary_cache.shape[0] == 0
@@ -477,17 +534,8 @@ def qsa_compress_groups_with_ratio(
             or rotary_cache.stride(1) != 1
         ):
             raise ValueError("QSA fused compression requires a rotary cache with width 64")
-        if (
-            compressed_cache.ndim != 4
-            or compressed_cache.shape[2:] != (1, _FUSED_INDEX_HEAD_DIM)
-            or not all(compressed_cache.shape)
-        ):
-            raise ValueError("QSA fused compression requires a nonempty compressed-key cache")
-        if any(
-            t.dtype != raw_keys.dtype or t.device != raw_keys.device
-            for t in (norm_weight, rotary_cache, compressed_cache)
-        ):
-            raise ValueError("QSA fused compression tensors must share BF16 dtype and device")
+        if rotary_cache.dtype != raw_keys.dtype or rotary_cache.device != raw_keys.device:
+            raise ValueError("QSA fused compression rotary cache must share the raw-key BF16 dtype and device")
         # Unused pointers/strides in the fused specialization; allocate no intermediates.
         pooled, first_positions = raw_keys, raw_positions[:, 0]
     else:
@@ -561,8 +609,145 @@ def qsa_compress_groups_with_ratio(
     return None if fuse_norm_store else (pooled, first_positions)
 
 
+@triton.jit
+def _qsa_indexer_div(x, divisor):
+    # A5 vector division can miss an FP32 rounding boundary even with div_rn.
+    # Recover the remainder with one rounding before the final FP8 cast.
+    quotient = tl.div_rn(x, divisor)
+    remainder = tl.fma(-quotient, divisor, x)
+    return quotient + tl.div_rn(remainder, divisor)
+
+
+@triton.jit
+def _quantize_qsa_indexer_kernel(
+    x,
+    y,
+    scales,
+    rows,
+    heads: tl.constexpr,
+    token_stride: tl.constexpr,
+    head_stride: tl.constexpr,
+    col_stride: tl.constexpr,
+    ROWS: tl.constexpr,
+    HEAD_DIM: tl.constexpr = _FUSED_INDEX_HEAD_DIM,
+    FP8_MAX: tl.constexpr = _E4M3_MAX,
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    col = tl.arange(0, HEAD_DIM)
+    offset = row // heads * token_stride + row % heads * head_stride
+    valid = row < rows
+    values = tl.load(x + offset[:, None] + col[None, :] * col_stride, valid[:, None], other=0).to(tl.float32)
+    scale = _qsa_indexer_div(tl.max(tl.abs(values), 1), FP8_MAX)
+    scale = tl.where(scale == 0.0, 1.0, scale)
+    codes = _qsa_indexer_div(values, scale[:, None]).to(tl.float8e4nv)
+    tl.store(y + row[:, None] * HEAD_DIM + col[None, :], codes.to(tl.uint8, bitcast=True), valid[:, None])
+    tl.store(scales + row, scale, valid)
+
+
+def quantize_qsa_indexer_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize each LIv2 token/head to E4M3 with a separate FP32 scale."""
+    n, heads, _ = x.shape
+    codes = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
+    scale = torch.empty((n, heads, 1), dtype=torch.float32, device=x.device)
+    rows = n * heads
+    if rows:
+        tile_rows = _INDEXER_SMALL_TILE_ROWS if rows < _INDEXER_LARGE_TILE_THRESHOLD else _INDEXER_LARGE_TILE_ROWS
+        _quantize_qsa_indexer_kernel[(triton.cdiv(rows, tile_rows),)](
+            x, codes, scale, rows, heads, *x.stride(), ROWS=tile_rows, num_warps=1
+        )
+    return codes.view(torch.float8_e4m3fn), scale
+
+
+@triton.jit
+def _store_qsa_mxfp8_kv_kernel(
+    key,
+    value,
+    scale,
+    key_cache,
+    value_cache,
+    scale_cache,
+    slots,
+    capacity: tl.constexpr,
+    K_PAGE: tl.constexpr,
+    V_PAGE: tl.constexpr,
+    HEADS: tl.constexpr,
+    HND: tl.constexpr,
+    PAGE_SIZE: tl.constexpr = GBSA_PAGE_SIZE,
+    HEAD_DIM: tl.constexpr = MXFP8_HEAD_DIM,
+    K_SCALES_PER_HEAD: tl.constexpr = _MXFP8_K_SCALES_PER_HEAD,
+):
+    row = tl.program_id(0)
+    head = row % HEADS
+    slot = tl.load(slots + row // HEADS)
+    valid = (slot >= 0) & (slot < capacity)
+    slot = tl.minimum(tl.maximum(slot, 0), capacity - 1).to(tl.int64)
+    dims = tl.arange(0, HEAD_DIM)
+    scale_dims = tl.arange(0, K_SCALES_PER_HEAD)
+    page = slot // PAGE_SIZE
+    token = slot % PAGE_SIZE
+    index = head * PAGE_SIZE + token if HND else token * HEADS + head
+    offset = index * HEAD_DIM
+    src = row * HEAD_DIM + dims
+    tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + src, valid, 0), valid)
+    tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + src, valid, 0), valid)
+    scales = tl.load(scale + row * K_SCALES_PER_HEAD + scale_dims, valid, 0)
+    tl.store(scale_cache + (page * PAGE_SIZE * HEADS + index) * K_SCALES_PER_HEAD + scale_dims, scales, valid)
+
+
+def store_qsa_mxfp8_kv(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    scale_cache: torch.Tensor,
+    slots: torch.Tensor,
+) -> None:
+    """Store quantized K, V and K scales in one launch for page-internally contiguous NHD or HND caches."""
+    if key.device.type != "npu" or not HAS_TRITON:
+        raise RuntimeError("QSA MXFP8 cache writes require NPU and Triton")
+    heads, layout = resolve_qsa_kv_layout(key_cache)
+    if (
+        key.ndim != 3
+        or key.shape[1:] != (heads, MXFP8_HEAD_DIM)
+        or value.shape != key.shape
+        or scale.shape != (key.shape[0], heads, _MXFP8_K_SCALES_PER_HEAD)
+        or key_cache.ndim != 4
+        or key_cache.shape[-1] != MXFP8_HEAD_DIM
+        or any(not t[:1].is_contiguous() for t in (key_cache, value_cache))
+        or value_cache.shape != key_cache.shape
+        or scale_cache.shape != (*key_cache.shape[:3], _MXFP8_K_SCALES_PER_HEAD)
+        or not all(t.is_contiguous() for t in (key, value, scale, scale_cache))
+    ):
+        raise ValueError(
+            f"QSA MXFP8 requires D{MXFP8_HEAD_DIM} KV heads, "
+            f"packed {GBSA_PAGE_SIZE}-token pages and contiguous K scales"
+        )
+    slots = slots.reshape(-1).contiguous()
+    updates = min(slots.numel(), key.shape[0])
+    if updates:
+        _store_qsa_mxfp8_kv_kernel[(updates * heads,)](
+            key.view(torch.uint8),
+            value.view(torch.uint8),
+            scale,
+            key_cache.view(torch.uint8),
+            value_cache.view(torch.uint8),
+            scale_cache,
+            slots,
+            key_cache.shape[0] * GBSA_PAGE_SIZE,
+            key_cache.stride(0),
+            value_cache.stride(0),
+            heads,
+            layout == "PA_BNBD",
+            num_warps=1,
+        )
+
+
 __all__ = [
+    "can_fuse_qsa_compress_norm_store",
     "pack_qsa_group_indices_npu",
     "qsa_compress_groups_with_ratio",
     "qsa_store_cache_rows",
+    "quantize_qsa_indexer_rows",
+    "store_qsa_mxfp8_kv",
 ]

@@ -1,30 +1,27 @@
 import unittest
 from contextlib import AbstractContextManager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
 
+from vllm_ascend.ops.fused_moe import prepare_finalize as pf
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
+    _MC2_RUNNER_PADDING_MASK_KEY,
     PrepareAndFinalizeWithAll2All,
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class TestPrepareAndFinalize(unittest.TestCase):
     def setUp(self):
-        # These fixtures expose V1 forward-context attributes directly.
-        self.mock_v2_extra_kwargs = patch(
-            "vllm_ascend.ascend_forward_context._USE_V2_EXTRA_KWARGS",
-            False,
-        )
-        self.mock_v2_extra_kwargs.start()
-        self.addCleanup(self.mock_v2_extra_kwargs.stop)
-
         # Mock FusedMoEConfig
         mock_ascend_config = MagicMock()
         mock_ascend_config.enable_context_parallel = False
@@ -46,7 +43,6 @@ class TestPrepareAndFinalize(unittest.TestCase):
         # instead of falling back to F.pad outside a worker context.
         mock_vllm_config = MagicMock()
         mock_vllm_config.parallel_config.tensor_parallel_size = 1
-        mock_vllm_config.use_v2_model_runner = False
         config_context = set_current_vllm_config(mock_vllm_config)
         config_context.__enter__()
         self.addCleanup(config_context.__exit__, None, None, None)
@@ -56,8 +52,10 @@ class TestPrepareAndFinalize(unittest.TestCase):
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     def test_mc2_prepare_finalize(self, mock_get_forward_context, mock_tp_rank, mock_tp_size):
         mock_context = MagicMock()
-        mock_context.mc2_mask = torch.tensor([1, 0, 1])
-        mock_context.padded_num_tokens = 4
+        mock_context.additional_kwargs = {
+            "mc2_mask": torch.tensor([1, 0, 1]),
+            "padded_num_tokens": 4,
+        }
         mock_get_forward_context.return_value = mock_context
 
         layer = PrepareAndFinalizeWithMC2(self.moe_config)
@@ -91,8 +89,10 @@ class TestPrepareAndFinalize(unittest.TestCase):
             shard_size = (num_tokens + 3) // 4
             hidden = torch.arange(shard_size * 4 * 8, dtype=torch.float32).reshape(-1, 8)
             context = MagicMock()
-            context.mc2_mask = torch.arange(padded_num_tokens) < num_tokens
-            context.padded_num_tokens = padded_num_tokens
+            context.additional_kwargs = {
+                "mc2_mask": torch.arange(padded_num_tokens) < num_tokens,
+                "padded_num_tokens": padded_num_tokens,
+            }
             mock_context.return_value = context
             for rank in range(4):
                 with self.subTest(num_tokens=num_tokens, rank=rank):
@@ -135,8 +135,10 @@ class TestPrepareAndFinalize(unittest.TestCase):
     @patch("torch.distributed.all_gather")
     def test_mc2_tp_split_allgather(self, mock_all_gather, mock_get_forward_context, mock_tp_rank, mock_tp_size):
         mock_context = MagicMock()
-        mock_context.mc2_mask = torch.tensor([1, 0, 1, 0])
-        mock_context.padded_num_tokens = 4
+        mock_context.additional_kwargs = {
+            "mc2_mask": torch.tensor([1, 0, 1, 0]),
+            "padded_num_tokens": 4,
+        }
         mock_get_forward_context.return_value = mock_context
 
         layer = PrepareAndFinalizeWithMC2(self.moe_config)
@@ -169,11 +171,12 @@ class TestPrepareAndFinalize(unittest.TestCase):
     def _runner_padding_context(self, mc2_mask, padded_num_tokens, is_padding):
         # One object serves both the Ascend extras and vLLM's forward context.
         context = MagicMock()
-        context.mc2_mask = mc2_mask
-        context.padded_num_tokens = padded_num_tokens
-        context.in_profile_run = False
+        context.additional_kwargs = {
+            "mc2_mask": mc2_mask,
+            "padded_num_tokens": padded_num_tokens,
+            "in_profile_run": False,
+        }
         context.is_padding = is_padding
-        context.additional_kwargs = {}
         patches = (
             patch("vllm_ascend.ascend_forward_context.get_forward_context", return_value=context),
             patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_forward_context", return_value=context),
@@ -196,7 +199,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
         expected = {0: [True, True, True, False], 1: [False, False, False, False]}
         for rank in (0, 1):
             with self.subTest(rank=rank):
-                context.additional_kwargs.clear()
+                context.additional_kwargs.pop(_MC2_RUNNER_PADDING_MASK_KEY, None)
                 mock_tp_rank.return_value = rank
                 first = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(6, 8), torch.randn(6, 2))
                 self.assertEqual(first.mc2_mask.tolist(), expected[rank])
@@ -226,8 +229,8 @@ class TestPrepareAndFinalize(unittest.TestCase):
                     patch("torch.ops.vllm.ascend_sp_padding_mask_impl", side_effect=_ascend_sp_padding_mask_impl),
                 ):
                     local = global_is_padding[rank * 2 : (rank + 1) * 2]
+                    context.additional_kwargs.pop(_MC2_RUNNER_PADDING_MASK_KEY, None)
                     context.is_padding = local if sliced else global_is_padding
-                    context.additional_kwargs.clear()
                     mock_tp_rank.return_value = rank
                     layer = PrepareAndFinalizeWithMC2(self.moe_config)
                     prepared = layer.prepare(torch.randn(2, 8), torch.randn(2, 2), replace_allreduce=True)
@@ -242,7 +245,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
             "switch_off": patch(
                 "vllm_ascend.ops.fused_moe.prepare_finalize.vllm_envs", MagicMock(VLLM_MOE_SKIP_PADDING=False)
             ),
-            "profile_run": patch.object(context, "in_profile_run", True),
+            "profile_run": patch.dict(context.additional_kwargs, {"in_profile_run": True}),
             "no_is_padding": patch.object(context, "is_padding", None),
             "no_forward_context": patch(
                 "vllm_ascend.ops.fused_moe.prepare_finalize.is_forward_context_available", return_value=False
@@ -250,7 +253,6 @@ class TestPrepareAndFinalize(unittest.TestCase):
         }
         for name, case in cases.items():
             with self.subTest(case=name), case:
-                context.additional_kwargs.clear()
                 prepared = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
                 self.assertEqual(prepared.mc2_mask.tolist(), [True, True, True, False])
         prepared = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
@@ -327,8 +329,10 @@ class TestPrepareAndFinalize(unittest.TestCase):
         for name, dp_size, pcp_size, max_tokens_dp, max_tokens_pcp in cases:
             with self.subTest(name=name):
                 mock_context = MagicMock()
-                mock_context.max_tokens_across_dp = max_tokens_dp
-                mock_context.max_tokens_across_pcp = max_tokens_pcp
+                mock_context.additional_kwargs = {
+                    "max_tokens_across_dp": max_tokens_dp,
+                    "max_tokens_across_pcp": max_tokens_pcp,
+                }
                 mock_get_forward_context.return_value = mock_context
 
                 mock_dp_group = MagicMock()
@@ -385,6 +389,59 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
 
 
+@pytest.mark.parametrize("local_rows,stride", [(4, 4), (2, 4), (0, 4)])
+def test_flat_ep_uses_single_ep_collective(monkeypatch, local_rows, stride):
+    hidden = torch.arange(local_rows * 4, dtype=torch.float32).reshape(local_rows, 4)
+    logits = torch.arange(local_rows * 2, dtype=torch.float32).reshape(local_rows, 2)
+    ids = torch.arange(local_rows, dtype=torch.int32)
+    group = MagicMock()
+    group.all_gather.side_effect = lambda x, dim=0: torch.cat([x] * 8, dim=dim)
+    group.reduce_scatter.side_effect = lambda x, dim=0: (x * 2).chunk(8, dim=dim)[0]
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    monkeypatch.setattr(pf, "get_ep_group", lambda: group)
+    monkeypatch.setattr(pf, "get_pcp_group", lambda: pytest.fail("flat EP must not use PCP group"))
+    monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=stride, max_tokens_across_pcp=0))
+    layer = PrepareAndFinalizeWithAllGather(
+        SimpleNamespace(is_sequence_parallel=False, tp_size=1, dp_size=2, pcp_size=4, ep_size=8)
+    )
+    prepared = layer.prepare(hidden, logits)
+    assert layer.flat_ep and prepared.hidden_states.shape == (stride * 8, 4)
+    assert layer.all_gather_input_ids(ids).shape == (stride * 8,)
+    torch.testing.assert_close(layer.finalize(prepared.hidden_states, False), hidden * 2)
+    group.reduce_scatter.assert_called_once()
+
+
+@pytest.mark.parametrize("local_rows,stride", [(4, 4), (3, 4), (0, 4)])
+def test_prepare_owner_routes_packs_quantized_hidden_and_routes(monkeypatch, local_rows, stride):
+    hidden = torch.arange(local_rows * 8, dtype=torch.bfloat16).reshape(local_rows, 8)
+    weights = torch.arange(stride * 6, dtype=torch.float32).reshape(stride, 6) / 100
+    ids = torch.tensor([[0, 1, 383, 2**24 - 1, -1, 7]], dtype=torch.int32).repeat(stride, 1)
+    quantized = torch.arange(stride * 8, dtype=torch.int8).reshape(stride, 8)
+    scales = torch.arange(stride, dtype=torch.float32) + 1
+    calls = []
+
+    def quantize(value, indices, **kwargs):
+        assert torch.equal(value, torch.nn.functional.pad(hidden, (0, 0, 0, stride - local_rows)))
+        assert torch.equal(indices, torch.zeros(stride, 1, dtype=torch.int32))
+        assert kwargs["expert_num"] == 1 and kwargs["quant_mode"] == 1
+        return quantized, None, None, scales
+
+    def gather(tensor, dim):
+        calls.append(tensor)
+        return torch.cat([tensor] * 8, dim=dim)
+
+    monkeypatch.setattr(pf.torch_npu, "npu_moe_init_routing_v2", quantize)
+    monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=stride))
+    monkeypatch.setattr(pf, "get_ep_group", lambda: SimpleNamespace(all_gather=gather))
+    method = PrepareAndFinalizeWithAllGather.__new__(PrepareAndFinalizeWithAllGather)
+    gathered_hidden, topk_weights, topk_ids, pertoken_scale = method.prepare_owner_routes(hidden, weights, ids)
+    assert method.flat_ep and method.num_tokens == local_rows and len(calls) == 2
+    assert torch.equal(gathered_hidden, torch.cat([quantized] * 8))
+    assert torch.equal(topk_weights, torch.cat([weights] * 8))
+    assert torch.equal(topk_ids, torch.cat([ids] * 8))
+    assert torch.equal(pertoken_scale, scales.repeat(8))
+
+
 class TestSequenceParallelPCP(unittest.TestCase):
     def test_ep_path_gathers_inputs_once_without_dp_pcp_collectives(self):
         config = MagicMock()
@@ -423,3 +480,32 @@ class TestSequenceParallelPCP(unittest.TestCase):
             reduce.assert_called_once_with(gathered_inputs)
             config.dp_group.all_gather.assert_not_called()
             pcp_group.assert_not_called()
+
+
+@pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W8A8MXFP])
+def test_flat_eligible_8bit_preserves_pcp_prequantization(monkeypatch, quant_type):
+    monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=3, max_tokens_across_pcp=6))
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    dp = SimpleNamespace(all_gather=lambda x, dim: torch.cat([x] * 2, dim=dim))
+    pcp_inputs = []
+
+    def gather(x, dim):
+        pcp_inputs.append(x)
+        return torch.cat([x] * 4, dim=dim)
+
+    monkeypatch.setattr(pf, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+    monkeypatch.setattr(pf, "get_ep_group", lambda: pytest.fail("8-bit path must retain prequantization"))
+    dtype = torch.int8 if quant_type == QuantType.W8A8 else torch.float8_e4m3fn
+    quantize = MagicMock(side_effect=lambda x, **kwargs: (x.to(dtype), torch.ones(x.shape[0], 1)))
+    monkeypatch.setattr(pf.torch_npu, "npu_dynamic_quant", quantize)
+    monkeypatch.setattr(pf.torch_npu, "npu_dynamic_mx_quant", quantize)
+    config = SimpleNamespace(tp_size=1, dp_size=2, pcp_size=4, ep_size=8, dp_group=dp, is_sequence_parallel=False)
+    prepare = PrepareAndFinalizeWithAllGather(config)
+    assert prepare.can_use_flat_ep()
+    output = prepare.prepare(torch.ones(3, 64, dtype=torch.bfloat16), torch.zeros(3, 8), quant_type=quant_type)
+    quantize.assert_called_once()
+    assert not prepare.flat_ep
+    assert pcp_inputs[0].dtype == output.hidden_states.dtype == dtype
+    assert output.hidden_states.shape == (24, 64)
+    assert output.pertoken_scale.shape == (24, 1)
+    assert len(pcp_inputs) == 3

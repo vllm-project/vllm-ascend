@@ -28,21 +28,60 @@ Host address. Dimensions and strides are nonnegative integer attributes, with
 positive block sizes and row widths. Byte strides and element strides are
 distinguished below; the Python wrappers supply the launch geometry.
 
+### `scatter_min_representatives`
+
+The Ascend prefill adapter uses this wrapper for Core's representative-page
+selection. It updates `representatives` in place and returns the same tensor,
+matching `scatter_reduce_(0, index, source, reduce="amin", include_self=True)`.
+Duplicate IDs take the exact signed minimum, including the existing output;
+unreferenced destinations retain their values. A 256-element tile performs
+atomic minimums on NPU with the default `acq_rel` memory semantics, avoiding
+the int64 CPU fallback. The wrapper introduces no Host tensor reads,
+allocation or synchronization.
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `representatives` | Input/Output | Existing values participate in the minimum | INT64 | Contiguous `[capacity]` |
+| `index` | Input | Destination IDs in `[0, capacity)` | INT64 | Contiguous `[rows]` |
+| `source` | Input | Values to reduce, including the full signed INT64 range | INT64 | Contiguous `[rows]` |
+
+All three vectors must reside on the same NPU; output storage must not overlap
+either input. The caller guarantees device placement, valid IDs and
+stream/lifetime ordering. Metadata checks enforce rank, dtype, contiguity and
+matching input lengths.
+Empty input launches nothing; nonempty input requires nonempty output.
+`rows <= INT32_MAX - 256` bounds row-offset arithmetic. Other reductions and
+`include_self=False` are unsupported.
+
+`num_rows` is runtime with `do_not_specialize`; pointer alignment specialization
+is also disabled. The fixed `BLOCK_SIZE=256` is the only constexpr, while dtype
+and backend options remain part of Triton's actual cache key. Startup registration
+and runtime share one `AscendTritonJitKernel` instance, registered by the selected
+`AscendHiSparseMetadataBuilder` inside the runner's active initialization window.
+Warmup compiles metadata without executing atomics. Runtime uses explicitly bound
+arguments to avoid repeated Python signature binding. The launcher retains no
+request tensors or outputs.
+
 ### `gather_rows_kernel`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `host_address` | Input | Device-accessible base address of registered Host KV | Mapped pointer to UINT8 | Contiguous Host rows |
-| `hot` | Output | Destination device KV storage | UINT8 | Paged, dense rows |
-| `source`, `destination` | Input | Source Host and destination device row IDs | INT32 | Contiguous `[queries, top_k]` |
+| `host_address` | Input | Device-accessible base address of registered Host KV | Mapped pointer to UINT8 | Contiguous `[host_rows, row_bytes]` byte view |
+| `hot` | Output | Destination device KV storage | UINT8 | `[blocks, block_size, row_bytes]`, dense within each block |
+| `source`, `destination` | Input | Source Host and destination device row IDs | INT32 | Contiguous `[queries, plan_width]` |
 | `counts` | Input | Compact plan length per query; used when `PARALLEL_COLUMNS > 0` | INT32 | `[queries]` |
 | `mask_ptr` | Input | Select plan entries in the noncompact path | BOOL, UINT8 or INT32 | Same shape as `source` |
 | `attention` | Output | Optional mapped Attention row IDs | INT32 | Same shape as `source` |
 | `state` | Input | Optional request-state IDs; negative means padded query | INT32 | `[queries]` |
-| `HOST_ROWS`, `HOT_ROWS`, `TOP_K` | Attribute | Source capacity, destination capacity and plan width | Integer | Scalar |
-| `ROW_BYTES`, `HOT_BLOCK`, `HOT_STRIDE_BYTES` | Attribute | Bytes per row, rows per page and physical page stride in bytes | Integer | Scalar |
-| `ATTENTION_BLOCK`, `HAS_ATTENTION`, `HAS_STATE` | Attribute | Attention page stride in rows and optional-input flags | Integer / boolean | Scalar |
+| `HOST_ROWS`, `HOT_ROWS`, `TOP_K` | Attribute | Host row capacity, device row capacity and plan width | Integer | Compile-time scalars |
+| `prefill_hot_rows`, `prefill_plan_width` | Input | Prefill staging capacity in rows and plan row stride in elements | Integer or `None` | Runtime scalars when supplied |
+| `ROW_BYTES`, `HOT_BLOCK`, `HOT_STRIDE_BYTES` | Attribute | Bytes per row, rows per device block and block stride in bytes including padding | Integer | Scalar |
+| `ATTENTION_BLOCK`, `HAS_ATTENTION`, `HAS_STATE` | Attribute | Attention block stride in rows and optional-output/state flags | Integer / boolean | Scalar |
 | `BLOCK`, `PARALLEL_COLUMNS` | Attribute | Byte tile and compact-plan parallelism; zero selects mask mode | Integer | Scalar |
+
+Prefill staging supplies both sizes at runtime to reuse the same kernel across
+staging sizes. Compact and other masked launches keep the `None` defaults and
+use `HOT_ROWS` and `TOP_K`.
 
 ### `invalidate_kernel` and `invalidate_written_slots_batched`
 
@@ -136,7 +175,7 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 - Written-slot invalidation changes tags only. The sorted route treats writes
   outside INT32 range as nonmatching sentinels. The wrapper selects direct or
   sorted invalidation from the actual geometry and device capability.
-- Scatter requires unique valid destinations within one launch. Padding and
+- Packed KV scatter requires unique valid destinations within one launch. Padding and
   rows beyond the optional valid prefix must leave other storage unchanged.
 - Resident gather follows Core's negative-ID-to-row-zero convention; it is not
   a skip convention. IDs above the source capacity leave staging unchanged.
@@ -172,13 +211,18 @@ operator tests.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_hisparse_arch22_ops.py -k invalidation
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_recycled_invalidate.py
+pytest -sv tests/ut/model_executor/warmup/test_hisparse_representatives.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_representatives.py
 ```
 
 Warmup unit tests use CPU contract doubles for eligibility, the no-write sentinel,
 bucket padding and fallback checks. They do not establish NPU correctness or
-hardware compilation coverage. Execution status belongs in the PR description;
+hardware compilation coverage. Representative-minimum tests separately cover
+exact INT64 results, duplicate IDs, masked tails, offset views and changed-input
+graph replay, plus CPU warmup and launch-binding contracts.
+Execution status belongs in the PR description;
 adding a case is not a claim that it has passed on hardware.
 
 ## Example

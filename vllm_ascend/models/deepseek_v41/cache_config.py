@@ -3,20 +3,22 @@
 """Framework-side V4.1 cache placements within a shared allocation."""
 
 from dataclasses import replace
+from itertools import chain, zip_longest
 
 import torch
 from vllm.config import VllmConfig
 
 # Both supported versions expose planning helpers in kv_cache_planning.
-from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheTensor,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+    KVCacheGroupSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -26,6 +28,10 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 STATE_RING_ROWS = 32
 
@@ -35,6 +41,8 @@ STATE_RING_ROWS = 32
 MLA_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 INDEX_FOLD_ROWS = 8
+FLASHMLA_SWA_BYTES = 528
+FLASHMLA_LONG_BYTES = 288
 
 
 def uses_a5_packed_cache() -> bool:
@@ -42,7 +50,9 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
+def make_swa_cache_spec(
+    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
+):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -50,6 +60,9 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
         head_size += (head_size // 32) * torch.bfloat16.itemsize
         dtype = torch.uint8
         cache_dtype = "a5_mxfp8_bf16_scale"
+        if use_flashmla:
+            head_size = FLASHMLA_SWA_BYTES
+            cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -63,7 +76,7 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
+def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_flashmla=False):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -71,6 +84,9 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
         head_size = head_size // 2 + (head_size // 16) * torch.bfloat16.itemsize
         dtype = torch.uint8
         scale_dtype = torch.bfloat16
+        if use_flashmla:
+            head_size = FLASHMLA_LONG_BYTES
+            scale_dtype = torch.uint8
     else:
         dtype = torch.bfloat16
         scale_dtype = torch.int8
@@ -81,8 +97,6 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
-        # Both supported vLLM lanes (#57169) omit MLA `storage_block_size`.
-        **{},
         scale_dtype=scale_dtype,
     )
 
@@ -106,8 +120,6 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
-        # Both supported vLLM lanes (#57169) omit MLA `storage_block_size`.
-        **{},
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
     )
@@ -124,8 +136,6 @@ def make_folded_index_cache_spec(*, block_size):
         dtype=torch.uint8,
         tokens_per_state=INDEX_FOLD_ROWS,
         model_version="deepseek_v41",
-        # Both supported vLLM lanes (#57169) omit MLA `storage_block_size`.
-        **{},
     )
 
 
@@ -135,6 +145,9 @@ def is_deepseek_v41_cache(specs_or_groups):
     else:
         specs = []
         for item in specs_or_groups:
+            if not vllm_version_is("0.34.0") and isinstance(item, KVCacheGroup):
+                specs.extend(item.kv_cache_specs.values())
+                continue
             spec = getattr(item, "kv_cache_spec", item)
             if isinstance(spec, UniformTypeKVCacheSpecs):
                 specs.extend(spec.kv_cache_specs.values())
@@ -191,10 +204,10 @@ def get_layer_tuples(specs):
     return page_sizes, layer_tuples
 
 
-def group_cache_specs(specs):
+def _group_layer_specs(specs):
     """Merge full-context resources and pad layer tuples without mutating inputs."""
     if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
-        return [UniformTypeKVCacheSpecs.from_specs({name: spec}) for name, spec in specs.items()]
+        return [{name: spec} for name, spec in specs.items()]
     page_sizes, layer_tuples = get_layer_tuples(specs)
     padded = {}
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
@@ -214,10 +227,8 @@ def group_cache_specs(specs):
 
     mla_names = [name for name, spec in padded.items() if isinstance(spec, AscendMLAAttentionSpec)]
     state_names = [name for name, spec in padded.items() if isinstance(spec, CircularBufferSpec)]
-    groups = [
-        UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in mla_names}),
-        UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in state_names}),
-    ]
+    # A decoder-only PP stage has no compression state buffers.
+    groups = [{name: padded[name] for name in names} for names in (mla_names, state_names) if names]
 
     # Transpose the physical tuples. Each scheduler SWA group takes one layer
     # from every tuple, so its members use distinct slots at the same block ID.
@@ -229,8 +240,9 @@ def group_cache_specs(specs):
         ]
         for layer_tuple in layer_tuples
     ]
-    for names in zip(*swa_columns):
-        groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in names}))
+    # Stage-local SWA counts need not be divisible by the number of KV sources.
+    for names in zip_longest(*swa_columns):
+        groups.append({name: padded[name] for name in names if name is not None})
 
     draft_names = [
         name
@@ -239,8 +251,22 @@ def group_cache_specs(specs):
         if isinstance(padded[name], AscendSlidingWindowMLASpec) and ".mtp." in f".{name}"
     ]
     if draft_names:
-        groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in draft_names}))
+        groups.append({name: padded[name] for name in draft_names})
     return groups
+
+
+def group_cache_specs(specs):
+    return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs)]
+
+
+def group_layer_configs(layer_configs):
+    """Reuse the V4.1 slot topology with native block-table groups."""
+    specs = {name: config.spec for name, config in layer_configs.items()}
+    return [
+        KVCacheGroup.from_layers({name: replace(layer_configs[name], spec=spec) for name, spec in group.items()})
+        for group in _group_layer_specs(specs)
+        if group
+    ]
 
 
 def make_cache_groups(grouped_specs):
@@ -250,6 +276,9 @@ def make_cache_groups(grouped_specs):
 def _specs_from_groups(groups):
     specs = {}
     for group in groups:
+        if not vllm_version_is("0.34.0") and not isinstance(group, KVCacheGroupSpec):
+            specs.update(group.kv_cache_specs)
+            continue
         for name in group.layer_names:
             group_spec = group.kv_cache_spec
             specs[name] = (
@@ -258,21 +287,50 @@ def _specs_from_groups(groups):
     return specs
 
 
+def _get_worker_layer_tuples(groups):
+    """Pack scheduler groups whose width may exceed the stage's KV source count."""
+    specs = _specs_from_groups(groups)
+    if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
+        # Preserve main's independent slots for SWA-only backbones and drafts.
+        _, slots = get_layer_tuples(specs)
+        return [max(specs[name].page_size_bytes for name in names) for names in slots], slots
+    _, source_tuples = get_layer_tuples(specs)
+    # A column's entries need distinct slots; different columns may alias.
+    columns = [
+        [tuple(name for name in names if isinstance(specs[name], AscendMLAAttentionSpec)) for names in source_tuples]
+    ]
+    columns.extend(
+        [(name,) for name in group.layer_names if not isinstance(specs[name], AscendMLAAttentionSpec)]
+        for group in groups
+    )
+    slots = [tuple(chain.from_iterable(parts)) for parts in zip_longest(*columns, fillvalue=())]
+    page_sizes = [
+        max(
+            sum(specs[name].page_size_bytes for name in names if isinstance(specs[name], AscendMLAAttentionSpec)),
+            *(specs[name].page_size_bytes for name in names),
+        )
+        for names in slots
+    ]
+    return page_sizes, slots
+
+
 def get_deepseek_v41_pool_bytes_per_block(groups):
-    page_sizes, _ = get_layer_tuples(_specs_from_groups(groups))
+    page_sizes, _ = _get_worker_layer_tuples(groups)
     return sum(page_sizes)
 
 
 def get_deepseek_v41_kv_cache_config(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroupSpec],
-    available_memory: int,
+    num_blocks: int,
 ) -> KVCacheConfig:
-    """Place resource pages in layer slots within one shared backing pool."""
+    return place_deepseek_v41_cache(vllm_config, groups, num_blocks)
+
+
+def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -> KVCacheConfig:
+    """Place stage-local resource pages within one shared backing pool."""
     specs = _specs_from_groups(groups)
-    page_sizes, layer_tuples = get_layer_tuples(specs)
-    capacity = max(available_memory // sum(page_sizes), 0)
-    num_blocks = may_override_num_blocks(vllm_config, capacity)
+    page_sizes, layer_tuples = _get_worker_layer_tuples(groups)
     backing_size = num_blocks * sum(page_sizes)
     tensors: list[KVCacheTensor] = []
     slot_offset = 0

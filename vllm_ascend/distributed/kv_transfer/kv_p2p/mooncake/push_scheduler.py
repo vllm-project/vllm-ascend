@@ -24,7 +24,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -53,6 +52,8 @@ class MooncakePushMetadataThread(MooncakeMetadataThread):
 
 class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Publish D allocations through the layerwise proxy; track P sends."""
+
+    delay_free = True
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -101,18 +102,23 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     num_external_tokens,
                 )
             params["do_remote_prefill"] = False
+            if params.get("do_virtual", False):
+                # Health probes complete locally without dispatching P through the proxy.
+                return
             # The proxy matches external IDs; workers retain the full D ID.
             external_request_id = request.request_id[:-9]
+            # D may replay the last prompt token. Align the published table's
+            # endpoint with the KV range requested from P, excluding that token.
+            remote_blocks = self._get_transfer_block_ids(
+                blocks.get_block_ids(), params["num_computed_tokens"] + num_external_tokens
+            )
             message = dict(
                 request_id=external_request_id,
                 remote_request_id=request.request_id,
                 token_ids=[],
                 do_remote_prefill=False,
                 do_remote_decode=True,
-                remote_block_ids=tuple(
-                    tuple(group)
-                    for group in self._get_transfer_block_ids(blocks.get_block_ids(), request.num_prompt_tokens)
-                ),
+                remote_block_ids=tuple(tuple(group) for group in remote_blocks),
                 remote_block_size=self.group_block_size,
                 remote_engine_id=self.engine_id,
                 remote_host=self.side_channel_host,
@@ -145,10 +151,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     continue
                 request, block_ids, num_external_tokens = self._reqs_need_send_layerwise[req_id]
                 if new_blocks is not None:
-                    if vllm_version_is("0.33.0") and req_id in cached_reqs.resumed_req_ids:
-                        block_ids = tuple(list(group) for group in new_blocks)
-                    else:
-                        block_ids = tuple(old + new for old, new in zip(block_ids, new_blocks, strict=True))
+                    block_ids = tuple(old + new for old, new in zip(block_ids, new_blocks, strict=True))
                     self._reqs_need_send_layerwise[req_id] = request, block_ids, num_external_tokens
             for req_id, num_scheduled_tokens in scheduler_output.num_scheduled_tokens.items():
                 if req_id not in self._reqs_need_send_layerwise or req_id in self._reqs_need_send:
@@ -199,6 +202,10 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def request_finished(self, request: "Request", block_ids: BlockIds) -> tuple[bool, dict[str, Any] | None]:
         if not self.kv_transfer_config.is_kv_producer:
+            params = request.kv_transfer_params
+            if params is not None and params.get("do_virtual", False):
+                self._reqs_pending_recv.pop(request.request_id, None)
+                params["do_remote_prefill"] = False
             # Core pins cancelled D receives until finished_recving.
             return False, None
         req_id = request.request_id
@@ -215,18 +222,18 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             )
         if req_id not in self._reqs_need_send_layerwise:
             return False, None
-        # Normal prefill output is returned only after the worker's send barrier.
-        # Transfer failures are reported to D through the worker's DONE status.
-        if normal_finish or req_id not in self._reqs_sent_to_worker:
-            if normal_finish and req_id in self._reqs_sent_to_worker:
-                # Retire worker bookkeeping on the next step; KV is already safe to free.
-                self._reqs_pending_send[req_id] = time.monotonic()
-            self._reqs_sent_to_worker.discard(req_id)
+        if req_id not in self._reqs_sent_to_worker:
             self._reqs_need_send_layerwise.pop(req_id)
             return False, None
-        # Includes cancellation: submitted WRITEs may still read P blocks.
-        self._reqs_need_send[req_id] = time.monotonic()
-        self._reqs_pending_send[req_id] = self._reqs_need_send[req_id]
+        self._reqs_pending_send[req_id] = time.monotonic()
+        if normal_finish and not self.delay_free:
+            # The worker drained WRITEs before returning this output. Notify it
+            # to retire the send state without requesting another free.
+            self._reqs_sent_to_worker.remove(req_id)
+            self._reqs_need_send_layerwise.pop(req_id)
+            return False, None
+        # Cancellation can precede the worker's step barrier.
+        self._reqs_need_send[req_id] = self._reqs_pending_send[req_id]
         return True, None
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
@@ -241,9 +248,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 self._reqs_need_send_layerwise.pop(req_id)
                 self._reqs_pending_send.pop(req_id, None)
                 self._reqs_aborted.pop(req_id, None)
-        # Normal requests were already freed; only delayed cancellations need
-        # finished_sending forwarded to core.
-        connector_output.finished_sending = finished_sending or None
+        if self.delay_free:
+            connector_output.finished_sending = finished_sending or None
 
     def set_xfer_handshake_metadata_from_workers(
         self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]
@@ -278,7 +284,9 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             thread.shutdown()
             raise
         self._metadata_thread = thread
-        groups = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+        groups: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+            thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+        )
         self._remote_worker_addresses = tuple(
             (pp_rank, pcp_rank, tp_rank, make_zmq_path("tcp", worker.local_ip, worker.handshake_port))
             for pp_rank, pp in groups.metadata_by_pp_rank.items()
