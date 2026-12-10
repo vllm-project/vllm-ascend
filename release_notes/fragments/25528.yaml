@@ -1,0 +1,5 @@
+pr: 25528
+entries:
+  - category: feature
+    text: Added FP32 KeyPool support on Ascend 950 for H=D=128, cmp_ratio=4, and disabled built-in LayerNorm.
+    hardware: [A5]
