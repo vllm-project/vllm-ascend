@@ -19,6 +19,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 # Scale in the upstream HC injection formula: 2 * sigmoid(logit / hc_count).
 _HC_INJECTION_SIGMOID_SCALE = tl.constexpr(2.0)
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
+_HC_COMBINE_ROW_PAIR_MIN_ROWS = 4096
 _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS = 512
 
 
@@ -500,6 +501,33 @@ def _hc_combine_final_kernel(
     )
 
 
+
+@triton.jit
+def _hc_combine_final_row_pair_kernel(
+    residual_ptr,
+    block_output_ptr,
+    injection_ptr,
+    output_ptr,
+    HIDDEN_SIZE: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+) -> None:
+    first_row = tl.program_id(0).to(tl.int64) * 2
+    offsets = tl.arange(0, HIDDEN_SIZE)
+    for lane in tl.static_range(2):
+        row = first_row + lane
+        block = tl.load(block_output_ptr + row * HIDDEN_SIZE + offsets).to(tl.float32)
+        for stream in tl.static_range(HC_COUNT):
+            index = (row * HC_COUNT + stream) * HIDDEN_SIZE + offsets
+            residual = tl.load(residual_ptr + index).to(tl.float32)
+            if HAS_INJECTION:
+                weight = tl.load(injection_ptr + row * HC_COUNT + stream).to(tl.float32)
+                result = residual + block * weight
+            else:
+                result = residual + block
+            tl.store(output_ptr + index, result)
+
+
 def _hc_combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -511,6 +539,28 @@ def _hc_combine_final(
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     output = residual.new_empty(residual.shape)
+    if (
+        rows >= _HC_COMBINE_ROW_PAIR_MIN_ROWS
+        and rows % 2 == 0
+        and group_dim == 2048
+        and hc_count == 4
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and (injection is None or injection.is_contiguous())
+        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_COMBINE_ROW_PAIR)
+    ):
+        # Reuse each block output across the HC streams within the program.
+        _hc_combine_final_row_pair_kernel[(rows // 2,)](
+            residual,
+            block_output,
+            residual if injection is None else injection,
+            output,
+            HIDDEN_SIZE=group_dim,
+            HC_COUNT=hc_count,
+            HAS_INJECTION=injection is not None,
+            enable_fp_fusion=False,
+        )
+        return output
     if rows:
         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
             residual,
