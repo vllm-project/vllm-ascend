@@ -4,10 +4,62 @@
 """Compare eager and captured DMTP drafts with a local verifier and residual export."""
 
 import os
+from types import SimpleNamespace
 
 import pytest
+import torch
+from vllm.config.compilation import CUDAGraphMode
 
 from tests.e2e.conftest import VllmRunner
+
+
+@torch.inference_mode()
+def test_dmtp_window_capture_with_runtime_mode_none():
+    """Capture the eight-token dummy, then replay real interleaved KV pages without model weights."""
+    from vllm_ascend.models.qwen3_dmtp2 import _paged_anchor_attention
+
+    torch.manual_seed(17)
+    slots, page_size, window = 8, 128, 2048
+    opts = {"device": "npu", "dtype": torch.bfloat16}
+    query = torch.randn(1, slots, 8, 128, **opts)
+    key, value = torch.randn(2, 1, slots, 2, 128, **opts)
+    cache = torch.randn(21, 2, page_size, 2, 128, **opts)
+    anchors = torch.zeros(1, device="npu", dtype=torch.long)
+    tables = torch.arange(1, 21, device="npu", dtype=torch.int32).unsqueeze(0)
+    mapping = torch.arange(slots, device="npu", dtype=torch.long) + page_size
+
+    def attend(storage, length):
+        meta = SimpleNamespace(block_tables=tables, slot_mapping=mapping, seq_lens_list=[length])
+        return _paged_anchor_attention(
+            query,
+            key,
+            value,
+            anchors,
+            storage[:, 0],
+            storage[:, 1],
+            meta,
+            window,
+            2560,
+            False,
+            {},
+            runtime_mode=CUDAGraphMode.NONE,
+        )
+
+    assert attend(cache, slots) is not None
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = attend(cache, slots)
+    assert output is not None
+    for anchor in (353, 355, 381, 2173):
+        anchors.fill_(anchor)
+        tables.copy_(tables.roll(1, dims=1))
+        positions = torch.arange(slots, device="npu") + anchor
+        mapping.copy_(tables[0].long()[positions // page_size] * page_size + positions % page_size)
+        reference = cache.clone()
+        expected = attend(reference, anchor + slots)
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), expected.cpu(), rtol=0.02, atol=0.002)
+        torch.testing.assert_close(cache.cpu(), reference.cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(

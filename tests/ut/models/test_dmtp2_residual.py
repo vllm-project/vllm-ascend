@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 from torch import nn
+from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.models import qwen3_dmtp2
 from vllm_ascend.models.dmtp2_residual import T1HiddenResidual, anchor_window_attention, target_mtp_weights
@@ -210,9 +211,13 @@ def test_window_layer_reads_current_page_table_and_ignores_padded_tail(monkeypat
 @pytest.mark.parametrize("head_first", [False, True])
 @pytest.mark.parametrize("pitch", [1, 2, 3])
 @pytest.mark.parametrize("batch", [1, 4])
-@pytest.mark.parametrize("graph_mode", [False, True])
-def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, batch, graph_mode):
+@pytest.mark.parametrize(
+    "runtime_mode,capturing",
+    [(CUDAGraphMode.NONE, False), (CUDAGraphMode.NONE, True), (CUDAGraphMode.FULL, True)],
+)
+def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, batch, runtime_mode, capturing):
     """Emulate paged BNSD reads and scatter, including a rejected proposal."""
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: capturing), raising=False)
     torch.manual_seed(29)
     slots, heads, dim, page_size = 8, 2, 8, 128
     window = 2048
@@ -274,10 +279,10 @@ def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, ba
         k, v = torch.randn(2, batch, slots, heads, dim)
         expected = anchor_window_attention(q, k, v, anchors, token_major(kp), token_major(vp), tables, window)
         before_k, before_v = kp.clone(), vp.clone()
-        if graph_mode:
+        if capturing:
             meta.seq_lens_list = [slots] * batch  # stale capture-time lengths must be ignored
         actual = qwen3_dmtp2._paged_anchor_attention(
-            q, k, v, anchors, kp, vp, meta, window, 4096, head_first, {}, graph_mode=graph_mode
+            q, k, v, anchors, kp, vp, meta, window, 4096, head_first, {}, runtime_mode=runtime_mode
         )
         torch.testing.assert_close(actual, expected)
         for before, cache, live in ((before_k, kp, k), (before_v, vp, v)):
@@ -285,8 +290,12 @@ def test_paged_anchor_attention_matches_dense(monkeypatch, head_first, pitch, ba
             torch.testing.assert_close(cache, before, equal_nan=True)
 
 
-def test_paged_anchor_declines_clipped_query_before_cache_write():
+def test_paged_anchor_declines_clipped_query_before_cache_write(monkeypatch):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
     q, k, v = torch.randn(3, 1, 8, 2, 8)
     kp, vp = torch.randn(2, 3, 128, 2, 8)
     meta = SimpleNamespace(seq_lens_list=[256], slot_mapping=torch.full((8,), -1), block_tables=torch.tensor([[1, 2]]))
-    assert qwen3_dmtp2._paged_anchor_attention(q, k, v, torch.tensor([253]), kp, vp, meta, 128, 256, False, {}) is None
+    output = qwen3_dmtp2._paged_anchor_attention(
+        q, k, v, torch.tensor([253]), kp, vp, meta, 128, 256, False, {}, runtime_mode=CUDAGraphMode.NONE
+    )
+    assert output is None
