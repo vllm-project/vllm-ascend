@@ -2337,6 +2337,8 @@ def _validate_paged_gqa_fa3(config, selector) -> bool:
     if not 0 < selector.head_size <= 256 or cache_dtype != selector.dtype:
         return False
 
+    # TODO: Remove the runtime guard once the optional FA3 dependency requires
+    # flash-attn-npu >= 0.6.0. Source installs may use older wheels.
     try:
         return Version(version("flash-attn-npu")) >= Version("0.6.0")
     except (PackageNotFoundError, InvalidVersion):
