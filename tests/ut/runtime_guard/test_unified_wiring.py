@@ -294,20 +294,69 @@ def test_read_staged_row_falls_to_gpu_when_host_mirror_stale():
     assert _read_staged_row(staged, 0, 4) == [1, 2, 3, 4]
 
 
-def test_req_state_index_prefers_explicit_idx_then_id_map():
-    from vllm_ascend.observability.runtime_guard.io import _req_state_index
+def test_output_preserves_real_zero_ids_when_host_contains_a_prior_request():
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    states = _fake_req_states([([0], [0, 0])])
+    states.all_token_ids._uva_buf.np[0] = [9, 8, 7]
+    snap = RequestIoSnapshotManager.get().snapshot(
+        SimpleNamespace(req_states=states), "req-0", include_token_ids=True, use_cache=False
+    )
+    assert snap.prompt_token_ids == [0]
+    assert snap.output_token_ids == [0, 0]
+
+
+def test_req_state_index_follows_request_id_after_batch_reordering():
+    from vllm_ascend.observability.runtime_guard.state import request_state_index
 
     states = _fake_req_states([([1], [2]), ([3], [4])])
-    assert _req_state_index(states, "req-1", None) == 1
-    assert _req_state_index(states, "req-0", 0) == 0
-    assert _req_state_index(states, "missing", None) is None
+    assert request_state_index(states, "req-1") == 1
+    assert request_state_index(states, "req-0") == 0
+    states.req_ids = ["missing", "req-1"]  # Stale list after slot 0 was recycled.
+    assert request_state_index(states, "missing") is None
+
+
+def test_batch_output_falls_back_to_matching_id_when_batch_map_is_incomplete():
+    from vllm_ascend.observability.runtime_guard.io import output_token_count_for_request
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    batch = SimpleNamespace(req_ids=["B", "A"], req_id_to_index={"B": 0}, req_output_token_ids=[[7], [8, 9]])
+    assert output_token_count_for_request(SimpleNamespace(input_batch=batch), "A", req_idx=0) == 2
+
+
+def test_spec_acceptance_reads_device_length_only_on_alert(monkeypatch):
+    from vllm_ascend.observability.runtime_guard import io
+    from vllm_ascend.observability.runtime_guard.detector import spec_acceptance
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    runner = SimpleNamespace(tp_rank=0, req_states=_fake_req_states([([1], [2, 3, 4])]))
+    monkeypatch.setattr(spec_acceptance, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+    read_row = MagicMock(wraps=io._read_staged_row)
+    monkeypatch.setattr(io, "_read_staged_row", read_row)
+    detector = spec_acceptance.SpecAcceptanceDetector(runner=runner)
+    request = SimpleNamespace(prev_num_draft_len=4, prompt_token_ids=[1])
+    window = detector.schema.defaults_dict()["window"]
+    for _ in range(window + 1):
+        assert detector.check_one(0, "req-0", request, 3, [1, 2, 3, 4]) is None
+    read_row.assert_not_called()
+
+    for _ in range(window):
+        alert = detector.check_one(0, "req-0", request, 1, [1, 2, 3, 4])
+        if alert is not None:
+            break
+    assert alert is not None and alert.log_context["output_token_count"] == 3
+    read_row.assert_called_once_with(runner.req_states.total_len, 0, 1)
 
 
 def test_output_from_req_states_reads_device_side_appends():
     from vllm_ascend.observability.runtime_guard.io import _output_from_req_states
 
     runner = SimpleNamespace(req_states=_fake_req_states([([10, 11, 12, 13], [90, 91, 92])]))
-    assert _output_from_req_states(runner, "req-0", 0) == (3, [90, 91, 92])
+    assert _output_from_req_states(runner, "req-0") == (3, [90, 91, 92])
 
 
 def test_output_token_count_uses_v2_staged_tensors_when_v1_paths_empty():

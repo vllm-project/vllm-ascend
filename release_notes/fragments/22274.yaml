@@ -1,0 +1,36 @@
+pr: 22274
+entries:
+  - category: feature
+    text: >-
+      Ascend fault-tolerant retry can recover supported KV-cache HBM UCE faults
+      with or without AscendStore KV pooling, in eager mode or with V2 target-model ACL graphs. HBM retry requires abort=true;
+      affected DPs release cancelled-batch blocks and discard cached prefixes.
+      On a confirmed non-KV UCE, all workers in the affected DP exit after
+      coordinated device repair; unaffected DPs remain quarantined and can
+      participate in a subsequent scale-down.
+      Workers report faults before
+      device reset, which waits for a coordinated recovery command.
+      Retry rebuilds PD transfer resources on all participating workers, including
+      non-HBM retries; scale-down leaves connectors unchanged.
+      Abort retries also release requests held by interrupted PD transfers,
+      preventing retained KV blocks from blocking prefix-cache reset.
+      MooncakeHybridConnector, MooncakeConnectorV1 and MooncakeConnectorV2
+      ordinary pull mode support recovery. Pulls reuse cached peer metadata; with
+      fault tolerance enabled, failed transfers invalidate stale metadata for the
+      next pull. Requests using stale metadata may fail or require recomputation. MoE decode retains DP batch coordination,
+      adding a per-step DP synchronization.
+      HBM retry rebuilds the MC2 communicator and recaptures the original
+      target-model graph plan, including FULL, PIECEWISE and mixed modes.
+      HBM UCE recovery after a prior scale-down requires an engine restart.
+      Draft and encoder graph recovery is not supported, including encoder
+      graphs with decoder graph mode disabled. Failed graph recovery
+      requires an engine restart. Non-HBM retry and scale-down do not trigger
+      this MC2 rebuilding or graph recapture.
+  - category: bugfix
+    text: >-
+      AscendStore KV pooling restores transfer clients and buffer registrations
+      on all participating workers during HBM and non-HBM retry recovery.
+      Interrupted pool saves no longer leave KV blocks pinned and prevent
+      prefix-cache reset during recovery.
+      Requests preempted and rescheduled in the same scheduler step retain
+      their new KV allocation and loading state, avoiding recompute failures.

@@ -20,6 +20,8 @@ from typing import Any
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+
 try:
     import triton  # type: ignore[import-untyped]
     import triton.language as tl  # type: ignore[import-untyped]
@@ -52,7 +54,7 @@ def bgmv_expand(
     lora_indices_tensor: torch.Tensor,
     add_inputs: bool = True,
 ):
-    return torch.ops._C_ascend.bgmv_expand(
+    torch.ops._C_ascend.bgmv_expand(
         inputs,
         lora_b_weights,
         lora_indices_tensor,
@@ -60,6 +62,7 @@ def bgmv_expand(
         0,
         output_tensor.size(1),
     )
+    return output_tensor
 
 
 def bgmv_expand_slice(
@@ -71,9 +74,10 @@ def bgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = True,
 ):
-    return torch.ops._C_ascend.bgmv_expand(
+    torch.ops._C_ascend.bgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, output_tensor, slice_offset, slice_size
     )
+    return output_tensor
 
 
 def sgmv_shrink(
@@ -105,7 +109,7 @@ def sgmv_expand(
     token_nums: int,
     add_inputs: bool = False,
 ):
-    return torch.ops._C_ascend.sgmv_expand(
+    torch.ops._C_ascend.sgmv_expand(
         inputs,
         lora_b_weights,
         lora_indices_tensor,
@@ -114,6 +118,7 @@ def sgmv_expand(
         0,
         output_tensor.size(1),
     )
+    return output_tensor
 
 
 def sgmv_expand_slice(
@@ -130,9 +135,10 @@ def sgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = False,
 ):
-    return torch.ops._C_ascend.sgmv_expand(
+    torch.ops._C_ascend.sgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, seq_len_tensor, output_tensor, slice_offset, slice_size
     )
+    return output_tensor
 
 
 _LORA_TRITON_RANKS = (8, 16, 32, 64)
@@ -327,8 +333,20 @@ if _HAS_TRITON:
 
 
 def _lora_is_capturing() -> bool:
+    if is_forward_context_available():
+        try:
+            if bool(getattr(get_forward_context(), "capturing", False)):
+                return True
+        except RuntimeError:
+            pass
+        try:
+            if bool(getattr(_EXTRA_CTX, "capturing", False)):
+                return True
+        except (AssertionError, AttributeError, RuntimeError):
+            pass
     try:
-        return is_forward_context_available() and bool(get_forward_context().capturing)
+        npu = getattr(torch, "npu", None)
+        return bool(npu is not None and npu.is_current_stream_capturing())
     except (AttributeError, RuntimeError):
         return False
 
@@ -478,12 +496,21 @@ def lora_linear(
             f"LoRA Punica wrapper id {wrapper_id} is no longer registered "
             "(the PunicaWrapperNPU instance may have been garbage-collected)."
         )
+    if getattr(wrapper, "no_lora", False):
+        return
     packed = len(lora_a_stacked) == 1 or (packed_lora_a is not None and packed_lora_b is not None)
-    use_kernel = not wrapper._single_lora_slot or not packed
+    # The direct expand kernels require hidden_in (rank) <= hidden_out (slice
+    # size). Tensor parallelism can shard an output below max_lora_rank, so
+    # fall back to the matmul path when the shape is unsupported and the mask
+    # that path needs is available.
+    rank = lora_b_stacked[0].size(-1)
+    kernel_shape_supported = all(size >= rank for size in output_slices)
+    matmul_available = wrapper._single_lora_mask is not None
+    use_kernel = (not wrapper._single_lora_slot or not packed) and (kernel_shape_supported or not matmul_available)
     if use_kernel:
         wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices)
     else:
-        if _try_lora_linear_triton(
+        if wrapper._single_lora_slot and _try_lora_linear_triton(
             wrapper,
             y,
             x,

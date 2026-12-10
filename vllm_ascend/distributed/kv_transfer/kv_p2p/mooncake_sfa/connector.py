@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
-from vllm_ascend.ascend_config import init_ascend_config
+from vllm_ascend.ascend_config import SparseKVOffloadConfig
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
     MooncakeBaseConnector,
     MooncakeConnectorV2,
@@ -57,10 +57,14 @@ class MooncakeSFACompatibleConnector(MooncakePullConnector):
 
     @staticmethod
     def _uses_sparse_offload(vllm_config: VllmConfig) -> bool:
-        config = init_ascend_config(vllm_config).sparse_kv_offload_config
-        if config is not None:
-            validate_mooncake_sfa_config(vllm_config, config)
-        return config is not None and config.enabled
+        # Selection must not initialize shared Ascend configuration before
+        # an ordinary connector enters its original initialization lifecycle.
+        additional_config = vllm_config.additional_config or {}
+        config = SparseKVOffloadConfig.from_additional_config(
+            vllm_config, additional_config.get("sparse_kv_offload_config", {})
+        )
+        validate_mooncake_sfa_config(vllm_config, config)
+        return config.enabled
 
     def get_copy_sfa_slot_bindings(self) -> dict[str, int]:
         state = getattr(self.connector_worker, "_sfa_pd_state", None)

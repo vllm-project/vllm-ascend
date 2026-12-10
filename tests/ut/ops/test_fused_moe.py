@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import ast
+import sys
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -15,6 +16,7 @@ from torch.nn import functional as F
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SituAndMul
 
+from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend import utils as ascend_utils
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -50,7 +52,258 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import super_kernel_scope, vllm_version_is
+
+
+@pytest.mark.parametrize(
+    ("parallel_mode", "multistream_overlap", "static_kernel", "expected"),
+    [
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, True, False, True),
+        (SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL, True, False, True),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, False, False, False),
+        (SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL, True, True, False),
+    ],
+)
+def test_latent_moe_uses_existing_shared_multistream_setting(
+    monkeypatch, parallel_mode, multistream_overlap, static_kernel, expected
+):
+    class SplitProjection(nn.Module):
+        def prepare_moe_overlap_input(self, hidden_states):
+            return hidden_states
+
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = SplitProjection()
+    runner.routed_output_transform = nn.Identity()
+    runner.gate = None
+    runner.routed_experts = SimpleNamespace(enable_npugraph_ex_static_kernel=static_kernel)
+    runner.ascend_shared_experts = SimpleNamespace(
+        multistream_overlap=multistream_overlap,
+        parallel_mode=lambda: parallel_mode,
+    )
+    monkeypatch.setattr(
+        fused_moe_module, "get_ascend_config", lambda: pytest.fail("The schedule should use existing runner state")
+    )
+
+    assert runner._use_latent_moe_overlap() is expected
+
+
+@pytest.mark.parametrize("has_capture_callback", [False, True])
+def test_latent_moe_topk_stream_waits_for_down_quant(monkeypatch, has_capture_callback):
+    routed = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    nn.Module.__init__(routed)
+    router = AscendFusedTopKRouter(top_k=2, global_num_experts=16)
+    if has_capture_callback:
+        router.capture_fn = MagicMock()
+    routed.router = router
+    order = MagicMock()
+    routed._select_experts = order.select
+    main, auxiliary, logits = order.main, order.auxiliary, order.logits
+    weights, ids = order.weights, order.ids
+    latent, quant_done = torch.empty(3, 8), object()
+    stream_state = {"current": main}
+    expected_stream = main if has_capture_callback else auxiliary
+
+    @contextmanager
+    def switch_stream(stream):
+        previous_stream = stream_state["current"]
+        stream_state["current"] = stream
+        try:
+            yield
+        finally:
+            stream_state["current"] = previous_stream
+
+    def select_experts(*_args):
+        assert torch.npu.current_stream() is expected_stream
+        return weights, ids
+
+    order.select.side_effect = select_experts
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream_state["current"])
+    monkeypatch.setattr(routed_experts_module, "_latent_moe_routing_stream", lambda: auxiliary)
+    monkeypatch.setattr(routed_experts_module, "npu_stream_switch", switch_stream)
+
+    selected = routed._select_experts_with_overlap(latent, logits, False, quant_done)
+
+    if has_capture_callback:
+        assert selected == (weights, ids, main.record_event.return_value)
+        assert order.mock_calls == [call.select(latent, logits, False), call.main.record_event()]
+    else:
+        assert selected == (weights, ids, auxiliary.record_event.return_value)
+        assert order.mock_calls == [
+            call.auxiliary.wait_event(quant_done),
+            call.logits.record_stream(auxiliary),
+            call.select(latent, logits, False),
+            call.auxiliary.record_event(),
+            call.main.wait_event(auxiliary.record_event.return_value),
+            call.weights.record_stream(main),
+            call.ids.record_stream(main),
+        ]
+
+
+@pytest.mark.parametrize("separate_communicators", [False, True])
+@pytest.mark.parametrize("local_tp", [False, True])
+def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communicators, local_tp):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    order = MagicMock()
+    x, logits = torch.empty(3, 8), torch.empty(3, 16)
+    latent, shared = torch.empty(3, 4), torch.empty(24, 8)
+    projection = SimpleNamespace(prepare_moe_overlap_input=order.quant, apply_projection=order.project)
+    runner.routed_input_transform = projection
+    tp_group = SimpleNamespace(world_size=1 if local_tp else 8, device_group=object())
+    finegrained_tp_group = SimpleNamespace(world_size=8, device_group=object()) if local_tp else None
+    shared_tp_group = finegrained_tp_group or tp_group
+    runner.ascend_shared_experts = SimpleNamespace(
+        prepare_input_async=order.gather, forward=order.shared, finegrained_tp_group=finegrained_tp_group
+    )
+    runner.routed_experts = SimpleNamespace(forward_impl=order.route)
+    mc2_group = SimpleNamespace(device_group=object() if separate_communicators else shared_tp_group.device_group)
+    runner.moe_config = SimpleNamespace(tp_group=tp_group, mc2_group=mc2_group, is_sequence_parallel=not local_tp)
+    runner._maybe_pad_hidden_states = lambda _shared, routed: (routed, None, None)
+    input_ready, ag_done, quant_done, topk_done, dispatch, final = (object() for _ in range(6))
+    milestones = RoutedMoEMilestones(topk_done=topk_done, routed_dispatch_start=dispatch)
+    gathered = PreparedSharedExpertInput(shared, is_gathered=True, ready_event=ag_done)
+    order.gather.return_value = gathered
+    order.project.return_value = latent
+    order.main.record_event.side_effect = [input_ready, quant_done, final]
+    order.route.return_value = (latent, milestones)
+    order.shared.return_value = x
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: order.main)
+    monkeypatch.setattr(
+        fused_moe_module,
+        "_EXTRA_CTX",
+        SimpleNamespace(moe_comm_type=MoECommType.MC2, padded_num_tokens=x.shape[0] * tp_group.world_size),
+    )
+
+    assert runner._try_forward_latent_moe_overlap(x, logits, None) == (x, latent)
+
+    expected = [
+        call.main.record_event(),
+        call.quant(x),
+        call.main.record_event(),
+        call.gather(x, input_ready=input_ready),
+        call.project(projection, order.quant.return_value),
+        call.main.wait_event(ag_done),
+        call.route(hidden_states=latent, router_logits=logits, topk_after=quant_done),
+    ]
+    if not separate_communicators:
+        expected.append(call.main.record_event())
+    expected.append(
+        call.shared(gathered, milestones, defer_output_wait=True, early_reduce_scatter=separate_communicators)
+    )
+    assert order.mock_calls == expected
+    assert milestones.shared_input_ready is topk_done
+    assert milestones.router_output_ready is dispatch
+    assert milestones.routed_finalize_done is (None if separate_communicators else final)
+
+
+@pytest.mark.parametrize(
+    ("comm_type", "draft_comm_type", "padded_rows", "tp_size", "is_sequence_parallel"),
+    [
+        (MoECommType.ALLTOALL, None, 24, 8, True),
+        (MoECommType.MC2, MoECommType.FUSED_MC2, 24, 8, True),
+        (MoECommType.MC2, None, 32, 8, True),
+        (MoECommType.MC2, None, 4, 1, False),
+        (MoECommType.MC2, None, 24, 8, False),
+    ],
+)
+def test_latent_moe_uses_standard_schedule_when_prepare_changes_rows(
+    monkeypatch, comm_type, draft_comm_type, padded_rows, tp_size, is_sequence_parallel
+):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.layer_name = "latent"
+    runner.routed_input_transform = MagicMock()
+    runner.ascend_shared_experts = MagicMock()
+    runner.routed_experts = SimpleNamespace()
+    runner.moe_config = SimpleNamespace(
+        tp_group=SimpleNamespace(world_size=tp_size), is_sequence_parallel=is_sequence_parallel
+    )
+    monkeypatch.setattr(
+        fused_moe_module,
+        "_EXTRA_CTX",
+        SimpleNamespace(
+            moe_comm_type=comm_type,
+            padded_num_tokens=padded_rows,
+            draft_moe_comm_types={runner.layer_name: draft_comm_type} if draft_comm_type is not None else None,
+        ),
+    )
+
+    assert runner._try_forward_latent_moe_overlap(torch.empty(3, 8), torch.empty(3, 16), None) is None
+    runner.ascend_shared_experts.prepare_input_async.assert_not_called()
+
+
+def test_latent_moe_fallback_does_not_submit_a_second_tp_gather(monkeypatch):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = SimpleNamespace(prepare_moe_overlap_input=MagicMock(return_value=None))
+    runner.ascend_shared_experts = MagicMock()
+    runner.routed_experts = SimpleNamespace()
+    runner.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=8), is_sequence_parallel=True)
+    main = MagicMock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
+    monkeypatch.setattr(
+        fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.MC2, padded_num_tokens=24)
+    )
+    x = torch.empty(3, 8)
+
+    assert runner._try_forward_latent_moe_overlap(x, torch.empty(3, 16), None) is None
+    runner.routed_input_transform.prepare_moe_overlap_input.assert_called_once_with(x)
+    runner.ascend_shared_experts.prepare_input_async.assert_not_called()
+    main.record_event.assert_called_once_with()
+
+
+@pytest.mark.parametrize("has_draft_route", [False, True])
+def test_latent_moe_preserves_topk_event_through_route_selection(monkeypatch, has_draft_route):
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    nn.Module.__init__(layer)
+    layer.layer_name = "latent"
+    default_comm = MoECommType.ALLGATHER if has_draft_route else MoECommType.MC2
+    routes = {layer.layer_name: MoECommType.MC2} if has_draft_route else {}
+    context = SimpleNamespace(additional_kwargs={"moe_comm_type": default_comm, "draft_moe_comm_types": routes})
+    monkeypatch.setattr(afc, "get_forward_context", lambda: context)
+    forward = MagicMock(side_effect=lambda *_: afc._EXTRA_CTX.moe_comm_type)
+    monkeypatch.setattr(layer, "_forward_with_preselected_comm", forward)
+    hidden_states, router_logits = torch.empty(3, 8), torch.empty(3, 16)
+    quant_done = object()
+
+    result = layer.forward_impl(hidden_states=hidden_states, router_logits=router_logits, topk_after=quant_done)
+
+    assert result is MoECommType.MC2
+    forward.assert_called_once_with(hidden_states, router_logits, None, quant_done)
+    assert afc._EXTRA_CTX.moe_comm_type is default_comm
+
+
+@pytest.mark.parametrize("order", [("bf16", "mxfp8"), ("mxfp8", "bf16")])
+def test_mixed_draft_experts_and_reduction_use_the_preselected_layer_route(monkeypatch, order):
+    routes = {"mxfp8": MoECommType.FUSED_MC2, "bf16": MoECommType.ALLGATHER}
+    parallel = SimpleNamespace(is_sequence_parallel=False)
+    context = SimpleNamespace(
+        additional_kwargs={"moe_comm_type": MoECommType.MC2, "draft_moe_comm_types": routes},
+        no_compile_layers={name: SimpleNamespace(moe_config=parallel) for name in routes},
+    )
+    monkeypatch.setattr(afc, "get_forward_context", lambda: context)
+    monkeypatch.setattr(custom_ops, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        AscendRoutedExperts,
+        "_forward_with_preselected_comm",
+        lambda self, *_: afc._EXTRA_CTX.moe_comm_type,
+    )
+    for name in order:
+        route = routes[name]
+        layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.layer_name = name
+        assert layer.forward_impl(hidden_states=torch.empty(0), router_logits=torch.empty(0)) is route
+        assert afc._EXTRA_CTX.moe_comm_type is MoECommType.MC2
+        runner = AscendMoERunner.__new__(AscendMoERunner)
+        torch.nn.Module.__init__(runner)
+        runner.layer_name = name
+        runner.moe_config = parallel
+        expected_reduced = name == "mxfp8"
+        assert runner._fused_output_is_reduced is expected_reduced
+        assert custom_ops._routed_output_is_reduced(name) is expected_reduced
+    assert context.additional_kwargs["draft_moe_comm_types"] == routes
 
 
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
@@ -78,6 +331,11 @@ def runtime_moe_all_reduce(monkeypatch):
     monkeypatch.setattr(fused_moe_module, "_EXTRA_CTX", context)
     monkeypatch.setattr(custom_ops, "_EXTRA_CTX", context)
     monkeypatch.setattr(custom_ops, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        custom_ops,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, device_communicator=None),
+    )
     monkeypatch.setattr(
         custom_ops,
         "tensor_model_parallel_all_reduce",
@@ -338,7 +596,10 @@ def test_unquantized_apply_builds_current_fused_experts_input(monkeypatch, moe_c
 )
 def test_runner_reduction_contract(monkeypatch, moe_comm_type, is_sequence_parallel, expected):
     runner = AscendMoERunner.__new__(AscendMoERunner)
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sequence_parallel)
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sequence_parallel,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.ascend_shared_experts = SimpleNamespace(
         parallel_mode=MagicMock(return_value=SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP)
     )
@@ -374,7 +635,13 @@ def test_final_output_never_all_reduces_sequence_shards(
     runner = AscendMoERunner.__new__(AscendMoERunner)
     runner.layer_name = "test.reduction"
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sequence_parallel)
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sequence_parallel,
+        tp_size=1,
+        ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = None
     states = torch.ones(2, 4)
@@ -393,10 +660,12 @@ def test_final_output_never_all_reduces_sequence_shards(
     )
 
     if should_reduce:
-        assert result is reduced_states
+        assert result is states
+        torch.testing.assert_close(result, reduced_states)
         all_reduce.assert_called_once_with(states)
     else:
         assert result is states
+        torch.testing.assert_close(result, torch.ones_like(states))
         all_reduce.assert_not_called()
 
 
@@ -421,7 +690,13 @@ def test_shared_output_reduction_depends_on_weight_layout(
     runner = AscendMoERunner.__new__(AscendMoERunner)
     runner.layer_name = "test.reduction"
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=False)
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=False,
+        tp_size=1,
+        ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = SimpleNamespace(parallel_mode=MagicMock(return_value=mode))
     shared_output = torch.ones(2, 4)
@@ -439,10 +714,12 @@ def test_shared_output_reduction_depends_on_weight_layout(
     )
 
     if reduce_shared:
-        assert result is reduced_output
+        assert result is shared_output
+        torch.testing.assert_close(result, reduced_output)
         all_reduce.assert_called_once_with(shared_output)
     else:
         assert result is shared_output
+        torch.testing.assert_close(result, torch.ones_like(shared_output))
         all_reduce.assert_not_called()
 
 
@@ -465,10 +742,12 @@ def test_local_shared_expert_dp_reduces_partial_routed_output(
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
     runner.ascend_shared_experts = SimpleNamespace(parallel_mode=MagicMock(return_value=mode))
     runner.routed_output_transform = None
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
     runner.moe_config = SimpleNamespace(
         is_sequence_parallel=False,
-        tp_size=2,
+        tp_size=1,
         ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
     )
     routed_output = torch.ones(2, 4)
     reduced_output = routed_output + 1
@@ -485,7 +764,8 @@ def test_local_shared_expert_dp_reduces_partial_routed_output(
     )
 
     if reduce_routed:
-        assert result is reduced_output
+        assert result is routed_output
+        torch.testing.assert_close(result, reduced_output)
         assert result_is_reduced
         all_reduce.assert_called_once_with(routed_output)
     else:
@@ -1086,7 +1366,8 @@ def test_shared_expert_mlp_path_preserves_quant_and_lora_semantics(
     gate_up_proj = SimpleNamespace()
     down_proj = SimpleNamespace()
     if has_scales:
-        gate_up_proj.weight_scale = torch.ones(1)
+        gate_up_proj.output_size_per_partition = 128
+        gate_up_proj.weight_scale = torch.ones(128)
         down_proj.weight_scale = torch.ones(1)
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=gate_up_proj,
@@ -1095,6 +1376,39 @@ def test_shared_expert_mlp_path_preserves_quant_and_lora_semantics(
     shared_experts.quant_type = quant_type
     shared_experts.lora_context = object() if has_active_lora else None
     monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: has_active_lora)
+
+    assert shared_experts._select_mlp_path() is expected_path
+
+
+@pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W4A8])
+@pytest.mark.parametrize(
+    ("width", "use_situ", "expected_path"),
+    [
+        (704, False, SharedExpertMLPPath.A8_INT_FUSED),
+        (192, False, SharedExpertMLPPath.A8_INT_FUSED),
+        (128, False, SharedExpertMLPPath.A8_INT_FUSED),
+        (352, False, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (176, False, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (64, False, SharedExpertMLPPath.LINEAR_WRAPPER),
+        (352, True, SharedExpertMLPPath.A8_INT_FUSED),
+    ],
+)
+def test_shared_expert_int_path_guards_dequant_swiglu_quant_width(
+    monkeypatch,
+    quant_type,
+    width,
+    use_situ,
+    expected_path,
+):
+    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.layer = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(output_size_per_partition=width, weight_scale=torch.ones(width)),
+        down_proj=SimpleNamespace(weight_scale=torch.ones(1)),
+    )
+    shared_experts.quant_type = quant_type
+    shared_experts.lora_context = None
+    shared_experts.situ_activation = SimpleNamespace(beta=4.0, linear_beta=25.0) if use_situ else None
+    monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
 
     assert shared_experts._select_mlp_path() is expected_path
 
@@ -1155,8 +1469,13 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
     down_output = torch.tensor([[2.0, 4.0], [6.0, 8.0]], dtype=hidden_states.dtype)
     gate_weight = torch.tensor([[1.0, 2.0]], dtype=hidden_states.dtype)
     expert_gate = MagicMock(side_effect=lambda x: (F.linear(x, gate_weight), None))
+    gate_up_width = 128
     shared_experts.layer = SimpleNamespace(
-        gate_up_proj=SimpleNamespace(weight_scale=torch.ones(4), weight_scale_fp32=torch.ones(4)),
+        gate_up_proj=SimpleNamespace(
+            output_size_per_partition=gate_up_width,
+            weight_scale=torch.ones(gate_up_width),
+            weight_scale_fp32=torch.ones(gate_up_width),
+        ),
         down_proj=SimpleNamespace(weight=torch.ones(2, 2, dtype=torch.int8), weight_scale=torch.ones(2)),
     )
     if gate_mode != "absent":
@@ -1181,7 +1500,7 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
     assert path is SharedExpertMLPPath.A8_INT_FUSED
     submitted = SubmittedSharedExpertGateUp(
         hidden_states=hidden_states,
-        gate_up=torch.ones(2, 4, dtype=torch.int32),
+        gate_up=torch.ones(2, gate_up_width, dtype=torch.int32),
         gate_up_input_scale=torch.ones(2),
         local_dp_metadata=None,
         path=path,
@@ -1374,10 +1693,12 @@ def test_w4a8_mxfp_shared_situ_uses_situ_mx_quant(monkeypatch):
         MagicMock(return_value=(quantized_input, input_scale)),
         raising=False,
     )
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace(situ_mx_quant=situ_mx_quant))
     monkeypatch.setattr(
-        shared_experts_module.torch.ops,
-        "_C_ascend",
-        SimpleNamespace(situ_mx_quant=situ_mx_quant),
+        shared_experts_module,
+        "situ_mx_quant",
+        MagicMock(side_effect=AssertionError("shared experts must import the CANN operator at the call site")),
+        raising=False,
     )
 
     output = shared_experts.forward(
@@ -1425,10 +1746,16 @@ def test_w4a8_mxfp_gate_up_waits_for_router_output(monkeypatch):
         MagicMock(return_value=(quantized_input, input_scale)),
         raising=False,
     )
-    monkeypatch.setattr(
-        shared_experts_module.torch.ops,
-        "_C_ascend",
+    monkeypatch.setitem(
+        sys.modules,
+        "cann_ops_nn",
         SimpleNamespace(situ_mx_quant=MagicMock(return_value=(quantized_act, act_scale))),
+    )
+    monkeypatch.setattr(
+        shared_experts_module,
+        "situ_mx_quant",
+        MagicMock(side_effect=AssertionError("shared experts must import the CANN operator at the call site")),
+        raising=False,
     )
 
     output = shared_experts.forward(
@@ -1754,10 +2081,12 @@ def test_k3_w4a8_mxfp_multistream_schedule_on_a3_and_a5(monkeypatch, parallel_mo
     monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: stream_state["current"])
     monkeypatch.setattr(shared_experts_module, "_EXTRA_CTX", SimpleNamespace(num_tokens=4))
     monkeypatch.setattr(shared_experts_module.torch_npu, "npu_dynamic_mx_quant", dynamic_quant, raising=False)
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", SimpleNamespace(situ_mx_quant=MagicMock(side_effect=activation)))
     monkeypatch.setattr(
-        shared_experts_module.torch.ops,
-        "_C_ascend",
-        SimpleNamespace(situ_mx_quant=MagicMock(side_effect=activation)),
+        shared_experts_module,
+        "situ_mx_quant",
+        MagicMock(side_effect=AssertionError("shared experts must import the CANN operator at the call site")),
+        raising=False,
     )
 
     result = shared_experts.forward(
@@ -1866,8 +2195,10 @@ def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypa
     gathered = torch.randn(shard_size * tp_size, 2)
     all_gather = MagicMock(return_value=gathered)
     reduce_scatter = MagicMock(return_value=torch.zeros(shard_size, 2))
+    pad_rows = MagicMock(side_effect=lambda x, rows: F.pad(x, (0, 0, 0, rows)))
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_all_gather", all_gather)
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
+    monkeypatch.setattr(shared_experts_module, "pad_rows", pad_rows)
     monkeypatch.setattr(shared_experts_module, "_EXTRA_CTX", SimpleNamespace(num_tokens=num_tokens))
 
     full_input = shared_experts._gather_sp_input(hidden_shard)
@@ -1882,19 +2213,23 @@ def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypa
     assert scattered.shape[0] == shard_size * tp_size
     torch.testing.assert_close(scattered[:num_tokens], full_output)
     if num_tokens % tp_size:
+        pad_rows.assert_called_once_with(full_output, tp_size - num_tokens % tp_size)
         torch.testing.assert_close(
             scattered[num_tokens:],
             torch.zeros(tp_size - num_tokens % tp_size, 2),
         )
+    else:
+        pad_rows.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("mode", "multistream_overlap", "starts_all_gather"),
+    ("mode", "multistream_overlap", "starts_all_gather", "reuse_input_event"),
     [
-        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, True, True),
-        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, False, False),
-        (SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP, True, False),
-        (SharedExpertParallelMode.TENSOR_PARALLEL, True, False),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, True, True, False),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, True, True, True),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, False, False, False),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP, True, False, False),
+        (SharedExpertParallelMode.TENSOR_PARALLEL, True, False, False),
     ],
 )
 def test_early_all_gather_only_runs_for_sp_with_tp_sharded_weights(
@@ -1902,6 +2237,7 @@ def test_early_all_gather_only_runs_for_sp_with_tp_sharded_weights(
     mode,
     multistream_overlap,
     starts_all_gather,
+    reuse_input_event,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.multistream_overlap = multistream_overlap
@@ -1932,13 +2268,16 @@ def test_early_all_gather_only_runs_for_sp_with_tp_sharded_weights(
     monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: auxiliary_stream)
     monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: stream_state["current"])
 
-    prepared = shared_experts.prepare_input_async(hidden_states)
+    prepared = shared_experts.prepare_input_async(hidden_states, input_ready=input_ready if reuse_input_event else None)
 
     if starts_all_gather:
         assert prepared.hidden_states is gathered_states
         assert prepared.is_gathered
         assert prepared.ready_event is all_gather_done
-        main_stream.record_event.assert_called_once_with()
+        if reuse_input_event:
+            main_stream.record_event.assert_not_called()
+        else:
+            main_stream.record_event.assert_called_once_with()
         auxiliary_stream.wait_event.assert_called_once_with(input_ready)
         all_gather.assert_called_once_with(hidden_states, dim=0)
         auxiliary_stream.record_event.assert_called_once_with()
@@ -2214,12 +2553,17 @@ def test_runner_without_routed_output_transform_does_not_defer_shared_output_joi
 
 
 @pytest.mark.parametrize(
-    "parallel_mode",
-    [SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL],
+    ("parallel_mode", "early_reduce_scatter"),
+    [
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, False),
+        (SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL, False),
+        (SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL, True),
+    ],
 )
-def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_waits_for_finalize(
+def test_sp_multistream_down_projection_overlaps_combine_and_orders_reduce_scatter(
     monkeypatch,
     parallel_mode,
+    early_reduce_scatter,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.layer = SimpleNamespace(
@@ -2289,19 +2633,15 @@ def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_wait
         PreparedSharedExpertInput(hidden_states, is_gathered=True),
         milestones,
         defer_output_wait=True,
+        early_reduce_scatter=early_reduce_scatter,
     )
 
     assert result is reduced_out
     shared_experts._gather_sp_input.assert_not_called()
-    wait_calls = auxiliary_stream.wait_event.call_args_list
-    assert wait_calls[-2].args[0] is milestones.routed_combine_start
-    assert wait_calls[-1].args[0] is milestones.routed_finalize_done
-    assert operation_order == [
-        "wait_before_combine",
-        "down_projection",
-        "wait_after_routed_finalize",
-        "reduce_scatter",
-    ]
+    expected_order = ["wait_before_combine", "down_projection"]
+    if not early_reduce_scatter:
+        expected_order.append("wait_after_routed_finalize")
+    assert operation_order == [*expected_order, "reduce_scatter"]
     auxiliary_stream.wait_event.assert_any_call(milestones.shared_activation_overlap_start)
     shared_experts.apply_activation.assert_called_once_with(part1_out)
     shared_experts.part2.assert_called_once()
@@ -2320,6 +2660,7 @@ def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_wait
         PreparedSharedExpertInput(hidden_states, is_gathered=True),
         milestones,
         defer_output_wait=False,
+        early_reduce_scatter=early_reduce_scatter,
     )
     default_stream.wait_stream.assert_called_once_with(auxiliary_stream)
 
@@ -2370,7 +2711,7 @@ def test_sequence_parallel_sedp_forward_skips_token_comms(monkeypatch):
 def test_active_shared_expert_lora_uses_dense_wrappers(monkeypatch):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.layer = SimpleNamespace(
-        gate_up_proj=SimpleNamespace(weight_scale=torch.ones(1)),
+        gate_up_proj=SimpleNamespace(output_size_per_partition=128, weight_scale=torch.ones(128)),
         down_proj=SimpleNamespace(weight_scale=torch.ones(1)),
     )
     shared_experts.multistream_overlap = False
@@ -2584,6 +2925,27 @@ def test_forward_impl_gathers_sp_input_before_routed_collectives(monkeypatch):
     assert milestones.shared_input_ready is shared_input_ready
     assert milestones.router_output_ready is shared_input_ready
     assert milestones.routed_finalize_done is routed_finalize_done
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_shared_expert_exclusion_stays_in_superkernel_capture(capture):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = None
+    runner.ascend_shared_experts = SimpleNamespace(multistream_overlap=True)
+    runner._sequence_parallel_context = MagicMock(return_value=nullcontext())
+    runner._can_overlap_sp_shared_with = MagicMock(side_effect=RuntimeError("shared expert failure"))
+
+    with (
+        patch.object(torch.npu, "super_kernel_scope_begin") as begin,
+        patch.object(torch.npu, "super_kernel_scope_end") as end,
+        pytest.raises(RuntimeError, match="shared expert failure"),
+        super_kernel_scope("full_model", capture),
+    ):
+        runner._forward_impl(torch.empty(0), torch.empty(0), None)
+
+    assert begin.call_args_list == ([call("full_model"), call(None)] if capture else [])
+    assert end.call_args_list == ([call(None), call("full_model")] if capture else [])
 
 
 def test_forward_impl_records_router_milestones(monkeypatch):
@@ -3003,6 +3365,43 @@ def test_forward_impl_keeps_full_width_input_for_shared_experts(monkeypatch):
     assert result[1] is routed_out
 
 
+def test_maybe_fused_muls_add_dispatch(monkeypatch):
+    expected = torch.empty((2, 4), dtype=torch.bfloat16)
+    fused_op = MagicMock(return_value=expected)
+    monkeypatch.setattr(torch.ops.vllm, "muls_add", fused_op, raising=False)
+    routed = torch.ones((2, 4), dtype=torch.bfloat16)
+    shared = torch.ones_like(routed)
+    runner = SimpleNamespace(
+        _explicit_muls_add=True,
+        _megamoe_shared_expert_fused=False,
+        routed_output_transform=None,
+        routed_scaling_factor=2.5,
+    )
+
+    result = AscendMoERunner._maybe_fused_muls_add(runner, shared, routed)
+    assert result is expected
+    fused_op.assert_called_once_with(routed, shared, 2.5)
+
+
+def test_maybe_fused_muls_add_skips_megamoe(monkeypatch):
+    fused_op = MagicMock()
+    monkeypatch.setattr(torch.ops.vllm, "muls_add", fused_op, raising=False)
+    routed = torch.ones((2, 4), dtype=torch.bfloat16)
+    runner = SimpleNamespace(
+        _explicit_muls_add=True,
+        _megamoe_shared_expert_fused=True,
+        routed_output_transform=None,
+        _maybe_apply_routed_scale_to_output=MagicMock(),
+        apply_routed_output_transform=MagicMock(return_value=routed),
+    )
+
+    result = AscendMoERunner._maybe_fused_muls_add(runner, None, routed)
+
+    assert result is routed
+    fused_op.assert_not_called()
+    runner._maybe_apply_routed_scale_to_output.assert_not_called()
+
+
 def _stub_moe_runner_init(
     monkeypatch,
     *,
@@ -3299,7 +3698,12 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
     nn.Module.__init__(runner)
     runner.layer_name = "test.runtime_maybe_all_reduce"
     context.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sp, tp_size=tp_size, ep_size=tp_size)
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sp,
+        tp_size=1,
+        ep_size=tp_size,
+        tp_group=SimpleNamespace(world_size=tp_size),
+    )
     runner.routed_experts = SimpleNamespace(quant_method=SimpleNamespace(has_unpadded_output=False))
     runner.routed_scaling_factor = 1.0
     runner.routed_output_transform = (lambda x: x.square()) if layout == "latent" else None

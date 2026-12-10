@@ -4,6 +4,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
@@ -41,6 +42,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     dcp_sharded: list[bool]
     local_ip: str = ""
     handshake_port: int = 0
+    hisparse_host_layers: tuple[str, ...] = ()
+    hisparse_shared_host: bool = False
 
     def __post_init__(self) -> None:
         if self.cp_kv_cache_interleave_size <= 0:
@@ -122,6 +125,12 @@ class MooncakePPTransferMetadata:
     dcp_sharded: list[bool]
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
     indexer_replication_sizes: list[int]
+    hisparse_host_layers: tuple[str, ...] = ()
+
+    @cached_property
+    def layer_name_to_index(self) -> dict[str, int]:
+        """Local lookup cache for this immutable metadata snapshot; not a wire field."""
+        return {name: index for index, name in enumerate(self.layer_names)}
 
 
 @dataclass(frozen=True)

@@ -29,16 +29,22 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.logger import logger
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.v1.kv_cache_interface import CircularBufferSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+)
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata, ModelState
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+)
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaRequestStates
@@ -48,7 +54,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reset_sparse_kv_offload_request_owners,
     update_sparse_kv_offload_metadata,
 )
-from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
+from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group, vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, ring_state_update_skipped
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -111,7 +117,8 @@ class AscendModelState(DefaultModelState):
         self._offload_live_req_ids: Collection[str] = ()
         self._offload_draft_attn_groups: list[list[AttentionGroup]] = []
         self._offload_draft_layer_names: set[str] = set()
-        sparse_cfg = get_ascend_config().sparse_kv_offload_config
+        ascend_config = get_ascend_config()
+        sparse_cfg = ascend_config.sparse_kv_offload_config
         if sparse_cfg.enabled:
             self._offload_request_identity = RequestIdentityRegistry(
                 on_wrap=lambda: reset_sparse_kv_offload_request_owners(self.vllm_config)
@@ -145,6 +152,33 @@ class AscendModelState(DefaultModelState):
                 )
                 self._offload_request_states = CopySfaRequestStates()
         self._initialize_decoder_replay()
+        if ascend_config.expert_pool_config.enabled:
+            from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
+
+            parallel = vllm_config.parallel_config
+            spec = vllm_config.speculative_config
+            if (
+                self.num_new_sampled_tokens_per_step != 1
+                or getattr(spec, "prefill_context_kv_only", False)
+                or parallel.prefill_context_parallel_size > 1
+                or parallel.decode_context_parallel_size > 1
+                or parallel.enable_dbo
+                or ascend_config.expert_offload_config.enabled
+                or ascend_config.enable_force_eplb
+            ):
+                logger.info("Expert pooling is inactive for this verification or expert-placement configuration")
+            else:
+                pool = CenterExpertPool(
+                    ascend_config.expert_pool_config,
+                    device,
+                    self.max_num_tokens,
+                    vllm_config.num_speculative_tokens + self.num_new_sampled_tokens_per_step,
+                    parallel.tensor_parallel_size,
+                )
+                count = pool.bind(model)
+                if count:
+                    self.center_expert_pool = pool
+                logger.info("Expert pooling attached to %d compatible target routers", count)
 
     def _initialize_decoder_replay(self) -> None:
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
@@ -438,6 +472,22 @@ class AscendModelState(DefaultModelState):
         set_embedding_num_tokens_padded = getattr(self.model, "set_embedding_num_tokens_padded", None)
         if set_embedding_num_tokens_padded is not None:
             set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
+        if (
+            not vllm_version_is("0.34.0")
+            and (set_embedding_num_tokens_padded is not None or getattr(self, "supports_mm_inputs", False))
+            and input_batch.num_tokens == 0
+        ):
+            # vLLM #64435 skips embedding lookup for empty local PCP batches.
+            # Ascend must still join the padded token exchange with busy peers.
+            empty_ids = input_batch.input_ids[:0]
+            if self.supports_mm_inputs:
+                self.execute_mm_encoder(scheduled_encoder_inputs)
+                mm_embeds, is_mm_embed = ModelState.gather_mm_embeddings(self, input_batch)
+                inputs_embeds = self.encoder_runner.get_inputs_embeds(empty_ids, mm_embeds, is_mm_embed)
+            else:
+                self.model.embed_input_ids(empty_ids)
+                inputs_embeds = self.inputs_embeds
+            return inputs_embeds[: input_batch.num_tokens_after_padding].zero_()
         return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
 
     def preprocess_state(
@@ -454,6 +504,12 @@ class AscendModelState(DefaultModelState):
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
+        pool = self.center_expert_pool
+        if pool is not None:
+            if self.kvpp_is_dummy_run or input_batch.is_dummy:
+                pool.clear()
+            else:
+                pool.prepare(input_batch)
         return model_inputs
 
     def prepare_engram_inputs(self, input_batch, req_states) -> dict[str, Any]:
@@ -504,8 +560,6 @@ class AscendModelState(DefaultModelState):
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
         if for_capture:
             expert_offload.prepare_capture(self.model, input_batch)
-            if self.center_expert_pool is not None:
-                self.center_expert_pool.prepare(input_batch, for_capture=True)
         # vLLM #50945 adds this contract; Ascend still disables DBO.
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
         # Legacy callers (and pre-D2H unit fixtures) build this state via

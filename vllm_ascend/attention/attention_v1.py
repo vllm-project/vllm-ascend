@@ -17,15 +17,15 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch_npu
 import vllm.envs as envs_vllm
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionBackend,
     AttentionCGSupport,
@@ -39,7 +39,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
     register_backend,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec, CrossAttentionSpec, EncoderOnlyAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -48,6 +48,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     _select_seq_lens,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
@@ -58,6 +59,10 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.compilation.updatable_graph import (
     get_capture_resource,
     register_task,
+)
+from vllm_ascend.core.kv_cache_compat import (
+    CrossAttentionSpec,
+    EncoderOnlyAttentionSpec,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -73,6 +78,35 @@ _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
+    # Standard GQA/MHA kernels (PA, FIA, DCP, and all PD connectors) consume
+    # contiguous K and V component planes within each layer's byte slice.
+    uses_contiguous_cache_components: ClassVar[bool] = True
+
+    @staticmethod
+    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        return tuple(components)
+
+    @classmethod
+    def get_runtime_shapes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapes:
+        """Describe standard GQA/MHA K/V components as [kernel_blocks, heads, tokens, bytes]."""
+        if cls is not AscendAttentionBackend:
+            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
+        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
+            raise ValueError(f"Unified runtime views do not support HND layout ({envs_vllm.VLLM_KV_CACHE_LAYOUT}).")
+        tokens = kernel_block_size or spec.num_states
+        blocks = num_blocks * (spec.num_states // tokens)
+        elem_size = get_dtype_size(spec.dtype)
+        head_size_v = getattr(spec, "head_size_v", spec.head_size)
+        return (
+            (blocks, spec.num_kv_heads, tokens, spec.head_size * elem_size),
+            (blocks, spec.num_kv_heads, tokens, head_size_v * elem_size),
+        )
 
     @staticmethod
     def get_name() -> str:
@@ -86,6 +120,15 @@ class AscendAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendAttentionBackendImpl"]:
+        from vllm_ascend.utils import is_qfa_int8_kv_quant
+
+        # get_impl_cls can run without a config context (unit tests call it
+        # bare); no config means the QFA INT8 scheme is not enabled, so fall back to
+        # the default impl.
+        if is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
+            from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
+
+            return AscendQFA3Int8Impl
         return AscendAttentionBackendImpl
 
     @staticmethod
@@ -222,6 +265,9 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
+    # Per-step scratch for the QFA INT8 backend, the same
+    # step-cache pattern as qfa_metadata_cache.
+    qfa_int8_step_cache: dict = field(default_factory=dict)
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
@@ -591,15 +637,21 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant
+            from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
 
-            # MXFP8 is switched on by --kv-cache-dtype itself, so it must
-            # not be gated by the recipe-derived C8 flag.
-            if not self.enable_c8_quant and not is_c8_mxfp_kv_quant(self.vllm_config):
+            # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
+            # they must not be gated by the recipe-derived C8 flag.
+            if (
+                not self.enable_c8_quant
+                and not is_c8_mxfp_kv_quant(self.vllm_config)
+                and not is_qfa_int8_kv_quant(self.vllm_config)
+            ):
                 raise ValueError(
                     "The current GQA‑related models adopt static quantization. "
                     "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
-                    "and the corresponding quantized weights are required."
+                    "and the corresponding quantized weights are required. Expected one of: "
+                    "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
+                    "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
                 )
         self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
         self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay

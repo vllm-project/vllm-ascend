@@ -21,7 +21,7 @@ from vllm.v1.attention.backend import (
     MLAAttentionImpl,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -41,9 +41,9 @@ from vllm_ascend.attention.sparse_flash_mla import (
     sparse_flash_mla_metadata,
 )
 from vllm_ascend.attention.utils import (
-    MLAPO_MAX_SUPPORTED_TOKENS,
     SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
     get_sfa_qsfa_packed_head_dim,
@@ -53,8 +53,6 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     split_decodes_and_prefills,
-    trans_rope_weight,
-    transdata,
     uses_pcp_sharded_layout,
     wait_for_kv_layer_from_connector,
 )
@@ -77,7 +75,6 @@ from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, 
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
-    AscendW8A8LinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -86,6 +83,7 @@ from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     dispose_layer,
+    enable_custom_op,
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_replicated_indexer,
     enable_sp,
@@ -401,6 +399,39 @@ def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
 
 class AscendSFABackend(AttentionBackend):
     accept_output_buffer: bool = True
+    # Current Ascend SFA preprocess and attention kernels require each main
+    # cache component (NoPE / RoPE, or packed rows) to stay contiguous across
+    # blocks within its layer slice.
+    uses_contiguous_cache_components: ClassVar[bool] = True
+
+    @staticmethod
+    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        return tuple(components)
+
+    @staticmethod
+    def get_runtime_shapes(
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapes:
+        """Describe the main SFA cache as [kernel_blocks, heads, tokens, bytes]."""
+        tokens = kernel_block_size or spec.num_states
+        blocks = num_blocks * (spec.num_states // tokens)
+        if spec.uses_packed_sfa_main_cache:
+            widths: tuple[int, ...] = (spec.head_size,)
+        else:
+            if spec.qk_rope_head_dim is None:
+                raise ValueError("Unpacked SFA runtime views require qk_rope_head_dim on AscendMLAAttentionSpec.")
+            rope_dim = spec.qk_rope_head_dim
+            nope_dim = spec.kv_lora_rank if spec.kv_lora_rank is not None else spec.head_size - rope_dim
+            if nope_dim < 0 or nope_dim + rope_dim != spec.head_size:
+                raise ValueError(
+                    f"Invalid split SFA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={spec.head_size}."
+                )
+            widths = (nope_dim, rope_dim)
+        elem_size = get_dtype_size(spec.dtype)
+        return tuple((blocks, spec.num_kv_heads, tokens, width * elem_size) for width in widths)
 
     @staticmethod
     def get_name() -> str:
@@ -493,6 +524,14 @@ class AscendSFABackend(AttentionBackend):
 
             return AscendSFADCPImpl
         return AscendSFAImpl
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if type(spec) is MLAAttentionSpec and spec.cache_role is SparseCacheRole.SPARSE:
+            from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
+
+            return customize_hisparse_source_spec(spec)
+        return spec
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
@@ -986,6 +1025,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
         self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
+        self.use_glm_int8_qsfa = (
+            getattr(hf_text_config, "model_type", None) == "glm_moe_dsa"
+            and get_current_hardware_profile().supports(HardwareCapability.GLM_DSA_PACKED_INT8_QSFA)
+            and enable_custom_op()
+        )
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
                 self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config
@@ -1010,8 +1054,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.hif8_kv_descale: torch.Tensor | None = None
         self.hif8_q_scale_reciprocal: torch.Tensor | None = None
         self.hif8_kv_scale_reciprocal: torch.Tensor | None = None
-
-        self.enable_mlapo = bool(get_ascend_config().enable_mlapo)
 
         self.enable_sp = enable_sp()
         self._initialize_pcp_o_proj()
@@ -1170,7 +1212,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self._quant_type = type(quant_method) if quant_method is not None else None
 
         pp_type = self._fused_preprocess_type()
-        if pp_type is not None and self._try_enable_type(pp_type, act_dtype):
+        if pp_type is not None and self._try_enable_prolog_v3(act_dtype):
             return pp_type
         return PreprocessType.NATIVE
 
@@ -1179,8 +1221,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
 
-        # PROLOG_V3 takes precedence over MLAPO and is the default fused
-        # preprocessing for quantized SFA layers in every deployment (plain
+        # PROLOG_V3 supports dynamic W8A8 and MXFP8 SFA layers in every deployment (plain
         # serving, PD KV producers and KV consumers). The C8 switches select the
         # KV cache layout and are orthogonal to this choice. Unquantized
         # layers keep the NATIVE chain outside KV consumers because the
@@ -1190,68 +1231,53 @@ class AscendSFAImpl(MLAAttentionImpl):
         if prolog_v3_eligible and (
             qt is AscendW8A8DynamicLinearMethod or qt is AscendW8A8MXFP8DynamicLinearMethod or qt is None
         ):
-            if not self._get_fused_type_unsupported_reasons(PreprocessType.PROLOG_V3):
+            if not self._get_prolog_v3_unsupported_reasons():
                 return PreprocessType.PROLOG_V3
-
-        eligible = qt is AscendW8A8LinearMethod and self.enable_mlapo
-        if eligible and not self._get_fused_type_unsupported_reasons(PreprocessType.MLAPO):
-            return PreprocessType.MLAPO
 
         return None
 
-    def _try_enable_type(self, pp_type: PreprocessType, act_dtype: torch.dtype) -> bool:
-        reasons = self._get_fused_type_unsupported_reasons(pp_type)
+    def _try_enable_prolog_v3(self, act_dtype: torch.dtype) -> bool:
+        reasons = self._get_prolog_v3_unsupported_reasons()
         if self.qk_rope_head_dim == 0 and act_dtype != torch.bfloat16:
             reasons.append("NoPE PROLOG_V3 requires bfloat16 activations.")
         if reasons:
             for msg in reasons:
                 logger.warning_once(msg)
             return False
-        if pp_type is PreprocessType.PROLOG_V3:
-            self._nope_native_indexer_query = (
-                self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
-            )
-            self._process_weights_for_fused_prolog_v3()
-        else:
-            self._process_weights_for_fused_mlapo(act_dtype)
+        self._nope_native_indexer_query = (
+            self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
+        )
+        self._process_weights_for_fused_prolog_v3()
         return True
 
-    def _get_fused_type_unsupported_reasons(self, pp_type: PreprocessType) -> list[str]:
+    def _get_prolog_v3_unsupported_reasons(self) -> list[str]:
         reasons = []
         if self.qk_rope_head_dim == 0:
-            reasons.extend(self._get_nope_prolog_unsupported_reasons(pp_type))
+            reasons.extend(self._get_nope_prolog_unsupported_reasons())
         if self.kv_a_layernorm is None or self.q_a_layernorm is None:
             reasons.append("Fused preprocessing requires q_a_layernorm and kv_a_layernorm.")
         if self.fused_qkv_a_proj is None:
-            reasons.append("fused_qkv_a_proj is None, mlapo is disabled.")
+            reasons.append("PROLOG_V3 requires fused_qkv_a_proj.")
 
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
-        if pp_type is PreprocessType.PROLOG_V3:
-            # Prolog's indexer query can carry quantization scales independently
-            # of the MLA weight type. Preserve the native query for an
-            # unquantized indexer, including layers that later toggle skip_topk.
-            if self.has_indexer:
-                wq_b = getattr(self.indexer, "wq_b", None)
-                if not hasattr(wq_b, "weight_scale") and not (self.qk_rope_head_dim == 0 and wq_b is not None):
-                    reasons.append("PROLOG_V3 requires a quantized indexer query projection.")
-            if self.enable_sparse_sfa_turboquant:
-                reasons.append("PROLOG_V3 does not support the TurboQuant 4-bit latent cache.")
-            if qt is None and self.enable_sparse_sfa_c8:
-                reasons.append("PROLOG_V3: C8 sparse requires quantized MLAPO.")
-            if getattr(self.q_proj, "_chunk_size", 0):
-                reasons.append("PROLOG_V3 does not support chunked q_proj weights yet.")
-        elif pp_type is PreprocessType.MLAPO:
-            if self.enable_sparse_sfa_turboquant:
-                reasons.append("MLAPO does not support the TurboQuant 4-bit latent cache.")
-            elif self.enable_sparse_sfa_c8:
-                reasons.append("MLAPO does not support sparse C8; use PROLOG_V3 instead.")
+        # Prolog's indexer query can carry quantization scales independently
+        # of the MLA weight type. Preserve the native query for an
+        # unquantized indexer, including layers that later toggle skip_topk.
+        if self.has_indexer:
+            wq_b = getattr(self.indexer, "wq_b", None)
+            if not hasattr(wq_b, "weight_scale") and not (self.qk_rope_head_dim == 0 and wq_b is not None):
+                reasons.append("PROLOG_V3 requires a quantized indexer query projection.")
+        if self.enable_sparse_sfa_turboquant:
+            reasons.append("PROLOG_V3 does not support the TurboQuant 4-bit latent cache.")
+        if qt is None and self.enable_sparse_sfa_c8:
+            reasons.append("PROLOG_V3: C8 sparse requires quantized projections.")
+        if getattr(self.q_proj, "_chunk_size", 0):
+            reasons.append("PROLOG_V3 does not support chunked q_proj weights yet.")
 
         return reasons
 
-    def _get_nope_prolog_unsupported_reasons(self, pp_type: PreprocessType) -> list[str]:
-        if pp_type != PreprocessType.PROLOG_V3:
-            return ["NoPE fused preprocessing requires PROLOG_V3."]
+    def _get_nope_prolog_unsupported_reasons(self) -> list[str]:
         reasons = []
         if not get_current_hardware_profile().supports(HardwareCapability.SFA_NOPE_PROLOG_V3):
             reasons.append("NoPE PROLOG_V3 requires A2/A3 hardware.")
@@ -1330,83 +1356,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         ):
             dispose_layer(self.fused_qkv_a_proj)
             dispose_layer(self.q_proj)
-            torch.npu.empty_cache()
-
-    # Processing the input parameters for MLAPO by reordering and transposing
-    # QKV(and part of Q) weight, applying RoPE-related dimension transformations,
-    # and handling quantization parameters.
-    def _process_weights_for_fused_mlapo(self, act_dtype: torch.dtype):
-        assert self.kv_a_proj_with_mqa is None
-        assert self.fused_qkv_a_proj is not None
-
-        kv_a_proj_wt = self.fused_qkv_a_proj.weight.data[..., self.q_lora_rank :].contiguous()
-        q_a_proj_wt = self.fused_qkv_a_proj.weight.data[..., : self.q_lora_rank].contiguous()
-
-        kv_a_proj_wt = kv_a_proj_wt.t().contiguous()
-        kv_a_proj_wt = trans_rope_weight(kv_a_proj_wt, self.qk_rope_head_dim)
-        kv_a_proj_wt = kv_a_proj_wt.t().contiguous()
-        wd_qkv = torch.cat((kv_a_proj_wt, q_a_proj_wt), dim=-1)
-        wd_qkv = wd_qkv.t().contiguous()
-        wd_qkv = transdata(wd_qkv, block_size=(16, 32)).unsqueeze(0).contiguous()
-        self.wd_qkv = torch_npu.npu_format_cast(wd_qkv, ACL_FORMAT_FRACTAL_NZ)
-
-        kv_a_proj_deq_scl = self.fused_qkv_a_proj.deq_scale[self.q_lora_rank :].contiguous()
-        q_a_proj_deq_scl = self.fused_qkv_a_proj.deq_scale[: self.q_lora_rank].contiguous()
-        kv_a_proj_deq_scl = kv_a_proj_deq_scl.reshape(self.kv_lora_rank + self.qk_rope_head_dim, -1).contiguous()
-        kv_a_proj_deq_scl = trans_rope_weight(kv_a_proj_deq_scl, self.qk_rope_head_dim)
-        kv_a_proj_deq_scl = kv_a_proj_deq_scl.view(self.kv_lora_rank + self.qk_rope_head_dim).contiguous()
-        self.deq_scale_qkv = torch.cat((kv_a_proj_deq_scl, q_a_proj_deq_scl), dim=-1).contiguous()
-
-        kv_a_proj_qt_bias = self.fused_qkv_a_proj.quant_bias[self.q_lora_rank :].contiguous()
-        q_a_proj_qt_bias = self.fused_qkv_a_proj.quant_bias[: self.q_lora_rank].contiguous()
-
-        kv_a_proj_qt_bias = kv_a_proj_qt_bias.reshape(self.kv_lora_rank + self.qk_rope_head_dim, -1).contiguous()
-        kv_a_proj_qt_bias = trans_rope_weight(kv_a_proj_qt_bias, self.qk_rope_head_dim)
-        kv_a_proj_qt_bias = kv_a_proj_qt_bias.view(self.kv_lora_rank + self.qk_rope_head_dim).contiguous()
-        self.quant_bias_qkv = torch.cat((kv_a_proj_qt_bias, q_a_proj_qt_bias), dim=-1).contiguous()
-
-        wu_q = self.q_proj.weight.data
-        wu_q = wu_q.t().reshape(self.num_heads, self.qk_nope_head_dim + self.qk_rope_head_dim, -1)
-        wu_q = trans_rope_weight(wu_q, self.qk_rope_head_dim)
-        wu_q = wu_q.reshape(self.num_heads * (self.qk_nope_head_dim + self.qk_rope_head_dim), -1)
-        wu_q = transdata(wu_q, block_size=(16, 32)).unsqueeze(0).contiguous()
-        self.wu_q = torch_npu.npu_format_cast(wu_q, ACL_FORMAT_FRACTAL_NZ)
-
-        qb_deq_scl = self.q_proj.deq_scale.data
-        qb_deq_scl = qb_deq_scl.reshape(self.num_heads, self.qk_nope_head_dim + self.qk_rope_head_dim, -1)
-        qb_deq_scl = trans_rope_weight(qb_deq_scl, self.qk_rope_head_dim)
-        self.qb_deq_scl = qb_deq_scl.reshape(self.num_heads * (self.qk_nope_head_dim + self.qk_rope_head_dim))
-
-        qb_qt_bias = self.q_proj.quant_bias.data
-        qb_qt_bias = qb_qt_bias.reshape(self.num_heads, self.qk_nope_head_dim + self.qk_rope_head_dim, -1)
-        qb_qt_bias = trans_rope_weight(qb_qt_bias, self.qk_rope_head_dim)
-        self.qb_qt_bias = qb_qt_bias.reshape(self.num_heads * (self.qk_nope_head_dim + self.qk_rope_head_dim))
-
-        device = self.q_proj.weight.device
-        self.gamma1 = self.q_a_layernorm.weight.data  # type: ignore[union-attr]
-        self.beta1 = self.q_a_layernorm.bias.data  # type: ignore[union-attr]
-        self.gamma2 = self.kv_a_layernorm.weight.data  # type: ignore[union-attr]
-        self.quant_scale0 = self.fused_qkv_a_proj.input_scale.data
-        self.quant_offset0 = self.fused_qkv_a_proj.input_offset.data
-        self.quant_scale1 = self.q_proj.input_scale.data
-        self.quant_offset1 = self.q_proj.input_offset.data
-        self.ctkv_scale = torch.tensor([1], dtype=act_dtype, device=device)
-        self.q_nope_scale = torch.tensor([1], dtype=act_dtype, device=device)
-
-        # On KV consumers (decode-only) MLAPO uses the transformed weights built above;
-        # the original fused_qkv_a_proj/q_proj weights and quant params are no longer
-        # referenced, so drop them to save memory.
-        if (
-            self.vllm_config.kv_transfer_config is not None
-            and self.vllm_config.kv_transfer_config.is_kv_consumer
-            and self.vllm_config.scheduler_config.max_num_batched_tokens <= MLAPO_MAX_SUPPORTED_TOKENS
-        ):
-            self.fused_qkv_a_proj.weight = None
-            self.fused_qkv_a_proj.deq_scale = None
-            self.fused_qkv_a_proj.quant_bias = None
-            self.q_proj.weight = None
-            self.q_proj.deq_scale = None
-            self.q_proj.quant_bias = None
             torch.npu.empty_cache()
 
     def forward_mha(
@@ -1789,73 +1738,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         elif self._quant_type is None:
             q_c = None
 
-        return hidden_states, ql_nope, q_pe, q_c
-
-    def _sfa_preprocess_mlapo(
-        self,
-        hidden_states: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, ...],
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        *,
-        num_input_tokens: int = 0,
-        attn_metadata: M | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
-    ]:
-        """A3 MLAPO via ``torch.ops._C_ascend.mla_preprocess`` (W8A8, ≤ 1024 tokens)."""
-        k_nope, k_pe = kv_cache[0], kv_cache[1]
-        ql_nope = torch.empty(
-            (num_input_tokens, self.W_UK_T.shape[0], k_nope.shape[-1]),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        q_pe = torch.empty(
-            (num_input_tokens, self.W_UK_T.shape[0], k_pe.shape[-1]),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        q_c = torch.empty(
-            (num_input_tokens, self.q_lora_rank),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        torch.ops._C_ascend.mla_preprocess(
-            hidden_states,
-            self.wd_qkv,
-            self.deq_scale_qkv,
-            self.gamma1,
-            self.beta1,
-            self.wu_q,
-            self.qb_deq_scl,
-            self.gamma2,
-            cos,
-            sin,
-            self.W_UK_T,
-            k_nope,
-            k_pe,
-            slot_mapping,
-            quant_scale0=self.quant_scale0,
-            quant_offset0=self.quant_offset0,
-            bias0=self.quant_bias_qkv,
-            quant_scale1=self.quant_scale1,
-            quant_offset1=self.quant_offset1,
-            bias1=self.qb_qt_bias,
-            ctkv_scale=self.ctkv_scale,
-            q_nope_scale=self.q_nope_scale,
-            cache_mode="krope_ctkv",
-            quant_mode="per_tensor_quant_asymm",
-            enable_inner_out=True,
-            q_out0=ql_nope,
-            kv_cache_out0=k_nope,
-            q_out1=q_pe,
-            kv_cache_out1=k_pe,
-            inner_out=q_c,
-        )
         return hidden_states, ql_nope, q_pe, q_c
 
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
@@ -2287,12 +2169,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         actual_seq_lengths_key = attn_metadata.seq_lens
         topk_num_tokens = num_input_tokens or hidden_states.shape[0]
 
-        fused_type: PreprocessType = self.preprocess_type
-        # PROLOG_V3 serves every attention state (decode, spec decoding and
-        # prefill); only MLAPO carries a per-call token-count limit.
-        if self.preprocess_type == PreprocessType.MLAPO and num_input_tokens > MLAPO_MAX_SUPPORTED_TOKENS:
-            fused_type = PreprocessType.NATIVE
-
         # IMPORTANT!
         # NOTE: With PIECEWISE ACL graphs, this method is executed in
         # eager-mode PyTorch. Even view and slice operations can add CPU
@@ -2305,10 +2181,10 @@ class AscendSFAImpl(MLAAttentionImpl):
         if gate_hidden_states is not None:
             gate_hidden_states = gate_hidden_states[:num_input_tokens]
 
-        if fused_type == PreprocessType.NATIVE and gate_hidden_states is not None:
+        if self.preprocess_type == PreprocessType.NATIVE and gate_hidden_states is not None:
             gate_hidden_states = hidden_states
 
-        if fused_type != PreprocessType.NATIVE:
+        if self.preprocess_type == PreprocessType.PROLOG_V3:
             self._start_o_proj_weight_gather()
             # Keep the raw hidden states for the indexer's k path: the fused
             # preprocess below returns new tensors and does not modify this
@@ -2327,31 +2203,20 @@ class AscendSFAImpl(MLAAttentionImpl):
                 assert fused_slots is not None and attn_metadata.pcp_prolog_global_slots is not None, (
                     "PCP fused preprocessing requires slots prepared by the metadata builder."
                 )
-            if fused_type == PreprocessType.PROLOG_V3:
-                if self.pcp_enabled and not gather_pcp_kv:
-                    # Reuse the builder's local view to cache the int64 conversion across layers.
-                    fused_slots = attn_metadata.slot_mapping
-                hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_prolog_v3(
-                    hidden_states=hidden_states,
-                    kv_cache=kv_cache,
-                    cos=cos,
-                    sin=sin,
-                    # npu_mla_prolog_v3 requires int64 cache indices; reuse
-                    # the per-step conversion so all layers of a step share
-                    # one Cast kernel (the .to() inside is a no-op on int64).
-                    slot_mapping=_int64_kv_slots(fused_slots, attn_metadata),
-                    attn_metadata=attn_metadata,
-                )
-            else:
-                hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_mlapo(
-                    hidden_states=hidden_states,
-                    kv_cache=kv_cache,
-                    cos=cos,
-                    sin=sin,
-                    slot_mapping=fused_slots,
-                    num_input_tokens=num_input_tokens,
-                    attn_metadata=attn_metadata,
-                )
+            if self.pcp_enabled and not gather_pcp_kv:
+                # Reuse the builder's local view to cache the int64 conversion across layers.
+                fused_slots = attn_metadata.slot_mapping
+            hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_prolog_v3(
+                hidden_states=hidden_states,
+                kv_cache=kv_cache,
+                cos=cos,
+                sin=sin,
+                # npu_mla_prolog_v3 requires int64 cache indices; reuse
+                # the per-step conversion so all layers of a step share
+                # one Cast kernel (the .to() inside is a no-op on int64).
+                slot_mapping=_int64_kv_slots(fused_slots, attn_metadata),
+                attn_metadata=attn_metadata,
+            )
             if gather_pcp_kv:
                 self._sync_pcp_kv_cache(kv_cache, attn_metadata)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
@@ -2482,6 +2347,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         ):
             self._finalize_o_proj(attn_output, dst)
 
+        # Save after O projection for every layer, including shared-index
+        # layers. AscendStore records the compute-stream event in save_kv_layer.
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
 
         return output
