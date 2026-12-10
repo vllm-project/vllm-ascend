@@ -41,6 +41,7 @@ class Backend:
         self.calls = []
         self.fail = False
         self.bad_slot = None
+        self.bad_token = None
 
     def start(self):
         return SimpleNamespace(received=0, fired_at=-1, reason="", rule="", failed=False)
@@ -49,7 +50,7 @@ class Backend:
         self.calls.append(rows)
         events = []
         for slot, (state, row) in enumerate(zip(states, rows)):
-            if slot == self.bad_slot:
+            if slot == self.bad_slot or self.bad_token in row:
                 state.failed = True
                 raise ValueError("invalid token in this request")
             state.received += len(row)
@@ -185,19 +186,23 @@ class ProductionPatternTests(_PatternFixture):
         self.assertNotIn("new", self.det._states)
 
     def test_old_row_keeps_other_snapshot_indices(self):
-        snap = self.snapshot(["old", "live", "clean"], [[4, 4], [9], [2]])
+        snap = self.snapshot(["old", "live", "clean"], [[4, 4], [1, 9], [2]])
         store = RequestGuardStore.get()
         store.clear("old", detectors=self.manager)
         self.sampled(["old"], [[5]])
         # The stale snapshot reaches an unread token in the new request with the same ID.
         store.append_output_ids("old", [9])
         alerts = self.manager.run_after_sample_cpu(snap)
-        self.assertEqual([(a.req_id, a.req_idx) for a in alerts], [("live", 1)])
-        self.assertEqual(self.backend.calls, [[[5]], [[9], [2]]])
+        (hit,) = alerts
+        self.assertEqual(
+            (hit.req_id, hit.req_idx, hit.detail["fired_at"], hit.detail["reason"]), ("live", 1, 2, "test reason")
+        )
+        self.assertEqual(self.manager.run_after_sample_cpu(snap), [])
+        self.assertEqual(self.backend.calls, [[[5]], [[1, 9], [2]]])
         self.det.check_all([[7], [8], [6]], snap.req_ids, expected_states=snap.request_states)
         self.assertEqual(self.backend.calls[-1], [[6]])
         self.assertEqual(store.new_output_ids_since("old", 0)[1], [5, 9])
-        self.assertEqual(store.new_output_ids_since("live", 0)[1], [9, 8])
+        self.assertEqual(store.new_output_ids_since("live", 0)[1], [1, 9, 8])
 
     def test_repeat_report_uses_current_request_after_batch_reorder(self):
         import numpy as np
@@ -350,24 +355,6 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual(self.backend.calls, [[[7, 9]]])
         self.assertEqual([(alert.req_id, alert.detail["fired_at"]) for alert in alerts], [("live", 4)])
 
-    def test_batch_sparse_alerts_and_cumulative_dedup(self):
-        alerts = self.sampled(["a", "b"], [[1, 9], [2]])
-        self.assertEqual(
-            [(a.req_id, a.detail["fired_at"], a.detail["reason"]) for a in alerts], [("a", 2, "test reason")]
-        )
-        self.assertEqual(self.backend.calls, [[[1, 9], [2]]])
-        self.det.check_all(None, ["a", "b"])
-        self.assertEqual(len(self.backend.calls), 1)
-        self.sampled(["a", "b"], [[3], [4]])
-        self.assertEqual(self.backend.calls[-1], [[4]])
-
-    def test_finish_consumes_unread_suffix_and_preserves_tail_incident(self):
-        RequestIoSnapshotManager.get().append_batch(["a"], [[1, 2, 3]])
-        alerts = self.manager.finish_requests(["a"])
-        self.assertEqual(alerts[0].detail, dict(fired_at=3, reason="tail", rule="tail.rule"))
-        self.assertEqual(self.det._consumed_len["a"], 3)
-        self.assertEqual(self.manager.finish_requests(["a"]), [])
-
     def test_disable_reenable_rejects_queued_old_snapshot(self):
         old = self.snapshot(["a"], [[1]])
         epoch = self.det.epoch
@@ -405,19 +392,6 @@ class ProductionPatternTests(_PatternFixture):
         state.output_token_ids.clear()
         alerts = self.sampled(["a"], [[9]])
         self.assertEqual(alerts[0].detail["fired_at"], 1)
-
-    def test_old_cpu_job_cannot_pin_or_unpin_reused_id(self):
-        store = RequestGuardStore.get()
-        old = store.get_or_create("a")
-        store.add_cpu_jobs(["a"])
-        store.clear("a", detectors=self.manager)
-        new = store.get_or_create("a")
-        store.add_cpu_jobs(["a"])
-        stale = {"a": ref(old)}
-        store.add_cpu_jobs(["a"], expected_states=stale)
-        self.assertEqual(new.cpu_jobs, 1)
-        store.finish_cpu_jobs(["a"], expected_states=stale)
-        self.assertEqual(new.cpu_jobs, 1)
 
     def test_reap_cleans_up_after_finish_error(self):
         if importlib.util.find_spec("vllm") is None:
@@ -653,19 +627,30 @@ class ProductionPatternTests(_PatternFixture):
                 action.assert_called_once()
                 detector.assert_called_once()
 
-    def test_old_cleanup_does_not_clear_new_native_state(self):
+    def test_stale_jobs_cannot_pin_unpin_or_clear_a_reused_id(self):
+        store = RequestGuardStore.get()
         self.sampled(["a"], [[1]])
-        old = RequestGuardStore.get().get_state("a")
-        RequestGuardStore.get().clear("a", detectors=self.manager)
+        old = store.get_or_create("a")
+        store.add_cpu_jobs(["a"])
+        store.clear("a", detectors=self.manager)
         self.assertNotIn("a", self.det._states)
+
         (alert,) = self.sampled(["a"], [[9]])
         self.assertEqual(alert.detail["fired_at"], 1)
         native = self.det._states["a"]
+        new = store.get_or_create("a")
+        store.add_cpu_jobs(["a"])
+        stale = {"a": ref(old)}
+        store.add_cpu_jobs(["a"], expected_states=stale)
+        self.assertEqual(new.cpu_jobs, 1)
+        store.finish_cpu_jobs(["a"], expected_states=stale)
+        self.assertEqual(new.cpu_jobs, 1)
         self.manager.clear_finished("a", expected_state=old)
         self.assertIs(self.det._states["a"], native)
 
     def test_finish_exception_keeps_earlier_tail_alerts(self):
         self.sampled(["a", "b"], [[1], [1, 2]])
+        RequestIoSnapshotManager.get().append_batch(["a"], [[2, 3]])
         finish = self.backend.finish
 
         def finish_one(state):
@@ -677,7 +662,10 @@ class ProductionPatternTests(_PatternFixture):
             # First failure arms the bounded retry; the retried finish fails
             # again and quarantines only "b" ("a"'s tail alert survives).
             alerts = self.manager.finish_requests(["a", "b"])
-        self.assertEqual([a.req_id for a in alerts], ["a"])
+        (alert,) = alerts
+        self.assertEqual((alert.req_id, alert.detail), ("a", dict(fired_at=3, reason="tail", rule="tail.rule")))
+        self.assertEqual(self.det._consumed_len["a"], 3)
+        self.assertEqual(self.manager.finish_requests(["a"]), [])
         self.assertIn("b", self.det._failed)
 
     def test_skipped_request_without_native_state_is_fully_cleaned(self):
@@ -772,17 +760,8 @@ class ProductionPatternTests(_PatternFixture):
         # drain, healthy slot still drains (the retry pass must not be
         # mistaken for a stalled drain).
         RequestIoSnapshotManager.get().append_batch(["bad", "good"], [[1], [2, 3]])
-        feed = self.backend.feed_events
-
-        def fail_bad_row(states, rows):
-            for i, row in enumerate(rows):
-                if 1 in row:  # the invalid token lives in "bad" only
-                    states[i].failed = True
-                    raise ValueError("invalid token in this request")
-            return feed(states, rows)
-
-        with patch.object(self.backend, "feed_events", side_effect=fail_bad_row):
-            alerts = self.manager.finish_requests(["bad", "good"])
+        self.backend.bad_token = 1
+        alerts = self.manager.finish_requests(["bad", "good"])
         self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("good", 2)])
         self.assertEqual(self.det._failed, {"bad"})
 
@@ -940,20 +919,53 @@ class NativePatternTests(_PatternFixture):
         )
 
     def test_native_block_boundaries_tail_and_first_alert(self):
-        for length in (0, 63, 64, 65, 95, 96, 127, 128, 129):
-            for width in (1, 17, 64, 129):
-                self.det.on_disabled()
-                RequestGuardStore.reset_for_tests()
-                self.det._backend = self.native(self.tables, think_end=None)
-                tokens = (list(range(32)) * 5)[:length]
-                alerts = []
-                for offset in range(0, length, width):
-                    alerts.extend(self.sampled(["native"], [tokens[offset : offset + width]]))
-                self.assertEqual(len(alerts), int(length >= 128), (length, width))
-                alerts.extend(self.manager.finish_requests(["native"]))
-                actual = [(a.detail["fired_at"], a.detail["reason"], a.detail["rule"]) for a in alerts]
-                expected = [] if length < 96 else [(min(length, 128), "exact_x3", "vllm[32,2000]x3")]
-                self.assertEqual(actual, expected, (length, width))
+        from vllm_ascend.observability.runtime_guard.native_pattern import REASONS, RULES
+        from vllm_ascend.observability.runtime_guard.native_pattern.reference import ReferenceDetector
+
+        native = self.det._backend = self.native(self.tables)
+        ref = ReferenceDetector(self.tables)
+        self.assertEqual((native.reasons, native.rules), (ref.reasons, ref.rules))
+        self.assertEqual((REASONS[1], RULES[1]), ("exact_x3", "vllm[32,2000]x3"))
+
+        def events(alerts):
+            return [(a.detail["fired_at"], a.detail["reason"], a.detail["rule"]) for a in alerts]
+
+        # At 96 tokens only finish can fire. From 128 onwards sampling must
+        # keep the first hit even if the same chunk continues with clean tokens.
+        stream = list(range(32)) * 4 + list(range(128, 190))
+        for tokens, width, fired_at in (
+            ([], 1, None),
+            (stream[:63], 17, None),
+            (stream[:64], 64, None),
+            (stream[:65], 1, None),
+            (list(range(1, 80)), 17, None),
+            (stream[:95], 17, None),
+            (stream[:96], 96, 96),
+            (stream[:127], 64, 127),
+            (stream[:128], 1, 128),
+            (stream[:128], 128, 128),
+            (stream[:129], 17, 128),
+            (stream, len(stream), 128),
+        ):
+            with self.subTest(length=len(tokens), width=width):
+                rid = f"{len(tokens)}-{width}"
+                state, alerts = ref.start(), []
+                for offset in range(0, len(tokens), width):
+                    rows = [tokens[offset : offset + width]]
+                    batch = self.sampled([rid], rows)
+                    self.assertEqual(events(batch), [event[1:] for event in ref.feed_events([state], rows)])
+                    alerts.extend(batch)
+                self.assertEqual(len(alerts), int(fired_at == 128))
+                if alerts:
+                    self.assertEqual(alerts[0].detail["output_token_count"], len(tokens))
+                alerts.extend(self.manager.finish_requests([rid]))
+                result = ref.finish(state)
+                self.assertEqual(
+                    events(alerts), [(result.fired_at, result.reason, result.rule)] if result.is_ill else []
+                )
+                self.assertEqual(
+                    events(alerts), [] if fired_at is None else [(fired_at, "exact_x3", "vllm[32,2000]x3")]
+                )
 
     def test_queued_alert_uses_the_wave_containing_fired_at(self):
         self.det._backend = self.native(self.tables)
@@ -1010,13 +1022,6 @@ class NativePatternTests(_PatternFixture):
         alert = processor._handle_alert.call_args.args[0]
         self.assertEqual((alert.detail["fired_at"], alert.wave), (96, 2))
         self.assertIsNone(store.get_state("reused"))
-
-    def test_burst_alert_survives_a_clean_tail_in_the_same_sample(self):
-        self.det._backend = self.native(self.tables)
-        tokens = list(range(32)) * 4 + list(range(128, 190))
-        (alert,) = self.sampled(["a"], [tokens])
-        self.assertEqual((alert.detail["reason"], alert.detail["fired_at"]), ("exact_x3", 128))
-        self.assertEqual(alert.detail["output_token_count"], len(tokens))
 
     def test_reaper_recovers_first_native_tail_alert(self):
         detector = self.native(self.tables)
@@ -1208,29 +1213,6 @@ class PatternParityTests(unittest.TestCase):
             marker=np.zeros(256, np.int32),
             sentence_end=np.zeros(256, np.int32),
         )
-
-    def test_parity_exact_period_and_clean(self):
-        from vllm_ascend.observability.runtime_guard.native_pattern import REASONS, RULES
-
-        native, ref = self.native_cls(self.tables), self.ref_cls(self.tables)
-        self.assertEqual((REASONS[1], RULES[1]), ("exact_x3", "vllm[32,2000]x3"))
-        self.assertEqual(native.reasons, ref.reasons)
-        self.assertEqual(native.rules, ref.rules)
-        cases = {
-            "clean": list(range(1, 80)),
-            "exact_x3": (list(range(32)) * 5)[:128],
-            "exact_x3_short": (list(range(32)) * 3),
-            "no_fire_short": list(range(32)) * 2,
-        }
-        for name, tokens in cases.items():
-            with self.subTest(name=name):
-                for width in (1, 17, 64, 96, 129):
-                    with self.subTest(width=width):
-                        ns, rs = native.start(), ref.start()
-                        for offset in range(0, len(tokens), width):
-                            rows = [tokens[offset : offset + width]]
-                            self.assertEqual(native.feed_events([ns], rows), ref.feed_events([rs], rows))
-                        self.assertEqual(native.finish(ns), ref.finish(rs))
 
     def test_think_end_preserves_run_across_block_boundary(self):
         # Different raw IDs avoid exact repeats. Each contributes five copies
