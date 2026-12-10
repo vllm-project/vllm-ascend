@@ -2055,6 +2055,7 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         return config, worker
 
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
     )

@@ -354,6 +354,23 @@ class TestNPUWorker(TestBase):
         )
         for cache_dtype, dtype_map, expected_dtype, enable_sleep_mode in cases:
             with self.subTest(cache_dtype=cache_dtype):
+                # Reset decorator-level mocks per case: subTest iterations
+                # share them, while the asserts below count calls per case.
+                for mocked in (
+                    mock_profiler_wrapper,
+                    mock_check_ascend_device_type,
+                    mock_init_ascend_config,
+                    mock_get_ascend_config,
+                    mock_register_ascend_customop,
+                    mock_register_atb_extensions,
+                    mock_ops,
+                    mock_adapt_patch,
+                ):
+                    mocked.reset_mock()
+                # configure_ascend_file_logging() creates directories under
+                # str(ascend_log_path); a fresh mock keeps that path unique
+                # across cases instead of colliding with the previous one.
+                mock_init_ascend_config.return_value = MagicMock()
                 self.model_config_mock.enable_sleep_mode = enable_sleep_mode
                 mock_ops.register_dummy_fusion_op.return_value = None
                 mock_ascend_config = MagicMock()
@@ -1534,6 +1551,10 @@ class TestNPUWorker(TestBase):
         )
         for name, enforce_eager, expected_sizes, expect_capture, expected_log_count in cases:
             with self.subTest(case=name):
+                # Reset decorator-level mocks per case: the asserts below
+                # count calls within a single case only.
+                mock_warm_up_atb.reset_mock()
+                mock_logger.reset_mock()
                 from vllm_ascend.worker.worker import NPUWorker
 
                 with (

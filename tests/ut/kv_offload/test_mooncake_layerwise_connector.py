@@ -1510,6 +1510,10 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         # has_sync_kv_loads=True: pre-forward load does not prepare twice.
         for has_sync_kv_loads in (False, True):
             with self.subTest(has_sync_kv_loads=has_sync_kv_loads):
+                # Each case needs a fresh worker/connector: the step counters
+                # asserted in _run_producer_steps are per-case absolutes, and
+                # the fixture built in setUp would carry calls over.
+                self.setUp()
                 self._run_producer_steps(has_sync_kv_loads=has_sync_kv_loads)
 
     def test_empty_producer_step_resets_state_without_sending(self):
