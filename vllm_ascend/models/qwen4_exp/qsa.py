@@ -713,6 +713,8 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     # vLLM pool, while each individual page remains dense.
     uses_descriptor_cache_view = True
     uses_qsa_page_major_kv_view = True
+    # QSA consumes persistent attention buffers populated before draft replay.
+    draft_graph_uses_persistent_params = True
 
     @staticmethod
     def get_name() -> str:

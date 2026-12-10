@@ -191,9 +191,15 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
-        assert self.update_stream is not None
-
         attn_backend = self.speculator.attn_backend
+        if getattr(attn_backend, "draft_graph_uses_persistent_params", False):
+            logger.info_once(
+                "Draft ACL graph uses persistent attention parameters without rebinding (%s).",
+                "prefill" if self.is_draft_model_prefill else "decode",
+            )
+            return super().run_fullgraph(desc)
+
+        assert self.update_stream is not None
         draft_vllm_config = self.speculator.draft_vllm_config
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,

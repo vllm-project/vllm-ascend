@@ -205,6 +205,23 @@ def test_draft_decode_capture_respects_moe_comm_policy(
     assert compilation.decode_cudagraph_capture_request_sizes == [1, 2, 3, 4]
 
 
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_run_fullgraph_with_persistent_draft_attention_params(is_prefill):
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.update_stream = None
+    manager.is_draft_model_prefill = is_prefill
+    manager.speculator = SimpleNamespace(
+        attn_backend=SimpleNamespace(draft_graph_uses_persistent_params=True),
+        build_draft_attn_metadatas=MagicMock(),
+    )
+    desc = SimpleNamespace(num_tokens=5)
+    result = object()
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", return_value=result) as replay:
+        assert manager.run_fullgraph(desc) is result
+    replay.assert_called_once_with(desc)
+    manager.speculator.build_draft_attn_metadatas.assert_not_called()
+
+
 def test_run_fullgraph_uses_updatable_graph():
     """Verify full-graph replay uses the updatable graph path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
