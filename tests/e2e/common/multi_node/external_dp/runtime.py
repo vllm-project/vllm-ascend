@@ -51,10 +51,10 @@ MOONCAKE_LIBRARY_PATHS = (
     "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages",
 )
 # A3 memcache engines join the pool with zero local capacity; a standalone
-# provider owns the DRAM tier on every node. Size it for the pooled prefix
-# working set plus concurrent tails, not for the whole host memory.
+# provider owns the DRAM tier on every node. Keep it at the 20GB tier used by
+# the A3 separated-deployment guide so the host still has room for the engines.
 MEMCACHE_STANDALONE_DRAM_SIZE = os.environ.get(
-    "KV_POOL_MEMCACHE_STANDALONE_DRAM", "48GB"
+    "KV_POOL_MEMCACHE_STANDALONE_DRAM", "20GB"
 )
 PRIMARY_NODE_INDEX = 0
 TEMPLATE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")

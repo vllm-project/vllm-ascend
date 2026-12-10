@@ -185,20 +185,22 @@ def test_dsv4_flash_0731_mooncake_dp4_colocation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Two-node disaggregated PD: node 0 prefill (DP2 x TP1 x PCP8) and node 1
-# decode (DP16 x TP1), following the A3 series deployment in
+# Two-node disaggregated PD: node 0 prefill (DP4 x TP4), node 1 decode
+# (DP8 x TP2), following the A3 deployment in
 # docs/source/tutorials/models/DeepSeek-V4-Flash.md.
 # ---------------------------------------------------------------------------
-PD_ACCURACY_TOKENS = 128 * 1024 + 4  # 131,076
 PD_LCM_BLOCK_SIZE = 16384
-PD_PERF_PROMPT_TOKENS = 128 * 1024  # 131,072
-# 118,016 of 131,072 tokens (90.04%) are shared; every request recomputes its
-# own 13,056-token tail in 32-token blocks.
-PD_PERF_SHARED_TOKENS = 922 * 128  # 118,016
-PD_PERF_SEED_BLOCK_TOKENS = DSV4_BLOCK_SIZE
-PD_MAX_MODEL_LEN = 132096
-# A memcache and a mooncake variant run as separate CI jobs; keep their
-# control ports distinct so a local two-case run does not collide.
+# Accuracy/hit input: four whole lcm pages plus a 4-token tail.
+PD_ACCURACY_TOKENS = 4 * PD_LCM_BLOCK_SIZE + 4  # 65,540
+# Perf input: the pool stores whole lcm pages only, so the shared prefix is
+# four pages and the unique tail stays inside the fifth, which the store skips.
+# 65,536 of 72,817 tokens (90.0%) are reused and both legs recompute the same
+# 7,281-token tail.
+PD_PERF_SHARED_TOKENS = 4 * PD_LCM_BLOCK_SIZE  # 65,536
+PD_PERF_PROMPT_TOKENS = PD_PERF_SHARED_TOKENS + PD_PERF_SHARED_TOKENS // 9  # 72,817
+PD_PERF_SEED_BLOCK_TOKENS = DSV4_BLOCK_SIZE  # 32
+PD_MAX_MODEL_LEN = max(PD_ACCURACY_TOKENS, PD_PERF_PROMPT_TOKENS) + 128  # 72,945
+# One control port per backend so a local two-case run does not collide.
 PD_CONTROL_PORTS = {"memcache": 19555, "mooncake": 19556}
 
 PD_ENV_COMMON = {
@@ -233,8 +235,6 @@ PD_PREFILL_ARGS = [
     "${DP_RPC_PORT}",
     "--tensor-parallel-size",
     "${TP_SIZE}",
-    "--prefill-context-parallel-size",
-    "${CP_SIZE}",
     "--enable-expert-parallel",
     "--seed",
     "1024",
@@ -242,8 +242,12 @@ PD_PREFILL_ARGS = [
     "dsv4",
     "--max-model-len",
     str(PD_MAX_MODEL_LEN),
+    # Keep prefill chunks on the pool page boundary: the store saves whole lcm
+    # pages, and matching chunk boundaries keeps the cold and pool-hit runs
+    # computing the same pages. TP4 sharding leaves the headroom a 16K chunk
+    # needs, so it no longer competes with the activation budget.
     "--max-num-batched-tokens",
-    "16384",
+    str(PD_LCM_BLOCK_SIZE),
     "--max-num-seqs",
     "16",
     "--no-disable-hybrid-kv-cache-manager",
@@ -252,8 +256,6 @@ PD_PREFILL_ARGS = [
     "--no-enable-prefix-caching",
     "--model-loader-extra-config",
     '{"enable_multithread_load": true, "num_threads": 128}',
-    "--speculative-config",
-    '{"num_speculative_tokens": 5, "method": "dspark", "enforce_eager": true}',
     "--trust-remote-code",
     "--block-size",
     "32",
@@ -298,10 +300,13 @@ PD_DECODE_ARGS = [
     "dsv4",
     "--max-model-len",
     str(PD_MAX_MODEL_LEN),
+    # The perf watch drives 16 requests at a time and decode no longer runs
+    # speculative drafts, so 32 sequences and a 128-token batch leave headroom
+    # without reserving scheduler space the workload never uses.
     "--max-num-batched-tokens",
-    "480",
+    "128",
     "--max-num-seqs",
-    "60",
+    "32",
     "--async-scheduling",
     "--block-size",
     "32",
@@ -323,8 +328,6 @@ PD_DECODE_ARGS = [
     "0.95",
     "--quantization",
     "ascend",
-    "--speculative-config",
-    '{"num_speculative_tokens": 5, "method": "dspark"}',
     "--compilation-config",
     '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
     # Fused MC2 is disabled on both engines for this deployment.
@@ -400,6 +403,8 @@ def _pd_kv_pool(backend: str) -> dict[str, Any]:
             "config": {
                 "metadata_server": "P2PHANDSHAKE",
                 "protocol": "ascend",
+                # Each worker mounts its own host-DRAM segment at connector
+                # start; 8GB holds the shared prefix plus staging headroom.
                 "global_segment_size": "8GB",
             },
         }
@@ -421,7 +426,7 @@ def _pd_kv_pool(backend: str) -> dict[str, Any]:
 
 
 def _pd_config_mapping(backend: str = "memcache") -> dict[str, Any]:
-    """Two-node PD: node 0 prefill (DP2 x TP1 x PCP8), node 1 decode (DP16 x TP1).
+    """Two-node PD: node 0 prefill (DP4 x TP4), node 1 decode (DP8 x TP2).
 
     The memcache and mooncake variants share every flag and only differ in the
     pool block, the AscendStore backend name, the lookup RPC port and the
@@ -454,22 +459,20 @@ def _pd_config_mapping(backend: str = "memcache") -> dict[str, Any]:
                 "node_index": 0,
                 "port_start": 7100,
                 "dp_rpc_port": 12321,
-                "dp_size": 2,
-                "dp_size_local": 2,
+                "dp_size": 4,
+                "dp_size_local": 4,
                 "dp_rank_start": 0,
-                "tp_size": 1,
-                "cp_size": 8,
+                "tp_size": 4,
                 "dp_address": "${NODE_0_IP}",
             },
             {
                 "node_index": 1,
                 "port_start": 7100,
                 "dp_rpc_port": 12321,
-                "dp_size": 16,
-                "dp_size_local": 16,
+                "dp_size": 8,
+                "dp_size_local": 8,
                 "dp_rank_start": 0,
-                "tp_size": 1,
-                "cp_size": 1,
+                "tp_size": 2,
                 "dp_address": "${NODE_1_IP}",
             },
         ],
@@ -491,10 +494,6 @@ def _run_pd_case(backend: str, case_name: str) -> None:
         lcm_block_size=PD_LCM_BLOCK_SIZE,
         control_port=PD_CONTROL_PORTS[backend],
         block_size=DSV4_BLOCK_SIZE,
-        # DSpark drops the trailing shared block(s), so gate the hit floor.
-        hit_lower_bound=True,
-        # DSpark cold/hit generation is not bit-identical across legs.
-        check_output=False,
         token_identity=False,
         perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
         perf_shared_tokens=PD_PERF_SHARED_TOKENS,
@@ -509,27 +508,27 @@ def _run_pd_case(backend: str, case_name: str) -> None:
 @pytest.mark.e2e_coverage(
     arch="moe",
     feature="prefix_caching,chunked_prefill,long_sequence",
-    parallel="DP,TP,PCP",
+    parallel="DP,TP",
     deploy="pd_disaggregation",
     hardware="A3",
     quantization="W8A8",
     graph_mode="full_decode_only",
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv4_flash_0731_pd_memcache_128k() -> None:
-    _run_pd_case("memcache", "nightly_dsv4_flash_0731_pd_memcache_128k")
+def test_dsv4_flash_0731_pd_memcache_64k() -> None:
+    _run_pd_case("memcache", "nightly_dsv4_flash_0731_pd_memcache_64k")
 
 
 @pytest.mark.e2e_model(DSV4_0731_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
     feature="prefix_caching,chunked_prefill,long_sequence",
-    parallel="DP,TP,PCP",
+    parallel="DP,TP",
     deploy="pd_disaggregation",
     hardware="A3",
     quantization="W8A8",
     graph_mode="full_decode_only",
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv4_flash_0731_pd_mooncake_128k() -> None:
-    _run_pd_case("mooncake", "nightly_dsv4_flash_0731_pd_mooncake_128k")
+def test_dsv4_flash_0731_pd_mooncake_64k() -> None:
+    _run_pd_case("mooncake", "nightly_dsv4_flash_0731_pd_mooncake_64k")

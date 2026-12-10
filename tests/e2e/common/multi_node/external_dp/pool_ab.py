@@ -34,8 +34,10 @@ from tests.e2e.common.multi_node.external_dp.external_dp_config import (
 from tests.e2e.common.multi_node.external_dp.runtime import (
     ExternalDPProxyLauncher,
     ExternalDPServerManager,
+    RankProcess,
     build_proxy_server_cmd,
     create_kv_pool_manager,
+    rank_label,
     wait_ranks_ready,
 )
 from tests.e2e.common.multi_node.external_dp.utils import read_log_tail, start_logged_process
@@ -74,6 +76,49 @@ POOL_METRICS = (
 
 
 LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_LOG_ERROR_TAIL_LINES", "200"))
+# The transfer backend logs this once per rank after its host segment is
+# mounted and registered with the pool; until then a request can hang in the
+# PD handshake even though the rank already answers health checks.
+POOL_MOUNT_MARKER = b"Mounting segment"
+POOL_MOUNT_POLL_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_POLL_S", "5"))
+POOL_MOUNT_TIMEOUT_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_TIMEOUT_S", "300"))
+
+
+def _wait_pool_mounts(case_name: str, rank_processes: list[RankProcess], *, timeout: float) -> None:
+    """Block until every local rank has mounted its pool segment.
+
+    Ranks report healthy long before the KV transfer backend finishes
+    allocating and mounting host segments, so the first request can reach the
+    proxy while the connector is still starting. Poll the rank logs instead of
+    relying on a fixed delay, and give up at ``timeout`` so a genuinely broken
+    mount still fails through its own timeout with a useful log tail.
+    """
+    if not rank_processes:
+        return
+    pending = {log_file: rank_label(rank) for _process, rank, log_file in rank_processes}
+    started = time.monotonic()
+    while pending:
+        for log_file in list(pending):
+            with contextlib.suppress(OSError):
+                if POOL_MOUNT_MARKER in log_file.read_bytes():
+                    pending.pop(log_file)
+        if not pending:
+            break
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            labels = ", ".join(sorted(pending.values()))
+            print(
+                f"[kv_pool_pd] leg={case_name} pool segments still not mounted "
+                f"after {int(elapsed)}s: {labels}",
+                flush=True,
+            )
+            return
+        time.sleep(POOL_MOUNT_POLL_SECONDS)
+    print(
+        f"[kv_pool_pd] leg={case_name} pool segments mounted on all "
+        f"{len(rank_processes)} local rank(s)",
+        flush=True,
+    )
 
 
 def _dump_leg_logs(case_name: str, node_index: int) -> None:
@@ -529,8 +574,15 @@ def _driver_leg(
                     kill_process_group=True,
                 ) as proxy:
                     proxy.wait_ready(timeout=PROXY_READY_TIMEOUT_SECONDS)
-                    # Ranks turn healthy before the KV transfer backend finishes
-                    # mounting, so let it settle before the first request.
+                    # The proxy and the ranks are up before the pool backend
+                    # finishes mounting, so wait for the mounts and only then
+                    # let the backend settle before the first request.
+                    if use_pool:
+                        _wait_pool_mounts(
+                            case_name,
+                            manager.rank_processes,
+                            timeout=POOL_MOUNT_TIMEOUT_SECONDS,
+                        )
                     settle_seconds = float(os.environ.get("KV_POOL_PD_LEG_SETTLE_S", "60"))
                     if settle_seconds > 0:
                         time.sleep(settle_seconds)
@@ -604,11 +656,26 @@ def _run_follower_legs(
                             rank_processes=manager.rank_processes,
                             startup_diagnostics=True,
                         )
+                        if use_pool:
+                            # Report ready only once this node can serve pool
+                            # traffic; otherwise the driver's first request can
+                            # race the local segment mounts.
+                            _wait_pool_mounts(
+                                leg,
+                                manager.rank_processes,
+                                timeout=POOL_MOUNT_TIMEOUT_SECONDS,
+                            )
                         channel.send({"event": "ready"})
                         stop = channel.recv()
                         if stop.get("cmd") != "stop":
                             raise RuntimeError(f"expected stop, got {stop!r}")
                     channel.send({"event": "stopped"})
+                except Exception:
+                    # The driver only prints its own node; surface this node's
+                    # rank and proxy tails so a failed leg stays diagnosable.
+                    with contextlib.suppress(Exception):
+                        _dump_leg_logs(leg, node_index)
+                    raise
                 finally:
                     # Archive before the exception unwinds so failed legs still upload.
                     with contextlib.suppress(Exception):
