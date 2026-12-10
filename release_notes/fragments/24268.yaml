@@ -1,0 +1,4 @@
+pr: 24268
+entries:
+  - category: bugfix
+    text: Fixed the 310P v2 sampler emitting EOS or a stop token before the requested minimum output length, including during multi-token prediction.
