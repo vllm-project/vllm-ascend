@@ -922,7 +922,7 @@ class TestKVPoolScheduler(unittest.TestCase):
     def test_request_finished_frees_immediately(self, mock_client_cls):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
-        cases = (
+        cases: tuple[tuple[bool, list[int], str], ...] = (
             # (tracker, blocks, description): no tracker means nothing was
             # saved, so there is nothing to send asynchronously
             (False, [1, 2], "no_tracker"),
@@ -1496,7 +1496,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_build_connector_meta_finished_req(self, mock_client_cls):
-        cases = (
+        cases: tuple[tuple[set[str], set[str], str], ...] = (
             # (finished_req_ids, preempted_req_ids, description)
             ({"r1"}, set(), "finished_req"),
             (set(), {"r1"}, "preempted_req"),
