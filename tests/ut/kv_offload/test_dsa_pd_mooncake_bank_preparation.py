@@ -300,7 +300,7 @@ def test_failed_event_is_discarded_only_after_successful_stream_drain():
     assert not bank.inflight_owners and target_ref() is None
 
 
-def test_staging_growth_cannot_drop_an_allocation_that_failed_to_drain(monkeypatch):
+def test_staging_growth_is_rejected_without_dropping_the_registered_allocation(monkeypatch):
     reader = make_reader(MagicMock(), kv_registry=registry)
     previous = reader._dsa_pd_mooncake_staging_tensor
     bank = reader._get_dsa_pd_mooncake_staging_banks(1, 2, True)[0]
@@ -310,9 +310,11 @@ def test_staging_growth_cannot_drop_an_allocation_that_failed_to_drain(monkeypat
     reader.block_len_per_addr = [[2 * ALIGNMENT]]
     allocate = MagicMock(side_effect=AssertionError("allocated before drain"))
     monkeypatch.setattr(torch, "empty", allocate)
-    with pytest.raises(RuntimeError, match="stream failed"):
+    with pytest.raises(RuntimeError, match="capacity is fixed"):
         reader._ensure_dsa_pd_mooncake_staging_tensor()
     assert reader._dsa_pd_mooncake_staging_tensor is previous
+    assert bank.inflight_owners == [(previous,)]
+    bank.stream.synchronize.assert_not_called()
     allocate.assert_not_called()
 
 

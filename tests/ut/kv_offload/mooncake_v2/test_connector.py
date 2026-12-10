@@ -76,7 +76,6 @@ def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None
 def test_facade_delegates_scheduler_methods() -> None:
     connector = make_facade()
     scheduler = connector.connector_scheduler
-    assert isinstance(scheduler, MagicMock)
     request = MagicMock()
     blocks = MagicMock()
     output = MagicMock()
@@ -95,7 +94,6 @@ def test_facade_delegates_scheduler_methods() -> None:
 def test_facade_delegates_worker_methods_and_metadata() -> None:
     connector = make_facade()
     worker = connector.connector_worker
-    assert isinstance(worker, MagicMock)
     worker.get_finished.return_value = ({"sent"}, {"received"})
     results = KVConnectorTransferResults(
         finished_sending={"sent"}, finished_recving={"received", "failed"}, failed_recving={"failed"}
@@ -196,6 +194,7 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
     register_connector()
     monkeypatch.setitem(KVConnectorFactory._registry, "HiSparseConnector", lambda: MooncakeBaseConnector)
     config = SimpleNamespace(
+        additional_config={},
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_consumer",
@@ -224,9 +223,6 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
     )
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import connector as compatible
 
-    monkeypatch.setattr(
-        compatible, "init_ascend_config", lambda _config: SimpleNamespace(sparse_kv_offload_config=None)
-    )
     children = AscendMultiConnector._get_connector_classes_and_configs(config)  # type: ignore[arg-type]
     assert [connector_cls for connector_cls, _ in children] == [
         MooncakeBaseConnector,
@@ -235,13 +231,14 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
         MooncakePushConnector,
     ]
     config_without_hisparse = SimpleNamespace(
+        additional_config={},
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_consumer",
             kv_connector_extra_config={
                 "connectors": config.kv_transfer_config.kv_connector_extra_config["connectors"][1:]
             },
-        )
+        ),
     )
     children_without_hisparse = AscendMultiConnector._get_connector_classes_and_configs(config_without_hisparse)  # type: ignore[arg-type]
     assert [connector_cls for connector_cls, _ in children_without_hisparse] == [

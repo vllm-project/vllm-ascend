@@ -33,8 +33,8 @@ Valid action names: `report`, `dump_kv`. ActionQueue capacity is a fixed interna
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `auto_max_times` | int | `0` | Max auto `dump_kv` captures per process lifetime. `0` disables auto dump quota. Once drain creates a TP0 shard directory for an arm, that arm counts even if the copy or skip-marker write fails. Arm-time request metadata alone does not count. |
-| `auto_cooldown_seconds` | float | `300` | Minimum seconds between auto dumps. Refunding an arm clears its cooldown. |
+| `auto_max_times` | int | `0` | Max auto `dump_kv` captures **per EngineCore / DP replica process** lifetime (not cluster-global). `0` disables auto dump. Allows exactly N successful consumes (`total_count` reaches N; the N+1-st is `quota_exceeded`). An arm that produces **no** KV snapshots (`no_tensors` / `empty_block_ids`) **refunds** the unit and clears cooldown. Partial D2H (at least one `.pt` queued) keeps the unit. Multi-DP sharing one `dump_dir`: expect up to about `auto_max_times × DP` req trees. Count dumps by `request_info.json` (or `.pt`), not by `dp*_tp*` shard folders. |
+| `auto_cooldown_seconds` | float | `300` | Minimum seconds between auto dumps after a kept consume. Arm skips use `cooldown_active` (distinct from `quota_exceeded`). Refunding an empty arm clears cooldown. |
 | `manual_dump` | bool \| int | `false` | Manual dump watermark: `false`, positive int N (catch-up: dump once per armed wave while process `done < N`; **prefer bump 1→2→3**), or `true` (continuous; **not recommended**). Never rewritten by the process. If disk value ≤ `done`, skip. Setting N=5 with `done=0` fires about five dumps across subsequent waves. Reports / `.pt` carry `manual_dump_count` (1-based seq). Multi-DP: each replica tracks its own `done`. **Ops:** start the server first, then raise N in the live JSON (hot-reload required). |
 | `dump_dir` | str \| null | derived | KV dump root (default `<report_dir>/kv_cache`). Layout: `<dump_root>/<incident_type>/<req_id>/dp*_tp*_pp*_pcp*_dcp*/*.pt`. Coverage is last PP × all TP (not other PP). |
 
@@ -75,6 +75,7 @@ Handlers record a metric when its declared level is less than or equal to this v
 
 Stop-detect is controlled by `report.max_per_req` (write-full), not a shared detector flag.
 Default `actions.defaults.on_trigger` includes ``report``.
+Detector thresholds are heuristics: see [Runtime Guard — Missed detections and false alerts](../feature_guide/runtime_guard.md#missed-detections-and-false-alerts) for known cases where an incident can be missed or an alert misattributed.
 
 Detector JSON sections are declared on each detector class (`schema`) and
 registered in `runtime_config.detector_catalog` — add/remove a detector there
@@ -86,7 +87,7 @@ Each nested detector section supports:
 |-----|------|-------------|
 | `enabled` | bool | Master switch (default `false`) |
 | `on_trigger` | list[str] | Override actions for this incident type |
-| `dump_kv` | object | Per-type dump options: `scope` (`request` \| `all_requests`). Finish-wave arms still dump; artifacts may set `request_finished_at_dump: true` (KV may already be freed/reused — treat as suspect). Dump dirs use `dp*_tp*_pp*_pcp*_dcp*` (PCP and DCP ranks). Per-layer block tables follow `kv_cache_groups` (hybrid / draft). See [Runtime Guard — Feature compatibility](../feature_guide/runtime_guard.md#feature-compatibility). |
+| `dump_kv` | object | Per-type dump options: `scope` (`request` \| `all_requests`). Finish-wave arms are marked `request_finished_at_dump`. A copy whose request/block mapping can no longer be verified produces a skip marker. Dump dirs use `dp*_tp*_pp*_pcp*_dcp*` (PCP and DCP ranks). Per-layer block tables follow `kv_cache_groups` (hybrid / draft). See [Runtime Guard — Feature compatibility](../feature_guide/runtime_guard.md#feature-compatibility). |
 
 ### spec_acceptance
 

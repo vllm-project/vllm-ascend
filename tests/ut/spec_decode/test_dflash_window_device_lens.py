@@ -31,23 +31,30 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
 
 
 @pytest.mark.parametrize(
-    ("impl_cls", "causal", "band", "error"),
+    ("impl_cls", "causal", "provider", "error"),
     [
-        (AscendMLAImpl, True, False, None),
-        (AscendMLAImpl, True, True, None),
-        (AscendMLAImpl, False, False, "must be causal"),
-        (AscendMlaDCPImpl, True, False, "decode context parallelism"),
+        (AscendMLAImpl, True, "fia", None),
+        (AscendMLAImpl, True, "flashmla", None),
+        (AscendMLAImpl, True, "a3", None),
+        (AscendMLAImpl, False, "fia", "must be causal"),
+        (AscendMlaDCPImpl, True, "fia", "cannot use decode context parallelism"),
+        (AscendMlaDCPImpl, True, "flashmla", "cannot use decode context parallelism"),
+        (AscendMlaDCPImpl, True, "a3", "cannot use decode context parallelism"),
+        (AscendMlaDCPImpl, False, "fia", "must be causal"),
     ],
 )
-def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
+def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, error):
     window = impl_cls.__new__(impl_cls)
-    window.sliding_window, window.use_flashmla = 1024, band
+    window.sliding_window = 1024
+    window.use_flashmla = provider == "flashmla"
+    window.use_a3_mla_sink = provider == "a3"
     layers = {"window": SimpleNamespace(impl=window, get_attn_backend=lambda: AscendMLABackend)}
     full = AscendMLAImpl.__new__(AscendMLAImpl)
     full.sliding_window = None
     layers["full"] = SimpleNamespace(impl=full, get_attn_backend=lambda: AscendMLABackend)
 
     spec = _spec([0])
+    spec.context_kv_only = False
     spec.device = torch.device("cpu")
     spec.max_num_tokens = 8
     spec.draft_kv_cache_group_ids = [0]
@@ -65,16 +72,21 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
         ]
         for name, state in states.items()
     ]
-    monkeypatch.setattr(dflash_speculator_module, "detect_draft_attn_architecture", lambda _: ("MLA", band, False))
+    monkeypatch.setattr(
+        dflash_speculator_module,
+        "detect_draft_attn_architecture",
+        lambda _groups, **_kwargs: ("MLA", provider == "flashmla", provider == "a3"),
+    )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[*layers, "target"])])
-    monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *args: None)
+    monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(dflash_speculator_module, "get_layers_from_vllm_config", lambda *args: layers)
 
     if error:
         with pytest.raises(ValueError, match=error):
-            spec.set_attn(None, cache, None, None, None)
+            spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
     else:
-        spec.set_attn(None, cache, None, None, None)
+        spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
+        band = provider != "fia"
         assert spec._windowed_fia_layers == (() if band else ("window",))
         assert spec._windowed_flashmla_builders == ((states["window"],) if band else ())
 
@@ -142,6 +154,53 @@ def test_mla_draft_eager_and_acl_get_exact_lengths(monkeypatch):
             assert lengths.device.type == "cpu" and lengths.dtype == torch.int32
             assert lengths.tolist() == kv_lens
         supplied.clear()
+
+
+def test_full_proposal_skips_only_metadata_rebuilt_on_replay(monkeypatch):
+    spec = _spec([1034, 1040, 0, 0])
+    spec.query_cudagraph_manager = dflash_speculator_module.DFlashAclGraphManager.__new__(
+        dflash_speculator_module.DFlashAclGraphManager
+    )
+    built = {"draft.0": SimpleNamespace(decode=SimpleNamespace(actual_seq_lengths_q=[]))}
+    calls = []
+
+    def upstream_build(*args, **kwargs):
+        calls.append(kwargs["batch_desc"].cg_mode)
+        return built
+
+    monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", upstream_build)
+    _capture_factory(monkeypatch, [])
+    full_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4)
+    eager_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=16, num_reqs=2)
+
+    def build(desc):
+        return spec._build_uniform_attn_metadata(
+            num_reqs=2,
+            batch_desc=desc,
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=spec.input_buffers.seq_lens,
+            step=8,
+            causal=True,
+        )
+
+    with draft_metadata_request_count(spec, 2):
+        assert build(full_desc) is None
+        assert calls == []
+        assert spec.build_draft_attn_metadatas(4, spec.input_buffers.seq_lens) == [built]
+        assert calls == [CUDAGraphMode.FULL]
+        assert spec._building_replay_metadata is False
+        assert build(eager_desc) is built
+        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE]
+
+        spec.attn_backends = {"draft.0": dflash_speculator_module.AscendFlashAttentionBackend}
+        assert build(full_desc) is built
+        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL]
+
+        spec.attn_backends = {"draft.0": AscendMLABackend}
+        spec.use_a3_mla_sink = True
+        assert build(full_desc) is None
+        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL]
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])

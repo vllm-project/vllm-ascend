@@ -6,6 +6,37 @@
 # Add `/weekly <name> --a3-560t` cases under the dedicated `a3-560t` section.
 # Every YAML-driven case must set `config_base_path` to its model-family directory.
 # Multi-node YAML files declare their DP mode through `dp_load_balancing`.
+# Runner label families a PR-triggered /weekly run may use even when the exact
+# label is not referenced by any test entry in this file. Python `re.fullmatch`
+# patterns; only this base-branch copy is trusted as an allowlist, the ./pr/
+# checkout copy is never read. Covers the NPU test pools; the -0 dispatch
+# boxes and CPU pools are deliberately left out (a base entry referencing
+# them exactly is still trusted).
+
+allowed_runner_patterns:
+  # A2 (a2b3) pool, incl. the dedicated a2b3 loop machines
+  - '^linux-aarch64-a2b3-[1-9][0-9]*$'
+  - '^linux-aarch64-a2b3-loop-[1-9][0-9]*$'
+  # 310P pool
+  - '^linux-aarch64-310p-[1-9][0-9]*$'
+  # A3 pools: 800I A2 base machines, 800I, 800T, dedicated loop machines
+  - '^linux-aarch64-a3-[1-9][0-9]*$'
+  - '^linux-aarch64-a3-800i-[1-9][0-9]*$'
+  - '^linux-aarch64-a3-800t-[1-9][0-9]*$'
+  - '^linux-aarch64-a3-loop-[1-9][0-9]*$'
+  # A5 pool
+  - '^linux-aarch64-a5-[1-9][0-9]*$'
+  # Cloud karc-fed pools (A2 + A3-800I)
+  - '^linux-aarch64-a2b3-karc-fed-[0-9]+$'
+  - '^linux-aarch64-a3-800i-karc-fed-[0-9]+$'
+  # Cloud-only a2b3 nightly-fed pool (federation members: ascend-hk-001,
+  # wlcb-001; no production alias, so the exact label must be used)
+  - '^linux-aarch64-a2b3-nightly-fed-[0-9]+$'
+  # A5 fed pools (wlcb002 / 950pr / 950dt / generic), incl. the -0 hosts
+  - '^linux-aarch64-a5-wlcb002-[0-9]+$'
+  - '^linux-aarch64-a5-950pr-fed-[0-9]+$'
+  - '^linux-aarch64-a5-950dt-fed-[0-9]+$'
+  - '^linux-aarch64-a5-fed-[0-9]+$'
 
 a2:
   accuracy:

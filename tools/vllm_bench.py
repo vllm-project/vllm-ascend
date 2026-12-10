@@ -86,14 +86,13 @@ class VllmbenchRunner:
         self._performance_verify()
 
     def _concat_config_args(self, vllm_bench_cmd):
-        if "ignore_eos" in self.config:
-            if self.config["ignore_eos"]:
-                self.config["ignore_eos"] = ""
-            else:
-                self.config.pop("ignore_eos")
         for key, value in self.config.items():
-            key = "--" + key.replace("_", "-")
-            vllm_bench_cmd += [key, str(value)]
+            flag = "--" + key.replace("_", "-")
+            if flag == "--ignore-eos":
+                if value:
+                    vllm_bench_cmd.append(flag)
+            else:
+                vllm_bench_cmd.extend((flag, str(value)))
 
     def __enter__(self):
         return self

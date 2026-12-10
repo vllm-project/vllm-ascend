@@ -20,7 +20,7 @@ from vllm.utils.network_utils import get_open_port
 from vllm_ascend.distributed.eplb import eplb_state as ascend
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.patch.platform import patch_eplb
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 
 _RANKS = 2
 _SLOTS = 2
@@ -121,7 +121,10 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
             consumed_event=upstream.CpuGpuEvent(),
             is_last_result=layer == len(old) - 1,
         )
-        upstream._move_to_workspace(model_state=model_state, ep_rank=rank)
+        if vllm_version_is("0.34.0"):
+            upstream._move_to_workspace(model_state=model_state, ep_rank=rank)
+        else:
+            upstream.EplbState.model_state_cls._move_to_workspace(model_state, ep_rank=rank)
         torch.testing.assert_close(weights[layer][0].cpu(), weight_for(target, layer), rtol=0, atol=0)
 
     # 2. Improved ratio (1.04) before second rearrangement: rank 0 writes target, worse ratio (1.6) keeps it.

@@ -89,6 +89,8 @@ import regex as re
 from vllm import SamplingParams
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig, MooncakeKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import (
@@ -108,6 +110,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     extract_pool_answer,
     snapshot_metrics,
 )
+from vllm_ascend.utils import vllm_version_is
 
 MODEL = os.environ.get("QWEN38_POOL_MODEL", "Eco-Tech/Qwen3.8-27B-w8a8")
 # Performance is measured the way a serving workload meets the pool - and the
@@ -600,6 +603,20 @@ def _memcache_pool_config(tier_ssd: bool) -> MemcacheKVPoolConfig:
     )
 
 
+class PoolOnlyAsyncScheduler(AsyncScheduler):
+    """Keep aligned Mamba states while measuring only connector hits."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        cache = self.kv_cache_manager
+        cache.enable_caching = False
+        cache.block_pool.enable_caching = False
+        for manager in cache.coordinator.single_type_managers:
+            manager.enable_caching = False
+            if isinstance(manager, MambaManager):
+                manager.keep_decode_resume_state = False
+
+
 @contextmanager
 def _leg(
     use_pool: bool,
@@ -629,9 +646,15 @@ def _leg(
             enable_chunked_prefill=True,
             disable_log_stats=False,
             async_scheduling=True,
-            mamba_cache_mode="align",
             compilation_config={"cudagraph_mode": "PIECEWISE" if use_layerwise else "FULL_DECODE_ONLY"},
         )
+        if vllm_version_is("0.34.0"):
+            kwargs["mamba_cache_mode"] = "align"
+        elif use_pool:
+            # Main requires prefix caching to allocate transferable Mamba
+            # states. Disable the local lookups and writes in the scheduler.
+            kwargs["enable_prefix_caching"] = True
+            kwargs["scheduler_cls"] = PoolOnlyAsyncScheduler
         if use_pool:
             if backend == "mooncake":
                 # Official A2 pool environment (KV pool guide): A2 (and A3 on
