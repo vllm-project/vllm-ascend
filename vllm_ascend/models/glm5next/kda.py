@@ -33,19 +33,14 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
-from vllm_ascend.ops.triton.kda.block_verify import (
-    BLOCK_VERIFY_HEAD_COUNTS,
-    BLOCK_VERIFY_MAX_WINDOW,
-    BLOCK_VERIFY_MIN_REQUEST_HEADS,
-    BLOCK_VERIFY_MIN_WINDOW,
-    KDABlockVerifyWorkspace,
-)
+from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -389,43 +384,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             num_spec=self.num_spec,
         )
 
-    def _init_block_verify_workspace(self, max_num_seqs: int) -> KDABlockVerifyWorkspace | None:
-        if not get_ascend_config().enable_kda_recoverssm_block_verify:
+    def _init_chunked_verify_workspace(self, max_num_seqs: int) -> KDAChunkedVerifyWorkspace | None:
+        if not self.use_recoverssm or self.pcp_size != 1:
+            return None
+        if not get_current_hardware_profile().supports(HardwareCapability.KDA_CHUNKED_VERIFY):
+            return None
+        if self.get_state_dtype()[1] != torch.bfloat16:
             return None
 
-        window = self.num_spec + 1
-        reasons = []
-        if not self.use_recoverssm:
-            reasons.append("requires --use-replayssm")
-        if not BLOCK_VERIFY_MIN_WINDOW <= window <= BLOCK_VERIFY_MAX_WINDOW:
-            reasons.append(
-                f"requires {BLOCK_VERIFY_MIN_WINDOW - 1} to {BLOCK_VERIFY_MAX_WINDOW - 1} "
-                f"speculative tokens (got {self.num_spec})"
-            )
-        if self.pcp_size != 1:
-            reasons.append(f"requires PCP=1 (got {self.pcp_size})")
-        state_dtype = self.get_state_dtype()[1]
-        if state_dtype != torch.bfloat16:
-            reasons.append(f"requires BF16 KDA state (got {state_dtype})")
-        if self.local_num_heads not in BLOCK_VERIFY_HEAD_COUNTS:
-            reasons.append(
-                f"requires one of {BLOCK_VERIFY_HEAD_COUNTS} local KDA head counts (got {self.local_num_heads})"
-            )
-        request_heads = max_num_seqs * self.local_num_heads
-        if request_heads < BLOCK_VERIFY_MIN_REQUEST_HEADS:
-            reasons.append(
-                f"requires at least {BLOCK_VERIFY_MIN_REQUEST_HEADS} request-head pairs "
-                f"(--max-num-seqs={max_num_seqs}, local KDA heads={self.local_num_heads}, got {request_heads})"
-            )
-        if reasons:
-            logger.warning_once("Ignoring enable_kda_recoverssm_block_verify. Block Verify %s.", " and ".join(reasons))
-            return None
-
-        workspace = KDABlockVerifyWorkspace.for_worker(
-            max_num_seqs, self.local_num_heads, self.A_log.device, window=window
+        workspace = KDAChunkedVerifyWorkspace.for_worker(
+            max_num_seqs, self.local_num_heads, self.A_log.device, window=self.num_spec + 1
         )
         if workspace is not None:
-            logger.info_once("Enabled KDA RecoverSSM block verification for MTP%d.", self.num_spec)
+            logger.info_once("Enabled KDA RecoverSSM chunked verification for MTP%d.", self.num_spec)
         return workspace
 
     def __init__(
@@ -539,7 +510,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
         self.recoverssm_records: AscendKDARecords | None = None
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-        block_workspace = self._init_block_verify_workspace(max_num_seqs)
+        chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
         if self.use_recoverssm:
             # Importing Kimi's package can load FLA and initialize an NPU.
             # Defer it until the worker has selected its device.
@@ -552,7 +523,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.A_log.device,
-                block_workspace=block_workspace,
+                chunked_workspace=chunked_workspace,
             )
 
         self.g_b_proj = column_linear(
@@ -909,7 +880,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    block_workspace=records.block_workspace,
+                    chunked_workspace=records.chunked_workspace,
                 )
             else:
                 spec_output = recurrent_kda(

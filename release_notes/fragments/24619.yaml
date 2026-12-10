@@ -1,0 +1,6 @@
+pr: 24619
+entries:
+  - category: performance
+    text: GLM-5.3-Flash automatically uses chunked KDA verification on Atlas A3 for eligible ReplaySSM decode batches with two to five speculative tokens.
+    model: GLM-5.3-Flash
+    hardware: [A3]

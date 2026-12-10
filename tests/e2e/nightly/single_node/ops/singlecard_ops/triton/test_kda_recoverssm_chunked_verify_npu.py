@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Block Verify must preserve the existing Verify and Commit contract."""
+"""Chunked Verify must preserve the existing Verify and Commit contract."""
 
 from types import SimpleNamespace
 
@@ -18,8 +18,9 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_kda_recoverssm
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_kda_recoverssm_npu import (
     reference as fp64_reference,
 )
-from vllm_ascend.ops.triton.kda import block_verify, recoverssm  # noqa: E402
-from vllm_ascend.ops.triton.kda.block_verify import KDABlockVerifyWorkspace  # noqa: E402
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile  # noqa: E402
+from vllm_ascend.ops.triton.kda import chunked_verify, recoverssm  # noqa: E402
+from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace  # noqa: E402
 
 DIM = 128
 WINDOW = 6
@@ -29,6 +30,8 @@ LOWER_BOUND = -5.0
 def _requires_npu():
     if not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
+    if not get_current_hardware_profile().supports(HardwareCapability.KDA_CHUNKED_VERIFY):
+        pytest.skip("requires Atlas A3 chunked verification support")
 
 
 def _make_inputs(lengths, heads):
@@ -89,7 +92,7 @@ def _verify(inputs, rec, workspace, lower_bound=LOWER_BOUND, *, window=WINDOW):
         out=rec.out,
         decay_cache=rec.decay_cache,
         normalized_key_cache=rec.normalized_key_cache,
-        block_workspace=workspace,
+        chunked_workspace=workspace,
     )
 
 
@@ -112,7 +115,7 @@ def _verify(inputs, rec, workspace, lower_bound=LOWER_BOUND, *, window=WINDOW):
 )
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
-def test_kda_block_verify_preserves_ragged_records_and_commit(
+def test_kda_chunked_verify_preserves_ragged_records_and_commit(
     batch, heads, ragged, graph_mode, packed, lower_bound, window, monkeypatch, record_property
 ):
     _requires_npu()
@@ -134,20 +137,20 @@ def test_kda_block_verify_preserves_ragged_records_and_commit(
     reference = _records(q, batch, heads, window)
     result = _records(q, batch, heads, window)
     manager = WorkspaceManager(q.device)
-    monkeypatch.setattr(block_verify, "current_workspace_manager", lambda: manager)
-    workspace = KDABlockVerifyWorkspace.for_worker(batch, heads, q.device, window=window)
+    monkeypatch.setattr(chunked_verify, "current_workspace_manager", lambda: manager)
+    workspace = KDAChunkedVerifyWorkspace.for_worker(batch, heads, q.device, window=window)
     assert workspace is not None
     assert workspace.max_requests == batch
-    assert KDABlockVerifyWorkspace.for_worker(batch, heads, q.device, window=window) is workspace
+    assert KDAChunkedVerifyWorkspace.for_worker(batch, heads, q.device, window=window) is workspace
 
     launched = []
-    real_launch = recoverssm.launch_kda_block_verify
+    real_launch = recoverssm.launch_kda_chunked_verify
 
     def launch(*args, **kwargs):
         launched.append(True)
         return real_launch(*args, **kwargs)
 
-    monkeypatch.setattr(recoverssm, "launch_kda_block_verify", launch)
+    monkeypatch.setattr(recoverssm, "launch_kda_chunked_verify", launch)
     _verify(inputs, reference, None, lower_bound, window=window)
     _verify(inputs, result, workspace, lower_bound, window=window)
     if graph_mode:
@@ -186,7 +189,7 @@ def test_kda_block_verify_preserves_ragged_records_and_commit(
     golden_out, golden_state, golden_records = fp64_reference(
         q, k, v, gate, beta, a_log, bias, lower_bound, original, starts.cpu().tolist(), page_ids, counts
     )
-    assert_accuracy(result.out, golden_out, record_property, "block_verify_output")
+    assert_accuracy(result.out, golden_out, record_property, "chunked_verify_output")
     for row, (page, length) in enumerate(zip(page_ids, lengths)):
         if page and length:
             golden_correction, golden_key_gate = golden_records[page]
@@ -239,18 +242,18 @@ def test_kda_block_verify_preserves_ragged_records_and_commit(
 )
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
-def test_kda_block_verify_falls_back_on_unqualified_shape(batch, heads, capacity, window, monkeypatch):
+def test_kda_chunked_verify_falls_back_on_unqualified_shape(batch, heads, capacity, window, monkeypatch):
     _requires_npu()
     inputs = _make_inputs((window,) * batch, heads)
     q = inputs[0]
     reference = _records(q, batch, heads, window)
     result = _records(q, batch, heads, window)
-    workspace = KDABlockVerifyWorkspace.allocate(capacity, heads, q.device)
+    workspace = KDAChunkedVerifyWorkspace.allocate(capacity, heads, q.device)
 
     def unexpected_launch(*args, **kwargs):
         pytest.fail("unqualified Verify shapes should use the recurrent kernel")
 
-    monkeypatch.setattr(recoverssm, "launch_kda_block_verify", unexpected_launch)
+    monkeypatch.setattr(recoverssm, "launch_kda_chunked_verify", unexpected_launch)
     _verify(inputs, reference, None, window=window)
     _verify(inputs, result, workspace, window=window)
     torch.testing.assert_close(result.out, reference.out, atol=0, rtol=0)
@@ -263,22 +266,22 @@ def test_kda_block_verify_falls_back_on_unqualified_shape(batch, heads, capacity
 
 
 @pytest.mark.parametrize(("max_requests", "heads", "window"), [(8, 8, 6), (16, 8, 2), (16, 8, 7), (128, 1, 6)])
-def test_kda_block_verify_skips_unreachable_workspace(max_requests, heads, window, monkeypatch):
+def test_kda_chunked_verify_skips_unreachable_workspace(max_requests, heads, window, monkeypatch):
     def unexpected_manager():
         pytest.fail("a worker below the dispatch threshold should not access the workspace manager")
 
-    monkeypatch.setattr(block_verify, "current_workspace_manager", unexpected_manager)
-    assert KDABlockVerifyWorkspace.for_worker(max_requests, heads, torch.device("cpu"), window=window) is None
+    monkeypatch.setattr(chunked_verify, "current_workspace_manager", unexpected_manager)
+    assert KDAChunkedVerifyWorkspace.for_worker(max_requests, heads, torch.device("cpu"), window=window) is None
 
 
 @pytest.mark.parametrize("index,error", [(8, "query offsets"), (9, "state indices")])
 @torch.inference_mode()
-def test_kda_block_verify_rejects_nonvector_metadata(index, error):
+def test_kda_chunked_verify_rejects_nonvector_metadata(index, error):
     _requires_npu()
     batch, heads = 2, 64
     inputs = list(_make_inputs((WINDOW,) * batch, heads))
     records = _records(inputs[0], batch, heads)
-    workspace = KDABlockVerifyWorkspace.allocate(batch, heads, inputs[0].device)
+    workspace = KDAChunkedVerifyWorkspace.allocate(batch, heads, inputs[0].device)
     inputs[index] = inputs[index].unsqueeze(-1)
     with pytest.raises(ValueError, match=error):
         _verify(inputs, records, workspace)

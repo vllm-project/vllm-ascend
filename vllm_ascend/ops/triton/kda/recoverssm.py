@@ -16,7 +16,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.triton.kda.block_verify import KDABlockVerifyWorkspace, launch_kda_block_verify
+from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace, launch_kda_chunked_verify
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
@@ -553,7 +553,7 @@ def kda_recoverssm_verify(
     out: torch.Tensor | None = None,
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
-    block_workspace: KDABlockVerifyWorkspace | None = None,
+    chunked_workspace: KDAChunkedVerifyWorkspace | None = None,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
@@ -642,11 +642,11 @@ def kda_recoverssm_verify(
         return out
 
     if (
-        block_workspace is not None
+        chunked_workspace is not None
         and lower_bound is not None
-        and block_workspace.supports(q, k, v, checkpoint_state, batch, spec_query_len, lower_bound)
+        and chunked_workspace.supports(q, k, v, checkpoint_state, batch, spec_query_len, lower_bound)
     ):
-        launch_kda_block_verify(
+        launch_kda_chunked_verify(
             q,
             k,
             v,
@@ -661,7 +661,7 @@ def kda_recoverssm_verify(
             query_start_loc,
             state_indices,
             out,
-            block_workspace,
+            chunked_workspace,
             batch=batch,
             window=spec_query_len,
             decay_cache=decay_cache,
