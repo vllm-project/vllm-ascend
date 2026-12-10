@@ -237,6 +237,6 @@ def _build_kv_cache(self, forward_context):
 
 
 def unfold_kvcache(kvcache):
-    while isinstance(kvcache, list) and len(kvcache) == 1:
+    while isinstance(kvcache, (list, tuple)) and len(kvcache) == 1:
         kvcache = kvcache[0]
     return kvcache
