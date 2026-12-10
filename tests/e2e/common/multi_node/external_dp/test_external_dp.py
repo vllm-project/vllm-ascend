@@ -370,7 +370,20 @@ async def _run_api_checks(config: ExternalDPConfig, target: str, log_dir: Path) 
                     raw, content_type = await capture_request(
                         client, path, case.payload, case_dir, headers=headers, expected_statuses=case.expected_statuses
                     )
-                    case.check(raw, content_type)
+                    if case.check is not None:
+                        case.check(raw, content_type)
+                    if case.follow_up is not None:
+                        follow_up = case.follow_up(raw, content_type)
+                        raw, content_type = await capture_request(
+                            client,
+                            path,
+                            follow_up.payload,
+                            case_dir / follow_up.name,
+                            headers=headers,
+                            expected_statuses=follow_up.expected_statuses,
+                        )
+                        if follow_up.check is not None:
+                            follow_up.check(raw, content_type)
                 except (AssertionError, httpx.HTTPError, LookupError, TimeoutError, TypeError, ValueError) as exc:
                     logger.exception("%s %s FAILED. Artifacts: %s", path, case.name, case_dir)
                     failures.append(f"{path} {case.name}: {type(exc).__name__}: {exc}")
