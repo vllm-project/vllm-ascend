@@ -1528,3 +1528,24 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+#
+# ** File: platform/patch_aux_object_store.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `AuxOutputWorkerConnector._publish_blocks` and
+#      `AuxOutputSchedulerConnector.request_finished`, plus `LLM.generate`.
+#    Why:
+#       The vLLM 0.34 release shipped with the Ascend images predates the
+#       upstream shared-object delivery of auxiliary outputs (vLLM #57968):
+#       it keeps routed-experts blocks in host memory and returns them inline.
+#    How:
+#       With `VLLM_ASCEND_AUX_OBJECT_STORE` set, write every complete block to
+#       a write-once filesystem store as safetensors, write a per-request
+#       manifest listing `[key, start, end]`, and attach that listing to the
+#       offline `RequestOutput.aux_objects`.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/57968
+#    Future Plan:
+#       Remove once the paired vLLM release carries
+#       `AuxOutputConfig.object_key_prefix` and the `aux_objects` response
+#       field; only the NPU capture glue should remain in vLLM-Ascend.
+#

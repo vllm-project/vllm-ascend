@@ -614,6 +614,71 @@ expert choices. See the upstream
 [routed experts example](https://docs.vllm.ai/en/latest/examples/rl/routed_experts_e2e/)
 for decoding and replay logic.
 
+#### Shared-object delivery of routed experts (experimental)
+
+On the vLLM 0.34 release shipped with the Ascend images, the upstream
+`object_key_prefix` object-store delivery (vllm-project/vllm#57968) is not
+available. vLLM-Ascend provides an equivalent data plane on top of the
+existing block-keyed row store: the output worker writes every complete
+routed-experts block to a shared filesystem, and the scheduler writes a
+per-request manifest that lists the objects in position order.
+
+Enable it with two environment variables on every process of the engine:
+
+```bash
+export VLLM_ASCEND_AUX_OBJECT_STORE=/shared/aux-objects
+export VLLM_ASCEND_AUX_OBJECT_PREFIX=run-20261210-1
+vllm serve Qwen/Qwen3-30B-A3B --enable-return-routed-experts
+```
+
+`VLLM_ASCEND_AUX_OBJECT_STORE` is the store root and
+`VLLM_ASCEND_AUX_OBJECT_PREFIX` (default `aux`) is one run/deployment
+directory below it. Objects are write-once, so use a new prefix for every
+engine start. The inline path is unchanged, which lets a client compare the
+two outputs in one run.
+
+Each complete hash block is stored as
+`<root>/<prefix>/objects/<key>.safetensors`, where `<key>` is the engine's
+`vllm-artifact/<generation>/<block-hash>` key and the payload is a
+`safetensors` dictionary with the `routed_experts` array. When a request
+finishes, `<root>/<prefix>/manifests/<request-id>.json` contains:
+
+```json
+{
+  "request_id": "0-a522e0de",
+  "block_size": 128,
+  "generation": 0,
+  "num_tokens": 545,
+  "num_computed_tokens": 544,
+  "objects": [["vllm-artifact/0/<hash>", 0, 128], ["vllm-artifact/0/<hash>", 128, 256]]
+}
+```
+
+Read the rows with the helpers in `vllm_ascend.aux_output`:
+
+```python
+from vllm_ascend.aux_output import read_aux_manifest, read_aux_rows
+
+manifest = read_aux_manifest("/shared/aux-objects/run-20261210-1", output.request_id)
+rows = read_aux_rows("/shared/aux-objects/run-20261210-1", manifest)
+```
+
+The offline `LLM.generate` API also attaches the listing to
+`RequestOutput.aux_objects` as `[key, start, end]` entries, mirroring the
+upstream field. `read_aux_manifest` accepts the client request id and falls
+back to the engine's suffixed id.
+
+Limits:
+
+- only complete hash blocks are written; the trailing partial block stays in
+  the inline response and is not listed;
+- the manifest is a store object, not an HTTP response field, so OpenAI
+  routes still return the inline `routed_experts` array;
+- the store is a shared filesystem; Mooncake and other backends are not wired
+  yet;
+- objects are never removed by the engine; delete a run's prefix after its
+  samples are trained.
+
 ### Sampling Mask (Distribution Replay)
 
 During RL rollout inference, top-k/top-p/min-p sampling truncates the model's
