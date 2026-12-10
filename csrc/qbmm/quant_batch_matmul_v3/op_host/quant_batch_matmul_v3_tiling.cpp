@@ -111,7 +111,7 @@ static Int8TilingResult ComputeInt8Tiling(
     uint64_t ubSize, uint64_t l0aSize, uint64_t l0bSize,
     uint64_t l0cSize, uint64_t l1Size,
     uint32_t isPerTensor, uint32_t scaleType,
-    uint32_t hasPertoken)
+    uint32_t hasPertoken, bool preferFullM)
 {
     constexpr uint32_t ROW_ALIGN = 16;   // Mmad M-tile
     constexpr uint32_t COL_ALIGN = 16;   // FRACTAL_NZ N0
@@ -300,6 +300,12 @@ static Int8TilingResult ComputeInt8Tiling(
             const uint32_t candWChunk = ComputeWChunkKPasses(
                 tryM, baseN, tryK, K, Kq, l1Size);
             candidates.push_back({tryM, baseN, tryK, chunk, candWChunk});
+            // This measured tile keeps all eight cores busy along N and reads each
+            // weight tile once for all 32 rows. Preserve full-K transfers and L0C ping-pong.
+            if (preferFullM && tryM == M && baseN == 320 && tryK == 96 &&
+                chunk == K && candWChunk * tryK == K && tryM <= maxM_l0c / 2) {
+                return candidates.back();
+            }
 
             bool better = false;
             if (fills && !bestFills) {
@@ -627,6 +633,18 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
         ubSizeForPicker -= biasReserve;
     }
 
+    // Match the measured dynamic-linear projection using the logical K before padding.
+    bool preferFullM = false;
+    if (batch == 1 && M == 32 && K == 1536 && N == 5120 && aicNum == 8 &&
+        hasPertoken && !hasBias && quantGroupNum == 1 && !isPerTensor && !transposeX2) {
+        const auto* weight = context->GetInputDesc(1);
+        const auto* offset = context->GetOptionalInputShape(3);
+        const auto* transposeX1 = attrs ? attrs->GetAttrPointer<bool>(1) : nullptr;
+        preferFullM = weight && weight->GetStorageFormat() == ge::FORMAT_FRACTAL_NZ &&
+                      weight->GetDataType() == ge::DT_INT8 && scaleDesc && scaleDesc->GetDataType() == ge::DT_FLOAT &&
+                      (!transposeX1 || !*transposeX1) && (!offset || offset->GetStorageShape().GetShapeSize() == 0);
+    }
+
     // Picker sees K_padded so UB/L1/L0 sizing reserves space for the
     // zero-padded K-tail. Kernel internally uses K_actual (= K) for
     // MTE2 source bytes and Mmad K parameter; K_padded for buffer
@@ -636,7 +654,7 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
         ubSizeForPicker, l0ASize,
         l0BSize, l0CSize,
         l1Size, isPerTensor, scaleType,
-        hasPertoken);
+        hasPertoken, preferFullM);
     if (t.baseM == 0) {
         return ge::GRAPH_FAILED;
     }

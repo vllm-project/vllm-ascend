@@ -49,3 +49,21 @@ def test_pertoken_group_cancellation():
     expected = ((acc * scale[0] - acc * scale[1]) * pt[:, None]).half()
     actual = quant_batch_matmul(x.npu(), nd_to_zn(weight.npu()), scale.npu(), pertoken_scale=pt.npu()).cpu()
     torch.testing.assert_close(actual, expected, rtol=0.001, atol=0)
+
+
+def test_32_row_dynamic_projection_matches_split_rows():
+    m, k, n = 32, 1536, 5120
+    rng = torch.Generator().manual_seed(17641)
+    x = torch.randint(-127, 128, (m, k), dtype=torch.int8, generator=rng).npu()
+    weight = nd_to_zn(torch.randint(-127, 128, (n, k), dtype=torch.int8, generator=rng).npu())
+    scale = (0.001 + 0.008 * torch.rand(n, generator=rng)).npu()
+    pt = (0.002 + 0.04 * torch.rand(m, generator=rng)).npu()
+
+    actual = quant_batch_matmul(x, weight, scale, pertoken_scale=pt).cpu()
+    expected = torch.cat(
+        [
+            quant_batch_matmul(rows, weight, scale, pertoken_scale=row_scales).cpu()
+            for rows, row_scales in zip(x.chunk(2), pt.chunk(2))
+        ]
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
