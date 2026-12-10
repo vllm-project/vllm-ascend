@@ -98,6 +98,7 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
         cu_seqlens_host=(0, 3) if compact else (0, 1, 3),
         cu_seqlens_kern=None,
         chunk_indices_chunk64_host=(0, 0) if compact else (0, 0, 1, 0),
+        chunk_indices_chunk32_host=(0, 0) if compact else (0, 0, 1, 0),
     )
     profile = MagicMock()
     profile.supports.return_value = chunk32
@@ -107,7 +108,7 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
         assert chunk_size == (32 if chunk32 else 64)
         assert kwargs["state_v_first"] and kwargs["use_gate_in_kernel"] and kwargs["safe_gate"]
         assert kwargs["cu_seqlens"] is metadata.cu_seqlens_host
-        expected_indices = None if chunk32 else metadata.chunk_indices_chunk64_host
+        expected_indices = metadata.chunk_indices_chunk32_host if chunk32 else metadata.chunk_indices_chunk64_host
         assert kwargs["chunk_indices"] is expected_indices
         assert kwargs["initial_state"].dtype == torch.float32
         assert kwargs["use_qk_l2norm_in_kernel"] is True
