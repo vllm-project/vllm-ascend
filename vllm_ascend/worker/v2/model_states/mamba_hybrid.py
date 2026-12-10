@@ -72,10 +72,7 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
     build_groups = []
     for group_id, groups in enumerate(attn_groups):
         retained = []
-        for group in groups:
-            if not group.metadata_builders:
-                retained.append(group)
-                continue
+        for group in groups_with_metadata_builders(groups):
             builder = group.get_metadata_builder(0)
             # Hook owners must stay in the build loop so their hooks are collected.
             if (

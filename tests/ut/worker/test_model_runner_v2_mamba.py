@@ -1602,10 +1602,10 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
     other_spec = group("other_spec", AscendGDNAttentionMetadataBuilder, replace(spec, block_size=spec.block_size * 2))
     host = group("host", AscendGDNHostMetadataBuilder, spec)
     empty = SimpleNamespace(metadata_builders=[])
-    groups = [[owner], [other_spec, empty, follower], [host]]
+    groups = [[owner], [empty], [other_spec, follower], [host]]
     built, followers = mamba_hybrid_module._partition_gdn_groups(groups)
-    assert built == [[owner], [other_spec, empty], [host]]
-    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(1, follower, "owner")]
+    assert built == [[owner], [], [other_spec], [host]]
+    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(2, follower, "owner")]
 
     # A group with its own hook must still get a full build.
     follower.get_metadata_builder(0).prepare_step_metadata = lambda *args: None

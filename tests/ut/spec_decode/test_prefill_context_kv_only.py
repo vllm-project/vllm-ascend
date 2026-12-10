@@ -232,7 +232,7 @@ def test_empty_builders_and_triton_clamp(monkeypatch):
     with patch.object(AscendMLABackend, "get_impl_cls", return_value=object):
         assert df_spec.detect_draft_attn_architecture([[eg]]) == ("MLA", False, False)
     assert model_runner.target_attn_groups_without_draft_flashmla([[eg]], {"draft.0"}) == [[eg]]
-    assert _partition_gdn_groups([[eg]]) == ([[eg]], [])
+    assert _partition_gdn_groups([[eg]]) == ([[]], [])
     dm = _new(TargetDeviceMetadata, _failed=False, _tasks=(), executor=NS(submission_in_flight=False))
     with dm.build([[eg]], full_graph=True):
         pass
