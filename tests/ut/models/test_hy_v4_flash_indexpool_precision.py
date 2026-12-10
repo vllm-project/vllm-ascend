@@ -273,3 +273,16 @@ def test_stage_engram_initialization_satisfies_upstream_checkpoint_verifier(star
         model.loaded_parts[prefix + "lookup_table"] = {None}
         model.loaded_parts[prefix + "multi_head_embedding.embedding.weight"] = {None}
     model.verify_loaded_parts()
+
+
+@pytest.mark.parametrize("projection", ["q_a_proj", "kv_a_proj_with_mqa"])
+def test_ascend_checkpoint_mapper_keeps_separate_mla_projections(projection):
+    from vllm_ascend.models.hy_v4_flash.model import AscendHYV4FlashForCausalLM
+
+    weight = torch.randn(16, 16)
+    name = f"model.layers.0.self_attn.{projection}.weight"
+    mapped = list(AscendHYV4FlashForCausalLM.hf_to_vllm_mapper.apply([(name, weight)]))
+    assert len(mapped) == 1
+    assert mapped[0][0] == name
+    assert mapped[0][1] is weight
+    assert not hasattr(weight, "shard_id")
