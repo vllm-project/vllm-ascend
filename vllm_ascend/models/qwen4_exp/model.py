@@ -106,6 +106,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        self._vllm_config = vllm_config
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         if use_pcp:
@@ -142,6 +143,15 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        gdn_layers = [
+            layer.linear_attn
+            for layer in self.layers[self.start_layer : self.end_layer]
+            if hasattr(layer, "linear_attn") and getattr(layer.linear_attn, "use_gdn_recoverssm", False)
+        ]
+        if gdn_layers:
+            from vllm_ascend.attention.gdn_recoverssm_backend import initialize_gdn_recoverssm_layers
+
+            initialize_gdn_recoverssm_layers(gdn_layers, getattr(self, "_vllm_config", None))
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:

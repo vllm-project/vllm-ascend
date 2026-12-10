@@ -61,36 +61,61 @@ def test_non_a5_hardware_retains_triton(monkeypatch, device_type):
     assert provider.resolve_recovery_contract(_make_qwen4_exp_config()) is None
 
 
-@pytest.mark.parametrize(
-    "model_type,architecture",
-    [
-        ("qwen3_5_text", "Qwen3_5ForCausalLM"),
-        ("qwen3_5_moe_text", "Qwen3_5MoeForCausalLM"),
-    ],
-)
-def test_non_qwen4_exp_models_retain_triton_on_a5(monkeypatch, model_type, architecture):
-    _patch_env(monkeypatch, AscendDeviceType.A5, torch.bfloat16)
-    cfg = _make_qwen4_exp_config(dtype="bfloat16", model_type=model_type, architecture=architecture)
-    assert provider.resolve_recovery_contract(cfg) is None
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A5, AscendDeviceType.A2, AscendDeviceType.A3])
+def test_qwen4_model_state_binds_tilelang_on_a5_and_retains_triton_elsewhere(monkeypatch, device_type):
+    from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
+    from vllm_ascend.attention.gdn_recoverssm_execution import AscendGDNRecoverSSMState
+    from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
-@pytest.mark.parametrize("registered", [False, True])
-@pytest.mark.parametrize("model_type", ["qwen4_moe_text", "qwen4_exp_text"])
-def test_qwen4_moe_requires_registered_qwen4_exp_model_class(monkeypatch, registered, model_type):
-    _patch_env(monkeypatch, AscendDeviceType.A5, torch.bfloat16)
-    monkeypatch.setattr(provider, "_is_registered_qwen4_exp_architecture", lambda arch: registered)
-    cfg = _make_qwen4_exp_config(
-        tp=2,
-        dtype="bfloat16",
-        model_type=model_type,
-        architecture="Qwen4MoeForConditionalGeneration",
-    )
-    contract = provider.resolve_recovery_contract(cfg)
-    if registered:
-        assert contract is not None
-        assert contract.state_dtype == "bfloat16"
+    _patch_env(monkeypatch, device_type, torch.bfloat16)
+    seen_devices: list[torch.device | None] = []
+
+    def fake_core_limits(layers=(), device=None):
+        seen_devices.append(device)
+        return (28, 56)
+
+    monkeypatch.setattr(provider, "_resolve_device_core_limits", fake_core_limits)
+    verify, binder = Mock(), Mock()
+    monkeypatch.setattr(provider, "resolve_tilelang_ops", Mock(return_value=NS(verify=verify, bind_commit=binder)))
+
+    layer = NS(use_gdn_recoverssm=True)
+    cfg = _make_qwen4_exp_config(tp=4, dtype="bfloat16")
+    cfg.compilation_config = NS(static_forward_context={"gdn.0": layer})
+
+    state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
+    state.vllm_config = cfg
+    state.device = torch.device("cpu")
+    state.max_num_reqs = 16
+    upstream_state = RecoverSSMState()
+    state.recoverssm = upstream_state
+
+    model = NS(modules=lambda: [layer])
+    state._init_gdn_recoverssm(model)
+
+    assert seen_devices == [torch.device("cpu")]
+    if device_type == AscendDeviceType.A5:
+        assert isinstance(state.recoverssm, AscendGDNRecoverSSMState)
+        assert layer._gdn_recoverssm_verify is verify
+        assert layer._gdn_recoverssm_bind_commit is not None
     else:
-        assert contract is None
+        assert state.recoverssm is upstream_state
+        assert layer._gdn_recoverssm_bind_commit is None
+
+
+def test_mamba_hybrid_model_state_stays_physically_isolated_on_a5(monkeypatch):
+    from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
+
+    from vllm_ascend.attention.gdn_recoverssm_execution import AscendGDNRecoverSSMState
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    _patch_env(monkeypatch, AscendDeviceType.A5, torch.bfloat16)
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    state.recoverssm = RecoverSSMState()
+    assert not isinstance(state.recoverssm, AscendGDNRecoverSSMState)
+    assert state.reserve_extra_graph_memory(None, 4096) == 4096
+    assert state.capture_extra_graphs(None) == 0
+    assert state.close_extra_graphs() is None
 
 
 def test_a5_backend_binds_full_tensor_commit_chain(monkeypatch):
@@ -128,7 +153,7 @@ def test_a5_contract_propagates_core_caps(monkeypatch):
 
 def test_layer_init_forwards_detected_npu_core_limits(monkeypatch):
     _patch_env(monkeypatch, AscendDeviceType.A5, torch.bfloat16)
-    monkeypatch.setattr(provider, "_resolve_device_core_limits", lambda layers: (28, 56))
+    monkeypatch.setattr(provider, "_resolve_device_core_limits", lambda layers, device=None: (28, 56))
     captured = []
 
     def fake_load(contract):

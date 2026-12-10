@@ -44,18 +44,14 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendQSAImpl,
             AscendQSAMetadataBuilder,
         )
+        from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
         from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
         state = runner.model_state
         if (
             type(state) is not AscendQwen4ExpModelState
             or type(runner.speculator) is not AscendMTPSpeculator
-            or runner.model_config.architecture
-            not in (
-                "Qwen4ExpForCausalLM",
-                "Qwen4ExpForConditionalGeneration",
-                "Qwen4MoeForConditionalGeneration",
-            )
+            or runner.model_config.architecture not in QWEN4_GDN_ARCHITECTURES
         ):
             return False
 

@@ -345,9 +345,17 @@ def test_unsupported_architecture_keeps_base_descriptors():
     assert helpers["gdn_mamba_state_dtype_from_config"](config) == (torch.bfloat16, torch.bfloat16)
 
 
-@pytest.mark.parametrize("architecture", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"])
+@pytest.mark.parametrize(
+    ("architecture", "model_type"),
+    [
+        ("Qwen4ExpForCausalLM", "qwen4_exp_text"),
+        ("Qwen4ExpForConditionalGeneration", "qwen4_exp_text"),
+        ("Qwen4MoeForConditionalGeneration", "qwen4_exp_text"),
+        ("Qwen4MoeForConditionalGeneration", "qwen4_moe_text"),
+    ],
+)
 @pytest.mark.parametrize("enabled", [False, True])
-def test_qwen4exp_registered_descriptors_match_layer_replay_contract(architecture, enabled):
+def test_qwen4exp_registered_descriptors_match_layer_replay_contract(architecture, model_type, enabled):
     from vllm_ascend.models.qwen4_exp.model import (
         AscendQwen4ExpForCausalLM,
         AscendQwen4ExpForConditionalGeneration,
@@ -355,18 +363,20 @@ def test_qwen4exp_registered_descriptors_match_layer_replay_contract(architectur
 
     config = make_config()
     config.model_config.hf_config = NS(architectures=[architecture])
-    config.model_config.hf_text_config.model_type = "qwen4_exp_text"
+    config.model_config.hf_text_config.model_type = model_type
     config.cache_config.use_replayssm = enabled
     cls: Any = (
         AscendQwen4ExpForCausalLM if architecture.endswith("ForCausalLM") else AscendQwen4ExpForConditionalGeneration
     )
     expected = helpers["gdn_mamba_state_shape_from_config"](config)
+    assert helpers["is_qwen4_exp_gdn_model"](config) is True
     assert cls.get_mamba_state_shape_from_config(config) == expected
     assert cls.get_mamba_state_dtype_from_config(config) == helpers["gdn_mamba_state_dtype_from_config"](config)
     assert len(expected) == (3 if enabled else 2)
 
 
-def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
+@pytest.mark.parametrize("mtp_arch", ["Qwen4ExpMTP", "Qwen4MoeMTP"])
+def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch, mtp_arch):
     from vllm.config import CacheConfig
 
     from vllm_ascend.patch.platform import patch_replayssm_config
@@ -374,8 +384,8 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     cache = CacheConfig(use_replayssm=True)
     cache.use_kda_recoverssm = True
     model = NS(
-        architecture="Qwen4ExpMTP",
-        hf_config=NS(architectures=["Qwen4ExpMTP"]),
+        architecture=mtp_arch,
+        hf_config=NS(architectures=[mtp_arch]),
         hf_text_config=NS(model_type="qwen4_exp_mtp"),
     )
     config = NS(cache_config=cache, model_config=model, speculative_config=NS(draft_model_config=model))
@@ -387,6 +397,27 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     assert not config.cache_config.use_kda_recoverssm
     assert cache.use_replayssm and cache.use_kda_recoverssm
     original.assert_called_once_with(config)
+
+
+@pytest.mark.parametrize(
+    ("architecture", "model_type"),
+    [
+        ("Qwen3_5ForCausalLM", "qwen3_5_text"),
+        ("Qwen3_5MoeForCausalLM", "qwen3_5_moe_text"),
+        ("Qwen3_6ForCausalLM", "qwen3_6_text"),
+    ],
+)
+def test_qwen4_gdn_selector_excludes_non_qwen4_and_draft(architecture, model_type):
+    cfg = make_config()
+    cfg.model_config.architecture = architecture
+    cfg.model_config.hf_text_config.model_type = model_type
+    assert not helpers["is_qwen4_exp_gdn_model"](cfg)
+
+    draft_cfg = make_config()
+    draft_cfg.model_config.architecture = "Qwen4ExpForConditionalGeneration"
+    draft_cfg.model_config.hf_text_config.model_type = "qwen4_exp_text"
+    draft_cfg.speculative_config.draft_model_config = draft_cfg.model_config
+    assert not helpers["is_qwen4_exp_gdn_model"](draft_cfg)
 
 
 def test_qwen4_mtp_architecture_without_draft_identity_does_not_bypass_validation(monkeypatch):

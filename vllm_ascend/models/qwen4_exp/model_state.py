@@ -49,6 +49,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
+    recoverssm: Any
 
     def __init__(
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
@@ -81,6 +82,54 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 if isinstance(embedding, AscendPLEHostEmbedding):
                     embedding.bind_preparation()
                     self._remote_ple_layers.append(layer)
+        self._init_gdn_recoverssm(model)
+
+    def _init_gdn_recoverssm(self, model: nn.Module) -> None:
+        if self.recoverssm is None:
+            return
+        from vllm_ascend.attention.gdn_recoverssm_backend import initialize_gdn_recoverssm_layers
+        from vllm_ascend.attention.gdn_recoverssm_execution import (
+            AscendGDNRecoverSSMState,
+            GDNCommitGraphRunner,
+        )
+
+        seen: set[int] = set()
+        gdn_layers: list[Any] = []
+        modules = list(model.modules()) if hasattr(model, "modules") else []
+        forward_ctx = getattr(self.vllm_config.compilation_config, "static_forward_context", None) or {}
+        for layer in (*modules, *forward_ctx.values()):
+            if id(layer) not in seen and getattr(layer, "use_gdn_recoverssm", False):
+                seen.add(id(layer))
+                gdn_layers.append(layer)
+        ops = initialize_gdn_recoverssm_layers(gdn_layers, self.vllm_config, device=self.device)
+        if ops is not None and ops.bind_commit is not None:
+            self.recoverssm = AscendGDNRecoverSSMState(GDNCommitGraphRunner(self.max_num_reqs))
+
+    def reserve_extra_graph_memory(self, worker: Any, available_bytes: int) -> int:
+        from vllm_ascend.attention.gdn_recoverssm_execution import (
+            AscendGDNRecoverSSMState,
+            reserve_gdn_recovery_memory,
+        )
+
+        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
+            return reserve_gdn_recovery_memory(worker, available_bytes)
+        return available_bytes
+
+    def capture_extra_graphs(self, runner: Any) -> int:
+        from vllm_ascend.attention.gdn_recoverssm_execution import (
+            AscendGDNRecoverSSMState,
+            capture_gdn_recovery_graphs,
+        )
+
+        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
+            return capture_gdn_recovery_graphs(runner)
+        return 0
+
+    def close_extra_graphs(self) -> None:
+        from vllm_ascend.attention.gdn_recoverssm_execution import AscendGDNRecoverSSMState
+
+        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
+            self.recoverssm.runner.close()
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)

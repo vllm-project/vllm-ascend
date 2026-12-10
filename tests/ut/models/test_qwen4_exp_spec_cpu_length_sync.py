@@ -82,10 +82,17 @@ def test_upstream_qsa_builder_remains_supported(runner):
     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
 
 
-@pytest.mark.parametrize("multimodal", [False, True])
-def test_text_and_ordinary_multimodal_use_device_lengths(runner, multimodal):
+@pytest.mark.parametrize(
+    ("architecture", "multimodal"),
+    [
+        ("Qwen4ExpForCausalLM", False),
+        ("Qwen4ExpForConditionalGeneration", True),
+        ("Qwen4MoeForConditionalGeneration", True),
+    ],
+)
+def test_text_and_ordinary_multimodal_use_device_lengths(runner, architecture, multimodal):
+    runner.model_config.architecture = architecture
     if multimodal:
-        runner.model_config.architecture = "Qwen4ExpForConditionalGeneration"
         runner.supports_mm_inputs = True
         runner.model_state.encoder_runner = NS(is_realtime=False)
     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
