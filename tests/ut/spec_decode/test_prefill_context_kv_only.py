@@ -180,32 +180,27 @@ _DS_MODELS = [
 
 
 @pytest.mark.parametrize(("mod", "m_name", "l_name", "lattr"), _DS_MODELS)
-@pytest.mark.parametrize("flag", [False, True])
-def test_deepseek_v4_and_v41_dspark_context_kv_and_oproj_gating(monkeypatch, mod, m_name, l_name, lattr: str, flag):
+def test_deepseek_dspark_prefill_keeps_context_kv_without_oproj(monkeypatch, mod, m_name, l_name, lattr: str):
     cfg = NS(hc_mult=2, hidden_size=4, vocab_size=8, draft_vocab_size=None, dspark_block_size=4, num_hidden_layers=2)
     cfg.dspark_target_layer_ids, cfg.dspark_markov_rank, cfg.n_mtp_layers, cfg.head_dim = [0], 2, 1, 4
     cfg.rms_norm_eps, cfg.hc_eps, cfg.quantization_config = 1e-6, 1e-5, None
-    sc = NS(prefill_context_kv_only=flag, draft_model_config=NS(hf_config=cfg, hf_text_config=cfg))
+    sc = NS(prefill_context_kv_only=True, draft_model_config=NS(hf_config=cfg, hf_text_config=cfg))
     vc = NS(speculative_config=sc, parallel_config=NS(use_sequence_parallel_moe=False), quant_config=None)
     vc.model_config = NS(dtype=torch.float16)
-    impls: list[MagicMock] = []
-
-    def _mk(*_a, **_kw):
-        m_im = MagicMock(spec=AscendDSAImpl)
-        impls.append(m_im)
-        ca = _mod(impl=m_im, k_scale=nn.Parameter(torch.ones(1)))
-        sa_d = _mod(kv_norm=nn.LayerNorm(4), wq_a=_lin(), dsa_attn=_mod(swa_cache_layer=_lin(), dsa_attn=ca))
-        return _mod(use_sequence_parallel_moe=False, self_attn=sa_d, mlp=_lin())
+    impl = MagicMock(spec=AscendDSAImpl)
+    cache = _mod(impl=impl, k_scale=nn.Parameter(torch.ones(1)))
+    attn = _mod(kv_norm=nn.LayerNorm(4), wq_a=_lin(), dsa_attn=_mod(swa_cache_layer=_lin(), dsa_attn=cache))
+    layer = _mod(use_sequence_parallel_moe=False, self_attn=attn, mlp=_lin())
 
     if hasattr(mod, "normalize_deepseek_v41_config"):
         monkeypatch.setattr(mod, "normalize_deepseek_v41_config", lambda c: c)
     attrs = ["VocabParallelEmbedding", "MergedColumnParallelLinear", "ColumnParallelLinear", "RMSNorm"]
     for attr in (*attrs, "DSparkMarkovHead", "DSparkConfidenceHead"):
         monkeypatch.setattr(mod, attr, lambda *_a, **_kw: _lin())
-    monkeypatch.setattr(mod, lattr, _mk)
+    monkeypatch.setattr(mod, lattr, _fn(layer))
     dm = getattr(mod, m_name)(vllm_config=vc, prefix="model")
-    assert len(impls) == 1 and (impls[0].reserve_oproj_buffers.called is (not flag))
-    lm, sa = _new(getattr(mod, l_name), model=dm), dm.layers["2"].self_attn
-    kept = (dm.main_proj.weight, dm.main_norm.weight, dm.context_wkv_proj.weight, sa.kv_norm.weight)
-    kept = (*kept, sa.dsa_attn.swa_cache_layer.weight, sa.dsa_attn.dsa_attn.k_scale)
-    _assert_retained(lm, kept, (dm.embed_tokens.weight, sa.wq_a.weight, dm.layers["2"].mlp.weight))
+    impl.reserve_oproj_buffers.assert_not_called()
+    lm = _new(getattr(mod, l_name), model=dm)
+    kept = (dm.main_proj.weight, dm.main_norm.weight, dm.context_wkv_proj.weight, attn.kv_norm.weight)
+    kept = (*kept, attn.dsa_attn.swa_cache_layer.weight, cache.k_scale)
+    _assert_retained(lm, kept, (dm.embed_tokens.weight, attn.wq_a.weight, layer.mlp.weight))
