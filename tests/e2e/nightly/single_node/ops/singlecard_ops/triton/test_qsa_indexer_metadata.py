@@ -58,6 +58,7 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
     finalizers = StepMetadataFinalizers()
     tensors = SimpleNamespace(
         num_actual_tokens=rows,
+        num_mapped_tokens=live,
         num_reqs=seq.numel(),
         max_query_len=max(query_lens),
         max_seq_len=max(lengths),
@@ -243,6 +244,7 @@ def test_finalize_shared_work_before_step_preparation(capture):
             return self.build_for_cudagraph_capture(common)
 
         def build_for_cudagraph_capture(self, common):
+            assert common.num_mapped_tokens == 1
             batch = common.step_finalizers.get_or_create(Batch)
             output = torch.zeros(1)
             batch.outputs.append(output)
@@ -263,14 +265,15 @@ def test_finalize_shared_work_before_step_preparation(capture):
         build_attn_metadata(
             attn_groups=groups,
             num_reqs=1,
-            num_tokens=1,
+            num_tokens=2,
+            num_actual_tokens=1,
             query_start_loc_gpu=offsets,
             query_start_loc_cpu=offsets,
             max_query_len=1,
             seq_lens=offsets[1:],
             max_seq_len=1,
             block_tables=[offsets[None], offsets[None]],
-            slot_mappings=torch.zeros(2, 1, dtype=torch.int64),
+            slot_mappings=torch.zeros(2, 2, dtype=torch.int64),
             kv_cache_config=SimpleNamespace(kv_cache_groups=[None, None]),
             for_cudagraph_capture=capture,
             skip_ring_state_update=False,

@@ -450,10 +450,9 @@ def build_attn_metadata(
             cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
         )
 
-    # Upstream speculative-decoding callers do not provide Ascend's separate
-    # scheduled-token and padded-input-token counts. Without these fields,
-    # ``num_tokens`` is the only available count and correctly serves as both
-    # the actual token count and the model input token count.
+    # Keep the caller's live count distinct from the row count used by builders.
+    # Upstream draft callers may only supply the latter.
+    num_mapped_tokens = num_actual_tokens
     if num_actual_tokens is None:
         num_actual_tokens = num_tokens
     if num_input_tokens is None:
@@ -537,6 +536,7 @@ def build_attn_metadata(
             num_reqs=num_reqs,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
+            num_mapped_tokens=num_mapped_tokens,
             max_query_len=max_query_len,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
@@ -575,8 +575,7 @@ def build_attn_metadata(
             layer_common = common_attn_metadata
             if is_qsa_indexer and num_reqs > num_actual_reqs:
                 # FULL graph padding appends dummy request boundaries to the
-                # shared query_start_loc, while QSA reads the CPU tail as its
-                # mapped-token count. Expose only the live request boundaries.
+                # device view. Keep only live boundaries in the indexer's CPU view.
                 layer_common = layer_common.replace(
                     query_start_loc_cpu=layer_common.query_start_loc_cpu[: num_actual_reqs + 1],
                 )
@@ -587,8 +586,7 @@ def build_attn_metadata(
                     layer_common = layer_common.replace(graph_pad_size=num_input_tokens)
                 elif full_graph_mode and num_input_tokens > num_actual_tokens:
                     # QSA sizes LI and GBSA tiling buffers from num_actual_tokens.
-                    # Replay needs the captured row count. The indexer's CPU
-                    # query boundary still marks the end of the live rows.
+                    # Replay needs the captured row count; the mapped count stays live.
                     layer_common = layer_common.replace(num_actual_tokens=num_input_tokens)
             metadata_variants = [(attn_group.layer_names, layer_common)]
             if is_sfa_builder and draft_layer_names:

@@ -1130,7 +1130,9 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
             storage_block_size=self.storage_block_size,
         )
         if rows:
-            num_mapped_tokens = int(common.query_start_loc_cpu[-1])
+            num_mapped_tokens = getattr(common, "num_mapped_tokens", None)
+            if num_mapped_tokens is None:
+                num_mapped_tokens = int(common.query_start_loc_cpu[-1])
             finalizers = getattr(common, "step_finalizers", None)
             batch = finalizers.get_or_create(QSAIndexerMetadataBatch) if finalizers is not None else None
             if batch is not None:
@@ -1196,6 +1198,7 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
             num_write_reqs = batch.num_reqs_after_padding if full_pcp_graph else batch.num_reqs
             global_common = get_sfa_pcp_global_metadata(common_attn_metadata, context, group).replace(
                 num_actual_tokens=num_write_tokens,
+                num_mapped_tokens=batch.num_tokens,
                 num_input_tokens=num_write_tokens,
                 num_reqs=num_write_reqs,
                 seq_lens=batch.seq_lens[:num_write_reqs],

@@ -520,6 +520,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
     step_finalizers: StepMetadataFinalizers | None = None
+    # Live token count for this query layout when the caller provides it.
+    num_mapped_tokens: int | None = None
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
