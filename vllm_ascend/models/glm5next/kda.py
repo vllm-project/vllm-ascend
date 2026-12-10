@@ -754,9 +754,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Split projections / gating into spec (draft-verify) and non-spec token
         # groups when speculative decoding is active. Spec tokens carry
         # num_spec+1 recurrent-state columns each and are advanced with
-        # num_accepted_tokens for rejection-sampling rollback; non-spec tokens
-        # are one-per-request. Mirrors olmo_gdn_linear_attn.py. Projections are
+        # num_accepted_tokens for rejection-sampling rollback. Projections are
         # [n, *] (token dim 0); g1/beta are [1, n, h, d] (token dim 1).
+        non_spec_slice = None
         if use_spec:
             # In a pure spec-verify step (no non-spec tokens) the metadata
             # builder sets spec_token_indx = arange(num_actual_tokens), making
@@ -768,16 +768,22 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 qkv_spec = qkv_proj_states
                 g1_spec = g1
                 beta_spec = beta
+                qkv_ns = g1_ns = beta_ns = None
+            elif getattr(attn_metadata_narrowed.spec_decode_metadata, "spec_tokens_are_prefix", False):
+                # Group sizes come from the index shapes, even when individual
+                # verification lengths change on device. Exclude trailing padding.
+                prefix = spec_token_indx.numel()
+                non_spec_slice = slice(prefix, prefix + non_spec_token_indx.numel())
+                qkv_spec, qkv_ns = qkv_proj_states[:prefix], qkv_proj_states[non_spec_slice]
+                g1_spec, g1_ns = g1[:, :prefix], g1[:, non_spec_slice]
+                beta_spec, beta_ns = beta[:, :prefix], beta[:, non_spec_slice]
             else:
                 qkv_spec = qkv_proj_states.index_select(0, spec_token_indx)
                 g1_spec = g1.index_select(1, spec_token_indx)
                 beta_spec = beta.index_select(1, spec_token_indx)
-            if non_spec_token_indx is not None and non_spec_token_indx.numel() > 0:
                 qkv_ns = qkv_proj_states.index_select(0, non_spec_token_indx)
                 g1_ns = g1.index_select(1, non_spec_token_indx)
                 beta_ns = beta.index_select(1, non_spec_token_indx)
-            else:
-                qkv_ns = g1_ns = beta_ns = None
         else:
             qkv_spec = g1_spec = beta_spec = None
             qkv_ns, g1_ns, beta_ns = qkv_proj_states, g1, beta
@@ -835,8 +841,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         direct_output = (
             not use_spec and attn_metadata_narrowed.num_prefills == 0 and attn_metadata_narrowed.num_decodes > 0
         )
-        # Prefill copies its output and speculative dispatch scatters both token
-        # groups. Recurrent writeback handles decode padding without a pre-clear.
+        # Recurrent writeback handles decode padding without a pre-clear.
         if use_spec:
             if self.use_recoverssm:
                 records = self.recoverssm_records
@@ -876,7 +881,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     lower_bound,
                     num_accepted_tokens,
                 )
-            if spec_token_indx is None:
+            if spec_token_indx is None or non_spec_slice is not None:
                 core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
             else:
                 core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
@@ -923,7 +928,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if direct_output:
             maybe_save_kv_layer_to_connector(self.prefix, [])
             return
-        if use_spec:
+        if non_spec_slice is not None:
+            core_attn_out[:, non_spec_slice].copy_(output)
+        elif use_spec:
             core_attn_out[0].index_copy_(0, non_spec_token_indx, output[0])
         else:
             core_attn_out[0, : output.shape[1]].copy_(output[0])

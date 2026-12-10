@@ -12,7 +12,14 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
 
     def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        metadata = super().build(*args, **kwargs)
+        if getattr(metadata, "spec_sequence_indices", None) is not None:
+            # Both mixed-batch builders partition requests in stable order.
+            # Check the first non-spec request on the host once for all layers.
+            metadata.spec_decode_metadata.spec_tokens_are_prefix = (
+                int(self.non_spec_sequence_indices_cpu[0]) == metadata.num_spec_decodes
+            )
+        return self._attach_pcp_permutation(metadata)
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):

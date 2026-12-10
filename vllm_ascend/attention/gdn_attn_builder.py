@@ -188,6 +188,8 @@ class GDNSpecDecodeMetadata:
     use_upstream_conv: bool = False
     # V2 keeps the same full-table layout during capture and short-query replay.
     use_native_2d_state_indices: bool = False
+    # Mixed KDA batches can use contiguous views when verification comes first.
+    spec_tokens_are_prefix: bool = False
 
 
 def _build_actual_seq_lengths(

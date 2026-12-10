@@ -1162,9 +1162,17 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         else:
             pooled_scales = None
         tail_key = tail_gate = None
-        if tail_metadata.cann_inputs.retained_indices is not None:
-            # Re-project the live MTP rollback window missing from CANN state.
-            tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
+        retained = tail_metadata.cann_inputs.retained_indices
+        projected_rows = None
+        if retained is not None:
+            # Short verification requests leave holes in the rollback window.
+            # Projection and normalization are row-wise, so defer the gather
+            # to the cache writer unless gathering first saves projection work.
+            if hidden_states.shape[0] <= retained.numel():
+                tail_hidden = hidden_states
+                projected_rows = retained.flatten()
+            else:
+                tail_hidden = self._gather_retained_hidden(hidden_states, retained)
             tail_key = F.linear(tail_hidden, key_weight).float()
             if norm_weight is not None:
                 tail_key = F.layer_norm(tail_key, (self.head_dim,), norm_weight, norm_bias, norm_eps)
@@ -1180,6 +1188,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             state,
             scale_cache=indexer_scale_cache,
             pooled_scales=pooled_scales,
+            projected_rows=projected_rows,
         )
         # Sharing top-k still advances the compressed cache and raw tail.
         if not compute_topk:
