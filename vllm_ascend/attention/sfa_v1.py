@@ -4,7 +4,6 @@ from typing import Any, ClassVar, TypeVar
 
 import torch
 import torch_npu
-import vllm.envs as envs_vllm
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -371,10 +370,6 @@ class SparseMLAMetadataState:
             metadata.smla_metadata = self.metadata_buffer
             metadata.smla_sinks = self.sinks
         return metadata
-
-
-# npu_transpose_batchmatmul rejects operand dimensions >= 65536
-TRANSPOSE_BMM_MAX_SUPPORTED_DIM = 65536
 
 
 def _get_indexer_types(configs: tuple[Any, ...]) -> Any | None:
@@ -1647,9 +1642,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         )
 
-        can_fuse = q_nope.dtype in (torch.float16, torch.bfloat16) and hasattr(torch_npu, "npu_transpose_batchmatmul")
-        if can_fuse and q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM:
-            if q_nope.shape[0] == 0 and envs_vllm.VLLM_BATCH_INVARIANT:
+        # Switching to torch.bmm based on the packed token count changes rounding for the same request.
+        if q_nope.dtype in (torch.float16, torch.bfloat16) and hasattr(torch_npu, "npu_transpose_batchmatmul"):
+            if q_nope.shape[0] == 0:
                 return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
             # Convert from (B, N, P) to (N, B, P) and multiply
             # (N, B, P) x (N, P, L) -> (B, N, L)
@@ -1660,16 +1655,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                 perm_x2=(0, 1, 2),
                 perm_y=(1, 0, 2),
             )
-        elif can_fuse and envs_vllm.VLLM_BATCH_INVARIANT:
-            # Switching to torch.bmm changes rounding when unrelated prompts share a large batch.
-            chunks = q_nope.split(TRANSPOSE_BMM_MAX_SUPPORTED_DIM - 1)
-            outputs = [
-                torch_npu.npu_transpose_batchmatmul(
-                    q, self.W_UK_T, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2)
-                )
-                for q in chunks
-            ]
-            ql_nope = torch.cat(outputs, dim=0)
         else:
             # Convert from (B, N, P) to (N, B, P)
             q_nope = q_nope.transpose(0, 1)
