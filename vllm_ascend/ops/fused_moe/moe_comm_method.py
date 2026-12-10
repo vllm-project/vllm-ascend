@@ -48,6 +48,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     TokenDispatcherWithAllGather,
     TokenDispatcherWithMC2,
 )
+from vllm_ascend.ops.recurrent_pcp_context import is_pcp_block_replicated
 from vllm_ascend.quantization.quant_type import QuantType
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
@@ -569,12 +570,10 @@ class FusedMC2CommImpl(MoECommMethod):
         if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
             x_active_mask = None
         else:
-            if self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:
-                # mc2_mask comes from the reserved bool buffer in
-                # ascend_forward_context.set_mc2_mask. MegaMoe wants int8 as
-                # the per-token active mask, so cast only when the dtype does
-                # not already match — saves the kernel launch when an upstream
-                # change ever flips the reserved buffer to int8.
+            if (
+                self.token_dispatcher.global_bs == 0 or is_pcp_block_replicated()
+            ) and fused_experts_input.routing.mc2_mask is not None:
+                # Block routing supplies its own active mask. CANN takes int8.
                 raw_mask = fused_experts_input.routing.mc2_mask
                 if raw_mask.dtype == torch.int8:
                     x_active_mask = raw_mask.contiguous()

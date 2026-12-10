@@ -4,11 +4,31 @@
 
 from copy import copy
 
+import torch
 from vllm.distributed import divide, get_pcp_group, get_tp_group
+from vllm.distributed.parallel_state import get_world_group, init_model_parallel_group
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.ops.recurrent_pcp import select_pcp_rows
 from vllm_ascend.utils import vllm_version_is
+
+
+def create_recurrent_head_group():
+    """Create the PP-local TP x PCP group before selecting the local GDN blocks."""
+    tp_group = get_tp_group()
+    pcp_group = get_pcp_group()
+    size = tp_group.world_size * pcp_group.world_size
+    world_size = torch.distributed.get_world_size()
+    if world_size % size:
+        raise ValueError("World size must be divisible by TP x PCP")
+    ranks = [list(range(start, start + size)) for start in range(0, world_size, size)]
+    world = get_world_group()
+    backend = torch.distributed.get_backend(world.device_group)
+    group = init_model_parallel_group(ranks, world.local_rank, backend, group_name="recurrent_pcp_heads")
+    if group.rank_in_group != pcp_group.rank_in_group * tp_group.world_size + tp_group.rank_in_group:
+        raise ValueError("Recurrent head group rank order must be PCP-major, TP-minor")
+    return group
 
 
 def get_head_parallel_size(parallel_config) -> int:
@@ -96,6 +116,7 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
 class HeadParallelRowLinear(RowParallelLinear):
     def __init__(self, input_size: int, output_size: int, *, shard_pcp: bool = True, **kwargs) -> None:
         self.shard_pcp = shard_pcp
+        self.head_parallel_group = None
         self.pcp_group = get_pcp_group()
         self.tp_group = get_tp_group()
         size = self.tp_group.world_size * self.pcp_group.world_size if shard_pcp else self.tp_group.world_size
@@ -108,16 +129,21 @@ class HeadParallelRowLinear(RowParallelLinear):
         self.tp_rank = rank
         self.update_param_tp_status()
 
-    def forward(self, input_):
+    def forward(self, input_, *, all_reduce_heads=False, scatter_idx=None):
         if not self.input_is_parallel:
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
-        # Sequence parallelism defers only TP reduction to the decoder.
-        if self.shard_pcp and self.pcp_group.world_size > 1:
-            output = self.pcp_group.all_reduce(output)
-        if self.reduce_results:
-            if self.tp_group.world_size > 1:
+        if scatter_idx is not None:
+            output = select_pcp_rows(output, scatter_idx)
+            output = self.head_parallel_group.reduce_scatter(output, dim=0)
+        elif all_reduce_heads:
+            output = self.head_parallel_group.all_reduce(output)
+        else:
+            # Sequence parallelism defers only TP reduction to the decoder.
+            if self.shard_pcp and self.pcp_group.world_size > 1:
+                output = self.pcp_group.all_reduce(output)
+            if self.reduce_results and self.tp_group.world_size > 1:
                 output = self.tp_group.all_reduce(output)
         if not self.return_bias:
             return output

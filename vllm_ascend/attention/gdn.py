@@ -186,9 +186,7 @@ def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
     return _get_base_conv1d(layer).get_parameter(_PACKED_CONV_WEIGHT_NAME)
 
 
-def shard_gdn_heads_over_pcp(
-    layer: nn.Module, parallel_config, *, replicate_pcp: bool = False
-) -> None:
+def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config, *, replicate_pcp: bool = False) -> None:
     """Configure Qwen4Exp GDN heads as TP×PCP-sharded or TP-sharded/PCP-replicated."""
     from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 
@@ -553,6 +551,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
+        *,
+        pcp_block_exit: bool | None = None,
     ):
         """
         Forward pass with three parts:
@@ -561,7 +561,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
-        if pcp_group is not None:
+        if pcp_group is not None and pcp_block_exit is None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
@@ -643,9 +643,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        out, _ = self.out_proj(core_attn_out)
-        if pcp_group is not None:
-            out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
+        if pcp_block_exit is None:
+            out, _ = self.out_proj(core_attn_out)
+            if pcp_group is not None:
+                out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
+        else:
+            context = get_forward_context()
+            metadata = (context.attn_metadata or {}).get(self.prefix)
+            if pcp_block_exit and metadata is not None:
+                out, _ = self.out_proj(core_attn_out, scatter_idx=metadata.pcp_scatter_idx)
+                out = out.masked_fill(~metadata.pcp_block_local_mask[:, None], 0)
+                if self.out_proj.reduce_results and self.out_proj.tp_group.world_size > 1:
+                    out = self.out_proj.tp_group.all_gather(out, dim=0)[: metadata.pcp_local_idx.numel()]
+            else:
+                out, _ = self.out_proj(core_attn_out, all_reduce_heads=True)
+                if pcp_block_exit:
+                    out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
         if output is not None:
             output[: out.shape[0]] = out
         return out

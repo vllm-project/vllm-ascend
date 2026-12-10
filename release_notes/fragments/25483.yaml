@@ -9,3 +9,10 @@ entries:
       remain unchanged. The option is disabled by default and increases
       per-rank GDN weight, recurrent-state memory and compute.
     model: Qwen3.8-Flash-Next
+  - category: feature
+    text: >-
+      Add the opt-in recurrent_config.enable_pcp_block_layout option for
+      Qwen3.8-Flash-Next. The option retains complete token sequences across
+      consecutive GDN layers while keeping GDN weights and recurrent state
+      sharded across TP and PCP. The option is disabled by default.
+    model: Qwen3.8-Flash-Next

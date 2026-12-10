@@ -6,9 +6,11 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
+
+from vllm_ascend.ascend_config import RecurrentConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -44,6 +46,14 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         self._pcp_restore_mask = torch.zeros(capacity * self.pcp_size, dtype=torch.bool, device=device)
         self._pcp_local_idx = torch.zeros(capacity, dtype=torch.long, device=device)
         self._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool, device=device)
+        self.tp_size = vllm_config.parallel_config.tensor_parallel_size
+        self.enable_pcp_block_layout = RecurrentConfig.from_additional_config(
+            vllm_config.additional_config or {}
+        ).enable_pcp_block_layout
+        if self.enable_pcp_block_layout:
+            self.tp_rank = get_tp_group().rank_in_group
+            scatter_capacity = (capacity + (-capacity % self.tp_size)) * self.pcp_size
+            self._pcp_scatter_idx = torch.zeros(scatter_capacity, dtype=torch.long, device=device)
 
     def _attach_pcp(self, metadata, context):
         if context is None:
@@ -77,11 +87,44 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         metadata.pcp_restore_mask = restore_mask
         metadata.pcp_local_idx = local_idx
         metadata.pcp_local_mask = local_mask
+        if self.enable_pcp_block_layout:
+            # The TP x PCP group returns PCP-major, TP-minor token shards.
+            tp_padding = -local_tokens % self.tp_size
+            rows_per_owner = local_tokens + tp_padding
+            scatter_idx = self._pcp_scatter_idx[: rows_per_owner * self.pcp_size]
+            scatter_idx.zero_()
+            owner_rows = scatter_idx.view(self.pcp_size, rows_per_owner)
+            if context.padded_gather_idx is not None:
+                # The inverse gather map contains only the canonical owner of a
+                # replicated short request. Preserve all owners on block exit.
+                owner_rows[:, :local_tokens].copy_(context.padded_gather_idx.view(self.pcp_size, local_tokens))
+            elif context.global_batch.num_tokens <= local_tokens:
+                # Replicated dummy batches have no runner partition map.
+                owner_rows[:, :local_tokens].copy_(local_idx.expand(self.pcp_size, -1))
+            else:
+                # Sharded dummy batches assign one owner to each logical row.
+                logical_idx = torch.arange(restore.numel(), device=restore.device)
+                dst = restore + (restore // local_tokens) * tp_padding if tp_padding else restore
+                scatter_idx.scatter_(0, dst, logical_idx)
+            metadata.pcp_scatter_idx = scatter_idx
+            rows_per_tp_rank = rows_per_owner // self.tp_size
+            start = self.tp_rank * rows_per_tp_rank
+            rows = slice(start, start + rows_per_tp_rank)
+            padded_local_mask = torch.nn.functional.pad(local_mask, (0, tp_padding)) if tp_padding else local_mask
+            metadata.pcp_block_local_idx = owner_rows[self.pcp_rank, rows]
+            metadata.pcp_block_local_mask = padded_local_mask[rows]
         return metadata
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
         metadata = super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
         return self._attach_pcp(metadata, getattr(common_attn_metadata, "pcp_context", None))
+
+
+def select_pcp_rows(output: torch.Tensor, indices: torch.Tensor, valid: torch.Tensor | None = None) -> torch.Tensor:
+    if output.shape[0] == 0:
+        return output.new_zeros((indices.numel(), output.shape[1]))
+    selected = output.index_select(0, indices)
+    return selected if valid is None else selected.masked_fill(~valid[:, None], 0)
 
 
 def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
@@ -105,8 +148,7 @@ def pcp_scatter_tokens(output: torch.Tensor, pcp_size: int, layer_name: str) -> 
     metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
     if metadata is None:
         return output[: output.shape[0] // pcp_size].clone()
-    local_output = output.index_select(0, metadata.pcp_local_idx)
-    return local_output.masked_fill(~metadata.pcp_local_mask[:, None], 0)
+    return select_pcp_rows(output, metadata.pcp_local_idx, metadata.pcp_local_mask)
 
 
 def pcp_scatter_tokens_fake(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:

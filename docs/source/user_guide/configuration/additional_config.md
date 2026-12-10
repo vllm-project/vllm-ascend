@@ -91,6 +91,15 @@ The mode duplicates GDN weights and recurrent state across PCP ranks and
 increases GDN compute. The existing per-layer PCP token gather/scatter remains;
 HC, MoE and QSA retain their existing parallel layout.
 
+| Recurrent option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `recurrent_config.enable_pcp_block_layout` | bool | `false` | Keep full token sequences between consecutive Qwen4Exp GDN layers with heads sharded over TP × PCP. |
+
+Enable this experiment with `--additional-config '{"recurrent_config":{"enable_pcp_block_layout":true}}'`.
+It requires eager execution, PCP > 1, DCP = 1 and no ubatching, LoRA, EPLB or DeepStack inputs.
+Sequence-parallel MoE requires DP = 1. Fused MC2 requires CANN MegaMoE with token active masks
+and requires DP = 1 when TP > 1. Select one recurrent experiment per instance.
+
 The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**

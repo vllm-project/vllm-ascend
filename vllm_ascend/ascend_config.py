@@ -94,6 +94,7 @@ class RecurrentConfig:
     """Experimental recurrent-layer execution options."""
 
     enable_gdn_pcp_replication: bool = False
+    enable_pcp_block_layout: bool = False
 
     @classmethod
     def from_additional_config(cls, additional_config: dict[str, Any]) -> RecurrentConfig:
@@ -102,20 +103,36 @@ class RecurrentConfig:
             recurrent_config = {}
         if not isinstance(recurrent_config, dict):
             raise ValueError(
-                "additional_config.recurrent_config must be a dict, "
-                f"got {type(recurrent_config).__name__}."
+                f"additional_config.recurrent_config must be a dict, got {type(recurrent_config).__name__}."
             )
         return cls(**recurrent_config)
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
-        if not self.enable_gdn_pcp_replication:
+        if self.enable_gdn_pcp_replication and self.enable_pcp_block_layout:
+            raise ValueError("GDN PCP head replication and PCP block layout are mutually exclusive")
+        if not (self.enable_gdn_pcp_replication or self.enable_pcp_block_layout):
             return
-        if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
-            raise ValueError("recurrent_config.enable_gdn_pcp_replication requires PCP > 1")
+        option = (
+            "recurrent_config.enable_gdn_pcp_replication"
+            if self.enable_gdn_pcp_replication
+            else "recurrent_config.enable_pcp_block_layout"
+        )
+        parallel = vllm_config.parallel_config
+        if parallel.prefill_context_parallel_size <= 1:
+            raise ValueError(f"{option} requires PCP > 1")
         model_config = getattr(vllm_config, "model_config", None)
         architectures = getattr(model_config, "architectures", None) or []
         if not any(architecture.startswith("Qwen4Exp") for architecture in architectures):
-            raise ValueError("recurrent_config.enable_gdn_pcp_replication only supports Qwen4Exp models")
+            raise ValueError(f"{option} only supports Qwen4Exp models")
+        if self.enable_pcp_block_layout:
+            if parallel.decode_context_parallel_size != 1:
+                raise ValueError(f"{option} requires DCP = 1")
+            if parallel.use_ubatching or not model_config.enforce_eager:
+                raise ValueError(f"{option} requires eager execution without ubatching")
+            if vllm_config.lora_config is not None or parallel.enable_eplb:
+                raise ValueError(f"{option} does not support LoRA or EPLB")
+            if parallel.use_sequence_parallel_moe and parallel.data_parallel_size != 1:
+                raise ValueError(f"{option} requires DP = 1 with sequence-parallel MoE")
 
 
 def is_gdn_pcp_replication_enabled(vllm_config: VllmConfig) -> bool:

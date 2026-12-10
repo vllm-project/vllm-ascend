@@ -26,7 +26,9 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.ascend_config import is_gdn_pcp_replication_enabled
+from vllm_ascend.ascend_config import RecurrentConfig, get_ascend_config, is_gdn_pcp_replication_enabled
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -37,6 +39,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.ops.head_parallel import create_recurrent_head_group
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -47,6 +50,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
+from .pcp import PCPBlockLayoutMixin, configure_pcp_block_layout
 from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
@@ -99,6 +103,14 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
+class AscendQwen4ExpDecoderLayer(PCPBlockLayoutMixin, upstream_model.Qwen4ExpDecoderLayer):
+    """Limit block token residency to the selected recurrent decoder layers."""
+
+
+# Remove this binding once upstream exposes recurrent block-boundary hooks.
+upstream_model.Qwen4ExpDecoderLayer = AscendQwen4ExpDecoderLayer
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
     """Qwen4Exp backbone with Ascend-safe graph shape annotations."""
 
@@ -106,6 +118,18 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         replicate_gdn_pcp = is_gdn_pcp_replication_enabled(vllm_config)
+        recurrent = RecurrentConfig.from_additional_config(vllm_config.additional_config or {})
+        self._pcp_block_layout_enabled = recurrent.enable_pcp_block_layout
+        if self._pcp_block_layout_enabled:
+            recurrent.validate_runtime(vllm_config)
+            ascend_config = get_ascend_config()
+            if ascend_config.enable_fused_mc2:
+                if not use_cann_megamoe(vllm_config) or get_current_hardware_profile().supports(
+                    HardwareCapability.CANN_MEGAMOE_MXFP
+                ):
+                    raise ValueError("PCP block layout with fused MC2 requires CANN MegaMoE with an active mask")
+                if parallel.tensor_parallel_size > 1 and parallel.data_parallel_size != 1:
+                    raise ValueError("PCP block layout with MegaMoE and TP > 1 requires DP = 1")
         if replicate_gdn_pcp and not use_pcp:
             raise ValueError("recurrent_config.enable_gdn_pcp_replication requires PCP > 1")
         if use_pcp:
@@ -125,9 +149,16 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
-            for layer in self.layers[self.start_layer : self.end_layer]:
+            local_layers = self.layers[self.start_layer : self.end_layer]
+            for layer in local_layers:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel, replicate_pcp=replicate_gdn_pcp)
+            if self._pcp_block_layout_enabled:
+                head_group = create_recurrent_head_group()
+                configure_pcp_block_layout(local_layers)
+                for layer in local_layers:
+                    if isinstance(layer, AscendQwen4ExpDecoderLayer) and layer.use_pcp_block_layout:
+                        layer.linear_attn.out_proj.head_parallel_group = head_group
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.
@@ -179,6 +210,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
         """Adapt the upstream PP boundary to Ascend's full-token transport."""
+        if self._pcp_block_layout_enabled and kwargs.get("deepstack_input_embeds") is not None:
+            raise ValueError("recurrent_config.enable_pcp_block_layout does not support DeepStack inputs")
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -222,9 +255,8 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
         upstream_shape = super().get_gdn_mamba_state_shape_from_config
-        if (
-            vllm_config.parallel_config.prefill_context_parallel_size == 1
-            or is_gdn_pcp_replication_enabled(vllm_config)
+        if vllm_config.parallel_config.prefill_context_parallel_size == 1 or is_gdn_pcp_replication_enabled(
+            vllm_config
         ):
             return upstream_shape(vllm_config)
         from vllm_ascend.ops.head_parallel import get_head_sharded_state_shape
