@@ -1007,7 +1007,7 @@ def test_align_context(mode, graph_mode, state_dtype, heads, key_dim, value_dim,
             starts,
             blocks,
             accepted,
-            cached_commit=is_950(),
+            cached_commit=True,
         )
         decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(kg)
         output = kda_recoverssm_verify(
@@ -1060,7 +1060,7 @@ def test_align_context(mode, graph_mode, state_dtype, heads, key_dim, value_dim,
                     starts,
                     blocks,
                     [length if index == row else 0 for index in range(3)],
-                    cached_commit=is_950(),
+                    cached_commit=True,
                 )
                 golden_state[boundary_dst] = intermediate[src]
                 golden_conv[boundary_dst, :, :3] = original_conv[src, :, length - 1 : length + 2]
@@ -1288,7 +1288,7 @@ def test_commit_window_uses_device_path(
             starts,
             blocks,
             accepted,
-            cached_commit=is_950(),
+            cached_commit=True,
         )
         decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(kg)
         output = kda_recoverssm_verify(
@@ -1354,12 +1354,11 @@ def test_commit_window_uses_device_path(
                     kwargs["BV"] * kwargs["BK"] * context.correction_caches[0].element_size() * matrix_buffers
                     <= recoverssm_module.get_ub_size_bytes()
                 )
-                if is_950():
-                    assert grid == (recoverssm_module.get_vectorcore_num(),)
-                    assert kwargs["batch"] == batch
-                else:
-                    assert "batch" not in kwargs
-                    assert grid == (((dim + kwargs["BV"] - 1) // kwargs["BV"]) * len(layers) * heads * batch,)
+                total_tasks = ((dim + kwargs["BV"] - 1) // kwargs["BV"]) * len(layers) * heads * batch
+                num_cores = recoverssm_module.get_vectorcore_num()
+                expected_grid = (num_cores if is_950() else min(num_cores, total_tasks),)
+                assert grid == expected_grid
+                assert kwargs["batch"] == batch
                 return launch(*args, **kwargs)
 
             return invoke
