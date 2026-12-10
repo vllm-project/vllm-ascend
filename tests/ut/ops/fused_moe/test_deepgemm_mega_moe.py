@@ -334,7 +334,7 @@ def test_v41_quantization_declares_packed_weights(monkeypatch, model_type, group
     text = SimpleNamespace(model_type=model_type, n_shared_experts=1)
     if model_type == "dspark":
 
-        class DraftTextConfig:
+        class DraftTextConfig(SimpleNamespace):
             model_type = "deepseek_v41_text"
 
         text = DraftTextConfig()
