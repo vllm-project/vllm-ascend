@@ -353,6 +353,7 @@ def test_a5_smla_uses_original_cache_sorted_indices_and_stable_metadata(monkeypa
     )
 
     def build(**kwargs):
+        assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
         assert isinstance(kwargs["max_seqlen_q"], int) and isinstance(kwargs["max_seqlen_ori_kv"], int)
         assert kwargs["has_ori_kv"] and not kwargs["has_cmp_kv"]
         # The sparse ori_kv scenario is mask mode 0; anything else makes the
@@ -368,6 +369,7 @@ def test_a5_smla_uses_original_cache_sorted_indices_and_stable_metadata(monkeypa
 
     def smla(q, **kwargs):
         assert kwargs["ori_kv"] is cache
+        assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
         assert kwargs["sinks"] is metadata.smla_sinks
         assert kwargs.get("cmp_kv") is None
         assert kwargs["metadata"].data_ptr() == buffer.data_ptr()
