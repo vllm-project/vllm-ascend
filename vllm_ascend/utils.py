@@ -943,6 +943,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm, AscendRMSNorm, AscendRMSNormGated
     from vllm_ascend.ops.linear import (
         AscendColumnParallelLinear,
+        AscendDCPGroupColumnParallelLinear,
         AscendMergedColumnParallelLinear,
         AscendQKVParallelLinear,
         AscendReplicatedLinear,
@@ -977,6 +978,11 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         "Gemma4RotaryEmbedding": AscendGemma4RotaryEmbedding,
         "MRotaryEmbedding": AscendMRotaryEmbedding,
         "ColumnParallelLinear": AscendColumnParallelLinear,
+        # DCP-group-sharded Q projection. Upstream picks this class by name
+        # when DCP Q replication is enabled; registering it here makes that
+        # selection resolve to the Ascend subclass, which supplies the
+        # DCP-aware TP op and the Ascend quantized linear path.
+        "DCPGroupColumnParallelLinear": AscendDCPGroupColumnParallelLinear,
         "RowParallelLinear": AscendRowParallelLinear,
         "YaRNScalingRotaryEmbedding": AscendYaRNRotaryEmbedding,
         "MergedColumnParallelLinear": AscendMergedColumnParallelLinear,
@@ -2049,6 +2055,25 @@ def enable_sfa(vllm_config) -> bool:
     if hf_text_config is None:
         return False
     return hasattr(hf_text_config, "index_topk") and not hasattr(hf_text_config, "compress_ratios")
+
+
+def dcp_q_replicate_unsupported_reason(vllm_config: VllmConfig | None = None) -> str | None:
+    """Why DCP Q replication cannot be used for this config, if it cannot.
+
+    Single source of truth for the Ascend-only exclusions. ``NPUPlatform``
+    withdraws the request at config time (so upstream's constructor never sees
+    it) and ``use_dcp_q_replicate`` answers the same question for callers that
+    only hold a config.
+    """
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config
+
+        vllm_config = get_current_vllm_config()
+    if enable_sfa(vllm_config):
+        return "the SFA attention backend"
+    if getattr(vllm_config, "lora_config", None) is not None:
+        return "LoRA adapters"
+    return None
 
 
 def get_optional_path(model_path: str) -> Path:

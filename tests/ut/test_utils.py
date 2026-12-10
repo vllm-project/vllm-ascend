@@ -81,6 +81,15 @@ def test_register_customop_selects_gdn_before_import(device_type):
         utils.register_ascend_customop()
         assert utils.REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] is expected_gdn
         register.assert_any_call(_decorated_op_cls=expected_gdn, name="GatedDeltaNetAttention")
+        from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
+
+        # Upstream picks this class by name for DCP Q replication; the OOT
+        # registration is the only thing that makes it an Ascend layer.
+        assert utils.REGISTERED_ASCEND_OPS["DCPGroupColumnParallelLinear"] is AscendDCPGroupColumnParallelLinear
+        register.assert_any_call(
+            _decorated_op_cls=AscendDCPGroupColumnParallelLinear,
+            name="DCPGroupColumnParallelLinear",
+        )
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)
         utils.register_ascend_customop()
         assert register.call_count == len(utils.REGISTERED_ASCEND_OPS)
