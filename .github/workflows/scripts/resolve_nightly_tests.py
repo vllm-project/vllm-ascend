@@ -83,22 +83,30 @@ def _values_are_safe(node):
     return True
 
 
-# Top-level key in the base-branch nightly/weekly config that declares runner
-# label families a PR-derived matrix may use without the exact label appearing
-# in any test entry. Only the base-branch copy is trusted; the ./pr/ checkout
-# copy is never read as an allowlist.
+# Shared allowlist of runner label families a PR-derived matrix may use
+# without the exact label appearing in any test entry. The path is resolved
+# against the base checkout, so the ./pr/ copy is never trusted.
 _ALLOWED_RUNNER_PATTERNS_KEY = "allowed_runner_patterns"
+_RUNNER_PATTERNS_FILE = ".github/workflows/configs/allowed_runner_patterns.yaml"
 
 
-def _load_runner_patterns(node):
-    """Compile trusted runner-label patterns from the base-branch config.
+def _load_runner_patterns(path=_RUNNER_PATTERNS_FILE):
+    """Compile trusted runner-label patterns from the shared base-branch file.
 
-    A missing key means no families; anything malformed must fail the run
-    loudly instead of silently allowing or denying labels, so wrong shapes
-    raise SystemExit.
+    The file is read from the trusted checkout only; a PR cannot widen the
+    allowlist by shipping its own copy under ./pr/. A missing file, missing
+    key, or malformed entry must fail the run loudly instead of silently
+    allowing or denying labels, so every wrong shape raises SystemExit.
     """
+    try:
+        with open(path, encoding="utf-8") as f:
+            node = yaml.safe_load(f)
+    except OSError as exc:
+        raise SystemExit(f"Cannot read runner pattern allowlist {path}: {exc}") from exc
+    except yaml.YAMLError as exc:
+        raise SystemExit(f"Cannot parse runner pattern allowlist {path}: {exc}") from exc
     if not isinstance(node, dict) or _ALLOWED_RUNNER_PATTERNS_KEY not in node:
-        return []
+        raise SystemExit(f"{path} must define a top-level {_ALLOWED_RUNNER_PATTERNS_KEY} list")
     raw = node[_ALLOWED_RUNNER_PATTERNS_KEY]
     if not isinstance(raw, list):
         raise SystemExit(f"{_ALLOWED_RUNNER_PATTERNS_KEY} must be a list of regex strings, got {type(raw).__name__}")
@@ -130,10 +138,11 @@ def _validate_entries(entries, allowed_runners, allowed_patterns):
     """Filter PR-derived matrix entries against the base-branch allowlist.
 
     Drops entries whose runner label is neither registered in the base
-    config (exact `os`/`runner` usage or an `allowed_runner_patterns`
-    family) nor shell-safe, so a crafted PR config cannot retarget jobs to
-    arbitrary runners or smuggle commands into downstream run: blocks.
-    Legit PRs only add or pick test groups, which still pass.
+    config (exact `os`/`runner` usage) nor in the shared
+    `allowed_runner_patterns` file, or whose values are not shell-safe, so a
+    crafted PR config cannot retarget jobs to arbitrary runners or smuggle
+    commands into downstream run: blocks. Legit PRs only add or pick test
+    groups, which still pass.
     """
     validated = []
     for entry in entries:
@@ -245,9 +254,10 @@ def cmd_matrix(_args):
     are dropped and shell metacharacters are rejected, so a crafted PR config
     cannot retarget jobs to arbitrary runners or smuggle commands into
     downstream run blocks. A label passes when it is registered in the base
-    config, either by an exact `os`/`runner` usage or by an
-    `allowed_runner_patterns` family; the trusted base config itself is never
-    filtered, so normal nightly runs cannot silently lose coverage.
+    config by an exact `os`/`runner` usage, or matches a family in the shared
+    `allowed_runner_patterns` file; that file is only read from the trusted
+    checkout. The trusted base config itself is never filtered, so normal
+    nightly runs cannot silently lose coverage.
     """
     matrix_file = os.environ.get("MATRIX_FILE", "")
     if not matrix_file:
@@ -266,7 +276,7 @@ def cmd_matrix(_args):
         with open(allowlist_file) as f:
             base_config = yaml.safe_load(f) or {}
         _collect_runner_labels(base_config, allowed_runners)
-        allowed_patterns = _load_runner_patterns(base_config)
+        allowed_patterns = _load_runner_patterns()
 
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         for name, path in spec.items():
