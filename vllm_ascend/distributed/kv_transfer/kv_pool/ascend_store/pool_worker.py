@@ -1741,10 +1741,17 @@ class KVPoolWorker(BaseKVPoolWorker):
                         kv_cache_group_id=group_id,
                         block_id=block_id,
                     )
-                    key_list.append(key)
-                    addr_list.append(addr)
-                    size_list.append(size)
-                    block_id_list.append(block_id)
+                    partitions = self.token_database.partitions
+                    if self.kv_role == "kv_consumer" and partitions is not None and len(partitions) > 1:
+                        chunk_keys, chunk_addrs, chunk_sizes = self.token_database.decode_adaptor_prefill_pp(
+                            [key], [addr], [size], kv_cache_group_id=group_id
+                        )
+                    else:
+                        chunk_keys, chunk_addrs, chunk_sizes = [key], [addr], [size]
+                    key_list.extend(chunk_keys)
+                    addr_list.extend(chunk_addrs)
+                    size_list.extend(chunk_sizes)
+                    block_id_list.extend([block_id] * len(chunk_keys))
             if not key_list:
                 continue
             key_list_c = _circular_shift(key_list, self.tp_rank % len(key_list))
