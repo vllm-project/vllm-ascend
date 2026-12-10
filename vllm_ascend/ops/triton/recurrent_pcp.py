@@ -35,10 +35,8 @@ def _pcp_index_mask_kernel(
 
 def pcp_index_mask(input_: torch.Tensor, indices: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     """Gather rows and zero invalid destinations in one Triton launch."""
-    if input_.ndim != 2 or indices.ndim != 1 or valid.ndim != 1:
-        raise ValueError("PCP row permutation expects a 2-D input and 1-D metadata")
-    if indices.shape != valid.shape:
-        raise ValueError("PCP row indices and validity mask must have equal lengths")
+    if input_.ndim != 2 or indices.ndim != 1 or valid.shape != indices.shape:
+        raise ValueError("PCP row permutation expects a 2-D input and equally sized 1-D indices and mask")
     if input_.stride(1) != 1:
         input_ = input_.contiguous()
     output = torch.empty(
