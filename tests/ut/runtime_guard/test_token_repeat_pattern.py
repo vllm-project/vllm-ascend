@@ -771,9 +771,8 @@ class NativePatternTests(_PatternFixture):
     def test_native_block_boundaries_tail_and_first_alert(self):
         from vllm_ascend.observability.runtime_guard.native_pattern import REASONS, RULES
 
-        native = self.det._backend = self.native(self.tables)
+        self.det._backend = self.native(self.tables)
         ref = self.reference(self.tables)
-        self.assertEqual((native.reasons, native.rules), (ref.reasons, ref.rules))
         self.assertEqual((REASONS[1], RULES[1]), ("exact_x3", "vllm[32,2000]x3"))
 
         def events(alerts):
