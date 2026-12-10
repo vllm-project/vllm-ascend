@@ -2,9 +2,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import vllm.lora.utils as lora_utils
 from torch import nn
-from vllm.config import CacheConfig, CompilationConfig, VllmConfig
+from transformers import PretrainedConfig
+from vllm.config import CacheConfig, CompilationConfig, LoRAConfig, VllmConfig
 from vllm.forward_context import ForwardContext
+from vllm.lora.model_manager import LoRAModelManager
+from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.mla import MLAModules
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -13,7 +17,9 @@ from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
     AscendSFAIndexerMetadata,
 )
-from vllm_ascend.attention.sfa_v1 import PreprocessType
+from vllm_ascend.attention.mla_v1 import AscendMLAImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, PreprocessType
+from vllm_ascend.lora.utils import AscendRowParallelLinearWithLoRA, refresh_all_lora_classes
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
 from vllm_ascend.utils import vllm_version_is
 
@@ -696,3 +702,97 @@ class TestAscendMultiHeadLatentAttention(TestBase):
                 else:
                     self.assertIsNone(projections)
                     self.assertNotIn("attn.projections", tree)
+
+    @patch("vllm_ascend.ops.mla.get_tensor_model_parallel_world_size", return_value=1)
+    @patch("vllm_ascend.ops.mla.get_current_vllm_config")
+    @patch("vllm_ascend.ops.mla.AscendMLAAttention")
+    @patch("vllm.lora.model_manager.get_punica_wrapper")
+    def test_full_path_lora_target_rebinds_projection(
+        self, _mock_punica, mock_backend, mock_get_vllm_config, _mock_tp_size
+    ):
+        target_path = "model.layers.0.self_attn.o_proj"
+        lora_config = LoRAConfig(
+            max_loras=1,
+            max_cpu_loras=1,
+            max_lora_rank=8,
+            lora_dtype=torch.float32,
+            target_modules=[target_path],
+        )
+        config = mock_get_vllm_config.return_value
+        config.model_config.hf_text_config.num_hidden_layers = 1
+        config.parallel_config.enable_expert_parallel = False
+        config.compilation_config = CompilationConfig()
+        config.lora_config = lora_config
+
+        model = nn.Module()
+        model.config = PretrainedConfig()
+        model.supports_lora = True
+        model.packed_modules_mapping = {}
+        model.embedding_modules = {}
+        model.model = nn.Module()
+        model.model.layers = nn.ModuleList([nn.Module()])
+        model.model.layers[0].self_attn = self_attn = nn.Module()
+        with torch.device("cpu"):
+            self_attn.o_proj = RowParallelLinear(
+                4, 4, bias=False, params_dtype=torch.float32, disable_tp=True, prefix=target_path
+            )
+        original_projection = self_attn.o_proj
+        modules = MLAModules(
+            kv_a_layernorm=nn.Identity(),
+            kv_b_proj=nn.Identity(),
+            rotary_emb=None,
+            fused_qkv_a_proj=None,
+            kv_a_proj_with_mqa=None,
+            q_a_layernorm=None,
+            q_b_proj=nn.Identity(),
+            q_proj=None,
+            o_proj=original_projection,
+            indexer=None,
+            is_sparse=False,
+            topk_indices_buffer=None,
+        )
+        self_attn.mla_attn = AscendMultiHeadLatentAttention(
+            hidden_size=self.hidden_size,
+            num_heads=self.num_heads,
+            scale=self.scale,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            v_head_dim=self.v_head_dim,
+            q_lora_rank=self.q_lora_rank,
+            kv_lora_rank=self.kv_lora_rank,
+            mla_modules=modules,
+            prefix="model.layers.0.self_attn.mla_attn",
+        )
+
+        # Keep each backend's real binding; skip its device-specific setup.
+        implementations = []
+        for impl_cls in (AscendMLAImpl, AscendSFAImpl):
+            impl = impl_cls.__new__(impl_cls)
+            impl.q_lora_rank = self.q_lora_rank
+            impl._init_projections(mock_backend.call_args.kwargs)
+            implementations.append(impl)
+
+        with (
+            patch.object(lora_utils, "_all_lora_classes", lora_utils._all_lora_classes),
+            patch("vllm.lora.layers.base_linear.envs.VLLM_LORA_ENABLE_DUAL_STREAM", False),
+        ):
+            refresh_all_lora_classes()
+            manager = LoRAModelManager(
+                model=model,
+                max_num_seqs=1,
+                max_num_batched_tokens=8,
+                vocab_size=16,
+                lora_config=lora_config,
+                device=torch.device("cpu"),
+                vllm_config=config,
+            )
+
+        wrapper = model.get_submodule(target_path)
+        self.assertIsInstance(wrapper, AscendRowParallelLinearWithLoRA)
+        self.assertIs(wrapper.base_layer, original_projection)
+        self.assertIs(self_attn.mla_attn.projections["o_proj"], wrapper)
+        for impl in implementations:
+            with self.subTest(backend=type(impl).__name__):
+                self.assertIs(impl.projections, self_attn.mla_attn.projections)
+                self.assertIs(impl.o_proj, wrapper)
+        self.assertEqual(manager.modules, {target_path: wrapper})

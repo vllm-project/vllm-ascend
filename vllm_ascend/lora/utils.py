@@ -195,6 +195,34 @@ class _SingleLinearLoRAWrapper(_TransposedLoRABMixin):
 class AscendRowParallelLinearWithLoRA(_SingleLinearLoRAWrapper, RowParallelLinearWithLoRA):
     base_layer_cls = RowParallelLinear
 
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None,
+    ) -> bool:
+        custom_op = getattr(source_layer, "custom_op", None)
+        if custom_op is not None:
+            from vllm_ascend.ops.linear_op import OProjRowParallelOp
+
+            if isinstance(custom_op, OProjRowParallelOp):
+                # The manager has already applied the LoRA target filter.
+                # TODO: Allow this once LoRA supports O-TP communication,
+                # weight sharding, and token-to-adapter mapping.
+                raise ValueError(
+                    "LoRA on o_proj does not support fine-grained output-projection "
+                    "tensor parallelism (oproj_tensor_parallel_size > 1). "
+                    "Exclude o_proj from LoRA target_modules or disable fine-grained O-TP."
+                )
+        return super().can_replace_layer(
+            source_layer=source_layer,
+            lora_config=lora_config,
+            packed_modules_list=packed_modules_list,
+            model_config=model_config,
+        )
+
 
 class AscendColumnParallelLinearWithLoRA(_SingleLinearLoRAWrapper, ColumnParallelLinearWithLoRA):
     base_layer_cls = ColumnParallelLinear
