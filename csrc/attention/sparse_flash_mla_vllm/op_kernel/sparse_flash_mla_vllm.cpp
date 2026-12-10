@@ -13,6 +13,8 @@
  * \brief
  */
 
+#include "sparse_flash_mla_vllm_tiling_data.h"
+
 #if (__CCE_AICORE__ == 310)
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"

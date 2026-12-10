@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "sparse_attn_sharedkv_tiling_data.h"
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 #include "sparse_attn_sharedkv_template_tiling_key.h"

@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "moe_gating_top_k_hash_tiling_data.h"
 #include "moe_gating_top_k_hash_e_k_fullload.h"
 #include "moe_gating_top_k_hash_without_group.h"
 #include "moe_gating_top_k_hash_generalized.h"

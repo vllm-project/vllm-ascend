@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "sparse_flash_attention_vllm_tiling_data.h"
 #include "kernel_operator.h"
 #include "sparse_flash_attention_vllm_template_tiling_key.h"
 #if (__CCE_AICORE__ == 310)

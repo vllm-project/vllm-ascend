@@ -13,6 +13,7 @@
  * \brief Kernel entry point for DequantSituQuant operator.
  */
 
+#include "dequant_situ_quant_tiling_data.h"
 #include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "dequant_situ_quant.h"
