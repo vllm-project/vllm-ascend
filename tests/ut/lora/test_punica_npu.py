@@ -14,6 +14,7 @@
 # This file is a part of the vllm-ascend project.
 
 import gc
+import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -547,3 +548,88 @@ def test_apply_expand_fallback_skips_when_prefill_no_lora() -> None:
     wrapper._apply_expand(y, x, w, y_offset=0, y_slice_size=1, add_inputs=True)
     wrapper.sgmv_expand_slice.assert_not_called()
     torch.testing.assert_close(y, torch.ones(2, 1, dtype=torch.bfloat16))
+
+
+def test_add_lora_fused_moe_without_custom_ops_uses_gmm_and_ignores_local_no_lora() -> None:
+    wrapper = _make_wrapper(no_lora=True, device_type=AscendDeviceType.A5, capturing=False)
+    wrapper._use_custom_lora_ops = False
+    a = torch.ones(2, 2, 2, 4)
+    b = torch.full((2, 2, 4, 2), 2.0)
+    x = torch.ones(3, 4)
+    y = torch.ones(3, 4)
+    group_list = torch.tensor([1, 2])
+    gmm_calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
+
+    def _fake_gmm(*, x, weight, split_item, group_list_type, group_type, group_list):
+        del split_item, group_type
+        x_in = x[0]
+        w_in = weight[0]
+        gmm_calls.append((x_in.clone(), w_in.clone(), group_list.clone(), group_list_type))
+        counts = group_list.tolist()
+        outs = []
+        row = 0
+        for exp_idx, cnt in enumerate(counts):
+            if cnt > 0:
+                outs.append(x_in[row : row + cnt] @ w_in[exp_idx])
+                row += cnt
+        return [torch.cat(outs, dim=0) if outs else x_in.new_zeros((0, w_in.shape[-1]))]
+
+    fake_torch_npu = SimpleNamespace(npu_grouped_matmul=Mock(side_effect=_fake_gmm))
+    with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+        wrapper.add_lora_fused_moe(
+            y,
+            x,
+            (a,),
+            (b,),
+            expert_ids=torch.tensor([0, 1, 1]),
+            adapter_enabled=torch.tensor([1, 0]),
+            token_lora_mapping=torch.tensor([0, -1, 1]),
+            topk_weights=torch.tensor([0.5, 1.0, 2.0]),
+            mul_routed_weight=True,
+            group_list=group_list,
+            group_list_type=1,
+        )
+
+    assert len(gmm_calls) == 4
+    assert gmm_calls[0][3] == 1
+    # Row 0: x=[1,1,1,1], shrink=4*[1,1]=[4,4], *0.5=[2,2], expand=4*2=8 -> y=1+8=9.
+    torch.testing.assert_close(y[0], torch.full((4,), 9.0))
+    torch.testing.assert_close(y[1:], torch.ones(2, 4))
+
+
+def test_add_lora_fused_moe_without_custom_ops_falls_back_to_chunked() -> None:
+    wrapper = _make_wrapper(no_lora=True, device_type=AscendDeviceType.A5)
+    wrapper._use_custom_lora_ops = False
+    a = torch.tensor(
+        [
+            [[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]],
+            [[[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0]], [[0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 2.0]]],
+        ]
+    )
+    b = torch.ones(2, 2, 4, 2)
+    x = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [1.0, 1.0, 1.0, 1.0]])
+    y = torch.zeros(3, 6)
+    wrapper.add_lora_fused_moe(
+        y,
+        x,
+        (a,),
+        (b,),
+        expert_ids=torch.tensor([0, 1, 1]),
+        adapter_enabled=torch.tensor([1, 1]),
+        token_lora_mapping=torch.tensor([0, -1, 1]),
+        topk_weights=torch.tensor([0.5, 1.0, 2.0]),
+        mul_routed_weight=True,
+        offset=2,
+        group_list=None,
+    )
+    # Row 0: slot 0, expert 0 -> [1, 2] * 0.5 = [0.5, 1.0], expand sum = 1.5 into y[:, 2:6].
+    # Row 1: masked (-1) -> all zeros.
+    # Row 2: slot 1, expert 1 -> [2, 2] * 2.0 = [4.0, 4.0], expand sum = 8.0 into y[:, 2:6].
+    expected = torch.tensor(
+        [
+            [0.0, 0.0, 1.5, 1.5, 1.5, 1.5],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 8.0, 8.0, 8.0, 8.0],
+        ]
+    )
+    torch.testing.assert_close(y, expected)

@@ -562,6 +562,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         fully_sharded: bool = False,
         offset: int = 0,
         token_lora_mapping: torch.Tensor | None = None,
+        group_list: torch.Tensor | None = None,
+        group_list_type: int = 0,
     ) -> None:
         """
         Ascend-native fused MoE LoRA (v2): static-shape per-row gather via the
@@ -605,6 +607,34 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             torch.full_like(token_lora_mapping, -1),
         ).contiguous()
 
+        if not self._use_custom_lora_ops:
+            if group_list is not None:
+                self._add_lora_fused_moe_gmm(
+                    y2d=y2d,
+                    x2d=x2d,
+                    lora_a_stacked=lora_a_stacked,
+                    lora_b_stacked=lora_b_stacked,
+                    token_lora_mapping=token_lora_mapping,
+                    adapter_enabled=adapter_enabled,
+                    topk_weights=topk_weights,
+                    mul_routed_weight=mul_routed_weight,
+                    offset=offset,
+                    group_list=group_list,
+                    group_list_type=group_list_type,
+                )
+            else:
+                self._add_lora_fused_moe_chunked(
+                    y2d=y2d,
+                    x2d=x2d,
+                    lora_a_stacked=lora_a_stacked,
+                    lora_b_stacked=lora_b_stacked,
+                    combined_idx=combined_idx,
+                    topk_weights=topk_weights,
+                    mul_routed_weight=mul_routed_weight,
+                    offset=offset,
+                )
+            return
+
         # bgmv_shrink writes fp32 (its Y_T); bgmv_expand reads fp32 (its X_T),
         # so the shrink buffer is fp32.
         rank = lora_a_stacked[0].shape[-2]
@@ -628,6 +658,102 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 delta = shrink_out * topk_weights.view(-1, 1)
 
             self.bgmv_expand_slice(delta, b_flat, y2d, combined_idx, cur_offset, out_size, add_inputs=True)
+            cur_offset += out_size
+
+    def _add_lora_fused_moe_gmm(
+        self,
+        *,
+        y2d: torch.Tensor,
+        x2d: torch.Tensor,
+        lora_a_stacked: tuple[torch.Tensor, ...],
+        lora_b_stacked: tuple[torch.Tensor, ...],
+        token_lora_mapping: torch.Tensor,
+        adapter_enabled: torch.Tensor,
+        topk_weights: torch.Tensor | None,
+        mul_routed_weight: bool,
+        offset: int,
+        group_list: torch.Tensor,
+        group_list_type: int,
+    ) -> None:
+        import torch_npu
+
+        if x2d.shape[0] == 0:
+            return
+        num_slots = lora_a_stacked[0].shape[0]
+        cur_offset = offset
+        for slice_idx in range(len(lora_a_stacked)):
+            a = lora_a_stacked[slice_idx]
+            b = lora_b_stacked[slice_idx]
+            out_size = b.shape[-2]
+            for slot in range(num_slots):
+                slot_enabled = (token_lora_mapping == slot) & adapter_enabled[slot].bool()
+                x_slot = x2d.to(a.dtype) * slot_enabled.to(a.dtype).unsqueeze(-1)
+                a_w = a[slot].transpose(1, 2).contiguous()
+                shrink_slot = torch_npu.npu_grouped_matmul(
+                    x=[x_slot],
+                    weight=[a_w],
+                    split_item=2,
+                    group_list_type=group_list_type,
+                    group_type=0,
+                    group_list=group_list,
+                )[0]
+                if mul_routed_weight and topk_weights is not None:
+                    shrink_slot.mul_(topk_weights.view(-1, 1).to(shrink_slot.dtype))
+                b_w = b[slot].transpose(1, 2).contiguous()
+                delta_slot = torch_npu.npu_grouped_matmul(
+                    x=[shrink_slot.to(b.dtype)],
+                    weight=[b_w],
+                    split_item=2,
+                    group_list_type=group_list_type,
+                    group_type=0,
+                    group_list=group_list,
+                )[0]
+                y2d[:, cur_offset : cur_offset + out_size].add_(delta_slot.to(y2d.dtype))
+            cur_offset += out_size
+
+    def _add_lora_fused_moe_chunked(
+        self,
+        *,
+        y2d: torch.Tensor,
+        x2d: torch.Tensor,
+        lora_a_stacked: tuple[torch.Tensor, ...],
+        lora_b_stacked: tuple[torch.Tensor, ...],
+        combined_idx: torch.Tensor,
+        topk_weights: torch.Tensor | None,
+        mul_routed_weight: bool,
+        offset: int,
+        chunk_size: int = 512,
+    ) -> None:
+        total_rows = x2d.shape[0]
+        if total_rows == 0:
+            return
+        rank = lora_a_stacked[0].shape[-2]
+        cur_offset = offset
+        for slice_idx in range(len(lora_a_stacked)):
+            a = lora_a_stacked[slice_idx]
+            b = lora_b_stacked[slice_idx]
+            out_size = b.shape[-2]
+            a_flat = a.view(-1, rank, a.shape[-1])
+            b_flat = b.view(-1, out_size, rank)
+            for start in range(0, total_rows, chunk_size):
+                end = min(start + chunk_size, total_rows)
+                idx_chunk = combined_idx[start:end]
+                active = idx_chunk >= 0
+                safe_idx = idx_chunk.clamp(min=0)
+                x_chunk = x2d[start:end].to(a.dtype)
+                shrink = torch.bmm(
+                    x_chunk.unsqueeze(1),
+                    a_flat[safe_idx].transpose(1, 2),
+                ).squeeze(1)
+                shrink.masked_fill_(~active.unsqueeze(-1), 0)
+                if mul_routed_weight and topk_weights is not None:
+                    shrink.mul_(topk_weights.view(-1, 1)[start:end].to(shrink.dtype))
+                delta = torch.bmm(
+                    shrink.to(b.dtype).unsqueeze(1),
+                    b_flat[safe_idx].transpose(1, 2),
+                ).squeeze(1)
+                delta.masked_fill_(~active.unsqueeze(-1), 0)
+                y2d[start:end, cur_offset : cur_offset + out_size].add_(delta.to(y2d.dtype))
             cur_offset += out_size
 
     def add_lora_logits(
