@@ -22,6 +22,7 @@ import logging
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -133,7 +134,7 @@ from vllm_ascend.utils import (
     should_skip_allreduce_across_dp_group,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation
+from vllm_ascend.worker.utils import disable_compilation, prepare_kv_cache_copy_pages
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -196,6 +197,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
+        self._cow_page_views: dict[int, list[torch.Tensor]] = {}
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -532,6 +534,7 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        self._cow_page_views.clear()
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
@@ -698,6 +701,7 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
         expert_offload.shutdown(self)
+        self._cow_page_views.clear()
 
         model = getattr(self, "model", None)
         # Include private/shared UVA owners, which have no MemFabric client.
@@ -955,6 +959,77 @@ class NPUModelRunner(GPUModelRunner):
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
+
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        copies = scheduler_output.kv_cache_block_copies
+        if not copies:
+            return super().update_requests(scheduler_output)
+        caches = getattr(self, "kv_caches_by_layer", None)
+        if not caches or getattr(self, "replayssm_block_copy_tensors", ()):
+            return super().update_requests(scheduler_output)
+
+        sources = {copy.src_block_id for copy in copies}
+        destinations = {copy.dst_block_id for copy in copies}
+        num_blocks = self.kv_cache_config.num_blocks
+        if (
+            sources & destinations
+            or len(destinations) != len(copies)
+            or any(not 0 <= block_id < num_blocks for block_id in sources | destinations)
+        ):
+            return super().update_requests(scheduler_output)
+
+        cache_groups = self.kv_cache_config.kv_cache_groups
+        # A normal partial-prefix CoW installs its destination in the request's
+        # group-indexed block table. A reverse CoW may only preserve a cached
+        # state, leaving no destination in the scheduled block tables.
+        group_by_dst: dict[int, int] = {}
+        for tables in chain(
+            (request.block_ids for request in scheduler_output.scheduled_new_reqs),
+            scheduler_output.scheduled_cached_reqs.new_block_ids,
+        ):
+            if tables is None:
+                continue
+            for group_id, block_ids in enumerate(tables):
+                for block_id in destinations.intersection(block_ids):
+                    if group_id >= len(cache_groups) or group_by_dst.setdefault(block_id, group_id) != group_id:
+                        return super().update_requests(scheduler_output)
+        if len(group_by_dst) != len(destinations):
+            return super().update_requests(scheduler_output)
+
+        grouped = {}
+        for copy in copies:
+            group_id = group_by_dst[copy.dst_block_id]
+            grouped.setdefault(group_id, []).append(copy)
+
+        for group_id in grouped:
+            if group_id in self._cow_page_views:
+                continue
+            names = cache_groups[group_id].layer_names
+            if not names or any(name not in caches for name in names):
+                return super().update_requests(scheduler_output)
+            try:
+                views = prepare_kv_cache_copy_pages([caches[name] for name in names], num_blocks)
+            except (AssertionError, RuntimeError):
+                return super().update_requests(scheduler_output)
+            # Direct copies require disjoint physical pages.
+            if not views or any(
+                1 + sum((size - 1) * stride for size, stride in zip(view.shape[1:], view.stride()[1:])) > view.stride(0)
+                for view in views
+            ):
+                return super().update_requests(scheduler_output)
+            self._cow_page_views[group_id] = views
+
+        scheduler_output.kv_cache_block_copies = None
+        try:
+            # Keep the upstream request bookkeeping and zeroing order.
+            super().update_requests(scheduler_output)
+        finally:
+            scheduler_output.kv_cache_block_copies = copies
+        # No destination is a source, so there is no need to stage pages.
+        for group_id, group_copies in grouped.items():
+            for pages in self._cow_page_views[group_id]:
+                for copy in group_copies:
+                    pages[copy.dst_block_id].copy_(pages[copy.src_block_id])
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)

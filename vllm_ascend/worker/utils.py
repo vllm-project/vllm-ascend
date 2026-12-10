@@ -35,6 +35,18 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
+    blocks = prepare_kv_cache_copy_pages(kv_caches, num_blocks)
+    for pages in blocks:
+        source_blocks = torch.stack([pages[copy.src_block_id] for copy in kv_cache_block_copies])
+        for index, copy in enumerate(kv_cache_block_copies):
+            pages[copy.dst_block_id].copy_(source_blocks[index])
+
+
+def prepare_kv_cache_copy_pages(
+    kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
+    num_blocks: int,
+) -> list[torch.Tensor]:
+    """Resolve aliasing and prepare logical page views without copying cache data."""
     cache_tensors: list[torch.Tensor] = []
     seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
     for entry in kv_caches:
@@ -57,7 +69,7 @@ def copy_kv_cache_blocks_inplace(
             cache_tensors.append(tensor)
 
     if not cache_tensors:
-        return
+        return []
 
     # A paired hybrid slot exposes a contiguous main-page view and strided
     # recurrent component views of the same storage. Copying both can replay a
@@ -93,6 +105,7 @@ def copy_kv_cache_blocks_inplace(
             selected.append(tensor)
     cache_tensors = selected
 
+    page_views = []
     device = cache_tensors[0].device
     for tensor in cache_tensors:
         assert tensor.device == device
@@ -111,9 +124,8 @@ def copy_kv_cache_blocks_inplace(
             stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
             storage_offset=tensor.storage_offset(),
         )
-        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
-        for index, copy in enumerate(kv_cache_block_copies):
-            blocks[copy.dst_block_id].copy_(source_blocks[index])
+        page_views.append(blocks)
+    return page_views
 
 
 def _group_tensor_strides(
