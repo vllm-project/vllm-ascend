@@ -14,6 +14,7 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
     AscendGDNAttentionMetadataBuilder,
@@ -45,6 +46,10 @@ class AscendGDNRecoverSSMCommitMetadata:
 # Keep supplying the Ascend NPU commit context through the same commit() interface.
 @dataclass
 class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
+    mega_decode_local_slots: torch.Tensor | None = None
+    mega_decode_tokens_contiguous: bool = False
+    mega_prefill_state_indices_cpu: torch.Tensor | None = None
+    mega_prefill_query_start_loc_cpu: torch.Tensor | None = None
     recoverssm_commit: AscendGDNRecoverSSMCommitMetadata | None = None
     recoverssm_context: GDNRecoverSSMCommitContext | None = field(
         default=None,
@@ -183,7 +188,78 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             recoverssm_context=(self._get_context() if commit is not None else None),
         )
         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
+        if get_ascend_config().enable_mega_gdn:
+            self._prepare_mega_prefill_host_metadata(result_meta, m)
+            if not self._capturing:
+                self._prepare_mega_decode_metadata(result_meta, m)
         return result_meta
+
+    @staticmethod
+    def _prepare_mega_decode_metadata(meta, common_attn_metadata) -> None:
+        n = meta.num_spec_decodes
+        if n <= 0 or meta.spec_state_indices_tensor is None:
+            return
+        # Slots are layer-group specific. Build a fresh mapping per metadata
+        # object/batch, then reuse it across the layers sharing that metadata.
+        slots = meta.spec_state_indices_tensor[:n, 0]
+        meta.mega_decode_local_slots = torch.where(
+            slots > 0, torch.arange(1, n + 1, device=slots.device, dtype=torch.int32), 0
+        )
+        if not (
+            meta.num_prefills == 0
+            and meta.num_decodes == 0
+            and meta.num_prefill_tokens == 0
+            and meta.num_decode_tokens == 0
+            and n == common_attn_metadata.num_reqs
+            and meta.num_spec_decode_tokens == common_attn_metadata.num_actual_tokens
+            and meta.spec_token_indx is not None
+            and meta.spec_token_indx.numel() == meta.num_spec_decode_tokens
+            and (meta.non_spec_token_indx is None or meta.non_spec_token_indx.numel() == 0)
+        ):
+            return
+        # The upstream all-spec branch constructs spec_token_indx = arange(T).
+        # CPU offsets also exclude graph padding/empty requests without a D2H.
+        starts = common_attn_metadata.query_start_loc_cpu
+        if starts.device.type != "cpu":
+            return
+        starts = starts[: n + 1]
+        if (
+            starts.numel() == n + 1
+            and starts[0].item() == 0
+            and starts[-1].item() == meta.num_spec_decode_tokens
+            and bool(torch.all(starts[1:] > starts[:-1]))
+        ):
+            meta.mega_decode_tokens_contiguous = True
+
+    @staticmethod
+    def _prepare_mega_prefill_host_metadata(meta, common_attn_metadata) -> None:
+        # Only the ordered pure-prefill path uses host offsets. Mixed and
+        # padded batches retain their existing device-indexed path.
+        if not (
+            meta.num_prefills > 0
+            and meta.num_decodes == 0
+            and meta.num_spec_decodes == 0
+            and meta.non_spec_token_indx is None
+            and meta.num_prefills == common_attn_metadata.num_reqs
+            and meta.num_prefill_tokens == common_attn_metadata.num_actual_tokens
+        ):
+            return
+        starts = common_attn_metadata.query_start_loc_cpu
+        if starts.device.type != "cpu":
+            raise ValueError("Mega prefill host metadata requires CPU query offsets")
+        # Own the storage: scheduler buffers can be reused while this batch
+        # is still being submitted/executed asynchronously.
+        starts = starts[: meta.num_prefills + 1].to(dtype=torch.int32, copy=True).contiguous()
+        if (
+            starts.numel() != meta.num_prefills + 1
+            or starts[0].item() != 0
+            or starts[-1].item() != meta.num_prefill_tokens
+        ):
+            raise ValueError("Mega prefill host query offsets do not cover the batch")
+        if not bool(torch.all(starts[1:] > starts[:-1])):
+            raise ValueError("Mega prefill host query offsets must strictly increase")
+        meta.mega_prefill_state_indices_cpu = torch.arange(meta.num_prefills, dtype=torch.int32, device="cpu")
+        meta.mega_prefill_query_start_loc_cpu = starts
 
     @staticmethod
     def _attach_ascend_metadata(
