@@ -48,6 +48,7 @@ def _fused_tree_commit_kernel(
     bt_ptrs_ptr,  # [G] int64 block-table base addresses
     bt_stride_ptr,  # [G] int64 block-table row stride
     bt_block_size_ptr,  # [G] int32
+    bt_kernel_block_size_ptr,  # [G] int32
     bt_width_ptr,  # [G] int32 block-table columns
     q_bases_ptr,  # [T] int64 query tensor base addresses
     q_stride0_ptr,  # [T] int64 row strides
@@ -81,6 +82,8 @@ def _fused_tree_commit_kernel(
             return
         group = tl.load(kv_group_ptr + s).to(tl.int64)
         block_size = tl.load(bt_block_size_ptr + group).to(tl.int64)
+        kernel_block_size = tl.load(bt_kernel_block_size_ptr + group).to(tl.int64)
+        kernel_blocks_per_block = block_size // kernel_block_size
         width = tl.load(bt_width_ptr + group).to(tl.int64)
         bt = tl.load(bt_ptrs_ptr + group).to(tl.pointer_type(tl.int32))
         bt_row = bt + idx * tl.load(bt_stride_ptr + group)
@@ -108,9 +111,11 @@ def _fused_tree_commit_kernel(
             src_block = tl.load(bt_row + src_bi, mask=valid, other=0).to(tl.int64)
             dst_block = tl.load(bt_row + dst_bi, mask=valid, other=0).to(tl.int64)
             valid &= (src_block > 0) & (dst_block > 0)
+            src_block = src_block * kernel_blocks_per_block + (src_pos % block_size) // kernel_block_size
+            dst_block = dst_block * kernel_blocks_per_block + (dst_pos % block_size) // kernel_block_size
             valid &= (src_block < capacity) & (dst_block < capacity)
-            src_addr = base + src_block * stride0 + (src_pos % block_size) * stride1
-            dst_off = dst_block * stride0 + (dst_pos % block_size) * stride1
+            src_addr = base + src_block * stride0 + (src_pos % kernel_block_size) * stride1
+            dst_off = dst_block * stride0 + (dst_pos % kernel_block_size) * stride1
             rows = rows + ((tl.load(src_addr + offs, mask=valid & mask_off, other=0), dst_off, valid),)
         for j in tl.static_range(K):
             val, dst_off, valid = rows[j]

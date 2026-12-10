@@ -8,10 +8,10 @@ import torch_npu
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMambaSpec
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
 from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
@@ -92,7 +92,7 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
     tokens_per_replay = _LIVE_ROWS * width
     config = SimpleNamespace(
         additional_config={"tree_spec_config": {"budget": width - 1}},
-        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+        cache_config=SimpleNamespace(mamba_cache_mode="none", enable_prefix_caching=False, use_replayssm=False),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
             max_cudagraph_capture_size=_GRAPH_ROWS * width,
@@ -112,12 +112,13 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
             use_eagle_block_drop=lambda: False,
         ),
         num_speculative_tokens=_DRAFT_DEPTH,
+        num_spec_tokens_for_verification=_DRAFT_DEPTH,
         num_hash_lookahead_tokens=0,
         use_v2_model_runner=True,
     )
     conv_columns = _DRAFT_DEPTH + _CONV_WIDTH - 1
     conv_shape = (_HEAD_DIM, conv_columns) if is_conv_state_dim_first() else (conv_columns, _HEAD_DIM)
-    cache_spec = MambaSpec(
+    cache_spec = LegacyMambaSpec(
         block_size=16,
         shapes=(conv_shape, (1, _HEAD_DIM, _HEAD_DIM)),
         dtypes=(dtype, torch.float32),
@@ -152,13 +153,14 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
     runner = SimpleNamespace(
         num_speculative_steps=_DRAFT_DEPTH,
         max_model_len=block_table.shape[1],
+        kernel_block_sizes=[1],
         compilation_config=config.compilation_config,
         req_states=SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=computed)),
         speculator=SimpleNamespace(draft_attn_layer_names=()),
         kv_cache_config=SimpleNamespace(kv_cache_groups=[kv_cache_group]),
         block_tables=SimpleNamespace(
             block_tables=[SimpleNamespace(gpu=block_table)],
-            kernel_block_sizes=[1],
+            block_sizes=[1],
         ),
         cudagraph_manager=SimpleNamespace(hidden_states=None, aux_hidden_states=[]),
     )
