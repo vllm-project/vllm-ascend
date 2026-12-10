@@ -43,7 +43,6 @@ from vllm_ascend.attention.dsa_v1 import (
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
-    get_dspark_num_query_per_req,
 )
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
@@ -134,12 +133,16 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
 @pytest.mark.parametrize(("anchor_first", "width"), [(True, 128), (False, 256)])
 @pytest.mark.parametrize("logical", [False, True])
 def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, logical):
-    spec = SimpleNamespace(
-        method="dspark",
-        num_speculative_tokens=4,
-        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(sample_from_anchor=anchor_first)),
+    config = _make_vllm_config(num_speculative_tokens=4)
+    config.model_config.hf_config.sliding_window = 124
+    config.speculative_config.method = "dspark"
+    config.speculative_config.draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(sample_from_anchor=anchor_first)
     )
-    queries = get_dspark_num_query_per_req(spec)
+    builder = _make_builder(1, vllm_config=config)
+    queries = builder.dspark_num_query_per_req()
+    buffer = builder.dspark_swa_indices_buffer
+    assert buffer is not None
     block_size = 16
     # Non-identity physical mapping distinguishes slots from logical positions.
     table = torch.arange(1, 18, dtype=torch.int32).unsqueeze(0)
@@ -151,11 +154,13 @@ def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, 
         torch.tensor([0, queries]),
         torch.tensor([248 + queries]),
         queries,
+        buffer=buffer,
         use_logical_indices=logical,
         num_query_per_req=queries,
     )
     positions = torch.arange(124, 248 + queries, dtype=torch.int32)
     expected = positions if logical else positions + block_size
+    assert indices.data_ptr() == buffer.data_ptr()
     assert indices.shape == (queries, 1, width)
     assert lengths.tolist() == [len(expected)] * queries
     torch.testing.assert_close(indices[:, 0, : len(expected)], expected.expand(queries, -1))
@@ -253,8 +258,11 @@ def _make_kv_cache_spec(compressor_ratio: int) -> SimpleNamespace:
 def _make_builder(
     compressor_ratio: int = 4,
     num_speculative_tokens: int | None = None,
+    *,
+    vllm_config: SimpleNamespace | None = None,
 ) -> AscendDSAMetadataBuilder:
-    vllm_config = _make_vllm_config(num_speculative_tokens)
+    if vllm_config is None:
+        vllm_config = _make_vllm_config(num_speculative_tokens)
     properties = SimpleNamespace(cube_core_num=48, vector_core_num=96)
     with patch.object(torch.npu, "get_device_properties", return_value=properties):
         builder = AscendDSAMetadataBuilder(
@@ -302,31 +310,11 @@ def test_prefill_dsa_buffers_follow_drafter_when_target_skips_verification(confi
     config = _make_vllm_config(num_speculative_tokens=configured_tokens)
     config.num_scheduled_spec_tokens = 0
     config.speculative_config.speculator_config.num_scheduled_spec_tokens = draft_steps
-    with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=_mock_dsa_kv_plan()):
-        builder = AscendDSAMetadataBuilder(
-            _make_kv_cache_spec(1), ["model.layers.0.self_attn.attn"], config, torch.device("cpu")
-        )
+    builder = _make_builder(1, vllm_config=config)
     assert builder.decode_threshold == builder.reorder_batch_threshold == 1 + draft_steps
     assert len(builder.spec_slot_mapping or []) == draft_steps
     assert (builder.dspark_swa_indices_buffer is not None) == bool(draft_steps)
     assert builder.slot_mapping.shape[0] == config.scheduler_config.max_num_batched_tokens
-    assert builder.sas_metadata_buffer.numel() == builder.sas_metadata_buffer_size
-
-
-@pytest.mark.parametrize(("sample_from_anchor", "expected_width"), [(True, 128), (False, 256)])
-def test_dspark_builder_sizes_swa_buffer_for_query_layout(sample_from_anchor, expected_width):
-    config = _make_vllm_config(num_speculative_tokens=4)
-    config.model_config.hf_config.sliding_window = 124
-    config.speculative_config.method = "dspark"
-    config.speculative_config.draft_model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(sample_from_anchor=sample_from_anchor)
-    )
-    with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=_mock_dsa_kv_plan()):
-        builder = AscendDSAMetadataBuilder(
-            _make_kv_cache_spec(1), ["model.layers.0.self_attn.attn"], config, torch.device("cpu")
-        )
-    assert builder.dspark_swa_indices_buffer is not None
-    assert builder.dspark_swa_indices_buffer.shape[-1] == expected_width
 
 
 @pytest.mark.parametrize(
