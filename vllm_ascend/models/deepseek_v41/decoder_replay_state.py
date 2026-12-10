@@ -498,7 +498,7 @@ class DecoderReplayState:
     def _prepare_compact_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
         layout = plan.pcp_layout
         source_batch = inputs.batch
-        # The exchange starts from the original rank-local padded width.
+        # The planner derives each TP source shard's width from this PCP-local padded width.
         original_width = source_batch.num_tokens_after_padding
         pcp_rank, pcp_group = 0, None
         gathered_slots = None
