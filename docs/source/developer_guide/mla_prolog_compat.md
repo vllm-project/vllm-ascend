@@ -20,9 +20,9 @@ projection/norm parameters and prepared CANNBot weights remain loaded, and both
 routes use the same KV cache. Native prefill avoids the CANNBot entry entirely.
 Decode with a BF16 Indexer recomputes its query using the original A projection
 and RMSNorm; no Prolog-output MXFP8-to-BF16 converter remains. The extra CANNBot
-weights are prepared only if the public CANNBot entry is available.
-If it is absent, both prefill and decode use the existing backend, without the
-extra CANNBot weights.
+weights are prepared only for eligible layers with an available public operator.
+For example, speculative decoding (including MTP) keeps native preprocessing for
+both prefill and decode, even if the image includes the operator.
 
 **Classification caveat:** MRV2 may classify prefix-cache-hit prefill with only
 one uncached token per request as `DecodeOnly`; if `num_prefills` is also zero,
@@ -39,22 +39,21 @@ validate native-prefill to Prolog-decode transitions, BF16/C8 cache consistency,
 mixed batches and padded graph decode on the target system before relying on
 the TTFT result.
 
-## Artifact installation: pending
+## Operator availability
 
-Target: **Linux aarch64 / Python 3.12 (cp312), A5**. Matching operator and
-CANNBotDSL wheels are internal artifacts and cannot currently be exported.
-Installation is deferred: this change does not invent a URL, rename an x86 wheel,
-install a substitute, or change existing DeepSeek Docker dependencies. The old
-DeepSeek wheel does not establish that the GLM entry is present. Before deployment,
-obtain both matching aarch64 wheels and record actual filenames, SHA256 values,
-CANN/torch_npu compatibility and AOT specializations.
+Target: **Linux aarch64 / Python 3.12 (cp312), A5**. The worker checks these
+public exports in order, stopping at the first callable `quant_mla_prolog`:
 
-The earlier reviewed **x86** quantized distribution was
-`cannbot-arena-net==0.3.0` with `cannbot-dsl>=0.7.0,<0.8`; its metadata recorded
-DSL 0.7.1 / CANN 9.2.0-beta.2. These are interface research provenance, **not an
-ARM64 version lock or artifact hash**. Confirm that the supplied ARM64 wheel
-exposes the same public `ops.quant_mla_prolog.quant_mla_prolog` signature and
-capture-aware behavior. A matching package version alone is insufficient.
+1. `ops.quant_mla_prolog` (existing standalone operator wheel).
+2. `cann_ops_transformer.ops.attention.quant_mla_prolog` (bundled operator in the
+   inspected A5 nightly image).
+
+The inspected nightly included `cann_ops_transformer==1.0.0` and
+`cannbotdsl==0.8.2`. It exposed the second entry without installing an external
+operator wheel. This identifies the packaging, not a validated version lock:
+verify the public entry, CANN/torch_npu compatibility and required AOT
+specializations on the deployment image. No package installation is needed to
+serve with native preprocessing.
 
 ## Automatic selection
 
@@ -62,17 +61,21 @@ The base device adaptor returns torch_npu; the A5 adaptor selects Cannbot for
 NoPE layers with MXFP8 fused QKV projection. There is no environment-variable
 opt-in. HIF8 cache configurations keep the native HIF8 writer. RoPE layers,
 non-A5 devices and BF16/INT8 NoPE projections keep their upstream routing,
-including fused NoPE on eligible A2/A3 dynamic W8A8 layers with INT8 cache. Once selected, incompatible shapes, projection methods and
-cache/parallel settings fail before execution. In an otherwise eligible worker,
-selection imports `ops.quant_mla_prolog` and checks that `quant_mla_prolog` is
-callable **before preparing weights or capturing graphs**. A missing module,
-import-time `ImportError`, or missing/non-callable export selects the normal
-backend for that worker's eligible layers and logs the reason once. For A5 NoPE
-MXFP8 this means native prefill **and decode**; serving does not require a wheel
-installation for this optimization. Restart the worker after changing packages.
-An importable entry is not proof of kernel/ABI compatibility. If the selected
-call later fails, the error propagates: no second execution against the same KV
-cache. The fake dispatcher itself never imports the vendor entry.
+including fused NoPE on eligible A2/A3 dynamic W8A8 layers with INT8 cache.
+
+Before importing either entry, the worker checks deployment constraints: RL
+weight reload, PD/KV transfer, speculative decoding (including MTP), context or
+sequence parallelism, sparse KV offload and TurboQuant keep the existing backend.
+Otherwise, a missing module, import-time `ImportError`, or non-callable export
+advances to the next entry. If neither is available, the worker logs the reason
+and uses native prefill **and decode**, without preparing any extra weights.
+Discovery is cached in the worker: restart it after changing packages.
+
+For selected layers, activation dtype, projections, cache dtype and loaded
+weight shapes still have to meet the operator contract. Errors in weight
+preparation or execution are not a signal to try another provider. In
+particular, no second execution is safe against a partially updated KV cache.
+The fake dispatcher itself never imports the vendor entry.
 
 | Property | Boundary |
 | --- | --- |

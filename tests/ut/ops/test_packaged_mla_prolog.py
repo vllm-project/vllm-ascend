@@ -9,12 +9,14 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
 
 MODULE_PATH = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/packaged_mla_prolog.py"
+LEGACY_MODULE = "ops.quant_mla_prolog"
+NIGHTLY_MODULE = "cann_ops_transformer.ops.attention.quant_mla_prolog"
 
 
 def _load_packaged():
@@ -50,14 +52,25 @@ def test_missing_public_entry_is_cached_and_actionable(packaged, monkeypatch, mo
     loader = Mock(return_value=module, side_effect=error)
     monkeypatch.setattr(packaged, "import_module", loader)
     reason = packaged.get_cannbot_mla_prolog_unavailable_reason()
-    for context in (detail, "ops.quant_mla_prolog.quant_mla_prolog", "CANNBotDSL", "aarch64", "Python 3.12"):
-        assert context in reason
-    assert "no validated version" in reason.lower()
+    for module_name in (LEGACY_MODULE, NIGHTLY_MODULE):
+        assert f"{module_name}.quant_mla_prolog" in reason
+    assert detail in reason
     assert packaged.get_cannbot_mla_prolog_unavailable_reason() == reason
     with pytest.raises(ImportError) as exc:
         packaged._get_dsl_op()
     assert str(exc.value) == reason
-    loader.assert_called_once_with("ops.quant_mla_prolog")
+    assert loader.call_args_list == [call(LEGACY_MODULE), call(NIGHTLY_MODULE)]
+
+
+@pytest.mark.parametrize("legacy", [ModuleNotFoundError(LEGACY_MODULE), ImportError("missing DSL"), SimpleNamespace()])
+def test_nightly_entry_used_when_legacy_unavailable(packaged, monkeypatch, legacy):
+    kernel = Mock()
+    loader = Mock(side_effect=[legacy, SimpleNamespace(quant_mla_prolog=kernel)])
+    monkeypatch.setattr(packaged, "import_module", loader)
+    assert packaged.get_cannbot_mla_prolog_unavailable_reason() is None
+    assert packaged._get_dsl_op() is kernel
+    assert loader.call_args_list == [call(LEGACY_MODULE), call(NIGHTLY_MODULE)]
+    kernel.assert_not_called()
 
 
 def test_resolved_entry_shared_between_probe_and_dispatch_without_calling_kernel(packaged, monkeypatch):
@@ -156,7 +169,8 @@ def test_zero_tokens_never_load_vendor(packaged, monkeypatch, mode):
 
 
 @pytest.mark.parametrize("mode", [0, 3])
-def test_mutating_failure_propagates_without_retry(packaged, monkeypatch, mode):
+@pytest.mark.parametrize("nightly", [False, True])
+def test_mutating_failure_propagates_without_retry(packaged, monkeypatch, mode, nightly):
     inputs = _inputs(mode=mode)
     inputs["kv_cache"].view(torch.uint8).zero_()
     storage = inputs["kv_cache"].untyped_storage().data_ptr()
@@ -167,10 +181,14 @@ def test_mutating_failure_propagates_without_retry(packaged, monkeypatch, mode):
         raise RuntimeError("failed after cache write")
 
     kernel = Mock(side_effect=vendor)
-    monkeypatch.setattr(packaged, "_get_dsl_op", lambda: kernel)
+    module = SimpleNamespace(quant_mla_prolog=kernel)
+    loader = Mock(side_effect=[ModuleNotFoundError(LEGACY_MODULE), module] if nightly else [module])
+    monkeypatch.setattr(packaged, "import_module", loader)
+    assert packaged.get_cannbot_mla_prolog_unavailable_reason() is None
     with pytest.raises(RuntimeError, match="failed after cache write"):
         packaged._quant_mla_prolog_impl(**inputs)
     kernel.assert_called_once()
+    assert loader.call_args_list == ([call(LEGACY_MODULE), call(NIGHTLY_MODULE)] if nightly else [call(LEGACY_MODULE)])
     assert torch.all(inputs["kv_cache"].view(torch.uint8) == 17)
 
 

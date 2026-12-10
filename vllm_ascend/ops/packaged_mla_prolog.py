@@ -23,20 +23,21 @@ PACKED_CACHE_BYTES = KV_LORA_RANK + KV_LORA_RANK // CACHE_GROUP_SIZE * 4
 @cache
 def _resolve_dsl_op():
     """Resolve the public entry once per worker; do not run a kernel or touch KV."""
-    try:
-        module = import_module("ops.quant_mla_prolog")
-    except ImportError as exc:
-        reason = f"{type(exc).__name__}: {exc}"
-    else:
-        operation = getattr(module, "quant_mla_prolog", None)
-        if callable(operation):
-            return operation, None
-        reason = "missing or non-callable export"
-    return None, (
-        f"ops.quant_mla_prolog.quant_mla_prolog unavailable ({reason}). "
-        "Fused decode requires matching Linux aarch64 / Python 3.12 operator and CANNBotDSL wheels; "
-        "no validated version pair is documented."
-    )
+    failures = []
+    # Prefer the existing wheel when both are installed. The nightly package
+    # exports the same capture-aware function; do not call its eager implementation directly.
+    for module_name in ("ops.quant_mla_prolog", "cann_ops_transformer.ops.attention.quant_mla_prolog"):
+        try:
+            module = import_module(module_name)
+        except ImportError as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+        else:
+            operation = getattr(module, "quant_mla_prolog", None)
+            if callable(operation):
+                return operation, None
+            reason = "missing or non-callable export"
+        failures.append(f"{module_name}.quant_mla_prolog ({reason})")
+    return None, "No public quant_mla_prolog entry available: " + "; ".join(failures)
 
 
 def get_cannbot_mla_prolog_unavailable_reason() -> str | None:

@@ -1060,10 +1060,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.enable_sp = enable_sp()
         self._mla_prolog_backend = self._select_mla_prolog_backend()
         self._mla_prolog_prepared: PreparedMlaProlog | None = None
-        if self._mla_prolog_backend == "cannbot":
-            reasons = self._cannbot_config_unsupported_reasons()
-            if reasons:
-                raise ValueError("Cannbot MLA Prolog: " + "; ".join(reasons))
         self._initialize_pcp_o_proj()
 
     def _initialize_pcp_o_proj(self) -> None:
@@ -1223,7 +1219,12 @@ class AscendSFAImpl(MLAAttentionImpl):
             return "torch_npu"
         backend = DeviceOperator.get_mla_prolog_backend()
         if backend == "cannbot":
-            # Probe in the eligible model worker, before weight preparation or graph capture.
+            # An image shipping the operator must not opt incompatible deployments
+            # (in particular MTP) into its weight preparation or decode path.
+            reasons = self._cannbot_config_unsupported_reasons()
+            if reasons:
+                logger.warning_once("Using native preprocessing instead of CANNBot MLA Prolog: %s", "; ".join(reasons))
+                return "torch_npu"
             from vllm_ascend.ops.packaged_mla_prolog import get_cannbot_mla_prolog_unavailable_reason
 
             reason = get_cannbot_mla_prolog_unavailable_reason()

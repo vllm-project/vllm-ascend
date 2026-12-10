@@ -674,7 +674,7 @@ def test_model_wrapper_and_piecewise_split_keep_mla_opaque():
         ("turboquant", "TurboQuant"),
     ],
 )
-def test_unsupported_configuration_fails_without_prepare(routing, case, reason):
+def test_unsupported_configuration_keeps_automatic_routing_native_without_probe_or_prepare(routing, case, reason):
     impl = routing.impl
     config = impl.vllm_config
     if case == "hardware":
@@ -695,8 +695,14 @@ def test_unsupported_configuration_fails_without_prepare(routing, case, reason):
         routing.ascend.sparse_kv_offload_config.enabled = True
     else:
         impl.enable_sparse_sfa_turboquant = True
-    with pytest.raises(ValueError, match=reason):
-        impl._resolve_preprocess_type(torch.bfloat16)
+    # Even when an image ships a callable provider, do not let it change an
+    # existing deployment's eligibility or prepare weights for that provider.
+    impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    routing.probe.assert_not_called()
+    assert impl._mla_prolog_backend == "torch_npu"
+    args = routing.log.warning_once.call_args.args
+    assert reason in args[0] % args[1:]
+    assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.NATIVE
     impl._process_weights_for_fused_prolog_v3.assert_not_called()
 
 
