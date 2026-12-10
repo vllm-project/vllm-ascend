@@ -21,19 +21,20 @@ from tests.e2e.conftest import wait_until_npu_memory_free
 
 GLM53_MODEL = os.environ.get("GLM53_FLASH_PD_MODEL_PATH", "Eco-Tech/GLM-5.3-Flash-w8a8")
 
-# Pool transfer granularity on A3: 1152-token blocks.
-GLM53_LCM_BLOCK_SIZE = 1152
+# C8 prefill attention and recurrent states use 640-token pages on A3.
+GLM53_LCM_BLOCK_SIZE = 640
 # Accuracy/hit input: ~130K tokens aligned to the prefill chunk.
 GLM53_PROMPT_TOKENS = 130180
 GLM53_CONTROL_PORT = 19558
 
-# Perf input: 128K per request with a 90% prefix hit. 102 whole blocks
-# (117,504 = 89.6%) are shared; the seed ends one block past the prefix.
+# Perf input: 128K per request with a 90% prefix hit. 184 whole blocks
+# (117,760 = 89.8%) are shared; the seed ends one block past the prefix.
 GLM53_PERF_PROMPT_TOKENS = 128 * 1024
-GLM53_PERF_SHARED_TOKENS = 102 * GLM53_LCM_BLOCK_SIZE  # 117,504
+GLM53_PERF_SHARED_TOKENS = 184 * GLM53_LCM_BLOCK_SIZE  # 117,760
 GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 
 GLM53_ENV_COMMON = {
+    "VLLM_SERVER_DEV_MODE": "1",  # Expose the local prefix-cache reset endpoint for the pool leg.
     "VLLM_USE_MODELSCOPE": "true",
     "VLLM_ENGINE_READY_TIMEOUT_S": "36000",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -80,9 +81,9 @@ GLM53_PREFILL_ARGS = [
     "32",
     "--max-model-len",
     "132096",
-    # 14 x lcm(1152): aligned prefill chunks keep the cold/hit outputs identical.
+    # 25 x 640: aligned prefill chunks keep the cold/hit outputs identical.
     "--max-num-batched-tokens",
-    "16128",
+    "16000",
     "--trust-remote-code",
     "--quantization",
     "ascend",
@@ -102,7 +103,7 @@ GLM53_PREFILL_ARGS = [
     "--enforce-eager",
     "--mamba-ssm-cache-dtype",
     "bfloat16",
-    "--no-enable-prefix-caching",
+    "--enable-prefix-caching",
     "--additional-config",
     '{"enable_shared_expert_dp": true, "enable_fused_mc2": 0}',
 ]
@@ -153,7 +154,7 @@ GLM53_DECODE_ARGS = [
     "bfloat16",
     "--compilation-config",
     '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
-    "--no-enable-prefix-caching",
+    "--enable-prefix-caching",
     "--additional-config",
     '{"multistream_overlap_shared_expert": true, '
     '"scheduler_config": {"recompute_scheduler_enable": true}, '
@@ -294,6 +295,7 @@ def test_glm53_flash_pd_mooncake_128k() -> None:
         control_port=GLM53_CONTROL_PORT,
         # Hybrid checkpoints exist only at block boundaries, so gate the floor.
         hit_lower_bound=True,
+        reset_pool_leg_local_cache=True,
         # H3 is exempt; accuracy, hit and perf gates stay on.
         check_output=False,
         token_identity=False,
