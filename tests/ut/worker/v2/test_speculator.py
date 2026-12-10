@@ -542,18 +542,24 @@ def test_prefill_forwards_skip_sample_on_main(skip_sample):
     assert speculator._lmhead_pad_size is None
 
 
-def test_build_uniform_attn_metadata_sets_decode_only():
-    """Test uniform attention metadata is marked decode-only."""
+def _make_decode_speculator() -> AscendTargetDependentARSpeculator:
+    """Bare speculator pre-wired for decode-only metadata build tests."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
     speculator.model_state = object()
-    metadata = SimpleNamespace(attn_state=None)
-    speculator.arange_np = np.arange(3, dtype=np.int32)
     speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
     speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
     speculator.use_dcp = False
     speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
     speculator._update_decode_attn_metadata = MagicMock()
+    return speculator
+
+
+def test_build_uniform_attn_metadata_sets_decode_only():
+    """Test uniform attention metadata is marked decode-only."""
+    speculator = _make_decode_speculator()
+    metadata = SimpleNamespace(attn_state=None)
+    speculator.arange_np = np.arange(3, dtype=np.int32)
     batch_desc = SimpleNamespace(num_tokens=2)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)
 
@@ -588,15 +594,8 @@ def test_build_uniform_attn_metadata_sets_decode_only():
 
 def test_build_attn_metadata_sets_decode_only():
     """Test attention metadata is marked decode-only."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
-    speculator.model_state = object()
+    speculator = _make_decode_speculator()
     metadata = SimpleNamespace(attn_state=None)
-    speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
-    speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
-    speculator.use_dcp = False
-    speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
-    speculator._update_decode_attn_metadata = MagicMock()
     batch_desc = SimpleNamespace(num_tokens=2)
     query_start_loc_np = np.array([0, 1, 2], dtype=np.int32)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)
@@ -633,7 +632,7 @@ def test_build_attn_metadata_sets_decode_only():
 
 def test_build_attn_metadata_delegates_offload_kwargs_once():
     """Pass the helper's exact result to the factory before the parent build."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator = _make_decode_speculator()
     offload_kwargs = {"req_ids_tensor": torch.tensor([7, 8]), "copy_sfa_draft_index": 1}
     calls = []
 
@@ -652,11 +651,6 @@ def test_build_attn_metadata_delegates_offload_kwargs_once():
 
     build_kwargs = MagicMock(side_effect=prepare)
     speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=build_kwargs)
-    speculator.model_state = object()
-    speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
-    speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
-    speculator.use_dcp = False
-    speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
     batch_desc = SimpleNamespace(num_tokens=2)
     query_start = np.array([0, 1, 2], dtype=np.int32)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)
