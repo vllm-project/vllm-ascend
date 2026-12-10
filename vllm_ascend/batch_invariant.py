@@ -155,7 +155,7 @@ def _register_dsa_backend():
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.device_op import DeviceOperator
 
-    if get_ascend_device_type() != AscendDeviceType.A3:
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
         DeviceOperator.dsa_backend = None
         return
     from vllm_ascend.ops.triton.batch_invariant import dsa
