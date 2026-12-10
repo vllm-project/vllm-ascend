@@ -644,6 +644,7 @@ def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
     assert metadata.pcp_local_token_count == local_tokens
 
     tail = AscendIndexerKPoolTailMetadataBuilder.__new__(AscendIndexerKPoolTailMetadataBuilder)
+    tail.vllm_config = _config()
     tail.device = torch.device("cpu")
     tail.is_pcp_decode_sharded = True
     tail.block_size = tail._pool_size = tail._page_rows = 4
@@ -861,10 +862,28 @@ def test_metadata_delegates_to_kernel_and_keeps_capture_storage(input_tokens, un
     assert pointers == [getattr(second, f).data_ptr() for f in fields]
 
 
-@pytest.mark.parametrize("width", [1, 4])
-@pytest.mark.parametrize("ring_capacity", [7, 9])
-def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(width, ring_capacity, keypool_kernels, monkeypatch):
+@pytest.mark.parametrize(
+    "width,ring_capacity,adaptive,expected_width",
+    [
+        (1, 7, False, 1),
+        (4, 7, False, 4),
+        (1, 9, False, 1),
+        (4, 9, False, 4),
+        (1, 9, True, 6),  # A one-token capture can replay five drafts and the anchor.
+        (2, 11, True, 8),
+        (8, 7, True, 7),  # Never exceed the physical ring.
+        (8, 9, True, 8),  # A longer prefill still needs its full window.
+    ],
+)
+def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
+    width, ring_capacity, adaptive, expected_width, keypool_kernels
+):
     config, common = _config(), _common()
+    config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=ring_capacity - 4,
+        max_num_new_slots_for_drafting=0,
+        enable_adaptive_verification=adaptive,
+    )
     spec = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=ring_capacity,
@@ -876,6 +895,11 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(width, ring_capac
         page_size_padded=81920,
     )
     builder = AscendIndexerKPoolTailMetadataBuilder(spec, ["layer.indexer.tail_cache"], config, torch.device("cpu"))
+    if adaptive:
+        for backend in (_builder(config), builder):
+            assert backend.get_varlen_cudagraph_max_query_len(config, backend.kv_cache_spec) == (
+                config.speculative_config.num_speculative_tokens + 1
+            )
     common.max_query_len = width
     common.num_actual_tokens = common.num_input_tokens = 2 * width
     common.query_start_loc = torch.tensor([0, width, 2 * width], dtype=torch.int32)
@@ -884,7 +908,7 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(width, ring_capac
     first = builder.build(0, common)
     args = keypool_kernels.build_tail_inputs.call_args.args
     assert args[0] is common
-    assert args[1:5] == (4, ring_capacity, 80, width)
+    assert args[1:5] == (4, ring_capacity, 80, expected_width)
     assert first.block_size == ring_capacity
     assert first.cann_inputs is keypool_kernels.build_tail_inputs.return_value
     assert first.slot_mapping.data_ptr() == common.slot_mapping.data_ptr()
@@ -897,6 +921,7 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(width, ring_capac
     common.query_start_loc[-1] = -1
     common.num_actual_tokens = width
     builder.build_for_graph_capture(common)
+    assert keypool_kernels.build_tail_inputs.call_args.args[4] == expected_width
     assert keypool_kernels.build_tail_inputs.call_args.args[5] is first_buffers
     assert isolated.cann_inputs is keypool_kernels.build_tail_inputs.return_value
 

@@ -68,6 +68,7 @@ def test_initialization_requires_speculative_decoding():
 @pytest.mark.parametrize(
     "section,field,value,message",
     [
+        ("speculative_config", "enable_adaptive_verification", True, "does not support adaptive verification"),
         ("parallel_config", "pipeline_parallel_size", 2, "PP=1"),
         ("parallel_config", "prefill_context_parallel_size", 2, "requires a KV producer"),
         ("parallel_config", "decode_context_parallel_size", 2, "DCP=1"),
