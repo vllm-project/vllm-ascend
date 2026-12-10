@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from contextlib import contextmanager, nullcontext
+from itertools import chain
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,7 @@ from vllm.forward_context import BatchDescriptor
 import vllm_ascend.worker.device_metadata as device_metadata
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataExecutor,
+    DeviceMetadataPriority,
     DeviceMetadataStage,
     DeviceMetadataTask,
     wait_for_device_metadata,
@@ -61,7 +63,7 @@ def executor_env(monkeypatch):
     allocations: list[str] = []
     model_stream = _FakeStream("model", calls)
     metadata_stream = _FakeStream("metadata", calls)
-    event_names = iter(("inputs", "reusable", "compressor", "attention", "indexer", "extra-0", "extra-1", "extra-2"))
+    event_names = chain(("inputs", "reusable", "compressor", "attention", "indexer"), (f"extra-{i}" for i in range(32)))
     external_event_names = iter(f"external-{index}" for index in range(12))
 
     def make_stream():
@@ -542,3 +544,234 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     prepare(state, Builder(), full=True)
     state.finish()
     assert state.executor.calls == []
+
+
+@pytest.mark.parametrize("full_graph", [False, True])
+def test_priority_buckets_preserve_c2_dependencies_and_frontiers(executor_env, full_graph):
+    executor, calls, _ = executor_env
+    descriptor = BatchDescriptor(num_tokens=6, num_reqs=1) if full_graph else None
+
+    executor._attention_order = {20: 0, 10: 1}
+
+    tasks = (
+        DeviceMetadataTask(
+            DeviceMetadataStage.INDEXER,
+            lambda: calls.append(("task", "c2_qli")),
+            30,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.ATTENTION,
+            lambda: calls.append(("task", "c2_smla_10")),
+            10,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.ATTENTION,
+            lambda: calls.append(("task", "c2_smla_20")),
+            20,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.PREPARE,
+            lambda: calls.append(("task", "c2_lengths")),
+            2,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.PREPARE,
+            lambda: calls.append(("task", "later_swa_slot")),
+            3,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.PREPARE,
+            lambda: calls.append(("task", "first_swa_slot")),
+            1,
+            priority=DeviceMetadataPriority.FIRST_CONSUMER_SLOT,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.COMPRESSOR,
+            lambda: calls.append(("task", "compressor")),
+            0,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.ATTENTION,
+            lambda: calls.append(("task", "swa_smla")),
+            99,
+            priority=DeviceMetadataPriority.FIRST_CONSUMER_METADATA,
+        ),
+    )
+
+    executor.submit(tasks, descriptor)
+    executed = [entry[1] for entry in calls if entry[0] == "task"]
+    assert executed == [
+        "swa_smla",
+        "first_swa_slot",
+        "compressor",
+        "c2_lengths",
+        "later_swa_slot",
+        "c2_smla_20",
+        "c2_smla_10",
+        "c2_qli",
+    ]
+    expected_frontiers = {(task.stage, task.group_id) for task in tasks}
+    if full_graph:
+        assert executor._external_frontiers[descriptor] == expected_frontiers
+    else:
+        assert expected_frontiers <= set(executor._stage_ready)
+    executor.wait(DeviceMetadataStage.ATTENTION, 99)
+    executor.wait(DeviceMetadataStage.PREPARE, 1)
+    executor.wait(DeviceMetadataStage.INDEXER, 30)
+    executor.release()
+
+
+def test_mismatched_priority_stage_falls_back_to_default_bucket(executor_env):
+    executor, calls, _ = executor_env
+    tasks = (
+        DeviceMetadataTask(
+            DeviceMetadataStage.ATTENTION,
+            lambda: calls.append(("task", "attention_wrong_slot_prio")),
+            10,
+            priority=DeviceMetadataPriority.FIRST_CONSUMER_SLOT,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.PREPARE,
+            lambda: calls.append(("task", "prepare_wrong_swa_prio")),
+            20,
+            priority=DeviceMetadataPriority.FIRST_CONSUMER_METADATA,
+        ),
+        DeviceMetadataTask(
+            DeviceMetadataStage.COMPRESSOR,
+            lambda: calls.append(("task", "compressor")),
+            30,
+        ),
+    )
+    executor.submit(tasks)
+    executed = [entry[1] for entry in calls if entry[0] == "task"]
+    assert executed == [
+        "compressor",
+        "prepare_wrong_swa_prio",
+        "attention_wrong_slot_prio",
+    ]
+    executor.release()
+
+
+class _TargetAwareBuilder(Builder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.bound_target_layers: list[frozenset[str]] = []
+        self.active_target_layers: frozenset[str] | None = None
+        self.deferred_snapshots: list[tuple[bool, frozenset[str] | None]] = []
+
+    @contextmanager
+    def bind_target_layers(self, target_layer_names: frozenset[str]):
+        previous = self.active_target_layers
+        self.bound_target_layers.append(target_layer_names)
+        self.active_target_layers = target_layer_names
+        try:
+            yield
+        finally:
+            self.active_target_layers = previous
+
+    @contextmanager
+    def defer_device_metadata(self, *, in_graph: bool = False):
+        self.deferred_snapshots.append((in_graph, self.active_target_layers))
+        with super().defer_device_metadata(in_graph=in_graph):
+            yield
+
+
+def _group(builder: object, *layer_names: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        layer_names=list(layer_names),
+        get_metadata_builder=lambda _: builder,
+    )
+
+
+def test_device_metadata_module_stays_model_agnostic():
+    assert not hasattr(device_metadata, "_mark_first_consumer_slots")
+    assert not hasattr(device_metadata, "_LAYER_INDEX_PATTERN")
+    assert not hasattr(DeviceMetadataPriority, "SWA_METADATA")
+
+
+def test_target_device_metadata_binds_filtered_target_layers_and_isolates_drafts(monkeypatch):
+    monkeypatch.setattr(device_metadata, "DeviceMetadataExecutor", Executor)
+    draft_builder = _TargetAwareBuilder()
+    target_l0 = _TargetAwareBuilder()
+    target_l1 = _TargetAwareBuilder()
+    legacy_l2 = Builder()
+
+    draft_name = "mtp.layers.0.self_attn.dsa_attn.swa_cache_layer"
+    l0_name = "model.layers.0.attn.dsa_attn.swa_cache_layer"
+    l1_name = "model.layers.1.attn.compressor.long_kv_cache"
+    l2_name = "model.layers.2.self_attn.indexer"
+    expected_targets = frozenset({l0_name, l1_name, l2_name})
+
+    owner = device_metadata.TargetDeviceMetadata(
+        draft_layer_names={draft_name},
+        full_graph_only=True,
+    )
+    groups = [
+        [_group(draft_builder, draft_name)],
+        [_group(legacy_l2, l2_name)],
+        [_group(target_l1, l1_name)],
+        [_group(target_l0, l0_name)],
+    ]
+
+    # Eager runs bypass target binding and deferral when full_graph_only=True.
+    eager_meta = owner.run_build(
+        lambda **_: {draft_name: SimpleNamespace(), "target": SimpleNamespace()},
+        attn_groups=groups,
+        full_graph_mode=False,
+    )
+    assert not hasattr(eager_meta["target"], "device_metadata_executor")
+    assert draft_builder.bound_target_layers == []
+    assert target_l0.bound_target_layers == []
+
+    observed: dict[str, frozenset[str] | None] = {}
+
+    def build_fn(**kwargs):
+        observed["draft"] = draft_builder.active_target_layers
+        observed["l0"] = target_l0.active_target_layers
+        observed["l1"] = target_l1.active_target_layers
+        return {draft_name: SimpleNamespace(), "target": SimpleNamespace()}
+
+    captured_meta = owner.run_build(build_fn, attn_groups=groups, full_graph_mode=True)
+    owner.finish()
+
+    assert observed == {
+        "draft": None,
+        "l0": expected_targets,
+        "l1": expected_targets,
+    }
+    assert draft_builder.bound_target_layers == []
+    assert draft_builder.deferred_snapshots == []
+    assert target_l0.deferred_snapshots == [(True, expected_targets)]
+    assert target_l1.deferred_snapshots == [(True, expected_targets)]
+    assert target_l0.active_target_layers is None
+    assert target_l1.active_target_layers is None
+    assert not hasattr(captured_meta[draft_name], "device_metadata_executor")
+    assert captured_meta["target"].device_metadata_executor is owner.executor
+
+    # Exception unwinds active target layer binding cleanly.
+    with pytest.raises(RuntimeError, match="boom"):
+        owner.run_build(
+            lambda **_: (_ for _ in ()).throw(RuntimeError("boom")),
+            attn_groups=groups,
+            full_graph_mode=True,
+        )
+    assert target_l0.active_target_layers is None
+    assert target_l1.active_target_layers is None
+
+
+def test_mixed_target_and_draft_group_raises(monkeypatch):
+    monkeypatch.setattr(device_metadata, "DeviceMetadataExecutor", Executor)
+    draft_name = "mtp.layers.0.self_attn.dsa_attn.swa_cache_layer"
+    owner = device_metadata.TargetDeviceMetadata(draft_layer_names={draft_name})
+    for builder in (_TargetAwareBuilder(), SimpleNamespace()):
+        groups = [
+            [
+                _group(
+                    builder,
+                    draft_name,
+                    "model.layers.0.attn.dsa_attn.swa_cache_layer",
+                )
+            ]
+        ]
+        with pytest.raises(ValueError, match="Mixed target/draft"):
+            owner.run_build(lambda **_: {}, attn_groups=groups, full_graph_mode=True)
