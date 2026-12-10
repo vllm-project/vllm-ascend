@@ -506,6 +506,9 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner = SimpleNamespace(
                 _dummy_run=lambda size: None,
                 capture_model=lambda: 0,
+                # An encoder-only runner is a pooling model, so the
+                # post-capture sampler warmup is skipped.
+                is_pooling_model=True,
             )
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
