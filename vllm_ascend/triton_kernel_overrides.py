@@ -87,11 +87,15 @@ from vllm_ascend.ops.triton.kda.kda import (
 )
 from vllm_ascend.ops.triton.mamba.precopy import precopy_mamba_align_fused_kernel
 from vllm_ascend.ops.triton.metrics.num_nans import get_num_nans
+from vllm_ascend.ops.triton.sample.bad_words import apply_bad_words
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.sample.fill_logprob_token_idx import (
     _fill_logprob_token_ids_kernel,
 )
+from vllm_ascend.ops.triton.sample.min_p import apply_min_p
+from vllm_ascend.ops.triton.sample.penalties import apply_penalties, bincount
 from vllm_ascend.ops.triton.sample.sampling_mask import sampling_mask_from_logits_npu
+from vllm_ascend.ops.triton.sample.temperature import apply_temperature
 from vllm_ascend.ops.triton.sample.thinking_budget import (
     _load_effective_token_ascend,
     _update_committed_marker_cache_kernel_ascend,
@@ -102,14 +106,10 @@ from vllm_ascend.ops.triton.spec_decode.suffix_local_scan import launch_suffix_l
 from vllm_ascend.ops.triton.spec_decode.suffix_observe import launch_suffix_observe
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
-from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
-from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
 from vllm_ascend.worker.v2.sample.logprob import (
     compute_token_logprobs,
     compute_topk_scores,
 )
-from vllm_ascend.worker.v2.sample.min_p import apply_min_p
-from vllm_ascend.worker.v2.sample.penalties import apply_penalties, bincount
 from vllm_ascend.worker.v2.sample.trace_replay import apply_trace_tokens
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import (
     rejection_sample as npu_rejection_sample,

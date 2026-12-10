@@ -4,8 +4,8 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # This file is a part of the vllm-ascend project.
 #
-# Tests for vllm_ascend.worker.v2.sample.gumbel on Ascend NPU.
-# Validates gumbel_sample and apply_temperature against PyTorch references.
+# Tests categorical sampling and temperature scaling on Ascend NPU.
+# Validates the categorical wrapper and apply_temperature against PyTorch references.
 
 import math
 
@@ -15,7 +15,7 @@ from vllm.triton_utils.dispatcher import KernelOverride
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
-from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
+from vllm_ascend.ops.triton.sample.temperature import apply_temperature
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 DEVICE = "npu"

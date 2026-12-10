@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Test vllm_ascend.worker.v2.sample.bad_words.apply_bad_words (Triton-Ascend).
+# Test vllm_ascend.ops.triton.sample.bad_words.apply_bad_words (Triton-Ascend).
 # Requires NPU and Triton-Ascend.
 
 import pytest
@@ -7,7 +7,7 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
+from vllm_ascend.ops.triton.sample.bad_words import apply_bad_words
 
 # Test cases for different input shapes
 BAD_WORDS_TEST_CASES = [

@@ -1,6 +1,6 @@
 # _min_p_kernel
 
-Source: `vllm_ascend/worker/v2/sample/min_p.py` (host wrapper: `apply_min_p`).
+Source: [sample/min_p.py](../sample/min_p.py) (host wrapper: `apply_min_p`).
 
 ## Description
 
