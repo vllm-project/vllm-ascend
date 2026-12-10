@@ -291,6 +291,10 @@
 /tests/ut/models/test_qwen_gdn_recoverssm_metadata.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 
+# SKIP(owner): /tests/e2e/pull_request/
+# Targeted PR E2E operator tests for development validation.
+/tests/e2e/pull_request/two_card/ops/ @Foriv @shiqiangA
+
 # observability
 /vllm_ascend/observability @wenjinhust
 
@@ -317,7 +321,3 @@
 # Files/modules not owned by any person(No need to be approved)
 # SKIP(owner): /tests/deepseek_v41_utils.py
 # SKIP(owner): /tests/ut/
-# SKIP(owner): /tests/e2e/pull_request/
-
-# Targeted PR E2E operator tests for development validation.
-/tests/e2e/pull_request/two_card/ops/ @Foriv @shiqiangA
