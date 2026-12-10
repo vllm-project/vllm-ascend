@@ -187,6 +187,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         names = {
             "_run_a8_int_mlp",
             "_run_a8_mxfp_mlp",
+            "_block_fp8_down_mx_scheme",
             "_prepare_w8a8_mxfp_down_input",
             "_finish_linear_wrapped_mlp",
             "_finish_shared_mlp",
@@ -197,6 +198,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         shared_cls = type("SharedExecutor", (), {name: self.namespace[name] for name in names})
         shared = shared_cls()
         shared.multistream_overlap = True
+        shared.enable_block_fp8_swiglu_mx = False
         shared.situ_activation = None
         shared.swiglu_limit = 0.0
         shared.layer = SimpleNamespace(
