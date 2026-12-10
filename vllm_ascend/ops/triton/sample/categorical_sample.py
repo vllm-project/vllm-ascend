@@ -16,6 +16,14 @@ _COARSE_BLOCK_SIZE = 8192
 _FINE_BLOCK_SIZE = 1024
 _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
 
+# Token-level selection inside the 1K fine block: tl.cumsum lowers to a serial
+# per-lane chain on AIV (~68us for 1024 lanes, measured), so the crossing is
+# located hierarchically instead — select the 128-lane sub-block from the
+# sub-mass prefixes, then scan inside it (~8us total). Instantiated as
+# tl.constexpr so the kernels can reference them as module globals.
+_NUM_SUB_BLOCKS = tl.constexpr(8)
+_SUB_BLOCK_SIZE = tl.constexpr(_FINE_BLOCK_SIZE // _NUM_SUB_BLOCKS.value)
+
 # Fused single-kernel path (one launch, one alloc per call). The fused kernel
 # keeps the per-token hierarchical stats in registers instead of global
 # workspaces, so NUM_BLOCKS is compile-time specialized (bounded, see
@@ -290,20 +298,32 @@ def _categorical_sample_kernel(
             tl.exp(logits - safe_global_max),
             0.0,
         )
-        token_prefix = tl.cumsum(token_mass, axis=0)
-        candidate_offsets = tl.where(
-            (token_prefix > token_threshold) & token_mask & has_total_mass,
-            fine_offsets,
-            FINE_BLOCK_SIZE,
-        )
-        selected_offset = tl.min(candidate_offsets, axis=0)
         fallback_offset = tl.max(
             tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
             axis=0,
         )
+        # Two-level crossing search; see _NUM_SUB_BLOCKS. token_mass is zero
+        # outside active_token_mask, so a flat prefix can never cross the
+        # threshold past the vocab bound or when there is no mass, and the
+        # first strict crossing always lands on a lane with positive mass.
+        mass_2d = tl.reshape(token_mass, (_NUM_SUB_BLOCKS, _SUB_BLOCK_SIZE))
+        sub_mass = tl.sum(mass_2d, axis=1)
+        sub_ids = tl.arange(0, _NUM_SUB_BLOCKS)
+        sub_prefix = tl.cumsum(sub_mass, axis=0)
+        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, _NUM_SUB_BLOCKS)
+        selected_sub = tl.min(candidate_sub, axis=0)
+        prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
+        sub_threshold = token_threshold - prefix_before_sub
+        sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
+        sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
+        lane_ids = tl.arange(0, _SUB_BLOCK_SIZE)
+        selected_lane = tl.min(
+            tl.where(sub_lane_prefix > sub_threshold, lane_ids, _SUB_BLOCK_SIZE),
+            axis=0,
+        )
         selected_offset = tl.where(
-            selected_offset < FINE_BLOCK_SIZE,
-            selected_offset,
+            selected_sub < _NUM_SUB_BLOCKS,
+            selected_sub * _SUB_BLOCK_SIZE + selected_lane,
             fallback_offset,
         )
         categorical_token = fine_base + selected_offset
@@ -380,30 +400,21 @@ def _fused_sample_kernel(
         block_argmax_v = tl.zeros((NUM_BLOCKS,), tl.int64)
         fine_mass_v = tl.zeros((NUM_BLOCKS, NUM_FINE_BLOCKS), tl.float32)
 
-        # Software-pipelined scan: load coarse block b+1 while block b still
-        # has vector work pending, so HBM latency overlaps compute instead of
-        # serializing. One-deep double buffer costs one extra 8K fp32 buffer.
+        # Plain scan: a software-pipelined double buffer here was measured to
+        # be worthless (~2us) and costs a full extra 8K fp32 UB buffer, which
+        # tips the heavier variants (temperature/cache) over the 192KB UB
+        # limit, so blocks are loaded straight in the loop.
         chunk_ids = tl.arange(0, COARSE_BLOCK_SIZE)
-        next_logits = tl.load(
-            logits_ptr + token_idx * logits_stride + chunk_ids,
-            mask=chunk_ids < vocab_size,
-            other=float("-inf"),
-        ).to(tl.float32)
 
         for b in tl.range(0, num_blocks_i64):
             base = b * COARSE_BLOCK_SIZE
             offsets = base + chunk_ids
             mask = offsets < vocab_size
-            logits = next_logits
-            if b + 1 < num_blocks_i64:
-                # Prefetch block b+1 only while it exists; the last iteration
-                # would issue a fully-masked (all-out-of-range) load.
-                next_offsets = offsets + COARSE_BLOCK_SIZE
-                next_logits = tl.load(
-                    logits_ptr + token_idx * logits_stride + next_offsets,
-                    mask=next_offsets < vocab_size,
-                    other=float("-inf"),
-                ).to(tl.float32)
+            logits = tl.load(
+                logits_ptr + token_idx * logits_stride + offsets,
+                mask=mask,
+                other=float("-inf"),
+            ).to(tl.float32)
 
             if logits_cache_ptr is not None:
                 tl.store(
@@ -517,20 +528,32 @@ def _fused_sample_kernel(
             tl.exp(logits - safe_global_max),
             0.0,
         )
-        token_prefix = tl.cumsum(token_mass, axis=0)
-        candidate_offsets = tl.where(
-            (token_prefix > token_threshold) & token_mask & has_total_mass,
-            fine_offsets,
-            FINE_BLOCK_SIZE,
-        )
-        selected_offset = tl.min(candidate_offsets, axis=0)
         fallback_offset = tl.max(
             tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
             axis=0,
         )
+        # Two-level crossing search; see _NUM_SUB_BLOCKS. token_mass is zero
+        # outside active_token_mask, so a flat prefix can never cross the
+        # threshold past the vocab bound or when there is no mass, and the
+        # first strict crossing always lands on a lane with positive mass.
+        mass_2d = tl.reshape(token_mass, (_NUM_SUB_BLOCKS, _SUB_BLOCK_SIZE))
+        sub_mass = tl.sum(mass_2d, axis=1)
+        sub_ids = tl.arange(0, _NUM_SUB_BLOCKS)
+        sub_prefix = tl.cumsum(sub_mass, axis=0)
+        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, _NUM_SUB_BLOCKS)
+        selected_sub = tl.min(candidate_sub, axis=0)
+        prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
+        sub_threshold = token_threshold - prefix_before_sub
+        sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
+        sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
+        lane_ids = tl.arange(0, _SUB_BLOCK_SIZE)
+        selected_lane = tl.min(
+            tl.where(sub_lane_prefix > sub_threshold, lane_ids, _SUB_BLOCK_SIZE),
+            axis=0,
+        )
         selected_offset = tl.where(
-            selected_offset < FINE_BLOCK_SIZE,
-            selected_offset,
+            selected_sub < _NUM_SUB_BLOCKS,
+            selected_sub * _SUB_BLOCK_SIZE + selected_lane,
             fallback_offset,
         )
         categorical_token = fine_base + selected_offset
