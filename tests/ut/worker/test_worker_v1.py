@@ -1565,10 +1565,11 @@ class TestNPUWorker(TestBase):
                     patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
                     patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
                     patch("vllm_ascend.worker.worker.freeze_gc_heap"),
-                    patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
                 ):
                     worker = NPUWorker()
                     worker.model_runner = MagicMock()
+                    # Warmup would add one logger.info; this test counts them.
+                    worker.model_runner.supports_v2_triton_warmup.return_value = False
                     worker.vllm_config = MagicMock(attention_config=AttentionConfig())
                     worker.model_config = MagicMock()
                     worker.model_config.enforce_eager = enforce_eager
