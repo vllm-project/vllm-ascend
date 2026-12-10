@@ -17,6 +17,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 @pytest.fixture(autouse=True)
 def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
+    monkeypatch.setattr(afc, "_reserved_mc2_mask", None)
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
@@ -897,3 +898,92 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "max_batched", "max_capture", "is_moe", "expected_len"),
+    [
+        (8, 513, 0, True, 520),
+        (8, 128, 257, True, 264),
+        (4, 16, 16, False, None),
+    ],
+)
+def test_set_mc2_mask_aligns_capacity_to_tp_and_capture_size(
+    monkeypatch,
+    tp_size,
+    max_batched,
+    max_capture,
+    is_moe,
+    expected_len,
+):
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
+    config = _make_vllm_config(
+        tensor_parallel_size=tp_size,
+        max_num_batched_tokens=max_batched,
+        max_cudagraph_capture_size=max_capture,
+    )
+    afc.set_mc2_mask(config, torch.device("cpu"))
+
+    mask = afc.get_mc2_mask()
+    full_mask = afc.get_full_graph_mc2_mask()
+    if expected_len is None:
+        assert mask is None
+        assert full_mask is None
+    else:
+        assert mask is not None
+        assert mask.numel() == expected_len
+        assert not bool(mask.any())
+        assert full_mask is not None
+        assert full_mask.numel() == expected_len
+        assert bool(full_mask.all())
+
+
+def test_resolve_mc2_mask_isolates_full_graph_views_from_eager_updates(monkeypatch):
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    config = _make_vllm_config(tensor_parallel_size=8, max_num_batched_tokens=32)
+    afc.set_mc2_mask(config, torch.device("cpu"))
+
+    full_16 = afc.resolve_mc2_mask(16, 16, CUDAGraphMode.FULL)
+    full_8 = afc.resolve_mc2_mask(8, 8, CUDAGraphMode.FULL)
+    assert full_16 is not None and full_8 is not None
+    assert full_16.data_ptr() == full_8.data_ptr()
+    assert full_16.data_ptr() != afc.get_mc2_mask().data_ptr()
+
+    eager_partial = afc.resolve_mc2_mask(16, 3, CUDAGraphMode.NONE)
+    assert eager_partial is not None
+    assert eager_partial.tolist() == [True] * 3 + [False] * 13
+    assert full_16.tolist() == [True] * 16
+    assert full_8.tolist() == [True] * 8
+
+    piecewise_zero = afc.resolve_mc2_mask(16, 0, CUDAGraphMode.PIECEWISE)
+    assert piecewise_zero is not None
+    assert piecewise_zero.tolist() == [False] * 16
+    assert full_16.tolist() == [True] * 16
+
+
+def test_resolve_mc2_mask_grows_truncated_buffer_and_respects_mocked_get_mc2_mask(monkeypatch):
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    config = _make_vllm_config(tensor_parallel_size=2, max_num_batched_tokens=8)
+    afc.set_mc2_mask(config, torch.device("cpu"))
+
+    grown = afc.resolve_mc2_mask(12, 9, CUDAGraphMode.NONE)
+    assert grown is not None
+    assert grown.numel() == 12
+    assert grown.tolist() == [True] * 9 + [False] * 3
+    assert afc.get_mc2_mask().numel() == 12
+
+    partial_full = afc.resolve_mc2_mask(12, 5, CUDAGraphMode.FULL)
+    assert partial_full is not None
+    assert partial_full.tolist() == [True] * 5 + [False] * 7
+    global_full_mask = afc.get_full_graph_mc2_mask()
+    assert global_full_mask is not None
+    assert bool(global_full_mask.all())
+
+    custom = torch.zeros(6, dtype=torch.bool)
+    monkeypatch.setattr(afc, "get_mc2_mask", lambda: custom)
+    mock_full = afc.resolve_mc2_mask(6, 6, CUDAGraphMode.FULL)
+    mock_eager = afc.resolve_mc2_mask(6, 2, CUDAGraphMode.NONE)
+    assert mock_full is not None and mock_eager is not None
+    assert mock_full.data_ptr() != global_full_mask.data_ptr()
+    assert mock_eager.tolist() == [True, True, False, False, False, False]
+    assert mock_full.tolist() == [True] * 6

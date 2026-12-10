@@ -68,3 +68,11 @@ def test_dp_max_length_and_mask_survive_tp_split(monkeypatch, mc2_context, graph
         assert prepared.hidden_states.shape == (4, 4)
         torch.testing.assert_close(prepared.mc2_mask, expected[rank * 4 : (rank + 1) * 4])
         assert int(prepared.mc2_mask.sum()) == max(0, min(4, active_tokens - rank * 4))
+
+
+def test_full_graph_mc2_mask_survives_subsequent_eager_dp_padding_step(mc2_context):
+    captured_full = mc2_context(8, graph=True)["mc2_mask"]
+    eager_partial = mc2_context(2, graph=False)["mc2_mask"]
+
+    assert eager_partial.tolist() == [True, True, False, False, False, False, False, False]
+    assert captured_full.tolist() == [True] * 8
