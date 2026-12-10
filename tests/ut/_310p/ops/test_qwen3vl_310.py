@@ -18,21 +18,24 @@ class _FakeRotaryPosEmb:
         return self.table[:length], -self.table[:length]
 
 
-def _make_model() -> object.__class__:
-    class _FakeVisionModel:
-        device = torch.device("cpu")
-        spatial_merge_size = 2
-        rotary_pos_emb = _FakeRotaryPosEmb(table_size=64)
+class _FakeVisionModel:
+    """Stand-in for the vision model: upstream id layout, CPU device."""
 
-        @staticmethod
-        def rot_pos_ids(h: int, w: int, spatial_merge_size: int):
-            # Mirror the upstream merged (h, w) id pairs, flattened.
-            hpos = torch.arange(h).reshape(h, 1).repeat(1, w // spatial_merge_size)
-            hpos = hpos.reshape(h // spatial_merge_size, spatial_merge_size, -1).permute(0, 2, 1).reshape(-1)
-            wpos = torch.arange(w).reshape(1, w).repeat(h // spatial_merge_size, 1)
-            wpos = wpos.reshape(h // spatial_merge_size, spatial_merge_size, -1).permute(0, 2, 1).reshape(-1)
-            return torch.stack([hpos, wpos], dim=-1)
+    device = torch.device("cpu")
+    spatial_merge_size = 2
+    rotary_pos_emb = _FakeRotaryPosEmb(table_size=64)
 
+    @staticmethod
+    def rot_pos_ids(h: int, w: int, spatial_merge_size: int):
+        # Mirror the upstream merged (h, w) id pairs, flattened.
+        hpos = torch.arange(h).reshape(h, 1).repeat(1, w // spatial_merge_size)
+        hpos = hpos.reshape(h // spatial_merge_size, spatial_merge_size, -1).permute(0, 2, 1).reshape(-1)
+        wpos = torch.arange(w).reshape(1, w).repeat(h // spatial_merge_size, 1)
+        wpos = wpos.reshape(h // spatial_merge_size, spatial_merge_size, -1).permute(0, 2, 1).reshape(-1)
+        return torch.stack([hpos, wpos], dim=-1)
+
+
+def _make_model() -> _FakeVisionModel:
     return _FakeVisionModel()
 
 
