@@ -140,3 +140,50 @@ def test_textgr_disabled_preserves_nz_conversion():
     assert module._textgr_enabled is False
     assert not hasattr(down, "skip_weight_nz_conversion")
     assert not hasattr(up, "skip_weight_nz_conversion")
+
+
+def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch):
+    import vllm_ascend.models.qwen4_exp.hc_fused as hc_mod
+
+    # Only the format-cast/device boundary is mocked. Exercise the production
+    # prepare method and upstream refill_derived with real owned CPU storage.
+    class DeviceWeight:
+        dtype = torch.bfloat16
+        device = SimpleNamespace(type="npu")
+        ndim = 2
+        shape = (16, 16)
+
+        def __init__(self):
+            self.tensor = torch.ones(self.shape, dtype=self.dtype)
+
+        def contiguous(self):
+            return self
+
+    down, up = DeviceWeight(), DeviceWeight()
+    vendor = ModuleType("torch_npu")
+    monkeypatch.setattr(vendor, "npu_format_cast", lambda weight, fmt: weight.tensor.clone(), raising=False)
+    monkeypatch.setattr(vendor, "get_npu_format", lambda weight: hc_mod.ACL_FORMAT_FRACTAL_NZ, raising=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", vendor)
+    monkeypatch.setattr(hc_mod, "_textgr_decomposed_nz_supported", lambda: True)
+    module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
+    torch.nn.Module.__init__(module)
+    module._textgr_enabled = True
+    monkeypatch.setattr(module, "_textgr_up", up, raising=False)
+    module._textgr_nz_down = module._textgr_nz_up = None
+    monkeypatch.setattr(module, "_merged_textgr_down", lambda: down)
+
+    assert module.prepare_textgr_nz_weights()
+    nz_down, nz_up = module._textgr_nz_down, module._textgr_nz_up
+    assert nz_down is not None and nz_up is not None
+    pointers = nz_down.data_ptr(), nz_up.data_ptr()
+    down.tensor.fill_(2)
+    up.tensor.fill_(3)
+    assert module.prepare_textgr_nz_weights()
+    assert module._textgr_nz_down is nz_down and module._textgr_nz_up is nz_up
+    assert (nz_down.data_ptr(), nz_up.data_ptr()) == pointers
+    assert torch.equal(nz_down, down.tensor) and torch.equal(nz_up, up.tensor)
+    assert not list(module.buffers()) and not module.state_dict()
+
+    monkeypatch.setattr(hc_mod, "_textgr_decomposed_nz_supported", lambda: False)
+    assert not module.prepare_textgr_nz_weights()
+    assert module._textgr_nz_down is None and module._textgr_nz_up is None
