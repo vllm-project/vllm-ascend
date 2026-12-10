@@ -610,7 +610,6 @@ class FlashMLAMetadataBuilder:
         elif isinstance(adapter, QuantFlashMLAImpl) and device.type == "npu":
             adapter = replace(adapter, fast_metadata_op=adapter.select_fast_metadata_op(impl, self.dcp_size))
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
-        self.current_adapter = adapter
         if (
             isinstance(adapter, QuantFlashMLAImpl)
             and adapter.fast_metadata_op is not None
@@ -620,7 +619,8 @@ class FlashMLAMetadataBuilder:
         ):
             grouped_op = getattr(torch.ops._C_ascend, "dcp_grouped_fast_flash_mla_meta", None)
             if grouped_op is not None:
-                self.current_adapter = replace(adapter, fast_metadata_op=grouped_op)
+                adapter = replace(adapter, fast_metadata_op=grouped_op)
+        self.current_adapter = adapter
         self.adapters = {True: adapter}
         self._split_window_queries = (
             isinstance(adapter, A3MLAAdapter) and adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE

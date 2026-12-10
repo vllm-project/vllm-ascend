@@ -4,3 +4,4 @@ entries:
     text: >-
       Eligible colocated DSpark C8 deployments on Ascend 950 now store draft KV history in `PA_NZ` instead of `PA_BBND`.
       To switch MooncakeConnectorV2 from its default `PA_BBND` layout, set `kv_connector_extra_config.draft_kv_cache_layout` to `"PA_NZ"` on both prefill and decode.
+      TP8/DCP8 decode with three speculative tokens groups history and current metadata by request and requires the CANN QuantFlashMla partial-output fix (!18548) for correct grouped history attention.
