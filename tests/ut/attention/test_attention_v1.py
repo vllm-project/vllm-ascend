@@ -749,6 +749,11 @@ class TestAscendAttentionBackendImpl(TestBase):
                 metadata.seq_lens_list = seq_lens
                 if mql is not None:
                     metadata.max_query_len = mql
+                else:
+                    # metadata is shared across cases and the class default
+                    # is None, so clear it instead of leaking the previous
+                    # case's value.
+                    metadata.max_query_len = None
                 mock_get_forward_context.return_value = MagicMock(
                     capturing=False, additional_kwargs={"capturing": False}
                 )
@@ -804,6 +809,11 @@ class TestAscendAttentionBackendImpl(TestBase):
                 metadata.seq_lens_list = seq_lens
                 if mql is not None:
                     metadata.max_query_len = mql
+                else:
+                    # metadata is shared across cases and the class default
+                    # is None, so clear it instead of leaking the previous
+                    # case's value.
+                    metadata.max_query_len = None
                 mock_get_forward_context.return_value = MagicMock(capturing=True, additional_kwargs={"capturing": True})
 
                 impl = getattr(self, impl_attr)

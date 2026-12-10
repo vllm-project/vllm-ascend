@@ -676,6 +676,8 @@ class TestAscendStoreConnector(unittest.TestCase):
 
         for save_decode_cache, expect_save in ((False, False), (True, True)):
             with self.subTest(save_decode_cache=save_decode_cache):
+                # call-count asserts are per case; reset the shared mock
+                mock_worker_cls.reset_mock()
                 extra_config = {"use_layerwise": True}
                 if save_decode_cache:
                     extra_config["save_decode_cache"] = True
