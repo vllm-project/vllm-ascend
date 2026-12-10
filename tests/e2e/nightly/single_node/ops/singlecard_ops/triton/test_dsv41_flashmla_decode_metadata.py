@@ -192,11 +192,14 @@ def test_dspark_flashmla_graph_reads_refreshed_swa_rows():
 
 @pytest.mark.parametrize("page_size", [128, 64])
 def test_flashmla_replay_uses_refreshed_long_row_owner(page_size):
-    from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
     from vllm_ascend.third_party import flashmla
+    from vllm_ascend.third_party.flashmla._load import external_flashmla_root
 
-    if not flashmla.is_flashmla_available():
-        pytest.skip("requires the Ascend FlashMLA extension")
+    root = external_flashmla_root()
+    if not flashmla.is_flashmla_available() or root is None or not (root / "flashmla_kv").is_dir():
+        pytest.skip("requires the Ascend FlashMLA wheel with the pinned TileLang KV sources")
+
+    from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
 
     device = "npu"
     num_tokens = 256
