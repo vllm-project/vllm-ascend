@@ -159,7 +159,7 @@ configuration rather than the runner input or sampling interface.
 | [pcp_kv_cache.py](pcp_kv_cache.py) | Model/attention primitive or shared utility |
 | [prepare_indexer_indices.py](prepare_indexer_indices.py) | Model/attention primitive or shared utility |
 | [prepare_nonempty_keypool_inputs.py](prepare_nonempty_keypool_inputs.py) | Model/attention primitive or shared utility |
-| [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |
+| [quantize_indexer_query.py](quantize_indexer_query.py) | DeepSeek V4.1 Indexer INT8 query quantization and fused weight scaling; [operator documentation](docs/quantize_indexer_query.md) |
 | [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | DeepSeek V4.1 [MXFP4 index cache writer](docs/quantize_mxfp4_indexer.md) |
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
