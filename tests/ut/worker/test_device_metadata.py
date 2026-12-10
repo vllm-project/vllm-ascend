@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor
 
 import vllm_ascend.worker.device_metadata as device_metadata
@@ -36,6 +37,9 @@ class _FakeStream:
 
     def wait_event(self, event: "_FakeEvent") -> None:
         self.calls.append((self.name, "wait", event.name))
+
+    def wait_stream(self, stream: "_FakeStream") -> None:
+        self.calls.append((self.name, "wait_stream", stream.name))
 
 
 class _FakeEvent:
@@ -221,8 +225,85 @@ def test_external_events_are_reused_per_batch_descriptor(executor_env):
     assert allocations[-3:] == ["external-3", "external-4", "external-5"]
 
 
-@pytest.mark.parametrize("changed_task", ["removed", "added", "replaced"])
-def test_external_event_frontiers_must_remain_stable(executor_env, changed_task):
+def test_external_frontiers_grow_with_prefill_added_producers(executor_env):
+    """A first prefill after capture adds producers to a live descriptor.
+
+    A capture-time step carries no prefill, so a captured descriptor can
+    meet a later submission with an extra producer (the global C2 metadata
+    when PCP decode sharding is disabled). No captured in-graph wait binds
+    the addition, so it must run graph-externally and grow the descriptor's
+    frontier set; the next capture-shaped step may drop it again.
+    """
+    executor, calls, allocations = executor_env
+    descriptor = BatchDescriptor(num_tokens=4, num_reqs=4)
+
+    executor.submit(_tasks(calls), descriptor)
+    executor.release()
+    calls.clear()
+
+    global_c2 = DeviceMetadataTask(
+        DeviceMetadataStage.COMPRESSOR,
+        lambda: calls.append(("task", "global-c2")),
+        99,
+    )
+    executor.submit((*_tasks(calls), global_c2), descriptor)
+
+    assert executor.submission_in_flight
+    # The addition gets its own external event recorded on the executor
+    # stream; the captured producers reuse theirs.
+    assert allocations[-1:] == ["external-3"]
+    assert ("task", "global-c2") in calls
+    assert ("metadata", "record", "external-3") in calls
+    assert executor._external_frontiers[descriptor] == {
+        (DeviceMetadataStage.COMPRESSOR, 1),
+        (DeviceMetadataStage.ATTENTION, 3),
+        (DeviceMetadataStage.INDEXER, 2),
+        (DeviceMetadataStage.COMPRESSOR, 99),
+    }
+    executor.release()
+
+    # The next decode-shaped step drops the addition: its event completes on
+    # the caller's stream while the captured producers keep the executor
+    # stream protocol.
+    calls.clear()
+    executor.submit(_tasks(calls), descriptor)
+    completions = {call for call in calls if call[:2] == ("model", "record") and call[2].startswith("external-")}
+    assert completions == {("model", "record", "external-3")}
+    assert ("metadata", "record", "external-2") in calls
+    executor.release()
+
+
+def test_join_fences_submission_without_touching_shared_events(executor_env):
+    """finish() on the external path must fence producer completion.
+
+    Producers the captured pieces do not consume can still be reading the
+    step's inputs when the replay ends; join() orders the caller's stream
+    behind the executor stream without waiting or resetting the shared
+    external events a pending replay still holds.
+    """
+    executor, calls, _ = executor_env
+
+    with pytest.raises(RuntimeError, match="No device metadata submission"):
+        executor.join()
+
+    descriptor = BatchDescriptor(num_tokens=4, num_reqs=4)
+    executor.submit(_tasks(calls), descriptor)
+    executor.join()
+    assert calls[-1] == ("model", "wait_stream", "metadata")
+    assert not any(call[1] in ("external_wait", "reset") for call in calls)
+    executor.release()
+
+
+def test_external_frontiers_allow_pcp_empty_rank_subset_replay(executor_env):
+    """A PCP rank with zero local tokens may replay a captured descriptor.
+
+    Capture registers the full frontier set; the runtime PCP builder then
+    drops that rank's local producers, so the replay submission shrinks to
+    the surviving tasks. The subset must neither raise nor leave the
+    captured in-graph waits unsignaled: the dropped frontiers' events are
+    recorded on the caller's stream before the graph launches, while the
+    surviving producers keep the executor-stream protocol.
+    """
     executor, calls, allocations = executor_env
     descriptor = BatchDescriptor(num_tokens=4, num_reqs=4)
 
@@ -231,17 +312,39 @@ def test_external_event_frontiers_must_remain_stable(executor_env, changed_task)
     calls.clear()
     allocations_before = list(allocations)
 
-    tasks = _tasks(calls)[:-1]
-    if changed_task == "added":
-        tasks = _tasks(calls)
-    if changed_task != "removed":
-        tasks += (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 99),)
-    with pytest.raises(RuntimeError, match="frontiers changed"):
-        executor.submit(tasks, descriptor)
+    surviving = (
+        DeviceMetadataTask(
+            DeviceMetadataStage.INDEXER,
+            lambda: calls.append(("task", "indexer")),
+            2,
+        ),
+    )
+    executor.submit(surviving, descriptor)
 
-    assert calls == []
-    assert allocations == allocations_before
-    assert not executor.submission_in_flight
+    assert executor.submission_in_flight
+    assert allocations == allocations_before  # captured events are reused, not recreated
+    # The dropped COMPRESSOR(1)/ATTENTION(3) frontiers complete on the
+    # caller's stream (order between the two is set-iteration dependent).
+    completions = {call for call in calls if call[:2] == ("model", "record") and call[2].startswith("external-")}
+    assert completions == {("model", "record", "external-0"), ("model", "record", "external-1")}
+    # The surviving producer still runs and records on the executor stream.
+    assert ("task", "indexer") in calls
+    assert ("metadata", "record", "external-2") in calls
+    # The descriptor keeps its captured frontier set for later replays.
+    assert executor._external_frontiers[descriptor] == {
+        (DeviceMetadataStage.COMPRESSOR, 1),
+        (DeviceMetadataStage.ATTENTION, 3),
+        (DeviceMetadataStage.INDEXER, 2),
+    }
+    executor.release()
+
+    # A full-set submission after the empty one still matches the capture
+    # and needs no host-side completion.
+    calls.clear()
+    executor.submit(_tasks(calls), descriptor)
+    assert not any(call[0] == "model" and call[1] == "record" and call[2].startswith("external-") for call in calls)
+    assert ("metadata", "record", "external-0") in calls
+    executor.release()
 
 
 @pytest.mark.parametrize("consumer_order", [(10, 20), (20, 10)])
@@ -389,17 +492,34 @@ class Executor:
 
     def __init__(self, **kwargs):
         self.calls = []
+        self._batch_descriptor = None
 
-    def submit(self, tasks):
+    @property
+    def uses_external_events(self) -> bool:
+        # Mirrors DeviceMetadataExecutor: descriptor-keyed submissions
+        # (non-breakable PIECEWISE) are the only external-event ones.
+        return self._batch_descriptor is not None
+
+    def submit(self, tasks, batch_descriptor=None):
         self.calls.append("submit")
         self.submission_in_flight = True
+        self._batch_descriptor = batch_descriptor
 
     def wait(self, stage, group_id):
         self.calls.append("wait")
 
+    def join(self):
+        self.calls.append("join")
+
     def release(self):
         self.calls.append("release")
         self.submission_in_flight = False
+        self._batch_descriptor = None
+
+    def complete_frontiers(self, batch_descriptor):
+        # Mirrors DeviceMetadataExecutor: signal a descriptor's captured
+        # frontiers when the rank has no producers to submit.
+        self.calls.append("complete_frontiers")
 
 
 class Builder:
@@ -537,3 +657,136 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     prepare(state, Builder(), full=True)
     state.finish()
     assert state.executor.calls == []
+
+
+def test_run_build_consumes_piecewise_defer_flag(state):
+    """The routed builder defers PIECEWISE producers (device_metadata set).
+
+    run_build must consume the vllm-ascend kwarg itself (attention builders
+    never see it) and keep the producers un-submitted until begin_forward,
+    which run_pw_graph calls with the forward's batch descriptor.
+    """
+    from vllm_ascend.worker.v2.model_states.default import _route_metadata_builder
+
+    builder = Builder()
+    seen = {}
+
+    def build_attn_metadata(**kwargs):
+        seen.update(kwargs)
+        builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
+        return {}
+
+    routed = _route_metadata_builder(state, build_attn_metadata)
+    routed(
+        attn_groups=[[SimpleNamespace(get_metadata_builder=lambda _: builder)]],
+        full_graph_mode=False,
+        defer_metadata_submission=True,
+    )
+    assert "defer_metadata_submission" not in seen
+    assert state.executor.calls == []  # deferred: nothing submitted at prepare time
+    # The next build fails fast instead of silently rebuilding live inputs.
+    with pytest.raises(RuntimeError, match="not retired"):
+        routed(
+            attn_groups=[[SimpleNamespace(get_metadata_builder=lambda _: builder)]],
+            full_graph_mode=False,
+            defer_metadata_submission=True,
+        )
+    # run_pw_graph retires the deferral; finish_execution releases it.
+    state.begin_forward()
+    state.finish()
+    assert state.executor.calls == ["submit", "wait", "release"]
+
+    # Without the flag the eager path keeps the prepare-time auto-submit.
+    routed(
+        attn_groups=[[SimpleNamespace(get_metadata_builder=lambda _: builder)]],
+        full_graph_mode=False,
+    )
+    assert state.executor.calls == ["submit", "wait", "release", "submit"]
+    state.finish()
+
+
+def test_piecewise_finish_fences_unconsumed_producers(state, monkeypatch):
+    """External submissions retire through a stream fence, not event waits.
+
+    The in-graph external waits only join producers the captured pieces
+    consume; producers left unconsumed (a prefill-added global C2, or one
+    behind an indexer early return) still read this step's inputs, so
+    finish() must fence the whole submission into the caller's stream
+    before the next batch rebuilds those inputs.
+    """
+    descriptor = BatchDescriptor(num_tokens=4, num_reqs=4)
+    monkeypatch.setattr(device_metadata, "_forward_batch_descriptor", lambda: descriptor)
+
+    builder = Builder()
+    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+    with state.build(groups, False, defer_submission=True):
+        builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
+
+    state.begin_forward()  # run_pw_graph entry: descriptor-keyed submission
+    assert state.executor.calls == ["submit"]
+    state.finish()
+    assert state.executor.calls == ["submit", "join", "release"]
+
+
+def test_begin_forward_completes_captured_frontiers_without_local_tasks(state, monkeypatch):
+    """A PCP rank with zero local tokens replays a captured padded bucket.
+
+    The runtime build drops every local task, so begin_forward has nothing
+    to submit; the reused descriptor's captured in-graph waits must still
+    be signalled through the executor instead of hanging the replay.
+    """
+    descriptor = BatchDescriptor(num_tokens=4, num_reqs=4)
+    monkeypatch.setattr(device_metadata, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        device_metadata,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+            batch_descriptor=descriptor,
+        ),
+    )
+
+    builder = Builder()
+    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+    # Capture: the padded bucket defers its producers and submits them keyed
+    # on the forward context's descriptor.
+    with state.build(groups, False, defer_submission=True):
+        builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
+    state.begin_forward()
+    state.finish()
+    assert state.executor.calls == ["submit", "release"]
+
+    # Runtime replay on the empty local rank: the PCP builder drops all
+    # local tasks, yet the replayed graph still waits on the captured
+    # frontiers.
+    empty_builder = Builder()
+    empty_groups = [[SimpleNamespace(get_metadata_builder=lambda _: empty_builder)]]
+    with state.build(empty_groups, False, defer_submission=True):
+        pass  # zero local tokens: no task is registered
+    state.begin_forward()
+    assert state.executor.calls == ["submit", "release", "complete_frontiers"]
+    state.finish()
+
+
+def test_generic_metadata_builder_swallows_the_defer_flag():
+    """The generic builder swallows the flag (device_metadata=None).
+
+    The flag stays absent for generic models, and a truthy flag fails loudly
+    instead of silently degrading: only the device-metadata protocol may
+    consume it.
+    """
+    from vllm_ascend.worker.v2.model_states.default import _route_metadata_builder
+
+    seen = {}
+
+    def build_attn_metadata(**kwargs):
+        seen.update(kwargs)
+        return {}
+
+    generic = _route_metadata_builder(None, build_attn_metadata)
+    generic(defer_metadata_submission=False, num_tokens=3)
+    assert seen == {"num_tokens": 3}
+
+    with pytest.raises(RuntimeError, match="device-metadata"):
+        generic(defer_metadata_submission=True)
+    assert seen == {"num_tokens": 3}

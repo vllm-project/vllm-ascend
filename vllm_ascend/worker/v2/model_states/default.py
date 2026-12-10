@@ -74,6 +74,39 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 
 
+def _route_metadata_builder(
+    device_metadata: "TargetDeviceMetadata | None",
+    build_attn_metadata: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Route attention-metadata builds through the device-metadata protocol.
+
+    ``prepare_attn`` emits ``defer_metadata_submission=True`` for non-breakable
+    PIECEWISE steps: the metadata producers must stay graph-external so their
+    in-graph consumers can wait on descriptor-keyed external events (a plain
+    event re-recorded outside a captured graph is illegal on ACL graphs and
+    aborts capture with EE1016). Only ``TargetDeviceMetadata.run_build``
+    understands that kwarg, so the generic fallback must never let a truthy
+    flag reach ``build_attn_metadata``.
+    """
+    if device_metadata is not None:
+        return partial(device_metadata.run_build, build_attn_metadata)
+
+    def build_metadata(*args: Any, **kwargs: Any) -> Any:
+        # The flag is only meaningful for the device-metadata protocol. A
+        # truthy value here means a new model state emits the flag but forgot
+        # to wire its TargetDeviceMetadata through run_build; fail loudly
+        # instead of silently degrading to prepare-time submission.
+        if kwargs.pop("defer_metadata_submission", False):
+            raise RuntimeError(
+                "defer_metadata_submission is only consumed by the device-metadata "
+                "protocol (TargetDeviceMetadata.run_build); the generic attention "
+                "builder must not receive it"
+            )
+        return build_attn_metadata(*args, **kwargs)
+
+    return build_metadata
+
+
 class AscendModelState(DefaultModelState):
     """Model state for Ascend NPUs."""
 
@@ -657,9 +690,8 @@ class AscendModelState(DefaultModelState):
         self.slot_mappings = slot_mappings
         self.kv_cache_config = kv_cache_config
         self.pcp_context = pcp_context
-        build_metadata: Callable[..., Any] = build_attn_metadata
-        if self.device_metadata is not None:
-            build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
+
+        build_metadata = _route_metadata_builder(self.device_metadata, build_attn_metadata)
         self._decoder_replay_common_metadata = {}
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
         self.attn_metadata = build_metadata(
@@ -688,6 +720,31 @@ class AscendModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             # Same wiring as model_runner_v1
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
+            # Non-breakable PIECEWISE steps must not submit at prepare time:
+            # the producers have to stay graph-external so run_pw_graph can
+            # key their external events on the forward's batch descriptor.
+            # Deferral lifecycle (who retires it, so no step hangs):
+            # 1. device_metadata.build sets _deferred_pending and submits
+            #    nothing at prepare time;
+            # 2. ModelAclGraphManager.run_pw_graph calls begin_forward(),
+            #    which re-submits keyed on the forward context's batch
+            #    descriptor. Every runtime PIECEWISE replay and the PIECEWISE
+            #    capture forward route through it (upstream model_runner and
+            #    cudagraph_utils dispatch cg_mode == PIECEWISE there). The
+            #    eager warmup forward instead retires through
+            #    ModelWithContext.forward's begin_forward; capture-side
+            #    prepare passes CUDAGraphMode.NONE, so this flag only fires
+            #    on runtime steps;
+            # 3. finish_execution calls finish() after every step, releasing
+            #    the submission (external submissions need no host-side
+            #    join). A routing that skips run_pw_graph therefore fails
+            #    fast on the next build() with "not retired" instead of
+            #    hanging.
+            # Eager (mode=None) keeps the auto-submit; FULL keeps its own
+            # captured-producer deferral below. The flag stays False without
+            # device metadata so generic PIECEWISE models keep their
+            # prepare-time submission.
+            defer_metadata_submission=(self.device_metadata is not None and cudagraph_mode == CUDAGraphMode.PIECEWISE),
             model_specific_attn_metadata=model_specific_attn_metadata,
             req_ids_tensor=offload_req_ids.gpu[:num_reqs] if offload_req_ids is not None else None,
             token_to_req=offload_token_to_req.gpu[:num_input_tokens] if offload_token_to_req is not None else None,
