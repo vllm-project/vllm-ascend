@@ -137,6 +137,7 @@ class TestTokenDispatcherWithMC2(TestBase):
 
         # Mock get_ascend_config()
         mock_ascend_config = MagicMock()
+        mock_ascend_config.enable_fused_mc2 = 0
         mock_ascend_config.mc2_comm_alg = ""
         mock_ascend_config.eplb_config = MagicMock()
         mock_ascend_config.combine_quant_mode = 0
@@ -146,6 +147,11 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.ascend_config_patch.start()
         self.ascend_config_utils_patch = patch("vllm_ascend.utils.get_ascend_config", return_value=mock_ascend_config)
         self.ascend_config_utils_patch.start()
+        # The rank-capacity helper resolves the same initialized config from
+        # ascend_forward_context rather than the dispatcher module.
+        capacity_config_patch = patch.object(afc, "get_ascend_config", return_value=mock_ascend_config)
+        capacity_config_patch.start()
+        self.addCleanup(capacity_config_patch.stop)
         # Keep a handle so individual tests can set combine_quant_mode.
         self.mock_ascend_config = mock_ascend_config
         self.skip_allreduce_patch = patch(
