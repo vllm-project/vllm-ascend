@@ -48,7 +48,9 @@ def test_block_tp_reduction_does_not_use_physical_row_shortcut(replicated):
 
 
 def index_mask(input_, indices, mask):
-    return input_[indices].masked_fill(~mask[:, None], 0)
+    if input_.shape[0] == 0:
+        return input_.new_zeros((indices.numel(), input_.shape[1]))
+    return input_[indices.masked_fill(~mask, 0)].masked_fill(~mask[:, None], 0)
 
 
 def metadata_for_rank(rank, size, local_rows, live_rows):
@@ -201,7 +203,9 @@ def test_block_custom_op_fake_shapes_do_not_read_metadata(monkeypatch):
 
 def test_run_boundaries_preserve_ple_and_singletons():
     def layer(gdn=True, ple=False):
-        result = SimpleNamespace(ple=object() if ple else None, pcp_block_start=False, pcp_block_end=False)
+        result = SimpleNamespace(
+            use_pcp_block_layout=False, ple=object() if ple else None, pcp_block_start=False, pcp_block_end=False
+        )
         if gdn:
             result.linear_attn = SimpleNamespace(pcp_block_layout=False)
         return result
@@ -210,23 +214,16 @@ def test_run_boundaries_preserve_ple_and_singletons():
     configure_pcp_block_layout(layers)
     assert [i for i, value in enumerate(layers) if value.pcp_block_start] == [0, 3]
     assert [i for i, value in enumerate(layers) if value.pcp_block_end] == [1, 5]
-    assert not layers[2].linear_attn.pcp_block_layout
-    assert not layers[7].linear_attn.pcp_block_layout
+    assert not layers[2].use_pcp_block_layout
+    assert not layers[7].use_pcp_block_layout
 
 
-@pytest.mark.parametrize("is_last_stage", [False, True])
-def test_trailing_gdn_run_preserves_final_mixer_tuple(is_last_stage):
-    layers = [SimpleNamespace(ple=None, linear_attn=SimpleNamespace(pcp_block_layout=False)) for _ in range(6)]
-    # Keep an earlier optimizable run as well as a trailing three-layer run.
-    layers[2] = SimpleNamespace(ple=None)
-    configure_pcp_block_layout(layers, is_last_stage=is_last_stage)
-    assert layers[0].pcp_block_start and layers[1].pcp_block_end
-    assert all(layers[i].linear_attn.pcp_block_layout for i in (0, 1))
-    assert all(layers[i].linear_attn.pcp_block_layout == (not is_last_stage) for i in (3, 4, 5))
-    if is_last_stage:
-        assert not getattr(layers[-1], "pcp_block_end", False)
-    else:
-        assert layers[3].pcp_block_start and layers[-1].pcp_block_end
+def test_trailing_gdn_run_keeps_final_mixer_tuple():
+    layers = [SimpleNamespace(ple=None, linear_attn=SimpleNamespace()) for _ in range(6)]
+    layers[2].ple = object()
+    configure_pcp_block_layout(layers)
+    assert all(layers[i].use_pcp_block_layout for i in (0, 1, 3, 4, 5))
+    assert layers[3].pcp_block_start and layers[5].pcp_block_end
 
 
 class CollectiveWorld:
@@ -265,7 +262,42 @@ class ReferenceHC:
         return self.mix(self.combine(residual, output, injection))
 
 
+class ReferenceGDN:
+    def __init__(self, decoder, layer_index):
+        self.decoder = decoder
+        self.prefix = f"gdn{layer_index}"
+        pcp_rank = decoder.group.rank_in_group
+        tp_size = decoder.tp_group.world_size if decoder.tp_group else 1
+        tp_rank = decoder.tp_group.rank_in_group if decoder.tp_group else 0
+        self.out_proj = SimpleNamespace(
+            head_parallel_group=SimpleNamespace(
+                world_size=decoder.group.world_size * tp_size, rank_in_group=pcp_rank * tp_size + tp_rank
+            )
+        )
+
+    def __call__(self, block_input, *, pcp_block_exit=None):
+        decoder = self.decoder
+        metadata = decoder.metadata
+        if pcp_block_exit is None:
+            block_input = block_input.masked_fill(~metadata.pcp_local_mask[:, None], float("nan"))
+            block_input = recurrent_pcp.pcp_gather_tokens(block_input, decoder.group.world_size, self.prefix)
+            assert torch.all(block_input[~metadata.pcp_restore_mask] == 0)
+        else:
+            assert block_input.shape[0] == metadata.num_actual_tokens
+        attention = decoder.group.all_reduce(block_input.cumsum(0) * decoder.head_factor)
+        if decoder.tp_group is not None:
+            attention = decoder.tp_group.all_reduce(attention)
+        if pcp_block_exit is not False:
+            attention = index_mask(attention, metadata.pcp_local_idx, metadata.pcp_local_mask)
+            if decoder.use_hc_sequence_parallel:
+                attention = tp_shard(attention, decoder.tp_group)
+        return attention
+
+
 class ReferenceDecoder(torch.nn.Module):
+    use_hc_sequence_parallel = False
+    use_sequence_parallel = False
+
     def __init__(self, group, metadata, layer_index, ple=False, tp_group=None):
         super().__init__()
         self.group = group
@@ -273,56 +305,42 @@ class ReferenceDecoder(torch.nn.Module):
         self.metadata = metadata
         self.ple = object() if ple else None
         self.attn_hyper_connection = self.mlp_hyper_connection = ReferenceHC()
-        self.linear_attn = SimpleNamespace(prefix=f"gdn{layer_index}", pcp_block_layout=False)
+        self.linear_attn = ReferenceGDN(self, layer_index)
+        self.head_factor = (group.rank_in_group + 1) * (tp_group.rank_in_group + 1 if tp_group else 1)
 
     def forward(self, hidden_states, prev_block_output, prev_injection, positions, **kwargs):
         if prev_block_output is not None:
             hidden_states = self.attn_hyper_connection.combine(hidden_states, prev_block_output, prev_injection)
         if self.ple is not None:
-            # A token-indexed external addition must stay in the original layout.
+            # A token-indexed external addition stays in the physical layout.
             hidden_states = hidden_states + kwargs["input_ids"][:, None] / 100
         hidden_states, block_input, injection = self.attn_hyper_connection.mix(hidden_states)
-        replicated = self.linear_attn.pcp_block_layout
-        if replicated:
-            assert pcp_context.is_pcp_block_replicated()
-            assert _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER
-            assert block_input.shape[0] == self.metadata.num_actual_tokens
-            gathered = block_input
-        else:
-            block_input = block_input.masked_fill(~self.metadata.pcp_local_mask[:, None], float("nan"))
-            gathered = recurrent_pcp.pcp_gather_tokens(block_input, self.group.world_size, self.linear_attn.prefix)
-            assert torch.all(gathered[~self.metadata.pcp_restore_mask] == 0)
-        head_rank = self.group.rank_in_group + 1
-        if self.tp_group is not None:
-            head_rank *= self.tp_group.rank_in_group + 1
-        attention = self.group.all_reduce(gathered.cumsum(0) * head_rank)
-        if self.tp_group is not None:
-            # HeadParallelRowLinear retains its ordinary TP reduction when HC
-            # tokens are replicated; block residency changes only PCP ownership.
-            attention = self.tp_group.all_reduce(attention)
-        if not replicated:
-            attention = recurrent_pcp.pcp_scatter_tokens(attention, self.group.world_size, self.linear_attn.prefix)
-        hidden_states = self.mlp_hyper_connection.combine(hidden_states, attention, injection)
-        hidden_states, block_input, injection = self.mlp_hyper_connection.mix(hidden_states)
-        # Exercise the production MoE prepare/finalize, not a test-only mask or
-        # ownership conversion. Each PCP rank owns a fraction of expert work.
+        if self.use_hc_sequence_parallel:
+            block_input = self.tp_group.all_gather(block_input, dim=0)[: positions.shape[-1]]
+        attention = self.linear_attn(block_input)
+        hidden_states, block_input, injection = self.mlp_hyper_connection.combine_and_mix(
+            hidden_states, attention, injection
+        )
+        return hidden_states, self.mlp(block_input, already_sequence_parallel=self.use_sequence_parallel), injection
+
+    def mlp(self, block_input, *, already_sequence_parallel=False):
+        replicated_sp = already_sequence_parallel and pcp_context.is_pcp_block_replicated()
+        if already_sequence_parallel and not replicated_sp:
+            local_rows = self.metadata.pcp_local_idx.numel()
+            block_input = self.tp_group.all_gather(block_input, dim=0)[:local_rows]
         prepare = moe_module.PrepareAndFinalizeWithAllGather(
-            SimpleNamespace(
-                pcp_size=self.group.world_size,
-                dp_size=1,
-                is_sequence_parallel=False,
-            )
+            SimpleNamespace(pcp_size=self.group.world_size, dp_size=1, is_sequence_parallel=replicated_sp)
         )
         prepared = prepare.prepare(block_input, block_input[:, :1])
         expert_input = prepared.hidden_states
         expert = (expert_input[:, 0] > 0).float()[:, None] + 1
-        partial = torch.sigmoid(expert_input * expert) + expert_input.square() / 10
-        partial = partial * head_rank
+        partial = (torch.sigmoid(expert_input * expert) + expert_input.square() / 10) * self.head_factor
         block_output = prepare.finalize(partial, True)
-        if self.tp_group is not None:
-            # The MoE runner reduces the remaining TP expert contributions.
-            block_output = self.tp_group.all_reduce(block_output)
-        return hidden_states, block_output, injection
+        if already_sequence_parallel and not replicated_sp:
+            return tp_reduce_scatter(block_output, self.tp_group)
+        if not already_sequence_parallel and self.tp_group is not None:
+            return self.tp_group.all_reduce(block_output)
+        return block_output
 
 
 class BlockDecoder(PCPBlockLayoutMixin, ReferenceDecoder):
@@ -340,41 +358,10 @@ def tp_reduce_scatter(value, group):
 
 
 class SPReferenceDecoder(ReferenceDecoder):
-    """HC remains TP-sharded while PCP ownership changes at block boundaries."""
+    """HC stays TP-sharded while PCP ownership changes at the boundaries."""
 
     use_hc_sequence_parallel = True
-
-    def forward(self, hidden_states, prev_block_output, prev_injection, positions, **kwargs):
-        if prev_block_output is not None:
-            hidden_states = self.attn_hyper_connection.combine(hidden_states, prev_block_output, prev_injection)
-        hidden_states, block_input, injection = self.attn_hyper_connection.mix(hidden_states)
-        block_input = self.tp_group.all_gather(block_input, dim=0)[: positions.shape[-1]]
-        replicated = self.linear_attn.pcp_block_layout
-        if replicated:
-            assert block_input.shape[0] == self.metadata.num_actual_tokens
-            gathered = block_input
-        else:
-            gathered = recurrent_pcp.pcp_gather_tokens(block_input, self.group.world_size, self.linear_attn.prefix)
-        head_rank = (self.group.rank_in_group + 1) * (self.tp_group.rank_in_group + 1)
-        attention = self.group.all_reduce(gathered.cumsum(0) * head_rank)
-        if not replicated:
-            attention = recurrent_pcp.pcp_scatter_tokens(attention, self.group.world_size, self.linear_attn.prefix)
-        attention = tp_reduce_scatter(attention, self.tp_group)
-        hidden_states = self.mlp_hyper_connection.combine(hidden_states, attention, injection)
-        hidden_states, block_input, injection = self.mlp_hyper_connection.mix(hidden_states)
-        prepare = moe_module.PrepareAndFinalizeWithAllGather(
-            SimpleNamespace(pcp_size=self.group.world_size, dp_size=1, is_sequence_parallel=replicated)
-        )
-        if not replicated:
-            block_input = self.tp_group.all_gather(block_input, dim=0)[: positions.shape[-1]]
-        prepared = prepare.prepare(block_input, block_input[:, :1])
-        expert_input = prepared.hidden_states
-        expert = (expert_input[:, 0] > 0).float()[:, None] + 1
-        partial = (torch.sigmoid(expert_input * expert) + expert_input.square() / 10) * head_rank
-        block_output = prepare.finalize(partial, True)
-        if not replicated:
-            block_output = tp_reduce_scatter(block_output, self.tp_group)
-        return hidden_states, block_output, injection
+    use_sequence_parallel = True
 
 
 class SPBlockDecoder(PCPBlockLayoutMixin, SPReferenceDecoder):
@@ -394,6 +381,7 @@ def test_tp2_pcp2_blocks_restore_pipeline_boundaries(monkeypatch, live_rows, hc_
     monkeypatch.setattr(pcp_context, "get_forward_context", lambda: worker.context)
     monkeypatch.setattr(block_module, "get_pcp_group", lambda: worker.pcp)
     monkeypatch.setattr(block_module, "get_forward_context", lambda: worker.context)
+    monkeypatch.setattr(block_module, "pcp_index_mask", index_mask)
     monkeypatch.setattr(moe_module, "get_pcp_group", lambda: worker.pcp)
     monkeypatch.setattr(moe_module, "get_tp_group", lambda: worker.tp)
     monkeypatch.setattr(block_module, "sp_all_gather", lambda x: worker.tp.all_gather(x, dim=0))
@@ -435,7 +423,7 @@ def test_tp2_pcp2_blocks_restore_pipeline_boundaries(monkeypatch, live_rows, hc_
             for stage in range(4):
                 layers = [decoder(worker.pcp, meta, stage * 3 + i, tp_group=tp_group) for i in range(3)]
                 if enabled:
-                    configure_pcp_block_layout(layers, is_last_stage=stage == 3)
+                    configure_pcp_block_layout(layers)
                 for layer in layers:
                     hidden, output, injection = layer(
                         hidden,
@@ -452,9 +440,7 @@ def test_tp2_pcp2_blocks_restore_pipeline_boundaries(monkeypatch, live_rows, hc_
                     if hc_sp:
                         hidden = tp_group.all_gather(hidden, dim=0)[:local_rows]
                 else:
-                    if enabled:
-                        assert output is None and injection is None
-                    elif output is not None:
+                    if output is not None:
                         hidden = layers[-1].mlp_hyper_connection.combine(hidden, output, injection)
                     # Upstream PP sends only the materialized physical HC state.
                     assert hidden.shape == (local_rows // (tp_size if hc_sp else 1), 8)
@@ -494,6 +480,7 @@ def test_consecutive_gdn_layers_match_baseline_with_hc_and_moe(
     monkeypatch.setattr(pcp_context, "get_forward_context", lambda: worker.context)
     monkeypatch.setattr(block_module, "get_pcp_group", lambda: worker.group)
     monkeypatch.setattr(block_module, "get_forward_context", lambda: worker.context)
+    monkeypatch.setattr(block_module, "pcp_index_mask", index_mask)
     monkeypatch.setattr(moe_module, "get_pcp_group", lambda: worker.group)
     monkeypatch.setattr(type(_EXTRA_CTX), "_ctx", staticmethod(lambda: worker.context))
 
@@ -501,12 +488,7 @@ def test_consecutive_gdn_layers_match_baseline_with_hc_and_moe(
         worker.boundaries.append("gather")
         return recurrent_pcp.pcp_block_gather_tokens(*args)
 
-    def scatter_block(*args):
-        worker.boundaries.append("scatter")
-        return recurrent_pcp.pcp_block_scatter_tokens(*args)
-
     monkeypatch.setattr(torch.ops.vllm, "pcp_block_gather_tokens", gather_block)
-    monkeypatch.setattr(torch.ops.vllm, "pcp_block_scatter_tokens", scatter_block)
     logical = torch.linspace(-1, 1, size * local_rows * 8).reshape(size * local_rows, 8)
     original = logical[metadata[0].pcp_scatter_idx]
 
@@ -531,7 +513,7 @@ def test_consecutive_gdn_layers_match_baseline_with_hc_and_moe(
             )
             layers = [BlockDecoder(group, meta, i, ple=with_ple and i == 2) for i in range(num_layers)]
             if enabled:
-                configure_pcp_block_layout(layers, is_last_stage=final_mixer)
+                configure_pcp_block_layout(layers)
             hidden = original.chunk(size)[rank]
             # Exercise a delayed HC tuple coming from a preceding decoder.
             output = hidden[:, :2] / 3
@@ -541,7 +523,7 @@ def test_consecutive_gdn_layers_match_baseline_with_hc_and_moe(
                     hidden,
                     output,
                     injection,
-                    None,
+                    torch.arange(local_rows),
                     input_ids=meta.pcp_local_idx,
                     query_start_loc=None,
                     ngram_context=None,
@@ -552,10 +534,9 @@ def test_consecutive_gdn_layers_match_baseline_with_hc_and_moe(
             elif output is not None:
                 hidden = ReferenceHC().combine(hidden, output, injection)
             if num_layers == 3 and not with_ple and not final_mixer:
-                assert worker.boundaries == (["gather", "scatter"] if enabled else [])
-                # Baseline gathers GDN inputs, MoE inputs, and router logits. The entire
-                # replicated three-layer block has only its entry gather.
-                assert world.gathers[rank] == (1 if enabled else 9)
+                assert worker.boundaries == (["gather"] if enabled else [])
+                # The tail MoE gathers its physical input and router logits.
+                assert world.gathers[rank] == (3 if enabled else 9)
             assert not pcp_context.is_pcp_block_replicated()
             assert _EXTRA_CTX.moe_comm_type == MoECommType.MC2
             return hidden
