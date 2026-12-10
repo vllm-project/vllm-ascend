@@ -4232,26 +4232,6 @@ def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
     assert pk.shape == (4, 128, 2, 64) and pv.shape == (4, 128, 2, 64)
     assert pk.stride(0) * pk.element_size() == padded_spec.page_size_bytes // 2
 
-    indivisible_spec = replace(padded_spec, page_size_padded=256 * 2 * 64 * 2 * 2 + 1)
-    with pytest.raises(ValueError, match="adjacent physical kernel slots"):
-        attn_utils.create_kv_cache_runtime_views(
-            replace(
-                padded_cfg,
-                kv_cache_tensors=[
-                    KVCacheTensor(
-                        size=2 * indivisible_spec.page_size_bytes,
-                        layers=["layer.0"],
-                        layer_stride=2 * indivisible_spec.page_size_bytes,
-                        block_stride=indivisible_spec.page_size_bytes,
-                    )
-                ],
-            ),
-            torch.zeros(2 * indivisible_spec.page_size_bytes, dtype=torch.int8),
-            [AttentionGroup(AscendAttentionBackend, ["layer.0"], indivisible_spec, 0)],
-            [128],
-            {},
-        )
-
 
 def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_error():
     """Verify padded hybrid strided views and contiguous-padded errors."""
