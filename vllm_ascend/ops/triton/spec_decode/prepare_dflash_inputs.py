@@ -224,7 +224,7 @@ def _prepare_dflash_inputs_kernel(
     tl.store(out_query_positions_ptr + query_idx, tl.minimum(query_pos, max_model_len - 1), mask=query_mask)
     tl.store(out_query_slot_mapping_ptr + query_idx, q_slot, mask=query_mask)
     if out_is_padding_ptr is not None:
-        tl.store(out_is_padding_ptr + query_idx, ~query_mask, mask=query_mask)
+        tl.store(out_is_padding_ptr + query_idx, tl.full((QUERY_BLOCK_SIZE,), False, tl.int1), mask=query_mask)
 
     # Sample
     sample_begin, sample_count = _partition_work(num_speculative_steps, worker_idx, workers_per_req)
@@ -301,7 +301,7 @@ def _prepare_dflash_inputs_kernel(
         qp_mask = qp_off < qp_end
         tl.store(out_query_slot_mapping_ptr + qp_off, PAD_SLOT_ID, mask=qp_mask)
         if out_is_padding_ptr is not None:
-            tl.store(out_is_padding_ptr + qp_off, qp_mask, mask=qp_mask)
+            tl.store(out_is_padding_ptr + qp_off, tl.full((QUERY_PADDING_BLOCK_SIZE,), True, tl.int1), mask=qp_mask)
 
 
 def prepare_dflash_inputs_triton(
