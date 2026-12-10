@@ -21,16 +21,7 @@ Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically 
 /e2e tests/e2e/pull_request/one_card/_310p/test_310p_ops.py
 ```
 
-**Routing rules** (matched in order):
-
-| Test path contains | Runner |
-|---|---|
-| `four_card/_310p` | 310P 4-card |
-| `two_card/_310p` | 310P 2-card |
-| `one_card/_310p` | 310P single card |
-| `four_card` | A3 4-card |
-| `two_card` | A3 2-card |
-| Others (e.g. `one_card`) | A2 single card |
+**Routing:** each path is routed by the rules in [Which runner a test runs on](../developer_guide/contribution/ci.md#which-runner-a-test-runs-on). In short, a `_310p` directory runs on 310P, `two_card` and `four_card` run on A3, and `one_card` runs on A2.
 
 > Only test paths under `tests/e2e/pull_request/` are supported. Tests in `tests/e2e/nightly/`, `tests/e2e/models/`, or `tests/e2e/doctests/` are not accepted by `/e2e`. Use `/nightly` for nightly tests.
 
@@ -81,7 +72,7 @@ completion threshold:
 The 60-second default applies when neither start option is specified. Profiling
 can reduce throughput and increase latency enough to fail performance baselines.
 Download the `profile-artifact-<key>` GitHub Artifact for manifests and archive
-links. See [Profiling from PR Comments](../developer_guide/contribution/nightly_ci_test.md#profiling-from-pr-comments)
+links. See [Profile from a PR comment](../developer_guide/contribution/ci_profiling.md)
 for capture-window selection, downloads, and troubleshooting.
 
 Use `--log-path <path>` to collect a file or directory from `node0` after
@@ -112,7 +103,7 @@ continues to use the requested node mapping.
 
 **Common test case names (A2):**
 
-`test_custom_op`, `test_custom_op_multi_card`, `qwen3-vl-32b-instruct-w8a8`, `qwen3-32b-int8`, `MiniMax-M2.5-w8a8-QuaRot-A2`, `Qwen3.5-27B-w8a8-A2`, `Qwen3.5-397B-A17B-w4a8-mtp`, `accuracy-group`
+`test_custom_op`, `test_custom_op_multi_card`, `qwen3-vl-32b-instruct-w8a8`, `qwen3-32b-int8`, `MiniMax-M2.5-w8a8-QuaRot-A2`, `Qwen3.5-27B-w8a8-A2`, `Qwen3.5-397B-A17B-w4a8-mtp`, `accuracy-group-1`
 
 **Common test case names (A3):**
 
@@ -134,10 +125,10 @@ continues to use the requested node mapping.
 /nightly test_custom_op,multi-node-deepseek-v3.2-W8A8-EP
 
 # Run multiple test cases (space-separated, also works)
-/nightly test_custom_op accuracy-group
+/nightly test_custom_op accuracy-group-1
 
 # Run accuracy group tests (branch defaults to main)
-/nightly accuracy-group
+/nightly accuracy-group-1
 
 # Enable AOP bisect for all tests
 /nightly all --aop_enabled
@@ -172,7 +163,7 @@ continues to use the requested node mapping.
 
 This triggers `workflow_dispatch` on the `schedule_nightly_test_*.yaml` workflows that carry the selected test cases.
 
-> **Note**: These `schedule_*` workflows do not declare a GitHub Actions `schedule:` (cron) trigger; they are dispatched externally via `workflow_dispatch`. See [CI workflow triggers and the schedule_ prefix](../developer_guide/contribution/testing.md#ci-workflow-triggers-and-the-schedule_-prefix).
+> **Note**: These `schedule_*` workflows do not declare a GitHub Actions `schedule:` (cron) trigger; they are dispatched externally via `workflow_dispatch`. See [The schedule_ prefix](../developer_guide/contribution/ci.md#the-schedule_-prefix).
 
 ### /presmoke
 
@@ -426,7 +417,7 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 ### /ignore-owner
 
-Waive files from the [CODEOWNERS approval gate](../developer_guide/contribution/testing.md#codeowners-approval-gate) (the `ci-gate` job). This is a maintainer escape hatch for changes an owner approval would not add value for — for example small docs fixes a maintainer can judge directly — so use it sparingly: a waived file gets no owner review at all.
+Waive files from the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) (the `ci-gate` job). This is a maintainer escape hatch for changes an owner approval would not add value for — for example small docs fixes a maintainer can judge directly — so use it sparingly: a waived file gets no owner review at all.
 
 **Usage:**
 
@@ -460,7 +451,7 @@ Use a new top-level PR comment with the command on its first line — inline rev
 - The handler re-runs only the gate — normally the single `ci-gate` job, never the NPU UT/E2E matrix — so a finished gate re-judges in both directions: a waiver turns a red gate green, and `/ignore-owner-clear` or a narrower command turns a stale green gate red again. Failures caused by code or tests stay red.
 - Every waived file is reported as a warning in the gate comment and the job log, so waivers stay visible. The CODEOWNERS health check (entries pointing at deleted paths) is never waivable.
 
-The authoritative decision is made by the `ci-gate` job itself (`.github/workflows/scripts/codeowner_gate.py`), which re-reads the PR comments on every run; the command handler only confirms and triggers the re-run. See the [CODEOWNERS approval gate](../developer_guide/contribution/testing.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
+The authoritative decision is made by the `ci-gate` job itself (`.github/workflows/scripts/codeowner_gate.py`), which re-reads the PR comments on every run; the command handler only confirms and triggers the re-run. See the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
 
 ### `/ai-review` family
 
