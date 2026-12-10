@@ -138,6 +138,7 @@ def _resample_kernel(
                     )
                 if HAS_DRAFT_LOGITS:
                     draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+                    safe_draft_temp = tl.where(draft_temperature != 0.0, draft_temperature, 1.0)
                     draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx).to(tl.float32)
                     draft_row_ptr = (
                         draft_logits_ptr
@@ -164,7 +165,7 @@ def _resample_kernel(
                             mask=vocab_mask & (vocab_offsets < draft_vocab_size),
                             other=float("-inf"),
                         ).to(tl.float32)
-                        draft_block_logits = draft_block_logits / draft_temperature
+                        draft_block_logits = draft_block_logits / safe_draft_temp
                         draft_prob = tl.exp(draft_block_logits - draft_lse)
                         # NPU: upstream #46665 computes this residual in log space
                         # with tldevice.log1p(-ratio); that extern is unavailable
