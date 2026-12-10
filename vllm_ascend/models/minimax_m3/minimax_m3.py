@@ -624,7 +624,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 if index_int8 and isinstance(index_pair, (tuple, list))
                 else None
             ),
-            k_scale=self.kv_cache[2] if kv_int8 else None,
+            # the packed scale lane view from get_packed_cache_layout keeps a
+            # trailing singleton dim; the kernel asserts a strict 3D scale
+            k_scale=self.kv_cache[2].squeeze(-1) if kv_int8 else None,
             v_scale=self.int8_v_scale if kv_int8 else None,
         )
         with attention_transfer_window():
