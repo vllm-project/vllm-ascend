@@ -19,15 +19,16 @@ UNKNOWN_MODEL = "sit-motor-nonexistent-model"
 @dataclass(frozen=True)
 class ApiCase:
     name: str
-    payload: dict
-    check: Callable[[bytes, str], None]
+    payload: dict | str
+    check: Callable[[bytes, str], None] | None = None
     expected_statuses: tuple[int, ...] = (200,)
+    follow_up: Callable[[bytes, str], "ApiCase"] | None = None
 
 
 async def capture_request(
     client: httpx.AsyncClient,
     path: str,
-    payload: dict,
+    payload: dict | str,
     artifact_dir: Path,
     *,
     headers: dict[str, str] | None = None,
@@ -35,14 +36,15 @@ async def capture_request(
 ) -> tuple[bytes, str]:
     """Save the request and the response bytes received even on a timeout."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    request_headers = {"X-Request-Id": str(uuid4()), **(headers or {})}
+    request_headers = {"X-Request-Id": str(uuid4()), "Content-Type": "application/json", **(headers or {})}
     request_record = {"path": path, "headers": request_headers, "body": payload}
     (artifact_dir / "request.json").write_text(json.dumps(request_record, indent=2), encoding="utf-8")
     metadata = {}
     with (artifact_dir / "response.raw").open("wb") as output:
 
         async def receive() -> None:
-            async with client.stream("POST", path, json=payload, headers=request_headers) as response:
+            body = {"content": payload.encode("utf-8")} if isinstance(payload, str) else {"json": payload}
+            async with client.stream("POST", path, headers=request_headers, **body) as response:
                 metadata.update(status=response.status_code, headers=dict(response.headers))
                 async for chunk in response.aiter_bytes():
                     output.write(chunk)
