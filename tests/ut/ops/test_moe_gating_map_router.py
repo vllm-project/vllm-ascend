@@ -207,7 +207,7 @@ def test_parent_fallback_does_not_mark_ids_as_mapped():
     router, logits, _ = make_router()
     with (
         patch.object(router, "is_fused_supported", return_value=False),
-        patch.object(module.AscendGroupedTopKRouter, "_compute_routing", return_value=(None, None)) as fallback,
+        patch.object(module.AscendGroupedTopKRouter, "_compute_native_routing", return_value=(None, None)) as fallback,
         patch.object(torch.ops._C_ascend, "moe_gating_top_k_hash", create=True) as op,
     ):
         router._compute_routing(logits, logits, None)

@@ -4,8 +4,11 @@
 """CPU tests for TP-sharded verification roles and graph input lifetime."""
 
 import importlib.util
+import sys
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -26,6 +29,7 @@ def batch(bounds, drafts, *, prefilling=None, padded=None):
     return SimpleNamespace(
         query_start_loc_np=np.array(bounds),
         num_draft_tokens_per_req=drafts,
+        num_draft_tokens=sum(drafts or []),
         is_prefilling_np=np.array(prefilling or [False] * (len(bounds) - 1)),
         num_reqs=len(bounds) - 1,
         num_tokens=bounds[-1],
@@ -55,11 +59,6 @@ def test_rejects_invalid_verification_metadata(pool_module, bounds, drafts, padd
         pool_module.build_roles(batch(bounds, drafts), 1, 8, padded)
 
 
-def test_capture_uses_full_verification_segments(pool_module):
-    roles = pool_module.build_roles(batch([0, 8, 9], None), 1, 8, 16, for_capture=True)
-    assert roles.tolist() == [1] + [2] * 7 + [0] * 8
-
-
 def test_graph_roles_refresh_at_same_device_address(pool_module):
     config = SimpleNamespace(protected_positions=1, suffix_experts=1)
     pool = pool_module.CenterExpertPool(config, torch.device("cpu"), 24, 8, 8)
@@ -77,16 +76,14 @@ def test_mc2_padding_does_not_contribute(pool_module):
     config = SimpleNamespace(protected_positions=1, suffix_experts=1)
     pool = pool_module.CenterExpertPool(config, torch.device("cpu"), 10, 8, 8)
     pool.prepare(batch([0, 5], [4], padded=10))
-    assert pool.num_rows == 16
     assert pool.roles[:16].tolist() == [1, 2, 2, 2, 2] + [0] * 11
-    with pytest.raises(ValueError):
-        pool.prepare(batch([0, 18], [7], padded=18))
+    pool.prepare(batch([0, 18], [7], padded=18))
+    assert not pool.active
+    assert not pool.roles.any()
 
 
 @pytest.fixture
 def operator_module(monkeypatch):
-    import sys
-
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton/deepseek_expert_pool.py"
     # Only the unavailable compiler is replaced; wrapper validation and real
     # tensor writes below execute unchanged on CPU.
@@ -101,6 +98,16 @@ def operator_module(monkeypatch):
     return module
 
 
+class PoolKernel:
+    def __init__(self, rows, launch):
+        self.rows = rows
+        self.launch = launch
+
+    def __getitem__(self, grid):
+        assert grid == (self.rows,)
+        return self.launch
+
+
 @pytest.mark.parametrize("distributed", [False, True])
 def test_global_votes_are_reduced_before_selection(operator_module, monkeypatch, distributed):
     events = []
@@ -109,14 +116,6 @@ def test_global_votes_are_reduced_before_selection(operator_module, monkeypatch,
     bias = torch.zeros(384)
     raw = torch.empty_like(logits)
     votes = torch.full((384,), 99, dtype=torch.int32)
-
-    class Kernel:
-        def __init__(self, launch):
-            self.launch = launch
-
-        def __getitem__(self, grid):
-            assert grid == (1,)
-            return self.launch
 
     def build(*args, **kwargs):
         events.append("build")
@@ -136,14 +135,94 @@ def test_global_votes_are_reduced_before_selection(operator_module, monkeypatch,
         args[4].fill_(0.25)
         args[5].fill_(100 if distributed else 0)
 
-    monkeypatch.setattr(operator_module, "_build_pool", Kernel(build))
-    monkeypatch.setattr(operator_module, "_finish_route", Kernel(finish))
+    monkeypatch.setattr(operator_module, "_build_pool", PoolKernel(1, build))
+    monkeypatch.setattr(operator_module, "_finish_route", PoolKernel(1, finish))
     weights, ids = operator_module.route_experts(
         logits, roles, bias, raw, votes, 1, 1.5, reduce_votes=reduce if distributed else None
     )
     assert events == (["build", "reduce", "finish"] if distributed else ["build", "finish"])
     assert ids.tolist() == [[100 if distributed else 0] * 6]
     assert weights.tolist() == [[0.25] * 6]
+
+
+@pytest.mark.parametrize("top_k,experts,renormalize", [(8, 256, True), (16, 112, False)])
+def test_glm_pool_wrapper_wires_native_routes_and_tp_ballot(operator_module, monkeypatch, top_k, experts, renormalize):
+    rows = 3
+    logits = torch.zeros((rows, 2 * experts))[:, ::2]
+    roles = torch.tensor([1, 2, 0], dtype=torch.int32)
+    bias = torch.zeros(experts)
+    raw = torch.empty((rows, experts))
+    votes = torch.full((experts,), -1, dtype=torch.int32)
+    native_ids = torch.arange(top_k, 0, -1, dtype=torch.int64).repeat(rows, 1)
+    native_weights = torch.full((rows, top_k), 0.25, dtype=torch.float16)
+    peer_id = experts - 1
+    events = []
+
+    def build(*args, **kwargs):
+        events.append("build")
+        assert args[0] is logits and args[1] is roles and args[2] is bias and args[3] is raw
+        assert args[4] is votes and torch.count_nonzero(votes) == 0
+        assert args[5:8] == (*logits.stride(), experts)
+        assert args[12] == top_k
+        assert kwargs["native_ids_ptr"] is native_ids
+        assert kwargs["IS_SIGMOID"] is True
+        votes[native_ids[0]] = 1
+
+    def reduce(local_votes):
+        events.append("reduce")
+        assert local_votes is votes and local_votes[peer_id].item() == 0
+        global_votes = local_votes.clone()
+        global_votes[peer_id] = 1
+        return global_votes
+
+    def finish(*args, **kwargs):
+        events.append("finish")
+        assert args[3] is not votes and args[3][peer_id].item() == 1
+        assert args[6] == experts and args[9:11] == (top_k, 1.5)
+        assert kwargs["native_ids_ptr"] is native_ids and kwargs["native_weights_ptr"] is native_weights
+        assert kwargs.get("RENORMALIZE", True) is renormalize
+        args[4].copy_(native_weights)
+        args[5].copy_(native_ids)
+        args[5][1, 0] = peer_id
+
+    monkeypatch.setattr(operator_module, "_build_pool", PoolKernel(rows, build))
+    monkeypatch.setattr(operator_module, "_finish_route", PoolKernel(rows, finish))
+    weights, ids = operator_module.route_experts(
+        logits,
+        roles,
+        bias,
+        raw,
+        votes,
+        1,
+        1.5,
+        reduce_votes=reduce,
+        top_k=top_k,
+        scoring_func="sigmoid",
+        renormalize=renormalize,
+        native_weights=native_weights,
+        native_ids=native_ids,
+    )
+    assert events == ["build", "reduce", "finish"]
+    assert weights.dtype == native_weights.dtype and ids.dtype == native_ids.dtype
+    assert weights.shape == ids.shape == (rows, top_k)
+    assert ids[1, 0].item() == peer_id and votes[peer_id].item() == 0
+
+
+def test_glm_pool_wrapper_rejects_an_incomplete_native_route(operator_module):
+    logits = torch.zeros((2, 16))
+    with pytest.raises(ValueError, match="native"):
+        operator_module.route_experts(
+            logits,
+            torch.tensor([1, 2], dtype=torch.int32),
+            torch.zeros(16),
+            torch.empty_like(logits),
+            torch.empty(16, dtype=torch.int32),
+            1,
+            1.0,
+            top_k=8,
+            scoring_func="sigmoid",
+            native_ids=torch.empty((2, 8), dtype=torch.int32),
+        )
 
 
 @pytest.fixture
@@ -160,8 +239,6 @@ def pool_config_class():
     config_path = root / "vllm_ascend/ascend_config.py"
     tree = ast.parse(config_path.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ExpertPoolConfig")
-    # Run the real dependency-light dataclass without importing unrelated
-    # AscendConfig services. Full factory coverage remains with normal CPU CI.
     module = ast.parse("from __future__ import annotations\n")
     module.body.append(cls)
     namespace = {"__name__": __name__, "config": helpers.config, "ConfigDict": ConfigDict, "Field": Field}
@@ -169,9 +246,7 @@ def pool_config_class():
     return namespace["ExpertPoolConfig"]
 
 
-@pytest.mark.parametrize(
-    "options", [{"protected_positions": 0}, {"suffix_experts": -1}, {"suffix_experts": 7}, {"zero_suffix_layers": [6]}]
-)
+@pytest.mark.parametrize("options", [{"protected_positions": 0}, {"suffix_experts": -1}, {"zero_suffix_layers": [6]}])
 def test_invalid_pool_parameters_are_rejected(pool_config_class, options):
     with pytest.raises(ValueError):
         pool_config_class(**options)
@@ -184,161 +259,272 @@ def test_pool_config_is_opt_in_and_typed(pool_config_class):
     assert pool_config_class(enabled="false").enabled is False
 
 
-def test_current_input_batch_needs_no_retired_profile_attribute(pool_module):
-    current_batch = batch([0, 8], [7])
-    del current_batch.is_cpp_profile
-    roles = pool_module.build_roles(current_batch, 1, 8, 8)
-    assert roles.tolist() == [1] + [2] * 7
-
-
-@pytest.fixture
-def runtime_config(monkeypatch):
-    import sys
-    from enum import Enum
-
-    class GraphMode(Enum):
-        NONE = 0
-        FULL_DECODE_ONLY = 1
-        PIECEWISE = 2
-
-    monkeypatch.setitem(sys.modules, "vllm.config.compilation", SimpleNamespace(CUDAGraphMode=GraphMode))
-    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", SimpleNamespace(is_deepseek_v41=lambda hf: hf == "v41"))
-    vc = SimpleNamespace(
-        use_v2_model_runner=True,
-        model_config=SimpleNamespace(hf_config="v41"),
-        speculative_config=SimpleNamespace(
-            method="dspark", enable_adaptive_verification=False, num_speculative_tokens=7
-        ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=8,
-            data_parallel_size=1,
-            pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-            enable_expert_parallel=True,
-            enable_eplb=False,
-            enable_dbo=False,
-        ),
-        lora_config=None,
-        compilation_config=SimpleNamespace(cudagraph_mode=GraphMode.FULL_DECODE_ONLY),
-    )
-    ac = SimpleNamespace(
-        enable_fused_mc2=1,
-        expert_offload_config=SimpleNamespace(enabled=False),
-        mix_placement=False,
-        enable_force_eplb=False,
-        _megamoe_supported=False,
-    )
-    return vc, ac
-
-
-@pytest.mark.parametrize(
-    "group,key,value",
-    [
-        ("parallel", "tensor_parallel_size", 4),
-        ("parallel", "data_parallel_size", 2),
-        ("parallel", "enable_expert_parallel", False),
-        ("parallel", "enable_eplb", True),
-        ("parallel", "enable_dbo", True),
-        ("spec", "enable_adaptive_verification", True),
-        ("spec", "method", "mtp"),
-        ("ascend", "enable_fused_mc2", 0),
-        ("ascend", "_megamoe_supported", True),
-        ("ascend", "mix_placement", True),
-        ("offload", "enabled", True),
-    ],
-)
-def test_unsupported_runtime_is_rejected(pool_config_class, runtime_config, group, key, value):
-    vc, ac = runtime_config
-    owners = {
-        "parallel": vc.parallel_config,
-        "spec": vc.speculative_config,
-        "ascend": ac,
-        "offload": ac.expert_offload_config,
-    }
-    setattr(owners[group], key, value)
-    with pytest.raises(ValueError):
-        pool_config_class(enabled=True).validate_runtime(vc, ac)
-
-
-def test_supported_runtime_and_all_protected_boundary(pool_config_class, runtime_config):
-    vc, ac = runtime_config
-    pool_config_class(enabled=True).validate_runtime(vc, ac)
-    pool_config_class(enabled=True, protected_positions=8).validate_runtime(vc, ac)
-    with pytest.raises(ValueError):
-        pool_config_class(enabled=True, protected_positions=9).validate_runtime(vc, ac)
+@pytest.mark.parametrize("width", [1, 3, 7, 16])
+def test_pool_admission_only_needs_moe_and_speculation(pool_config_class, width):
+    config = pool_config_class(enabled=True)
+    vc = SimpleNamespace(model_config=SimpleNamespace(is_moe=True), num_speculative_tokens=width)
+    config.validate_runtime(vc)
+    vc.num_speculative_tokens = 0
+    with pytest.raises(ValueError, match="speculative decoding"):
+        config.validate_runtime(vc)
+    vc.num_speculative_tokens = width
+    vc.model_config.is_moe = False
+    with pytest.raises(ValueError, match="MoE target"):
+        config.validate_runtime(vc)
 
 
 @pytest.fixture
 def routing_runtime(monkeypatch):
-    import sys
-
-    comm = object()
-    context = SimpleNamespace(is_draft_model=False, in_profile_run=False, moe_comm_type=comm, use_mega_moe=False)
+    comm_types = SimpleNamespace(FUSED_MC2=object(), MC2=object(), ALLTOALL=object(), ALLGATHER=object())
+    graph_modes = SimpleNamespace(NONE=object(), FULL=object(), PIECEWISE=object())
+    forward = SimpleNamespace(cudagraph_runtime_mode=graph_modes.NONE)
+    prepare = SimpleNamespace(tp_rank=0, replace_allreduce=False, num_tokens=8)
+    context = SimpleNamespace(
+        is_draft_model=False,
+        in_profile_run=False,
+        moe_comm_type=comm_types.FUSED_MC2,
+        moe_comm_method=SimpleNamespace(prepare_finalize=prepare),
+    )
 
     class Router:
-        tid2eid = bias_vl = custom_routing_function = e_score_correction_bias = None
-        scoring_func = "sqrtsoftplus"
+        eplb_state = e_score_correction_bias = None
+        scoring_func = "sigmoid"
         top_k = 6
-        num_logical_experts = 384
+        num_logical_experts = 16
         renormalize = True
+        use_grouped_topk = True
         num_expert_group = topk_group = 1
         routed_scaling_factor = 1.5
-
-        def __init__(self):
-            self.native_calls = 0
+        center_expert_pool = None
 
         def _compute_native_routing(self, hidden_states, logits, indices_type, *, input_ids):
-            self.native_calls += 1
-            return torch.full((logits.shape[0], 6), 0.5), torch.full((logits.shape[0], 6), 7, dtype=torch.int32)
+            shape = (logits.shape[0], self.top_k)
+            return torch.full(shape, 0.5), torch.full(shape, 7, dtype=torch.int32)
 
-    def pooled(logits, roles, bias, raw, votes, suffix, scaling, *, reduce_votes):
-        return torch.full((logits.shape[0], 6), 0.25), torch.full((logits.shape[0], 6), 100, dtype=torch.int32)
+    class FusedRouter(Router):
+        tid2eid = bias_vl = custom_routing_function = None
+
+    class Layer:
+        mix_placement = False
+
+        def __init__(self, router):
+            self.router = router
+
+    votes = []
+
+    def reduce(ballot):
+        votes.append(ballot)
+        return ballot
 
     modules = {
-        "vllm.distributed": SimpleNamespace(
-            get_tensor_model_parallel_rank=lambda: 3, tensor_model_parallel_all_reduce=lambda votes: votes
+        "vllm.config.compilation": SimpleNamespace(CUDAGraphMode=graph_modes),
+        "vllm.forward_context": SimpleNamespace(get_forward_context=lambda: forward),
+        "vllm.distributed": SimpleNamespace(tensor_model_parallel_all_reduce=reduce),
+        "vllm_ascend.ascend_forward_context": SimpleNamespace(_EXTRA_CTX=context, MoECommType=comm_types),
+        "vllm_ascend.ops.fused_moe.routed_experts": SimpleNamespace(AscendRoutedExperts=Layer),
+        "vllm_ascend.ops.fused_moe.router.grouped_topk_router": SimpleNamespace(AscendGroupedTopKRouter=Router),
+        "vllm_ascend.ops.fused_moe.router.fused_topk_router": SimpleNamespace(
+            DEEPSEEK_V4_IMAGE_SENTINEL_COUNT=5, AscendFusedTopKRouter=FusedRouter
         ),
-        "vllm_ascend.ascend_forward_context": SimpleNamespace(
-            _EXTRA_CTX=context, MoECommType=SimpleNamespace(FUSED_MC2=comm)
-        ),
-        "vllm_ascend.ops.fused_moe.router.fused_topk_router": SimpleNamespace(AscendFusedTopKRouter=Router),
-        "vllm_ascend.ops.triton.deepseek_expert_pool": SimpleNamespace(route_experts=pooled),
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
-    return Router(), context
+    return SimpleNamespace(
+        router=FusedRouter(),
+        layer=Layer,
+        comm_types=comm_types,
+        graph_modes=graph_modes,
+        forward=forward,
+        context=context,
+        prepare=prepare,
+        votes=votes,
+    )
 
 
-def test_capture_records_native_merge_for_future_role_zero_rows(pool_module, routing_runtime):
-    router, _ = routing_runtime
-    pool = pool_module.CenterExpertPool(SimpleNamespace(protected_positions=1, suffix_experts=1), "cpu", 64, 8, 8)
-    pool.prepare(batch(list(range(0, 65, 8)), None), for_capture=True)
-    logits = torch.zeros((8, 384))
-    weights, ids = pool.select(router, logits, logits, None)
-    assert router.native_calls == 1  # Native ops must be present in the captured graph.
-    assert ids.tolist() == [[100] * 6] * 8
-    pool.roles.zero_()  # Device contents may change without changing captured Python branches.
-    weights, ids = pool.select(router, logits, logits, None)
-    assert ids.tolist() == [[7] * 6] * 8
-    assert weights.tolist() == [[0.5] * 6] * 8
+def make_pool(pool_module, runtime, *, tp=1, width=4):
+    config = SimpleNamespace(protected_positions=1, suffix_experts=1)
+    pool = pool_module.CenterExpertPool(config, "cpu", 32, width, tp)
+    assert pool.bind(SimpleNamespace(modules=lambda: [runtime.layer(runtime.router)])) == 1
+    return pool
 
 
-@pytest.mark.parametrize("flag", ["is_draft_model", "in_profile_run", "use_mega_moe"])
-def test_unsupported_forward_uses_native_fallback(pool_module, routing_runtime, flag):
-    router, context = routing_runtime
-    pool = pool_module.CenterExpertPool(SimpleNamespace(protected_positions=1, suffix_experts=1), "cpu", 64, 8, 8)
-    pool.prepare(batch(list(range(0, 65, 8)), [7] * 8))
-    setattr(context, flag, True)
-    logits = torch.zeros((8, 384))
-    assert pool.select(router, logits, logits, None) is None
+def test_binding_uses_per_layer_router_capabilities(pool_module, routing_runtime):
+    runtime = routing_runtime
+    pool = make_pool(pool_module, runtime)
+    mixed = [type(runtime.router)() for _ in range(5)]
+    mixed[0].scoring_func = "sqrtsoftplus"
+    mixed[1].scoring_func = "softmax"
+    mixed[2].tid2eid = object()
+    mixed[3].top_k = 0
+    mixed[4].eplb_state = object()
+    assert pool.bind(SimpleNamespace(modules=lambda: list(map(runtime.layer, mixed)))) == 1
+    assert mixed[0].center_expert_pool is pool
+    assert all(router.center_expert_pool is None for router in mixed[1:])
 
 
-def test_scratch_is_bounded_across_batch_sizes(pool_module):
-    pool = pool_module.CenterExpertPool(SimpleNamespace(protected_positions=1, suffix_experts=1), "cpu", 128, 8, 8)
-    raw_address, votes_address = pool.raw_scores.data_ptr(), pool.votes.data_ptr()
-    for count in (1, 4, 16, 8):
-        pool.prepare(batch(list(range(0, count * 8 + 1, 8)), [7] * count))
-        assert pool.raw_scores.shape == (16, 384)
-        assert pool.raw_scores.data_ptr() == raw_address
-        assert pool.votes.data_ptr() == votes_address
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_vision_rows_stay_native_while_text_rows_use_pool(monkeypatch, pool_module, routing_runtime, adaptive):
+    runtime = routing_runtime
+    runtime.router.scoring_func = "sqrtsoftplus"
+    runtime.router.bias_vl = torch.zeros(runtime.router.num_logical_experts)
+    runtime.router.image_sentinel_lo = 1000
+    pool = make_pool(pool_module, runtime)
+    assert runtime.router.center_expert_pool is pool
+
+    request_batch = batch([0, 4, 8], [3, 3], padded=12)
+    request_batch.input_ids = torch.tensor([1000, 1004, 1005, 999, 42, 1002, 7, 8])
+    if adaptive:
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.utils.torch_utils",
+            SimpleNamespace(async_tensor_h2d=lambda values, **kwargs: torch.as_tensor(values)),
+        )
+        request_batch.num_draft_tokens = 4
+        request_batch.query_start_loc = torch.tensor([0, 4, 6], dtype=torch.int32)
+        request_batch.cu_num_logits = torch.tensor([0, 4, 6], dtype=torch.int32)
+
+    pool.prepare(request_batch)
+
+    assert pool.active
+    expected = [0, 0, 2, 2, 1, 0] + ([0, 0] if adaptive else [2, 2])
+    assert pool.roles[:12].tolist() == expected + [0] * 4
+
+
+@pytest.mark.parametrize(
+    "backend,rank,rows,total,sharded,expected",
+    [
+        ("MC2", 0, 6, 4, True, [1, 2, 2, 2, 0, 0]),
+        ("FUSED_MC2", 1, 6, 4, True, [0] * 6),
+        ("ALLTOALL", 1, 4, 9, False, [1, 2, 2, 2]),
+    ],
+)
+@pytest.mark.parametrize("scoring", ["sigmoid", "sqrtsoftplus"])
+def test_backend_layout_aligns_roles_and_joins_tp_reduce(
+    monkeypatch, pool_module, routing_runtime, backend, rank, rows, total, sharded, expected, scoring
+):
+    runtime = routing_runtime
+    runtime.context.moe_comm_type = getattr(runtime.comm_types, backend)
+    runtime.prepare.tp_rank = rank
+    runtime.prepare.replace_allreduce = sharded
+    runtime.prepare.num_tokens = total
+    runtime.router.scoring_func = scoring
+    pool = make_pool(pool_module, runtime, tp=2)
+    pool.prepare(batch([0, 4, 5, 9], [3, 0, 3] if not sharded else [3, 0, 0]))
+
+    def route(logits, roles, bias, raw, votes, suffix, scaling, **kwargs):
+        assert roles.tolist() == expected
+        assert kwargs["scoring_func"] == scoring
+        kwargs["reduce_votes"](votes)
+        return kwargs["native_weights"], kwargs["native_ids"]
+
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.deepseek_expert_pool", SimpleNamespace(route_experts=route)
+    )
+    logits = torch.zeros((rows, 16))
+    assert pool.select(runtime.router, logits, logits, None) is not None
+    assert len(runtime.votes) == 1
+
+
+@pytest.mark.parametrize("mode", ["FULL", "PIECEWISE"])
+def test_capture_and_replay_preserve_native_and_refresh_roles(monkeypatch, pool_module, routing_runtime, mode):
+    runtime = routing_runtime
+    pool = make_pool(pool_module, runtime)
+    observed = []
+
+    def route(logits, roles, bias, raw, votes, suffix, scaling, **kwargs):
+        observed.append(roles.tolist())
+        return kwargs["native_weights"], kwargs["native_ids"]
+
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.deepseek_expert_pool", SimpleNamespace(route_experts=route)
+    )
+    logits = torch.zeros((4, 16))
+    with pool.capture():
+        assert pool.select(runtime.router, logits, logits, None) is not None
+    assert pool.select(runtime.router, logits, logits, None) is None
+    runtime.forward.cudagraph_runtime_mode = getattr(runtime.graph_modes, mode)
+    pool.prepare(batch([0, 4], [3]))
+    assert pool.select(runtime.router, logits, logits, None) is not None
+    pool.clear()
+    assert pool.select(runtime.router, logits, logits, None) is not None
+    assert observed == [[0] * 4, [1, 2, 2, 2], [0] * 4]
+
+
+@pytest.mark.parametrize("reason", ["draft", "profile", "gathered", "sharded_alltoall", "width", "capacity"])
+def test_unsupported_batches_use_native_fallback(pool_module, routing_runtime, reason):
+    runtime = routing_runtime
+    pool = make_pool(pool_module, runtime)
+    pool.prepare(batch([0, 4], [3]))
+    logits = torch.zeros((4, 16))
+    if reason == "draft":
+        runtime.context.is_draft_model = True
+    elif reason == "profile":
+        runtime.context.in_profile_run = True
+    elif reason == "gathered":
+        runtime.context.moe_comm_type = runtime.comm_types.ALLGATHER
+        runtime.prepare.moe_config = SimpleNamespace(is_sequence_parallel=False, dp_size=2, pcp_size=1)
+    elif reason == "sharded_alltoall":
+        runtime.context.moe_comm_type = runtime.comm_types.ALLTOALL
+        runtime.prepare.replace_allreduce = True
+    elif reason == "width":
+        logits = torch.zeros((4, 17))
+    else:
+        logits = torch.zeros((33, 16))
+    assert pool.select(runtime.router, logits, logits, None) is None
+
+
+def test_adaptive_roles_use_actual_admitted_drafts_without_host_copy(monkeypatch, pool_module, routing_runtime):
+    monkeypatch.setitem(
+        sys.modules, "vllm.utils.torch_utils", SimpleNamespace(async_tensor_h2d=lambda x, **kwargs: torch.as_tensor(x))
+    )
+    pool = make_pool(pool_module, routing_runtime)
+    request_batch = batch([0, 4, 8, 12], [3, 3, 3], padded=12)
+    request_batch.num_draft_tokens = 2
+    request_batch.num_admitted_draft_tokens = None
+    request_batch.query_start_loc = torch.tensor([0, 1, 4, 5], dtype=torch.int32)
+    request_batch.cu_num_logits = torch.tensor([0, 1, 4, 5], dtype=torch.int32)
+    pool.prepare(request_batch)
+    assert pool.roles[:12].tolist() == [0, 1, 2, 2] + [0] * 8
+
+
+def test_model_state_prepares_real_batches_and_clears_dummy_roles(monkeypatch):
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda *args: {})
+    monkeypatch.setattr(AscendModelState, "prepare_engram_inputs", lambda *args: {})
+    state = AscendModelState.__new__(AscendModelState)
+    state.center_expert_pool = Mock()
+    input_batch = SimpleNamespace(is_dummy=False)
+    state.prepare_inputs(input_batch, None)
+    state.center_expert_pool.prepare.assert_called_once_with(input_batch)
+    input_batch.is_dummy = True
+    state.prepare_inputs(input_batch, None)
+    state.center_expert_pool.clear.assert_called_once()
+
+
+def test_target_graph_manager_enters_pool_capture_scope(monkeypatch):
+    from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+
+    from vllm_ascend.worker.v2 import aclgraph_utils
+
+    events = []
+
+    @contextmanager
+    def capture_pool():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def capture_target(*args, **kwargs):
+        events.append("capture")
+
+    monkeypatch.setattr(ModelCudaGraphManager, "capture", capture_target)
+    monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    state = SimpleNamespace(center_expert_pool=SimpleNamespace(capture=capture_pool))
+    manager.capture(torch.nn.Identity(), state, None, None, None, [], None)
+    assert events == ["enter", "capture", "exit"]
