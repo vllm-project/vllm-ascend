@@ -91,6 +91,7 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 | File | Role |
 |------|------|
 | `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
+| `test_case_map.json` | Test case to covered file/line map, tracked at the repository root and read by `test_selector.py` |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
 | `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
 | `.github/workflows/scripts/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |

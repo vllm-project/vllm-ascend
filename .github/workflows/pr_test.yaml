@@ -495,18 +495,25 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: Checkout vllm-ascend scripts
+      - name: Checkout vllm-ascend scripts and test case map
         uses: actions/checkout@v7
         with:
           sparse-checkout: |
             .github/workflows/scripts
+            /test_case_map.json
           sparse-checkout-cone-mode: false
 
-      - name: Download test case map and coverage package
+      - name: Download coverage package
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
+          # The precision-test map is tracked in the repository root. Recommend
+          # from that checked-out copy instead of downloading it from OBS so
+          # the map travels with the branch that changes it.
+          test -s test_case_map.json
+          echo "Using repository test case map"
+          du -h test_case_map.json
           OBS="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test"
           # coverage_release_branch.txt names the one release branch that has
           # its own package, for example releases/v0.30.0. Only a PR into that
@@ -530,21 +537,17 @@ jobs:
           if [ -n "${suffix}" ]; then
             echo "Using coverage-${suffix}.tar for ${BASE_REF}"
             curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
-              "${OBS}/test_case_map-${suffix}.json" -o test_case_map.json
-            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
               "${OBS}/coverage-${suffix}.tar" -o coverage.tar
             echo "COVERAGE_EXTRA_OBJECT=extra_recommended_tests-${suffix}.yaml" >> "${GITHUB_ENV}"
           else
             echo "Using main coverage package for ${BASE_REF}"
-            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
-              "${OBS}/test_case_map.json" -o test_case_map.json
             curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
               "${OBS}/coverage.tar" -o coverage.tar
             if [ "${BASE_REF}" = "main" ]; then
               echo "COVERAGE_EXTRA_OBJECT=extra_recommended_tests.yaml" >> "${GITHUB_ENV}"
             fi
           fi
-          du -h test_case_map.json coverage.tar
+          du -h coverage.tar
           tar xf coverage.tar vllm-ascend/covstub
           test -d vllm-ascend/covstub
           echo "Extracted vllm-ascend/covstub"
@@ -562,6 +565,7 @@ jobs:
           python3 -c "import regex; print('regex ok:', regex.__file__)"
           PR_SPEC="${{ github.repository }}#${{ github.event.pull_request.number }}"
           echo "Selecting tests for PR: ${PR_SPEC}"
+          # --map-file points at the map checked into the repository root.
           python3 .github/workflows/scripts/test_selector.py \
             --github-pr "${PR_SPEC}" \
             --source-dir ./vllm-ascend/covstub \
