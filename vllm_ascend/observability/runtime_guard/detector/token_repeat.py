@@ -276,7 +276,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 RequestIoSnapshotManager.get().append_batch(req_ids, sampled_token_ids, expected_states=expected_states)
             return self._check_pattern(req_ids, skip_req_ids, expected_states, output_ends)
 
-    def _incident(self, rid, idx, fired_at, reason, rule="", finish=False):
+    def _incident(self, rid, idx, fired_at, reason, rule=""):
         self._alerted.add(rid)
         fired_at += self._start_offset.get(rid, 0)
         with RequestGuardStore.get().read_states() as live:
@@ -293,7 +293,6 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 "fired_at": fired_at,
                 "reason": reason,
                 "rule": rule,
-                "finish_only": finish,
             },
         )
 
@@ -467,14 +466,14 @@ class TokenRepeatDetector(ConfigBackedDetector):
                     received, _, fired_at, reason, *rules = receipt
                     consumed = self._consumed_len[rid] - self._start_offset[rid]
                     if reason and 0 < fired_at <= received == consumed:
-                        alerts.append(self._incident(rid, None, fired_at, reason, rules[0] if rules else "", True))
+                        alerts.append(self._incident(rid, None, fired_at, reason, rules[0] if rules else ""))
                         return False
             except Exception:
                 logger.exception("[runtime_guard: token_repeat] pattern finish receipt unavailable req=%s", rid)
             self._note_pattern_failure(rid)
             return rid not in self._failed
         if result.is_ill:
-            alerts.append(self._incident(rid, None, result.fired_at, result.reason, getattr(result, "rule", ""), True))
+            alerts.append(self._incident(rid, None, result.fired_at, result.reason, getattr(result, "rule", "")))
         return False
 
     def finish_requests(self, req_ids, *, deferred: set[str] | None = None):

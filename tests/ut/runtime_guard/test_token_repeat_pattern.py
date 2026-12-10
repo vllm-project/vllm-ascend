@@ -323,7 +323,7 @@ class ProductionPatternTests(_PatternFixture):
             queue._queue.join()
             processor._handle_alert.assert_called_once()
             alert = processor._handle_alert.call_args.args[0]
-            self.assertEqual((alert.req_id, alert.detail["fired_at"], alert.detail["finish_only"]), ("tail", 3, True))
+            self.assertEqual((alert.req_id, alert.detail["fired_at"], alert.detail["reason"]), ("tail", 3, "tail"))
             self.assertIsNone(store.get_state("tail"))
         finally:
             release.set()
@@ -367,7 +367,7 @@ class ProductionPatternTests(_PatternFixture):
     def test_finish_consumes_unread_suffix_and_preserves_tail_incident(self):
         RequestIoSnapshotManager.get().append_batch(["a"], [[1, 2, 3]])
         alerts = self.manager.finish_requests(["a"])
-        self.assertEqual(alerts[0].detail, dict(fired_at=3, reason="tail", rule="tail.rule", finish_only=True))
+        self.assertEqual(alerts[0].detail, dict(fired_at=3, reason="tail", rule="tail.rule"))
         self.assertEqual(self.det._consumed_len["a"], 3)
         self.assertEqual(self.manager.finish_requests(["a"]), [])
 
@@ -621,7 +621,7 @@ class ProductionPatternTests(_PatternFixture):
                     processor._handle_alert.assert_called_once()
                     alert = processor._handle_alert.call_args.args[0]
                     self.assertEqual(
-                        (alert.req_id, alert.detail["fired_at"], alert.detail["finish_only"]), ("tail", 3, True)
+                        (alert.req_id, alert.detail["fired_at"], alert.detail["reason"]), ("tail", 3, "tail")
                     )
 
     def test_cpu_alert_delivery_rechecks_request_generation_and_config(self):
@@ -995,12 +995,10 @@ class NativePatternTests(_PatternFixture):
                 alerts = []
                 for offset in range(0, length, width):
                     alerts.extend(self.sampled(["native"], [tokens[offset : offset + width]]))
+                self.assertEqual(len(alerts), int(length >= 128), (length, width))
                 alerts.extend(self.manager.finish_requests(["native"]))
-                actual = [
-                    (a.detail["fired_at"], a.detail["reason"], a.detail["rule"], a.detail["finish_only"])
-                    for a in alerts
-                ]
-                expected = [] if length < 96 else [(min(length, 128), "exact_x3", "vllm[32,2000]x3", length < 128)]
+                actual = [(a.detail["fired_at"], a.detail["reason"], a.detail["rule"]) for a in alerts]
+                expected = [] if length < 96 else [(min(length, 128), "exact_x3", "vllm[32,2000]x3")]
                 self.assertEqual(actual, expected, (length, width))
 
     def test_queued_alert_uses_the_wave_containing_fired_at(self):
@@ -1065,7 +1063,7 @@ class NativePatternTests(_PatternFixture):
         processor._run_reap_locked()
         processor._handle_alert.assert_called_once()
         alert = processor._handle_alert.call_args.args[0]
-        self.assertEqual((alert.detail["fired_at"], alert.detail["finish_only"], alert.wave), (96, True, 2))
+        self.assertEqual((alert.detail["fired_at"], alert.wave), (96, 2))
         self.assertIsNone(store.get_state("reused"))
 
     def test_burst_alert_survives_a_clean_tail_in_the_same_sample(self):
@@ -1105,7 +1103,6 @@ class NativePatternTests(_PatternFixture):
                     fired_at=96,
                     reason="exact_x3",
                     rule="vllm[32,2000]x3",
-                    finish_only=True,
                 ),
             )
             self.assertEqual(backend.finish.call_count, 1 if committed else 2)
@@ -1135,7 +1132,7 @@ class NativePatternTests(_PatternFixture):
         processor._handle_alert.assert_called_once()
         alert = processor._handle_alert.call_args.args[0]
         self.assertEqual(alert.req_id, "healthy")
-        self.assertEqual(alert.detail, dict(fired_at=96, reason="exact_x3", rule="vllm[32,2000]x3", finish_only=True))
+        self.assertEqual(alert.detail, dict(fired_at=96, reason="exact_x3", rule="vllm[32,2000]x3"))
         self.assertEqual(backend.start.call_count, 3)
         self.assertEqual(backend.feed_events.call_count, 1)
         self.assertIsNone(store.get_state("healthy"))
