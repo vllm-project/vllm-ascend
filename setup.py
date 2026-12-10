@@ -441,7 +441,7 @@ except LookupError:
 ext_modules = []
 if envs.COMPILE_CUSTOM_KERNELS:
     ext_modules.append(CMakeExtension(name="vllm_ascend.vllm_ascend_C"))
-    _PATTERN_DIR = os.path.join("vllm_ascend", "observability", "runtime_guard", "native_pattern")
+    _PATTERN_DIR = os.path.join("csrc", "token_repeat")
     ext_modules.append(
         Extension(
             "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native",
