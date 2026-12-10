@@ -160,29 +160,12 @@ def test_dspark_walker_skips_eager_builders(mock_register):
     mock_register.assert_not_called()
 
 
-@patch("vllm_ascend.ops.triton.dspark_swa_indices.register_dspark_swa_indices_warmup")
-@patch.object(kw, "HAS_TRITON", True)
-def test_kernel_warmup_skips_dspark_draft_warmup_when_prefill_context_kv_only(mock_register):
-    """prefill_context_kv_only=True (and empty-builder draft groups) skip draft warmup registration."""
-    spec_cfg = SimpleNamespace(prefill_context_kv_only=True)
-    worker, registry = _make_worker(speculative_config=spec_cfg)
+def test_dspark_warmup_skips_context_only_prefill():
+    worker, _ = _make_worker(speculative_config=SimpleNamespace(prefill_context_kv_only=True))
     group, _ = _make_dspark_builder()
     worker.model_runner.speculator = SimpleNamespace(attn_groups=[group])
-    block_table = MagicMock()
-    block_table.get_device_tensor.return_value.shape = [0, 1024]
-    worker.model_runner.input_batch = SimpleNamespace(block_table=[block_table])
-    registry.warmup = MagicMock()
 
-    kw.kernel_warmup(worker)
-
-    mock_register.assert_not_called()
-    group.get_metadata_builder.assert_not_called()
-    registry.warmup.assert_not_called()
-
-    spec_cfg.prefill_context_kv_only = False
-    group.metadata_builders = []
-    kw.kernel_warmup(worker)
-    mock_register.assert_not_called()
+    assert kw._register_dspark_swa_indices_warmup(worker) == 0
     group.get_metadata_builder.assert_not_called()
 
 

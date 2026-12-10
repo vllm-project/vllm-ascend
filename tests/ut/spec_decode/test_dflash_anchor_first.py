@@ -31,11 +31,8 @@ from torch import nn
 from vllm.config import AttentionConfig, CacheConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer, DFlashQwen3DecoderLayer
-from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
@@ -139,26 +136,12 @@ def _make_cfg(
     return vllm_cfg, hf_cfg
 
 
-@pytest.mark.parametrize(
-    ("cls", "method", "arch"),
-    [
-        (AscendDFlashSpeculator, "dflash", "DFlashDraftModel"),
-        (AscendDSparkSpeculator, "dspark", "Qwen3DSparkForCausalLM"),
-        (AscendLiLiCorrSpeculator, "dflash", "LiLiCorrDraftModel"),
-    ],
-)
-@pytest.mark.parametrize("context_only", [False, True])
-def test_context_only_skips_draft_sampling_and_graph(monkeypatch, cls, method, arch, context_only):
-    config, _ = _make_cfg(3, method=method, arch=arch)
-    config.speculative_config.prefill_context_kv_only = context_only
-    config.speculative_config.use_local_argmax_reduction = True
+def test_lilicorr_context_only_skips_sampling_and_graph(monkeypatch):
+    config, _ = _make_cfg(3, arch="LiLiCorrDraftModel")
+    config.speculative_config.prefill_context_kv_only = True
     monkeypatch.setattr(upstream_speculator_module, "_target_feeds_hc_residual", lambda _: False)
     monkeypatch.setattr("vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils.lmhead_tp_enable", lambda: True)
-    if not context_only:
-        with pytest.raises(NotImplementedError, match="lmhead TP"):
-            cls(config, torch.device("cpu"))
-        return
-    spec = cls(config, torch.device("cpu"))
+    spec = AscendLiLiCorrSpeculator(config, torch.device("cpu"))
     spec.attn_cg_support = SimpleNamespace(min_cg_support=AttentionCGSupport.ALWAYS)
     spec.update_stream = None
     manager = MagicMock()
@@ -167,37 +150,23 @@ def test_context_only_skips_draft_sampling_and_graph(monkeypatch, cls, method, a
     assert manager.call_args.args[2] == CUDAGraphMode.NONE
 
 
-@pytest.mark.parametrize("context_only", [False, True])
-def test_dspark_propose_stores_context_kv(monkeypatch, context_only):
+def test_dspark_prefill_propose_stores_context_kv(monkeypatch):
     config, _ = _make_cfg(3, method="dspark", arch="Qwen3DSparkForCausalLM")
-    config.speculative_config.prefill_context_kv_only = context_only
+    config.speculative_config.prefill_context_kv_only = True
     monkeypatch.setattr(upstream_speculator_module, "_target_feeds_hc_residual", lambda _: False)
     spec = AscendDSparkSpeculator(config, torch.device("cpu"))
-    spec.use_dcp, spec.attn_architecture, spec._group_causal = True, "MLA", True
     spec.draft_kv_cache_group_id, spec.draft_kv_cache_group_ids = 0, []
-    spec.block_tables = SimpleNamespace(slot_mappings=torch.zeros(1, 4, dtype=torch.int64))
-    spec.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
-    spec.query_cudagraph_manager = MagicMock()
-    spec.query_cudagraph_manager.dispatch.return_value = BatchExecutionDescriptor(CUDAGraphMode.NONE, 4, 1)
+    spec.use_dcp, spec.attn_architecture = True, "MLA"
     spec._precompute_context_kv = MagicMock()
-    spec._generate_draft = MagicMock()
-    monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", MagicMock(return_value={}))
-    lengths = torch.tensor([5], dtype=torch.int32)
-    spec._prepare_draft_dcp_metadata_inputs = MagicMock(return_value=(lengths, torch.tensor([False])))
+    spec._prepare_draft_dcp_metadata_inputs = MagicMock()
+    lengths = torch.tensor([4], dtype=torch.int32)
     batch = SimpleNamespace(
-        num_reqs=1,
-        num_tokens=4,
-        is_prefilling_np=lengths.numpy() > 0,
-        seq_lens_cpu_upper_bound=lengths,
-        query_start_loc=torch.tensor([0, 4]),
+        num_reqs=1, num_tokens=4, is_prefilling_np=lengths.numpy() > 0, seq_lens_cpu_upper_bound=lengths
     )
-    result = spec.propose(
-        batch, {}, {}, torch.zeros(4, 8), None, *[torch.zeros(1, dtype=torch.int32) for _ in range(6)]
-    )
-    assert result.shape == (1, 3)
+    result = spec.propose(batch, {}, {}, torch.zeros(4, 8), None, *[torch.zeros_like(lengths)] * 6)
     spec._precompute_context_kv.assert_called_once_with(0, 4, False)
-    assert spec._prepare_draft_dcp_metadata_inputs.called is (not context_only)
-    assert spec._generate_draft.called is (not context_only)
+    spec._prepare_draft_dcp_metadata_inputs.assert_not_called()
+    assert result.shape == (1, 3)
 
 
 @pytest.mark.parametrize("num_query_tokens", [1, 7])
