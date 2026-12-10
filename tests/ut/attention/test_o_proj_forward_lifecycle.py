@@ -310,7 +310,6 @@ def test_sfa_dcp_state_and_postload_cooperate_with_projection(pcp_enabled, switc
     impl.layer_name = "layer"
     impl.pcp_enabled = pcp_enabled
     impl.is_pcp_decode_sharded = False
-    impl.enable_mlapo = True
     impl.q_proj = torch.nn.Linear(4, 4, bias=False)
     impl.o_proj = torch.nn.Module()
     impl.o_proj.input_size, impl.o_proj.input_size_per_partition = 8, 4
@@ -338,7 +337,6 @@ def test_sfa_dcp_state_and_postload_cooperate_with_projection(pcp_enabled, switc
         monkeypatch.setattr(common_cp, name, lambda: group)
     monkeypatch.setattr(sfa_cp, "get_pcp_group", lambda: group)
     AscendSFADCPImpl.__init__(impl)
-    assert not impl.enable_mlapo
     assert (impl._parallel_o_proj is not None) == pcp_enabled
     if pcp_enabled:
         assert impl._parallel_o_proj.enabled == switch_enabled

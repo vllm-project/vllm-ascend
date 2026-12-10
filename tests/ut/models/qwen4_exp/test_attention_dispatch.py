@@ -192,6 +192,8 @@ def test_phase_metadata_required_to_cover_requests(implementation):
 
 
 def load_builder(*, full_graph=False):
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
+
     source = MODEL_DIR / "qsa.py"
     builder = next(
         n
@@ -200,6 +202,8 @@ def load_builder(*, full_graph=False):
     )
 
     class Base:
+        kv_cache_spec = None
+
         def build(self, _, common, *args, **kwargs):
             return SimpleNamespace(
                 block_table=getattr(common, "block_table_tensor", "kept"),
@@ -214,6 +218,7 @@ def load_builder(*, full_graph=False):
 
     namespace: dict[str, Any] = dict(
         Any=Any,
+        QSAMXFP8Spec=QSAMXFP8Spec,
         _qsa_full_graph_replay=SimpleNamespace(get=lambda: full_graph),
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
@@ -222,7 +227,10 @@ def load_builder(*, full_graph=False):
         build_qsa_request_plan=plan,
     )
     exec(compile(ast.Module(body=[builder], type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["AscendQSAMetadataBuilder"](), plans
+    builder_cls = namespace["AscendQSAMetadataBuilder"]
+    instance = builder_cls.__new__(builder_cls)
+    instance.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    return instance, plans
 
 
 def test_metadata_builder_keeps_decode_capture_on_gbsa():
@@ -313,3 +321,16 @@ def test_full_graph_query_offsets_require_padded_request_span(starts, valid):
         assert meta.qsa_graph_query_offsets is boundaries
     else:
         assert not hasattr(meta, "qsa_graph_query_offsets")
+
+
+def test_idle_attention_is_scoped_and_never_captured():
+    from vllm_ascend.worker.v2.attn_utils import skip_ring_state_update
+
+    builder, _ = load_builder()
+    common = SimpleNamespace(
+        is_prefilling=torch.tensor([False]), graph_pad_size=4, query_start_loc=torch.tensor([0, 4])
+    )
+    with skip_ring_state_update(True):
+        assert builder.build(0, common).qsa_idle_eager
+        assert not getattr(builder.build_for_cudagraph_capture(common), "qsa_idle_eager", False)
+    assert not builder.build(0, common).qsa_idle_eager

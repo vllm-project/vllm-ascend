@@ -37,6 +37,11 @@ on:
         required: false
         default: ''
         description: 'The vllm-ascend ref to test.'
+      repository:
+        type: string
+        required: false
+        default: ''
+        description: 'The vllm-ascend repository to test (e.g. a fork); empty uses the current repository.'
       base_ref:
         type: string
         required: false
@@ -153,9 +158,12 @@ jobs:
           VLLM_TARGET_DEVICE=empty uv pip install .
           pip uninstall -y triton
 
-      - name: Checkout vllm-project/vllm-ascend repo
+      - name: Checkout vllm-ascend repo
         uses: actions/checkout@v7
         with:
+          # A caller can point this at a fork branch (e.g. the main2main fix
+          # chain's verification branch); empty falls back to this repository.
+          repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
           submodules: recursive
