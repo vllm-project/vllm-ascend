@@ -56,12 +56,14 @@ from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_acr
 
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
+# Only unquantized BF16 npu_grouped_matmul consumes key-value groups here.
+# SwiGLU quantization and EPLB load recording require types 0 or 1.
 EXPERT_TOKEN_NUMS_TYPE_KEY_VALUE = 2
 # The A3 BF16 single-weight GroupedMatmul accepts up to 1024 groups.
 # Key-value routing emits one group-list row per expert, including padding.
 MAX_KEY_VALUE_GMM_GROUPS = 1024
 # Performance heuristic based on the maximum number of occupied experts.
-KEY_VALUE_MIN_EXPERTS_PER_ROUTE = 4
+KEY_VALUE_MAX_ROUTES_TO_EXPERTS_RATIO = 0.25
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
@@ -459,8 +461,8 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             and not apply_router_weight_on_input
             and dynamic_scale is None
             and self.lora_context is None
-            and 0 < active_num * KEY_VALUE_MIN_EXPERTS_PER_ROUTE <= global_num_experts
             and global_num_experts == self.num_experts <= MAX_KEY_VALUE_GMM_GROUPS
+            and 0 < active_num <= int(global_num_experts * KEY_VALUE_MAX_ROUTES_TO_EXPERTS_RATIO)
         ):
             group_list_type = EXPERT_TOKEN_NUMS_TYPE_KEY_VALUE
         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(

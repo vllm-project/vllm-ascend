@@ -23,6 +23,7 @@ def test_bf16_allgather_key_value_groups_graph_replay():
     hidden = torch.randn(tokens, 128, dtype=torch.bfloat16, device="npu")
     scores = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.bfloat16, device="npu")
     routed_ids = torch.arange(tokens * top_k, dtype=torch.int32, device="npu").view(tokens, top_k)
+    # Use ND weights here. Separate A3 runs verified NZ in eager mode and ACL Graph replay.
     gate_up = torch.randn(num_experts, 128, 128, dtype=torch.bfloat16, device="npu")
     down = torch.randn(num_experts, 64, 128, dtype=torch.bfloat16, device="npu")
 
