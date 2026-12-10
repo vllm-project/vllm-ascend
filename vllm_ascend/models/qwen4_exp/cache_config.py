@@ -286,13 +286,32 @@ def build_qwen4_kv_cache_layout(
         SlabRegion("r2", conv_bytes, max_ssm_bytes, num_blocks, state_stride),
     ]
     cursor = state_stride * num_blocks
-    for name, page_size in {
-        "r4": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_RAW]),
-        "r5": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_COMPRESSED]),
-    }.items():
+    raw_page_size = max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_RAW])
+    raw_group_ids = {owner_group_ids[name] for name, _ in role_members[QSA_RAW]}
+    shared_group_ids = {
+        owner_group_ids[name]
+        for role in (QSA_MAIN, QSA_COMPRESSED, GDN)
+        for name, _ in role_members[role]
+    }
+    # The composite QSA layout gives the circular cache its own block table,
+    # backed by the same block pool as main attention and GDN. A live raw block
+    # can use the start of the shared page at its block ID.
+    composite_qsa = all(
+        owner_group_ids[qsa_by_role[QSA_MAIN][source][0]]
+        == owner_group_ids[qsa_by_role[QSA_COMPRESSED][source][0]]
+        for source in qsa_sources
+    )
+    if composite_qsa and raw_group_ids.isdisjoint(shared_group_ids) and raw_page_size <= state_stride:
+        regions.append(SlabRegion("r4", 0, raw_page_size, num_blocks, state_stride))
+    else:
         cursor = round_up(cursor, alignment)
-        regions.append(SlabRegion(name, cursor, page_size, num_blocks))
-        cursor += page_size * num_blocks
+        regions.append(SlabRegion("r4", cursor, raw_page_size, num_blocks))
+        cursor += raw_page_size * num_blocks
+
+    compressed_page_size = max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_COMPRESSED])
+    cursor = round_up(cursor, alignment)
+    regions.append(SlabRegion("r5", cursor, compressed_page_size, num_blocks))
+    cursor += compressed_page_size * num_blocks
     slot_backing_size = round_up(cursor, alignment)
 
     # PP can expose QSA owners from only one stage while one state group
@@ -333,7 +352,7 @@ def build_qwen4_kv_cache_layout(
 
     assert layout.region("r1").offset + conv_bytes <= layout.region("r2").offset
     assert layout.region("r2").offset + max_ssm_bytes <= state_stride
-    assert layout.region("r4").offset >= state_stride * num_blocks
+    assert layout.region("r5").offset >= layout.region("r0").end
     assert layout.region("r5").offset >= layout.region("r4").end
     for region in layout.regions:
         assert region.offset % alignment == 0

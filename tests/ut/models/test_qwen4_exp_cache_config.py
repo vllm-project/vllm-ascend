@@ -193,6 +193,38 @@ def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> 
     assert layout.owner("model.cache_only_layers.0").role == HIDDEN
 
 
+def test_composite_qsa_raw_blocks_reuse_shared_pages_without_touching_live_neighbor() -> None:
+    groups = _groups()
+    separate = build_qwen4_kv_cache_layout(groups, num_blocks=4)
+    assert separate is not None
+    specs = {name: group.kv_cache_spec for group in groups for name in group.layer_names}
+    owners = _prepare_qsa_composite_groups(specs)
+    assert owners is not None
+    composite_groups = _merge_qsa_composite_groups(groups, specs, *owners)
+    layout = build_qwen4_kv_cache_layout(composite_groups, num_blocks=4)
+    assert layout is not None
+    shared = layout.region("r0")
+    raw = layout.region("r4")
+    assert raw.offset == shared.offset and raw.block_stride == shared.block_stride
+    assert layout.region("r5").offset == shared.end
+    assert separate.slot_backing_size - layout.slot_backing_size == raw.page_size_bytes * raw.num_blocks
+
+    backing = torch.zeros(layout.slot_backing_size, dtype=torch.int8)
+    live_view = backing.view(torch.bfloat16)[: shared.end // 2].reshape(raw.num_blocks, -1)
+    raw_view = make_slab_view(
+        backing, dtype=torch.bfloat16, num_blocks=raw.num_blocks, item_shape=(8, 1, 32),
+        storage_offset=raw.offset, block_stride=raw.block_stride,
+    )
+    # Different live block IDs can coexist; a freed ID can later change owners.
+    live_view[1].fill_(7)
+    raw_view[2].fill_(11)
+    assert torch.all(live_view[1] == 7)
+    assert torch.all(live_view[2, : raw.page_size_bytes // 2] == 11)
+    live_view[2].fill_(13)
+    assert torch.all(raw_view[2] == 13)
+    assert not torch.count_nonzero(live_view[3])
+
+
 def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded() -> None:
     num_blocks = 3
     layout = build_qwen4_kv_cache_layout(
