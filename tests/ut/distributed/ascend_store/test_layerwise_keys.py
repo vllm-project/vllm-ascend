@@ -140,7 +140,8 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config.model_config.use_mla = True
         cache = self.make_cache_config(1)
         key_sets: list[set[str]] = []
-        for tp, pcp, interleave in ((4, 1, 16), (2, 2, 16), (2, 4, 16), (2, 4, 8)):
+        # TP2/PCP4 and TP4/PCP4 isolate TP with DCP and interleave fixed.
+        for tp, pcp, interleave in ((4, 1, 16), (2, 2, 16), (2, 4, 16), (4, 4, 16), (2, 4, 8)):
             parallel = config.parallel_config
             parallel.tensor_parallel_size = tp
             parallel.prefill_context_parallel_size = pcp
