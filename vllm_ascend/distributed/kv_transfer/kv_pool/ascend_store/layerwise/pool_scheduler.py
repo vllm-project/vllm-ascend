@@ -1,6 +1,5 @@
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 from threading import local
 from typing import Any
 from uuid import uuid4
@@ -40,14 +39,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
 _MEMCACHE_LOOKUP_WORKERS = 18
 
 
-@dataclass(frozen=True)
-class _LookupInput:
-    request_id: str
-    prompt_len: int
-    block_hashes: tuple[BlockHash, ...]
-    num_tokens: int
-
-
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def __init__(
         self,
@@ -72,7 +63,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self._lookup_executor: ThreadPoolExecutor | None = None
-        self._lookup_jobs: dict[str, tuple[_LookupInput, int, Future[StoreLookupResult]]] = {}
+        self._lookup_jobs: dict[str, tuple[int, Future[StoreLookupResult]]] = {}
         self._lookup_running: set[Future[StoreLookupResult]] = set()
         self._lookup_local = local()
         self._lookup_clients: list[Any] = []
@@ -157,19 +148,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
         self.load_specs.pop(request.request_id, None)
         pending = self._lookup_jobs.get(request.request_id)
-        if pending is not None and not pending[2].done():
+        if pending is not None and not pending[1].done():
             return None, False
 
-        snapshot = _LookupInput(
-            request.request_id,
-            len(request.prompt_token_ids or ()),
-            tuple(request.block_hashes),
-            request.num_tokens,
-        )
         if pending is not None:
             self._lookup_jobs.pop(request.request_id)
-            old_snapshot, old_local, future = pending
-            if old_local == num_computed_tokens and old_snapshot == snapshot:
+            old_local, future = pending
+            if old_local == num_computed_tokens:
                 try:
                     result = future.result()
                 except Exception:
@@ -184,26 +169,26 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 self._lookup_executor = ThreadPoolExecutor(
                     max_workers=_MEMCACHE_LOOKUP_WORKERS, thread_name_prefix="memcache-lookup"
                 )
-            future = self._lookup_executor.submit(self._run_async_lookup, snapshot, num_computed_tokens)
-            self._lookup_jobs[request.request_id] = snapshot, num_computed_tokens, future
+            future = self._lookup_executor.submit(self._run_async_lookup, request, num_computed_tokens)
+            self._lookup_jobs[request.request_id] = num_computed_tokens, future
             self._lookup_running.add(future)
         return None, False
 
-    def _run_async_lookup(self, request: _LookupInput, num_computed_tokens: int) -> StoreLookupResult:
+    def _run_async_lookup(self, request: Request, num_computed_tokens: int) -> StoreLookupResult:
         if not hasattr(self._lookup_local, "client"):
             assert self.layerwise_backend is not None
             client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
             self._lookup_local.client = client
             self._lookup_clients.append(client)
         hit_tokens = self._get_layerwise_hit_tokens(
-            request, self._max_pool_prefix_tokens(request.prompt_len), num_computed_tokens, track_request=False
+            request, self._max_pool_prefix_tokens(len(request.prompt_token_ids or ())), num_computed_tokens, track_request=False
         )
         return StoreLookupResult(hit_tokens)
 
     def _discard_async_lookup(self, request_id: str) -> None:
         pending = self._lookup_jobs.pop(request_id, None)
         if pending is not None:
-            pending[2].cancel()
+            pending[1].cancel()
 
     def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
         self._discard_async_lookup(request.request_id)
@@ -249,7 +234,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _get_layerwise_hit_tokens(
         self,
-        request: Request | _LookupInput,
+        request: Request,
         token_len: int,
         num_computed_tokens: int,
         *,
@@ -287,7 +272,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _lookup_layerwise_with_coordinator(
         self,
-        request: Request | _LookupInput,
+        request: Request,
         token_len: int,
         num_computed_tokens: int = 0,
     ) -> int:
@@ -330,7 +315,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _query_contiguous_group_hits(
         self,
-        request: Request | _LookupInput,
+        request: Request,
         token_len: int,
         group_block_sizes: Sequence[int],
         skip_tokens: int,
@@ -386,7 +371,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _lookup_layerwise_contiguous(
         self,
-        request: Request | _LookupInput,
+        request: Request,
         token_len: int,
         num_computed_tokens: int,
     ) -> int:
