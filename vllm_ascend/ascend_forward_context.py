@@ -16,7 +16,11 @@ from vllm_ascend.device.hardware_profile import (
     MoECommPolicy,
     get_current_hardware_profile,
 )
-from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
+from vllm_ascend.quantization.quant_type import (
+    A2_A3_SUPPORT_FUSED_MC2_QUANT_TYPES,
+    A5_SUPPORT_MEGA_MOE_QUANT_TYPES,
+    QuantType,
+)
 from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
     has_layer_idx,
@@ -113,7 +117,7 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     profile = get_current_hardware_profile()
     draft_config = get_mrv2_draft_routing_config()
     model_is_moe = is_moe_model
-    if draft_config is not None and profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+    if draft_config is not None and profile.supports(HardwareCapability.CANN_MEGAMOE):
         # Loaders can pass the target config while loading draft experts.
         # Use the draft predicate as the target predicate caches its answer.
         vllm_config = draft_config
@@ -372,12 +376,21 @@ def _select_capacity_and_expert_density_moe_comm_method(
 ) -> MoECommType:
     # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
     # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
-    # dispatch_ffn_combine path.
-    if use_cann_megamoe(vllm_config):
-        return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
-        return MoECommType.FUSED_MC2
-    num_experts = vllm_config.model_config.get_num_experts()
+    # dispatch_ffn_combine path. Draft MoE layers whose quantization is not
+    # supported by A2/A3 FUSED_MC2 kernels must fall through to standard EP.
+    allow_fused_mc2 = not is_draft_model or draft_moe_quant_type in A2_A3_SUPPORT_FUSED_MC2_QUANT_TYPES
+    if allow_fused_mc2:
+        if use_cann_megamoe(vllm_config):
+            return MoECommType.FUSED_MC2
+        if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+            return MoECommType.FUSED_MC2
+    draft_config = None
+    if is_draft_model:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_config = getattr(speculative_config, "draft_model_config", None)
+    model_config = draft_config if draft_config is not None else vllm_config.model_config
+    get_num_experts = getattr(model_config, "get_num_experts", None)
+    num_experts = get_num_experts() if callable(get_num_experts) else vllm_config.model_config.get_num_experts()
     ep_world_size = (
         vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
     )
@@ -398,10 +411,12 @@ def _select_fused_or_capacity_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if use_cann_megamoe(vllm_config):
-        return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
-        return MoECommType.FUSED_MC2
+    allow_fused_mc2 = not is_draft_model or draft_moe_quant_type in A2_A3_SUPPORT_FUSED_MC2_QUANT_TYPES
+    if allow_fused_mc2:
+        if use_cann_megamoe(vllm_config):
+            return MoECommType.FUSED_MC2
+        if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+            return MoECommType.FUSED_MC2
 
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
         return MoECommType.MC2
@@ -537,7 +552,13 @@ def select_draft_moe_comm_routes(
     default_route = select_moe_comm_method(
         num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=default_quant_type
     )
-    if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+    profile = get_current_hardware_profile()
+    fused_mc2_active = (
+        get_ascend_config().enable_fused_mc2 == 1
+        or profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+        or use_cann_megamoe(vllm_config)
+    )
+    if len(quant_types) <= 1 or not fused_mc2_active:
         return default_route, {}
 
     routes = {
