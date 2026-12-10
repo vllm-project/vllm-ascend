@@ -30,6 +30,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from .model import filter_skipped_qsa_scales
+from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
@@ -46,7 +47,7 @@ def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
         return
 
     architectures = set(draft_model_config.architectures or ())
-    if "Qwen4ExpMTP" not in architectures:
+    if QWEN4_MTP_ARCHITECTURES.isdisjoint(architectures):
         return
 
     draft_text_config = draft_model_config.hf_text_config

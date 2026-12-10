@@ -18,7 +18,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
     AscendGDNAttentionMetadataBuilder,
 )
-from vllm_ascend.attention.gdn_recoverssm_backend import initialize_gdn_recoverssm_layers
 from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
 from vllm_ascend.attention.recoverssm_metadata import (
     recoverssm_request_indices,
@@ -224,7 +223,6 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         if self._context is None:
             layers = self.vllm_config.compilation_config.static_forward_context
             gdn_layers = [layers[name] for name in self.layer_names]
-            initialize_gdn_recoverssm_layers(gdn_layers, self.vllm_config)
             self._context = GDNRecoverSSMCommitContext.create(
                 gdn_layers,
                 spec_query_len=self.num_spec + 1,
