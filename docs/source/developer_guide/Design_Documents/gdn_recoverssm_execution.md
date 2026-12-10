@@ -1,12 +1,16 @@
 # Synchronous GDN RecoverSSM execution
 
 Enable recovery with the existing `--use-replayssm` option and speculative
-decoding. On Ascend A5 for `Qwen4Exp` models (`Qwen3.8-Flash-Next`, and
-`Qwen4-35B-A3B` when registered onto `vllm_ascend.models.qwen4_exp`),
-`HardwareCapability.TILELANG_GDN_RECOVERSSM` and tensor geometry automatically
-select the native TileLang backend (`vllm_ascend/ops/tilelang/gdn_recoverssm/`).
-Non-A5 hardware and non-`Qwen4Exp` models (such as `Qwen3.5` / `Qwen3.6`) retain
-their existing Triton RecoverSSM path unchanged.
+decoding. On Ascend A5, `Qwen4` models (`Qwen3.8-Flash-Next` and
+`Qwen4-35B-A3B` / `Qwen4MoeForConditionalGeneration`) opt in exclusively
+through `vllm_ascend/models/qwen4_exp/` (`recoverssm_config.py` for
+configuration-time admission and `AscendQwen4ExpModel` /
+`AscendQwen4ExpModelState` for explicit runtime binding), where
+`HardwareCapability.TILELANG_GDN_RECOVERSSM` and tensor geometry select the
+native TileLang backend (`vllm_ascend/ops/tilelang/gdn_recoverssm/`).
+Non-A5 hardware and non-`Qwen4` models (such as `Qwen3.5` / `Qwen3.6`) do not
+instantiate `AscendQwen4ExpModelState` and stay physically isolated on their
+existing Triton RecoverSSM path unchanged.
 
 ## Operator and model boundaries
 
@@ -17,11 +21,14 @@ physical AIC/AIV core limits (resolved once on initialized NPU workers so
 persistent grids match the active chip without tail-wave stalls); FP32 state,
 longer windows, and other valid layouts use TileLang SIMT.
 
-The metadata builder initializes each group's GDN layers once and binds
-immutable tensor descriptors to the commit chain. `Qwen4Exp` keeps its three
-Slab views, PLE/MTP cache isolation, zero-copy strided QKV / in-place `out`
-decode path, and CPU-length capability checks. Mooncake V2 transfers only
-persistent convolution and checkpoint views; replay records remain decoder-local.
+`AscendQwen4ExpModel.process_weights_after_loading()` and
+`AscendQwen4ExpModelState.__init__()` explicitly initialize each group's GDN
+layers once before KV allocation, while `AscendGDNRecoverSSMMetadataBuilder`
+and `gdn_recoverssm_execution.py` remain model-agnostic and read the bound
+descriptors without mutating `nn.Module` state. `Qwen4` keeps its three Slab
+views, PLE/MTP cache isolation, zero-copy strided QKV / in-place `out` decode
+path, and CPU-length capability checks. Mooncake V2 transfers only persistent
+convolution and checkpoint views; replay records remain decoder-local.
 
 ## Startup capture and memory reservation
 

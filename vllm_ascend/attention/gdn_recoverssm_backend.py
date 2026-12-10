@@ -19,76 +19,16 @@ if TYPE_CHECKING:
 DEFAULT_CUBE_BLOCKS = 32
 DEFAULT_VECTOR_BLOCKS = 64
 
-_QWEN4_EXP_ARCHITECTURES = frozenset(
-    {
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-    }
-)
-_QWEN4_MOE_ARCHITECTURES = frozenset(
-    {
-        "Qwen4MoeForCausalLM",
-        "Qwen4MoeForConditionalGeneration",
-    }
-)
-_QWEN4_MOE_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
-
-
-def _is_registered_qwen4_exp_architecture(architecture: str) -> bool:
-    """Return whether ``architecture`` is registered onto Ascend's Qwen4Exp implementation.
-
-    Inspects the lazy ModelRegistry entry without importing model modules so
-    platform validation remains lightweight and Qwen4Moe checkpoints only opt
-    into 3-state GDN RecoverSSM when their 3-state/PLE-isolated model class
-    (e.g. from PR #24922) is actually registered.
-    """
-    try:
-        from vllm.model_executor.models.registry import ModelRegistry
-
-        registered = getattr(ModelRegistry, "models", None)
-        if registered is None:
-            return False
-        entry = registered.get(architecture)
-        if entry is None:
-            return False
-        module_name = getattr(entry, "module_name", None) or getattr(entry, "__module__", "")
-        return isinstance(module_name, str) and module_name.startswith("vllm_ascend.models.qwen4_exp")
-    except Exception:
-        return False
-
-
-def supports_tilelang_gdn_model(config: Any) -> bool:
-    """Return whether ``config`` belongs to a Qwen4 GDN model opted into TileLang recovery."""
-    model = getattr(config, "model_config", None)
-    hf_text = getattr(model, "hf_text_config", None) if model is not None else None
-    model_type = getattr(hf_text, "model_type", None) if hf_text is not None else None
-    if model_type not in _QWEN4_MOE_MODEL_TYPES:
-        return False
-    architecture = getattr(model, "architecture", None)
-    architectures: Sequence[str]
-    if architecture is not None:
-        architectures = (architecture,)
-    else:
-        architectures = getattr(getattr(model, "hf_config", None), "architectures", None) or ()
-    for name in architectures:
-        if model_type == "qwen4_exp_text" and name in _QWEN4_EXP_ARCHITECTURES:
-            return True
-        if name in _QWEN4_MOE_ARCHITECTURES and _is_registered_qwen4_exp_architecture(name):
-            return True
-    return False
-
 
 def uses_tilelang_gdn_recovery(config: Any) -> bool:
-    """Return whether ``config`` should execute the Ascend A5 TileLang GDN RecoverSSM path."""
+    """Return whether hardware and speculative ReplaySSM flags select the A5 TileLang backend."""
     if not get_current_hardware_profile().supports(HardwareCapability.TILELANG_GDN_RECOVERSSM):
         return False
     spec = getattr(config, "speculative_config", None)
-    if spec is None or config.model_config is getattr(spec, "draft_model_config", None):
+    if spec is None or getattr(config, "model_config", None) is getattr(spec, "draft_model_config", None):
         return False
     num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
-    if num_spec < 1 or not getattr(config.cache_config, "use_replayssm", False):
-        return False
-    return supports_tilelang_gdn_model(config)
+    return num_spec >= 1 and bool(getattr(getattr(config, "cache_config", None), "use_replayssm", False))
 
 
 def _gdn_checkpoint_dtype(config: Any) -> torch.dtype:
@@ -101,14 +41,17 @@ def _gdn_checkpoint_dtype(config: Any) -> torch.dtype:
     )[1]
 
 
-def _resolve_device_core_limits(layers: Sequence[Any] = ()) -> tuple[int, int]:
+def _resolve_device_core_limits(
+    layers: Sequence[Any] = (),
+    device: torch.device | None = None,
+) -> tuple[int, int]:
     """Resolve physical AIC/AIV core limits on initialized NPU workers without probing in offline/CPU mode."""
-    device: torch.device | None = None
-    for layer in layers:
-        param = getattr(layer, "A_log", None)
-        if isinstance(param, torch.Tensor):
-            device = param.device
-            break
+    if device is None:
+        for layer in layers:
+            param = getattr(layer, "A_log", None)
+            if isinstance(param, torch.Tensor):
+                device = param.device
+                break
     if (device is not None and device.type != "npu") or not torch.npu.is_available() or not torch.npu.is_initialized():
         return DEFAULT_CUBE_BLOCKS, DEFAULT_VECTOR_BLOCKS
     index = device.index if (device is not None and device.index is not None) else torch.npu.current_device()
@@ -204,7 +147,12 @@ def load_gdn_recoverssm_backend(contract: Any) -> GDNRecoverSSMOps:
     return GDNRecoverSSMOps(verify=kernels.verify, bind_commit=partial(bind_commit, binder=kernels.bind_commit))
 
 
-def initialize_gdn_recoverssm_layers(layers: Sequence[Any], vllm_config: Any = None) -> GDNRecoverSSMOps | None:
+def initialize_gdn_recoverssm_layers(
+    layers: Sequence[Any],
+    vllm_config: Any = None,
+    *,
+    device: torch.device | None = None,
+) -> GDNRecoverSSMOps | None:
     """Resolve RecoverSSM ops once and bind them onto all uninitialized GDN layers."""
     pending = [
         layer
@@ -215,7 +163,7 @@ def initialize_gdn_recoverssm_layers(layers: Sequence[Any], vllm_config: Any = N
         return getattr(layers[0], "_gdn_recoverssm_ops", None) if layers else None
 
     config = vllm_config if vllm_config is not None else getattr(pending[0], "vllm_config", None)
-    cube_blocks, vector_blocks = _resolve_device_core_limits(pending)
+    cube_blocks, vector_blocks = _resolve_device_core_limits(pending, device=device)
     contract_kwargs: dict[str, Any] = {}
     if (cube_blocks, vector_blocks) != (DEFAULT_CUBE_BLOCKS, DEFAULT_VECTOR_BLOCKS):
         contract_kwargs["max_cube_blocks"] = cube_blocks

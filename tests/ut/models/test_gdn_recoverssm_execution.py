@@ -185,18 +185,14 @@ def test_memory_probe_cleans_temporary_context(monkeypatch, fails):
 
 @pytest.mark.parametrize(
     "disabled",
-    ["draft", "non_qwen4_exp", "eager", "no_graph", "no_spec", "no_recovery", "pp", "pcp", "dcp", "hardware"],
+    ["draft", "eager", "no_graph", "no_spec", "no_recovery", "pp", "pcp", "dcp", "hardware"],
 )
-def test_capture_policy_uses_existing_flags_and_excludes_non_qwen4_exp(monkeypatch, disabled):
+def test_capture_policy_uses_existing_flags(monkeypatch, disabled):
     from vllm_ascend.attention import gdn_recoverssm_backend as backend
     from vllm_ascend.device.hardware_profile import HardwareCapability
 
     vc = NS(
-        model_config=NS(
-            enforce_eager=False,
-            architecture="Qwen4ExpForConditionalGeneration",
-            hf_text_config=NS(model_type="qwen4_exp_text"),
-        ),
+        model_config=NS(enforce_eager=False),
         cache_config=NS(use_replayssm=True),
         speculative_config=NS(num_speculative_tokens=3),
         compilation_config=NS(cudagraph_mode=execution.CUDAGraphMode.FULL),
@@ -208,9 +204,6 @@ def test_capture_policy_uses_existing_flags_and_excludes_non_qwen4_exp(monkeypat
     assert execution.should_capture_gdn_recovery_graphs(vc)
     if disabled == "draft":
         vc.speculative_config.draft_model_config = vc.model_config
-    elif disabled == "non_qwen4_exp":
-        vc.model_config.architecture = "Qwen3_5MoeForCausalLM"
-        vc.model_config.hf_text_config.model_type = "qwen3_5_moe_text"
     elif disabled == "eager":
         vc.model_config.enforce_eager = True
     elif disabled == "no_graph":
@@ -232,6 +225,32 @@ def test_capture_policy_uses_existing_flags_and_excludes_non_qwen4_exp(monkeypat
             2,
         )
     assert not execution.should_capture_gdn_recovery_graphs(vc)
+
+
+def test_extra_graph_hooks_isolate_qwen4_model_state_from_mamba_hybrid(monkeypatch):
+    from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
+
+    from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    reserve_mock = Mock(return_value=1234)
+    capture_mock = Mock(return_value=7)
+    monkeypatch.setattr(execution, "reserve_gdn_recovery_memory", reserve_mock)
+    monkeypatch.setattr(execution, "capture_gdn_recovery_graphs", capture_mock)
+
+    qwen4_state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
+    runner = NS(close=Mock())
+    qwen4_state.recoverssm = execution.AscendGDNRecoverSSMState(cast(execution.GDNCommitGraphRunner, runner))
+    assert qwen4_state.reserve_extra_graph_memory(object(), 4096) == 1234
+    assert qwen4_state.capture_extra_graphs(object()) == 7
+    qwen4_state.close_extra_graphs()
+    runner.close.assert_called_once()
+
+    hybrid_state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    hybrid_state.recoverssm = RecoverSSMState()
+    assert hybrid_state.reserve_extra_graph_memory(object(), 4096) == 4096
+    assert hybrid_state.capture_extra_graphs(object()) == 0
+    assert hybrid_state.close_extra_graphs() is None
 
 
 def test_plan_exposes_its_contiguous_storage():
@@ -312,7 +331,6 @@ def test_build_profiling_jobs_covers_all_target_gdn_groups_and_align_width(monke
     )
     monkeypatch.setattr(execution, "get_kv_cache_config_builder", lambda _: object())
     monkeypatch.setattr(execution, "get_kv_cache_groups_from_builder", lambda *_: groups)
-    monkeypatch.setattr(execution, "initialize_gdn_recoverssm_layers", lambda layers, cfg: NS(bind_commit=None))
     monkeypatch.setattr(execution, "get_mamba_cache_mode", lambda _: "align")
 
     jobs = execution._build_profiling_gdn_commit_jobs(runner)

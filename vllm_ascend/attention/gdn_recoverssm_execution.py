@@ -20,10 +20,7 @@ from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups_from_builder
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
-from vllm_ascend.attention.gdn_recoverssm_backend import (
-    initialize_gdn_recoverssm_layers,
-    uses_tilelang_gdn_recovery,
-)
+from vllm_ascend.attention.gdn_recoverssm_backend import uses_tilelang_gdn_recovery
 from vllm_ascend.attention.gdn_recoverssm_metadata import (
     AscendGDNRecoverSSMMetadata,
     AscendGDNRecoverSSMMetadataBuilder,
@@ -373,8 +370,7 @@ def _build_profiling_gdn_commit_jobs(runner) -> tuple[GDNCommitJob, ...]:
         if not layer_entries:
             continue
         layers = [layer for _, layer in layer_entries]
-        ops = initialize_gdn_recoverssm_layers(layers, runner.vllm_config)
-        bind_commit = ops.bind_commit if ops is not None else getattr(layers[0], "_gdn_recoverssm_bind_commit", None)
+        bind_commit = getattr(layers[0], "_gdn_recoverssm_bind_commit", None)
         specs_by_layer = getattr(group, "kv_cache_specs", None)
         first_spec = specs_by_layer[layer_entries[0][0]] if specs_by_layer is not None else group.kv_cache_spec
         if len(first_spec.shapes) != 3 or len(first_spec.dtypes) != 3:
