@@ -186,6 +186,11 @@ GLM-5.3-Flash shards completed KPool indexer pages with their attention KV. When
 
 These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.
 
+For GLM-5.3-Flash with `MooncakeConnectorV2` Pull (`use_layerwise=false`),
+both endpoints must use the sharded KPool indexer layout. Prefill and Decode
+may have different DCP sizes. Their handshake describes the per-layer page
+layout so that Decode can locate the producer's KPool shards.
+
 - **Automatic.** Omit `--cp-kv-cache-interleave-size` and the legacy `--dcp-kv-cache-interleave-size`. vLLM Ascend uses the final KV cache block size.
 
     ```shell
