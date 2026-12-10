@@ -326,6 +326,7 @@ class BackendServer:
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
     heap_seq: int = 0
+    last_pick: int = 0
 
 
 @dataclass
@@ -415,6 +416,7 @@ class SharedProxyScheduler:
             ServerRole.DECODE: RolePools(),
         }
         self._ordinal = 0
+        self._pick_seq = 0
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -437,6 +439,19 @@ class SharedProxyScheduler:
         self._ordinal += 1
         return ordinal
 
+    def _next_pick_seq(self) -> int:
+        """Monotonic selection counter used to break heap ties.
+
+        Equal-priority entries are ordered by this value so a backend that was
+        just used is served after the ones that have been idle longest. Tie-
+        breaking on the constant server ordinal instead pins every request to
+        the lowest-ordinal endpoint whenever all priorities are zero (low
+        request rates, see issue #15249).
+        """
+        seq = self._pick_seq
+        self._pick_seq += 1
+        return seq
+
     def _priority(self, role: ServerRole, entry: BackendServer, key: str) -> float:
         if key in self._pool(role).tainted:
             return TAINT_PRIORITY
@@ -448,7 +463,7 @@ class SharedProxyScheduler:
         pool = self._pool(role)
         entry = pool.servers[key]
         entry.heap_seq += 1
-        heapq.heappush(pool.heap, (self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+        heapq.heappush(pool.heap, (self._priority(role, entry, key), entry.last_pick, entry.heap_seq, key))
         if len(pool.heap) > 2 * len(pool.servers):
             self._reset_heap(role)
 
@@ -469,7 +484,7 @@ class SharedProxyScheduler:
         for key, entry in pool.servers.items():
             if bump_seq:
                 entry.heap_seq += 1
-            heap.append((self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+            heap.append((self._priority(role, entry, key), entry.last_pick, entry.heap_seq, key))
         heapq.heapify(heap)
         pool.heap = heap
 
@@ -541,6 +556,7 @@ class SharedProxyScheduler:
             entry.active_tokens += load
         if kv_cache:
             entry.active_kv_cache += load
+        entry.last_pick = self._next_pick_seq()
         self._push_heap(role, key)
         return {"key": key, "host": entry.host, "port": entry.port}
 
