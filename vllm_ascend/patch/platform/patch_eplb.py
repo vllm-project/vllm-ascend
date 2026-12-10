@@ -775,6 +775,11 @@ def _receive_buffer_for_layer(model_state, layer_idx: int) -> Sequence[Any]:
     communicator = model_state.communicator
     expert_buffer_for_layer = getattr(communicator, "expert_buffer_for_layer", None)
     if expert_buffer_for_layer is None:
+        if isinstance(communicator, (AscendGlooEplbCommunicator, AscendHixlEplbCommunicator)):
+            raise RuntimeError(
+                f"{type(communicator).__name__} must implement expert_buffer_for_layer(): "
+                "the layers of a mixed-quantization model cannot share one receive buffer"
+            )
         return model_state.expert_buffer
     return expert_buffer_for_layer(layer_idx)
 

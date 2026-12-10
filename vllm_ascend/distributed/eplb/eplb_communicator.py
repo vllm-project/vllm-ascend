@@ -106,7 +106,6 @@ def _view_layout(view: Any) -> tuple[Any, ...]:
         tuple(first.shape),
         tuple(first.stride()),
         first.dtype,
-        first.nbytes,
         getattr(view, "nz_cast_spec", None),
         _npu_storage_format(first),
     )
@@ -123,9 +122,8 @@ def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
     buffer = [torch.empty_like(view) for view in layer_views]
     allocated = tuple(_view_layout(tensor) for tensor in buffer)
     source = tuple(_view_layout(tensor) for tensor in layer_views)
-    assert allocated == source, (
-        f"EPLB receive buffer does not keep the expert layout of its layer: {allocated} vs {source}"
-    )
+    if allocated != source:
+        raise RuntimeError(f"EPLB receive buffer does not keep the expert layout of its layer: {allocated} vs {source}")
     return buffer
 
 

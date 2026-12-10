@@ -1476,6 +1476,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 break
             else:
                 is_expert_weight = False
+                loaded_expert_weight = False
+                pp_missing = False
                 for mapping in expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
@@ -1485,6 +1487,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
                     if is_pp_missing_parameter(name_mapped, self):
                         mark_skipped("pp_missing")
+                        pp_missing = True
                         break
                     if name_mapped not in params_dict:
                         continue
@@ -1501,44 +1504,47 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                     )
                     if success:
                         mark_loaded(name_mapped)
-                        break
-                else:
-                    if is_expert_weight:
-                        mark_skipped("nonlocal_or_unmapped_expert")
-                        continue
+                        # One logical expert can own several local physical
+                        # slots with redundant experts: load every one of them.
+                        loaded_expert_weight = True
+                if pp_missing or loaded_expert_weight:
+                    continue
+                if is_expert_weight:
+                    mark_skipped("nonlocal_or_unmapped_expert")
+                    continue
 
-                    if name.endswith(".bias") and name not in params_dict:
-                        mark_skipped("missing_bias")
-                        continue
+                if name.endswith(".bias") and name not in params_dict:
+                    mark_skipped("missing_bias")
+                    continue
 
-                    name = maybe_remap_kv_scale_name(name, params_dict)
-                    if name is None:
-                        mark_skipped("kv_scale_remap_missing")
-                        continue
+                name = maybe_remap_kv_scale_name(name, params_dict)
+                if name is None:
+                    mark_skipped("kv_scale_remap_missing")
+                    continue
 
-                    if is_pp_missing_parameter(name, self):
-                        mark_skipped("pp_missing")
-                        continue
-                    if name not in params_dict:
-                        mark_skipped("missing_param")
-                        continue
+                if is_pp_missing_parameter(name, self):
+                    mark_skipped("pp_missing")
+                    continue
+                if name not in params_dict:
+                    mark_skipped("missing_param")
+                    continue
 
-                    param = params_dict[name]
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    if getattr(weight_loader, "supports_moe_loading", False):
-                        if loaded_weight.shape == param.shape:
-                            default_weight_loader(param, loaded_weight)
-                            mark_loaded(name)
-                            continue
-                        raise ValueError(
-                            f"FusedMoE parameter {name!r} reached the "
-                            "fallback loader with an incompatible shape: "
-                            f"checkpoint={tuple(loaded_weight.shape)}, "
-                            f"parameter={tuple(param.shape)}. Add an expert "
-                            "mapping for this checkpoint weight instead."
-                        )
-                    weight_loader(param, loaded_weight)
-                    mark_loaded(name)
+                param = params_dict[name]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                if getattr(weight_loader, "supports_moe_loading", False):
+                    if loaded_weight.shape == param.shape:
+                        default_weight_loader(param, loaded_weight)
+                        mark_loaded(name)
+                        continue
+                    raise ValueError(
+                        f"FusedMoE parameter {name!r} reached the "
+                        "fallback loader with an incompatible shape: "
+                        f"checkpoint={tuple(loaded_weight.shape)}, "
+                        f"parameter={tuple(param.shape)}. Add an expert "
+                        "mapping for this checkpoint weight instead."
+                    )
+                weight_loader(param, loaded_weight)
+                mark_loaded(name)
         logger.warning(
             "MiniMax M3 text load_weights loaded %d checkpoint tensors into "
             "%d parameter names; skipped %d tensors by reason: %s",
