@@ -139,6 +139,8 @@ class AscendK3DSparkDecoderLayer(UpstreamK3DSparkDecoderLayer):
 
 
 class AscendK3DSparkModel(UpstreamK3DSparkModel):
+    _ctx_kv_w_kn_nz: torch.Tensor
+
     def __init__(
         self,
         *,
