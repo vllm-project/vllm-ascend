@@ -1088,6 +1088,11 @@ class NPUWorker(GPUWorker):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
+        self._catlass_kernels_warmed_up = False
+        from vllm_ascend.ops.catlass.warmup import warmup_catlass_kernels
+
+        warmup_catlass_kernels(self)
+
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)
             self.model_runner._dummy_run(size)

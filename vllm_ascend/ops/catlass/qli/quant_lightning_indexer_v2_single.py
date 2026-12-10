@@ -663,7 +663,7 @@ def quant_lightning_indexer_v2_single(
             descale_k.stride(0),
             options="--npu-arch 3510",
         )
-        if len(_MAIN_CACHE) >= 128:
+        if len(_MAIN_CACHE) >= 512:
             _MAIN_CACHE.clear()
         _MAIN_CACHE[main_key] = artifact
     artifact(*views, block_num=int(workers), stream=stream)

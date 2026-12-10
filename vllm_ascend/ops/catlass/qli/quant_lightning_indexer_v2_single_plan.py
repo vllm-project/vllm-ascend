@@ -1356,7 +1356,7 @@ def _cached_artifact(plan, views, constexpr, plan_cache):
             *constexpr,
             options=_COMPILE_OPTIONS,
         )
-        if len(cache) >= 128:
+        if len(cache) >= 512:
             cache.clear()
         cache[key] = artifact
     return artifact

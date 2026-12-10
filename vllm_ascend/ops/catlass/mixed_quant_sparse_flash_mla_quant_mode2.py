@@ -12,9 +12,9 @@ from dataclasses import dataclass
 import catlass.tla as tla
 import torch
 import torch_npu
-from catlass.execution import compile_option_for_launch, compile_option_from_kwargs
 from catlass.tla.runtime import from_dlpack
-from filelock import FileLock
+
+from vllm_ascend.ops.catlass.compile_cache import compile_catlass_kernel
 
 
 def _vector_layout(count, stride):
@@ -3156,12 +3156,13 @@ def _run_quant_mode2(
     key = (id(sparse_flash_mla_quant_mode2_kernel), str(device), constants)
     executor = _EXECUTOR_CACHE.get(key)
     if executor is None:
-        # CATLASS 2.2.1 writes shared intermediate files without a process lock.
-        # PCP workers must serialize cold compilation in the same cache root.
-        compile_options = compile_option_for_launch(compile_option_from_kwargs({"options": NPU_ARCH}))
-        compile_options.cache_dir.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(compile_options.cache_dir / "vllm-ascend-qsfa.lock")):
-            executor = tla.compile(sparse_flash_mla_quant_mode2_kernel, *args, *constants, options=NPU_ARCH)
+        executor = compile_catlass_kernel(
+            sparse_flash_mla_quant_mode2_kernel,
+            *args,
+            *constants,
+            options=NPU_ARCH,
+            log_prefix="CATLASS_QSFA",
+        )
         if len(_EXECUTOR_CACHE) >= _EXECUTOR_CACHE_LIMIT:
             _EXECUTOR_CACHE.clear()
         _EXECUTOR_CACHE[key] = executor

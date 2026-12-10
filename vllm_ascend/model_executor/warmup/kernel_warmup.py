@@ -205,6 +205,9 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
     logger.info("JIT kernel warmup starting.")
     start = time.perf_counter()
+    from vllm_ascend.ops.catlass.warmup import warmup_catlass_kernels
+
+    warmup_catlass_kernels(worker)
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
