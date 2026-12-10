@@ -18,6 +18,7 @@
 #include "kernel_tiling/kernel_tiling.h"
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
+#include "grouped_matmul_swiglu_quant_weight_nz_tensor_list_tiling_data.h"
 
 namespace GROUPED_MATMUL_SWIGLU_QUANT_WEIGHT_NZ_TENSOR_LIST {
 using namespace AscendC;
