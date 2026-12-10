@@ -42,6 +42,7 @@ import torch
 from transformers import AutoModelForCausalLM
 from vllm import envs
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
+from vllm.logger import logger
 from vllm.transformers_utils.config import AutoConfig
 
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
@@ -480,6 +481,12 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 # then the public mirror, then huggingface.co.
 _DSV41_HEADER_CACHE = Path(os.environ.get("DSV41_HEADER_CACHE", "/tmp/dsv41_safetensors_headers"))
 _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flash")
+# Ascend's released quantized checkpoints (``Eco-Tech/DeepSeek-V4.1-Flash-*``) ship
+# ``quant_model_weights.safetensors.index.json``; the bf16 repo uses the plain name.
+_DSV41_INDEX_FILES = (
+    "quant_model_weights.safetensors.index.json",
+    "model.safetensors.index.json",
+)
 
 # Target size of one checkpoint shard written by the V4.1 ``write_checkpoint``.
 _DSV41_SHARD_BYTES = 4 << 30
@@ -514,12 +521,67 @@ class TensorSpec:
     shape: tuple[int, ...]
 
 
+def _modelscope_cache_dirs(model: str) -> list[Path]:
+    """Where the ModelScope SDK may already have a downloaded snapshot.
+
+    ``MODELSCOPE_CACHE`` can be the cache root itself, and the SDK nests it under
+    ``hub/`` or ``hub/models/`` depending on version; it also encodes ``.`` in the
+    model name as ``___``. Covering all of these keeps an already-synced checkpoint
+    reachable without another override.
+    """
+    names = [model]
+    if "." in model:
+        names.append(model.replace(".", "___"))
+    roots: list[Path] = []
+    scope_cache = os.environ.get("MODELSCOPE_CACHE")
+    if scope_cache:
+        roots.append(Path(scope_cache))
+    roots.append(Path.home() / ".cache" / "modelscope")
+    dirs: list[Path] = []
+    for root in roots:
+        for name in names:
+            dirs.append(root / name)
+            dirs.append(root / "hub" / name)
+            dirs.append(root / "hub" / "models" / name)
+    return dirs
+
+
+def _dsv41_local_dirs(model: str) -> list[Path]:
+    """Local directories that may already hold the checkpoint, most specific first.
+
+    ``model`` is the released repository, or a directory when ``DSV41_HF_REPO``
+    names the copy CI synced.  A local path and the ModelScope snapshot cache are
+    the other fallbacks.  Reading the index and the shard headers from there keeps
+    the lane off the network when the weights are already on disk.
+    """
+    dirs: list[Path] = []
+    model_path = Path(model)
+    if model_path.is_dir():
+        dirs.append(model_path)
+    dirs.extend(_modelscope_cache_dirs(model))
+    return list(dict.fromkeys(dirs))
+
+
 def _model_file(model: str, name: str) -> Path | None:
-    """One of the model's own files, from a local directory or the HF cache."""
-    local = Path(model) / name
-    if local.is_file():
-        return local
+    """One of the model's own files, from a local directory or the hub cache."""
+    for directory in _dsv41_local_dirs(model):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    if not envs.VLLM_USE_MODELSCOPE:
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            cached = try_to_load_from_cache(model, name)
+        except Exception:  # noqa: BLE001 - no cache entry is a normal miss
+            cached = None
+        if isinstance(cached, str):
+            return Path(cached)
     try:
+        if envs.VLLM_USE_MODELSCOPE:
+            from modelscope import model_file_download  # type: ignore[import-untyped]
+
+            return Path(model_file_download(model, name))
         from huggingface_hub import hf_hub_download
 
         return Path(hf_hub_download(model, name))
@@ -527,11 +589,45 @@ def _model_file(model: str, name: str) -> Path | None:
         return None
 
 
+def _dsv41_local_file(name: str) -> Path | None:
+    """One checkpoint file from local storage, never downloading a shard."""
+    for directory in _dsv41_local_dirs(_DSV41_HF_REPO):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(_DSV41_HF_REPO, name)
+    except Exception:  # noqa: BLE001 - no cache entry is a normal miss
+        return None
+    return Path(cached) if isinstance(cached, str) else None
+
+
+def _read_safetensors_header(path: Path) -> dict:
+    """Parse a local shard's JSON header, without touching the tensor bytes."""
+    with path.open("rb") as handle:
+        raw_len = handle.read(8)
+        if len(raw_len) < 8:
+            raise RuntimeError(f"{path.name}: short safetensors header")
+        header_len = struct.unpack("<Q", raw_len)[0]
+        raw_header = handle.read(header_len)
+    if len(raw_header) < header_len:
+        raise RuntimeError(f"{path.name}: truncated safetensors header")
+    header = json.loads(raw_header)
+    header.pop("__metadata__", None)
+    return header
+
+
 @cache
 def _read_model_config(model: str) -> dict[str, Any]:
     """The model's ``config.json`` as a dict, read once per model."""
     path = _model_file(model, "config.json")
     if path is None:
+        # Reuse the V4 asset resolution: ModelScope or HF ``snapshot_download`` with
+        # the asset-only patterns, so resolving a config never pulls weights.
+        path = _resolve_checkpoint_asset_dir(model) / "config.json"
+    if not path.is_file():
         raise FileNotFoundError(f"could not read config.json from {model!r}")
     return json.loads(path.read_text())
 
@@ -636,10 +732,26 @@ def _dsv41_fetch_weight_map() -> dict[str, str]:
     if cached.exists():
         return json.loads(cached.read_text())
 
-    path = f"{_DSV41_HF_REPO}/resolve/main/model.safetensors.index.json"
-    weight_map = json.loads(_checkpoint_http_get(path))["weight_map"]
-    cached.write_text(json.dumps(weight_map))
-    return weight_map
+    # The index is a few MiB, so the hub SDK may fetch it when the cache misses;
+    # shard headers are the ones that must stay cache-only.
+    for name in _DSV41_INDEX_FILES:
+        local = _model_file(_DSV41_HF_REPO, name)
+        if local is not None:
+            weight_map = json.loads(local.read_text())["weight_map"]
+            cached.write_text(json.dumps(weight_map))
+            return weight_map
+
+    failures: list[str] = []
+    for name in _DSV41_INDEX_FILES:
+        path = f"{_DSV41_HF_REPO}/resolve/main/{name}"
+        try:
+            weight_map = json.loads(_checkpoint_http_get(path))["weight_map"]
+        except Exception as exc:  # noqa: BLE001 - reported after every name failed
+            failures.append(f"{name}: {type(exc).__name__}: {exc}")
+            continue
+        cached.write_text(json.dumps(weight_map))
+        return weight_map
+    raise RuntimeError("could not read the checkpoint index from any source: " + "; ".join(failures))
 
 
 def _dsv41_fetch_header(shard: str) -> dict:
@@ -657,6 +769,12 @@ def _dsv41_fetch_header(shard: str) -> dict:
     cached = _DSV41_HEADER_CACHE / f"{shard}.json"
     if cached.exists():
         return json.loads(cached.read_text())
+
+    local = _dsv41_local_file(shard)
+    if local is not None:
+        header = _read_safetensors_header(local)
+        cached.write_text(json.dumps(header))
+        return header
 
     path = f"{_DSV41_HF_REPO}/resolve/main/{shard}"
     header_len = 0
@@ -726,12 +844,14 @@ class DeepseekV41WeightSource(WeightSource):
         ``num_hidden_layers`` layers, so anything the config still turns on has
         to reach ``load_weights``.
         """
-        if name.endswith(".scale"):
+        if name.endswith((".scale", "weight_scale", "weight_offset", "scale_bias")):
             # Block scales have no counterpart in a bf16 model.  This has to be
             # tested *before* the engram branch: an ``engram.embed.scale`` that
             # slips through gets rewritten to ``...embed_tokens.weight_scale_inv``
             # by the model's name mapper, and a bf16 engram table has no such
-            # parameter, so ``params_dict[name]`` raises ``KeyError``.
+            # parameter, so ``params_dict[name]`` raises ``KeyError``.  The Ascend
+            # quantized checkpoints add ``weight_scale``/``weight_offset``/
+            # ``scale_bias`` companions for every quantized linear.
             # ``hc_attn_scale`` ends in ``_scale``, not ``.scale``, and is real.
             return False
         if name.startswith("mtp."):
@@ -764,15 +884,22 @@ class DeepseekV41WeightSource(WeightSource):
                 return int(parts[idx + 1]) < self._num_experts
         return True
 
-    def _payload_spec(self, name: str, dtype: str, shape: tuple[int, ...]) -> tuple[torch.dtype, tuple[int, ...]]:
+    def _payload_spec(
+        self, name: str, dtype: str, shape: tuple[int, ...], dense_quant: bool
+    ) -> tuple[torch.dtype, tuple[int, ...]]:
         """Map one checkpoint tensor onto the bf16 model's expectation."""
         if name in self._engram_shapes:
             # The reduced engram_vocab_size moved the row count away from the
             # published header; the layout is the authority here.
             return torch.bfloat16, self._engram_shapes[name]
         if dtype == "I8":
-            # Only routed experts are FP4-packed in this checkpoint; anything
-            # else appearing as int8 would mean the packing assumption is wrong.
+            if dense_quant:
+                # Ascend's W4A8/W8A8 export keeps the dense [out, in] shape and
+                # carries the scaling factors as companion tensors.
+                return torch.bfloat16, shape
+            # The packed FP4 export only quantizes the routed experts and halves
+            # the last dimension; anything else being int8 means the assumption is
+            # wrong.
             assert ".experts." in name, f"{name}: unexpected int8 tensor outside the experts"
             return torch.bfloat16, (*shape[:-1], shape[-1] * 2)
         if dtype.startswith("F8_"):
@@ -784,14 +911,35 @@ class DeepseekV41WeightSource(WeightSource):
 
     def _read_layout(self) -> list[TensorSpec]:
         weight_map = _dsv41_fetch_weight_map()
+        # ``weight_offset``/``scale_bias`` belong to an Ascend quantized export; the
+        # packed-FP4 bf16 export has neither, so their presence identifies the
+        # storage format without guessing from shapes.
+        dense_quant = any(name.endswith(".weight_offset") for name in weight_map)
+        # The index already names every tensor, so the reduced filter runs before any
+        # header is read and only the shards that kept a tensor are fetched. The
+        # quantized releases spread 187k tensors (scales, offsets, layers the case
+        # drops) over 85 shards, most of which the lane never needs.
+        needed: dict[str, set[str]] = {}
+        for name, shard in weight_map.items():
+            if self._in_reduced_lane(name):
+                needed.setdefault(shard, set()).add(name)
         specs: list[TensorSpec] = []
-        for shard in sorted(set(weight_map.values())):
+        for shard, names in sorted(needed.items()):
             for name, entry in _dsv41_fetch_header(shard).items():
-                if not self._in_reduced_lane(name):
+                if name not in names:
                     continue
-                dtype, shape = self._payload_spec(name, entry["dtype"], tuple(entry["shape"]))
+                dtype, shape = self._payload_spec(
+                    name, entry["dtype"], tuple(entry["shape"]), dense_quant
+                )
                 specs.append(TensorSpec(name, dtype, shape))
         specs.sort(key=lambda spec: spec.name)
+        logger.info(
+            "Engram layout: %d of %d shards, %d tensors, dense_quant=%s",
+            len(needed),
+            len(set(weight_map.values())),
+            len(specs),
+            dense_quant,
+        )
         assert specs, (
             f"{self._case.id}: no tensors survived the reduced filter "
             f"(layers<{self._num_layers}, experts<{self._num_experts})"
