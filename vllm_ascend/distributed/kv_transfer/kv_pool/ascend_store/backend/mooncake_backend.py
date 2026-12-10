@@ -931,14 +931,23 @@ class MooncakeStoreConfig:
             config = json.load(file)
         master_server_address = os.getenv("MOONCAKE_MASTER", None)
         global_segment_size_env = os.getenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", None)
+        global_segment_size = _parse_global_segment_size(
+            global_segment_size_env
+            if global_segment_size_env is not None
+            else config.get("global_segment_size", DEFAULT_GLOBAL_SEGMENT_SIZE)
+        )
+        # In standalone storage mode (global_segment_size == 0), workers do not
+        # contribute host DRAM to the pool; avoid registering a 1 GiB local host
+        # buffer per worker unless local_buffer_size is explicitly configured.
+        default_local_buffer_size = 0 if global_segment_size == 0 else DEFAULT_LOCAL_BUFFER_SIZE
+        raw_local_buffer_size = config.get("local_buffer_size")
+        local_buffer_size = _parse_global_segment_size(
+            default_local_buffer_size if raw_local_buffer_size is None else raw_local_buffer_size
+        )
         return MooncakeStoreConfig(
             metadata_server=config.get("metadata_server"),
-            global_segment_size=_parse_global_segment_size(
-                global_segment_size_env
-                if global_segment_size_env is not None
-                else config.get("global_segment_size", DEFAULT_GLOBAL_SEGMENT_SIZE)
-            ),
-            local_buffer_size=_parse_global_segment_size(config.get("local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE)),
+            global_segment_size=global_segment_size,
+            local_buffer_size=local_buffer_size,
             protocol=config.get("protocol", "ascend"),
             device_name=config.get("device_name", ""),
             master_server_address=master_server_address
