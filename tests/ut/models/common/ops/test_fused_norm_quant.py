@@ -152,10 +152,9 @@ def test_maybe_fused_rms_norm_quant(monkeypatch, reason):
     monkeypatch.setattr(fq, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(fq, "get_ascend_config", lambda: config)
     monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", reason == "batch_invariant")
-    if reason == "no_linear":
-        linear = None
-    elif reason == "group_size":
+    if reason == "group_size":
         linear.quant_method.quant_method.group_size = 64
+    test_linear = None if reason == "no_linear" else linear
     fallback = torch.zeros_like(hidden)
     fq._fused_norm_quant_producers.cache_clear()
     with (
@@ -163,7 +162,7 @@ def test_maybe_fused_rms_norm_quant(monkeypatch, reason):
         patch.object(fq.torch_npu, "npu_rms_norm", return_value=(fallback,)) as norm,
     ):
         fused = ops.npu.npu_rms_norm_dynamic_mx_quant
-        result = fq.maybe_fused_rms_norm_quant(hidden, weight, 1e-6, linear)
+        result = fq.maybe_fused_rms_norm_quant(hidden, weight, 1e-6, test_linear)
     fq._fused_norm_quant_producers.cache_clear()
     assert result is fallback
     fused.assert_not_called()
