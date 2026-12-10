@@ -33,6 +33,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.ascend_config import is_gdn_pcp_replication_enabled
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -142,7 +143,7 @@ class GDNChunkedPrefillMetadata:
     num_decodes: int = 0
     cu_seqlens_kern: tuple[int, ...] | None = None
     keep_meta: torch.Tensor | None = None
-    head_sharded_pcp: bool = False
+    pcp_full_sequence: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
 
@@ -300,11 +301,13 @@ def _build_non_spec_chunked_prefill_metadata(
     build_device_metadata: bool = True,
 ) -> GDNChunkedPrefillMetadata:
     chunk_indices_chunk64 = prepare_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
-    head_sharded_pcp = isinstance(builder, AscendGDNPCPMetadataBuilder)
+    # Both head-sharded and replicated GDN use PCP's full-sequence recurrence path.
+    pcp_full_sequence = isinstance(builder, AscendGDNPCPMetadataBuilder)
+    replicate_pcp = pcp_full_sequence and is_gdn_pcp_replication_enabled(builder.vllm_config)
     if build_device_metadata:
         parallel = builder.vllm_config.parallel_config
         head_shards = parallel.tensor_parallel_size
-        if head_sharded_pcp:
+        if pcp_full_sequence and not replicate_pcp:
             from vllm_ascend.ops.head_parallel import get_head_parallel_size
 
             head_shards = get_head_parallel_size(parallel)
@@ -376,7 +379,7 @@ def _build_non_spec_chunked_prefill_metadata(
         **device_chunk_metadata,
         cu_seqlens_kern=cu_seqlens_kern,
         keep_meta=keep_meta,
-        head_sharded_pcp=head_sharded_pcp,
+        pcp_full_sequence=pcp_full_sequence,
     )
 
 

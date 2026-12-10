@@ -160,8 +160,9 @@ def chunk_gated_delta_rule_fwd(
             _fs_full[keep_meta] = final_state
             final_state = _fs_full
 
-    # Head-sharded PCP already processes the full token sequence on each rank.
-    if not getattr(prebuilt_meta, "head_sharded_pcp", False) and get_pcp_group().world_size > 1:
+    # PCP full-sequence GDN paths (head-sharded or replicated) already process
+    # the complete token sequence on each rank.
+    if not getattr(prebuilt_meta, "pcp_full_sequence", False) and get_pcp_group().world_size > 1:
         # When integrating mtp, since `mix_qkv` has been split, `num_decode`
         # cannot be directly obtained from the metadata and needs to be recalculated.
         actual_num_decodes = getattr(prebuilt_meta, "num_decodes", None)

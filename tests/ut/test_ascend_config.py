@@ -52,6 +52,8 @@ from vllm_ascend.ascend_config import (
     draft_config_context,
     get_ascend_config,
     init_ascend_config,
+    RecurrentConfig,
+    is_gdn_pcp_replication_enabled,
     is_mega_moe_supported,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -231,6 +233,18 @@ class TestQuantizedAllReduceConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_recurrent_config_schema(self):
+        self.assertFalse(RecurrentConfig().enable_gdn_pcp_replication)
+        self.assertTrue(
+            RecurrentConfig.from_additional_config(
+                {"recurrent_config": {"enable_gdn_pcp_replication": "true"}}
+            ).enable_gdn_pcp_replication
+        )
+        with self.assertRaisesRegex(ValueError, "must be a dict"):
+            RecurrentConfig.from_additional_config({"recurrent_config": True})
+        with self.assertRaises(ValueError):
+            RecurrentConfig(enable_gdn_pcp_replication=True, unknown_option=True)
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):
@@ -2457,6 +2471,40 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
         self.assertFalse(config.rejection_sampler_config.enable_block_verify)
         self.assertEqual(config.rejection_sampler_config.posterior_threshold, 0.8)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_gdn_pcp_replication_config_survives_factory(self, mock_fix):
+        vc = VllmConfig()
+        vc.model_config.architectures = ["Qwen4ExpForCausalLM"]
+        vc.parallel_config.prefill_context_parallel_size = 2
+        vc.additional_config = {"recurrent_config": {"enable_gdn_pcp_replication": "true"}}
+
+        config = init_ascend_config(vc)
+
+        self.assertTrue(config.recurrent_config.enable_gdn_pcp_replication)
+        self.assertTrue(is_gdn_pcp_replication_enabled(vc))
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_gdn_pcp_replication_requires_pcp(self, mock_fix):
+        vc = VllmConfig()
+        vc.model_config.architectures = ["Qwen4ExpForCausalLM"]
+        vc.additional_config = {"recurrent_config": {"enable_gdn_pcp_replication": True}}
+
+        with self.assertRaisesRegex(ValueError, "requires PCP > 1"):
+            init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_gdn_pcp_replication_rejects_other_models(self, mock_fix):
+        vc = VllmConfig()
+        vc.model_config.architectures = ["Qwen3ForCausalLM"]
+        vc.parallel_config.prefill_context_parallel_size = 2
+        vc.additional_config = {"recurrent_config": {"enable_gdn_pcp_replication": True}}
+
+        with self.assertRaisesRegex(ValueError, "only supports Qwen4Exp"):
+            init_ascend_config(vc)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

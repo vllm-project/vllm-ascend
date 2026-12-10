@@ -94,16 +94,18 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
 
 
 class HeadParallelRowLinear(RowParallelLinear):
-    def __init__(self, input_size: int, output_size: int, **kwargs) -> None:
+    def __init__(self, input_size: int, output_size: int, *, shard_pcp: bool = True, **kwargs) -> None:
+        self.shard_pcp = shard_pcp
         self.pcp_group = get_pcp_group()
         self.tp_group = get_tp_group()
-        size = self.tp_group.world_size * self.pcp_group.world_size
+        size = self.tp_group.world_size * self.pcp_group.world_size if shard_pcp else self.tp_group.world_size
+        rank = get_head_parallel_rank() if shard_pcp else self.tp_group.rank_in_group
         # The release RowParallelLinear has no explicit rank/size arguments.
         super().__init__(divide(input_size, size), output_size, disable_tp=True, **kwargs)
         self.input_size = input_size
         self.disable_tp = False
         self.tp_size = size
-        self.tp_rank = get_head_parallel_rank()
+        self.tp_rank = rank
         self.update_param_tp_status()
 
     def forward(self, input_):
@@ -112,7 +114,7 @@ class HeadParallelRowLinear(RowParallelLinear):
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
         # Sequence parallelism defers only TP reduction to the decoder.
-        if self.pcp_group.world_size > 1:
+        if self.shard_pcp and self.pcp_group.world_size > 1:
             output = self.pcp_group.all_reduce(output)
         if self.reduce_results:
             if self.tp_group.world_size > 1:
