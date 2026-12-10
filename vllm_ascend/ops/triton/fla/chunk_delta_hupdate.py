@@ -160,10 +160,10 @@ def chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64(
 
 
 # NOTE: Legacy sequence-sharded PCP state-transition kernel (invoked only from
-# chunk.py when pcp_size > 1 and head_sharded_pcp is False). Currently
-# unreachable in end-to-end model execution because PCP-enabled GDN models use
-# AscendGDNPCPBackend (head_sharded_pcp=True), while AscendGDNFusedAttentionBackend
-# does not enable supports_pcp(). Kept for legacy/unit-test compatibility.
+# chunk.py when pcp_size > 1 and pcp_full_sequence is False). Current PCP-enabled
+# GDN models use AscendGDNPCPBackend and mark the full-sequence path True,
+# including replicated-head mode. AscendGDNFusedAttentionBackend does not enable
+# supports_pcp(). Kept for legacy/unit-test compatibility.
 def chunk_gated_delta_rule_fwd_hupdate(
     k: torch.Tensor,
     w: torch.Tensor,

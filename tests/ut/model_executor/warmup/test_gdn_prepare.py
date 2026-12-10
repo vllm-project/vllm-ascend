@@ -296,10 +296,20 @@ def assert_compile_metadata_matches_runtime_launches(owner, keys, tokens_to_chec
         assert launch["num_tokens"] == tokens
 
 
-@pytest.mark.parametrize("tp,pcp,model_type", [(1, 2, "qwen4_exp"), (2, 4, "qwen4_exp_text")])
-def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, model_type, monkeypatch):
+@pytest.mark.parametrize(
+    "tp,pcp,model_type,replicate_pcp",
+    [
+        (1, 2, "qwen4_exp", False),
+        (2, 4, "qwen4_exp_text", False),
+        (2, 4, "qwen4_exp_text", True),
+    ],
+)
+def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(
+    tp, pcp, model_type, replicate_pcp, monkeypatch
+):
     model = layer(tp=tp, maximum=4096)
     model.vllm_config.model_config.hf_text_config.model_type = model_type
+    model.vllm_config.additional_config = {"recurrent_config": {"enable_gdn_pcp_replication": replicate_pcp}}
     parallel = model.vllm_config.parallel_config
     parallel.tensor_parallel_size = tp
     parallel.prefill_context_parallel_size = pcp
@@ -315,13 +325,18 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     owner = ops.GdnPrepareKernel()
     worker, registry = worker_for_layers(model)
 
+    tp_group = SimpleNamespace(world_size=tp, rank_in_group=0)
+    projection_calls = []
+
     def projection(*args, **kwargs):
+        projection_calls.append(kwargs)
         return SimpleNamespace(
             weight=SimpleNamespace(data=torch.empty(1, 1)),
             params_dtype=torch.bfloat16,
             pcp_group=SimpleNamespace(world_size=pcp),
         )
 
+    monkeypatch.setattr(gdn, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: tp * pcp)
     monkeypatch.setattr(head_parallel, "get_head_parallel_rank", lambda: 0)
     for name in ("HeadParallelColumnLinear", "HeadParallelMergedColumnLinear", "HeadParallelRowLinear"):
@@ -332,17 +347,21 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     with registry.activate():
         assert len(registry) == 0
-        gdn.shard_gdn_heads_over_pcp(model, parallel)
+        gdn.shard_gdn_heads_over_pcp(model, parallel, replicate_pcp=replicate_pcp)
         assert len(registry) == 0
+    expected_head_shards = tp if replicate_pcp else tp * pcp
+    assert model.tp_size == expected_head_shards
+    assert projection_calls[0]["tp_group"] is (tp_group if replicate_pcp else None)
+    assert projection_calls[-1]["shard_pcp"] is (not replicate_pcp)
     # KV-cache initialization constructs the PCP builder after model loading.
     with registry.activate():
         build_metadata(worker.vllm_config, ["0"], builders.AscendGDNPCPMetadataBuilder)
     assert len(registry) == 1
-    final_descriptor = descriptor(tp=tp * pcp, maximum=8192 * pcp)
+    final_descriptor = descriptor(tp=expected_head_shards, maximum=8192 * pcp)
     assert registry._registrations[owner] == [((final_descriptor,), {})]
     registered_descriptor = registry._registrations[owner][0][0][0]
     keys = owner.get_warmup_keys(registered_descriptor)
-    assert {key.width for key in keys} == {8192 // (tp * pcp)}
-    assert {key.heads for key in keys} == {32 // (tp * pcp)}
+    assert {key.width for key in keys} == {8192 // expected_head_shards}
+    assert {key.heads for key in keys} == {32 // expected_head_shards}
     gathered_counts = (pcp, 4 * pcp, 16 * pcp, 1024 * pcp, 8192, 8193, 8192 * pcp)
     assert_compile_metadata_matches_runtime_launches(owner, keys, gathered_counts)

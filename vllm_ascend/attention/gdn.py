@@ -27,7 +27,7 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
@@ -186,8 +186,10 @@ def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
     return _get_base_conv1d(layer).get_parameter(_PACKED_CONV_WEIGHT_NAME)
 
 
-def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
-    """Configure the Qwen4Exp GDN layer before checkpoint weights are loaded."""
+def shard_gdn_heads_over_pcp(
+    layer: nn.Module, parallel_config, *, replicate_pcp: bool = False
+) -> None:
+    """Configure Qwen4Exp GDN heads as TP×PCP-sharded or TP-sharded/PCP-replicated."""
     from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 
     from vllm_ascend.ops.head_parallel import (
@@ -198,12 +200,25 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         get_head_parallel_size,
     )
 
-    layer.tp_size = get_head_parallel_size(parallel_config)
-    layer.tp_rank = get_head_parallel_rank()
+    tp_group = get_tp_group()
+    if replicate_pcp:
+        # Every PCP rank owns the same TP-local heads and recurrent state.
+        # The existing GDN token gather gives each rank the complete sequence.
+        layer.tp_size = tp_group.world_size
+        layer.tp_rank = tp_group.rank_in_group
+        projection_tp_group = tp_group
+    else:
+        layer.tp_size = get_head_parallel_size(parallel_config)
+        layer.tp_rank = get_head_parallel_rank()
+        projection_tp_group = None
     prefix = layer.prefix
     qkv_sizes = [layer.key_dim, layer.key_dim, layer.value_dim]
     layer.conv1d = HeadParallelColumnLinear(
-        layer.conv_kernel_size, sum(qkv_sizes), bias=False, prefix=f"{prefix}.conv1d"
+        layer.conv_kernel_size,
+        sum(qkv_sizes),
+        bias=False,
+        tp_group=projection_tp_group,
+        prefix=f"{prefix}.conv1d",
     )
     layer.conv1d.weight.data = layer.conv1d.weight.data.unsqueeze(1)
     layer.conv1d.weight.weight_loader = mamba_v2_sharded_weight_loader(
@@ -215,6 +230,7 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         [*qkv_sizes, layer.value_dim],
         bias=False,
         quant_config=layer.quant_config,
+        tp_group=projection_tp_group,
         prefix=f"{prefix}.in_proj_qkvz",
     )
     layer.in_proj_ba = HeadParallelMergedColumnLinear(
@@ -222,6 +238,7 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         [layer.num_v_heads] * 2,
         bias=False,
         quant_config=layer.quant_config,
+        tp_group=projection_tp_group,
         prefix=f"{prefix}.in_proj_ba",
     )
     loader = mamba_v2_sharded_weight_loader([(layer.num_v_heads, 0, False)], layer.tp_size, layer.tp_rank)
@@ -238,6 +255,7 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         reduce_results=layer.out_proj.reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
+        shard_pcp=not replicate_pcp,
     )
 
 
@@ -651,8 +669,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if attn_metadata is None:
             # V1 profile run
             return
-        head_sharded_pcp = hasattr(getattr(self, "out_proj", None), "pcp_group")
-        if head_sharded_pcp and self.prefix not in attn_metadata:
+        pcp_full_sequence = hasattr(getattr(self, "out_proj", None), "pcp_group")
+        if pcp_full_sequence and self.prefix not in attn_metadata:
             # MRV2 profiling may omit the recurrent layers from the metadata.
             return
 
@@ -748,8 +766,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             mixed_qkv_spec = output_spec
 
-        # A head-sharded layer already sees every request in causal order.
-        exchange_conv_state = get_pcp_group().world_size > 1 and not head_sharded_pcp
+        # A PCP-gathered GDN layer already sees every request in causal order.
+        exchange_conv_state = get_pcp_group().world_size > 1 and not pcp_full_sequence
         split_conv = (
             not has_spec_decode
             and attn_metadata.num_prefills > 0
@@ -1088,7 +1106,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             supports_fused_prefill = (
                 query_non_spec.dtype == torch.bfloat16
                 and not use_checkpoint_prefill
-                and (head_sharded_pcp or get_pcp_group().world_size == 1)
+                and (pcp_full_sequence or get_pcp_group().world_size == 1)
             )
             use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL

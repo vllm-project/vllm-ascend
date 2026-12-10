@@ -26,6 +26,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import is_gdn_pcp_replication_enabled
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -104,6 +105,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
+        replicate_gdn_pcp = is_gdn_pcp_replication_enabled(vllm_config)
+        if replicate_gdn_pcp and not use_pcp:
+            raise ValueError("recurrent_config.enable_gdn_pcp_replication requires PCP > 1")
         if use_pcp:
             if parallel.decode_context_parallel_size != 1:
                 raise NotImplementedError("Qwen4Exp PCP requires DCP=1")
@@ -111,9 +115,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
             from vllm_ascend.ops.head_parallel import get_head_parallel_size
 
             text_config = vllm_config.model_config.hf_text_config
-            head_shards = get_head_parallel_size(parallel)
+            head_shards = parallel.tensor_parallel_size if replicate_gdn_pcp else get_head_parallel_size(parallel)
             if text_config.linear_num_key_heads % head_shards or text_config.linear_num_value_heads % head_shards:
-                raise ValueError("Qwen4Exp GDN key and value heads must be divisible by TP * PCP")
+                raise ValueError(f"Qwen4Exp GDN key and value heads must be divisible by {head_shards} head shards")
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
@@ -123,7 +127,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
 
             for layer in self.layers[self.start_layer : self.end_layer]:
                 if hasattr(layer, "linear_attn"):
-                    shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+                    shard_gdn_heads_over_pcp(layer.linear_attn, parallel, replicate_pcp=replicate_gdn_pcp)
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.
@@ -218,7 +222,10 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
         upstream_shape = super().get_gdn_mamba_state_shape_from_config
-        if vllm_config.parallel_config.prefill_context_parallel_size == 1:
+        if (
+            vllm_config.parallel_config.prefill_context_parallel_size == 1
+            or is_gdn_pcp_replication_enabled(vllm_config)
+        ):
             return upstream_shape(vllm_config)
         from vllm_ascend.ops.head_parallel import get_head_sharded_state_shape
 

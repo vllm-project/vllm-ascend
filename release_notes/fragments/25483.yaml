@@ -1,0 +1,11 @@
+pr: 25483
+entries:
+  - category: feature
+    text: >-
+      Add the opt-in recurrent_config.enable_gdn_pcp_replication option for
+      Qwen4Exp (Qwen3.8-Flash-Next) with PCP greater than one. Each PCP rank
+      independently runs its TP-local GDN heads over the complete sequence;
+      GDN output reduction is TP-only while HC, MoE and other PCP execution
+      remain unchanged. The option is disabled by default and increases
+      per-rank GDN weight, recurrent-state memory and compute.
+    model: Qwen3.8-Flash-Next

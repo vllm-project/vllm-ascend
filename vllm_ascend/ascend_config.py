@@ -89,6 +89,41 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
+@config
+class RecurrentConfig:
+    """Experimental recurrent-layer execution options."""
+
+    enable_gdn_pcp_replication: bool = False
+
+    @classmethod
+    def from_additional_config(cls, additional_config: dict[str, Any]) -> RecurrentConfig:
+        recurrent_config = additional_config.get("recurrent_config")
+        if recurrent_config is None:
+            recurrent_config = {}
+        if not isinstance(recurrent_config, dict):
+            raise ValueError(
+                "additional_config.recurrent_config must be a dict, "
+                f"got {type(recurrent_config).__name__}."
+            )
+        return cls(**recurrent_config)
+
+    def validate_runtime(self, vllm_config: VllmConfig) -> None:
+        if not self.enable_gdn_pcp_replication:
+            return
+        if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
+            raise ValueError("recurrent_config.enable_gdn_pcp_replication requires PCP > 1")
+        model_config = getattr(vllm_config, "model_config", None)
+        architectures = getattr(model_config, "architectures", None) or []
+        if not any(architecture.startswith("Qwen4Exp") for architecture in architectures):
+            raise ValueError("recurrent_config.enable_gdn_pcp_replication only supports Qwen4Exp models")
+
+
+def is_gdn_pcp_replication_enabled(vllm_config: VllmConfig) -> bool:
+    """Read the opt-in GDN PCP replication switch from recurrent_config."""
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    return RecurrentConfig.from_additional_config(additional_config).enable_gdn_pcp_replication
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -638,6 +673,9 @@ class AscendConfig:
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
+            "recurrent_config": {
+                "enable_gdn_pcp_replication": false
+            },
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
@@ -831,6 +869,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    recurrent_config: RecurrentConfig = dataclasses.field(default_factory=RecurrentConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
@@ -904,6 +943,7 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
+        self.recurrent_config.validate_runtime(vc)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
