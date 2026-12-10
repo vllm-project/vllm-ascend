@@ -14,7 +14,6 @@ import torch
 from einops import rearrange
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
-from vllm.third_party.flash_linear_attention.ops.utils import SUPPRESS_LEVEL
 
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_h  # noqa: F401
 from .chunk_delta_hupdate import chunk_gated_delta_rule_fwd_hupdate
@@ -43,6 +42,12 @@ def chunk_gated_delta_rule_fwd(
     use_triton_recurrence: bool = False,
     checkpoint_state_dtype: torch.dtype = torch.float32,
 ):
+    # Deferred import: the upstream module runs a triton device query at
+    # import time, which would initialize the NPU before the worker has
+    # selected the device (#19210). Importing it here keeps the kernel
+    # override table loadable without device side effects.
+    from vllm.third_party.flash_linear_attention.ops.utils import SUPPRESS_LEVEL
+
     chunk_size = 64
     block_indices_cumsum = None if prebuilt_meta is None else prebuilt_meta.block_indices_cumsum
     cu_seqlens_host = None if prebuilt_meta is None else prebuilt_meta.cu_seqlens_host
@@ -342,12 +347,20 @@ def chunk_gated_delta_rule(
     initial_state: torch.Tensor = None,
     output_final_state: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
-    prebuilt_meta=None,
-    head_first: bool = False,
-    use_qk_l2norm_in_kernel: bool = False,
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
     core_attn_out: torch.Tensor | None = None,
+    # vLLM pin 65ada0c40 grew the original signature with in-place
+    # per-chunk state export; the names mirror the caller-facing
+    # contract even where NPU behavior is not wired yet (see body).
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    # NPU-only parameters stay in the tail with defaults so a
+    # keyword-only [grid] relaunch binds every upstream argument to
+    # its slot (plain callers pass both by name).
+    prebuilt_meta=None,
+    head_first: bool = False,
 ):
     r"""
     Args:
@@ -373,6 +386,15 @@ def chunk_gated_delta_rule(
         cu_seqlens (torch.LongTensor):
             Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
             consistent with the FlashAttention API.
+        checkpoint_state (Optional[torch.Tensor]):
+            Contiguous buffer of shape `[N, H, V, K]`; row `n` receives the state of
+            sequence `n` after `checkpoint_offsets[n]` tokens. Accepted to mirror the
+            original signature; in-place export through this wrapper is not wired on
+            NPU yet and raises `NotImplementedError`. The NPU GDN attention path
+            exports the same snapshots via `chunk_gated_delta_rule_checkpoint`.
+        checkpoint_offsets (Optional[torch.Tensor]):
+            Token offsets of shape `[N]`, `0` for none. Only multiples of the 64-token
+            chunk below the sequence length are stored.
         head_first (Optional[bool]):
             Whether the inputs are in the head-first format, which is not supported for variable-length inputs.
             Default: `False`.
@@ -442,6 +464,20 @@ def chunk_gated_delta_rule(
                 f"chunk_gated_delta_rule: The number of initial states is expected to be equal to the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}."
             )
+    if (checkpoint_state is None) != (checkpoint_offsets is None):
+        raise ValueError("checkpoint_state and checkpoint_offsets go together")
+    if checkpoint_state is not None:
+        # The NPU checkpoint pipeline (ops/gdn_checkpoint.py) exports the
+        # same per-chunk FP32 snapshots through the dedicated
+        # chunk_gated_delta_rule_checkpoint entry with prebuilt device
+        # chunk metadata. Wiring the upstream-style plain-call form needs
+        # metadata this wrapper cannot synthesize yet, so refuse loudly
+        # instead of dropping the export silently.
+        raise NotImplementedError(
+            "chunk_gated_delta_rule: in-place checkpoint_state export is not "
+            "wired on NPU; use chunk_gated_delta_rule_checkpoint with "
+            "prebuilt chunk metadata (ops/gdn_checkpoint.py)."
+        )
     if scale is None:
         scale = k.shape[-1] ** -0.5
     o, final_state = ChunkGatedDeltaRuleFunction.apply(

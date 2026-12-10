@@ -33,7 +33,10 @@ def initialize_worker_dma(worker) -> None:
             if slots.dtype == torch.int32:
                 staging.slots = torch.empty(staging.slots.shape, dtype=slots.dtype, device="cpu", pin_memory=True)
     worker._ascend_recycled_invalidator = RecycledGroupInvalidator.bind(worker)
-    _install_ascend_hisparse_runtime_hooks()
+    if any(
+        getattr(cache.runtime, "_ascend_v41_legacy_runtime", False) for cache in getattr(worker, "cache_handles", ())
+    ):
+        _install_ascend_hisparse_runtime_hooks()
 
 
 def _ascend_update_hisparse_residency(residency, updates, request_ids, request_state_indices) -> None:
@@ -42,7 +45,7 @@ def _ascend_update_hisparse_residency(residency, updates, request_ids, request_s
     batch_rows = {req_id: row for row, req_id in enumerate(request_ids)}
     num_groups = residency.shape[0]
     rows, pages = [], []
-    block_ids = [[] for _ in range(num_groups)]
+    block_ids: list[list[int]] = [[] for _ in range(num_groups)]
     for req_id, update in updates.items():
         rows.append(batch_rows[req_id])
         pages.extend(update.pages)
@@ -69,6 +72,8 @@ def _install_ascend_hisparse_runtime_hooks() -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as hisparse_worker
     from vllm.v1.hisparse import runtime as hisparse_runtime
 
+    if not hasattr(hisparse_runtime, "current_stream"):
+        return
     if hasattr(torch, "npu"):
         hisparse_runtime.current_stream = torch.npu.current_stream
     hisparse_runtime.update_hisparse_residency = _ascend_update_hisparse_residency

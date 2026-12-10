@@ -17,10 +17,11 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
 )
-from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+from vllm_ascend.hisparse.backend import AscendHiSparseBackend, initialize_worker_dma
 from vllm_ascend.hisparse.worker import (
     AscendHiSparseConnectorWorker,
     _ascend_storage_block_size,
+    _invalidate_written_storage_rows,
     compressed_row_mirror_spans,
 )
 from vllm_ascend.models.deepseek_v41.hisparse import (
@@ -35,6 +36,7 @@ from vllm_ascend.models.deepseek_v41.hisparse import (
     prepare_source_write_kv,
     resident_write_slots,
     resolve_attention,
+    resolve_native_specs,
 )
 
 
@@ -306,6 +308,22 @@ def test_backend_prepare_kv_cache_views_invokes_registered_hook_once():
     assert hook.call_count == 1
 
 
+def test_written_hot_invalidation_uses_source_storage_rows():
+    c1, c2 = object(), object()
+    invalidate = MagicMock()
+    slots = torch.tensor([384, 385, -1, 511, 512])
+    requests = torch.tensor([0, 0, 1, 1, 2])
+
+    _invalidate_written_storage_rows(invalidate, {id(c2): 2}, [c1, c2], slots, requests)
+
+    c1_call, c2_call = invalidate.call_args_list
+    assert c1_call.args[0] == [c1]
+    assert c1_call.args[1] is slots
+    assert c2_call.args[0] == [c2]
+    assert c2_call.args[1].tolist() == [-1, 192, -1, 255, -1]
+    assert c1_call.args[2] is c2_call.args[2] is requests
+
+
 def test_compressed_row_mirror_spans_c2():
     blocks, offsets, dst_rows, counts = compressed_row_mirror_spans(
         np.array([0, 4, 128], dtype=np.int64),
@@ -402,9 +420,12 @@ def test_resolve_attention_resets_swap_step_for_shared_source_index_groups():
         torch.zeros((2, 4), dtype=torch.int32),
         torch.tensor([128, 128], dtype=torch.int32),
     )
-    logical_indices = torch.zeros((12, 4), dtype=torch.int32)
-    for _ in range(5):
-        resolve_attention(handle, meta, logical_indices, new_index_group=True)
+    for group in range(5):
+        indices = torch.full((12, 4), group, dtype=torch.int32)
+        resolved = resolve_attention(handle, meta, indices, new_index_group=True)
+        follower = resolve_attention(handle, meta, indices, new_index_group=False)
+        assert follower is resolved
+        torch.testing.assert_close(follower[2], indices)
     assert state["calls"] == 5
 
 
@@ -470,3 +491,91 @@ def test_mla_indexer_state_content_size_bytes_prevents_scale_overlap():
     for idx, name in enumerate(specs, start=1):
         key, scale = kv_caches[name]
         assert torch.all(key == idx * 10) and torch.all(scale == idx * 10 + 1)
+
+def test_cache_groups_rejects_partly_missing_source_list():
+    config = _vllm_config_with_sources([2, 20])
+    config.model_config = SimpleNamespace(hf_config=SimpleNamespace(index_topk=512))
+    specs = {"model.layers.20.self_attn.long_kv_cache": _mla_spec(tokens_per_state=1)}
+    with pytest.raises(ValueError, match=r"absent from this model: \[2\]"):
+        cache_groups(config, specs)
+
+
+def test_native_specs_preserve_managers_for_derived_pages(monkeypatch):
+    from vllm.v1.hisparse import layout
+
+    if not hasattr(layout, "get_hisparse_page_layer_configs"):
+        pytest.skip("Native HiSparse layer configs are not present on the release Core")
+    config = _vllm_config_with_sources()
+    config.model_config = SimpleNamespace(hf_config=SimpleNamespace(index_topk=512))
+    selected = "model.layers.20.self_attn.long_kv_cache"
+    other = "model.layers.2.self_attn.long_kv_cache"
+    indexer = "model.layers.20.self_attn.indexer.k_cache"
+    specs = {
+        selected: _mla_spec(tokens_per_state=1),
+        other: _mla_spec(cache_role=SparseCacheRole.SPARSE),
+        indexer: _mla_spec(cache_role=SparseCacheRole.INDEXER),
+    }
+
+    @dataclass
+    class LayerConfig:
+        spec: object
+
+    resident = LayerConfig(object())
+    hot = LayerConfig(object())
+
+    def derive(config, selected_configs):
+        assert set(selected_configs) == {selected, indexer}
+        assert selected_configs[selected].spec.cache_role is SparseCacheRole.SPARSE
+        return {"resident": resident, "hot": hot}
+
+    monkeypatch.setattr(layout, "get_hisparse_page_layer_configs", derive)
+    layouts, configs = resolve_native_specs(config, specs, {name: LayerConfig(spec) for name, spec in specs.items()})
+    assert layouts.keys() == configs.keys()
+    assert configs["resident"] is resident
+    assert configs["hot"] is hot
+    assert layouts[other].cache_role is None
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_mixed_source_page_dma_descriptors(restore):
+    c1 = torch.empty((5, 128, 8), dtype=torch.uint8)
+    c2 = torch.empty((5, 64, 8), dtype=torch.uint8)
+    host1 = torch.empty((128 * 6, 8), dtype=torch.uint8)
+    host2 = torch.empty((64 * 6, 8), dtype=torch.uint8)
+    descriptors = SimpleNamespace(
+        src_np=np.empty(2, dtype=np.uint64),
+        dst_np=np.empty(2, dtype=np.uint64),
+        sizes_np=np.empty(2, dtype=np.uint64),
+    )
+    worker = SimpleNamespace(
+        kernel_block_size=128,
+        cache_handles=tuple(
+            SimpleNamespace(
+                runtime=SimpleNamespace(resident_source_index=i, _ascend_storage_block_size=rows),
+            )
+            for i, rows in enumerate((128, 64))
+        ),
+        resident_caches=(c1, c2),
+        host_caches=(host1, host2),
+        _acquire_dma_descriptors=MagicMock(return_value=descriptors),
+    )
+    transfers = [SimpleNamespace(host_block_id=2, resident_block_ids=(3, 4))]
+    actual, count = AscendHiSparseConnectorWorker._build_page_dma_descriptors(worker, transfers, restore=restore)
+    host_ptrs = [host1[256].data_ptr(), host2[128].data_ptr()]
+    resident_ptrs = [c1[3].data_ptr(), c2[4].data_ptr()]
+    assert count == 2
+    expected_src, expected_dst = (host_ptrs, resident_ptrs) if restore else (resident_ptrs, host_ptrs)
+    assert actual.src_np.tolist() == expected_src
+    assert actual.dst_np.tolist() == expected_dst
+    assert actual.sizes_np.tolist() == [128 * 8, 64 * 8]
+
+@pytest.mark.parametrize("legacy_v41", [False, True])
+def test_runtime_hooks_require_a_legacy_v41_handle(legacy_v41):
+    handle = SimpleNamespace(runtime=SimpleNamespace(_ascend_v41_legacy_runtime=legacy_v41))
+    worker = SimpleNamespace(is_host_writer=False, cache_handles=[handle])
+    with (
+        patch("vllm_ascend.hisparse.recycled_invalidate.RecycledGroupInvalidator.bind"),
+        patch("vllm_ascend.hisparse.backend._install_ascend_hisparse_runtime_hooks") as install,
+    ):
+        initialize_worker_dma(worker)
+    assert install.call_count == int(legacy_v41)

@@ -401,17 +401,29 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # visible token count; earlier rows follow from CANN's causal mask.
         local_visible = seq_lens_cpu[active] - (query_lens_cpu[active] - local_stops[active]).clamp(min=0)
         active_indices = torch.nonzero(active, as_tuple=False).flatten()
-        block_table = common_attn_metadata.block_table_tensor[:num_reqs].index_select(
-            0, active_indices.to(common_attn_metadata.block_table_tensor.device)
-        )
+        cum_query_lens = torch.cumsum(local_query_lens, dim=0)
+        seq_lens = local_visible // self.compress_ratio
+        pool_tail = local_visible % self.compress_ratio
+        block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        if self.device.type == "npu" and block_table.device == self.device:
+            # Avoid synchronizing with the preceding step's queued compute.
+            row_metadata = torch.stack((active_indices, cum_query_lens, seq_lens, pool_tail)).pin_memory()
+            device_metadata = row_metadata.to(self.device, non_blocking=True)
+            active_indices, cum_query_lens, seq_lens, pool_tail = device_metadata.unbind(0)
+            block_table = block_table.index_select(0, active_indices)
+        else:
+            block_table = block_table.index_select(0, active_indices.to(block_table.device))
+            cum_query_lens = cum_query_lens.to(self.device)
+            seq_lens = seq_lens.to(self.device)
+            pool_tail = pool_tail.to(self.device)
         return AscendIndexerKPoolRowShard(
             start=start,
             stop=stop,
             sizes=sizes,
             positions=common_attn_metadata.positions[start:stop],
-            cum_query_lens=torch.cumsum(local_query_lens, dim=0).to(self.device),
-            seq_lens=(local_visible // self.compress_ratio).to(self.device),
-            pool_tail=(local_visible % self.compress_ratio).to(self.device),
+            cum_query_lens=cum_query_lens,
+            seq_lens=seq_lens,
+            pool_tail=pool_tail,
             block_table=block_table,
         )
 

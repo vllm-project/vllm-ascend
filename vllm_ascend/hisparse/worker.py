@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import numpy as np
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
 
 from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
+from vllm_ascend.utils import vllm_version_is
 
 
 def compressed_row_mirror_spans(
@@ -41,6 +44,20 @@ def _ascend_storage_block_size(cache, default: int) -> int:
     return cache.view.block_size if getattr(cache, "view", None) is not None else default
 
 
+def _invalidate_written_storage_rows(invalidate, ratios, leaders, logical_slots, req_id_per_token):
+    """Invalidate only the physical Host rows written by each source."""
+    groups = {}
+    for runtime in leaders:
+        groups.setdefault(ratios.get(id(runtime), 1), []).append(runtime)
+    for ratio, runtimes in groups.items():
+        slots = logical_slots
+        if ratio != 1:
+            # The last token of a compression group completes its stored row.
+            written = (slots >= 0) & (slots.remainder(ratio) == ratio - 1)
+            slots = torch.where(written, slots // ratio, -1)
+        invalidate(runtimes, slots, req_id_per_token)
+
+
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     def initialize(
         self,
@@ -53,12 +70,14 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         *,
         shared_host_region=None,
         is_host_writer=True,
+        host_leader_rank=0,
     ):
         pool = cache_handles[0].runtime.host_pool
         manager = None
         if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
             manager = AscendHiSparseOffloadManager.from_host_pool(pool)
             is_host_writer = manager.is_host_writer
+        host_leader_kwargs = {} if vllm_version_is("0.34.0") else {"host_leader_rank": host_leader_rank}
         super().initialize(
             cache_handles,
             cache_layer_names,
@@ -68,7 +87,19 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             pinned_host_pools,
             shared_host_region=None,
             is_host_writer=is_host_writer,
+            **host_leader_kwargs,
         )
+        ratios = {}
+        for cache in cache_handles:
+            runtime = cache.runtime
+            storage_rows = getattr(runtime, "_ascend_storage_block_size", None)
+            logical_rows = getattr(runtime, "_ascend_logical_block_size", None)
+            if storage_rows and logical_rows and storage_rows != logical_rows:
+                ratios[id(runtime)] = logical_rows // storage_rows
+        if ratios:
+            self._invalidate_written_slots = partial(
+                _invalidate_written_storage_rows, self._invalidate_written_slots, ratios
+            )
         self.cache_layer_names = tuple(cache_layer_names)
         self.shared_host_region = manager.shared_region if manager is not None else None
         self._host_write_sync = (

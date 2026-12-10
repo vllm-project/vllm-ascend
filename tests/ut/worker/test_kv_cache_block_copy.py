@@ -70,6 +70,26 @@ def test_copy_kv_cache_blocks_skips_none_entries():
     torch.testing.assert_close(cache[2], before[0])
 
 
+@pytest.mark.parametrize("pairs", [[(1, 2)], [(1, 2), (1, 3)]])
+@pytest.mark.parametrize("stride", [6, 12], ids=["contiguous", "strided"])
+def test_copy_disjoint_pages_without_staging(monkeypatch, pairs, stride):
+    pages, kernel_blocks, payload = 4, 3, 6
+    storage = torch.arange(pages * kernel_blocks * stride)
+    rows = storage.view(pages, kernel_blocks, stride)
+    cache = rows.view(-1, stride)[:, :payload]
+    expected = rows.clone()
+    for source, destination in pairs:
+        expected[destination, :, :payload] = rows[source, :, :payload]
+
+    def fail_staging(*args, **kwargs):
+        pytest.fail("Disjoint pages do not need a source snapshot")
+
+    monkeypatch.setattr(torch, "stack", fail_staging)
+    copy_kv_cache_blocks_inplace([cache], pages, [KVCacheBlockCopy(*pair) for pair in pairs])
+
+    torch.testing.assert_close(rows, expected, rtol=0, atol=0)
+
+
 def test_copy_kv_cache_blocks_copies_complete_physical_pages():
     """A physical page can contain multiple kernel-level cache blocks."""
     num_blocks = 4

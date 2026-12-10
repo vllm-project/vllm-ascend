@@ -42,6 +42,7 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
 
     owner = SimpleNamespace(
         layer_name="main",
+        hisparse_cache=None,
         kv_cache=(torch.zeros(1), torch.zeros(1)),
         indexer=Indexer(),
         topk_indices_buffer=torch.zeros(2, 4, dtype=torch.int32),

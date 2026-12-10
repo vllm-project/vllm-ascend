@@ -18,19 +18,25 @@ import torch
 import zmq
 from vllm.config import KVTransferConfig
 from vllm.utils.network_utils import make_zmq_path
-from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import ROUTER
 from zmq.sugar.socket import Socket
 
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
     is_kv_cache_spec_uniform,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    AscendSlidingWindowMLASpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     MAX_REQUESTS_PER_PEER_HANDLER,
     GroupPull,
@@ -54,7 +60,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     transfer_groups_need_independent_block_ids,
     zmq_ctx,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
@@ -398,17 +404,20 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             index_layer: index_spec,
         }
         self.assertFalse(is_kv_cache_spec_uniform(layer_specs))
-        uniform_spec = UniformTypeKVCacheSpecs(
-            block_size=128,
-            kv_cache_specs=layer_specs,
-        )
+        uniform_spec = UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=layer_specs)
+        if vllm_version_is("0.34.0"):
+            groups = [KVCacheGroupSpec(layer_names=list(layer_specs), kv_cache_spec=uniform_spec)]
+        else:
+            from vllm.v1.kv_cache_interface import KVCacheGroup
+
+            groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layer_specs))]
         vllm_config = MockVllmConfig()
         vllm_config.cache_config.num_gpu_blocks_override = None
         num_blocks = 10
-        allocated_config = get_kv_cache_config_from_groups(
+        allocated_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config,
-            [KVCacheGroupSpec(layer_names=list(layer_specs), kv_cache_spec=uniform_spec)],
-            available_memory=uniform_spec.page_size_bytes * num_blocks,
+            groups,
+            num_blocks,
         )
         placements = {
             layer: tensor
@@ -1880,6 +1889,7 @@ def wire_transfer_contract(monkeypatch, request):
     """
     module = sys.modules[MooncakeConnectorWorker.__module__]
     config = MockVllmConfig()
+    config.parallel_config.enable_fault_tolerance = False
     config.parallel_config.tensor_parallel_size = 1
     config.model_config.hf_text_config.num_key_value_heads = 1
     config.model_config.hf_text_config.num_hidden_layers = 1
@@ -4114,6 +4124,201 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         # scale 1: remote kernels [3,4,5] -> skip 1 -> [4,5]; local [1,2]; min -> 2.
         self.assertEqual(local_ids, [([1, 2],)])
         self.assertEqual(remote_ids, [([4, 5],)])
+
+    def test_serialized_cache_specs_preserve_transfer_geometry(self):
+        specs = (
+            AscendSlidingWindowMLASpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=512,
+                dtype=torch.bfloat16,
+                sliding_window=128,
+            ),
+            *(
+                AscendMLAAttentionSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=512,
+                    dtype=torch.bfloat16,
+                    tokens_per_state=ratio,
+                )
+                for ratio in (2, 128)
+            ),
+        )
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        for spec in specs:
+            with self.subTest(spec=type(spec).__name__):
+                group = types.SimpleNamespace(layer_names=["layer_0"], kv_cache_spec=spec)
+                serialized = worker._serialize_kv_group_spec(group)
+                # dtype must not collapse the entire dataclass into repr().
+                self.assertEqual(serialized["kv_cache_spec"]["block_size"], 128)
+                if isinstance(spec, AscendSlidingWindowMLASpec):
+                    self.assertEqual(serialized["kv_cache_spec"]["sliding_window"], 128)
+                else:
+                    # Native block_size already counts original tokens;
+                    # compression reduces rows within a page, not page count.
+                    self.assertEqual(spec.num_states, 128 // spec.tokens_per_state)
+                    self.assertEqual(worker._group_compress_ratio(serialized), 1)
+                    meta = types.SimpleNamespace(
+                        local_block_ids=([5, 6, 7],),
+                        local_full_block_ids=([5, 6, 7],),
+                        remote_block_ids=([36, 37, 38],),
+                        num_computed_tokens=0,
+                        num_external_tokens=290,
+                        num_prompt_blocks=3,
+                        remote_block_size=128,
+                    )
+                    self.assertEqual(
+                        worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, serialized),
+                        ([5, 6, 7], [36, 37, 38]),
+                    )
+
+    def test_legacy_repr_spec_keeps_full_attention_mapping(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        group_spec = {"kv_cache_spec_type": "FullAttentionSpec", "block_size": 128, "kv_cache_spec": "legacy repr"}
+        meta = types.SimpleNamespace(
+            local_block_ids=([5],),
+            local_full_block_ids=([5],),
+            remote_block_ids=([36],),
+            num_computed_tokens=0,
+            num_external_tokens=128,
+            num_prompt_blocks=1,
+            remote_block_size=128,
+        )
+        self.assertEqual(worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, group_spec), ([5], [36]))
+
+    def test_circular_state_pages_keep_their_physical_block_ids(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        spec = CircularBufferSpec(block_size=32, num_kv_heads=1, head_size=512, dtype=torch.float32)
+        group = types.SimpleNamespace(layer_names=["layer_0"], kv_cache_spec=spec)
+        serialized = worker._serialize_kv_group_spec(group)
+        meta = types.SimpleNamespace(
+            local_block_ids=([1000],),
+            local_full_block_ids=([1000],),
+            remote_block_ids=([10000],),
+            num_computed_tokens=0,
+            num_external_tokens=290,
+            num_prompt_blocks=3,
+            remote_block_size=128,
+        )
+        self.assertEqual(
+            worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, serialized),
+            ([1000], [10000]),
+        )
+
+    def test_non_cp_sliding_window_tail_uses_absolute_prompt_positions(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        group_spec = {
+            "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+            "block_size": 128,
+            "kv_cache_spec": {"layer_0": {"sliding_window": 128}},
+        }
+        # The sender clips SWA tables to their non-null window tail. The
+        # receiver retains the absolute positions in its full block table.
+        for prompt_blocks, full_ids, local_ids, remote_ids, num_tokens in (
+            (3, [0, 5, 6], [5, 6], [36, 37], 290),
+            (3, [0, 5, 6], [5, 6], [35, 36, 37], 256),
+            (8, [0] * 6 + [5, 6], [5, 6], [36, 37], 1000),
+        ):
+            with self.subTest(num_tokens=num_tokens):
+                meta = types.SimpleNamespace(
+                    local_block_ids=(local_ids,),
+                    local_full_block_ids=(full_ids,),
+                    remote_block_ids=(remote_ids,),
+                    num_computed_tokens=0,
+                    num_external_tokens=num_tokens,
+                    num_prompt_blocks=prompt_blocks,
+                    remote_block_size=128,
+                )
+                local, remote = worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, group_spec)
+                expected_local = local_ids if num_tokens != 256 else [5]
+                expected_remote = [36, 37] if num_tokens != 256 else [36]
+                self.assertEqual(local, expected_local)
+                self.assertEqual(remote, expected_remote)
+
+    def test_non_cp_rejects_insufficient_remote_pages(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        for window, full_ids, remote_ids, num_tokens in (
+            (0, [5, 6], [36], 256),
+            (128, [0] * 6 + [5, 6], [37], 1000),
+        ):
+            with self.subTest(sliding_window=window):
+                group_spec = {
+                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "block_size": 128,
+                    "kv_cache_spec": {"layer_0": {"sliding_window": window}},
+                }
+                meta = types.SimpleNamespace(
+                    local_block_ids=([5, 6],),
+                    local_full_block_ids=(full_ids,),
+                    remote_block_ids=(remote_ids,),
+                    num_computed_tokens=0,
+                    num_external_tokens=num_tokens,
+                    num_prompt_blocks=len(full_ids),
+                    remote_block_size=128,
+                )
+                with self.assertRaisesRegex(ValueError, "Insufficient remote KV blocks for PD transfer"):
+                    worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, group_spec)
+
+    def test_small_swa_pages_preserve_producer_geometry_in_handoff(self):
+        producer = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
+        producer.block_size = 128
+        producer.group_transfer_info = [
+            GroupTransferInfo(128, 0, False),
+            GroupTransferInfo(8, 2, False),
+        ]
+        producer.dcp_size = producer.pcp_size = producer.tp_size = 1
+        producer.engine_id = "producer"
+        producer.side_channel_host = "127.0.0.1"
+        producer.side_channel_port = 9000
+        producer.multi_nodes_meta_mapping = {}
+        producer._reqs_need_send = {}
+        producer._reqs_need_recv = {}
+        request = types.SimpleNamespace(
+            request_id="small-swa",
+            prompt_token_ids=list(range(63)),
+            output_token_ids=[1],
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            kv_transfer_params={"do_remote_decode": True},
+        )
+        delayed, params = producer.request_finished(request, ([9, 99], [0] * 6 + [36, 37, 999]))
+        self.assertTrue(delayed)
+        self.assertIsNotNone(params)
+        assert params is not None
+        self.assertEqual(params["remote_block_ids"], ([9], [36, 37]))
+        self.assertEqual(params["remote_group_page_tokens"], [128, 8])
+        self.assertEqual(params["remote_group_first_pages"], [0, 6])
+        metadata = MooncakeConnectorMetadata()
+        metadata.add_new_req(
+            request.request_id,
+            ([49], [5, 6]),
+            63,
+            params,
+            local_full_block_ids=([49], [0] * 6 + [5, 6]),
+        )
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        group_spec = {
+            "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+            "kv_cache_group_id": 1,
+            "block_size": 8,
+            "kv_cache_spec": {"layer_0": {"sliding_window": 8}},
+        }
+        self.assertEqual(
+            worker._get_kernel_block_ids([0], metadata.requests[request.request_id], 0, group_spec),
+            ([5, 6], [36, 37]),
+        )
 
     def test_get_kv_split_metadata_non_cp_uses_compress_ratio(self):
         """No-CP: the per-group compress_ratio scales the prefix-skip offset."""

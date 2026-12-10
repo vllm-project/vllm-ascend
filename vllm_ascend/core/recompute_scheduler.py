@@ -23,7 +23,6 @@ from dataclasses import dataclass, fields
 from typing import Any
 
 from vllm.config import SchedulerConfig, VllmConfig
-from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -47,20 +46,11 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
-from vllm_ascend.core.scheduler_output import make_cached_request_data
+from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.sched.output import IterationDetails
-
-
-def _normalize_encoder_schedule_result(
-    result: tuple[list[int], int, int, list[int]] | tuple[list[int], int, int, list[int], list[int]],
-) -> tuple[list[int], int, int, list[int], list[int]]:
-    """Retain duplicate references on main; the release API has none."""
-    if len(result) == 4:
-        return (*result, [])
-    return result
 
 
 @dataclass
@@ -107,17 +97,6 @@ class RecomputeScheduler(Scheduler):
 
     prefill_capacity_bound: bool
 
-    def _allocate_encoder_inputs(self, request: Request, input_ids: list[int], duplicate_input_ids: list[int]) -> None:
-        allocate = getattr(super(), "_allocate_encoder_inputs", None)
-        if allocate is not None:
-            allocate(request, input_ids, duplicate_input_ids)
-            return
-        # vLLM 0.31.0 has no native helper or duplicate-input return value.
-        for input_id in input_ids:
-            self.encoder_cache_manager.allocate(request, input_id)
-            if self.ec_connector is not None:
-                self.ec_connector.update_state_after_alloc(request, input_id)
-
     def _apply_load_balance_modifications(self) -> None:
         """Hook for DyntraLB to apply cross-rank scheduling decisions."""
 
@@ -158,14 +137,7 @@ class RecomputeScheduler(Scheduler):
             # Mirror the config gate: only a real split (size > 1) forbids the return to P.
             ftpc = get_ascend_config().finegrained_tp_config
             if ftpc.requires_graph(self.vllm_config):
-                logger.error(
-                    "KV offload failed with fine-grained TP enabled; aborting the request instead "
-                    "of returning it to P for recomputation: request_id=%s, "
-                    "num_computed_tokens=%d",
-                    request.request_id,
-                    request.num_computed_tokens,
-                )
-                self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+                self._abort_request_for_fine_grained_tp(request)
                 return False
             if not offload_raised:
                 logger.warning(
@@ -184,6 +156,24 @@ class RecomputeScheduler(Scheduler):
             drop_stale_output=drop_stale_output,
         )
         return True
+
+    def _abort_request_for_fine_grained_tp(self, request: Request) -> None:
+        """Abort a request that cannot be preempted while fine-grained TP is on.
+
+        Fine-grained TP forbids the return to P for recomputation, so the
+        request is aborted instead of being preempted. The abort is a
+        preemption outcome of its own: the request never reaches
+        ``Scheduler._preempt_request``, so the framework counter does not see
+        it.
+        """
+        logger.error(
+            "KV offload failed with fine-grained TP enabled; aborting the request instead "
+            "of returning it to P for recomputation: request_id=%s, "
+            "num_computed_tokens=%d",
+            request.request_id,
+            request.num_computed_tokens,
+        )
+        self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
 
     def _finish_recomputed_request(self, request: Request) -> None:
         self._recomputed_reqs.append(
@@ -245,6 +235,7 @@ class RecomputeScheduler(Scheduler):
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
+        running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
         num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
@@ -261,9 +252,10 @@ class RecomputeScheduler(Scheduler):
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
-        defer_prefills = (throttle_prefills and not self.prefill_capacity_bound) and any(
-            not r.is_prefill_chunk for r in self.running
-        )
+        hold = None if vllm_version_is("0.34.0") else self.prefill_hold
+        defer_prefills = (
+            hold.hold if hold is not None else throttle_prefills and not self.prefill_capacity_bound
+        ) and any(not r.is_prefill_chunk for r in self.running)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -330,25 +322,42 @@ class RecomputeScheduler(Scheduler):
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
+            publication_inputs: list[int] | None = [] if self.is_mm_encoder_only else None
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
+            encoder_evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
-                (
-                    encoder_inputs_to_schedule,
-                    num_new_tokens,
-                    new_encoder_compute_budget,
-                    external_load_encoder_input,
-                    duplicate_encoder_inputs,
-                ) = _normalize_encoder_schedule_result(
-                    self._try_schedule_encoder_inputs(
+                if vllm_version_is("0.34.0"):
+                    (
+                        encoder_inputs_to_schedule,
+                        num_new_tokens,
+                        new_encoder_compute_budget,
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                    ) = self._try_schedule_encoder_inputs(
                         request,
                         request.num_computed_tokens,
                         num_new_tokens,
                         encoder_compute_budget,
                         shift_computed_tokens=self.num_prefill_lookahead,
                     )
-                )
+                else:
+                    (
+                        encoder_inputs_to_schedule,
+                        num_new_tokens,
+                        new_encoder_compute_budget,
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                        encoder_evictions,
+                    ) = self._plan_encoder_inputs(
+                        request,
+                        request.num_computed_tokens,
+                        num_new_tokens,
+                        encoder_compute_budget,
+                        shift_computed_tokens=self.num_prefill_lookahead,
+                        publication_inputs=publication_inputs,
+                    )
 
             # Multi-module MTP: avoid ending a prefill chunk within
             # num_prefill_lookahead of the prefill end.
@@ -418,6 +427,14 @@ class RecomputeScheduler(Scheduler):
 
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
+                            if (
+                                not vllm_version_is("0.34.0")
+                                and self.ec_connector is not None
+                                and not self.is_encoder_decoder
+                            ):
+                                self.encoder_cache_manager.rollback_pending_loads(
+                                    preempted_req, self.ec_connector.cancel_pending_load
+                                )
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
@@ -488,28 +505,48 @@ class RecomputeScheduler(Scheduler):
                 request.spec_token_ids = []
 
             # Encoder-related.
+            if publication_inputs and self.ec_connector is not None:
+                self.ec_connector.commit_cache_publication(
+                    request,
+                    publication_inputs,
+                    request.num_computed_tokens,
+                    request.num_computed_tokens + num_new_tokens,
+                )
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                 encoder_compute_budget = new_encoder_compute_budget
             if encoder_inputs_to_schedule or external_load_encoder_input:
-                self._allocate_encoder_inputs(
-                    request,
-                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
-                    duplicate_encoder_inputs,
-                )
+                if vllm_version_is("0.34.0"):
+                    self._allocate_encoder_inputs(
+                        request,
+                        (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                    )
+                else:
+                    self._allocate_encoder_inputs(
+                        request,
+                        encoder_inputs_to_schedule or [],
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                        encoder_evictions,
+                    )
+                if self.policy == SchedulingPolicy.PRIORITY and encoder_evictions:
+                    running_encoder_evictions[request.request_id] = encoder_evictions
 
-        # Record the LoRAs in scheduled_running_reqs
+        # Record the LoRAs of all running requests, including those not
+        # scheduled in this step, which can join a later batch.
         scheduled_loras: set[int] = set()
         if self.lora_config:
             scheduled_loras = set(
                 req.lora_request.lora_int_id
-                for req in scheduled_running_reqs
+                for req in self.running
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        stopped_on_kv = bool(preempted_reqs or self._recomputed_reqs)
         # Next, schedule the WAITING requests.
         if not preempted_reqs and not self._recomputed_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting: deque[Request] = deque()
@@ -662,8 +699,10 @@ class RecomputeScheduler(Scheduler):
                         continue
 
                 encoder_inputs_to_schedule = None
+                publication_inputs = [] if self.is_mm_encoder_only else None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
+                encoder_evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
@@ -746,29 +785,62 @@ class RecomputeScheduler(Scheduler):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
-                        (
-                            encoder_inputs_to_schedule,
-                            num_new_tokens,
-                            new_encoder_compute_budget,
-                            external_load_encoder_input,
-                            duplicate_encoder_inputs,
-                        ) = _normalize_encoder_schedule_result(
-                            self._try_schedule_encoder_inputs(
+                        if vllm_version_is("0.34.0"):
+                            (
+                                encoder_inputs_to_schedule,
+                                num_new_tokens,
+                                new_encoder_compute_budget,
+                                external_load_encoder_input,
+                                duplicate_encoder_inputs,
+                            ) = self._try_schedule_encoder_inputs(
                                 request,
                                 num_computed_tokens,
                                 num_new_tokens,
                                 encoder_compute_budget,
                                 shift_computed_tokens=self.num_prefill_lookahead,
                             )
-                        )
+                        else:
+                            (
+                                encoder_inputs_to_schedule,
+                                num_new_tokens,
+                                new_encoder_compute_budget,
+                                external_load_encoder_input,
+                                duplicate_encoder_inputs,
+                                encoder_evictions,
+                            ) = self._plan_encoder_inputs(
+                                request,
+                                num_computed_tokens,
+                                num_new_tokens,
+                                encoder_compute_budget,
+                                shift_computed_tokens=self.num_prefill_lookahead,
+                                publication_inputs=publication_inputs,
+                            )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
                     # num_prefill_lookahead of the prefill end.
                     num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    if (
+                        request.has_encoder_inputs
+                        and not self.scheduler_config.enable_chunked_prefill
+                        and not self.is_mm_encoder_only
+                        and 0 < num_new_tokens < request.num_tokens - num_computed_tokens
+                        and not vllm_version_is("0.34.0")
+                    ):
+                        # Encoder cache pressure cannot split a prompt that requires full prefill.
+                        num_new_tokens = 0
 
                     if num_new_tokens == 0:
-                        # The request cannot be scheduled.
-                        break
+                        if vllm_version_is("0.34.0"):
+                            break
+                        # Mismatch cleanup owns its references; encoder-decoder inputs have no cache hits.
+                        if (
+                            request.has_encoder_inputs
+                            and not self.is_encoder_decoder
+                            and request.request_id not in self.encoder_cache_mismatch_reqs
+                        ):
+                            self.encoder_cache_manager.free(request)
+                        skip_request(request_queue)
+                        continue
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
@@ -809,11 +881,11 @@ class RecomputeScheduler(Scheduler):
                 )
 
                 if new_blocks is None:
+                    stopped_on_kv = True
                     # The request cannot be scheduled.
 
-                    # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
+                    # On main, encoder-decoder requests have no allocation to release yet.
+                    if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.34.0")):
                         self.encoder_cache_manager.free(request)
                     break
 
@@ -856,7 +928,7 @@ class RecomputeScheduler(Scheduler):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
-                    self._inflight_prefills.add(request)
+                    self._reserve_parked(request)
                     skip_request(request_queue)
                     continue
 
@@ -900,21 +972,35 @@ class RecomputeScheduler(Scheduler):
                 if pad_spec_decode:
                     assert num_new_tokens == 1 + self.num_spec_tokens
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
-                # Only track requests that will still be prefilling after this chunk.
-                if num_computed_tokens + num_new_tokens < request.num_tokens:
+                # Keep promoted loads tracked until _update_after_schedule finishes the chunk.
+                if num_computed_tokens + num_new_tokens < request.num_tokens or request in self._parked_reservations:
                     self._inflight_prefills.add(request)
+                self._unreserve_parked(request)
                 # Encoder-related.
+                if publication_inputs and self.ec_connector is not None:
+                    self.ec_connector.commit_cache_publication(
+                        request, publication_inputs, num_computed_tokens, num_computed_tokens + num_new_tokens
+                    )
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                     if iteration_details is not None:
                         num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                     encoder_compute_budget = new_encoder_compute_budget
                 if encoder_inputs_to_schedule or external_load_encoder_input:
-                    self._allocate_encoder_inputs(
-                        request,
-                        (encoder_inputs_to_schedule or []) + external_load_encoder_input,
-                        duplicate_encoder_inputs,
-                    )
+                    if vllm_version_is("0.34.0"):
+                        self._allocate_encoder_inputs(
+                            request,
+                            (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                        )
+                    else:
+                        self._allocate_encoder_inputs(
+                            request,
+                            encoder_inputs_to_schedule or [],
+                            external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                            encoder_evictions,
+                        )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
@@ -927,6 +1013,17 @@ class RecomputeScheduler(Scheduler):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+        if hold is not None and not defer_prefills:
+            self.prefill_kv_stopped = stopped_on_kv
+
+        if not vllm_version_is("0.34.0"):
+            self.encoder_cache_manager.restore_unused_evictions(
+                {
+                    mm_hash: size
+                    for request in preempted_reqs
+                    for mm_hash, size in running_encoder_evictions.get(request.request_id, ())
+                }
+            )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -991,14 +1088,7 @@ class RecomputeScheduler(Scheduler):
                 boundary_state_offloads=boundary_state_offloads,
             )
 
-        kv_cache_block_copies, cow_retained_blocks = self.kv_cache_manager.take_kv_cache_block_copies()
-        if kv_cache_block_copies:
-            # The copies run with this step's execution; the first non-empty
-            # step at or after it gets seq `sched_step_seq + 1` (0-token steps
-            # do not advance the seq), and its completion implies the copies
-            # have run.
-            self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
-        pending_kv_cache_block_copies = kv_cache_block_copies or None
+        schedule_metadata.update(take_step_cache_operations(self))
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -1030,7 +1120,6 @@ class RecomputeScheduler(Scheduler):
                 num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
             ),
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
-            kv_cache_block_copies=pending_kv_cache_block_copies,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             recomputed_reqs=self._recomputed_reqs or None,
             has_sync_kv_loads=has_sync_kv_loads,
@@ -1045,10 +1134,14 @@ class RecomputeScheduler(Scheduler):
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
-        # Build the connector meta for ECConnector
         if self.ec_connector is not None:
-            ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(scheduler_output)
-            scheduler_output.ec_connector_metadata = ec_meta
+            if not vllm_version_is("0.34.0"):
+                # Commit only inputs that remain scheduled after same-step preemption.
+                for req_id, input_ids in scheduler_output.scheduled_encoder_inputs.items():
+                    request = self.requests[req_id]
+                    for input_id in input_ids:
+                        self.ec_connector.commit_local_encode(request, input_id)
+            scheduler_output.ec_connector_metadata = self.ec_connector.build_connector_meta(scheduler_output)
 
         # Connector-only block state must not be dispatched to workers.
         scheduler_output.kv_connector_block_state = None
@@ -1058,6 +1151,8 @@ class RecomputeScheduler(Scheduler):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        if hold is not None:
+            hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if getattr(self, "_enable_diagnostics", False):

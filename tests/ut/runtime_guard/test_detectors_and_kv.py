@@ -65,6 +65,7 @@ def _dump_ctx(
     if quota is None:
         quota = MagicMock()
         quota.try_consume.return_value = True
+        quota.try_consume_reason.return_value = (True, None)
     if runner is None:
         guard = MagicMock()
         guard.queue_kv_dump.side_effect = lambda job: True
@@ -157,6 +158,86 @@ def test_token_repeat_detector_hit_and_miss(tmp_path: Path):
     det.refresh_from_config()
     for _ in range(20):
         assert det.check_all([[7]], req_ids=["off"]) == []
+
+
+def test_token_repeat_consecutive_hits_counts_steps_not_tokens(tmp_path: Path):
+    """``consecutive_hits>1`` counts over-threshold STEPS, not tokens.
+
+    One step delivering a multi-token burst (spec decode accepts several
+    drafts in one step) must not satisfy ``consecutive_hits=2`` by itself;
+    the verdict is taken once per chunk at its end state. A second
+    over-threshold step fires, and an under-threshold step resets the
+    counter.
+    """
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / "c_steps.json",
+        report_dir=tmp_path / "r_steps",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    tr = cfg._data["detector"]["token_repeat"]
+    tr["enabled"] = True
+    tr["window"] = 8
+    tr["repeat_sum_threshold"] = 4
+    tr["min_tokens"] = 3
+    tr["consecutive_hits"] = 2
+
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    # Warmup: one row of three unique tokens crosses min_tokens.
+    assert det.check_all([[10, 11, 12]], req_ids=["rep"]) == []
+
+    # Step 1: one burst row of six repeats — repeat_sum ends far over
+    # threshold. Under per-token counting this step alone would reach
+    # consecutive_hits >= 2 and fire; per-step counting keeps it at 1.
+    assert det.check_all([[7, 7, 7, 7, 7, 7]], req_ids=["rep"]) == []
+    state = det._states["rep"]
+    assert state.repeat_sum > 4
+    assert state.consecutive_hits == 1
+
+    # Step 2: still over at step end → second consecutive step → alert.
+    alerts = det.check_all([[7]], req_ids=["rep"])
+    assert len(alerts) == 1
+    assert alerts[0].incident_type == "token_repeat"
+    assert alerts[0].detail["consecutive_hits"] == 2
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+    # Empty chunk is a no-op: no incident, and the live streak must be
+    # neither incremented (phantom step) nor reset.
+    assert det.check_all([[10, 11, 12]], req_ids=["emp"]) == []
+    assert det.check_all([[7, 7, 7, 7, 7, 7]], req_ids=["emp"]) == []
+    assert det._states["emp"].consecutive_hits == 1
+    assert det.check_one(0, "emp", []) is None
+    assert det.check_one(0, "emp", ()) is None
+    assert det._states["emp"].consecutive_hits == 1
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+    # Reset semantics: under-threshold steps in between clear the counter.
+    assert det.check_all([[10, 11, 12]], req_ids=["rst"]) == []
+    # Burst ends over → hits = 1, no alert yet.
+    assert det.check_all([[7, 7, 7, 7, 7, 7]], req_ids=["rst"]) == []
+    # Flush the repeats out of the window with unique tokens → under → hits = 0.
+    assert det.check_all([[21, 22, 23, 24, 25, 26, 27, 28]], req_ids=["rst"]) == []
+    assert det._states["rst"].consecutive_hits == 0
+    # Burst again → hits = 1, still no alert.
+    assert det.check_all([[7, 7, 7, 7, 7, 7]], req_ids=["rst"]) == []
+    # Second consecutive over step → alert.
+    alerts = det.check_all([[7]], req_ids=["rst"])
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "rst"
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
 
 
 def test_w1_1_r04_second_append_is_kept_and_seen_follows_store(tmp_path: Path):
@@ -523,6 +604,9 @@ def test_repeat_dump_keeps_request_tokens_and_kv_together_after_batch_reorders(t
     proc.action_executor._kv_reader = reader
     proc.action_executor.submit_heavy = None
     proc.quota = MagicMock()
+    # try_consume_reason returns (consumed, reject_reason) — a bare MagicMock
+    # iterates empty and fails the 2-tuple unpack in DumpKvAction.
+    proc.quota.try_consume_reason.return_value = (True, None)
     proc._handle_alert(alert, arm_wave=7)
     detail = proc.action_executor.handle.call_args.kwargs["detail"]
     DumpKvAction().run(
@@ -667,6 +751,137 @@ def test_dump_skips_layer_missing_from_group_map(tmp_path: Path):
     assert snaps[0].payload["kv_cache_group"] == 0
     assert snaps[0].payload["block_ids"] == [1]
     assert torch.equal(snaps[0].payload["tensor"][0], g0[1])
+
+
+def test_group_for_layer_matches_attn_suffix_and_multimodal_prefix():
+    """forward_context ``…self_attn.attn`` must resolve config ``…self_attn``."""
+    from vllm_ascend.observability.runtime_guard.dump import _group_for_layer
+
+    layer_to_group = {
+        "language_model.model.layers.0.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert (
+        _group_for_layer(
+            "language_model.model.layers.0.self_attn.attn",
+            layer_to_group,
+        )
+        == 0
+    )
+    assert _group_for_layer("mtp.0.self_attn.attn", layer_to_group) == 1
+    assert _group_for_layer("vision.blocks.0.attn", layer_to_group) is None
+
+
+def test_group_for_layer_rejects_suffix_only_draft_layer_names():
+    """Draft layer names that are strict suffixes of target keys stay unresolved.
+
+    Free-form suffix matching would map a speculator layer
+    ``model.layers.0.self_attn`` onto the target key
+    ``language_model.model.layers.0.self_attn`` and silently expand the wrong
+    group's page list (cross-model mismatch; wrong dump data that looks OK).
+    """
+    from vllm_ascend.observability.runtime_guard.dump import _group_for_layer, _names_compatible
+
+    layer_to_group = {
+        "language_model.model.layers.0.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert (
+        _names_compatible(
+            "model.layers.0.self_attn",
+            "language_model.model.layers.0.self_attn",
+        )
+        is False
+    )
+    assert _group_for_layer("model.layers.0.self_attn", layer_to_group) is None
+    # Wrapper alias equivalence remains the only fuzzy matching path.
+    assert _group_for_layer("language_model.model.layers.0.self_attn.attn", layer_to_group) == 0
+
+
+def test_layer_name_to_kv_cache_group_warns_on_duplicate_layer_names(monkeypatch):
+    """Duplicate layer names across groups: last group wins + one warning."""
+    from vllm_ascend.observability.runtime_guard import dump as dump_mod
+
+    warned: list[tuple] = []
+    monkeypatch.setattr(dump_mod, "logger", SimpleNamespace(warning_once=lambda *a, **k: warned.append(a)))
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a.self_attn", "shared.self_attn"]),
+                SimpleNamespace(layer_names=["shared.self_attn"]),
+            ]
+        )
+    )
+    m = dump_mod._layer_name_to_kv_cache_group(runner)
+    assert m == {"a.self_attn": 0, "shared.self_attn": 1}
+    assert len(warned) == 1
+    assert "shared.self_attn" in warned[0][1]
+
+    # No duplicates: no warning.
+    warned.clear()
+    runner2 = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a.self_attn"]),
+                SimpleNamespace(layer_names=["mtp.0.self_attn"]),
+            ]
+        )
+    )
+    assert dump_mod._layer_name_to_kv_cache_group(runner2) == {
+        "a.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert warned == []
+
+
+def test_derive_ratio_uses_get_num_kernel_states_when_logical_kernel_too_large():
+    """storage=64 with logical kernel=128: physical kernel rows unlock R."""
+    from vllm_ascend.observability.runtime_guard.dump import _blocks_per_kv_block_for_group
+
+    spec = SimpleNamespace(
+        block_size=128,
+        num_states=64,
+        indexes_kv_by_block_stride=False,
+        get_num_kernel_states=lambda kbs: 64 if int(kbs) == 128 else int(kbs),
+    )
+    runner = SimpleNamespace(
+        block_tables=SimpleNamespace(),
+        kernel_block_sizes=[128],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        attn_groups=None,
+    )
+    assert _blocks_per_kv_block_for_group(runner, 0) == (1, False)
+
+
+def test_derive_ratio_applies_kernel_state_mapping_at_most_once():
+    """stride=True: kbs is already physical rows; never re-apply the mapping.
+
+    get_num_kernel_states is not guaranteed idempotent (128→64→32 layouts);
+    a second application would shrink R twice (96//32=3 instead of the
+    correct underivable fallback R=1).
+    """
+    from vllm_ascend.observability.runtime_guard.dump import _blocks_per_kv_block_for_group
+
+    calls: list[int] = []
+
+    def kernel_states(raw: int) -> int:
+        calls.append(int(raw))
+        return 64 if int(raw) == 128 else 32
+
+    spec = SimpleNamespace(
+        block_size=128,
+        num_states=96,  # not divisible by the already-physical 64 rows
+        indexes_kv_by_block_stride=True,
+        get_num_kernel_states=kernel_states,
+    )
+    runner = SimpleNamespace(
+        block_tables=SimpleNamespace(),
+        kernel_block_sizes=[128],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        attn_groups=None,
+    )
+    assert _blocks_per_kv_block_for_group(runner, 0) == (1, True)
+    assert calls == [128]
 
 
 def test_explicit_group0_layer_still_dumps(tmp_path: Path):
@@ -1095,6 +1310,34 @@ def test_dump_kv_skips_when_free_below_payload_plus_headroom(tmp_path, monkeypat
     )
     DumpKvAction().run(ctx)
     quota.try_consume.assert_not_called()
+    assert not (tmp_path / "token_repeat" / "r1").exists()
+    assert ctx.detail.get("dump_skip_reason") == "insufficient_free_space"
+
+
+def test_dump_kv_quota_block_does_not_create_dump_tree(tmp_path, monkeypatch):
+    """Pre-arm quota/cooldown skip must not mkdir chatcmpl trees."""
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.action.actions.request_manager_blocks",
+        lambda *_a, **_k: [[0]],
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.action.actions.runner_tp_world_size",
+        lambda _runner: 1,
+    )
+    quota = MagicMock()
+    quota.try_consume_reason.return_value = (False, "quota_exceeded")
+    ctx = _dump_ctx(
+        tmp_path=tmp_path,
+        incident=Incident(incident_type="token_repeat", req_id="chatcmpl-x", block_ids=[0], wave=7),
+        quota=quota,
+        rank_tag="dp0_tp0_pp0_pcp0_dcp0",
+    )
+    DumpKvAction().run(ctx)
+    assert ctx.detail.get("dump_skip_reason") == "quota_exceeded"
+    assert not (tmp_path / "token_repeat").exists()
+    assert list(tmp_path.rglob("dump_skipped.json")) == []
 
 
 def test_dump_kv_arms_when_request_finished_stamps_flag(tmp_path):
@@ -1169,12 +1412,11 @@ def test_dump_kv_skips_when_request_reaped(tmp_path):
         )
         DumpKvAction().run(ctx)
         quota.try_consume.assert_not_called()
+        # Arm-time skip (#24116): no directory tree, no dump_skipped.json
+        # marker; the warning log line and report detail carry the evidence.
         markers = list(tmp_path.glob("**/dump_skipped.json"))
-        assert len(markers) == 1
-        data = json.loads(markers[0].read_text(encoding="utf-8"))
-        assert data["reason"] == "reaped"
-        assert data["stage"] == "arm"
-        assert data["req_id"] == "r1"
+        assert markers == []
+        assert ctx.detail["dump_skip_reason"] == "reaped"
     finally:
         RequestGuardStore.reset_for_tests()
 
@@ -1265,7 +1507,7 @@ def test_write_kv_dump_skipped_arm_reasons(tmp_path):
     assert data["detail"]["scope"] == "all_requests"
 
 
-def test_dump_kv_writes_skipped_when_no_targets(tmp_path, monkeypatch):
+def test_dump_kv_no_targets_skips_without_marker(tmp_path, monkeypatch):
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, RequestGuardStore
 
@@ -1286,11 +1528,11 @@ def test_dump_kv_writes_skipped_when_no_targets(tmp_path, monkeypatch):
             action_overrides={"dump_kv": {"scope": "all_requests"}},
         )
         DumpKvAction().run(ctx)
+        # Arm-time skip (#24116): no directory tree, no dump_skipped.json
+        # marker; the warning log line and report detail carry the evidence.
         markers = list(tmp_path.glob("**/dump_skipped.json"))
-        assert len(markers) == 1
-        marker = markers[0]
-        assert "wave_9" in str(marker)
-        assert json.loads(marker.read_text(encoding="utf-8"))["reason"] == "no_dump_targets"
+        assert markers == []
+        assert ctx.detail["dump_skip_reason"] == "no_dump_targets"
     finally:
         RequestGuardStore.reset_for_tests()
 
@@ -1460,3 +1702,87 @@ def test_bug4_block_ids_v2_gpu_row_when_no_host_np():
         req_states=SimpleNamespace(req_id_to_index={"r0": 0}),
     )
     assert block_ids_for_request(runner, "r0") == [7, 8]
+
+
+def test_token_repeat_step_over_credits_diluted_burst(tmp_path: Path):
+    """A burst diluted by trailing unique tokens still counts as one over step.
+
+    wenjinhust review on #24706: with an end-state-only verdict, a chunk of
+    ``[7]*6 + [8..13]`` ends under threshold and the step is treated as not
+    over threshold, resetting the counter and losing recall for burst+tail
+    repeats. A step is over threshold when ANY token in it pushes
+    ``repeat_sum`` over the threshold; the counter still advances one step
+    at a time, so a burst alone cannot satisfy ``consecutive_hits > 1``.
+    """
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / "c_step_over.json",
+        report_dir=tmp_path / "r_step_over",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    tr = cfg._data["detector"]["token_repeat"]
+    tr["enabled"] = True
+    tr["window"] = 8
+    tr["repeat_sum_threshold"] = 4
+    tr["min_tokens"] = 3
+    tr["consecutive_hits"] = 1
+
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    # Warmup: three unique tokens.
+    assert det.check_all([[10, 11, 12]], req_ids=["mix"]) == []
+
+    # Burst + long unique tail: repeat_sum peaks at 15 mid-chunk (score 5 on
+    # the 6th repeat), then the unique tail fully evicts the repeats and the
+    # chunk ENDS at repeat_sum=0 with last_score=0. Step-over semantics still
+    # credit this step and alert (consecutive_hits=1); the end-state-only
+    # verdict would have stayed silent here.
+    alerts = det.check_all(
+        [[7, 7, 7, 7, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15]],
+        req_ids=["mix"],
+    )
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "mix"
+    state = det._states["mix"]
+    assert state.consecutive_hits == 1
+    assert alerts[0].detail["chunk_max_score"] == 5
+    assert alerts[0].detail["last_score"] == 0
+    assert alerts[0].detail["repeat_sum"] == 0
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_token_repeat_empty_chunk_leaves_no_orphan_state(tmp_path: Path):
+    """An empty chunk for a NEW request returns None without creating state."""
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / "c_orphan.json",
+        report_dir=tmp_path / "r_orphan",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    cfg._data["detector"]["token_repeat"]["enabled"] = True
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+
+    assert det.check_one(0, "brand-new", []) is None
+    assert det.check_one(0, "brand-new", ()) is None
+    assert "brand-new" not in det._states
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()

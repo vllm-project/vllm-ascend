@@ -88,19 +88,69 @@ def _projected_reference(kv, scores, state, metadata, prev_rows, prev_indices):
     return out, updated
 
 
+@torch.inference_mode()
+def test_c2_strided_projections_across_chunks():
+    generator = torch.Generator().manual_seed(308)
+    width, chunk_size = 512, 3
+    expected_ring = torch.randn(2, STATE_RING_ROWS, 2 * width, generator=generator)
+    contiguous_ring = expected_ring.npu()
+    strided_ring = contiguous_ring.clone()
+    contiguous_out = torch.empty((chunk_size, width), dtype=torch.bfloat16, device="npu")
+    strided_out = torch.empty_like(contiguous_out)
+
+    # The first token in the second chunk pools with the row written at ring slot zero.
+    for start in (STATE_RING_ROWS - 2, STATE_RING_ROWS + 1):
+        scores = torch.randn(chunk_size, width, generator=generator)
+        kv = torch.randn(chunk_size, width, generator=generator)
+        metadata = torch.tensor([[start], [chunk_size], [0], [0], [1]], dtype=torch.int32)
+        expected_out, expected_ring = _projected_reference(kv, scores, expected_ring, metadata, None, None)
+
+        device_kv, device_scores = kv.npu(), scores.npu()
+        scores_view, kv_view = torch.cat((scores, kv), dim=-1).npu().split(width, dim=-1)
+        assert scores_view.stride() == kv_view.stride() == (2 * width, 1)
+        controls = metadata.npu()
+        for projected_kv, projected_scores, ring, out in (
+            (device_kv, device_scores, contiguous_ring, contiguous_out),
+            (kv_view, scores_view, strided_ring, strided_out),
+        ):
+            compressor_from_projected(
+                projected_kv,
+                projected_scores,
+                ring,
+                controls,
+                out,
+                max_query_len=chunk_size,
+                num_cores=8,
+                prev_rows=None,
+                prev_row_indices=None,
+            )
+            torch.testing.assert_close(out.cpu(), expected_out, rtol=2**-6, atol=2**-6)
+            torch.testing.assert_close(ring.cpu(), expected_ring, rtol=0, atol=0)
+        torch.testing.assert_close(strided_out.cpu(), contiguous_out.cpu(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
-    "width,predecessor,use_graph",
-    # Pair each predecessor with both widths and execution modes.
-    [(128, "ring", True), (512, "ring", False), (128, "gather", False), (512, "gather", True)],
+    "width,predecessor,use_graph,padding",
+    [
+        (128, "ring", True, 0),
+        (512, "ring", False, 0),
+        (128, "gather", False, 0),
+        (512, "gather", True, 0),
+        (128, "ring", True, 64),
+        (512, "gather", False, 64),
+    ],
 )
 @torch.inference_mode()
-def test_projected_chunks_and_replay(width, predecessor, use_graph):
+def test_projected_chunks_and_replay(width, predecessor, use_graph, padding):
     """Odd starts, long chunks, rejection-corrected starts, empty ranks and resume."""
     generator = torch.Generator().manual_seed(307)
     requests, capacity = 6, 96
     tokens = requests * capacity + 3
     state = torch.randn(7, STATE_RING_ROWS, 2 * width, generator=generator)
-    ring = state.npu()
+    page_size = STATE_RING_ROWS * 2 * width
+    backing = torch.full((state.shape[0], page_size + padding), -123, dtype=state.dtype, device="npu")
+    ring = backing[:, :page_size].view_as(state)
+    ring.copy_(state)
     kv = torch.randn(tokens, width, generator=generator).npu()
     scores = torch.randn(tokens, width, generator=generator).npu()
     out = torch.full((tokens, width), 17, dtype=torch.bfloat16, device="npu")
@@ -170,6 +220,8 @@ def test_projected_chunks_and_replay(width, predecessor, use_graph):
                 torch.tensor(offsets, dtype=torch.int64, device="npu"),
             )
             torch.testing.assert_close(ring.cpu(), updated, rtol=0, atol=0)
+        if padding:
+            assert torch.all(backing[:, page_size:] == -123).item()
         state = updated
         # Simulate rejection after verification; the next launch reads device starts.
         starts = [start + length - (min(2, length) if step == 1 else 0) for start, length in zip(starts, lengths)]
