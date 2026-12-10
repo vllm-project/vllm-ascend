@@ -39,7 +39,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
 
 
 _MEMCACHE_LOOKUP_WORKERS = 18
-_MEMCACHE_LOOKUP_MAX_AGE_NS = 500_000_000
 
 
 @dataclass(frozen=True)
@@ -74,8 +73,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self._lookup_executor: ThreadPoolExecutor | None = None
-        self._lookup_jobs: dict[str, tuple[_LookupInput, int, Future[tuple[StoreLookupResult, int]]]] = {}
-        self._lookup_running: set[Future[tuple[StoreLookupResult, int]]] = set()
+        self._lookup_jobs: dict[str, tuple[_LookupInput, int, Future[StoreLookupResult]]] = {}
+        self._lookup_running: set[Future[StoreLookupResult]] = set()
         self._lookup_local = local()
         self._lookup_clients: list[Any] = []
         self.kvpp_size = (
@@ -173,14 +172,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             old_snapshot, old_local, future = pending
             if old_local == num_computed_tokens and old_snapshot == snapshot:
                 try:
-                    result, finished = future.result()
+                    result = future.result()
                 except Exception:
                     logger.exception("Async lookup failed req=%s; using normal lookup", request.request_id)
                     return super().get_num_new_matched_tokens(request, num_computed_tokens)
-                # Admission retries must recheck old hits because the store can evict them.
-                if perf_counter_ns() - finished <= _MEMCACHE_LOOKUP_MAX_AGE_NS:
-                    self._get_or_create_request_tracker(request.request_id)
-                    return self._finalize_external_lookup(request, num_computed_tokens, result)
+                self._get_or_create_request_tracker(request.request_id)
+                return self._finalize_external_lookup(request, num_computed_tokens, result)
 
         self._lookup_running.difference_update([job for job in self._lookup_running if job.done()])
         if len(self._lookup_running) < _MEMCACHE_LOOKUP_WORKERS:
@@ -193,7 +190,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             self._lookup_running.add(future)
         return None, False
 
-    def _run_async_lookup(self, request: _LookupInput, num_computed_tokens: int) -> tuple[StoreLookupResult, int]:
+    def _run_async_lookup(self, request: _LookupInput, num_computed_tokens: int) -> StoreLookupResult:
         if not hasattr(self._lookup_local, "client"):
             assert self.layerwise_backend is not None
             client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
@@ -211,7 +208,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             num_computed_tokens,
             request.request_id,
         )
-        return StoreLookupResult(hit_tokens), finished
+        return StoreLookupResult(hit_tokens)
 
     def _discard_async_lookup(self, request_id: str) -> None:
         pending = self._lookup_jobs.pop(request_id, None)
