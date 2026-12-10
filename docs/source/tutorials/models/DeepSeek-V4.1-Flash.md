@@ -118,6 +118,8 @@ interfaces, and the service ports must not be blocked.
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select the tab for the target hardware. A2, A3, and 950DT products use
 separate images.
 
@@ -351,6 +353,11 @@ vLLM Ascend revision.
         cannot be evenly divided across 16 logical devices. It also reduces
         duplicate host-memory copies. The A3 container example uses `--ipc=host` so
         all four local DP ranks share the host IPC namespace.
+        On Model Runner V2, CPU-offloaded Engram tables require sharing when
+        the data parallel size or prefill context parallel size exceeds one.
+        Each Prefill and Decode service checks its own topology at startup.
+        Set `dp_shared_memory` to `true` or omit it to use the default.
+        An explicit `false` stops startup with a configuration error.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` captures the
         Decode path while Prefill remains outside the captured graph.
     - `--safetensors-load-strategy lazy` avoids eagerly materializing the whole
@@ -874,6 +881,16 @@ that includes that change to get the optimization with the same serving flags.
     troubleshooting.
 
     ##### 950DT Deployment Extensions
+
+    ###### FlashMLA on Ascend 950
+
+    Add `--attention-backend FLASHMLA_MEGA_ATTN_DSV41` to both the Prefill and
+    Decode commands. This selects the FlashMLA attention implementation and its
+    packed KV layout for the target model. Use block size 128 and
+    `TP=PP=PCP=DCP=1`, with sequence parallelism disabled and the eight-group
+    MXFP8 output projection. Provision the external Ascend FlashMLA and
+    DeepGEMM wheels, their TileLang and TileKernels runtime dependencies,
+    and the matching projection cache for the target image before startup.
 
     ###### 950DT PCP Prefill (Experimental)
 
@@ -3406,6 +3423,18 @@ and endpoints.
 --prefiller-ports {7100..7115} \
 ```
 
+### 9.3 DeepSelect for C1/C2 decode indexing
+
+On Ascend 950, use `--sparse-indexer-topk-backend deep_select`
+to select the optional C1/C2 MQA path. Install the `deep-select-ascend` wheel
+from [deep-build](https://github.com/vllm-ascend/deep-build) in the A5 image. The
+MQA path also requires the matching Ascend DeepGEMM runtime and PP=PCP=DCP=1.
+With multiple pipeline stages or context parallelism enabled, the indexer uses QLI/QSLI.
+
+vLLM Ascend includes the C1 candidate-block kernels from
+[DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).
+Install the Ascend builds of TileLang and TileKernels on each C1 worker.
+
 ## 10 FAQ
 
 ### 10.1 How do I enable tool calling and reasoning parsing?
@@ -3474,6 +3503,10 @@ because the kernel can fall back to smaller pages under memory pressure.
 
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
+
+### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
 ## 11 Limitations
 

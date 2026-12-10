@@ -33,6 +33,7 @@ def layer(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
     config.cache_config = SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none", use_replayssm=False)
     config.num_hash_lookahead_tokens = 0
     config.num_speculative_tokens = 0
+    config.num_spec_tokens_for_verification = 0
     config.additional_config = None
     config.parallel_config.prefill_context_parallel_size = 1
     config.parallel_config.decode_context_parallel_size = 1

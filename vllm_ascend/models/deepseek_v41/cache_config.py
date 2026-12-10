@@ -44,6 +44,8 @@ STATE_RING_ROWS = 32
 MLA_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 INDEX_FOLD_ROWS = 8
+FLASHMLA_SWA_BYTES = 528
+FLASHMLA_LONG_BYTES = 288
 
 
 def uses_a5_packed_cache() -> bool:
@@ -51,7 +53,9 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
+def make_swa_cache_spec(
+    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
+):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -59,6 +63,9 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
         head_size += (head_size // 32) * torch.bfloat16.itemsize
         dtype = torch.uint8
         cache_dtype = "a5_mxfp8_bf16_scale"
+        if use_flashmla:
+            head_size = FLASHMLA_SWA_BYTES
+            cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -72,7 +79,7 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=False):
+def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=False, use_flashmla=False):
     if int8_long_kv:
         if uses_a5_packed_cache() or head_size != MLA_HEAD_DIM:
             raise ValueError("INT8 G64 long KV requires A2/A3 and a 512-channel V4.1 head")
@@ -87,6 +94,9 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=F
         head_size = head_size // 2 + (head_size // 16) * torch.bfloat16.itemsize
         dtype = torch.uint8
         scale_dtype = torch.bfloat16
+        if use_flashmla:
+            head_size = FLASHMLA_LONG_BYTES
+            scale_dtype = torch.uint8
     else:
         dtype = torch.bfloat16
         scale_dtype = torch.int8

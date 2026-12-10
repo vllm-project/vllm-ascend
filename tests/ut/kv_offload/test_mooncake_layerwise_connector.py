@@ -1436,6 +1436,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
             return_value={("decoder", 30300): {"local_block_ids": [3], "remote_block_ids": [5], "trans_count": 1}}
         )
         self.connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
+        self.connector._kv_transfer_config = self.worker.vllm_config.kv_transfer_config
         self.connector._is_kv_producer = True
         self.connector._connector_metadata = None
         self.connector.connector_worker = self.worker
@@ -1503,15 +1504,17 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         DEFERS_FINALIZE,
         "the connector API has no deferred finalize hook on this vLLM version",
     )
-    def test_deferred_load_prepares_first_forward_and_preserves_mtp_across_steps(self):
-        self._run_producer_steps(has_sync_kv_loads=False)
-
-    @unittest.skipUnless(
-        DEFERS_FINALIZE,
-        "the connector API has no deferred finalize hook on this vLLM version",
-    )
-    def test_pre_forward_load_does_not_prepare_twice(self):
-        self._run_producer_steps(has_sync_kv_loads=True)
+    def test_producer_step_lifecycle_deferred_and_pre_forward_loads(self):
+        # has_sync_kv_loads=False: deferred load prepares the first forward
+        # and preserves MTP across steps.
+        # has_sync_kv_loads=True: pre-forward load does not prepare twice.
+        for has_sync_kv_loads in (False, True):
+            with self.subTest(has_sync_kv_loads=has_sync_kv_loads):
+                # Each case needs a fresh worker/connector: the step counters
+                # asserted in _run_producer_steps are per-case absolutes, and
+                # the fixture built in setUp would carry calls over.
+                self.setUp()
+                self._run_producer_steps(has_sync_kv_loads=has_sync_kv_loads)
 
     def test_empty_producer_step_resets_state_without_sending(self):
         self.worker.current_layer = 2
@@ -1528,6 +1531,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
     def test_consumer_receive_tracking_stays_in_start_load(self):
         self.connector._is_kv_producer = False
         self.worker.vllm_config.kv_transfer_config = SimpleNamespace(is_kv_producer=False, is_kv_consumer=True)
+        self.connector._kv_transfer_config = self.worker.vllm_config.kv_transfer_config
         self.worker.request_map = {}
         self.worker._recving_metadata = {}
         self.worker.virtual_request = set()

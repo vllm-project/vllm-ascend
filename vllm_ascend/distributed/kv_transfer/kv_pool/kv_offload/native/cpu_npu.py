@@ -25,8 +25,17 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
-from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+from vllm_ascend.cpu_binding import register_pinned_host_memory
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_offload.cpu.gpu_worker import (
+        compute_sub_block_ptrs as compute_release_sub_block_ptrs,
+    )
+else:
+    from vllm.v1.kv_offload.cpu.worker import TensorRows, compute_sub_block_ptrs
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import DevicePointers
@@ -244,13 +253,15 @@ class SingleDirectionNPUOffloadingHandler:
             assert len(group_blocks) == num_chunks
             for ref in refs:
                 end = op_offset + group_size
-                compute_sub_block_ptrs(
-                    group_blocks,
-                    blocks_per_chunk,
-                    cpu_out[op_offset:end],
-                    (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx],
-                    skip_count=skip,
-                )
+                tensor = (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx]
+                if vllm_version_is("0.34.0"):
+                    compute_release_sub_block_ptrs(
+                        group_blocks, blocks_per_chunk, cpu_out[op_offset:end], tensor, skip_count=skip
+                    )
+                else:
+                    compute_sub_block_ptrs(
+                        group_blocks, blocks_per_chunk, cpu_out[op_offset:end], TensorRows.of(tensor), skip_count=skip
+                    )
                 op_offset = end
             cpu_offset += num_chunks
         assert cpu_offset == len(cpu_blocks)
@@ -361,6 +372,10 @@ class NPUOffloadingWorker(OffloadingWorker):
                 cpu_tensors.append(cpu_tensor)
 
             self._pin_shared_region(pin_shared_mmap, worker_slot_only)
+            if mmap_region is None and pin_memory and cpu_tensors:
+                # PyTorch's pinned allocator registered host memory too. A
+                # later process-wide migratepages must skip it as well.
+                register_pinned_host_memory()
 
             self._store_handler = SingleDirectionNPUOffloadingHandler(
                 npu_tensors=npu_tensors,
@@ -450,6 +465,9 @@ class NPUOffloadingWorker(OffloadingWorker):
             self._unpin_shared_region()
             return
 
+        # The shared mmap is pinned now: a later process-wide migratepages must
+        # leave it alone (see cpu_binding.bind_memory).
+        register_pinned_host_memory()
         pinned_bytes = sum(tensor.numel() * tensor.element_size() for tensor in self._pinned_tensors)
         logger.info(
             "Pinned shared offload mmap %s %.2f GB in %d range(s)",
