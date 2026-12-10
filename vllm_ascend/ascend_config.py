@@ -34,7 +34,11 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
 if TYPE_CHECKING:
@@ -680,49 +684,17 @@ class ExpertOffloadConfig:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertPoolConfig:
-    """Opt-in global expert pooling for resident TP8 DSpark target routing."""
+    """Opt-in expert pooling for resident speculative target routing."""
 
     enabled: bool = False
     protected_positions: int = Field(default=1, ge=1)
-    suffix_experts: int = Field(default=1, ge=0, le=6)
+    suffix_experts: int = Field(default=1, ge=0)
 
-    def validate_runtime(self, vc: VllmConfig, ascend_config: AscendConfig) -> None:
-        from vllm.config.compilation import CUDAGraphMode
-
-        from vllm_ascend.utils import is_deepseek_v41
-
-        spec = vc.speculative_config
-        if (
-            not vc.use_v2_model_runner
-            or vc.model_config is None
-            or not is_deepseek_v41(vc.model_config.hf_config)
-            or spec is None
-            or spec.method != "dspark"
-            or spec.enable_adaptive_verification
-            or not spec.num_speculative_tokens
-            or self.protected_positions > spec.num_speculative_tokens + 1
-        ):
-            raise ValueError("expert_pool_config requires DeepSeek-V4.1, MRV2 and fixed-width DSpark")
-        parallel = vc.parallel_config
-        if (
-            parallel.tensor_parallel_size != 8
-            or parallel.data_parallel_size != 1
-            or parallel.pipeline_parallel_size != 1
-            or parallel.prefill_context_parallel_size != 1
-            or parallel.decode_context_parallel_size != 1
-            or not parallel.enable_expert_parallel
-            or parallel.enable_eplb
-            or parallel.enable_dbo
-            or ascend_config.enable_fused_mc2 != 1
-            or ascend_config._megamoe_supported
-            or ascend_config.expert_offload_config.enabled
-            or ascend_config.mix_placement
-            or ascend_config.enable_force_eplb
-            or vc.lora_config is not None
-        ):
-            raise ValueError("expert_pool_config requires resident TP8/EP dispatch-FFN-combine without remapping")
-        if vc.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
-            raise ValueError("expert_pool_config requires eager or FULL_DECODE_ONLY")
+    def validate_runtime(self, vc: VllmConfig) -> None:
+        if vc.model_config is None or not vc.model_config.is_moe:
+            raise ValueError("expert_pool_config requires a MoE target model")
+        if not vc.num_speculative_tokens:
+            raise ValueError("expert_pool_config requires speculative decoding")
 
 
 @config
@@ -1328,7 +1300,7 @@ class AscendConfig:
         # mix_placement mutex
         self._check_mix_placement()
         if self.expert_pool_config.enabled:
-            self.expert_pool_config.validate_runtime(vc, self)
+            self.expert_pool_config.validate_runtime(vc)
 
         # sparse KV offload vs packed SFA main cache mutex
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))

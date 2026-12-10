@@ -31,7 +31,6 @@ from vllm_ascend.utils import enable_custom_op
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import LayerOffloadBinding
-    from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
 
 DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
@@ -207,7 +206,15 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             raise RuntimeError("Fused EPLB mapping requires an initialized expert replica routing table.")
         return table
 
-    center_expert_pool: "CenterExpertPool | None" = None
+    def _expert_pool_group_mask(self, scores: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
+        if self.bias_vl is None and not self.is_fused_supported(router_logits):
+            return super()._expert_pool_group_mask(scores, router_logits)
+        num_groups = self.num_expert_group or 1
+        topk_group = self.topk_group or 1
+        if topk_group == num_groups:
+            return torch.ones_like(scores, dtype=torch.bool)
+        # CANN's group_select_mode=1 ranks groups by the sum of their top two scores.
+        return self._expert_group_mask(scores, num_groups, topk_group, sum_top_two=True)
 
     def _compute_routing(
         self,
@@ -246,7 +253,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         if self._use_gating_top_k_with_map is None:
             self._use_gating_top_k_with_map = fused_supported and self._can_fuse_gating_map()
         if self.bias_vl is None and not fused_supported:
-            return super()._compute_routing(
+            return super()._compute_native_routing(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 indices_type=indices_type,
