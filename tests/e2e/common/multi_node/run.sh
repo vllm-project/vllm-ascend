@@ -217,7 +217,8 @@ check_and_config() {
     pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
     pip config set global.trusted-host mirrors.huaweicloud.com
     export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi \
-        https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+        https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
+        https://download.pytorch.org/whl/cpu/"
     pip config set global.timeout 120
 }
 

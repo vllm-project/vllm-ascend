@@ -22,7 +22,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
-    get_spec_reuse_rules,
+    get_cache_reuse_policy,
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -37,7 +37,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
     make_slab_view,
 )
-from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_SPEC_REUSE_RULES
+from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
 
 
 def _groups():
@@ -99,21 +99,22 @@ def _runtime(buffers=2, independent=None, model_type="qwen4_exp_text"):
 
 
 @pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_exp_text"])
-def test_model_rules_resolve_through_common_registry(model_type):
-    assert get_spec_reuse_rules(_runtime(model_type=model_type)) is QWEN4_EXP_SPEC_REUSE_RULES
+def test_model_policy_resolves_through_common_registry(model_type):
+    assert get_cache_reuse_policy(_runtime(model_type=model_type)) is QWEN4_EXP_CACHE_REUSE_POLICY
 
 
 def test_rules_keep_ple_raw_and_hidden_resident():
     groups = _groups()
     config = get_qwen4_exp_kv_cache_config(_runtime(), groups, get_qwen4_exp_pool_bytes_per_block(groups))
     specs = get_layerwise_kv_cache_specs(config)
+    rules = QWEN4_EXP_CACHE_REUSE_POLICY.spec_reuse_rules
     for name, spec in specs.items():
         expected = name.endswith((".attn", ".compressed_key_cache", ".linear_attn"))
-        assert LayerwiseCachePlanner.can_reuse_spec(spec, QWEN4_EXP_SPEC_REUSE_RULES) == expected
+        assert LayerwiseCachePlanner.can_reuse_spec(spec, rules) == expected
     hidden = HiddenStateCacheSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
-    assert not LayerwiseCachePlanner.can_reuse_spec(hidden, QWEN4_EXP_SPEC_REUSE_RULES)
+    assert not LayerwiseCachePlanner.can_reuse_spec(hidden, rules)
     with pytest.raises(TypeError):
-        QWEN4_EXP_SPEC_REUSE_RULES[FullAttentionSpec] = False
+        rules[FullAttentionSpec] = False
 
 
 @pytest.mark.parametrize("buffers", [2, 4, 8])
@@ -190,18 +191,29 @@ def test_no_rotation_preserves_native_qwen_descriptors(independent, buffers):
     assert config.kv_cache_tensors == original
 
 
-@pytest.mark.parametrize("backend", [None, "mooncake"])
-def test_shared_buffers_require_memcache_backend(backend):
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_exp_text"])
+@pytest.mark.parametrize("backend", ["mooncake", "memcache", None, "unsupported"])
+def test_qwen_policy_selects_shared_buffer_backends(backend, model_type):
     groups = _groups()
-    runtime = _runtime()
+    runtime = _runtime(model_type=model_type)
     extra_config = runtime.kv_transfer_config.kv_connector_extra_config
     if backend is None:
         extra_config.pop("backend")
     else:
         extra_config["backend"] = backend
     config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * get_qwen4_exp_pool_bytes_per_block(groups))
-    with pytest.raises(ValueError, match="Layerwise shared-buffer offload requires the memcache backend"):
-        plan_layerwise_cache_reuse(config, runtime)
+    if backend == "unsupported":
+        with pytest.raises(ValueError, match="requires the memcache or mooncake backend"):
+            plan_layerwise_cache_reuse(config, runtime)
+    else:
+        layout = plan_layerwise_cache_reuse(config, runtime)
+        assert layout is not None
+        assert layout.has_layer_reuse
+        assert {
+            "model.layers.4.linear_attn",
+            "model.layers.19.self_attn.attn",
+            "model.layers.19.self_attn.indexer.compressed_key_cache",
+        } <= layout.reused_cache_names
 
 
 @pytest.mark.parametrize("unsupported", [{"mamba_cache_mode": "all"}, {"num_prefill_checkpoint_blocks": 1}])

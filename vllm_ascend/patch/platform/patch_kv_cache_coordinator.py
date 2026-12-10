@@ -6,8 +6,6 @@ import sys
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import replace
-from functools import wraps
-from inspect import signature
 from math import lcm
 
 import vllm.v1.core.kv_cache_coordinator as upstream
@@ -209,6 +207,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        self.group_block_sizes = tuple(manager.block_size for manager in self.single_type_managers)
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
         # different KV cache groups have different block sizes, the actual block size
@@ -315,7 +314,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 continue
             manager_cls = self.single_type_managers[i].__class__
             spec = _manager_spec(g.kv_cache_spec)
-            use_eagle = i in self.eagle_group_ids
+            use_eagle = i in self.drop_eagle_group_ids
 
             # Try to find an existing group with the same spec
             for idx, group in enumerate(self.attention_groups):
@@ -630,16 +629,34 @@ class _NativeHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
         return lcm(super()._cache_hit_alignment_tokens, tail_alignment)
 
 
-_native_factory_signature = signature(_native_factory)
-
-
-@wraps(_native_factory)
-def _get_native_kv_cache_coordinator(*args, **kwargs):
-    arguments = _native_factory_signature.bind(*args, **kwargs)
-    kv_cache_config = arguments.arguments["kv_cache_config"]
+def _get_native_kv_cache_coordinator(
+    kv_cache_config,
+    max_model_len,
+    max_in_flight_tokens,
+    enable_caching,
+    enable_kv_cache_events,
+    dcp_world_size,
+    scheduler_block_size,
+    hash_block_size,
+    metrics_collector=None,
+    num_hash_lookahead_tokens=0,
+    allow_partial_hash_hits=True,
+):
     # Bounded-replay SWA can allocate private pages without caching a prefix.
-    arguments.arguments["enable_caching"] &= any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
-    return _native_factory(*arguments.args, **arguments.kwargs)
+    has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
+    return _native_factory(
+        kv_cache_config,
+        max_model_len,
+        max_in_flight_tokens,
+        enable_caching and has_cacheable_groups,
+        enable_kv_cache_events,
+        dcp_world_size,
+        scheduler_block_size,
+        hash_block_size,
+        metrics_collector,
+        num_hash_lookahead_tokens,
+        allow_partial_hash_hits,
+    )
 
 
 if vllm_version_is("0.34.0"):

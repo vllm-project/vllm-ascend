@@ -169,6 +169,7 @@ def test_sfa_draft_metadata_passes_through_upstream(monkeypatch):
 
 def _v41_dspark_draft_backend():
     cache = DeepseekV41DSparkSWACache.__new__(DeepseekV41DSparkSWACache)
+    cache.spec = SimpleNamespace(cache_dtype_str="bfloat16")
     return cache.get_attn_backend()
 
 

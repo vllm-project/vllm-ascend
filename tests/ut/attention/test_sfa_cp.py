@@ -82,10 +82,9 @@ def test_k31_prolog_v3_route_preserves_other_backends(impl_cls, is_kimi_k31, pcp
     impl.is_kv_consumer = True
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False
-    impl.enable_mlapo = False
     impl.has_indexer = True
     impl.indexer = SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1)))
-    with patch.object(impl, "_try_enable_type", return_value=True) as prepare:
+    with patch.object(impl, "_try_enable_prolog_v3", return_value=True) as prepare:
         assert impl._resolve_preprocess_type(torch.bfloat16) == expected
     assert prepare.called is (expected == PreprocessType.PROLOG_V3)
 
@@ -1774,16 +1773,15 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
     impl.is_kv_consumer = is_kv_consumer
     impl.enable_sparse_sfa_c8 = sfa_c8
     impl.enable_sparse_sfa_turboquant = False
-    impl.enable_mlapo = False
     impl.has_indexer = True
     impl.indexer = SimpleNamespace(
         wq_b=SimpleNamespace(weight_scale=torch.ones(1)) if quantized_indexer else SimpleNamespace()
     )
-    with patch.object(impl, "_try_enable_type", return_value=True) as prepare_weights:
+    with patch.object(impl, "_try_enable_prolog_v3", return_value=True) as prepare_weights:
         expected = PreprocessType.PROLOG_V3 if quantized_indexer else PreprocessType.NATIVE
         assert impl._resolve_preprocess_type(torch.bfloat16) == expected
     if quantized_indexer:
-        prepare_weights.assert_called_once_with(PreprocessType.PROLOG_V3, torch.bfloat16)
+        prepare_weights.assert_called_once_with(torch.bfloat16)
     else:
         prepare_weights.assert_not_called()
 
@@ -1800,10 +1798,7 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
         (torch.int8, 8, 0, 4, 7),  # Rank-zero decode with PCP8 padding.
     ],
 )
-@pytest.mark.parametrize("preprocess_type", [PreprocessType.PROLOG_V3, PreprocessType.MLAPO])
-def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(
-    cache_dtype, pcp_size, rank, num_decode_tokens, num_tokens, preprocess_type
-):
+def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size, rank, num_decode_tokens, num_tokens):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.pcp_enabled = True
     impl.is_pcp_decode_sharded = False
@@ -1845,20 +1840,19 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(
         patch("vllm_ascend.attention.sfa_v1.get_pcp_group", return_value=group),
         patch.object(
             AscendSFAImpl,
-            "_sfa_preprocess_prolog_v3" if preprocess_type == PreprocessType.PROLOG_V3 else "_sfa_preprocess_mlapo",
+            "_sfa_preprocess_prolog_v3",
             return_value=output,
         ) as preprocess,
         patch("vllm_ascend.attention.sfa_v1.copy_pcp_kv_cache", return_value=packed) as read,
         patch("vllm_ascend.attention.sfa_v1.DeviceOperator.reshape_and_cache") as write,
     ):
-        _run_fused_forward(impl, hidden, cache, slots.flatten(), metadata, preprocess_type)
+        _run_fused_forward(impl, hidden, cache, slots.flatten(), metadata)
     assert preprocess.call_args.kwargs["hidden_states"].data_ptr() == hidden.data_ptr()
     assert impl._execute_sparse_flash_attention_process.call_args.args[0] is output[1]
     assert impl._execute_sparse_flash_attention_process.call_args.args[1] is output[2]
     # Upstream masks replicated decode copies outside rank 0, but each
     # rank must still write its locally computed decode KV to its own cache.
-    expected_slots = slots.flatten() if not rows and preprocess_type == PreprocessType.MLAPO else expected_local_slots
-    torch.testing.assert_close(preprocess.call_args.kwargs["slot_mapping"], expected_slots)
+    torch.testing.assert_close(preprocess.call_args.kwargs["slot_mapping"], expected_local_slots)
     torch.testing.assert_close(slots, original_slots)
     if not rows:
         read.assert_not_called()
@@ -2082,9 +2076,8 @@ def test_sfa_pcp_empty_global_slots_skips_kv_gather():
     write_cache.assert_not_called()
 
 
-@pytest.mark.parametrize("preprocess_type", [PreprocessType.PROLOG_V3, PreprocessType.MLAPO])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
-def test_sfa_pcp_padded_decode_skips_kv_gather(preprocess_type, slot_dtype):
+def test_sfa_pcp_padded_decode_skips_kv_gather(slot_dtype):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.pcp_enabled = True
     impl.is_pcp_decode_sharded = False
@@ -2098,23 +2091,18 @@ def test_sfa_pcp_padded_decode_skips_kv_gather(preprocess_type, slot_dtype):
     with (
         patch("vllm_ascend.attention.sfa_v1.get_pcp_group") as group,
         patch.object(impl, "_sync_pcp_kv_cache") as sync,
-        patch.object(impl, "_sfa_preprocess_prolog_v3", return_value=output) as prolog,
-        patch.object(impl, "_sfa_preprocess_mlapo", return_value=output) as mlapo,
+        patch.object(impl, "_sfa_preprocess_prolog_v3", return_value=output) as preprocess,
     ):
-        _run_fused_forward(impl, hidden, cache, slots, metadata, preprocess_type, num_layers=2)
+        _run_fused_forward(impl, hidden, cache, slots, metadata, num_layers=2)
     group.assert_not_called()
     sync.assert_not_called()
-    preprocess = prolog if preprocess_type == PreprocessType.PROLOG_V3 else mlapo
-    expected = slots[: hidden.shape[0]].long() if preprocess_type == PreprocessType.PROLOG_V3 else slots
+    expected = slots[: hidden.shape[0]].long()
     torch.testing.assert_close(preprocess.call_args.kwargs["slot_mapping"], expected)
     first_slots, second_slots = [call.kwargs["slot_mapping"] for call in preprocess.call_args_list]
     assert first_slots is second_slots
-    if preprocess_type == PreprocessType.PROLOG_V3:
-        assert first_slots.dtype == torch.int64
-        if slot_dtype == torch.int64:
-            assert first_slots is metadata.slot_mapping
-    if preprocess_type == PreprocessType.MLAPO:
-        assert preprocess.call_args.kwargs["num_input_tokens"] == hidden.shape[0]
+    assert first_slots.dtype == torch.int64
+    if slot_dtype == torch.int64:
+        assert first_slots is metadata.slot_mapping
 
 
 @pytest.mark.parametrize("dcp_size", [8, 16])
@@ -2192,7 +2180,7 @@ def test_sfa_pcp_nope_gathers_latent_kv_without_rope(dcp_enabled, mode):
         torch.testing.assert_close(group.all_gather.call_args.args[0], gathered_input)
 
 
-def _run_fused_forward(impl, hidden, cache, slots, metadata, preprocess_type=PreprocessType.PROLOG_V3, num_layers=1):
+def _run_fused_forward(impl, hidden, cache, slots, metadata, num_layers=1):
     """Exercise the shared forward while mocking device computation boundaries."""
     impl.enable_sparse_sfa_c8 = getattr(impl, "enable_sparse_sfa_c8", False)
     impl.enable_sparse_sfa_turboquant = False
@@ -2203,7 +2191,7 @@ def _run_fused_forward(impl, hidden, cache, slots, metadata, preprocess_type=Pre
     impl.has_indexer = False
     impl.skip_topk = True
     impl.topk_indices_buffer = torch.zeros(hidden.shape[0], 1, dtype=torch.int64)
-    impl.preprocess_type = preprocess_type
+    impl.preprocess_type = PreprocessType.PROLOG_V3
     impl.layer_name = "model.layers.0"
     impl.layerwise_kv_cache_hook = None
     impl.local_num_heads = 1
@@ -2266,7 +2254,6 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
             return_value=SimpleNamespace(
                 enable_sparse_sfa_c8=False,
                 enable_sparse_sfa_turboquant=False,
-                enable_mlapo=False,
                 sparse_kv_offload_config=SimpleNamespace(enabled=False),
             ),
         ),
@@ -2381,7 +2368,6 @@ def test_sfa_post_load_orders_weight_switch_after_shared_processing(pcp_size, dc
 
 def test_sfa_dcp_initialization_keeps_native_preprocessing():
     impl, _, _ = _make_initialized_sfa_impl(2, 2)
-    impl.enable_mlapo = True
     impl.is_kv_consumer = True
     assert impl._fused_preprocess_type() is None
     assert impl.preprocess_type is PreprocessType.NATIVE

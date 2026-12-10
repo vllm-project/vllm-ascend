@@ -117,4 +117,7 @@ RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
 
 # Set entrypoint and default command
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+RUN --mount=type=bind,source=tools/image_versions,target=/run/vllm-image-versions \
+    python3 -B /run/vllm-image-versions/collect.py Dockerfile.310p.openEuler
+
 CMD ["/bin/bash"]

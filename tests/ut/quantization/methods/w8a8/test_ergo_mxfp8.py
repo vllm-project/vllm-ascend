@@ -94,6 +94,7 @@ def test_ergo_checkpoint_and_staged_expert_forward():
     assert torch.equal(layer.w2_weight_scale[:, 0, 0], scale_bytes[3:])
     with (
         patch.object(w8a8_mxfp8, "get_current_vllm_config", return_value=config),
+        patch.object(w8a8_mxfp8, "use_cann_megamoe", return_value=False),
         patch("vllm_ascend.utils._should_trans_nz", return_value=False),
     ):
         layer.quant_method.process_weights_after_loading(layer)

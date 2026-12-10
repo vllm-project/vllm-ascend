@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     MooncakeSchedulerRecvingThread,
     MooncakeSchedulerSendingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
 
 from .helpers import (
     make_blocks,
@@ -629,11 +630,14 @@ def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens
     ]
     blocks = (list(range(100, 120)), list(range(200, 220)))
     assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
-    # The shared base helper still supplies complete positional tables to push.
+    # Push and Pull share the same SWA suffix publication contract.
     assert MooncakeBaseConnectorScheduler._get_transfer_block_ids(scheduler, blocks, 256) == (
-        list(range(100, 116)),
+        list(range(first_block, 116)),
         list(range(200, 216)),
     )
+    # Intermediate P chunks still publish every allocated page.
+    partial = tuple(group[:4] for group in blocks)
+    assert scheduler._get_transfer_block_ids(partial, 256) == partial
 
 
 def test_get_num_new_matched_tokens_records_local_prefix() -> None:
@@ -928,6 +932,43 @@ def test_base_scheduler_detects_state_and_compressed_prefill_truncation() -> Non
 
     set_layouts(make_full_spec(), make_circular_spec())
     assert scheduler._needs_prefill_token_truncation() is False
+
+
+def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
+    request = make_request(
+        prompt_token_ids=[1, 2, 3],
+        num_prompt_tokens=3,
+        _all_token_ids=[1, 2, 3],
+        kv_transfer_params={},
+        max_tokens=8,
+    )
+
+    request.block_hashes = ["full-prompt-hash"]
+    truncate_request_for_prefill(request, hash_block_size=2)
+    truncate_request_for_prefill(request, hash_block_size=2)
+
+    assert request.prompt_token_ids == [1, 2]
+    assert request._all_token_ids == [1, 2]
+    assert request.num_prompt_tokens == 2
+    assert request.max_tokens == 1
+    assert request.kv_transfer_params["_p_side_truncated"] is True
+    request.truncate_block_hashes.assert_called_once_with(2, 0)
+
+
+def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
+    prompt_embeds = torch.arange(12).reshape(3, 4)
+    request = make_request(
+        prompt_token_ids=None,
+        prompt_embeds=prompt_embeds,
+        num_prompt_tokens=3,
+        _all_token_ids=[1, 2, 3],
+        kv_transfer_params={},
+    )
+
+    truncate_request_for_prefill(request, hash_block_size=2)
+
+    assert torch.equal(request.prompt_embeds, prompt_embeds[:2])
+    assert request.num_prompt_tokens == 2
 
 
 def test_sending_busy_loop_serves_metadata_and_completion_ack() -> None:
