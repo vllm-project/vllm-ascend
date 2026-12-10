@@ -2385,7 +2385,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     def test_flashcomm_enabled_keeps_sp_when_conditions_met(self, mock_fix):
         """Case 1: flashcomm on + SP conditions met -> SP stays on."""
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("VLLM_ASCEND_ENABLE_FLASHCOMM1", None)
             vc = VllmConfig()
             vc.parallel_config.enable_expert_parallel = True
             vc.parallel_config.tensor_parallel_size = 2
@@ -2404,7 +2403,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     def test_flashcomm_disabled_forces_sp_off_when_conditions_met(self, mock_fix):
         """Case 2: flashcomm off + SP conditions met -> SP still forced off."""
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("VLLM_ASCEND_ENABLE_FLASHCOMM1", None)
             vc = VllmConfig()
             vc.parallel_config.enable_expert_parallel = True
             vc.parallel_config.tensor_parallel_size = 2

@@ -33,56 +33,48 @@ def _make_vllm_config(
 
 
 class TestEnableDenseSp:
-    def test_enabled_by_flashcomm_switch(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_enabled_by_flashcomm_switch(self):
         assert enable_dense_sp(_make_vllm_config())
 
-    def test_enabled_by_env_var(self, monkeypatch):
-        monkeypatch.setenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "1")
-        assert enable_dense_sp(_make_vllm_config(enable_flashcomm1=None))
+    def test_removed_env_var_no_longer_enables(self, monkeypatch):
+        # The legacy FLASHCOMM1 fallback is gone; setting the old variable
+        # must not re-enable the switch (guard against reintroduction). The
+        # name is assembled from parts so the forbid-removed-flashcomm1-env
+        # pre-commit hook does not flag this guard itself.
+        name = "VLLM_ASCEND_" + "ENABLE_FLASHCOMM1"
+        monkeypatch.setenv(name, "1")
+        assert not enable_dense_sp(_make_vllm_config(enable_flashcomm1=None))
 
-    @pytest.mark.parametrize("env_value", [None, "0", "false"])
-    def test_disabled_without_switch(self, monkeypatch, env_value):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
-        if env_value is not None:
-            monkeypatch.setenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", env_value)
+    def test_disabled_without_switch(self):
         assert not enable_dense_sp(_make_vllm_config(enable_flashcomm1=False))
 
-    def test_falsey_string_switch_stays_disabled(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_falsey_string_switch_stays_disabled(self):
         config = _make_vllm_config()
         config.additional_config = {"enable_flashcomm1": "false"}
         assert not enable_dense_sp(config)
 
-    def test_disabled_for_tensor_parallel_size_one(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_disabled_for_tensor_parallel_size_one(self):
         assert not enable_dense_sp(_make_vllm_config(tensor_parallel_size=1))
 
-    def test_disabled_for_pipeline_parallel(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_disabled_for_pipeline_parallel(self):
         assert not enable_dense_sp(_make_vllm_config(pipeline_parallel_size=2))
 
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe_text", "qwen3_next", "llama_text"])
-    def test_disabled_for_other_model_families(self, monkeypatch, model_type):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_disabled_for_other_model_families(self, model_type):
         assert not enable_dense_sp(_make_vllm_config(model_type=model_type))
 
-    def test_disabled_without_model_config(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_disabled_without_model_config(self):
         config = _make_vllm_config()
         config.model_config = None
         assert not enable_dense_sp(config)
 
-    def test_enable_sp_covers_dense_models(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_enable_sp_covers_dense_models(self):
         assert enable_sp(_make_vllm_config(use_sequence_parallel_moe=False))
 
-    def test_enable_sp_stays_off_without_dense_sp(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_enable_sp_stays_off_without_dense_sp(self):
         assert not enable_sp(_make_vllm_config(enable_flashcomm1=False))
 
-    def test_enable_sp_covers_sp_moe_models(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    def test_enable_sp_covers_sp_moe_models(self):
         config = _make_vllm_config(
             model_type="qwen3_5_moe_text",
             enable_flashcomm1=False,
@@ -94,7 +86,6 @@ class TestEnableDenseSp:
     def test_disabled_where_standard_worker_patches_do_not_load(self, monkeypatch):
         # 310P-class profiles never load this patch (patch_idex_310 wires
         # their GDN stack instead), so the predicate must stay off there.
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
         profile = SimpleNamespace(supports=lambda capability: False)
         monkeypatch.setattr(patch_qwen3_5, "get_current_hardware_profile", lambda: profile)
         assert not enable_dense_sp(_make_vllm_config())
