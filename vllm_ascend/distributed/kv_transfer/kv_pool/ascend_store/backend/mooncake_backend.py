@@ -354,7 +354,7 @@ class MooncakeBackend(Backend):
                         f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
                     )
                 if not getattr(model_config, "use_mla", False):
-                    raise ValueError("Mooncake layerwise PCP + DCP requires MLA or sparse MLA.")
+                    raise ValueError("Mooncake layerwise PCP + DCP requires a model with use_mla=True.")
             else:
                 num_kv_heads = (
                     1
