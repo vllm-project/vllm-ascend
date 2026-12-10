@@ -1166,14 +1166,8 @@ class NPUWorker(GPUWorker):
             # runtime, so the warmup must stay behind the capability gate.
             # An encoder-only worker builds the upstream MMEncoderModelRunner,
             # which has no supports_v2_triton_warmup(); default to not warming.
-            supports_v2_triton_warmup = getattr(
-                self.model_runner, "supports_v2_triton_warmup", None
-            )
-            if (
-                HAS_TRITON
-                and supports_v2_triton_warmup is not None
-                and supports_v2_triton_warmup()
-            ):
+            supports_v2_triton_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
+            if HAS_TRITON and supports_v2_triton_warmup is not None and supports_v2_triton_warmup():
                 from contextlib import nullcontext
 
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
@@ -1192,7 +1186,7 @@ class NPUWorker(GPUWorker):
                 # eplb (or a non-NPUModelRunner mock) must not raise
                 # AttributeError here, before the warmup itself even starts.
                 eplb = getattr(self.model_runner, "eplb", None)
-                with (eplb.suppress() if eplb is not None else nullcontext()):
+                with eplb.suppress() if eplb is not None else nullcontext():
                     warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
 
         npugraph_memory_bytes = 0

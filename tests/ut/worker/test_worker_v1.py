@@ -2244,4 +2244,3 @@ class TestKVPPWorkerBudget(TestBase):
 
         create_plan.assert_called_once_with(worker.vllm_config, specs, 2)
         self.assertIs(worker._kvpp_cache_allocation_plan, allocation_plan)
-

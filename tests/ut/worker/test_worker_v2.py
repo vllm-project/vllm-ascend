@@ -17,7 +17,6 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import vllm_version_is
 
-
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
 
@@ -474,9 +473,7 @@ class TestNPUWorkerV2(TestBase):
 
             worker.compile_or_warm_up_model()
 
-            mock_warmup_kernels.assert_called_once_with(
-                worker.model_runner, worker.execute_model, worker.sample_tokens
-            )
+            mock_warmup_kernels.assert_called_once_with(worker.model_runner, worker.execute_model, worker.sample_tokens)
 
     def test_compile_or_warm_up_model_skips_v2_warmup_for_encoder_only_runner(self):
         """Encoder-only workers use the upstream MMEncoderModelRunner.
@@ -527,7 +524,6 @@ class TestNPUWorkerV2(TestBase):
             worker.compile_or_warm_up_model()
 
             mock_warmup_kernels.assert_not_called()
-
 
 
 class TestNPUWorkerV2WeightUpdate(TestBase):

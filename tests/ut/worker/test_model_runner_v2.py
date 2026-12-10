@@ -3502,6 +3502,7 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
         assert first.close_host_offload.call_count == 2
         assert runner._shared_engram_shutdown_pending == []
 
+
 def test_supports_v2_triton_warmup():
     """The two V2 Triton warmup skip conditions live on NPUModelRunner.
 
@@ -3524,5 +3525,5 @@ def test_supports_v2_triton_warmup():
             return_value=lmhead_tp,
         ):
             assert runner.supports_v2_triton_warmup() is expected, (
-                "lmhead_tp=%s finegrained_graph=%s" % (lmhead_tp, finegrained_graph)
+                f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
             )

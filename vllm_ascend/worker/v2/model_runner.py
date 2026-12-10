@@ -1135,9 +1135,7 @@ class NPUModelRunner(GPUModelRunner):
         """
         if lmhead_tp_enable():
             return False
-        if self._finegrained_tp_requires_graph:
-            return False
-        return True
+        return not self._finegrained_tp_requires_graph
 
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
