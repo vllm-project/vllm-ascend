@@ -16,8 +16,8 @@
 #
 """Unit tests for the Mistral Large 4 Ascend adapter.
 
-The upstream model package is not in a vLLM release yet
-(vllm-project/vllm#64534), so every test here skips where it is absent.
+These tests require an upstream Mistral Large 4 package that can be imported
+on the active platform.
 """
 
 import abc
@@ -33,8 +33,17 @@ import torch
 
 from vllm_ascend.models import _upstream_has_module
 
-if not _upstream_has_module("vllm.models.mistral.mistral_large4"):
+_UPSTREAM_MODEL = "vllm.models.mistral.mistral_large4"
+if not _upstream_has_module(_UPSTREAM_MODEL):
     pytest.skip("upstream vLLM does not ship Mistral Large 4", allow_module_level=True)
+
+try:
+    importlib.import_module(_UPSTREAM_MODEL)
+except NotImplementedError as exc:
+    # The package is present in stock vLLM but its entry point rejects CPU.
+    if str(exc) != "Mistral Large 4 is only supported on NVIDIA and AMD GPUs.":
+        raise
+    pytest.skip(str(exc), allow_module_level=True)
 
 from vllm.forward_context import ForwardContext, override_forward_context  # noqa: E402
 

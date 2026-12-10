@@ -2468,8 +2468,8 @@ def test_kpool_sfa_c8_main_cache_spec(monkeypatch, cache_dtype, expected_dtype):
     layer.__class__ = AscendMLAAttention
     delattr(layer, "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config")
     layer.attn_backend = AscendSFABackend
-    layer.impl.kv_cache_dtype = "int8"
-    layer.impl.c8_cache_dtype = torch.int8
+    layer.impl.kv_cache_dtype = cache_dtype
+    layer.impl.c8_cache_dtype = expected_dtype
     layer.impl.sfa_qsfa_packed_kv_head_dim = 528
     vllm_config = SimpleNamespace(
         additional_config={},

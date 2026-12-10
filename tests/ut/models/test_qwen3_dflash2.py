@@ -43,8 +43,9 @@ def build_mla_layer(monkeypatch):
     monkeypatch.setattr(kimi_k3, "get_rope", lambda *args, **kwargs: nn.Identity())
 
     # Capture what the registered Kimi wrapper supplies at backend construction.
-    def attention_layer(*, sliding_window, dflash_draft_window, **kwargs):
+    def attention_layer(*, layer_name, sliding_window, dflash_draft_window, **kwargs):
         return SimpleNamespace(
+            layer_name=layer_name,
             sliding_window=sliding_window,
             impl=SimpleNamespace(dflash_draft_window=dflash_draft_window),
             process_weights_after_loading=lambda: None,
