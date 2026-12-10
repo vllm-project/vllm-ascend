@@ -1582,6 +1582,7 @@ def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank):
     def copy(gvas, addresses, sizes, direction):
         assert direction == 1
         for source, destination, size in zip(gvas, addresses, sizes, strict=True):
+            source, destination, size = int(source), int(destination), int(size)
             assert remote.ctypes.data <= source < source + size <= remote.ctypes.data + remote.nbytes
             assert any(
                 cache.ctypes.data <= destination < destination + size <= cache.ctypes.data + cache.nbytes
@@ -1621,7 +1622,7 @@ def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank):
         receiver.request_queue.put(load)
         receiver._handle_request(load)
         assert batch_copy.call_count == layer + 1
-        assert batch_copy.call_args.args[0] == [block[layer].ctypes.data for block in remote]
+        np.testing.assert_array_equal(batch_copy.call_args.args[0], [block[layer].ctypes.data for block in remote])
         for cache_layer, cache in enumerate(caches):
             expected = np.full_like(cache, 253)
             if cache_layer <= layer:
