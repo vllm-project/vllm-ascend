@@ -207,27 +207,16 @@ def test_legacy_token_repeat_isolated_at_startup_and_reload(tmp_path: Path):
     assert cfg.auto_dump_max_times() == 3
 
 
-def test_token_repeat_think_end_wrong_type_rejected():
+@pytest.mark.parametrize("value, error", [("x", "detector.token_repeat.think_end"), (2.7, "must be an integer")])
+def test_token_repeat_think_end_wrong_type_rejected(value, error):
     from copy import deepcopy
 
     from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
     from vllm_ascend.observability.runtime_config.config import validate_runtime_config
 
     data = deepcopy(_DEFAULTS)
-    data["detector"]["token_repeat"]["think_end"] = "x"
-    with pytest.raises(ValueError, match="detector.token_repeat.think_end"):
-        validate_runtime_config(data)
-
-
-def test_token_repeat_think_end_non_integer_float_rejected():
-    from copy import deepcopy
-
-    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
-    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
-
-    data = deepcopy(_DEFAULTS)
-    data["detector"]["token_repeat"]["think_end"] = 2.7
-    with pytest.raises(ValueError, match="must be an integer"):
+    data["detector"]["token_repeat"]["think_end"] = value
+    with pytest.raises(ValueError, match=error):
         validate_runtime_config(data)
 
 

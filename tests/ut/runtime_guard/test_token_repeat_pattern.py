@@ -125,6 +125,21 @@ class _PatternFixture(unittest.TestCase):
         del processor._reap_finished_requests  # Exercise the real reaper.
         return processor
 
+    @contextmanager
+    def paused_queue(self, processor):
+        """Hold the only worker so each test can arrange its pending jobs."""
+        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
+
+        queue = processor.action_executor.action_queue = ActionQueue(maxsize=1)
+        entered, release = Event(), Event()
+        try:
+            self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5)), heavy=True))
+            self.assertTrue(entered.wait(2))
+            yield queue, release
+        finally:
+            release.set()
+            queue.stop()
+
     def replace_method(self, obj, name, **kwargs):
         replacement = patch.object(obj, name, **kwargs)
         self.addCleanup(replacement.stop)
@@ -240,26 +255,17 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual(block_ids_for_request(runner, "a"), [])
 
     def test_idle_reap_and_reap_first_queue_capacity(self):
-        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
-
         processor = self.processor()
         processor._reap_finished_requests()
         processor.action_executor.action_queue.submit.assert_not_called()
-        queue = ActionQueue(maxsize=1)
-        entered, release = Event(), Event()
         order = []
-        try:
-            self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5)), heavy=True))
-            self.assertTrue(entered.wait(2))
+        with self.paused_queue(processor) as (queue, release):
             self.assertTrue(queue.submit(lambda: order.append("reap"), reserve_reap_slot=True))
             self.assertTrue(queue.submit(lambda: order.append("detect"), heavy=True))
             self.assertFalse(queue.submit(lambda: None, heavy=True))
             release.set()
             queue._queue.join()
             self.assertEqual(order, ["reap", "detect"])
-        finally:
-            release.set()
-            queue.stop()
 
     def test_old_warmup_failure_during_config_change(self):
         self.section["enabled"] = False
@@ -291,25 +297,19 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual(len(self.sampled(["live"], [[9]])), 1)
 
     def test_discarded_reap_can_be_submitted_after_queue_restart(self):
-        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
-
         processor = self.processor()
-        queue = ActionQueue(maxsize=1)
-        processor.action_executor.action_queue = queue
         store = RequestGuardStore.get()
         snap = self.snapshot(["tail"], [[1, 2, 3]])
         owner = store.get_state("tail")
         assert owner is not None
-        entered, release = Event(), Event()
         reset = processor._reap_discarded
 
-        def discarded():
-            reset()
-            release.set()
+        with self.paused_queue(processor) as (queue, release):
 
-        try:
-            self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5))))
-            self.assertTrue(entered.wait(2))
+            def discarded():
+                reset()
+                release.set()
+
             processor._enqueue_after_sample_cpu(snap)
             self.assertEqual(owner.cpu_jobs, 1)
             store.mark_finished(["tail"], wave=0)
@@ -325,9 +325,6 @@ class ProductionPatternTests(_PatternFixture):
             alert = processor._handle_alert.call_args.args[0]
             self.assertEqual((alert.req_id, alert.detail["fired_at"], alert.detail["reason"]), ("tail", 3, "tail"))
             self.assertIsNone(store.get_state("tail"))
-        finally:
-            release.set()
-            queue.stop()
 
     def test_cpu_submit_error_releases_only_its_pin(self):
         processor = self.processor()
@@ -409,41 +406,24 @@ class ProductionPatternTests(_PatternFixture):
         alerts = self.sampled(["a"], [[9]])
         self.assertEqual(alerts[0].detail["fired_at"], 1)
 
-    def test_resource_failure_is_explicit(self):
-        self.loader.stop()
-        from vllm_ascend.observability.runtime_guard.detector.pattern_backend import load_pattern_backend
-
-        with self.assertRaisesRegex(ValueError, "requires"):
-            load_pattern_backend(None, -1)
-
-    def test_old_completion_does_not_unpin_reused_id(self):
+    def test_old_cpu_job_cannot_pin_or_unpin_reused_id(self):
         store = RequestGuardStore.get()
         old = store.get_or_create("a")
         store.add_cpu_jobs(["a"])
         store.clear("a", detectors=self.manager)
         new = store.get_or_create("a")
         store.add_cpu_jobs(["a"])
-        store.finish_cpu_jobs(["a"], expected_states={"a": ref(old)})
+        stale = {"a": ref(old)}
+        store.add_cpu_jobs(["a"], expected_states=stale)
+        self.assertEqual(new.cpu_jobs, 1)
+        store.finish_cpu_jobs(["a"], expected_states=stale)
         self.assertEqual(new.cpu_jobs, 1)
 
-    def test_processor_reap_routes_tail_before_cleanup(self):
+    def test_reap_cleans_up_after_finish_error(self):
         if importlib.util.find_spec("vllm") is None:
             self.skipTest("full vLLM runtime unavailable")
         processor = self.processor()
         self.replace_method(processor, "_current_wave", return_value=1)
-        routed: list[Incident] = []
-
-        def handle(alert, **kwargs):
-            self.assertIsNotNone(RequestGuardStore.get().get_state(alert.req_id))
-            routed.append(alert)
-
-        self.replace_method(processor, "_handle_alert", side_effect=handle)
-        self.sampled(["a"], [[1, 2, 3]])
-        RequestGuardStore.get().mark_finished(["a"], wave=0)
-        processor._reap_finished_requests()
-        self.assertEqual(routed[0].detail["reason"], "tail")
-        self.assertIsNone(RequestGuardStore.get().get_state("a"))
-        self.assertFalse(self.det._states)
         RequestIoSnapshotManager.get().append_batch(["bad-resource"], [[1]])
         RequestGuardStore.get().mark_finished(["bad-resource"], wave=0)
         with patch.object(self.manager, "finish_requests", side_effect=ValueError("invalid token_repeat resource")):
@@ -451,28 +431,19 @@ class ProductionPatternTests(_PatternFixture):
         self.assertIsNone(RequestGuardStore.get().get_state("bad-resource"))
 
     def test_real_queue_drains_tail_and_invalidates_force_reaped_snapshot(self):
-        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
-
         for forced in (False, True):
             with self.subTest(forced=forced):
                 store = RequestGuardStore.get()
                 processor = self.processor()
                 self.replace_method(processor, "_current_wave", return_value=store.max_deferred_waves if forced else 1)
-                routed: list[Incident] = []
-                self.replace_method(
-                    processor, "_handle_alert", side_effect=lambda alert, routed=routed, **kwargs: routed.append(alert)
-                )
-                queue = ActionQueue(maxsize=1)
-                processor.action_executor = SimpleNamespace(action_queue=queue)
-                entered, release, drained = Event(), Event(), Event()
+                routed = []
 
-                def block_worker(entered=entered, release=release):
-                    entered.set()
-                    release.wait(5)
+                def record_tail(alert, *, store=store, routed=routed, **kwargs):
+                    routed.append((alert.detail["reason"], store.get_state(alert.req_id) is not None))
 
-                try:
-                    self.assertTrue(queue.submit(block_worker, heavy=True))
-                    self.assertTrue(entered.wait(2))
+                processor._handle_alert.side_effect = record_tail
+                with self.paused_queue(processor) as (queue, release):
+                    drained = Event()
                     snap = self.snapshot(["queued"], [[1, 2]])
                     processor._enqueue_after_sample_cpu(snap)
                     state = store.get_state("queued")
@@ -497,19 +468,12 @@ class ProductionPatternTests(_PatternFixture):
                     waiter.join(2)
                     self.assertIsNone(store.get_state("queued"))
                     self.assertFalse(self.det._states)
-                    self.assertEqual([a.detail["reason"] for a in routed], [] if forced else ["tail"])
-                finally:
-                    release.set()
-                    queue.stop()
+                    self.assertEqual(routed, [] if forced else [("tail", True)])
 
     def test_reap_terminal_flush_runs_on_cpu_queue_not_engine_thread(self):
-        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
-
         store = RequestGuardStore.get()
         processor = self.processor()
         self.replace_method(processor, "_current_wave", return_value=1)
-        queue = ActionQueue(maxsize=1)
-        processor.action_executor = SimpleNamespace(action_queue=queue)
         finish_threads: list[int] = []
         flushed = Event()
         finish = self.manager.finish_requests
@@ -523,10 +487,7 @@ class ProductionPatternTests(_PatternFixture):
         self.replace_method(self.manager, "finish_requests", side_effect=record_thread)
         self.sampled(["a"], [[1, 2, 3]])
         store.mark_finished(["a"], wave=0)
-        entered, release = Event(), Event()
-        self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5)), heavy=True))
-        self.assertTrue(entered.wait(2))
-        try:
+        with self.paused_queue(processor) as (queue, release):
             # Fill the ordinary queue while the first task is still running.
             self.assertTrue(queue.submit(lambda: None, heavy=True))
             self.assertFalse(queue.submit(lambda: None, heavy=True))
@@ -536,13 +497,11 @@ class ProductionPatternTests(_PatternFixture):
             self.assertEqual(finish_threads, [])
             release.set()
             self.assertTrue(flushed.wait(2))
+            queue._queue.join()
             # Terminal flush ran on the queue worker, not the engine thread.
             self.assertNotEqual(finish_threads, [get_ident()])
             self.assertIsNone(store.get_state("a"))
             self.assertFalse(self.det._states)
-        finally:
-            release.set()
-            queue.stop()
 
     @contextmanager
     def _while_building_backend(self, operation, *, fail=False):
@@ -746,21 +705,14 @@ class ProductionPatternTests(_PatternFixture):
 
     def test_queued_snapshot_does_not_retain_reaped_token_buffers(self):
         snap = self.snapshot(["a"], [[1] * 1024])
-        old = ref(RequestGuardStore.get().get_state("a"))
-        RequestGuardStore.get().clear("a", detectors=self.manager)
-        self.assertIsNone(old())
-        self.assertEqual(self.manager.run_after_sample_cpu(snap), [])
-        self.assertNotIn("a", self.det._owners)
-
-    def test_late_enqueue_cannot_recreate_or_pin_a_reused_request(self):
         store = RequestGuardStore.get()
-        snap = self.snapshot(["a"], [[1]])
+        old = ref(store.get_state("a"))
         store.clear("a", detectors=self.manager)
+        self.assertIsNone(old())
         store.add_cpu_jobs(["a"], expected_states=snap.request_states)
         self.assertIsNone(store.get_state("a"))
-        state = store.get_or_create("a")
-        store.add_cpu_jobs(["a"], expected_states=snap.request_states)
-        self.assertEqual(state.cpu_jobs, 0)
+        self.assertEqual(self.manager.run_after_sample_cpu(snap), [])
+        self.assertNotIn("a", self.det._owners)
 
     def test_resource_change_starts_at_current_output(self):
         self.sampled(["a"], [[1, 2]])
@@ -895,6 +847,8 @@ class ResourceValidationTests(unittest.TestCase):
 
         from vllm_ascend.observability.runtime_guard.detector.pattern_backend import load_pattern_backend
 
+        with self.assertRaisesRegex(ValueError, "requires"):
+            load_pattern_backend(None, -1)
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "tokenizer.json"
             tokenizer = Tokenizer(models.BPE({"a": 0, "b": 1, "wait": 5}, []))
@@ -1002,19 +956,13 @@ class NativePatternTests(_PatternFixture):
                 self.assertEqual(actual, expected, (length, width))
 
     def test_queued_alert_uses_the_wave_containing_fired_at(self):
-        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
-
         self.det._backend = self.native(self.tables)
         processor = self.processor()
         tracker = processor.wave_tracker = WaveTracker()
-        queue = processor.action_executor.action_queue = ActionQueue(maxsize=1)
-        entered, release = Event(), Event()
         ids = ["late", "early"]
         tokens = list(range(32)) * 4
         self.assertEqual(self.sampled(ids, [tokens[:126], tokens[:127]]), [])
-        try:
-            self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5))))
-            self.assertTrue(entered.wait(2))
+        with self.paused_queue(processor) as (queue, release):
             for _ in range(10):
                 tracker.advance()
             tracker.record_sample_waves(ids)
@@ -1037,9 +985,6 @@ class NativePatternTests(_PatternFixture):
                 ],
                 [("early", 128, 10), ("late", 128, 11)],
             )
-        finally:
-            release.set()
-            queue.stop()
 
     def test_reap_uses_last_token_wave_after_id_reuse_and_dropped_jobs(self):
         self.det._backend = self.native(self.tables)
@@ -1155,25 +1100,21 @@ class NativePatternTests(_PatternFixture):
         )
 
     def test_native_preflight_rejects_invalid_batch_before_consumption(self):
-        backend, foreign = self.native(self.tables), self.native(self.tables)
-        for size in (1, 2, 128, 129):
-            for invalid in ("duplicate", "foreign", "null", "length"):
-                if invalid == "duplicate" and size == 1:
-                    continue
-                with self.subTest(size=size, invalid=invalid):
-                    original = [backend.start() for _ in range(size)]
-                    states, rows = list(original), [[1] for _ in original]
-                    if invalid == "duplicate":
-                        states[-1] = states[0]
-                    elif invalid == "foreign":
-                        states[-1] = foreign.start()
-                    elif invalid == "null":
-                        states[-1] = None
-                    else:
-                        rows.pop()
-                    with self.assertRaises((ValueError, RuntimeError, TypeError)):
-                        backend.feed_events(states, rows)
-                    self.assertEqual([backend.progress(state)[0] for state in original], [0] * size)
+        backend = self.native(self.tables)
+        foreign = self.native(self.tables)
+        # Put the duplicate at the end of a large batch. Every preceding state
+        # must still be untouched when preflight rejects the last slot.
+        valid = [backend.start() for _ in range(128)]
+        for name, states, num_rows in (
+            ("duplicate", [*valid, valid[0]], 129),
+            ("foreign", [valid[0], foreign.start()], 2),
+            ("null", [valid[0], None], 2),
+            ("length", valid[:2], 1),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises((ValueError, RuntimeError, TypeError)):
+                    backend.feed_events(states, [[1]] * num_rows)
+                self.assertTrue(all(backend.progress(state)[0] == 0 for state in valid))
 
     def _detector_with_high_persist_thresholds(self):
         import numpy as np
@@ -1269,6 +1210,12 @@ class PatternParityTests(unittest.TestCase):
         )
 
     def test_parity_exact_period_and_clean(self):
+        from vllm_ascend.observability.runtime_guard.native_pattern import REASONS, RULES
+
+        native, ref = self.native_cls(self.tables), self.ref_cls(self.tables)
+        self.assertEqual((REASONS[1], RULES[1]), ("exact_x3", "vllm[32,2000]x3"))
+        self.assertEqual(native.reasons, ref.reasons)
+        self.assertEqual(native.rules, ref.rules)
         cases = {
             "clean": list(range(1, 80)),
             "exact_x3": (list(range(32)) * 5)[:128],
@@ -1277,36 +1224,13 @@ class PatternParityTests(unittest.TestCase):
         }
         for name, tokens in cases.items():
             with self.subTest(name=name):
-                native = self.native_cls(self.tables, think_end=None)
-                ref = self.ref_cls(self.tables, think_end=None)
                 for width in (1, 17, 64, 96, 129):
-                    ns, rs = native.start(), ref.start()
-                    n_events, r_events = [], []
-                    for offset in range(0, len(tokens), width):
-                        chunk = tokens[offset : offset + width]
-                        n_events.extend(native.feed_events([ns], [chunk]))
-                        r_events.extend(ref.feed_events([rs], [chunk]))
-                        if ns.fired_at >= 0 or rs.fired_at >= 0:
-                            break
-                    if ns.fired_at < 0:
-                        nr = native.finish(ns)
-                        if nr.is_ill:
-                            n_events.append((0, nr.fired_at, nr.reason, nr.rule))
-                    if rs.fired_at < 0:
-                        rr = ref.finish(rs)
-                        if rr.is_ill:
-                            r_events.append((0, rr.fired_at, rr.reason, rr.rule))
-                    self.assertEqual(n_events, r_events, (name, width))
-
-    def test_parity_labels_match_packaged_rules(self):
-        from vllm_ascend.observability.runtime_guard.native_pattern import REASONS, RULES
-
-        self.assertEqual(REASONS[1], "exact_x3")
-        self.assertEqual(RULES[1], "vllm[32,2000]x3")
-        native = self.native_cls(self.tables)
-        ref = self.ref_cls(self.tables)
-        self.assertEqual(native.reasons, ref.reasons)
-        self.assertEqual(native.rules, ref.rules)
+                    with self.subTest(width=width):
+                        ns, rs = native.start(), ref.start()
+                        for offset in range(0, len(tokens), width):
+                            rows = [tokens[offset : offset + width]]
+                            self.assertEqual(native.feed_events([ns], rows), ref.feed_events([rs], rows))
+                        self.assertEqual(native.finish(ns), ref.finish(rs))
 
     def test_think_end_preserves_run_across_block_boundary(self):
         # Different raw IDs avoid exact repeats. Each contributes five copies
