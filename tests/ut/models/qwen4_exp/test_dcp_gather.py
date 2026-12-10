@@ -87,7 +87,9 @@ def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, mai
     layer = SimpleNamespace(indexer=indexer, topk_indices_buffer=out)
     metadata = SimpleNamespace(qsa_dcp_batches=batches(main_ends), num_actual_tokens=local_reqs, max_query_len=1)
     args = (torch.arange(local_reqs), torch.arange(local_reqs), torch.ones(local_reqs, dtype=torch.int32))
-    qsa.AscendQSAImpl._dispatch_qsa(None, layer, query, (cache + 10, cache + 20), metadata, query.clone(), *args, topk)
+    qsa.AscendQSAImpl._dispatch_qsa(
+        None, layer, query, (cache + 10, cache + 20), metadata, query.clone(), *args, dcp_topk=topk
+    )
     assert events == expected.split()
     assert out[:, 0].tolist() == [0, 4][:local_reqs]
 
