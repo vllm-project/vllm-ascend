@@ -536,7 +536,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     ba_dtype=getattr(layer.in_proj_ba, "params_dtype", dtype),
                     max_tokens=maximum,
                 )
-                register_gdn_prepare_warmup(descriptor)
+                if getattr(layer, "use_packed_gdn", False):
+                    from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import register_packed_gdn_prepare_warmup
+
+                    register_packed_gdn_prepare_warmup(descriptor)
+                else:
+                    register_gdn_prepare_warmup(descriptor)
 
     def _init_reorder_batch_threshold(
         self,
