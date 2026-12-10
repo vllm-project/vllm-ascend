@@ -514,6 +514,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Gather FP32 weights and INT32 IDs without converting the weight bits."""
         top_k = topk_ids.shape[-1]
+        assert topk_ids.dtype == torch.int32
         packed_routes = torch.stack((topk_weights.flatten().view(torch.int32), topk_ids.flatten()))
         # Gather rank chunks along the last dim so weights and IDs are each
         # contiguous in rank order after the communicator's reshape.
