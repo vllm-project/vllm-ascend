@@ -146,17 +146,16 @@ def get_cos_and_sin_dsa(
                 continue
 
             if use_cache:
-                if draft_index is None:
-                    buffers = _ROPE_STATE.runtime_buffer.get(config_key, {}).get(group_name)
-                    if buffers is None:
-                        continue
-                    buf_cos, buf_sin = buffers
-                else:
-                    draft_buffers = _ROPE_STATE.spec_runtime_buffer.get(config_key, {}).get(group_name)
-                    if draft_buffers is None:
-                        continue
-                    buf_cos = draft_buffers[0][draft_index - 1]
-                    buf_sin = draft_buffers[1][draft_index - 1]
+                group_buffers = (
+                    _ROPE_STATE.runtime_buffer.get(config_key, {}).get(group_name)
+                    if draft_index is None
+                    else _ROPE_STATE.spec_runtime_buffer.get(config_key, {}).get(group_name)
+                )
+
+                if group_buffers is None:
+                    continue
+
+                buf_cos, buf_sin = group_buffers
                 num_tokens = pos_tensor.size(0)
 
                 # This is semantically equivalent to the previous
@@ -173,9 +172,18 @@ def get_cos_and_sin_dsa(
                 gather_idx = (
                     pos_tensor.to(torch.long).reshape(-1, 1, 1, 1).expand(num_tokens, 1, 1, full_rope_cos.size(-1))
                 )
-                torch.gather(full_rope_cos, 0, gather_idx, out=buf_cos[:num_tokens])
-                torch.gather(full_rope_sin, 0, gather_idx, out=buf_sin[:num_tokens])
-                batch_result[config_key][group_name] = (buf_cos[:num_tokens], buf_sin[:num_tokens])
+                if draft_index is None:
+                    torch.gather(full_rope_cos, 0, gather_idx, out=buf_cos[:num_tokens])
+                    torch.gather(full_rope_sin, 0, gather_idx, out=buf_sin[:num_tokens])
+
+                    batch_result[config_key][group_name] = (buf_cos[:num_tokens], buf_sin[:num_tokens])
+                else:
+                    torch.gather(full_rope_cos, 0, gather_idx, out=buf_cos[draft_index - 1][:num_tokens])
+                    torch.gather(full_rope_sin, 0, gather_idx, out=buf_sin[draft_index - 1][:num_tokens])
+                    batch_result[config_key][group_name] = (
+                        buf_cos[draft_index - 1][:num_tokens],
+                        buf_sin[draft_index - 1][:num_tokens],
+                    )
             else:
                 curr_cos = full_rope_cos[pos_tensor]
                 curr_sin = full_rope_sin[pos_tensor]
