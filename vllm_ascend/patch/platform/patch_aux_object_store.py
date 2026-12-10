@@ -195,10 +195,56 @@ def _patch_frontend() -> None:
     LLM.generate = generate
 
 
+def _patch_generate_route() -> None:
+    """Add the object listing to `/inference/v1/generate` responses.
+
+    The image does not build the Rust frontend, so the equivalent of upstream
+    #73040 is applied to the Python token-in/token-out route: non-streaming
+    responses (and the final streaming chunk) of an engine with a store carry
+    the request's `[key, start, end]` listing as `aux_objects`.
+    """
+    try:
+        from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+            GenerateResponseBase,
+        )
+    except ImportError:
+        return
+    original = getattr(GenerateResponseBase, "model_dump", None)
+    if original is None or getattr(original, _PATCH_FLAG, False):
+        return
+
+    @functools.wraps(original)
+    def model_dump(self, *args, **kwargs):
+        data = original(self, *args, **kwargs)
+        config = _config()
+        if config is None:
+            return data
+        choices = data.get("choices") or []
+        if choices and all(choice.get("finish_reason") is None for choice in choices):
+            return data
+        store = FileSystemAuxObjectStore(config.base)
+        manifest = None
+        for _ in range(10):
+            try:
+                manifest = store.get_manifest(self.request_id)
+            except Exception:
+                manifest = None
+            if manifest is not None:
+                break
+            time.sleep(0.05)
+        if manifest is not None:
+            data["aux_objects"] = manifest["objects"]
+        return data
+
+    setattr(model_dump, _PATCH_FLAG, True)
+    GenerateResponseBase.model_dump = model_dump
+
+
 def install() -> None:
     _patch_worker()
     _patch_scheduler()
     _patch_frontend()
+    _patch_generate_route()
 
 
 install()

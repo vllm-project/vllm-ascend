@@ -29,6 +29,7 @@ The feature is enabled per engine with two environment variables:
 
 from vllm_ascend.aux_output.object_store import (
     AuxObjectStoreError,
+    AuxSampleReleaser,
     FileSystemAuxObjectStore,
     read_aux_manifest,
     read_aux_rows,
@@ -36,6 +37,7 @@ from vllm_ascend.aux_output.object_store import (
 
 __all__ = [
     "AuxObjectStoreError",
+    "AuxSampleReleaser",
     "FileSystemAuxObjectStore",
     "read_aux_manifest",
     "read_aux_rows",

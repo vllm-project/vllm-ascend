@@ -6,6 +6,7 @@ import pytest
 
 from vllm_ascend.aux_output.object_store import (
     AuxObjectStoreError,
+    AuxSampleReleaser,
     FileSystemAuxObjectStore,
     read_aux_manifest,
     read_aux_rows,
@@ -98,3 +99,46 @@ def test_remove_prefix(tmp_path):
     assert store.get("vllm-artifact/0/a") is None
     assert store.get("vllm-artifact/0/b") is None
     assert store.get("vllm-artifact/1/c") is not None
+
+
+def test_releaser_keeps_shared_objects_until_the_last_sample(tmp_path):
+    store = FileSystemAuxObjectStore(str(tmp_path))
+    shared = ["vllm-artifact/0/shared-a", "vllm-artifact/0/shared-b"]
+    private = ["vllm-artifact/0/private-a", "vllm-artifact/0/private-b"]
+    for key in shared + private:
+        store.put(key, {"routed_experts": _rows()}, {})
+
+    releaser = AuxSampleReleaser(store, key_prefix="run", cache_salt="g1", num_samples=2, num_shared_tokens=8)
+    releaser.add(0, [[shared[0], 0, 4], [private[0], 8, 12]])
+    releaser.add(1, [[shared[1], 0, 4], [private[1], 8, 12]])
+
+    releaser.release(0)
+    assert store.get(private[0]) is None
+    for key in (shared[0], shared[1], private[1]):
+        assert store.get(key) is not None
+
+    # The last release removes every object the group registered.
+    releaser.release(1)
+    for key in shared + private:
+        assert store.get(key) is None
+
+
+def test_releaser_release_without_add_and_double_release(tmp_path):
+    store = FileSystemAuxObjectStore(str(tmp_path))
+    key = "vllm-artifact/0/only"
+    store.put(key, {"routed_experts": _rows()}, {})
+    releaser = AuxSampleReleaser(store, "run", "g1", num_samples=2, num_shared_tokens=0)
+    releaser.add(0, [[key, 0, 4]])
+    # A sample dropped before it returned is still releasable; the second
+    # release of the same sample must not remove the other sample's objects.
+    releaser.release(1)
+    assert store.get(key) is not None
+    releaser.release(0)
+    assert store.get(key) is None
+
+
+def test_remove_skips_missing_keys(tmp_path):
+    store = FileSystemAuxObjectStore(str(tmp_path))
+    store.put("vllm-artifact/0/a", {"routed_experts": _rows()}, {})
+    store.remove(["vllm-artifact/0/a", "vllm-artifact/0/missing"])
+    assert store.get("vllm-artifact/0/a") is None

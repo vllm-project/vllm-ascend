@@ -665,19 +665,38 @@ rows = read_aux_rows("/shared/aux-objects/run-20261210-1", manifest)
 
 The offline `LLM.generate` API also attaches the listing to
 `RequestOutput.aux_objects` as `[key, start, end]` entries, mirroring the
-upstream field. `read_aux_manifest` accepts the client request id and falls
-back to the engine's suffixed id.
+upstream field. `/inference/v1/generate` returns the listing as the
+response-level `aux_objects` of a non-streaming response (the Ascend images do
+not build the Rust frontend). `read_aux_manifest` accepts the client request
+id and falls back to the engine's suffixed id.
+
+Samples of a group can share one `cache_salt` and still release their objects
+one by one, as upstream does:
+
+```python
+from vllm_ascend.aux_output import AuxSampleReleaser, FileSystemAuxObjectStore
+
+store = FileSystemAuxObjectStore(base)
+releaser = AuxSampleReleaser(store, key_prefix, cache_salt, num_samples=8, num_shared_tokens=prompt_len)
+for sample, manifest in samples:
+    releaser.add(sample, manifest["objects"])
+releaser.release(sample)  # the last release drops the whole group
+```
+
+A release removes the sample's objects that no unreleased sample listed; the
+objects of the shared prefix stay until the last release, which removes every
+object the group registered.
 
 Limits:
 
 - only complete hash blocks are written; the trailing partial block stays in
   the inline response and is not listed;
-- the manifest is a store object, not an HTTP response field, so OpenAI
-  routes still return the inline `routed_experts` array;
+- OpenAI routes still return the inline `routed_experts` array; the listing is
+  available on `/inference/v1/generate` and the offline API;
 - the store is a shared filesystem; Mooncake and other backends are not wired
   yet;
-- objects are never removed by the engine; delete a run's prefix after its
-  samples are trained.
+- the engine never removes objects by itself; release them with the releaser
+  or delete a run's prefix after its samples are trained.
 
 ### Sampling Mask (Distribution Replay)
 

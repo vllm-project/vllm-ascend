@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import tempfile
+import threading
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote
@@ -84,6 +85,12 @@ class FileSystemAuxObjectStore:
     def contains(self, key: str) -> bool:
         return os.path.exists(self.object_path(key))
 
+    def remove(self, keys: Sequence[str]) -> None:
+        """Remove the objects `keys`; missing keys are skipped."""
+        for key in keys:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.object_path(key))
+
     # -- manifests -------------------------------------------------------
     def manifest_path(self, request_id: str) -> str:
         return os.path.join(self._manifests, _encoded_request_id(request_id) + ".json")
@@ -115,13 +122,19 @@ class FileSystemAuxObjectStore:
         """Find the engine-side manifest of a client request id.
 
         The engine core may append a per-request suffix to the client request
-        id (for example ``0-a522e0de``); the response only carries the client
-        id, so fall back to the newest manifest whose id starts with it.
+        id (for example ``0-a522e0de``) and the generate route may prefix it
+        (``generate-tokens-0-a522e0de``); the response only carries the client
+        id, so fall back to the newest manifest that contains it.
         """
         import glob
 
         encoded = _encoded_request_id(request_id)
-        candidates = glob.glob(os.path.join(self._manifests, encoded + "-*.json"))
+        patterns = (
+            encoded + "-*.json",
+            "*-" + encoded + ".json",
+            "*-" + encoded + "-*.json",
+        )
+        candidates = [path for pattern in patterns for path in glob.glob(os.path.join(self._manifests, pattern))]
         if not candidates:
             return None
         return max(candidates, key=os.path.getmtime)
@@ -132,6 +145,77 @@ class FileSystemAuxObjectStore:
         for directory, _, files in os.walk(root):
             for name in files:
                 os.unlink(os.path.join(directory, name))
+
+
+class AuxSampleReleaser:
+    """Release the objects of samples that share one cache salt, one by one.
+
+    ``add`` registers the ``[key, start, end]`` entries of a sample's response
+    (every turn of a multi-turn sample; a released sample is ignored).
+    ``release`` removes the sample's objects that no unreleased sample
+    registered; the objects of the shared prefix (``start < num_shared_tokens``)
+    stay until the last of ``num_samples`` releases, which removes every object
+    the group registered, including the shared prefix.
+
+    This is the filesystem port of the upstream ``AuxSampleReleaser``
+    (vllm-project/vllm#69771). The upstream version removes the salt's key
+    prefix on the last release; this store is not salt-directory scoped, so the
+    last release removes the union of the keys the group registered.
+    """
+
+    def __init__(
+        self,
+        store: FileSystemAuxObjectStore,
+        key_prefix: str,
+        cache_salt: str | None,
+        num_samples: int,
+        num_shared_tokens: int,
+    ) -> None:
+        if num_samples <= 0:
+            raise ValueError("num_samples must be positive")
+        self._store = store
+        self._key_prefix = key_prefix
+        self._cache_salt = cache_salt
+        self._num_samples = num_samples
+        self._num_shared_tokens = num_shared_tokens
+        self._lock = threading.Lock()
+        self._keys: dict[Any, set[str]] = {}
+        self._shared: set[str] = set()
+        self._counts: dict[str, int] = {}
+        self._released: set[Any] = set()
+
+    def add(self, sample: Any, objects: Sequence[Sequence[Any]] | None) -> None:
+        """Register the ``[key, start, end]`` entries of one response."""
+        with self._lock:
+            if sample in self._released:
+                return
+            own = self._keys.setdefault(sample, set())
+            for key, start, _ in objects or ():
+                if start < self._num_shared_tokens:
+                    self._shared.add(key)
+                elif key not in own:
+                    own.add(key)
+                    self._counts[key] = self._counts.get(key, 0) + 1
+
+    def release(self, sample: Any) -> None:
+        """Release one sample and remove its objects no other sample holds."""
+        with self._lock:
+            self._released.add(sample)
+            own = self._keys.get(sample, set())
+            if len(self._released) >= self._num_samples:
+                remaining = set().union(*self._keys.values()) | self._shared
+                self._store.remove(sorted(remaining))
+                self._keys.clear()
+                self._counts.clear()
+                self._shared.clear()
+                return
+            unlisted = sorted(key for key in own if self._counts[key] == 1)
+            if unlisted:
+                self._store.remove(unlisted)
+            for key in self._keys.pop(sample, ()):  # type: ignore[arg-type]
+                self._counts[key] -= 1
+                if not self._counts[key]:
+                    del self._counts[key]
 
 
 def read_aux_manifest(base: str, request_id: str) -> dict[str, Any]:

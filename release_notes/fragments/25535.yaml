@@ -5,5 +5,6 @@ entries:
       Users can now deliver routed-experts auxiliary outputs through a shared
       filesystem object store on Ascend by enabling --enable-return-routed-experts
       and setting VLLM_ASCEND_AUX_OBJECT_STORE and VLLM_ASCEND_AUX_OBJECT_PREFIX.
-      The offline LLM API lists the stored objects in RequestOutput.aux_objects,
-      and vllm_ascend.aux_output.read_aux_rows() reads them back.
+      The offline LLM API and non-streaming /inference/v1/generate responses list
+      the stored objects, and AuxSampleReleaser releases the samples that share a
+      cache salt one by one.
