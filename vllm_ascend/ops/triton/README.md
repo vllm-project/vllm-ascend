@@ -155,11 +155,12 @@ configuration rather than the runner input or sampling interface.
 | [muls_add.py](muls_add.py) | Model/attention primitive or shared utility |
 | [mxfp_k_scale.py](mxfp_k_scale.py) | Model/attention primitive or shared utility |
 | [packed_cache_slot_mapping.py](packed_cache_slot_mapping.py) | Model/attention primitive or shared utility |
+| [paged_mqa_rows.py](paged_mqa_rows.py) | DeepSeek V4.1 [paged MQA row preparation](docs/paged_mqa_rows.md) |
 | [pcp_kv_cache.py](pcp_kv_cache.py) | Model/attention primitive or shared utility |
 | [prepare_indexer_indices.py](prepare_indexer_indices.py) | Model/attention primitive or shared utility |
 | [prepare_nonempty_keypool_inputs.py](prepare_nonempty_keypool_inputs.py) | Model/attention primitive or shared utility |
 | [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |
-| [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | Model/attention primitive or shared utility |
+| [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | DeepSeek V4.1 [MXFP4 index cache writer](docs/quantize_mxfp4_indexer.md) |
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |

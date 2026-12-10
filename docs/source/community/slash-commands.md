@@ -236,8 +236,6 @@ The clusters and the `model_dataset_list.json` groups they carry are `a2` → `m
 
 The requests are dispatched to `ascend-gha-runners/sync-tools`, which routes each one to the right cluster disks. The workflow itself runs on a CPU runner, so no Ascend runner is occupied, and no repository secret is needed on the PR branch — the command also works for PRs from forks. The run waits up to 3 hours for the dispatched downloads, then comments the per-cluster result with a link to the workflow run.
 
-Adding the `model-dataset-download` label to a PR still triggers the same download. The command is only needed when that run cannot do the work, for example on a PR from a fork (the label-triggered run cannot read the repository secrets), or to retry after the list changed.
-
 **Manual download:** run the **model downloader** workflow from the Actions UI (`workflow_dispatch`). Its inputs are `models` and `datasets` (`org/name` ids, comma or newline separated) and `cluster` (`all`, `a2`, `a3`, `a3-560t` or `a5`). Only the selected clusters are requested, and the items are taken verbatim instead of being diffed against `main`, which makes this the way to repair a cache whose ledger drifted from `model_dataset_list.json`.
 
 > **Note**: unlike most other commands, `/download` does not accept a PR author exception. Only users with triage+ permission can trigger it, because the request is forwarded into another repository's workflow.
@@ -326,6 +324,10 @@ opens from the `submitter-dev` fork. The command only acts on the PR it is
 commented on, and refuses personal `main2main` PRs whose author is not
 `submitter-dev`.
 
+**Permission:** the PR author, a user listed in the repository variable
+`MAIN2MAIN_OPERATORS` (ask a repository admin to be added), or a user with
+triage+ permission.
+
 **Usage:**
 
 | Syntax | Description |
@@ -404,7 +406,6 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 | `schedule_doc_getting_started_test.yaml` | `/rerun` command runs |
 | `schedule_doc_linkcheck.yaml` | `/nightly` / `/weekly` command runs |
 | `schedule_image_build_and_push.yaml` (if labeled) | Downstream nightly/weekly test workflows |
-| `pr_download_command.yml` | `/download` command runs |
 
 **Examples:**
 
@@ -531,7 +532,7 @@ use the general dispatcher flow:
 | `/cancel` | PR author, or users with triage+ permission on the repository |
 | `/cherry-pick` | PR author, or users with triage+ permission on the repository |
 | `/revert` | PR author, or users with triage+ permission on the repository |
-| `/main2main` | PR author, or users with triage+ permission on the repository |
+| `/main2main` | PR author, users listed in `MAIN2MAIN_OPERATORS`, or users with triage+ permission on the repository |
 | `/nightly` | Users with triage+ permission on the repository only |
 | `/download` | Users with triage+ permission on the repository only |
 | `/presmoke` | Users with triage+ permission on the repository only |
