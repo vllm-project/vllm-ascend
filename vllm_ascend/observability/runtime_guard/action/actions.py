@@ -36,6 +36,7 @@ from vllm_ascend.observability.runtime_guard.dump import (
     free_bytes_at,
     group0_pages,
     manager_ids_from_pages,
+    request_computed_tokens,
     request_manager_blocks,
     write_kv_dump_request_info,
     write_kv_dump_skipped,
@@ -470,6 +471,11 @@ def _queue_kv_dumps(
     Returns the set of ``req_id`` newly queued. Pending list dedupes by
     ``(wave, req_id)`` (at most one dump job per request per arm wave).
     Records each group's arm-time manager blocks and ``request_finished_at_dump``.
+
+    Also snapshots ``computed_tokens_at_arm`` per request: ``prepare`` runs
+    on the inference thread and refuses reaped requests, so the request is
+    guaranteed present here, while a finish-wave drain may find its slot
+    already freed and answer ``None`` for a live lookup.
     """
     if runner_tp_rank(ctx.runner) != 0:
         return set()
@@ -493,6 +499,7 @@ def _queue_kv_dumps(
                 "arm_id": arm_id,
                 "wave": int(wave) if wave is not None else None,
                 "manager_block_ids_by_group": target.rows,
+                "computed_tokens_at_arm": request_computed_tokens(ctx.runner, rid),
                 **target.wave_fields(),
                 REQUEST_FINISHED_AT_DUMP_KEY: store.is_request_finished(rid),
             }

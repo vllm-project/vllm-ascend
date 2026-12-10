@@ -22,7 +22,10 @@ from uuid import uuid4
 
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_guard.detector.base import AnomalyDetector
-from vllm_ascend.observability.runtime_guard.dump import block_ids_for_request
+from vllm_ascend.observability.runtime_guard.dump import (
+    block_ids_for_request,
+    request_computed_tokens,
+)
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager, load_model_tokenizer
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     is_action_leader_rank,
@@ -120,6 +123,9 @@ class RuntimeGuardReportMixin:
                 consume=False,
             )
 
+        # Manual dumps drain synchronously right below, but the snapshot is
+        # taken here for the same reason as the action path: it pins the
+        # boundary to the moment the dump was armed.
         jobs = [
             {
                 "req_id": str(req_id),
@@ -128,6 +134,7 @@ class RuntimeGuardReportMixin:
                 "arm_id": arm_id,
                 "consume_quota": False,
                 "detail": dict(detail_extra),
+                "computed_tokens_at_arm": request_computed_tokens(self.runner, req_id),
             }
             for req_id, _idx in rows
             if req_id

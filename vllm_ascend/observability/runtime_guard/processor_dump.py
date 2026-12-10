@@ -28,6 +28,7 @@ from vllm_ascend.observability.runtime_guard.dump import (
     group0_pages,
     kv_dump_wave_dirname,
     parse_dump_arm_wave,
+    request_computed_tokens,
     request_manager_blocks,
     write_kv_dump_request_info,
     write_kv_dump_skipped,
@@ -364,11 +365,20 @@ class RuntimeGuardDumpMixin:
                             )
                     return queued_any
 
+                # Prefer the arm-time snapshot (request guaranteed present
+                # when the job was queued); fall back to a live read only
+                # for jobs armed without one. Capture it once per request
+                # so the shard payloads and request_info.json below record
+                # the same count.
+                computed_tokens = job.get("computed_tokens_at_arm")
+                if computed_tokens is None:
+                    computed_tokens = request_computed_tokens(self.runner, req_id)
                 try:
                     for snap in reader.iter_request_snapshots(
                         req_id=req_id,
                         manager_block_ids_by_group=rows,
                         out_dir=out_dir,
+                        computed_tokens_at_dump=computed_tokens,
                     ):
                         produced += 1
                         # Stamp incident meta for async save failure markers.
@@ -452,6 +462,7 @@ class RuntimeGuardDumpMixin:
                                 detail={
                                     **(job.get("detail") or {}),
                                     "block_ids": pages,
+                                    "computed_tokens_at_dump": computed_tokens,
                                 },
                                 rank_tag=rank_tag,
                                 wave=wave_i,
