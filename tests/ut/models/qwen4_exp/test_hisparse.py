@@ -53,6 +53,33 @@ def test_expand_decode_indices_rejects_mismatched_output(monkeypatch, out_shape)
         qsa_ops.expand_qsa_decode_indices(compact, out, GBSA_COMPRESS_RATIO)
 
 
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"compact": torch.empty(4, dtype=torch.int32)}, "2-D int32"),
+        ({"out": torch.empty((2, 7), dtype=torch.int64)}, "2-D int32"),
+        ({"compact": torch.empty_strided((2, 4), (8, 2), dtype=torch.int32)}, "column stride"),
+        ({"out": torch.empty_strided((2, 7), (14, 2), dtype=torch.int32)}, "column stride"),
+        ({"out": torch.empty((2, 7), dtype=torch.int32, device="meta")}, "same device"),
+        ({"compress_ratio": 0}, "positive compression ratio"),
+        (
+            {"compact": torch.empty((2, 3), dtype=torch.int32), "out": torch.empty((2, 3), dtype=torch.int32)},
+            "at least one group",
+        ),
+    ],
+)
+def test_expand_decode_indices_rejects_invalid_inputs(monkeypatch, overrides, error):
+    monkeypatch.setattr(qsa_ops, "_expand_qsa_decode_indices_kernel", None)
+    inputs = {
+        "compact": torch.empty((2, 4), dtype=torch.int32),
+        "out": torch.empty((2, 7), dtype=torch.int32),
+        "compress_ratio": GBSA_COMPRESS_RATIO,
+    }
+
+    with pytest.raises(ValueError, match=error):
+        qsa_ops.expand_qsa_decode_indices(**(inputs | overrides))
+
+
 def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeypatch):
     owner = AscendQwen4ExpQSAAttention.__new__(AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(owner)

@@ -55,7 +55,8 @@ Only the first `sparse_count[head, row]` output indices may be consumed. Entries
 ## Constraints
 
 - `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, and QSA packing widths affect vector/tile shape and are `tl.constexpr`. Their serving variant sets are model-static or bounded powers of two. The explicit output width equals `GROUPS`.
-- The HiSparse expansion uses one program per query row. Group count, compression ratio, and tile width are model constants. Both INT32 buffers have contiguous columns and may have different row strides. The row count sets the launch grid.
+- The HiSparse expansion uses one program per query row. Both buffers are 2-D INT32 tensors on the same device with unit column stride. The input must contain at least one group before the residual slots. Both row strides are runtime scalars that retain Triton's default specialization.
+- For the 2,048-token Qwen selection, serving reads 515 columns from a 2,051-element row and writes a 2,051-element resolver row. The model fixes the 512 groups, compression ratio of 4, three residual slots, and tile width of 4,096. Both row strides stay at 2,051 during graph capture and serving. Changing only the number of decode rows changes the launch grid. For each target and compiler setting, the expected expansion signature is shared across batch sizes with the same buffer alignment. To measure compilation counts, start with an empty Triton cache and count expansion compilations during capture and subsequent serving separately.
 - Residual-token positions and effective visible lengths are runtime data.
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.
 - `TABLE_BLOCK` is the bounded power-of-two capacity of the configured block table.

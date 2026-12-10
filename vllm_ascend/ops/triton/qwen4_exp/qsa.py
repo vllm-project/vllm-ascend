@@ -400,8 +400,19 @@ def pack_qsa_group_indices_npu(
 
 def expand_qsa_decode_indices(compact: torch.Tensor, out: torch.Tensor, compress_ratio: int) -> None:
     """Write expanded LI-v2 groups and their original tail into the resolver buffer."""
+    if compact.ndim != 2 or out.ndim != 2 or compact.dtype != torch.int32 or out.dtype != torch.int32:
+        raise ValueError("QSA decode expansion requires two 2-D int32 tensors")
+    if compact.device != out.device:
+        raise ValueError("QSA decode expansion requires both tensors on the same device")
+    if compact.stride(1) != 1 or out.stride(1) != 1:
+        raise ValueError("QSA decode expansion requires unit column stride")
+    if compress_ratio <= 0:
+        raise ValueError("QSA decode expansion requires a positive compression ratio")
+
     residual_tokens = compress_ratio - 1
     groups = compact.shape[1] - residual_tokens
+    if groups <= 0:
+        raise ValueError("QSA decode expansion requires at least one group before the residual slots")
     expected_shape = (compact.shape[0], groups * compress_ratio + residual_tokens)
     if out.shape != expected_shape:
         raise ValueError(f"QSA decode expansion output shape must be {expected_shape}, got {tuple(out.shape)}")
