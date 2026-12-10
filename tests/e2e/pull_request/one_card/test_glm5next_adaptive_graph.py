@@ -27,7 +27,7 @@ def _reference_conv(x, weight, conv, slots, lengths, accepted):
 
 def _reference_kda(qkv, state, slots, lengths, accepted, gate, beta, a_log, bias):
     """Resume from the accepted checkpoint and save each new token's state."""
-    outputs = []
+    outputs: list[torch.Tensor] = []
     for row, length, count in zip(slots, lengths, accepted):
         h = state[row[count - 1], 0]
         for i in range(length):
