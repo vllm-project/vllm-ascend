@@ -96,7 +96,7 @@ from vllm_ascend.core.kv_cache_placement import (
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
-from vllm_ascend.cpu_binding import bind_cpus
+from vllm_ascend.cpu_binding import CpuAlloc, bind_cpus
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
@@ -686,12 +686,33 @@ class NPUWorker(GPUWorker):
 
         return device
 
+    _early_cpu_binding: CpuAlloc | None = None
+
+    def _bind_cpus(self, *, early: bool = False) -> None:
+        engram_config = getattr(self.vllm_config, "engram_config", None)
+        migrate_memory = not (engram_config is not None and engram_config.cpu_offload)
+        try:
+            if not early and self._early_cpu_binding is not None:
+                self._early_cpu_binding.apply_bindings(migrate_memory=migrate_memory)
+                return
+            self._early_cpu_binding = bind_cpus(
+                self.local_rank,
+                npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
+                migrate_memory=migrate_memory,
+                early=early,
+            )
+        except Exception as e:
+            logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
+
     def init_device(self):
         # NOTE: KEEP device the member of `NPUWorker`, as it will be checked
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
         # for more details
         self.device = self._init_device()
-        compilation = get_ascend_config().ascend_compilation_config
+        ascend_config = get_ascend_config()
+        if ascend_config.enable_cpu_binding:
+            self._bind_cpus(early=True)
+        compilation = ascend_config.ascend_compilation_config
         static_kernel_compilation = "disabled"
         if compilation.enable_static_kernel:
             static_kernel_compilation = (
@@ -1197,15 +1218,7 @@ class NPUWorker(GPUWorker):
         # are already registered here; process-wide migration must not revisit
         # their pinned backing, which may also be shared across NUMA nodes.
         if get_ascend_config().enable_cpu_binding:
-            engram_config = getattr(self.vllm_config, "engram_config", None)
-            try:
-                bind_cpus(
-                    self.local_rank,
-                    npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
-                    migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
-                )
-            except Exception as e:
-                logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
+            self._bind_cpus()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
