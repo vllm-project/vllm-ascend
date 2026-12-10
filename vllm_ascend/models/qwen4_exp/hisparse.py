@@ -10,6 +10,7 @@ from typing import cast
 import torch
 import torch_npu
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.models.qwen4_exp.common import qsa_indexer
@@ -26,8 +27,11 @@ from vllm_ascend.attention.sfa_hisparse import (
     build_hisparse_prefill_staging_plan,
     finish_hisparse_kv_update,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.cache_ops import packed_cache_row_capacity
 from vllm_ascend.ops.triton.qwen4_exp.qsa import expand_qsa_decode_indices
+from vllm_ascend.ops.triton.qwen4_exp.qsa_resident import gather_resident_qsa
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol
@@ -141,6 +145,31 @@ def bind_qsa_hisparse_kv_caches(forward_context: dict[str, AttentionLayerBase], 
                 layer.bind_kv_cache(kv_cache)
 
 
+def configure_qsa_resident_decode_graph(config: VllmConfig) -> bool:
+    """Configure the QSA layers after the runner resolves the graph mode."""
+    parallel = config.parallel_config
+    supported = (
+        config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        and parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and config.speculative_config is None
+        and config.kv_transfer_config is not None
+        and config.kv_transfer_config.kv_connector == "HiSparseConnector"
+        and get_ascend_device_type() == AscendDeviceType.A3
+    )
+    enabled = False
+    for layer in config.compilation_config.static_forward_context.values():
+        if (
+            isinstance(layer, AscendQwen4ExpQSAAttention)
+            and (cache := getattr(layer, "hisparse_cache", None)) is not None
+        ):
+            cache.runtime._ascend_resident_decode_graph = supported
+            enabled |= supported
+    return enabled
+
+
 def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> None:
     if layer.kv_cache_torch_dtype != torch.bfloat16:
         raise NotImplementedError("QSA HiSparse requires BF16 KV")
@@ -161,6 +190,27 @@ def _expand_decode_indices(compact: torch.Tensor) -> torch.Tensor:
     tokens = groups * GBSA_COMPRESS_RATIO + offsets
     tokens.masked_fill_(groups < 0, -1)
     return torch.cat((tokens.flatten(1), compact[:, -GBSA_RESIDUAL_TOKENS:]), dim=1)
+
+
+def _attend_npu_kv(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    invalid: torch.Tensor,
+    empty: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    result, _ = torch_npu.npu_fused_infer_attention_score(
+        query.unsqueeze(2).contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        num_heads=query.shape[1],
+        num_key_value_heads=key.shape[1],
+        input_layout="BNSD",
+        scale=query.shape[-1] ** -0.5,
+        atten_mask=invalid[:, None, None, :],
+    )
+    output.copy_(result.squeeze(2)).masked_fill_(empty[:, :, None], 0)
 
 
 def _attend_resolved_rows(
@@ -190,17 +240,7 @@ def _attend_resolved_rows(
         selected = rows.index_select(0, source_indices.long().flatten())
         key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
 
-        result, _ = torch_npu.npu_fused_infer_attention_score(
-            query.unsqueeze(2).contiguous(),
-            key.contiguous(),
-            value.contiguous(),
-            num_heads=query.shape[1],
-            num_key_value_heads=num_kv_heads,
-            input_layout="BNSD",
-            scale=dim**-0.5,
-            atten_mask=invalid[:, None, None, :],
-        )
-        output.copy_(result.squeeze(2)).masked_fill_((fallback < 0)[:, :, None], 0)
+        _attend_npu_kv(query, key, value, invalid, fallback < 0, output)
         return
 
     physical = physical.masked_fill(physical >= num_rows, -1)
@@ -251,6 +291,24 @@ def run_qsa_hisparse(
     group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO
     compact = selected[:num_tokens, : group_topk + GBSA_RESIDUAL_TOKENS]
     num_decode_tokens = metadata.num_decode_tokens
+    if (
+        getattr(cache.runtime, "_ascend_resident_decode_graph", False)
+        and num_decode_tokens > 0
+        and num_decode_tokens == num_tokens
+        and (metadata.hisparse_for_capture or cache.all_context_pages_resident)
+    ):
+        keys, values, invalid = gather_resident_qsa(
+            resident,
+            compact,
+            cast(torch.Tensor, cache.block_table),
+            cast(torch.Tensor, cache.runtime.request_state_indices),
+            metadata.req_id_per_token[:num_decode_tokens],
+            metadata.query_start_loc[-1:],
+            layer.head_dim,
+            GBSA_COMPRESS_RATIO,
+        )
+        _attend_npu_kv(query[:num_tokens], keys, values, invalid, invalid.all(1, keepdim=True), output[:num_tokens])
+        return
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
         logical = group.logical_topk_indices[decode]

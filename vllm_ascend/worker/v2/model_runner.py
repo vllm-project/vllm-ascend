@@ -210,6 +210,7 @@ class NPUModelRunner(GPUModelRunner):
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
         self._target_uses_flashmla = False
+        self._use_hisparse_resident_decode_graph = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
         # FusedMoE can be constructed by the parent initializer and reads this
@@ -628,6 +629,10 @@ class NPUModelRunner(GPUModelRunner):
                 [table.gpu.shape[1] for table in self.block_tables.block_tables],
             )
             self._target_uses_flashmla = self._has_target_flashmla_attention()
+            if self.vllm_config.attention_config.hisparse_config is not None:
+                from vllm_ascend.models.qwen4_exp.hisparse import configure_qsa_resident_decode_graph
+
+                self._use_hisparse_resident_decode_graph = configure_qsa_resident_decode_graph(self.vllm_config)
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
@@ -1091,6 +1096,17 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
+
+        if getattr(self, "_use_hisparse_resident_decode_graph", False) and not dummy_run and batch_state is not None:
+            from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
+
+            connector_meta = scheduler_output.kv_connector_metadata
+            if (
+                not isinstance(connector_meta, HiSparseConnectorMetadata)
+                or not connector_meta.all_context_pages_resident
+            ):
+                # The captured QSA graph requires a fully resident batch.
+                return batch_state._replace(decode_graph_eligible=False), None
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
