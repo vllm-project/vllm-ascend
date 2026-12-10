@@ -19,6 +19,7 @@ import importlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from torch import nn
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -255,20 +256,31 @@ def test_dsv4_rope_tables_survive_level2_sleep() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def clean_interleaved_rope_globals():
+    """Isolate the module-global rope tables for one test.
+
+    The recorder is first-module-wins, so start from a clean process state and
+    restore the previous globals afterwards; otherwise the registered tables
+    (including ``_cos_sin_flat``) leak into later tests in the same worker.
+    """
+    saved = (rotary_embedding._cos_cache, rotary_embedding._sin_cache, rotary_embedding._cos_sin_flat)
+    rotary_embedding._cos_cache = None  # type: ignore[assignment]
+    rotary_embedding._sin_cache = None  # type: ignore[assignment]
+    rotary_embedding._cos_sin_flat = None  # type: ignore[assignment]
+    yield
+    rotary_embedding._cos_cache, rotary_embedding._sin_cache, rotary_embedding._cos_sin_flat = saved
+
+
 def _register_interleaved_rope_owner(cos_sin_cache: torch.Tensor) -> nn.Module:
     """Build the derived interleaved pair the way ``AscendRotaryEmbedding`` does."""
     owner = nn.Module()
     owner.register_buffer("cos_sin_cache", cos_sin_cache, persistent=False)
-    # The recorder is first-module-wins, so start from a clean process state. The
-    # globals are annotated as plain tensors because the forward paths only read
-    # them after a rope module has been built.
-    rotary_embedding._cos_cache = None  # type: ignore[assignment]
-    rotary_embedding._sin_cache = None  # type: ignore[assignment]
     rotary_embedding._record_cos_and_sin_cache_interleaved(owner, cos_sin_cache)
     return owner
 
 
-def test_interleaved_rope_tables_are_owned_non_persistent_buffers() -> None:
+def test_interleaved_rope_tables_are_owned_non_persistent_buffers(clean_interleaved_rope_globals) -> None:
     cos_sin_cache = torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)
     owner = _register_interleaved_rope_owner(cos_sin_cache)
     cos_cache = rotary_embedding._cos_cache
@@ -295,7 +307,7 @@ def test_interleaved_rope_tables_are_owned_non_persistent_buffers() -> None:
     torch.testing.assert_close(sin_cache[:, hidden_dim:], sin_cache[:, :hidden_dim])
 
 
-def test_interleaved_rope_tables_survive_level2_sleep() -> None:
+def test_interleaved_rope_tables_survive_level2_sleep(clean_interleaved_rope_globals) -> None:
     cos_sin_cache = torch.arange(6 * 16, dtype=torch.float32).reshape(6, 16)
     owner = _register_interleaved_rope_owner(cos_sin_cache)
     cos_cache = rotary_embedding._cos_cache

@@ -30,7 +30,7 @@ class _RemoveLayerIndexImport(ast.NodeTransformer):
 
 
 def load_sparse_config_type(use_int8_adaptor=True):
-    source = Path(__file__).resolve().parents[2] / "vllm_ascend/ascend_config.py"
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ascend_config.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     config = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendConfig")
     derive = next(
