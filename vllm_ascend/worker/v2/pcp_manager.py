@@ -220,15 +220,32 @@ class AscendPCPManager(PCPManager):
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
 
+    @staticmethod
+    def _speculator_uses_sharded_prefill(speculator: "DraftModelSpeculator") -> bool:
+        """Whether this speculator shards its draft prefill across PCP ranks.
+
+        Replicated drafts (DFlash / DFlash2 / DSpark) retain the physical
+        ``prefill_context_parallel_size`` in their config while always running
+        on the restored global batch, so their prefill is never PCP-sharded.
+        """
+        from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
+        if isinstance(speculator, DFlashSpeculator):
+            return False
+        if getattr(speculator, "method", None) in ("dflash", "dspark"):
+            return False
+        return speculator.vllm_config.parallel_config.prefill_context_parallel_size > 1
+
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
         """Record the draft layers and the draft route the speculator declares.
 
-        The route follows the speculator's own parallel config, as upstream:
-        a draft keeping the target's PCP size shards its prefill, while a
-        draft built with PCP=1 runs replicated on the global batch.
+        Autoregressive target-dependent drafts (Eagle3/MTP) shard their prefill
+        across PCP ranks, while replicated drafts (DFlash/DSpark) run on the
+        restored global batch even though their ParallelConfig preserves the
+        physical ``prefill_context_parallel_size``.
         """
         self._draft_layer_names = frozenset(speculator.draft_attn_layer_names)
-        self._is_draft_prefill_sharded = speculator.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self._is_draft_prefill_sharded = self._speculator_uses_sharded_prefill(speculator)
         self._dispatch_prefill_runs_as_decode_np = None
 
     def bind_config(self, vllm_config: VllmConfig) -> None:

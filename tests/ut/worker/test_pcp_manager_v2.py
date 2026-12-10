@@ -2067,7 +2067,10 @@ def test_is_target_attn_groups_excludes_draft_only_groups(draft_pcp_size) -> Non
     assert manager.is_target_attn_groups([[group("mtp.layers.0")]])
     speculator = SimpleNamespace(
         draft_attn_layer_names={"mtp.layers.0"},
-        vllm_config=SimpleNamespace(parallel_config=ParallelConfig(prefill_context_parallel_size=draft_pcp_size)),
+        vllm_config=SimpleNamespace(
+            parallel_config=ParallelConfig(prefill_context_parallel_size=draft_pcp_size),
+            speculative_config=SimpleNamespace(method="mtp"),
+        ),
     )
     manager.set_speculator(speculator)
     assert manager._is_draft_prefill_sharded == (draft_pcp_size > 1)
@@ -2076,6 +2079,28 @@ def test_is_target_attn_groups_excludes_draft_only_groups(draft_pcp_size) -> Non
     assert manager.is_target_attn_groups([[group("model.layers.1")]])
     # Draft decode metadata covers draft-only layers on the global batch.
     assert not manager.is_target_attn_groups([[group("mtp.layers.0")]])
+
+
+@pytest.mark.parametrize(
+    ("speculator_cls", "method"),
+    [
+        (AscendDFlashSpeculator, "dflash"),
+        (AscendDSparkSpeculator, "dspark"),
+    ],
+    ids=["dflash", "dspark"],
+)
+def test_replicated_draft_speculator_keeps_unsharded_prefill_with_physical_pcp(speculator_cls, method) -> None:
+    manager = _hook_manager()
+    speculator = speculator_cls.__new__(speculator_cls)
+    speculator.draft_attn_layer_names = {"draft.layers.0"}
+    speculator.vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(prefill_context_parallel_size=4, decode_context_parallel_size=4),
+        speculative_config=SimpleNamespace(method=method),
+    )
+    manager.set_speculator(speculator)
+    assert not manager._is_draft_prefill_sharded
+    assert not manager.is_target_attn_groups([[SimpleNamespace(layer_names=["draft.layers.0"])]])
+    assert manager.is_target_attn_groups([[SimpleNamespace(layer_names=["model.layers.0"])]])
 
 
 def _get_draft_input_buffers(manager, buffers, num_tokens):
@@ -2291,3 +2316,86 @@ def test_local_request_capacity_comes_from_pcp_input_buffers(capacity):
     manager = AscendPCPManager.__new__(AscendPCPManager)
     manager._input_buffers = SimpleNamespace(max_num_reqs=capacity)
     assert manager.max_num_local_reqs == capacity
+
+
+@pytest.mark.parametrize(
+    ("is_target_group", "cudagraph_mode", "for_capture", "expected_input_tokens", "expect_pcp_context"),
+    [
+        (True, CUDAGraphMode.NONE, False, 8, True),
+        (False, CUDAGraphMode.NONE, False, 5, False),
+        (True, CUDAGraphMode.FULL, True, 8, True),
+        (False, CUDAGraphMode.FULL, True, 8, False),
+    ],
+    ids=["target-eager", "draft-eager", "target-full-capture", "draft-full-capture"],
+)
+def test_default_model_state_prepare_attn_uses_pcp_step_for_padding_and_context(
+    is_target_group, cudagraph_mode, for_capture, expected_input_tokens, expect_pcp_context
+):
+    from vllm_ascend.worker.v2.model_states import default as default_model_state
+
+    state = AscendModelState.__new__(AscendModelState)
+    state.model = SimpleNamespace()
+    state.vllm_config = _make_pcp_config(cudagraph_mode)
+    state.vllm_config.model_config.max_model_len = 4096
+    state.model_config = state.vllm_config.model_config
+    state.kvpp_runtime = None
+    state.kvpp_is_dummy_run = False
+    state.device_metadata = None
+    state.decoder_replay = None
+    state.pcp_context = None
+    fake_pcp_context = object()
+    manager = SimpleNamespace(
+        is_target_attn_groups=MagicMock(return_value=is_target_group),
+        build_attention_context=MagicMock(return_value=fake_pcp_context),
+    )
+    state.pcp_manager = manager
+
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens=5,
+        num_tokens_after_padding=8,
+        is_dummy=for_capture,
+        query_start_loc_np=np.array([0, 2, 5], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+        max_query_len=3,
+        seq_lens=torch.tensor([10, 12], dtype=torch.int32),
+        seq_lens_np=np.array([10, 12], dtype=np.int32),
+        dcp_local_seq_lens=None,
+        positions=torch.arange(8, dtype=torch.int64),
+        num_computed_tokens_np=np.array([8, 9], dtype=np.int32),
+        is_prefilling_np=np.array([False, True], dtype=np.bool_),
+        prefill_runs_as_decode_np=None,
+        attn_state=None,
+    )
+    attn_groups = [[SimpleNamespace(layer_names=["target.0" if is_target_group else "draft.0"], metadata_builders=[])]]
+    captured: dict[str, object] = {}
+
+    def fake_build_attn_metadata(**kwargs):
+        captured.update(kwargs)
+        return {"ok": True}
+
+    with (
+        patch.object(state, "_check_finegrained_tp_idle_graph_step"),
+        patch.object(default_model_state.expert_offload, "prepare_capture"),
+        patch.object(default_model_state, "get_ascend_config", return_value=SimpleNamespace(xlite_graph_config=None)),
+        patch.object(default_model_state, "build_attn_metadata", side_effect=fake_build_attn_metadata),
+    ):
+        result = state.prepare_attn(
+            input_batch=batch,
+            cudagraph_mode=cudagraph_mode,
+            block_tables=(torch.zeros((4, 2), dtype=torch.int32),),
+            slot_mappings=torch.zeros((1, 16), dtype=torch.int64),
+            attn_groups=attn_groups,
+            kv_cache_config=SimpleNamespace(),
+            for_capture=for_capture,
+        )
+
+    assert result == {"ok": True}
+    assert captured["num_input_tokens"] == expected_input_tokens
+    assert (captured["pcp_context"] is fake_pcp_context) is expect_pcp_context
+    if not expect_pcp_context:
+        assert captured["pcp_context"] is None
+        manager.build_attention_context.assert_not_called()
+    else:
+        manager.build_attention_context.assert_called_once()

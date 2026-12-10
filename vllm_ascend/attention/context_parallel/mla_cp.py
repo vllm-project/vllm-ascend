@@ -34,6 +34,7 @@ from vllm_ascend.attention.utils import (
     MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
     has_requests_to_run_as_prefill,
+    is_pcp_sharded_metadata,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
 from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine
@@ -443,7 +444,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
 
     def get_context_block_table(self, attn_metadata: AscendMLAMetadata) -> torch.Tensor:
         """Use the global PCP request table for DCP prefill KV loading."""
-        if not self.use_pcp:
+        if not (self.use_pcp and is_pcp_sharded_metadata(attn_metadata)):
             return super().get_context_block_table(attn_metadata)
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata is not None

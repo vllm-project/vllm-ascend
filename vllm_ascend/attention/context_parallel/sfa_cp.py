@@ -38,6 +38,7 @@ from vllm_ascend.attention.utils import (
     PreprocessType,
     has_requests_to_run_as_prefill,
     is_dcp_enabled,
+    is_pcp_sharded_metadata,
     split_decodes_and_prefills,
 )
 from vllm_ascend.device.device_op import DeviceOperator
@@ -553,7 +554,11 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         *,
         defer_wait: bool = False,
     ) -> tuple | Callable[[], tuple]:
-        if self.pcp_enabled and self._has_prefill(attn_metadata):
+        if (
+            getattr(self, "pcp_enabled", False)
+            and is_pcp_sharded_metadata(attn_metadata)
+            and self._has_prefill(attn_metadata)
+        ):
             assert isinstance(attn_metadata, AscendSFADCPMetadata)
             assert attn_metadata.dcp_context is not None
             slots = attn_metadata.dcp_context.slot_mapping
@@ -563,7 +568,11 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         assert attn_metadata.dcp_context is not None
         slots = attn_metadata.dcp_context.slot_mapping
-        if self.pcp_enabled and self._has_prefill(attn_metadata):
+        if (
+            getattr(self, "pcp_enabled", False)
+            and is_pcp_sharded_metadata(attn_metadata)
+            and self._has_prefill(attn_metadata)
+        ):
             return attn_metadata.slot_mapping
         return slots[: attn_metadata.num_input_tokens]
 
@@ -589,7 +598,12 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         context = attn_metadata.dcp_context
         assert context is not None
-        if self.pcp_enabled and context.kv_gather_block_ids is not None and context.gather_context is not None:
+        if (
+            getattr(self, "pcp_enabled", False)
+            and is_pcp_sharded_metadata(attn_metadata)
+            and context.kv_gather_block_ids is not None
+            and context.gather_context is not None
+        ):
             handle = context.gather_context.handle
             if handle is not None:
                 handle.wait()

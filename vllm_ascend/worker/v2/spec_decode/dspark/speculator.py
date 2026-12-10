@@ -241,7 +241,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         target_attn_groups: Any,
         kernel_block_sizes: list[int] | None = None,
     ) -> None:
-        # Initialize the draft attention backend with its PCP=1 config.
+        # Initialize the draft attention backend under the draft attention config.
         with set_current_vllm_config(self.attn_vllm_config):
             assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
                 "kernel_block_sizes is required by vLLM main"

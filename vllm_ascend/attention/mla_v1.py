@@ -61,6 +61,8 @@ from vllm_ascend.attention.utils import (
     enabling_mlapo,
     get_quant_flashmla_ops,
     is_dcp_enabled,
+    is_pcp_sharded_metadata,
+    is_replicated_draft_model_tag,
     maybe_save_kv_layer_to_connector,
     merge_prefill_chunks,
     notify_kv_cache_written,
@@ -724,9 +726,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self._pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
         if self.flashmla_state is not None:
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
-        pcp_shard_slot_mapping = (
-            common_attn_metadata.slot_mapping if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp) else None
-        )
+        is_pcp_sharded = uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
+        pcp_shard_slot_mapping = common_attn_metadata.slot_mapping if is_pcp_sharded else None
         num_reqs = common_attn_metadata.num_reqs
         query_start_loc = common_attn_metadata.query_start_loc
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
@@ -736,7 +737,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 treat_short_extends_as_decodes=(
-                    not (self.use_pcp or self.use_dcp)
+                    not (is_pcp_sharded or self.use_dcp)
                     # Only DCP needs the PD last-token recompute override.
                     # Use the builder's config outside the current-config context.
                     or (self.use_dcp and is_pd_decode_recompute_scheduler_enabled(self.vllm_config))
@@ -1178,9 +1179,12 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
         self.use_mla_rope = kwargs.get("use_mla_rope", True)
         self.vllm_config = get_current_vllm_config()
-        self.use_pcp = self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self._is_replicated_draft = is_replicated_draft_model_tag(backends.model_tag)
+        self.use_pcp = (not self._is_replicated_draft) and (
+            self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
         self.use_dcp = self.vllm_config.parallel_config.decode_context_parallel_size > 1
-        self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
+        self.is_pcp_decode_sharded = self.use_pcp and self.vllm_config.parallel_config.pcp_shard_decode_requests
         self.kv_a_proj_with_mqa = kwargs.get("kv_a_proj_with_mqa")
         self.kv_a_layernorm = kwargs.get("kv_a_layernorm")
         self.q_a_layernorm = kwargs.get("q_a_layernorm")
@@ -2946,7 +2950,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         return_bf16_kv: bool = True,
     ):
         pcp_local_range = None
-        if self.use_pcp:
+        uses_pcp_layout = self.use_pcp and is_pcp_sharded_metadata(attn_metadata)
+        if uses_pcp_layout:
             assert attn_metadata is not None
             # Gather before any RoPE-specific writer. use_mla_rope=False used
             # to return first and store rank-local KV with the expanded slots.
@@ -2999,7 +3004,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             if self.qk_rope_head_dim == 0:
                 # The PCP gather carries rank padding with slot -1.
                 k_pe, k_nope = self._exec_kv_mla_nope(
-                    kv_no_split, kv_cache, slots, is_prefill=True, skip_padding_slots=self.use_pcp
+                    kv_no_split, kv_cache, slots, is_prefill=True, skip_padding_slots=uses_pcp_layout
                 )
             else:
                 cache_mode = "PA"
@@ -3457,7 +3462,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self,
         attn_metadata: AscendMLAMetadata,
     ) -> int:
-        if self.use_pcp:
+        if self.use_pcp and is_pcp_sharded_metadata(attn_metadata):
             prefill_metadata = attn_metadata.prefill
             assert prefill_metadata is not None
             local_num_input_tokens = prefill_metadata.pcp_local_num_input_tokens
@@ -3722,6 +3727,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         if getattr(self, "use_output_gate", False) and self.g_proj is not None:
             gate = self.g_proj(hidden_states.contiguous())[0]
 
+        is_pcp_sharded = getattr(attn_metadata, "uses_pcp_sharded_layout", False) is True
+        if getattr(self, "_is_replicated_draft", False) and is_pcp_sharded:
+            raise RuntimeError("Replicated draft MLA layer cannot execute PCP-sharded metadata.")
+
         # MLA Preprocess
         preprocess_gate = None
         decode_requires_current_kv = self._decode_requires_current_kv(attn_metadata)
@@ -3731,6 +3740,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         num_prefill_tokens = max(num_actual_tokens - num_decode_tokens, 0)
         use_prolog_v3_strided_cache = (
             self._cache_requires_prolog_v3_writer(kv_cache)
+            and not is_pcp_sharded
             and not self.use_pcp
             and not self.is_pcp_decode_sharded
             and (not decode_requires_current_kv or self.use_dcp)

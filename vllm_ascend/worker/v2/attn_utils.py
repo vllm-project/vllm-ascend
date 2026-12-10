@@ -398,6 +398,7 @@ def build_attn_metadata(
     num_input_tokens: int | None = None,
     is_prefilling: torch.Tensor | None = None,
     pcp_context: "AscendPCPAttentionContext | None" = None,
+    pcp_partitioned: bool | None = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
     causal: bool | Mapping[int, bool] = True,
@@ -525,6 +526,13 @@ def build_attn_metadata(
             "is_prefilling",
             is_prefilling,
         )
+        # TODO(vllm-project/vllm#65643): Pass pcp_partitioned unconditionally
+        # once upstream CommonAttentionMetadata defines pcp_partitioned.
+        if hasattr(AscendCommonAttentionMetadata, "pcp_partitioned"):
+            common_attn_metadata_extra_kwargs.setdefault(
+                "pcp_partitioned",
+                pcp_context is not None if pcp_partitioned is None else pcp_partitioned,
+            )
         common_attn_metadata = AscendCommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
