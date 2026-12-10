@@ -237,9 +237,19 @@ def test_native_sliding_window_group_uses_draft_manager_policy() -> None:
     attention = AttentionSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
     draft = DFlashSlidingWindowManager.layer_config(attention, sliding_window=1024)
     draft_group = KVCacheGroup.from_layers({layer: draft})
-    layout = build_qwen4_kv_cache_layout(_groups() + [draft_group], num_blocks=3)
+    groups = _groups() + [draft_group]
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=3)
     assert layout is not None
     assert layout.owner(layer).role == HIDDEN
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
+        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+    )
+    builder = AscendKVCacheConfigBuilder()
+    assert builder._get_pool_bytes_per_block(config, groups) == get_qwen4_exp_pool_bytes_per_block(groups)
+    result = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
+    assert any(tensor.layers == [layer] for tensor in result.kv_cache_tensors)
 
     target = SlidingWindowManager.layer_config(attention, sliding_window=1024)
     target_group = KVCacheGroup.from_layers({layer: target})
