@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""A5 mooncake KV-pool A/B watch for Qwen3.6-27B W8A8C8 on two dies.
+"""A5 mooncake KV-pool A/B watch for Qwen3.6-27B W8A8 on two dies.
 
-The a5-8 runner already caches ``Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8`` for the A5
+The a5-8 runner already caches ``Eco-Tech/Qwen3.6-27B-w8a8-mxfp8`` for the A5
 nightly suite, so this watch reuses that checkpoint and claims the smallest
 full-mesh-capable die pair (TP2). The pool rides mooncake's in-board UB fabric,
 which is why this case needs no memlock probe: KV never goes through
 memfabric-managed host memory.
 
+The checkpoint's KV cache keeps the default dtype. The C8 MXFP8 variant
+(``Qwen3.6-27B-w8a8c8-mxfp8`` with ``kv_cache_dtype="mxfp8"``) cannot use the
+AscendStore mooncake backend, because that path only transfers K/V and drops
+the per-layer scale caches.
+
 Qwen3.6-27B has 16 x (3 Gated DeltaNet + 1 gated attention) layers, and its
-hybrid KV groups share an 896-token lcm. The C8 MXFP8 KV cache requires the
-engine block size to stay at the documented 512-token multiple.
+hybrid KV groups share an 896-token lcm, which the engine block size divides.
 """
 
 import os
@@ -21,6 +25,7 @@ from unittest.mock import patch
 import pytest
 from transformers import AutoTokenizer
 from vllm import SamplingParams
+from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
@@ -29,23 +34,24 @@ from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     build_pool_accuracy_prompt,
+    resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
 )
 from tests.e2e.pull_request.one_card.kv_pool.kv_pool_helpers import PoolOnlyAsyncScheduler
 from vllm_ascend.utils import vllm_version_is
 
-MODEL = os.environ.get("QWEN36_POOL_MODEL", "Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8")
+MODEL = os.environ.get("QWEN36_POOL_MODEL", "Eco-Tech/Qwen3.6-27B-w8a8-mxfp8")
 
 POOL_PROMPT_TOKENS = 16388
 POOL_LCM_BLOCK_SIZE = 896
-POOL_BLOCK_SIZE = 512
+POOL_BLOCK_SIZE = 128
 POOL_MAX_NUM_BATCHED_TOKENS = 16384
 POOL_PERF_PROMPT_TOKENS = 10 * POOL_LCM_BLOCK_SIZE
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
-# Pilot floor: the exact C8 hit-token count is calibrated after the first run.
+# Pilot floor: the exact hit-token count is calibrated after the first run.
 MIN_POOL_HIT_TOKENS = 8 * POOL_BLOCK_SIZE
-CASE_NAME = "qwen36_27b_w8a8c8_tp2_mooncake"
+CASE_NAME = "qwen36_27b_w8a8_tp2_mooncake"
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
@@ -63,8 +69,8 @@ POOL_KV_TRANSFER_CONFIG = {
 
 
 def _build_pool_config() -> MooncakeKVPoolConfig:
-    # 16K tokens of C8 KV stay well under 1GiB per rank, so the 2GiB segment
-    # keeps the whole working set resident and eviction-free.
+    # A 16K-token prefix stays well under 1GiB of KV per rank, so the 2GiB
+    # segment keeps the whole working set resident and eviction-free.
     return MooncakeKVPoolConfig(
         master_port=get_open_port(),
         metrics_port=get_open_port(),
@@ -85,7 +91,6 @@ def _leg(use_pool: bool, case_name: str):
         kwargs: dict[str, Any] = dict(
             tensor_parallel_size=2,
             quantization="ascend",
-            kv_cache_dtype="mxfp8",
             block_size=POOL_BLOCK_SIZE,
             max_model_len=POOL_MAX_MODEL_LEN,
             max_num_seqs=32,
@@ -110,7 +115,7 @@ def _leg(use_pool: bool, case_name: str):
             pool = stack.enter_context(SingleNodeMooncakeManager(_build_pool_config(), case_name))
             stack.enter_context(patch.dict(os.environ, pool.server_envs))
             kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
-        yield stack.enter_context(VllmRunner(MODEL, **kwargs))
+        yield stack.enter_context(VllmRunner(maybe_model_redirect(MODEL), **kwargs))
 
 
 @pytest.mark.e2e_model(MODEL)
@@ -136,8 +141,8 @@ def _leg(use_pool: bool, case_name: str):
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_qwen36_27b_w8a8c8_tp2_mooncake_pool_ab_a5() -> None:
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
+def test_qwen36_27b_w8a8_tp2_mooncake_pool_ab_a5() -> None:
+    tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
     def _accuracy(runner) -> None:
