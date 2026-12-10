@@ -6,7 +6,8 @@ entries:
       Model Runner V2, FP8 KV caching, Mooncake disaggregated serving and
       DFly speculative decoding. ModelSlim W4A8 weights support both Prefill
       and Decode. Dedicated Prefill also supports W4A4 weights with a W4A8
-      Decode service.
+      Decode service. Eligible Prefill and Decode Engram UVA lookups share
+      the cpu_offload control in engram-config, matching DeepSeek V4.1.
     highlight: true
     model: hy4-flash
     hardware:

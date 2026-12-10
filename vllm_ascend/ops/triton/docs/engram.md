@@ -37,11 +37,13 @@ implementation for private and DP-shared UVA tables.
   gate calculation, including BF16 rounding after scaling, square root and sign.
   Decode retains its packed and individual projection paths.
 
-### Four-layer BF16 Decode lookup
+### HY4 host lookup control and four-layer Decode lookup
 
-On a dedicated HY4 Flash Decode worker with FULL graphs on Ascend 950,
-`enable_decode_engram_uva=true` requests read-only NPU mappings for private
-or DP-shared CPU BF16 tables. The CPU still loads the checkpoint. With all
+HY4 uses the same `--engram-config '{"cpu_offload":true}'` control as
+DeepSeek V4.1 for both Prefill and Decode host lookup. No additional-config
+option or environment variable is required. On a dedicated Decode worker
+with FULL graphs on Ascend 950, eligible BF16 or TP1 group-16 INT8 tables
+use read-only mappings, including mapped FP32 scales for INT8. The CPU still loads the checkpoint. With all
 tables mapped, the hash kernel writes only the graph hashes. The lookup
 consumes them on the same stream before replay. A missing mapping retains
 the CPU lookup and its compact hash staging buffer. Shared registration

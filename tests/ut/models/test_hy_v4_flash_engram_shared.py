@@ -249,3 +249,37 @@ def test_shared_storage_follows_mapping_requirements(
         assert "_host_weight_ptrs" not in dict(embedding.named_buffers())
         assert not embedding.has_decode_bf16_mapping
         assert not embedding.has_decode_int8_mapping
+
+
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("role", ["prefill", "decode", "other"])
+@pytest.mark.parametrize("full_graph", [False, True])
+def test_cpu_offload_controls_both_uva_routes(monkeypatch, offload, role, full_graph):
+    """Exercise the model constructor: one storage control selects both routes."""
+    captured = {}
+
+    class EmbeddingConstructed(Exception):
+        pass
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        raise EmbeddingConstructed
+
+    monkeypatch.setattr(engram, "FlashEmbedding", capture)
+    monkeypatch.setattr(engram, "HAS_TRITON", True)
+    monkeypatch.setattr(engram, "is_950", lambda: True)
+    monkeypatch.setattr(engram, "is_decode_consumer", lambda config: role == "decode")
+    monkeypatch.setattr(engram, "uses_prefill_ops", lambda config: role == "prefill")
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
+        engram_config=SimpleNamespace(
+            cpu_offload=offload, disk_offload=False, embedding_across_dp=False, dp_shared_memory=False
+        ),
+        load_config=SimpleNamespace(load_format="auto"),
+        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: full_graph)),
+    )
+    layout = SimpleNamespace(layer_ids=[2], primes=[[[3, 4]]], head_dim=96)
+    with pytest.raises(EmbeddingConstructed):
+        engram.FlashEngram(config, layout, 2, "model.layers.1.engram_layer")
+    assert captured["map_host_weight"] == (offload and role == "prefill")
+    assert captured["map_decode_bf16"] == (offload and role == "decode" and full_graph)

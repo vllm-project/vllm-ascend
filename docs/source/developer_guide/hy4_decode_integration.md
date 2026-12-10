@@ -106,6 +106,11 @@ that a prefill and a decode ran in the same iteration.
 
 ## Optimization controls
 
+As with DeepSeek V4.1, `--engram-config '{"cpu_offload":true}'` enables
+eligible host UVA lookup for both Prefill and Decode. Decode uses read-only
+BF16 or TP1 G16 INT8 mappings with FULL graphs on Ascend 950. Unsupported
+layouts retain their existing CPU lookup; no separate UVA switch is needed.
+
 | Additional-config key | Default | Supported path |
 | --- | --- | --- |
 | `hy4flash_dfly_dp_graph` | `false` | TP1/DP draft graph with DFly and `FULL_DECODE_ONLY`, including fine-grained LM head TP. |
