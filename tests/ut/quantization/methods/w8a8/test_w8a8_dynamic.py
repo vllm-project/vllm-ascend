@@ -266,11 +266,12 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         self.assertIs(weight_views[-2], layer.fused_w1_scale_list)
         self.assertIs(weight_views[-1], layer.fused_w2_scale_list)
 
+    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, _: weight)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.use_cann_megamoe", return_value=True)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
     def test_process_weights_after_loading_megamoe_frees_fp32_scale(
-        self, mock_get_config, mock_vllm_config, mock_megamoe
+        self, mock_get_config, mock_vllm_config, mock_megamoe, _mock_format_cast
     ):
         mock_config = MagicMock()
         mock_config.enable_fused_mc2 = 1
@@ -291,11 +292,12 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         # The float32 scale copy is dead under MegaMoe and must be released.
         self.assertFalse(hasattr(layer, "w13_weight_scale_fp32"))
 
+    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, _: weight)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.use_cann_megamoe", return_value=True)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
     def test_process_weights_after_loading_megamoe_keeps_swigluoai_scale(
-        self, mock_get_config, mock_vllm_config, mock_megamoe
+        self, mock_get_config, mock_vllm_config, mock_megamoe, _mock_format_cast
     ):
         mock_config = MagicMock()
         mock_config.enable_fused_mc2 = 1
