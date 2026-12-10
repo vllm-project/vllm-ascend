@@ -394,6 +394,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     def _init_stage_engram(self, vllm_config, prefix):
         config = self.config
         local_ids = [layer_index + 1 for layer_index in self.engram_hash_indices]
+        self.local_engram_layer_ids = local_ids
         self.loaded_parts = {}
         self.engram_hash = None
         if local_ids:
