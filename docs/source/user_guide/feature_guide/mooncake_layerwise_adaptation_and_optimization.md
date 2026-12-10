@@ -27,7 +27,7 @@ multiple cache groups, see [Mooncake Layerwise Hybrid Attention](mooncake_hybrid
 | --- | --- |
 | Software | Requires a Mooncake NPU client with session and range transfer APIs; use Mooncake 0.3.14 or later. Required interfaces are checked at startup. |
 | Deployment | Use the corresponding producer/consumer role on each P/D node. Decode pool reads and writes are controlled separately by `enable_lookup` and `save_decode_cache`. Lookup defaults to enabled on Prefill and disabled on Decode. |
-| Parallelism | Instances sharing layerwise objects must use matching TP, PP, PCP, and DCP sizes and the same PP layer partition. MLA/SFA supports stacked PCP and DCP with matching KV interleave sizes. |
+| Parallelism | Instances sharing layerwise objects must use matching TP, PP, PCP, and DCP sizes and the same PP layer partition. Models with `use_mla=True` support stacked PCP and DCP with matching KV interleave sizes. |
 | PP | Uneven layer partitions are supported, but each stage must own layers in every cache group. Empty stage-local cache groups are not supported. |
 | Cache layout | Readers and writers must agree on model weights, cache format, block sizes, and transfer mode. Use separate pool namespaces for incompatible configurations. |
 | Buffer reuse | Mooncake layerwise transfer does not enable cross-layer reuse of NPU cache buffers. |
@@ -168,8 +168,9 @@ same TP/PP/DCP topology and PP layer partition on both sides. See the
 topology constraints. Keys append `@dcp_size:N@dcp_rank:R`; DCP=1 keys are
 unchanged. A block is a hit only after every PP stage and DCP rank committed it.
 
-For stacked PCP and DCP on MLA/SFA, `DCP = PCP` selects one TP replica to write
-each shard, and `DCP = PCP × TP` lets each rank write the shard it owns. The
+Stacked PCP and DCP require a model with `use_mla=True`, including sparse MLA
+models that use SFA. With `DCP = PCP`, one TP replica writes each shard. With
+`DCP = PCP × TP`, each rank writes the shard it owns. The
 layout namespace includes the topology and KV interleave size. See
 [Combining PCP and DCP](context_parallel.md#combining-pcp-and-dcp).
 
@@ -211,7 +212,8 @@ repeated on one instance may instead hit its local prefix cache.
 
 ## Configuration Parameters
 
-Set these options in `kv_transfer_config.kv_connector_extra_config`.
+Set these options in the `AscendStoreConnector`'s `kv_connector_extra_config`.
+When using `MultiConnector`, place them under the Store connector entry.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -219,6 +221,10 @@ Set these options in `kv_transfer_config.kv_connector_extra_config`.
 | `use_layerwise` | bool | `false` | Set to `true` to enable layerwise save and load. |
 | `load_async` | bool | `false` | Keep `false` for layerwise loading. Future-layer prefetch is managed by the layerwise transfer pipeline. |
 | `layerwise_prefetch_layers` | int | `2` | Positive prefetch distance in layers. Larger values submit loads earlier. |
+| `prefill_pcp_size` | Positive int | Local PCP size | Producer PCP size for the consumer's Store topology check. |
+| `decode_pcp_size` | Positive int | Local PCP size | Consumer PCP size for the producer's Store topology check. |
+| `prefill_dcp_size` | Positive int | Local DCP size | Producer DCP size for the consumer's Store topology check. |
+| `decode_dcp_size` | Positive int | Local DCP size | Consumer DCP size for the producer's Store topology check. |
 | `layerwise_max_transfer_blocks` | int | `0` | Maximum key/block rows per range transfer batch. Also batches session operations and lookup work. `0` adds no block limit. |
 | `layerwise_max_transfer_bytes` | int | `0` | Maximum size in bytes of an individual contiguous transfer segment. Larger segments are split. This is not a limit on total bytes per API call; `0` adds no segment-size limit. |
 
