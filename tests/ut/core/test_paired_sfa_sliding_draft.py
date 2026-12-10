@@ -119,6 +119,47 @@ def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrid
     assert resized["model.layers.93.attn"].page_size_bytes <= target_block * 656
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("use_layer_configs", [False, True])
+def test_mooncake_peers_keep_native_window_blocks(nested, use_layer_configs):
+    if use_layer_configs and vllm_version_is("0.34.0"):
+        pytest.skip("Native manager configs require vLLM main.")
+    connector = {"kv_connector": "MooncakeConnectorV2"}
+    if nested:
+        connector = {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {"connectors": [connector, {"kv_connector": "PreemptOffloadConnector"}]},
+        }
+    name = "model.layers.93.attn"
+    draft = {name: window_spec()}
+    blocks = []
+    for target_block, dcp in [(12288, 8), (1536, 1)]:
+        config, target = window_config(target_block, dcp=dcp)
+        config.kv_transfer_config = SimpleNamespace(**connector)
+        layer_configs = make_layer_cache_configs(target | draft) if use_layer_configs else None
+        resized = check_window_pool(config, target, draft, layer_configs=layer_configs)
+        assert resized[name] == draft[name]
+        blocks.append(resized[name].block_size)
+    assert blocks == [128, 128]
+
+
+def test_non_mooncake_transfer_keeps_window_page_sizing():
+    config, target = window_config()
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "DecodeBenchConnector"},
+                {"kv_connector": "PreemptOffloadConnector"},
+            ]
+        },
+    )
+    name = "model.layers.93.attn"
+    original = window_spec()
+    resized = check_window_pool(config, target, {name: original})
+    assert resized[name] == replace(original, block_size=1536)
+
+
 @pytest.mark.parametrize("dcp", [1, 8])
 def test_five_layer_window_uses_one_shared_pool(dcp):
     config, target = window_config(dcp=dcp)

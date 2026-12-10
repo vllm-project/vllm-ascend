@@ -30,7 +30,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import uses_mooncake_connector, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.kv_cache_planning import can_share_block_table
@@ -80,13 +80,15 @@ def _draft_specs_share_block_table(specs):
     )
 
 
-def _paired_sfa_sliding_draft_groups(target_groups, draft):
+def _paired_sfa_sliding_draft_groups(target_groups, draft, *, resize_manager_blocks=True):
     """Size native GQA window pages against the settled target/state page.
 
     Keep the backend-selected block as the kernel quantum. A larger manager
     block must divide every target block so prefix/scheduler alignment does
     not grow. Draft layers retain their own dense backing, without padding
     their K/V planes to the target's packed MLA geometry.
+    Mooncake peers must keep the native block quantum: their local target
+    pages can differ with PCP/DCP, but SWA transfer requires equal blocks.
     """
     _, _, _, _, target_page, _, _ = _layout(target_groups)
     target_alignment = gcd(*(group.kv_cache_spec.block_size for group in target_groups))
@@ -95,7 +97,7 @@ def _paired_sfa_sliding_draft_groups(target_groups, draft):
         native = replace(spec, page_size_padded=None)
         kernel_block = native.block_size
         max_ratio = min(target_page // native.page_size_bytes, target_alignment // kernel_block)
-        if max_ratio == 0:
+        if not resize_manager_blocks or max_ratio == 0:
             # Draft pages have independent storage. Keep the native kernel
             # block even when it exceeds the target page or alignment.
             resized = native
@@ -150,7 +152,13 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
         else:
             shared_draft[name] = spec
     if windowed:
-        groups.extend(_paired_sfa_sliding_draft_groups(groups, windowed))
+        groups.extend(
+            _paired_sfa_sliding_draft_groups(
+                groups,
+                windowed,
+                resize_manager_blocks=not uses_mooncake_connector(getattr(config, "kv_transfer_config", None)),
+            )
+        )
     if separate:
         uniform_draft = UniformTypeKVCacheSpecs.from_specs(separate)
         if uniform_draft is None:
