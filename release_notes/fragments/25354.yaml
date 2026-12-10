@@ -1,0 +1,5 @@
+# Release note fragment for PR 25354.
+pr: 25354
+entries:
+  - category: bugfix
+    text: Fixed MiniMax-M3 producing garbled output when EPLB runs with redundant experts, by loading the replicated experts into the redundant physical slots instead of leaving them uninitialized.
