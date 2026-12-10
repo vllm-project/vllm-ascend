@@ -746,6 +746,8 @@ jobs:
               test_case_map.json
               coverage.tar
               coverage_version.txt
+              coverage/
+              all-coverage/
             if-no-files-found: error
             retention-days: 7
 
