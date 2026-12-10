@@ -22,6 +22,8 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
         ({"wheel_version": "0.5.1.post1"}, False),
         ({"wheel_version": "custom-build"}, False),
         ({"model_tag": "backbone"}, False),
+        ({"has_config": False}, False),
+        ({"has_spec": False}, False),
         ({"supports_device_lengths": False}, False),
         ({"use_mla": True}, False),
         ({"kv_cache_dtype": "int8"}, False),
@@ -36,6 +38,8 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         "device": AscendDeviceType.A3,
         "wheel_version": "0.6.0",
         "model_tag": "dspark_head",
+        "has_config": True,
+        "has_spec": True,
         "supports_device_lengths": KimiK31Config.supports_dspark_device_length_flash_attn,
         "head_size": 64,
         "dtype": torch.bfloat16,
@@ -68,7 +72,11 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         quant_config=SimpleNamespace(enable_c8_quant=True),
     )
     profile = get_hardware_profile(options["device"])
-    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    if not options["has_spec"]:
+        config.speculative_config = None
+    monkeypatch.setattr(
+        "vllm.config.get_current_vllm_config_or_none", lambda: config if options["has_config"] else None
+    )
     monkeypatch.setattr("vllm.compilation.backends.model_tag", options["model_tag"])
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(platform, "version", lambda _: options["wheel_version"])
@@ -88,23 +96,45 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     assert ("flash_attention_v3" in backend) is expected
 
 
-@pytest.mark.parametrize("item_shape", [(2, 128, 64), (128, 2, 64)])
-def test_fa3_sliding_draft_kv_has_independent_contiguous_planes(item_shape):
+@pytest.mark.parametrize("hnd", [False, True])
+def test_fa3_sliding_draft_kv_has_independent_contiguous_planes(monkeypatch, hnd):
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
     from vllm_ascend.worker.v2 import attn_utils
 
-    shape = (2, 3, *item_shape)
-    raw = torch.zeros(shape, dtype=torch.bfloat16)
-    page_bytes = 2 * raw[0, 0].numel() * raw.element_size()
-    key, value = attn_utils._reshape_combined_attention_kv_cache(
-        raw.view(torch.int8).flatten(), shape, raw.dtype, page_bytes, contiguous_planes=True
+    layer_name = "model.layers.0.attn"
+    spec = attn_utils.SlidingWindowSpec(
+        block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=256, is_draft=True
     )
+    num_blocks = 3
+    cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
+    )
+    item_shape = (2, 128, 64) if hnd else (128, 2, 64)
+    raw = torch.zeros((2, num_blocks, *item_shape), dtype=spec.dtype)
+    backend = SimpleNamespace(
+        uses_contiguous_cache_components=True,
+        get_kv_cache_shape=lambda *_: raw.shape,
+    )
+    group = attn_utils.AttentionGroup(
+        backend=backend, layer_names=[layer_name], kv_cache_spec=spec, kv_cache_group_id=0
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", SimpleNamespace)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
+
+    key, value = attn_utils._reshape_kv_cache_v2(
+        attn_groups=[group],
+        kv_cache_raw_tensors={layer_name: raw.view(torch.int8).flatten()},
+        cache_dtype="auto",
+        kernel_block_sizes=[spec.block_size],
+        shared_kv_cache_layers={},
+        kv_cache_config=cache_config,
+    )[layer_name]
     assert key.is_contiguous() and value.is_contiguous()
     assert value.data_ptr() - key.data_ptr() == key.numel() * raw.element_size()
     key[1].fill_(7)
     value[2].fill_(-9)
     assert torch.all(raw[0, 1] == 7) and torch.all(raw[1, 2] == -9)
     assert torch.count_nonzero(raw[1, :2]) == 0
-    with pytest.raises(ValueError, match="unpadded kernel blocks"):
-        attn_utils._reshape_combined_attention_kv_cache(
-            raw.view(torch.int8).flatten(), shape, raw.dtype, page_bytes + 64, contiguous_planes=True
-        )

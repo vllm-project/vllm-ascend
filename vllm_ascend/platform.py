@@ -2275,8 +2275,9 @@ def _validate_paged_gqa_fa3(config, selector) -> bool:
     if not 0 < selector.head_size <= 256 or cache_dtype != selector.dtype:
         return False
 
-    # TODO: Remove the runtime guard when the optional FA3 dependency requires
-    # flash-attn-npu >= 0.6.0. A container image pin does not cover source installs.
+    # Ascend 910 FA3 submits scheduler metadata on the caller stream since
+    # 0.6.0. Source installs can still pick up older wheels.
+    # TODO: Drop the guard once the optional dependency requires 0.6.0 or later.
     try:
         return Version(version("flash-attn-npu")) >= Version("0.6.0")
     except (PackageNotFoundError, InvalidVersion):
@@ -2293,19 +2294,14 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    spec = config.speculative_config if config is not None else None
+    if config is None or config.model_config is None:
+        return False
+    spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
-    local_glm_dflash = (
-        spec.method == "dflash"
-        and _is_supported_flash_attn_draft(spec, model_tag)
-        and not getattr(selector, "use_pcp", False)
-    )
-    if config is None or config.model_config is None:
-        return False
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"
@@ -2313,6 +2309,12 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         and profile.supports(HardwareCapability.PAGED_GQA_FLASH_ATTN_NPU_3)
     ):
         return _validate_paged_gqa_fa3(config, selector)
+
+    local_glm_dflash = (
+        spec.method == "dflash"
+        and _is_supported_flash_attn_draft(spec, model_tag)
+        and not getattr(selector, "use_pcp", False)
+    )
     if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return (
