@@ -140,6 +140,7 @@ def test_quant_flashmla_external_forward_passes_descales(monkeypatch):
     adapter.attention.return_value = latent, torch.empty(0)
     flash = SimpleNamespace(
         query=query,
+        draft_window=None,
         adapter=adapter,
         block_table=torch.zeros((2, 1), dtype=torch.int32),
         cache_lens=torch.ones(2, dtype=torch.int32),

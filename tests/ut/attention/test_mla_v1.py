@@ -1948,7 +1948,7 @@ class TestAscendMLAImpl(TestBase):
         config = self.impl.vllm_config
         config.model_config.runner_type = "generate"
         config.model_config.dtype = torch.bfloat16
-        config.speculative_config = SimpleNamespace(method="dspark")
+        config.speculative_config = SimpleNamespace(method="dspark", draft_model_config=None)
         config.scheduler_config.max_num_batched_tokens = 128
         config.compilation_config.cudagraph_capture_sizes = [32]
         config.cache_config.block_size = 128

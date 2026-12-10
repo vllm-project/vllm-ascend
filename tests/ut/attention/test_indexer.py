@@ -573,7 +573,7 @@ def test_pcp_indexer_gather_overlaps_q_before_cache_write(
 
     def project_q(*args):
         events.append("q")
-        return query, None, query.shape
+        return query, None, query.shape, args[-1]
 
     def wire_dtype_for(dtype):
         if dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e8m0fnu):

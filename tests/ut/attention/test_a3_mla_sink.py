@@ -400,6 +400,7 @@ def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, cau
         "FLASHMLA_V_DIM",
         "FLASHMLA_BLOCK_SIZE",
         "FlashMLACurrent",
+        "FlashMLADraftWindow",
         "FlashMLADecode",
         "FlashMLAMetadataBuilder",
         "FLASHMLA_NON_CAUSAL_MASK_MODE",
@@ -516,6 +517,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
         used_q=torch.tensor([2], dtype=torch.int32),
         schedule=torch.zeros(32, dtype=torch.uint8),
         attn_mask=None,
+        draft_window=None,
         output_mask=torch.ones(2, dtype=torch.bool),
     )
     flash.current = SimpleNamespace(
