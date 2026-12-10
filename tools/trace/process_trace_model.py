@@ -32,6 +32,8 @@ with pd.ExcelWriter(dst, engine="openpyxl") as writer:
         result["total_tokens"] = df["total_tokens"]
         result["engine step总耗时(ms)"] = df["execute time(ms)"]
         result["模型执行耗时(ms)"] = df["execute_model_cost_time(ms)"]
+        if "execute_main_model_cost_time" in df.columns:
+            result["主模型执行耗时(ms)"] = df["execute_main_model_cost_time"]
         result["前处理耗时(ms)"] = (df["execute_model_start_time"] - df["engine_step start"]) * 1000
         result["后处理耗时(ms)"] = (df["engine_step end"] - df["execute_model_end_time"]) * 1000
 
@@ -59,7 +61,11 @@ with pd.ExcelWriter(dst, engine="openpyxl") as writer:
         "Start process request in prefill engine",
         "try to schedule in waiting queue",
         "success add to seq groups",
+        "Prefill start execute main model",
         "Start to dispatch decode request",
+        "prefill_Add need pulling sequence",
+        "Prefill_Start pull kv",
+        "Prefill_Finish pull kv",
         "Add need pulling sequence",
         "Start pull kv",
         "Finish pull kv",
@@ -76,14 +82,21 @@ with pd.ExcelWriter(dst, engine="openpyxl") as writer:
     result_ta["tokenizer耗时(ms)"] = (
         df_ta["Finish process request in prefill engine"] - df_ta["Get prefill engine request and start pickle"]
     ) * 1000
-    result_ta["waiting队列耗时(ms)"] = (
-        df_ta["Prefill add waiting queue"] - df_ta["Start process request in prefill engine"]
+    result_ta["加入waiting队列排队耗时(ms)"] = (
+        df_ta["Prefill add waiting queue"] - df_ta["Finish process request in prefill engine"]
     ) * 1000
-    result_ta["schedule耗时(ms)"] = (
+    result_ta["加入running队列排队耗时(ms)"] = (
         df_ta["success add to seq groups"] - df_ta["try to schedule in waiting queue"]
     ) * 1000
-    result_ta["pull kv耗时(ms)"] = (df_ta["Finish pull kv"] - df_ta["Start pull kv"]) * 1000
-    result_ta["pull kv排队耗时(ms)"] = (df_ta["Start pull kv"] - df_ta["Add need pulling sequence"]) * 1000
+    result_ta["execute model排队耗时(ms)"] = (
+        df_ta["Prefill start execute main model"] - df_ta["success add to seq groups"]
+    )
+
+    result_ta["prefill pull kv耗时(ms)"] = (df_ta["Prefill_Finish pull kv"] - df_ta["Prefill_Start pull kv"]) * 1000
+    result_ta["prefill pull kv排队耗时(ms)"] = (df_ta["Prefill_Start pull kv"] - df_ta["prefill_Add need pulling sequence"]) * 1000
+
+    result_ta["decode pull kv耗时(ms)"] = (df_ta["Finish pull kv"] - df_ta["Start pull kv"]) * 1000
+    result_ta["decode pull kv排队耗时(ms)"] = (df_ta["Start pull kv"] - df_ta["Add need pulling sequence"]) * 1000
 
     avg_row_ta = {"来源": "time_analysis"}
     for col in result_ta.columns:
