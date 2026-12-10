@@ -15,7 +15,6 @@ from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, m
 from tests.ut.kv_offload.utils import create_model_runner_output
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBScheduler
 from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
-from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 
 PROMPT_LENGTH = 32
 IMAGE_LENGTH = 8
@@ -32,13 +31,9 @@ def _scheduler(scheduler_cls: type[Scheduler], *, max_loras: int, pp_size: int =
         "scheduler_config": {
             "dyntra_lb_config": {"enabled": scheduler_cls is DyntraLBScheduler},
             "recompute_scheduler_enable": scheduler_cls is RecomputeScheduler,
-            "enable_balance_scheduling": scheduler_cls is BalanceScheduler,
         }
     }
-    if scheduler_cls is BalanceScheduler:
-        config.kv_transfer_config = None
-    else:
-        config.kv_transfer_config.kv_role = "kv_consumer"
+    config.kv_transfer_config.kv_role = "kv_consumer"
     return create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
 
 
@@ -61,7 +56,7 @@ def _request(name: str, adapter_id: int, image_offsets: tuple[int, ...] = ()) ->
     )
 
 
-@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 def test_running_lora_awaiting_pipeline_output(scheduler_cls):
     scheduler = _scheduler(scheduler_cls, max_loras=1, pp_size=2)
     first, waiting, shared = _request("first", 1), _request("waiting", 2), _request("shared", 1)
@@ -80,7 +75,7 @@ def test_running_lora_awaiting_pipeline_output(scheduler_cls):
     assert scheduler.schedule().num_scheduled_tokens == {"waiting": PROMPT_LENGTH}
 
 
-@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 def test_running_lora_skipped_for_encoder_budget(scheduler_cls):
     scheduler = _scheduler(scheduler_cls, max_loras=2)
     scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=4 * IMAGE_LENGTH)
