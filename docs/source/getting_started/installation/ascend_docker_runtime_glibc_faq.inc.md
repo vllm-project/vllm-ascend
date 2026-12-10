@@ -1,6 +1,6 @@
-**Symptom:** The container exits during startup with a message that a required GLIBC version is not found, for example `version 'GLIBC_2.xx' not found`.
+**Symptom:** The container exits during startup with a message that a required Glibc version is not found, for example `version 'GLIBC_2.xx' not found`.
 
-**Cause:** Ascend Docker Runtime mounts the host driver libraries into the container. On products with UnifiedBus (UB), it also mounts the UB driver files listed in `ub_driver.list`, and those files depend on the host GLIBC version. When the host GLIBC is newer than the GLIBC in the container image, the mounted files need symbols that the image does not provide, so the container fails to start. `ASCEND_UB_DRV_MOUNT` defaults to `True` (or unset): on Atlas 850E, Atlas 850, Atlas 650E, Atlas 650, and Atlas 950 SuperPoD products, Ascend Docker Runtime mounts the UnifiedBus driver files.
+**Cause:** Ascend Docker Runtime mounts the host driver libraries into the container. On products with Unified Bus (UB), it also mounts the UB driver files listed in `ub_driver.list`, and those files depend on the host GLIBC version. When the host GLIBC is newer than the GLIBC in the container image, the mounted files need symbols that the image does not provide, so the container fails to start. `ASCEND_UB_DRV_MOUNT` defaults to `True` (or unset): on Atlas 850E, Atlas 850, Atlas 650E, Atlas 650, and Atlas 950 SuperPoD products, Ascend Docker Runtime mounts the UnifiedBus driver files.
 
 **Resolution:** Use one of the following workarounds when the mounted files require a newer GLIBC than the image provides:
 
