@@ -70,8 +70,9 @@ def qsa_select_paged_tokens_lightning_v2(
     out: torch.Tensor | None = None,
     *,
     indexer_format: QSAIndexerFormat | None = None,
+    out_prefilled: bool = False,
 ) -> torch.Tensor:
-    """Select QSA groups with BF16 LightningIndexerV2 or FP8 QuantLightningIndexerV2."""
+    """Select QSA groups with BF16 or FP8 LightningIndexerV2. A prefilled output must contain -1."""
     # CANN checks even singleton-axis strides strictly. Cache views may have
     # an arbitrary stride on the size-one head axis; normalize metadata only,
     # preserving storage, storage offset and the physical stride between pages.
@@ -81,8 +82,9 @@ def qsa_select_paged_tokens_lightning_v2(
     requests = attn_metadata.seq_lens.shape[0]
     output_width = token_topk + compress_ratio - 1
     if out is None:
-        out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
-    out.fill_(-1)
+        out = torch.full((rows, output_width), -1, dtype=torch.int32, device=query.device)
+    elif not out_prefilled:
+        out.fill_(-1)
     if not rows:
         return out
 

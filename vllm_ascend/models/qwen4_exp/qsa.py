@@ -511,7 +511,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             def select(batch=batch, keys=keys):
                 for _, tokens, view in batch.views:
                     qsa_select_paged_tokens_lightning_v2(
-                        query[tokens], keys, view, self.token_topk, self.compress_ratio, out[tokens]
+                        query[tokens], keys, view, self.token_topk, self.compress_ratio, out[tokens], out_prefilled=True
                     )
 
             # The caller consumes this selection before the next gather reuses keys.
@@ -884,7 +884,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         if vllm_config.parallel_config.decode_context_parallel_size > 1:
-            self.supports_update_block_table = False
             self.supports_draft_decode_metadata_update = False
 
     def prepare_step_metadata(
