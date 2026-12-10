@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Verify H8 attention in the layer-packed pool against per-layer G64 on one A2."""
+"""Verify H8 G64 attention with both cache layouts against a CPU reference."""
 
 import math
 from types import SimpleNamespace
@@ -8,14 +8,15 @@ from types import SimpleNamespace
 import torch
 import torch_npu  # noqa: F401
 
-from tests.deepseek_v41_utils import pack_test_caches
-from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, H8GroupedInt8KV
+from tests.deepseek_v41_utils import pack_test_caches, small_op_attention
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
 from vllm_ascend.core.kv_cache_compat import register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
 from vllm_ascend.models.deepseek_v41.long_kv import pack_long_kv_int8
 from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
 PAGE, HEADS, DIM, WINDOW, TOPK = 128, 8, 512, 128, 512
+GROUP_SIZE = 64
 SOURCES = (2, 8, 14, 20)
 INDEX_SOURCES = (2, 8, 14, 20, 24, 28, 32, 36)
 CASES = ((1, 1, 32768), (1, 64, 32768), (8, 1, 8192))
@@ -45,10 +46,17 @@ def sample_indices(batch, q, length, ratio):
 
 
 def packed_rows(data):
-    chunks = data.float().reshape(-1, DIM // 64, 64)
+    chunks = data.float().reshape(-1, DIM // GROUP_SIZE, GROUP_SIZE)
     scales = chunks.abs().amax(-1) / 127
     codes = (chunks / torch.where(scales == 0, 1, scales).unsqueeze(-1)).round().to(torch.int8)
     return torch.cat((codes.flatten(1), scales.view(torch.int8)), dim=-1).view(*data.shape[:-1], 544)
+
+
+def dequantize_g64_reference(packed):
+    """Decode signed codes and one FP32 scale per group into BF16 KV on CPU."""
+    codes = packed[..., :DIM].unflatten(-1, (DIM // GROUP_SIZE, GROUP_SIZE))
+    scales = packed[..., DIM:].contiguous().view(torch.float32)
+    return (codes.float() * scales.unsqueeze(-1)).flatten(-2).to(torch.bfloat16)
 
 
 def make_chain(batch, q, length):
@@ -61,6 +69,8 @@ def make_chain(batch, q, length):
     swa_table = idx(torch.arange(npages)[None, :] % ring + torch.arange(batch)[:, None] * ring)
     long_table = torch.randperm(batch * npages, dtype=torch.int32).view(batch, npages)
     device_table = idx(long_table)
+    positions = torch.arange(length - q, length).repeat(batch)
+    request = torch.arange(tokens)[:, None] // q
     sources, layers = {}, {}
     for ratio in (1, 2):
         cmp_len = length // ratio
@@ -101,10 +111,8 @@ def make_chain(batch, q, length):
             owner = layer
             physical_rows = PAGE // ratio
             prior = torch.randn(batch * npages, physical_rows, DIM, dtype=torch.bfloat16)
-            positions = torch.arange(length - q, length).repeat(batch)
-            req = torch.arange(batch).repeat_interleave(q)
             rows = positions // ratio
-            coords = torch.stack((long_table[req, rows // physical_rows], rows % physical_rows), dim=1)
+            coords = torch.stack((long_table[request[:, 0], rows // physical_rows], rows % physical_rows), dim=1)
             if ratio == 2:
                 coords[positions % 2 == 0] = -1
             slots = idx(coords)
@@ -121,28 +129,20 @@ def make_chain(batch, q, length):
         caches, layers, device_table, swa_table, batch * ring
     )
 
-    workspace = H8GroupedInt8KV(indices)
-    payload = workspace.buffer[2 * sources[1]["metadata"].numel() :].view(torch.int8).view(tokens, TOPK, 544)
-
-    def forward(shared):
+    def forward(packed_layout):
         outputs = []
         for layer, (owner, query, sink, swa, kwargs) in layers.items():
-            cache, slots, latent = (packed_sources if shared else caches)[owner]
+            cache, slots, latent = (packed_sources if packed_layout else caches)[owner]
             if owner == layer:
                 update = pack_long_kv_int8(latent)
                 op.npu_scatter_nd_update_sk(cache.squeeze(2), slots, update)
-            head = layer in INDEX_SOURCES
             ratio = kwargs["cmp_ratio"]
-            if shared:
+            if packed_layout:
                 swa, packed_swa_table = packed_swa[layer]
-                if head:
-                    payload.fill_(-87)
-                # Use the serving call site, including its metadata handoff and active-token view.
+                # Exercise the serving call site with the slot-packed cache.
                 impl = SimpleNamespace(
                     role=SimpleNamespace(compress_ratio=ratio, has_long_context=True),
                     topology=SimpleNamespace(index_topk=TOPK),
-                    grouped_int8_kv=workspace,
-                    topk_value_mode=workspace.WRITE if head else workspace.READ,
                 )
                 attn = SimpleNamespace(
                     dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=swa)),
@@ -173,17 +173,42 @@ def make_chain(batch, q, length):
                     impl, attn, query, meta, kwargs["cmp_sparse_indices"].squeeze(1), source_cache=cache
                 )
             else:
-                result = op.npu_sparse_flash_mla(query, ori_kv=swa, cmp_kv=cache, sinks=sink, **kwargs)[0]
+                result = op.npu_sparse_flash_mla_g64(query, ori_kv=swa, cmp_kv=cache, sinks=sink, **kwargs)[0]
             outputs.append(result)
-            if shared and head:
-                candidates = kwargs["cmp_sparse_indices"].cpu().squeeze(1).long()
-                request = torch.arange(tokens)[:, None] // q
-                page = long_table[request, candidates // (PAGE // ratio)].long()
-                reference = caches[owner][0].cpu()[page, candidates % (PAGE // ratio), 0, :]
-                assert torch.equal(payload.cpu(), reference), (layer, "INT8 payload or FP32 scale bytes differ")
         return outputs
 
-    return forward
+    def cpu_reference():
+        """Evaluate the original cache after the per-layer run has written its new rows."""
+        swa_meta = SimpleNamespace(
+            query_start_loc=torch.arange(batch + 1) * q,
+            seq_lens=torch.full((batch,), length),
+            block_table=swa_table.cpu(),
+            storage_block_size=PAGE,
+        )
+        for layer, (owner, query, sink, swa, kwargs) in layers.items():
+            ratio = kwargs["cmp_ratio"]
+            if owner == layer:
+                decoded = dequantize_g64_reference(caches[owner][0].cpu())
+                long_meta = SimpleNamespace(
+                    block_table=long_table,
+                    cache_seq_lens=torch.full((batch,), length // ratio),
+                    storage_block_size=PAGE // ratio,
+                )
+            yield small_op_attention(
+                query.cpu(),
+                positions,
+                swa.cpu(),
+                swa_meta,
+                source_cache=decoded,
+                source_metadata=long_meta,
+                compress_ratio=ratio,
+                window_size=WINDOW,
+                compressed_indices=kwargs["cmp_sparse_indices"].cpu().squeeze(1),
+                sinks=sink.cpu(),
+                softmax_scale=kwargs["softmax_scale"],
+            )
+
+    return forward, cpu_reference
 
 
 if __name__ == "__main__":
@@ -195,9 +220,20 @@ if __name__ == "__main__":
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     for batch, query_length, context in CASES:
-        run = make_chain(batch, query_length, context)
-        reference = run(shared=False)
-        grouped = run(shared=True)
-        for expected, actual in zip(reference, grouped, strict=True):
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        print(f"B={batch}, Q={query_length}, context={context}: 8 payloads and 38 layer outputs verified")
+        run, cpu_reference = make_chain(batch, query_length, context)
+        separate = run(packed_layout=False)
+        packed = run(packed_layout=True)
+        for layer, (expected, separate_out, packed_out) in enumerate(
+            zip(cpu_reference(), separate, packed, strict=True), 2
+        ):
+            separate_out, packed_out = separate_out.cpu(), packed_out.cpu()
+            torch.testing.assert_close(packed_out, separate_out, rtol=0, atol=0)
+            # The native online softmax rounds probabilities to BF16 before PV.
+            torch.testing.assert_close(
+                packed_out,
+                expected,
+                rtol=0.025,
+                atol=0.004,
+                msg=lambda msg, layer=layer: f"Layer {layer}, mode 1 vs CPU reference\n{msg}",
+            )
+        print(f"B={batch}, Q={query_length}, context={context}: 38 layers verified against CPU")

@@ -72,9 +72,9 @@ def test_band_visible_lengths_require_one_row_per_query(band_attention_case):
         torch.npu.synchronize()
 
 
-@pytest.mark.parametrize("mode", [-1, 0, 2, 70, (1 << 32) + 1])
-def test_rejects_invalid_topk_value_mode(band_attention_case, mode):
+@pytest.mark.parametrize("mode", [-1, 0, 2, (1 << 32) + 1])
+def test_g64_rejects_invalid_topk_value_mode(band_attention_case, mode):
     query, visible, kwargs = band_attention_case
-    with pytest.raises(RuntimeError, match="Topk_value_mode must be 1, 71, or 72"):
-        torch.ops._C_ascend.npu_sparse_flash_mla(query, ori_topk_length=visible, topk_value_mode=mode, **kwargs)
+    with pytest.raises(RuntimeError, match="Topk_value_mode must be 1"):
+        torch.ops._C_ascend.npu_sparse_flash_mla_g64(query, ori_topk_length=visible, topk_value_mode=mode, **kwargs)
         torch.npu.synchronize()

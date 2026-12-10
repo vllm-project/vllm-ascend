@@ -300,7 +300,7 @@ def test_compressor_input_ready_before_query_quantization(monkeypatch, ratio, c2
     attn = SimpleNamespace(
         compressor=Compressor(),
         indexer=SimpleNamespace(update_keys=lambda *args: None),
-        long_kv_cache=SimpleNamespace(kv_cache=None),
+        long_kv_cache=SimpleNamespace(kv_cache=torch.empty(0, dtype=torch.bfloat16)),
         head_dim=8,
         nope_head_dim=4,
     )
@@ -347,7 +347,7 @@ def test_compressed_cache_writes_align_rope_and_slots_to_latent(monkeypatch, num
 
     attn = SimpleNamespace(
         indexer=SimpleNamespace(update_keys=index_keys),
-        long_kv_cache=SimpleNamespace(kv_cache=object()),
+        long_kv_cache=SimpleNamespace(kv_cache=torch.empty(0, dtype=torch.bfloat16)),
         head_dim=8,
         packed_cache_ops=SimpleNamespace(write_attention_cache=store) if packed else None,
     )

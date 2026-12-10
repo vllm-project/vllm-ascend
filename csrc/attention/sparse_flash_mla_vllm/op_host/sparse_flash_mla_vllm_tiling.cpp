@@ -103,7 +103,7 @@ static bool IsPaBlockSizeSupport(NpuArch npuArch, int32_t blockSize)
 static const std::map<std::string, std::vector<ge::DataType>> DTYPE_SUPPORT_MAP = {
     {QUERY_NAME, {ge::DT_FLOAT16, ge::DT_BF16}},
     {ORI_KV_NAME, {ge::DT_FLOAT16, ge::DT_BF16}},
-    {CMP_KV_NAME, {ge::DT_FLOAT16, ge::DT_BF16, ge::DT_INT8}},
+    {CMP_KV_NAME, {ge::DT_FLOAT16, ge::DT_BF16}},
     {CU_SEQLENS_ORI_KV_NAME, {ge::DT_INT32}},
     {CU_SEQLENS_CMP_KV_NAME, {ge::DT_INT32}},
     {ORI_SPARSE_INDICES, {ge::DT_INT32}},
@@ -236,36 +236,34 @@ static uint64_t GetStride0FromStrideArray(const StrideT *stride)
 }
 
 template <typename ContextT>
-static auto TryGetOptionalInputStride0(ContextT *context, uint32_t inputIndex, bool &hasView,
+static auto TryGetOptionalInputStride0(ContextT *context, uint32_t inputIndex,
                                        int) -> decltype(context->GetOptionalInputStride(inputIndex), uint64_t())
 {
-    const auto *stride = context->GetOptionalInputStride(inputIndex);
-    hasView = stride != nullptr;
-    return GetStride0FromStrideArray(stride);
+    return GetStride0FromStrideArray(context->GetOptionalInputStride(inputIndex));
 }
 
 template <typename ContextT>
-static uint64_t TryGetOptionalInputStride0(ContextT *, uint32_t, bool &, ...)
+static uint64_t TryGetOptionalInputStride0(ContextT *, uint32_t, ...)
 {
     return 0ULL;
 }
 
 // Compatibility path for CANN headers that do not expose GetOptionalInputStride.
 // Some tiling contexts only provide real stride for view inputs through InputIsView/GetInputStride.
+// Returning 0 means the stride is unavailable; the caller then falls back to storage-shape contiguous stride.
 template <typename ContextT>
-static auto TryGetInputViewStride0(ContextT *context, uint32_t inputIndex, bool &hasView,
+static auto TryGetInputViewStride0(ContextT *context, uint32_t inputIndex,
                                    int) -> decltype(context->InputIsView(inputIndex),
                                                     context->GetInputStride(inputIndex), uint64_t())
 {
     if (!context->InputIsView(inputIndex)) {
         return 0ULL;
     }
-    hasView = true;
     return GetStride0FromStrideArray(context->GetInputStride(inputIndex));
 }
 
 template <typename ContextT>
-static uint64_t TryGetInputViewStride0(ContextT *, uint32_t, bool &, ...)
+static uint64_t TryGetInputViewStride0(ContextT *, uint32_t, ...)
 {
     return 0ULL;
 }
@@ -447,7 +445,7 @@ ge::graphStatus SMLAInfoParser::GetAttrParaInfo()
     opParamInfo_.oriWinRight = attrs->GetAttrPointer<int32_t>(ATTR_ORI_WIN_RIGHT_INDEX);
     opParamInfo_.layoutQ = attrs->GetStr(ATTR_LAYOUT_Q_INDEX);
     opParamInfo_.layoutKv = attrs->GetStr(ATTR_LAYOUT_KV_INDEX);
-    opParamInfo_.topkValueMode = attrs->GetInt(ATTR_TOPK_VALUE_MODE_INDEX);
+    opParamInfo_.topkValueMode = attrs->GetAttrPointer<uint32_t>(ATTR_TOPK_VALUE_MODE_INDEX);
     opParamInfo_.returnSoftmaxLse = attrs->GetAttrPointer<bool>(ATTR_RETURN_SOFTMAX_LSE_INDEX);
 
     auto oriKeyStrides = context_->GetDynamicInputStride(ORI_KV_INDEX, 0);
@@ -477,35 +475,37 @@ ge::graphStatus SMLAInfoParser::GetOpParaInfo()
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus SMLAInfoParser::GetKvStride0(uint32_t inputIndex, uint64_t &stride0) const
+uint64_t SMLAInfoParser::GetOptionalInputStride0(uint32_t inputIndex) const
 {
-    const bool isOri = inputIndex == ORI_KV_INDEX;
-    const auto *inputTensor = isOri ? opParamInfo_.oriKv.tensor : opParamInfo_.cmpKv.tensor;
+    const gert::Tensor *inputTensor = nullptr;
+    if (inputIndex == ORI_KV_INDEX) {
+        inputTensor = opParamInfo_.oriKv.tensor;
+    } else if (inputIndex == CMP_KV_INDEX) {
+        inputTensor = opParamInfo_.cmpKv.tensor;
+    }
     if (inputTensor == nullptr) {
-        stride0 = 0;
-        return ge::GRAPH_SUCCESS;
+        return 0ULL;
     }
 
-    bool hasView = false;
-    stride0 = TryGetOptionalInputStride0(context_, inputIndex, hasView, 0);
-    if (stride0 == 0) {
-        const auto *stride = context_->GetDynamicInputStride(inputIndex, 0);
-        if (stride != nullptr) {
-            hasView = true;
-            stride0 = GetStride0FromStrideArray(stride);
-        }
+    uint64_t stride0 = TryGetOptionalInputStride0(context_, inputIndex, 0);
+    if (stride0 > 0) {
+        return stride0;
     }
-    if (stride0 == 0) {
-        stride0 = TryGetInputViewStride0(context_, inputIndex, hasView, 0);
+
+    // Compatible with CANN packages that only expose view stride by normal input index.
+    stride0 = TryGetInputViewStride0(context_, inputIndex, 0);
+    if (stride0 > 0) {
+        return stride0;
     }
-    if (stride0 == 0) {
-        const auto &inputName = isOri ? ORI_KV_NAME : CMP_KV_NAME;
-        OP_CHECK_IF(hasView,
-                    OP_LOGE(opName_, "Cannot determine axis-0 stride for the %s view.", inputName.c_str()),
-                    return ge::GRAPH_FAILED);
-        stride0 = GetStorageShapeStride0(inputTensor->GetStorageShape());
-    }
-    return ge::GRAPH_SUCCESS;
+
+    const gert::Shape &storageShape = inputTensor->GetStorageShape();
+    stride0 = GetStorageShapeStride0(storageShape);
+    const char *inputName = inputIndex == ORI_KV_INDEX ? "ori_kv" : "cmp_kv";
+    OP_LOGW(context_->GetNodeName(),
+            "Cannot get %s stride0 from tiling context stride APIs. Use storage shape to infer contiguous "
+            "stride0(%lu). Non-contiguous %s requires GetOptionalInputStride or GetInputStride support.",
+            inputName, stride0, inputName);
+    return stride0;
 }
 ge::graphStatus SMLAInfoParser::GetInOutDataType()
 {
@@ -1101,6 +1101,8 @@ void SMLAInfoParser::GenerateInfo(SMLATilingInfo &smlaInfo)
     smlaInfo.cmpRatio = *opParamInfo_.cmpRatio;
     smlaInfo.oriMaskMode = *opParamInfo_.oriMaskMode;
     smlaInfo.cmpMaskMode = *opParamInfo_.cmpMaskMode;
+    smlaInfo.oriKvStride0 = GetOptionalInputStride0(ORI_KV_INDEX);
+    smlaInfo.cmpKvStride0 = GetOptionalInputStride0(CMP_KV_INDEX);
     if (kvLayout_ == SMLALayout::PA_BBND && opParamInfo_.cmpKv.tensor != nullptr) {
         smlaInfo.cmpKvPhysicalBlockCount = static_cast<uint64_t>(cmpKvShape_.GetDim(0));
     }
@@ -1167,9 +1169,6 @@ ge::graphStatus SMLAInfoParser::Parse(SMLATilingInfo &smlaInfo)
     OP_CHECK_IF(qType_ != ge::DT_BF16,
                 OP_LOGE(opName_, "Aurora SparseFlashMlaVllm only compiles BF16 Q/KV."), return ge::GRAPH_FAILED);
 
-    OP_CHECK_IF(cmpKvType_ == ge::DT_INT8 &&
-                    (npuArch_ != NpuArch::DAV_2201 || perfMode_ != SMLATemplateMode::CSA_TEMPLATE_MODE),
-                OP_LOGE(opName_, "INT8 compressed KV requires the A2/A3 CSA template."), return ge::GRAPH_FAILED);
     SetSMLAShape();
     if (ge::GRAPH_SUCCESS != GetN1Size() || ge::GRAPH_SUCCESS != GetN2Size() || ge::GRAPH_SUCCESS != GetGSize() ||
         ge::GRAPH_SUCCESS != GetBatchSize() || ge::GRAPH_SUCCESS != GetQTSize() || ge::GRAPH_SUCCESS != GetS1Size() ||
@@ -1182,10 +1181,6 @@ ge::graphStatus SMLAInfoParser::Parse(SMLATilingInfo &smlaInfo)
         return ge::GRAPH_FAILED;
     }
     if (ge::GRAPH_SUCCESS != CheckContiguous()) {
-        return ge::GRAPH_FAILED;
-    }
-    if (GetKvStride0(ORI_KV_INDEX, smlaInfo.oriKvStride0) != ge::GRAPH_SUCCESS ||
-        GetKvStride0(CMP_KV_INDEX, smlaInfo.cmpKvStride0) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     GenerateInfo(smlaInfo);
@@ -1642,25 +1637,10 @@ ge::graphStatus SMLATilingCheck::CheckSingleParaMetadata() const
     if (ge::GRAPH_SUCCESS != CheckDimNumSupport(&opParamInfo_.metadata.tensor->GetShape(), dimNumList, METADATA_NAME)) {
         return ge::GRAPH_FAILED;
     }
-    OP_CHECK_IF(topkValueMode_ != 1 && topkValueMode_ != 71 && topkValueMode_ != 72,
-                OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "topk_value_mode", std::to_string(topkValueMode_).c_str(),
-                                                      "Topk_value_mode must be 1, 71, or 72 on A2/A3."),
-                return ge::GRAPH_FAILED);
-
-    // Two pinned metadata headers precede one shared INT8 payload.
-    int64_t expectedWords = METADATA_LIMIT;
-    if (topkValueMode_ == 71 || topkValueMode_ == 72) {
-        OP_CHECK_IF(IsA5Arch(npuArch_) || qLayout_ != SMLALayout::TND || kvLayout_ != SMLALayout::PA_BBND ||
-                    cmpKvType_ != ge::DT_INT8 || n2Size_ != 1 || n1Size_ != 8 ||
-                    smlaInfo_.sparseBlockCount != 512 || smlaInfo_.sparseBlockSize != 1 ||
-                    (cmpRatio_ != 1 && cmpRatio_ != 2) || smlaInfo_.perfMode != SMLATemplateMode::CSA_TEMPLATE_MODE,
-                    OP_LOGE(opName_, "Unsupported grouped INT8 experiment shape"), return ge::GRAPH_FAILED);
-        expectedWords = METADATA_LIMIT * cmpRatio_ + static_cast<int64_t>(qTSize_) * 512 * 544 / sizeof(int32_t);
-    }
-    OP_CHECK_IF((opParamInfo_.metadata.tensor->GetShapeSize() != expectedWords),
+    OP_CHECK_IF((opParamInfo_.metadata.tensor->GetShapeSize() != METADATA_LIMIT),
                 OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(opName_, "metadata",
                                                       ToStringRaw(opParamInfo_.metadata.tensor->GetStorageShape()),
-                                                      "metadata dim 0 must be" + std::to_string(expectedWords)),
+                                                      "metadata dim 0 must be" + std::to_string(METADATA_LIMIT)),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(opParamInfo_.metadata.desc->GetDataType() != ge::DT_INT32,
                 OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(
@@ -2094,11 +2074,10 @@ ge::graphStatus SMLATilingCheck::CheckFeatureShape() const
     if (!(smlaInfo_.perfMode == SMLATemplateMode::SWA_TEMPLATE_MODE ||
           smlaInfo_.perfMode == SMLATemplateMode::ORI_SPARSE_TEMPLATE_MODE) &&
         (opParamInfo_.cmpKv.tensor != nullptr)) {
-        const uint32_t rowWidth = cmpKvType_ == ge::DT_INT8 ? DIM_LIMIT + (DIM_LIMIT / 64) * sizeof(float) : DIM_LIMIT;
-        OP_CHECK_IF(cmpKvHeadDim_ != rowWidth,
+        OP_CHECK_IF(cmpKvHeadDim_ != DIM_LIMIT,
                     OP_LOGE_FOR_INVALID_SHAPE_WITH_REASON(
                         opName_, "cmp_kv", ToStringRaw(opParamInfo_.cmpKv.tensor->GetStorageShape()).c_str(),
-                        "Expected cmp_kv row width " + std::to_string(rowWidth) + ", but got " +
+                        "The head num of cmp_kv only support " + std::to_string(DIM_LIMIT) + ", but got " +
                             std::to_string(cmpKvHeadDim_)),
                     return ge::GRAPH_FAILED);
     }
@@ -2226,7 +2205,7 @@ ge::graphStatus SMLATilingCheck::CheckOriAndCmpKv() const
     if (smlaInfo_.perfMode == SMLATemplateMode::HCA_TEMPLATE_MODE ||
         smlaInfo_.perfMode == SMLATemplateMode::CSA_TEMPLATE_MODE ||
         smlaInfo_.perfMode == SMLATemplateMode::ORI_CMP_SPARSE_TEMPLATE_MODE) {
-        if (cmpKvType_ != ge::DT_INT8 && ge::GRAPH_SUCCESS != CheckDTypeConsistency(cmpKvType_, oriKvType_, CMP_KV_NAME)) {
+        if (ge::GRAPH_SUCCESS != CheckDTypeConsistency(cmpKvType_, oriKvType_, CMP_KV_NAME)) {
             return ge::GRAPH_FAILED;
         }
     }
@@ -2515,7 +2494,6 @@ ge::graphStatus SparseFlashMlaVllmTiling::DoOpTiling(SMLATilingInfo *tilingInfo)
     tilingData_.cmpParams.set_cmpRatio(tilingInfo->cmpRatio);
     tilingData_.cmpParams.set_cmpMaskMode(tilingInfo->cmpMaskMode);
     tilingData_.cmpParams.set_cmpKvStride0(tilingInfo->cmpKvStride0);
-    tilingData_.cmpParams.set_cmpPackedInt8(tilingInfo->cmpKvType == ge::DT_INT8);
     tilingData_.cmpParams.set_cmpKvSeqSize(tilingInfo->cmpS2Size);
     tilingData_.baseParams.set_actualLenDimsOriKV(tilingInfo->actualLenDimsOriKV);
     tilingData_.baseParams.set_actualLenDimsCmpKV(tilingInfo->actualLenDimsCmpKV);
@@ -2530,7 +2508,6 @@ ge::graphStatus SparseFlashMlaVllmTiling::DoOpTiling(SMLATilingInfo *tilingInfo)
         tilingData_.baseParams.set_topkValueMode(tilingInfo->topkValueMode);
         tilingData_.cmpParams.set_cmpSparseBlockCount(tilingInfo->cmpSparseBlockCount);
     } else {
-        tilingData_.baseParams.set_topkValueMode(tilingInfo->topkValueMode);
         tilingData_.cmpParams.set_sparseBlockCount(tilingInfo->sparseBlockCount);
     }
 
@@ -2554,9 +2531,8 @@ ge::graphStatus SparseFlashMlaVllmTiling::DoOpTiling(SMLATilingInfo *tilingInfo)
         constexpr uint32_t V0_CACHE_MAX_TOPK_NUM = 512U;
         constexpr uint32_t V0_CACHE_MAX_BLOCK_NUM = 1024U;
         const int32_t cmpBlockSize = tilingInfo->cmpBlockSize;
-        // Packed rows use the byte-addressed gather and dequantization path.
         vectorizeFlag = static_cast<uint32_t>(
-            tilingInfo->cmpKvType != ge::DT_INT8 && tilingInfo->perfMode == SMLATemplateMode::CSA_TEMPLATE_MODE &&
+            tilingInfo->perfMode == SMLATemplateMode::CSA_TEMPLATE_MODE &&
             tilingInfo->qLayout == SMLALayout::TND && tilingInfo->kvLayout == SMLALayout::PA_BBND &&
             tilingInfo->n1Size <= 64U && tilingInfo->n2Size == 1U && tilingInfo->sparseBlockSize == 1 &&
             sInnerSize_ == V0_CACHE_MAX_TOPK_NUM && cmpBlockSize > 0 &&

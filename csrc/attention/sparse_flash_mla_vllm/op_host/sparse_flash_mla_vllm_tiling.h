@@ -169,7 +169,6 @@ TILING_DATA_FIELD_DEF(int64_t, cmpKvStride0)         // A2/A3
 TILING_DATA_FIELD_DEF(uint32_t, cmpSparseBlockCount) // A5
 TILING_DATA_FIELD_DEF(uint32_t, cmpKvSeqSize)        // A5
 TILING_DATA_FIELD_DEF(uint32_t, cmpKeyStride0)       // A5
-TILING_DATA_FIELD_DEF(uint32_t, cmpPackedInt8)       // A2/A3 CSA
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(SparseFlashMlaVllmCmpParamsOp, SparseFlashMlaVllmCmpParams)
 
@@ -210,7 +209,7 @@ struct SMLAParaInfo {
     const int32_t *oriWinRight = nullptr;
     const char *layoutQ = nullptr;
     const char *layoutKv = nullptr;
-    const int64_t *topkValueMode = nullptr;
+    const uint32_t *topkValueMode = nullptr;
     const bool *returnSoftmaxLse = nullptr;
 };
 
@@ -459,7 +458,7 @@ public:
     ge::graphStatus GetSparseBlockCount();
     ge::graphStatus GetActualseqInfo();
     ge::graphStatus GetSinks();
-    ge::graphStatus GetKvStride0(uint32_t inputIndex, uint64_t &stride0) const;
+    uint64_t GetOptionalInputStride0(uint32_t inputIndex) const;
     void GenerateInfo(SMLATilingInfo &smlaInfo);
     ge::graphStatus Parse(SMLATilingInfo &smlaInfo);
     std::vector<uint64_t> GetKvstride(const gert::Shape &shape, const SMLALayout &layout) const;
