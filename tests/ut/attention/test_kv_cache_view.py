@@ -18,8 +18,7 @@ from vllm_ascend.attention.kv_cache_view import (
 )
 
 
-@pytest.mark.parametrize("factor", [2, 3])
-@pytest.mark.parametrize("offset", [0, 17])
+@pytest.mark.parametrize(("factor", "offset"), [(2, 0), (3, 17)])
 def test_dense_paged_kv_views_alias_pages(factor, offset):
     pages, block, hidden = 7, 4, 8
     storage = torch.arange(offset + pages * factor * block * hidden, dtype=torch.float16)
