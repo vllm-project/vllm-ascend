@@ -202,6 +202,11 @@ def dsv4_skips_indexer_topk(config: Any, layer_idx: int, pp_start_layer: int | N
     return skip_topk
 
 
+def is_deepseek_v4(hf_config: Any) -> bool:
+    """Identify a V4 config by its model type."""
+    return getattr(hf_config, "model_type", None) == "deepseek_v4"
+
+
 def is_deepseek_v41(hf_config: Any) -> bool:
     """Identify the released V4.1 config at the model boundary."""
     model_types = ("deepseek_v41", "deepseek_v41_text")

@@ -124,6 +124,7 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
+    is_deepseek_v4,
     is_deepseek_v41,
     is_pd_decode_recompute_scheduler_enabled,
     lmhead_tp_enable,
@@ -1570,6 +1571,9 @@ class NPUModelRunner(GPUModelRunner):
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
             return False
+
+        if is_deepseek_v4(self.model_config.hf_config):
+            return True
 
         if is_deepseek_v41(self.model_config.hf_config):
             spec = self.speculative_config
