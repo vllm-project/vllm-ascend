@@ -87,7 +87,10 @@ def _fia_window_inputs(anchors, tables, lengths, slots, window, page_size, pitch
         # component's pages and preserve PAD_SLOT_ID for inactive writes.
         pages = pages * pitch
         positions = anchors[:, None] + torch.arange(slots, device=anchors.device)
-        physical = pages.gather(1, (positions // page_size - first).long()).long()
+        # Scatter addresses are absolute. Do not index the compact read
+        # window with a live slot from a different page during replay.
+        columns = (positions // page_size).masked_fill(mapping.view(batch, slots) < 0, 0)
+        physical = tables.gather(1, columns.long()).long() * pitch
         mapping = torch.where(mapping < 0, mapping, (physical * page_size + positions % page_size).flatten())
     return pages.int().contiguous(), kv_lengths, mask, mapping
 
@@ -113,11 +116,14 @@ def _paged_anchor_attention(
     head_first,
     plans,
     *,
-    graph_mode=False,
+    runtime_mode: CUDAGraphMode,
 ):
     """Run non-causal FIA on the same anchor-relative prefix for all live slots."""
     batch, slots, heads, dim = query.shape
     page_size = key_pages.shape[2 if head_first else 1]
+    # MRV2 can call the forward with mode NONE while recording a FULL
+    # graph. Host lengths then describe the dummy batch, not future replays.
+    graph_mode = runtime_mode == CUDAGraphMode.FULL or torch.npu.is_current_stream_capturing()
     lengths = None if graph_mode else getattr(metadata, "seq_lens_list", None)
     mapping = getattr(metadata, "slot_mapping", None)
     # The runner clips positions and drops writes at the model limit. The
@@ -246,7 +252,7 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
                 self.max_model_len,
                 head_first,
                 plans,
-                graph_mode=context.cudagraph_runtime_mode == CUDAGraphMode.FULL,
+                runtime_mode=context.cudagraph_runtime_mode,
             )
             if output is not None:
                 logger.info_once("DMTP2 anchor attention is using paged FIA.")
