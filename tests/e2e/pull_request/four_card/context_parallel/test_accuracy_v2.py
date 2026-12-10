@@ -209,13 +209,14 @@ class DCPQReplicationWorker:
         assert group.world_size == 2
         assert group.ranks == [0, 1]
         config = self.model_runner.vllm_config
-        implementations = [
-            layer.impl
-            for layer in config.compilation_config.static_forward_context.values()
-            if hasattr(getattr(layer, "impl", None), "dcp_q_replicate_enabled")
-        ]
+        # The MLA wrapper and its attention layer can expose the same backend.
+        implementations = {}
+        for layer in config.compilation_config.static_forward_context.values():
+            impl = getattr(layer, "impl", None)
+            if hasattr(impl, "dcp_q_replicate_enabled"):
+                implementations[id(impl)] = impl
         assert len(implementations) == config.model_config.hf_text_config.num_hidden_layers
-        assert all(impl.dcp_q_replicate_enabled is enabled for impl in implementations)
+        assert all(impl.dcp_q_replicate_enabled is enabled for impl in implementations.values())
         return group.rank_in_group
 
 
