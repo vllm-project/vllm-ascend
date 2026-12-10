@@ -28,9 +28,9 @@ using namespace GROUPED_MATMUL_SWIGLU_QUANT;
         using yType = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, int32_t>;                                     \
         using matmulType = MMImplTypeStatic<xType, weightType, yType>;                                                       \
         matmulType::MT mm;                                                                                             \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingData, gmmSwigluBaseParams, gmmSwigluBaseParams_, tiling);           \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingData, mmTilingData, mmTilingData_, tiling);                         \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingData, gmmSwiglu, gmmSwiglu_, tiling);                               \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingDataVllm, gmmSwigluBaseParams, gmmSwigluBaseParams_, tiling);           \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingDataVllm, mmTilingData, mmTilingData_, tiling);                         \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingDataVllm, gmmSwiglu, gmmSwiglu_, tiling);                               \
         if ASCEND_IS_AIC {                                                                                             \
             mm.SetSubBlockIdx(0);                                                                                      \
             mm.Init(&mmTilingData_, &tPipe);                                                                           \
@@ -43,9 +43,9 @@ using namespace GROUPED_MATMUL_SWIGLU_QUANT;
 
 #define GMM_CV_SPLIT_IMP_A8W4_MSD(computeClass, dtypeWeightScale, transA, transB, sync)                                \
     do {                                                                                                               \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingData, gmmSwigluBaseParams, gmmSwigluBaseParams_, tiling);           \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingData, mmTilingData, mmTilingData_, tiling);                         \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingData, gmmSwiglu, gmmSwiglu_, tiling);                               \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingDataVllm, gmmSwigluBaseParams, gmmSwigluBaseParams_, tiling);           \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingDataVllm, mmTilingData, mmTilingData_, tiling);                         \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTilingDataVllm, gmmSwiglu, gmmSwiglu_, tiling);                               \
         using xType = MatmulType<TPosition::GM, CubeFormat::ND, int4b_t, false>;                                       \
         using weightType = MatmulType<TPosition::GM, wFormat, int4b_t, false>;                                         \
         using yType = MatmulType<TPosition::GM, CubeFormat::ND, half, false>;                                          \

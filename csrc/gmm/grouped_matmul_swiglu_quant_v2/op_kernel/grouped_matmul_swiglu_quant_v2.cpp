@@ -35,10 +35,10 @@ extern "C" __global__ __aicore__ void grouped_matmul_swiglu_quant_v2(GM_ADDR x, 
 #if defined(GMM_SWIGLU_QUANT_V2_A8W4_MSD)
     if (TILING_KEY_IS(2)) {
         KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, gmmSwigluQuantV2BaseParams, gmmSwigluQuantV2BaseParams_,
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, gmmSwigluQuantV2BaseParams, gmmSwigluQuantV2BaseParams_,
                                tiling);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, mmTilingData, mmTilingData_, tiling);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, gmmSwigluQuantV2, gmmSwiglu_, tiling);
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, mmTilingData, mmTilingData_, tiling);
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, gmmSwigluQuantV2, gmmSwiglu_, tiling);
         using xType = MatmulType<TPosition::GM, CubeFormat::ND, int4b_t, false>;
         using weightType = MatmulType<TPosition::GM, wFormat, int4b_t, false>;
         using yType = MatmulType<TPosition::GM, CubeFormat::ND, half, false>;
@@ -56,10 +56,10 @@ extern "C" __global__ __aicore__ void grouped_matmul_swiglu_quant_v2(GM_ADDR x, 
 #if defined(GMM_SWIGLU_QUANT_V2_A4W4)
     if (TILING_KEY_IS(4)) {
         KERNEL_TASK_TYPE(4, KERNEL_TYPE_MIX_AIC_1_2);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, gmmSwigluQuantV2BaseParams, gmmSwigluQuantV2BaseParams_,
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, gmmSwigluQuantV2BaseParams, gmmSwigluQuantV2BaseParams_,
                                tiling);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, mmTilingData, mmTilingData_, tiling);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, gmmSwigluQuantV2, gmmSwiglu_, tiling);
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, mmTilingData, mmTilingData_, tiling);
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, gmmSwigluQuantV2, gmmSwiglu_, tiling);
         using xType = MatmulType<TPosition::GM, CubeFormat::ND, int4b_t, false>;
         using weightType = MatmulType<TPosition::GM, wFormat, int4b_t, false>;
         using yType = MatmulType<TPosition::GM, CubeFormat::ND, half, false>;
@@ -74,11 +74,11 @@ extern "C" __global__ __aicore__ void grouped_matmul_swiglu_quant_v2(GM_ADDR x, 
         op.Process();
     } else if (TILING_KEY_IS(5)) {
         KERNEL_TASK_TYPE(5, KERNEL_TYPE_MIX_AIC_1_2);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, gmmSwigluQuantV2BaseParams, gmmSwigluQuantV2BaseParams_,
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, gmmSwigluQuantV2BaseParams, gmmSwigluQuantV2BaseParams_,
                                tiling);
 
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, gmmSwigluQuantV2, gmmSwiglu_, tiling);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingData, mmTilingData, mmTilingData_, tiling);
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, gmmSwigluQuantV2, gmmSwiglu_, tiling);
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingDataVllm, mmTilingData, mmTilingData_, tiling);
         using xType = MatmulType<TPosition::GM, CubeFormat::ND, int4b_t, false>;
         using weightType = MatmulType<TPosition::GM, wFormat, int4b_t, true>;
         using yType = MatmulType<TPosition::GM, CubeFormat::ND, half, false>;
@@ -95,8 +95,8 @@ extern "C" __global__ __aicore__ void grouped_matmul_swiglu_quant_v2(GM_ADDR x, 
 #endif
     if (TILING_KEY_IS(3)) {
         KERNEL_TASK_TYPE(3, KERNEL_TYPE_MIX_AIC_1_2);
-        GET_TILING_DATA_WITH_STRUCT(GMMSwigluQuantV2TilingFusionData, tilingData, tiling);
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingFusionData, matmulTiling, matmulTilingData, tiling);
+        GET_TILING_DATA_WITH_STRUCT(GMMSwigluQuantV2TilingFusionDataVllm, tilingData, tiling);
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantV2TilingFusionDataVllm, matmulTiling, matmulTilingData, tiling);
         GroupedMatmulDequantSwigluQuantFusion op(&tPipe, &tilingData, &matmulTilingData);
         if ASCEND_IS_AIC {
             op.mm.SetSubBlockIdx(0);

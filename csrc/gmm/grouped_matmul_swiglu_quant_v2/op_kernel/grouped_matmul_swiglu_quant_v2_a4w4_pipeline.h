@@ -32,8 +32,8 @@ class GMMSwigluQuantPipelineSchedule {
 private:
     typename mmType::MT &mm;
     TPipe *pipe;
-    const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParams;
-    const GMMSwigluQuantV2 *__restrict gmmSwigluQuantV2;
+    const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParams;
+    const GMMSwigluQuantV2Vllm *__restrict gmmSwigluQuantV2;
     // WorkSpaceSplitConfig控制Workspace切割方式的结构体;
     WorkSpaceSplitConfig workspaceSplitConfig;
     WorkSpaceSplitConfig tempWorkspaceSplitConfig;
@@ -51,8 +51,8 @@ private:
 
 public:
     __aicore__ inline GMMSwigluQuantPipelineSchedule(
-        typename mmType::MT &mm_, const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN,
-        const GMMSwigluQuantV2 *__restrict gmmSwigluIN, TPipe *tPipeIN)
+        typename mmType::MT &mm_, const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParamsIN,
+        const GMMSwigluQuantV2Vllm *__restrict gmmSwigluIN, TPipe *tPipeIN)
         : mm(mm_), midProcess(mm), gmmSwigluQuantV2BaseParams(gmmSwigluQuantV2BaseParamsIN),
           gmmSwigluQuantV2(gmmSwigluIN), pipe(tPipeIN)
     {
