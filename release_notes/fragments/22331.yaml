@@ -1,0 +1,8 @@
+pr: 22331
+entries:
+  - category: performance
+    text: >-
+      Improved DeepSeek V4.1 W4A8 PCP prefill packing performance on Ascend 910B
+      (TP2/PCP4). Local per-call packing microbenchmarks across six observed
+      serving shapes showed 20.88–24.10% lower synchronized wall-clock latency,
+      excluding collective communication.

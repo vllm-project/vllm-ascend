@@ -138,10 +138,22 @@ validation and graph replay with changed projections and controls.
 python -m pytest -q tests/ut/model_executor/warmup/test_jit_warmup_pack_pcp_c2_rows.py
 python -m pytest -q tests/ut/attention/test_dsa_v41_cp.py
 python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k pack_pcp_c2_rows
-VLLM_PCP_C2_CASES_JSON=/path/to/observed_cases.json python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k observed_model_cases
+env -u VLLM_PCP_C2_CASES_JSON python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k observed_model_cases
 ```
 
-The observed-model-case test skips unless a nonempty case file is supplied.
+The observed-model-case test loads the checked-in `pcp_c2_observed_cases.json`
+beside the test module by default, so the normal nightly job exercises all six
+recorded serving cases without external files or environment configuration.
+Each case is reported separately with its token count, send-row count and width.
+The fixture records metadata from DeepSeek V4.1 W4A8 on Ascend 910B with TP2/PCP4;
+the test generates tensor contents and compares against the independent CPU
+reference. It does not replay captured model tensor contents or measure model
+accuracy.
+
+`VLLM_PCP_C2_CASES_JSON` remains an optional override for additional local cases.
+Both a nonempty case list and an object containing a nonempty `cases` list
+(with optional provenance metadata) are accepted. Missing files, malformed JSON
+and empty case lists fail rather than silently skipping the regression test.
 
 ## PCP ring writes
 

@@ -1,0 +1,238 @@
+{
+  "cases": [
+    {
+      "alignment_mod16": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "device": "npu:0",
+      "id": "observed-0-t21-s13-d512",
+      "kv_stride": [
+        512,
+        1
+      ],
+      "score_stride": [
+        512,
+        1
+      ],
+      "send_rows": 13,
+      "source": {
+        "phase": "serving",
+        "pid": 248858,
+        "rank": 0,
+        "trace_file": "events-248858.jsonl"
+      },
+      "storage_offsets": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "tokens": 21,
+      "width": 512
+    },
+    {
+      "alignment_mod16": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "device": "npu:6",
+      "id": "observed-1-t36-s24-d512",
+      "kv_stride": [
+        512,
+        1
+      ],
+      "score_stride": [
+        512,
+        1
+      ],
+      "send_rows": 24,
+      "source": {
+        "phase": "serving",
+        "pid": 248860,
+        "rank": 6,
+        "trace_file": "events-248860.jsonl"
+      },
+      "storage_offsets": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "tokens": 36,
+      "width": 512
+    },
+    {
+      "alignment_mod16": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "device": "npu:0",
+      "id": "observed-2-t1024-s33-d512",
+      "kv_stride": [
+        512,
+        1
+      ],
+      "score_stride": [
+        512,
+        1
+      ],
+      "send_rows": 33,
+      "source": {
+        "phase": "serving",
+        "pid": 248858,
+        "rank": 0,
+        "trace_file": "events-248858.jsonl"
+      },
+      "storage_offsets": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "tokens": 1024,
+      "width": 512
+    },
+    {
+      "alignment_mod16": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "device": "npu:2",
+      "id": "observed-3-t270-s39-d512",
+      "kv_stride": [
+        512,
+        1
+      ],
+      "score_stride": [
+        512,
+        1
+      ],
+      "send_rows": 39,
+      "source": {
+        "phase": "serving",
+        "pid": 248864,
+        "rank": 2,
+        "trace_file": "events-248864.jsonl"
+      },
+      "storage_offsets": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "tokens": 270,
+      "width": 512
+    },
+    {
+      "alignment_mod16": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "device": "npu:2",
+      "id": "observed-4-t1028-s39-d512",
+      "kv_stride": [
+        512,
+        1
+      ],
+      "score_stride": [
+        512,
+        1
+      ],
+      "send_rows": 39,
+      "source": {
+        "phase": "serving",
+        "pid": 248864,
+        "rank": 2,
+        "trace_file": "events-248864.jsonl"
+      },
+      "storage_offsets": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "tokens": 1028,
+      "width": 512
+    },
+    {
+      "alignment_mod16": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "device": "npu:6",
+      "id": "observed-5-t918-s81-d512",
+      "kv_stride": [
+        512,
+        1
+      ],
+      "score_stride": [
+        512,
+        1
+      ],
+      "send_rows": 81,
+      "source": {
+        "phase": "serving",
+        "pid": 248860,
+        "rank": 6,
+        "trace_file": "events-248860.jsonl"
+      },
+      "storage_offsets": {
+        "kv": 0,
+        "packed_output": 0,
+        "scores": 0,
+        "send_indices": 0,
+        "valid_mask": 0
+      },
+      "tokens": 918,
+      "width": 512
+    }
+  ],
+  "provenance": {
+    "command_sha256": "9e75ee1595837beb46bfa0860ea9afb4f0f1fa7e395b071709a35e1b6dfc38ce",
+    "hardware": "Ascend 910B×8",
+    "model": "DeepSeek-V4.1-Flash-1017-w4a8",
+    "packages": {
+      "lm-eval": "not installed as this distribution name",
+      "torch": "2.10.0+cpu",
+      "torch-npu": "2.10.0.post7",
+      "triton": "3.6.0",
+      "triton-ascend": "3.6.0.post2",
+      "vllm": "0.34.0+empty",
+      "vllm-ascend": "0.19.1rc2.dev4268+g6432389a6"
+    },
+    "revision": "6432389a67705e42d0d71f4018240719f1547383",
+    "runtime_note": "",
+    "scenario": "DeepSeek V4.1 W4A8/Ascend; TP2 PCP4 DP1 EP; FULL_DECODE_ONLY; DSpark 5, synthetic acceptance length 4; max_batched_tokens=4096; max_seqs=16; max_model_len=262144; block_size=128; memory_utilization=0.92; Engram CPU offload; indexer KV int8; async scheduling",
+    "source_diff_sha256": "5ef59220d592df67da665dbed8a2013e070f0c21bf2cbfdbdf2c3f5af71c1dbd",
+    "notes": [
+      "Metadata-only regression fixture derived from six observed PCP C2 serving cases collected for PR #22331.",
+      "Tensor contents and controls are generated by the test; this fixture is not a capture of model tensor contents.",
+      "send_rows records the send-buffer row count, not a measured valid-mask population count."
+    ]
+  },
+  "schema_version": 1
+}

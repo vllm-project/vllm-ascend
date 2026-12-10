@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+import os
+from pathlib import Path
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -468,30 +472,45 @@ def test_pack_pcp_c2_rows_rejects_invalid_interface(invalid):
         pack_pcp_c2_rows(kv, scores, indices, valid, output)
 
 
-@torch.inference_mode()
-def test_pack_pcp_c2_rows_observed_model_cases():
-    """Supply real production metadata; synthetic boundaries are tested above."""
-    import json
-    import os
+def _load_observed_pcp_c2_cases():
+    # Resolve the checked-in fixture beside this module, independently of cwd.
+    override = os.environ.get("VLLM_PCP_C2_CASES_JSON")
+    path = Path(override) if override is not None else Path(__file__).with_name("pcp_c2_observed_cases.json")
+    with path.open(encoding="utf-8") as handle:
+        payload = json.load(handle)
+    # Accept both legacy lists and the metadata collector's provenance envelope.
+    cases = payload.get("cases") if isinstance(payload, dict) else payload
+    if not isinstance(cases, list) or not cases:
+        raise ValueError(f"{path}: expected a nonempty observed case list")
+    required = ("tokens", "send_rows", "width", "kv_stride", "score_stride")
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict) or any(key not in case for key in required):
+            raise ValueError(f"{path}: case {index} must provide {required}")
+        if any(type(case[key]) is not int for key in ("tokens", "send_rows", "width")):
+            raise ValueError(f"{path}: case {index} requires integer tokens, send_rows and width")
+        if case["tokens"] < 0 or case["send_rows"] < 0 or case["width"] < 1:
+            raise ValueError(f"{path}: case {index} requires tokens/send_rows >= 0 and width > 0")
+    return cases
 
-    path = os.environ.get("VLLM_PCP_C2_CASES_JSON")
-    if path is None:
-        pytest.skip("Set VLLM_PCP_C2_CASES_JSON to observed model cases before merge")
-        return
-    with open(path) as handle:
-        cases = json.load(handle)
-    assert cases, "Observed model case list must not be empty"
-    for case in cases:
-        tokens, send_rows, width = (int(case[key]) for key in ("tokens", "send_rows", "width"))
-        # Production nn.Linear projections are contiguous. Boundary tests cover
-        # arbitrary positive strides separately.
-        assert case["kv_stride"] == [width, 1]
-        assert case["score_stride"] == [width, 1]
-        kv = torch.randn(tokens, width, dtype=torch.float32)
-        scores = torch.randn_like(kv)
-        indices = torch.arange(send_rows, dtype=torch.int64) % max(tokens, 1)
-        valid = torch.ones(send_rows, dtype=torch.bool)
-        expected = _pack_reference_cpu(kv, scores, indices, valid)
-        output = torch.empty(send_rows, 2 * width, device="npu")
-        pack_pcp_c2_rows(kv.npu(), scores.npu(), indices.npu(), valid.npu(), output)
-        torch.testing.assert_close(output.cpu().view(torch.int32), expected.view(torch.int32), rtol=0, atol=0)
+
+@pytest.mark.parametrize(
+    "case",
+    _load_observed_pcp_c2_cases(),
+    ids=lambda case: f"t{case['tokens']}-s{case['send_rows']}-d{case['width']}",
+)
+@torch.inference_mode()
+def test_pack_pcp_c2_rows_observed_model_cases(case):
+    """Exercise observed shapes by default, using generated tensor contents."""
+    tokens, send_rows, width = (case[key] for key in ("tokens", "send_rows", "width"))
+    # Production nn.Linear projections are contiguous. Boundary tests cover
+    # arbitrary positive strides separately.
+    assert case["kv_stride"] == [width, 1]
+    assert case["score_stride"] == [width, 1]
+    kv = torch.randn(tokens, width, dtype=torch.float32)
+    scores = torch.randn_like(kv)
+    indices = torch.arange(send_rows, dtype=torch.int64) % max(tokens, 1)
+    valid = torch.ones(send_rows, dtype=torch.bool)
+    expected = _pack_reference_cpu(kv, scores, indices, valid)
+    output = torch.empty(send_rows, 2 * width, device="npu")
+    pack_pcp_c2_rows(kv.npu(), scores.npu(), indices.npu(), valid.npu(), output)
+    torch.testing.assert_close(output.cpu().view(torch.int32), expected.view(torch.int32), rtol=0, atol=0)
