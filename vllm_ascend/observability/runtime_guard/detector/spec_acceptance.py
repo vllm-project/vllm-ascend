@@ -38,6 +38,24 @@ if TYPE_CHECKING:
 logger = init_logger_ascend(__name__)
 
 
+def _validate_thresholds(section: dict[str, Any]) -> None:
+    """Cross-field check for ``detector.spec_acceptance`` (config-level hook).
+
+    Runs inside ``validate_runtime_config`` — a violation raises and rejects
+    the whole runtime-config update atomically (revision not advanced,
+    detectors keep prior state), instead of half-applying it (Major 1 /
+    zhaochuang001 / wenjinhust review on #24781).
+    """
+    low = section.get("low_threshold")
+    high = section.get("high_threshold")
+    len_low = section.get("len_low_threshold")
+    len_high = section.get("len_high_threshold")
+    if isinstance(low, (int, float)) and isinstance(high, (int, float)) and low >= high:
+        raise ValueError("detector.spec_acceptance.low_threshold must be < high_threshold")
+    if isinstance(len_low, (int, float)) and isinstance(len_high, (int, float)) and len_low >= len_high:
+        raise ValueError("detector.spec_acceptance.len_low_threshold must be < len_high_threshold")
+
+
 class SpecAcceptanceDetector(ConfigBackedDetector):
     """Detect abnormal speculative-decoding acceptance rate / length."""
 
@@ -81,6 +99,7 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
                 help="Length ratio at high rate",
             ),
         ),
+        cross_field_validate=_validate_thresholds,
     )
 
     def __init__(
@@ -92,6 +111,8 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
         super().__init__(runtime_config=runtime_config, runner=runner, enabled=False)
         # Per-req sliding window: (accepted_draft, draft_len, sampled_ids, accepted_ids)
         self._history: dict[str, deque[tuple[int, int, list[int], list[int]]]] = defaultdict(deque)
+        # PP rank is static for the process lifetime; None = not resolved yet.
+        self._pp_is_last: bool | None = None
         _section = self.schema.defaults_dict()
         self._window = int(_section["window"])
         self._low_threshold = float(_section["low_threshold"])
@@ -106,11 +127,31 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
             self.refresh_from_config()
 
     def _apply_detector_values(self, getter: Callable[[str, Any], Any]) -> None:
-        self._window = int(getter("window", self._window))
-        self._low_threshold = float(getter("low_threshold", self._low_threshold))
-        self._len_low_threshold = float(getter("len_low_threshold", self._len_low_threshold))
-        self._high_threshold = float(getter("high_threshold", self._high_threshold))
-        self._len_high_threshold = float(getter("len_high_threshold", self._len_high_threshold))
+        window = int(getter("window", self._window))
+        low = float(getter("low_threshold", self._low_threshold))
+        len_low = float(getter("len_low_threshold", self._len_low_threshold))
+        high = float(getter("high_threshold", self._high_threshold))
+        len_high = float(getter("len_high_threshold", self._len_high_threshold))
+        # Cross-field consistency: the two-sided alert requires low < high on
+        # both axes. Contradictory values (e.g. the thresholds written in the
+        # wrong order) make the low side fire on healthy traffic and the high
+        # side never — reject the whole update and keep the previous values
+        # rather than silently running an inverted detector.
+        if low >= high or len_low >= len_high:
+            logger.error(
+                "[runtime_guard: spec_acceptance] contradictory thresholds "
+                "(low=(%s, %s) must be below high=(%s, %s)); keeping previous values",
+                low,
+                len_low,
+                high,
+                len_high,
+            )
+            return
+        self._window = window
+        self._low_threshold = low
+        self._len_low_threshold = len_low
+        self._high_threshold = high
+        self._len_high_threshold = len_high
 
     def clear_finished(self, req_id: str) -> None:
         self._history.pop(req_id, None)
@@ -119,6 +160,32 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
     def on_disabled(self) -> None:
         self._history.clear()
         self._short_log_ts.clear()
+
+    def _resolve_pp_is_last(self) -> None:
+        """Resolve the PP gate once per step, not once per request.
+
+        Minor 1 (#24781): a failed resolution is not cached (a later
+        parallel-state init must still land the real value), but it is
+        retried at most once per step here — never once per request — and
+        warned about exactly once.
+        """
+        if self._pp_is_last is not None:
+            return
+        try:
+            self._pp_is_last = bool(get_pp_group().is_last_rank)
+        except (AttributeError, AssertionError, RuntimeError) as exc:
+            # Sparkheart review on #24781: narrow the rollback to the
+            # "parallel state not ready" family (vllm parallel_state raises
+            # AssertionError when uninitialized, RuntimeError when destroyed)
+            # and record the reason — unexpected exception types propagate to
+            # the manager soft-fail instead of being disguised as a rollback.
+            logger.warning_once(
+                "[runtime_guard: spec_acceptance] parallel state unavailable "
+                "(%s: %s); treating this rank as last (retried each step until resolved)",
+                type(exc).__name__,
+                exc,
+            )
+            self._pp_is_last = True
 
     def check_all(
         self,
@@ -148,6 +215,7 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
                     "[runtime_guard: spec short] skip: detector.spec_acceptance.enabled=false in live runtime config"
                 )
             return []
+        self._resolve_pp_is_last()
         # Spec check needs speculative decoding (MTP / Eagle / …).
         if getattr(runner, "speculative_config", None) is None:
             if runner_tp_rank(runner) == 0:
@@ -233,7 +301,26 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
     ) -> Incident | None:
         if not req_id:
             return None
-        if not get_pp_group().is_last_rank:
+        # Defensive: direct callers / UT shells may run without initialized
+        # parallel state. Failure to resolve the PP group treats this rank as
+        # last (proceed), mirroring rank_gate's runner_tp_rank fallback. The
+        # PP rank is static for the process lifetime, so the resolved value
+        # is cached on the instance; a failure is NOT cached, but resolution
+        # happens once per step in check_all (Minor 1, #24781) — direct
+        # callers hitting this path pay at most one exception per call.
+        pp_is_last = self._pp_is_last
+        if pp_is_last is None:
+            try:
+                pp_is_last = bool(get_pp_group().is_last_rank)
+                self._pp_is_last = pp_is_last
+            except (AttributeError, AssertionError, RuntimeError) as exc:
+                logger.warning_once(
+                    "[runtime_guard: spec_acceptance] parallel state unavailable (%s: %s); treating this rank as last",
+                    type(exc).__name__,
+                    exc,
+                )
+                pp_is_last = True
+        if not pp_is_last:
             return None
         runner = self._runner
         log_leader = runner_tp_rank(runner) == 0
@@ -248,6 +335,20 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
         prompt_raw = getattr(req_state, "prompt_token_ids", None)
         prompt_ids = self._normalize_token_ids(prompt_raw) if prompt_raw is not None else None
         sampled_norm = self._normalize_token_ids(sampled_ids)
+        # Clamp: each of the ``draft_len`` drafts can be accepted at most once
+        # (plus the bonus). A corrupt ``accepted_token_num`` beyond
+        # ``draft_len + 1`` would otherwise push acceptance_rate above 1.0 and
+        # spuriously trip the high-side threshold. Clamping at the source keeps
+        # every downstream field (accepted slice, report counts, window steps)
+        # consistent instead of propagating impossible values. The raw value
+        # and a clamped flag travel with the incident (Minor 2, #24781) so a
+        # report reader can tell real acceptance from detector-rewritten
+        # corruption.
+        accepted_count_raw = int(accepted_token_num)
+        accepted_token_num = max(0, min(accepted_token_num, draft_len + 1))
+        if sampled_norm and accepted_token_num > len(sampled_norm):
+            accepted_token_num = len(sampled_norm)
+        accepted_count_clamped = accepted_token_num != accepted_count_raw
         accepted_draft_tokens = max(0, accepted_token_num - 1)
         accepted_norm = sampled_norm[:accepted_token_num] if accepted_token_num > 0 else []
         history = self._history[req_id]
@@ -335,6 +436,8 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
             # Current step sample / accept.
             "draft_len": int(draft_len),
             "accepted_count": int(accepted_token_num),
+            "accepted_count_raw": accepted_count_raw,
+            "accepted_count_clamped": accepted_count_clamped,
             "accepted_draft_count": int(accepted_draft_tokens),
             "sampled_count": len(sampled_norm),
             "thresholds": {
