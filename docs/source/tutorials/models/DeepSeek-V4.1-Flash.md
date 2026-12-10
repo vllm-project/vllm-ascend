@@ -78,7 +78,7 @@ W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
 | `DeepSeek-V4.1-Flash-1017` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
-For A2/A3, you can also use [ModelSlim](https://github.com/Ascend/msmodelslim)
+For A2/A3, you can also use [msModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
 
 Download the selected checkpoint to the same absolute path on every server
@@ -262,7 +262,7 @@ vLLM Ascend revision.
 
 === "A3 series"
 
-    This configuration runs Prefill and Decode on one Atlas 800 A3 server. It
+    This configuration runs Prefill and Decode on one Atlas 800I A3 server. It
     uses DP4/TP4 across all 16 logical devices, expert parallelism, Engram host
     offload, asynchronous scheduling, and `FULL_DECODE_ONLY` ACL Graph.
 
@@ -935,7 +935,7 @@ that includes that change to get the optimization with the same serving flags.
     `--max-num-batched-tokens`, `--max-num-seqs`, graph mode, DSpark, and other
     model settings as a starting point.
 
-    Verify [Verify Multi-node Communication](../../getting_started/installation.md#installation-multi-node-interconnect)
+    [Verify Multi-node Communication](../../getting_started/installation.md#installation-multi-node-interconnect)
     first. Set the Decode template's local IP and network interface separately
     on each Decode server. Both servers use the first Decode server's IP as
     the DP master:
@@ -1444,7 +1444,7 @@ that includes that change to get the optimization with the same serving flags.
 
 === "A2 series"
 
-    This example uses two Atlas 800 A2 servers: one Prefill server and one
+    This example uses two Atlas 800I A2 servers: one Prefill server and one
     Decode server. The Prefill role runs two DP ranks with TP1 and PCP4
     (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode
     role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one
@@ -2252,8 +2252,8 @@ Select the tab for the target hardware.
     `world_size` is the maximum number of LocalServices that can join the pool, not
     the DP size. Changing it after LocalServices connect requires restarting
     MetaService. `device_sdma` is recommended for A3 HCCS and requires LingQu
-    Computing Network 1.5 or later. The `200GB` standalone DRAM value is an example;
-    set it according to the host memory available after reserving capacity for the
+    Computing Network 1.5 or later. The `200GB` standalone DRAM value is an example.
+    Set it according to the host memory available after reserving capacity for the
     operating system and vLLM. `max.dram.size` must be at least the largest
     `dram.size` contributed by any LocalService.
 
@@ -3329,9 +3329,9 @@ keep `--gpu-memory-utilization` at `0.9`: each 64GB device already reports
 about 61.4 GiB of HBM in use at that setting, so higher values leave no
 headroom for the KV cache.
 
-### 9.1 Tool-Assisted Tuning with msmodeling
+### 9.1 Tool-Assisted Tuning with msModeling
 
-The msmodeling tool (MindStudio-Modeling) optimizes serving and benchmark
+The msModeling tool (MindStudio-Modeling) optimizes serving and benchmark
 parameters together, combining measured results with knowledge-base experience
 to determine a better parameter set in one run and push performance toward the
 hardware limit.

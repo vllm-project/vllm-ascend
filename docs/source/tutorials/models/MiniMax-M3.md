@@ -27,7 +27,7 @@ Refer to the [Feature Guide](../../user_guide/feature_guide/index.md) for featur
 | Weight Version | Hardware Requirements | Download Links | Notes |
 | --- | --- | --- | --- |
 | `MiniMax-M3` (BF16) | 2 Atlas 800I A3 nodes (64GB × 16 per node) | [Hugging Face](https://huggingface.co/MiniMaxAI/MiniMax-M3) \| [ModelScope](https://www.modelscope.cn/collections/MiniMax/MiniMax-M3) | / |
-| `MiniMax-M3-w8a8` (W8A8) | 1 Atlas 800I A3 node (64GB × 16) or 1 Atlas 800 A2 node (64GB × 8) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3-w8a8-0626) | / |
+| `MiniMax-M3-w8a8` (W8A8) | 1 Atlas 800I A3 node (64GB × 16) or 1 Atlas 800I A2 node (64GB × 8) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3-w8a8-0626) | / |
 | `MiniMax-M3-MXFP8` (MXFP8) | 1 950DT node (96GB × 8) | [ModelScope](https://www.modelscope.cn/models/MiniMax/MiniMax-M3-MXFP8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype fp8` in the serving command to enable FP8 KV cache. |
 | `MiniMax-M3-DSpark` | / | [Hugging Face](https://huggingface.co/nvidia/MiniMax-M3-DSpark) | Standalone DSpark draft model for MiniMax-M3 (`Qwen3DSparkModel`). |
 
@@ -160,7 +160,7 @@ The `--speculative-config` examples use single-quoted JSON. The `'"${DSPARK_WEIG
 
 ### 5.1 Single-Node Online Deployment
 
-Single-node deployment completes both Prefill and Decode within the same node. The MiniMax-M3 (BF16) model can be deployed on 1 Atlas 800I A3 (64GB × 16), but dual-node deployment is recommended for BF16 on A3 series; single-node is not recommended. The MiniMax-M3-w8a8 (W8A8) quantized model is recommended for single-node deployment on 1 Atlas 800I A3 (64GB × 16) or 1 Atlas 800 A2 (64GB × 8). The MiniMax-M3-MXFP8 (MXFP8) quantized model can be deployed on 1 950DT products (96GB × 8).
+Single-node deployment completes both Prefill and Decode within the same node. The MiniMax-M3 (BF16) model can be deployed on 1 Atlas 800I A3 (64GB × 16), but dual-node deployment is recommended for BF16 on A3 series; single-node is not recommended. The MiniMax-M3-w8a8 (W8A8) quantized model is recommended for single-node deployment on 1 Atlas 800I A3 (64GB × 16) or 1 Atlas 800I A2 (64GB × 8). The MiniMax-M3-MXFP8 (MXFP8) quantized model can be deployed on 1 950DT products (96GB × 8).
 
 !!! note
 
@@ -910,7 +910,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
 
     The service is then accessible at `<proxy_ip>:8009`. For PD disaggregation, use this proxy endpoint in [Section 6](#6-functional-verification).
 
-    To use MindIE Motor instead of the example proxy, follow [Deploy vLLM Ascend with MindIE-Motor](../../user_guide/deployment_guide/using_mindie_motor.md) and register the same one Prefill and eight Decode endpoints. Send benchmark requests to the Motor inference endpoint. Changing the request router does not require changing the P/D parallel sizes or scheduler limits above.
+    To use MindIE Motor instead of the example proxy, follow [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md) and register the same one Prefill and eight Decode endpoints. Send benchmark requests to the Motor inference endpoint. Changing the request router does not require changing the P/D parallel sizes or scheduler limits above.
 
 === "950DT products"
 
@@ -2891,9 +2891,9 @@ Obtain the video files and question/answer annotations from the [Video-MME datas
 
 For Video-MME evaluation, run the vLLM OpenAI-compatible service with video input enabled and use AISBench to send the Video-MME requests. The official AISBench guide may not list Video-MME as a built-in example, so the recommended MiniMax-M3 settings are:
 
-- serve with `--limit-mm-per-prompt '{"image":0,"video":1}'`;
-- do not set `media_io_kwargs.video.num_frames`, so vLLM uses the default 32 sampled frames;
-- use `max-model-len=133000` and `max_out_len=8192`;
+- serve with `--limit-mm-per-prompt '{"image":0,"video":1}'`.
+- do not set `media_io_kwargs.video.num_frames`, so vLLM uses the default 32 sampled frames.
+- use `max-model-len=133000` and `max_out_len=8192`.
 - evaluate Video-MME chunk1 and chunk2, not the full dataset.
 
 The AISBench command used for the Video-MME chunk1+chunk2 evaluation is:

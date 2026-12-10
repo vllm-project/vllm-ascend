@@ -368,8 +368,8 @@ Select the tab for the role:
     pipeline master and exposes the HTTP API; P1 joins as a headless worker.
     `kv_port` is a base address: each engine rank listens on `kv_port + rank`, so
     the 16 Prefill ranks need 16 consecutive ports and the 32 Decode ranks need
-    32. Keep both base ports outside the Mooncake-reserved `20000–27999` range;
-    the examples use `48100` and `48200`, which keeps the two ranges disjoint.
+    32. Keep both base ports outside the Mooncake-reserved `20000–27999` range.
+    The examples use `48100` and `48200`, which keeps the two ranges disjoint.
 
     ```bash
     export MODEL_PATH=<MODEL_PATH>
@@ -645,7 +645,7 @@ ock.mmc.log_level = info
 
 #### 5.3.3 Configure the Pool Client on Every Engine Host {: #533-configure-the-pool-client-on-every-engine-host }
 
-Create one `mmc-local-<node>.conf` per engine node — six files for this topology: `mmc-local-p0.conf`, `mmc-local-p1.conf`, `mmc-local-d0.conf`, `mmc-local-d1.conf`, `mmc-local-d2.conf`, `mmc-local-d3.conf`. Keep them next to `mmc-meta.conf` in the same `MEMCACHE_CONFIG_DIR` directory. The meta-service and config-store endpoints are the same as in `mmc-meta.conf` (the client does not set `metrics_url`), and the extra lines make the node a pool client; only `<HCCL_IF_IP>` differs between nodes:
+Create one `mmc-local-<node>.conf` per engine node — six files for this topology: `mmc-local-p0.conf`, `mmc-local-p1.conf`, `mmc-local-d0.conf`, `mmc-local-d1.conf`, `mmc-local-d2.conf`, `mmc-local-d3.conf`. Keep them next to `mmc-meta.conf` in the same `MEMCACHE_CONFIG_DIR` directory. The MetaService and config-store endpoints are the same as in `mmc-meta.conf` (the client does not set `metrics_url`), and the extra lines make the node a pool client; only `<HCCL_IF_IP>` differs between nodes:
 
 ```bash
 ock.mmc.meta_service_url = tcp://<POOL_META_HOST>:5000
@@ -1070,6 +1070,6 @@ A: Shared prefixes must be block-aligned (the reference runs use multiples of 40
 - **Q: The Proxy hangs or stops forwarding.**
 A: A single-worker Proxy is blocked by one unfinished streaming handler. Restart the Proxy after any engine restart, and use non-streaming requests for load tests. A `JSONDecodeError` in the Proxy log means a backend returned an empty body or an HTML error page.
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
