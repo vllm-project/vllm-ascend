@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Eager Ascend operations for the upstream looped decoder."""
-from types import SimpleNamespace
+
 from collections import defaultdict
 from contextvars import ContextVar
 from functools import cached_property, wraps
+from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.v1.attention.backend import AttentionMetadataBuilder
 
-from .paged import decode as paged_decode, write_kv
-
+from .paged import decode as paged_decode
+from .paged import write_kv
 
 _host_metadata = ContextVar("mistral_host_metadata", default=None)
 
@@ -38,6 +38,7 @@ def reuse_host_metadata(forward):
             return forward(*args, **kwargs)
         finally:
             _host_metadata.reset(prior)
+
     return run
 
 
@@ -110,8 +111,9 @@ def write_cache(cache, slots, values):
         begin = end
 
 
-def short_conv(x, weight, cache, pos, blocks, seq, slots, starts, offset, width,
-               addend=None, residual=None, out=None, dynamic=None):
+def short_conv(
+    x, weight, cache, pos, blocks, seq, slots, starts, offset, width, addend=None, residual=None, out=None, dynamic=None
+):
     heads, block_size = cache.shape[1:3]
     kernel = weight.shape[1] if dynamic is None else weight.shape[0]
     stream = cache[..., offset : offset + width]
@@ -134,7 +136,9 @@ def short_conv(x, weight, cache, pos, blocks, seq, slots, starts, offset, width,
         if dynamic is None:
             tap = weight[:, kernel - 1 - lag].reshape(heads, width).float()
         else:
-            tap = weight[lag].reshape(heads, width).float() + dynamic.reshape(-1, heads, kernel)[:, :, lag, None].float()
+            tap = (
+                weight[lag].reshape(heads, width).float() + dynamic.reshape(-1, heads, kernel)[:, :, lag, None].float()
+            )
         result = result + previous.float() * tap
     write_cache(stream.transpose(1, 2), slot_ids, values)
     result = (result.reshape_as(x) * (kernel * (2 if dynamic is not None else 1) + 1) ** -0.5).to(x.dtype)
@@ -187,12 +191,10 @@ def conv_metadata_build(self, common_prefix_len, common_attn_metadata, fast_buil
     starts = common.query_start_loc.to(torch.int32)
     rows = torch.arange(common.slot_mapping.numel(), device=starts.device)
     request = torch.searchsorted(starts[1:], rows, right=True).clamp_max(common.num_reqs - 1)
-    return InklingSconvMetadata(common.block_table_tensor, common.slot_mapping,
-                               request.int(), starts[request].int())
+    return InklingSconvMetadata(common.block_table_tensor, common.slot_mapping, request.int(), starts[request].int())
 
 
-def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic,
-              tau, output, pass_idx=0):
+def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output, pass_idx=0):
     from vllm.forward_context import get_forward_context
     from vllm.models.inkling2.nvidia.sconv import conv_metadata
 
@@ -207,9 +209,19 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic,
     result = []
     for i, (x, layer, dynamic) in enumerate(((k, self.k_sconv, k_dynamic), (v, self.v_sconv, v_dynamic))):
         offset, width = owner.stream_ranges[i]
-        x = short_conv(x, layer.conv_weight, owner.kv_cache, positions,
-                       conv.block_table, conv.seq_idx, conv.slot_mapping, conv.query_start,
-                       offset, width, dynamic=dynamic)
+        x = short_conv(
+            x,
+            layer.conv_weight,
+            owner.kv_cache,
+            positions,
+            conv.block_table,
+            conv.seq_idx,
+            conv.slot_mapping,
+            conv.query_start,
+            offset,
+            width,
+            dynamic=dynamic,
+        )
         result.append(x.view(-1, self.num_kv_heads, self.head_dim))
     k, v = result
     k = clipped(k, None, self.qk_clip, self.eps)
@@ -220,16 +232,33 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic,
     r = clipped(r.reshape(-1, self.num_heads, self.d_rel), self.r_scale, self.rel_clip, self.eps, tau)
     rel = r @ self.rel_logits_proj
     kc, vc = self._split_kv_cache(cache)
-    slots = md.slots[:q.shape[0]]
+    slots = md.slots[: q.shape[0]]
     block_size = kc.shape[1]
     write_kv(k, v, kc, vc, slots)
     window = self.sliding_window if self.is_local else 0
     context = max(md.upper_bound, default=0)
-    if (q.shape[0] <= 16 and self.head_dim == 128
-            and 0 < (min(context, window) if window else context) <= 8192
-            and all(end - start <= 8 for start, end in zip(md.starts, md.starts[1:]))):
-        paged_decode(q, rel, gate, sinks, kc, vc, positions, slots, conv.seq_idx,
-                     md.blocks, context, window, self.scaling, output)
+    if (
+        q.shape[0] <= 16
+        and self.head_dim == 128
+        and 0 < (min(context, window) if window else context) <= 8192
+        and all(end - start <= 8 for start, end in zip(md.starts, md.starts[1:]))
+    ):
+        paged_decode(
+            q,
+            rel,
+            gate,
+            sinks,
+            kc,
+            vc,
+            positions,
+            slots,
+            conv.seq_idx,
+            md.blocks,
+            context,
+            window,
+            self.scaling,
+            output,
+        )
         return
     repeats = self.num_heads // self.num_kv_heads
     for req, (start, end) in enumerate(zip(md.starts, md.starts[1:])):
@@ -242,8 +271,9 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic,
         page_start = first_page * block_size
         key_positions = torch.arange(page_start, length, device=q.device)
         pages = md.blocks[req, first_page:last_page].long()
-        keys, values = (tensor.index_select(0, pages).flatten(0, 1)[:length - page_start].float()
-                        for tensor in (kc, vc))
+        keys, values = (
+            tensor.index_select(0, pages).flatten(0, 1)[: length - page_start].float() for tensor in (kc, vc)
+        )
         # Limit each FP32 score tensor to 256 MiB even for a long prefill.
         query_tile = max(1, (64 * 1024**2) // (self.num_heads * (length - page_start)))
         for begin in range(start, end, query_tile):
@@ -262,12 +292,13 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic,
             probs = scores.softmax(-1).unflatten(0, (self.num_kv_heads, repeats))
             mixed = torch.einsum("grqk,kgd->qgrd", probs, values).flatten(1)
             multiplier = (scores.logsumexp(-1).T - sinks[begin:finish].float()).sigmoid()
-            output[begin:finish].copy_(mixed * multiplier.repeat_interleave(self.head_dim, -1)
-                                       * gate[begin:finish].float().sigmoid())
+            output[begin:finish].copy_(
+                mixed * multiplier.repeat_interleave(self.head_dim, -1) * gate[begin:finish].float().sigmoid()
+            )
 
 
 def experts_after_load(self):
-    lookup = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
+    lookup = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
     for name, (rows, cols) in zip(("w13", "w2"), self.shapes):
         packed = getattr(self, f"{name}_weight")
         scales = getattr(self, f"{name}_weight_scale")
@@ -329,7 +360,8 @@ def install(loop):
     from functools import partial
 
     from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadataBuilder
-    from vllm.models.inkling2.nvidia import attention as attn, model, moe, sconv
+    from vllm.models.inkling2.nvidia import attention as attn
+    from vllm.models.inkling2.nvidia import model, moe, sconv
     from vllm.models.inkling2.nvidia.ops import conv_mix
 
     attn.Inkling2Attention._attention = attention

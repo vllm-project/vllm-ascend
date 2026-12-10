@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ascend eager implementations of the upstream DSpark draft operators."""
+
 import torch
 import torch.nn.functional as F
-
 from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
+
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
 from .eager import MetadataBuilder, linear, rms
@@ -43,8 +44,7 @@ def draft_norm(self, x, residual=None):
 def rope(x, positions, cache):
     cos, sin = cache.index_select(0, positions.long()).float().chunk(2, -1)
     left, right = x.float().chunk(2, -1)
-    x.copy_(torch.cat((left * cos[:, None] - right * sin[:, None],
-                       right * cos[:, None] + left * sin[:, None]), dim=-1))
+    x.copy_(torch.cat((left * cos[:, None] - right * sin[:, None], right * cos[:, None] + left * sin[:, None]), dim=-1))
 
 
 def qk_norm_rope(qkv, positions, q_weight, k_weight, cache, q_heads, k_heads, eps):
@@ -99,19 +99,26 @@ def write_draft_cache(self, key, value, slots):
 
 def draft_attention(self, positions, x, rotary_cache):
     qkv = linear(x, self.qkv_proj.weight)
-    qk_norm_rope(qkv, positions, self.q_norm.weight, self.k_norm.weight, rotary_cache,
-                 self.num_heads, self.num_kv_heads, self.eps)
+    qk_norm_rope(
+        qkv,
+        positions,
+        self.q_norm.weight,
+        self.k_norm.weight,
+        rotary_cache,
+        self.num_heads,
+        self.num_kv_heads,
+        self.eps,
+    )
     q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
     out = torch.zeros_like(q).contiguous()
     md = self._metadata()
     if md is None:
         return linear(out, self.o_proj.weight)
-    self._write_kv(k.unflatten(-1, (-1, self.head_dim)),
-                   v.unflatten(-1, (-1, self.head_dim)), md.slots[:q.shape[0]])
+    self._write_kv(k.unflatten(-1, (-1, self.head_dim)), v.unflatten(-1, (-1, self.head_dim)), md.slots[: q.shape[0]])
     kc, vc = self.attn.kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
     block = kc.shape[1]
     repeats = self.num_heads // self.num_kv_heads
-    for req, length in enumerate(md.lengths[:q.shape[0] // self.block]):
+    for req, length in enumerate(md.lengths[: q.shape[0] // self.block]):
         if length <= 0:
             continue
         start = req * self.block
@@ -122,8 +129,11 @@ def draft_attention(self, positions, x, rotary_cache):
         first_offset = first % block
         end_offset = first_offset + length - first
         keys, values = (
-            cache.index_select(0, pages).flatten(0, 1)[first_offset:end_offset]
-            .repeat_interleave(repeats, dim=1).transpose(0, 1).float()
+            cache.index_select(0, pages)
+            .flatten(0, 1)[first_offset:end_offset]
+            .repeat_interleave(repeats, dim=1)
+            .transpose(0, 1)
+            .float()
             for cache in (kc, vc)
         )
         query = q[start:end].unflatten(-1, (-1, self.head_dim)).transpose(0, 1).float()
@@ -141,11 +151,12 @@ def install():
     dspark.rope_ = rope
     dspark.qk_norm_rope_ = qk_norm_rope
     dspark.mix_rmsnorm = lambda targets, alpha, weight, eps: rms(
-        (targets.float() * alpha[None, :, None]).sum(1), weight, eps, targets.dtype)
-    dspark.silu_and_mul = lambda x: (F.silu(x.float().chunk(2, -1)[0]) *
-                                    x.float().chunk(2, -1)[1]).to(x.dtype)
-    dspark.add_softcap = lambda a, b, limit: (limit *
-        (((a.float() + b.float()).to(a.dtype).float()) / limit).tanh()).to(a.dtype)
+        (targets.float() * alpha[None, :, None]).sum(1), weight, eps, targets.dtype
+    )
+    dspark.silu_and_mul = lambda x: (F.silu(x.float().chunk(2, -1)[0]) * x.float().chunk(2, -1)[1]).to(x.dtype)
+    dspark.add_softcap = lambda a, b, limit: (
+        limit * (((a.float() + b.float()).to(a.dtype).float()) / limit).tanh()
+    ).to(a.dtype)
     dspark.greedy_argmax = lambda x: torch.nan_to_num(x, nan=-torch.inf).argmax(dim=-1)
     dspark.Inkling2DraftSelfAttention._write_kv = write_draft_cache
     dspark.Inkling2DraftSelfAttention.forward = draft_attention
