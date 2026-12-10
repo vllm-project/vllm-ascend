@@ -155,10 +155,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             and cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
             and not input_batch.is_dummy
             and not for_capture
-            and (
-                cudagraph_mode != CUDAGraphMode.FULL
-                or input_batch.num_tokens == input_batch.num_tokens_after_padding
-            )
+            and (cudagraph_mode != CUDAGraphMode.FULL or input_batch.num_tokens == input_batch.num_tokens_after_padding)
         )
         with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
             metadata = super().prepare_attn(
