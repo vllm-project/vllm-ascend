@@ -15,12 +15,13 @@
 """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
 
 from collections.abc import Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import regex as re
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.logger import logger
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
@@ -31,6 +32,10 @@ from vllm_ascend.utils import vllm_version_is
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from . import model as _model  # noqa: F401
+from .qsa import AscendQSAMetadataBuilder, AscendQSAStateMetadataBuilder
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.utils import AttentionGroup
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
@@ -262,6 +267,25 @@ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
 
 class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+
+    @staticmethod
+    def configure_draft_decode_metadata_update(attn_groups: list[list["AttentionGroup"]], *, enabled: bool) -> bool:
+        """Enable in-place updates for the single-query QSA draft layout."""
+        groups = [group for cache_groups in attn_groups for group in cache_groups]
+        builders = [group.get_metadata_builder() for group in groups if group.metadata_builders]
+        indexer_builders = [builder for builder in builders if type(builder) is AscendQSAStateMetadataBuilder]
+        use_in_place_update = (
+            enabled
+            and bool(indexer_builders)
+            and any(type(builder) is AscendQSAMetadataBuilder for builder in builders)
+            and len(builders) == len(groups)
+            and all(type(builder) in (AscendQSAMetadataBuilder, AscendQSAStateMetadataBuilder) for builder in builders)
+        )
+        for builder in indexer_builders:
+            builder.configure_draft_decode_metadata_update(use_in_place_update)
+        if use_in_place_update:
+            logger.info("Qwen4 MTP uses in-place QSA draft decode metadata updates.")
+        return use_in_place_update
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         cache_config = self.vllm_config.cache_config

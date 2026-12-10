@@ -81,7 +81,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     """
 
     model_state: "AscendModelState"
-    _use_qsa_draft_metadata_update = False
+    _use_model_draft_metadata_update = False
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
@@ -418,36 +418,24 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             raise ValueError(f"Unsupported attention backend: {self.attn_backend}")
 
     def _configure_decode_metadata_update(self) -> None:
-        from vllm_ascend.models.qwen4_exp.qsa import (
-            AscendQSAMetadataBuilder,
-            AscendQSAStateMetadataBuilder,
-        )
+        configure = getattr(self.model, "configure_draft_decode_metadata_update", None)
+        model_update_enabled = False
+        if callable(configure):
+            parallel_config = self.vllm_config.parallel_config
+            enabled = (
+                self.speculative_config.method == "mtp"
+                and self.num_speculative_steps > 1
+                and parallel_config.prefill_context_parallel_size == 1
+                and parallel_config.decode_context_parallel_size == 1
+                and not self.enable_adaptive_verification
+                and not self.speculative_config.uses_dynamic_speculative_decoding()
+                and not get_ascend_config().sparse_kv_offload_config.enabled
+            )
+            model_update_enabled = configure(self.attn_groups, enabled=enabled)
 
-        groups = [group for cache_groups in self.attn_groups for group in cache_groups]
-        builders = [group.get_metadata_builder() for group in groups if group.metadata_builders]
-        indexer_builders = [builder for builder in builders if type(builder) is AscendQSAStateMetadataBuilder]
-        parallel_config = self.vllm_config.parallel_config
-        use_qsa_update = (
-            bool(indexer_builders)
-            and any(type(builder) is AscendQSAMetadataBuilder for builder in builders)
-            and len(builders) == len(groups)
-            and all(type(builder) in (AscendQSAMetadataBuilder, AscendQSAStateMetadataBuilder) for builder in builders)
-            and self.speculative_config.method == "mtp"
-            and self.num_speculative_steps > 1
-            and parallel_config.prefill_context_parallel_size == 1
-            and parallel_config.decode_context_parallel_size == 1
-            and not self.enable_adaptive_verification
-            and not self.speculative_config.uses_dynamic_speculative_decoding()
-            and not get_ascend_config().sparse_kv_offload_config.enabled
-        )
-        # Only the selected drafter sees packed single-query decode rows.
-        for builder in indexer_builders:
-            builder.configure_draft_decode_metadata_update(use_qsa_update)
-
+        # The model configures the builders before the shared capability check.
         super()._configure_decode_metadata_update()
-        self._use_qsa_draft_metadata_update = use_qsa_update and self.supports_decode_metadata_update
-        if self._use_qsa_draft_metadata_update:
-            logger.info("Qwen4 MTP uses in-place QSA draft decode metadata updates.")
+        self._use_model_draft_metadata_update = model_update_enabled and self.supports_decode_metadata_update
 
     def capture(self) -> None:
         self._eplb_dummy_run = True
@@ -497,7 +485,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             build_attn_metadata_wrapper(),
         ):
             self.decode_cudagraph_manager.capture(
-                self._run_fused_multi_step_decode if self._use_qsa_draft_metadata_update else self._multi_step_decode,
+                self._run_fused_multi_step_decode if self._use_model_draft_metadata_update else self._multi_step_decode,
                 self.model_state,
                 self.input_buffers,
                 self.block_tables,
@@ -562,7 +550,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # The Ascend graph manager also needs the prepared draft request count.
         with (
             draft_metadata_request_count(self, num_reqs, reset_fia_lengths=False)
-            if self._use_qsa_draft_metadata_update and batch_desc.cg_mode == CUDAGraphMode.FULL
+            if self._use_model_draft_metadata_update and batch_desc.cg_mode == CUDAGraphMode.FULL
             else nullcontext()
         ):
             super()._run_fused_multi_step_decode(

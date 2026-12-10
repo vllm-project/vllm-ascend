@@ -450,7 +450,7 @@ def test_multi_step_decode_full_graph():
 
 def test_qsa_fused_full_graph_uses_prepared_draft_request_count():
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator._use_qsa_draft_metadata_update = True
+    speculator._use_model_draft_metadata_update = True
     speculator.input_batch = SimpleNamespace(num_reqs=10)
     speculator._map_kernel_block_tables = MagicMock()
     speculator.decode_cudagraph_manager = MagicMock()
@@ -933,14 +933,19 @@ def test_capture_single_step_only_captures_prefill():
     speculator.decode_cudagraph_manager.capture.assert_not_called()
 
 
-@pytest.mark.parametrize("fallback", [None, "pcp", "dcp", "adaptive", "dynamic", "offload", "other_builder"])
+@pytest.mark.parametrize(
+    "fallback",
+    [None, "single_step", "pcp", "dcp", "adaptive", "dynamic", "offload", "other_builder", "empty_group", "no_hook"],
+)
 def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
     from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_ascend.models.qwen4_exp import qsa
+    from vllm_ascend.models.qwen4_exp.mtp import AscendQwen4ExpMTP
 
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.num_speculative_steps = 3
+    speculator.model = object() if fallback == "no_hook" else object.__new__(AscendQwen4ExpMTP)
+    speculator.num_speculative_steps = 1 if fallback == "single_step" else 3
     speculator.enable_adaptive_verification = fallback == "adaptive"
     speculator.speculative_config = SimpleNamespace(
         method="mtp", uses_dynamic_speculative_decoding=lambda: fallback == "dynamic"
@@ -967,10 +972,13 @@ def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
         other_group = AttentionGroup(qsa.AscendPCPQSAIndexerBackend, ["other"], None, 2)
         other_group.metadata_builders = [object.__new__(qsa.AscendPCPQSAIndexerMetadataBuilder)]
         speculator.attn_groups.append([other_group])
+    if fallback == "empty_group":
+        speculator.attn_groups.append([AttentionGroup(qsa.AscendQSAIndexerBackend, ["empty"], None, 2)])
 
     speculator._configure_decode_metadata_update()
 
-    assert speculator._use_qsa_draft_metadata_update is (fallback is None)
+    assert speculator._use_model_draft_metadata_update is (fallback is None)
+    assert speculator.supports_decode_metadata_update is (fallback is None)
     assert builder.supports_draft_decode_metadata_update is (fallback is None)
     assert qsa.AscendQSAStateMetadataBuilder.supports_draft_decode_metadata_update is False
     if fallback is None:
@@ -979,6 +987,10 @@ def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
         torch.testing.assert_close(rows, torch.arange(4, dtype=torch.int32))
         speculator._configure_decode_metadata_update()
         assert builder._draft_row_indices is rows
+        speculator.enable_adaptive_verification = True
+        speculator._configure_decode_metadata_update()
+        assert not builder.supports_draft_decode_metadata_update
+        assert not speculator._use_model_draft_metadata_update
     else:
         assert builder._draft_row_indices is None
 
@@ -1003,7 +1015,7 @@ def test_capture_multi_step_respects_target_verification(verification_width, qsa
     speculator.kv_cache_config = object()
     speculator.pcp_manager = None
     speculator.num_speculative_steps = 3
-    speculator._use_qsa_draft_metadata_update = qsa_in_place
+    speculator._use_model_draft_metadata_update = qsa_in_place
     speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=verification_width)
     speculator._eplb_source_is_padding = torch.zeros(8, dtype=torch.bool)
     with patch(
