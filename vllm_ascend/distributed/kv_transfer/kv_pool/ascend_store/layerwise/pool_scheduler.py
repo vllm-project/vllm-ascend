@@ -234,7 +234,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _get_layerwise_hit_tokens(
         self,
-        request: Request,
+        request: "Request",
         token_len: int,
         num_computed_tokens: int,
         *,
@@ -315,7 +315,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _query_contiguous_group_hits(
         self,
-        request: Request,
+        request: "Request",
         token_len: int,
         group_block_sizes: Sequence[int],
         skip_tokens: int,
@@ -371,7 +371,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _lookup_layerwise_contiguous(
         self,
-        request: Request,
+        request: "Request",
         token_len: int,
         num_computed_tokens: int,
     ) -> int:
