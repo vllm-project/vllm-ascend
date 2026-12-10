@@ -129,6 +129,7 @@ class PoolABCase:
     # Drop the highest and lowest per-wave throughput before averaging; the
     # default keeps the aggregate of the last five waves.
     trim_perf_waves: bool = False
+    reset_pool_leg_local_cache: bool = False
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -208,7 +209,7 @@ def _leg_config(base: ExternalDPConfig, *, use_pool: bool) -> ExternalDPConfig:
         arguments = list(template.server_cmd_template)
         if not use_pool:
             arguments = _drop_store_connector(arguments)
-            # Only the prefiller serves local prefix hits; decode stays off in both legs.
+            # The control needs local prefill hits. Keep the configured decode policy.
             if node_index in prefiller_nodes:
                 arguments = [
                     "--enable-prefix-caching" if argument == "--no-enable-prefix-caching" else argument
@@ -378,6 +379,7 @@ class _PDWatchClient:
     proxy_port: int
     served_model_name: str
     metrics_prefill: list[RankInfo]
+    http_ranks: list[RankInfo]
 
     def _completion(self, prompt_ids: list[int], *, max_tokens: int, min_tokens: int = 1) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -415,6 +417,22 @@ class _PDWatchClient:
         with ThreadPoolExecutor(max_workers=max(1, len(prompts))) as executor:
             futures = [executor.submit(self._generate_one, prompt_ids, max_tokens) for prompt_ids in prompts]
             return [future.result() for future in futures]
+
+    def reset_prefix_cache(self, *, reset_running_requests: bool, reset_connector: bool) -> bool:
+        # The proxy aggregates HTTP status codes, but an engine can return
+        # HTTP 200 with success=false while cache blocks are still in use.
+        for rank in self.http_ranks:
+            response = requests.post(
+                f"http://{rank.host}:{rank.port}/reset_prefix_cache",
+                params={
+                    "reset_running_requests": str(reset_running_requests).lower(),
+                    "reset_external": str(reset_connector).lower(),
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            assert response.json()["success"], f"Local prefix-cache reset failed on {rank.host}:{rank.port}"
+        return True
 
     def get_metrics(self) -> dict[str, float]:
         totals = {name: 0.0 for name in POOL_METRICS}
@@ -544,6 +562,7 @@ def _driver_leg(
                         proxy_port=config.routing.proxy_port,
                         served_model_name=_served_model_name(config),
                         metrics_prefill=_http_prefill_ranks(ranks),
+                        http_ranks=[rank for rank in ranks if not rank.is_headless],
                     )
     finally:
         body_failed = sys.exc_info()[0] is not None
@@ -669,6 +688,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             prompt_ids=prefix,
             # Prefill affinity pins every copy to one P rank, so hits do not scale.
             replicas=1,
+            reset_local_cache=case.reset_pool_leg_local_cache,
             lcm_block_size=case.lcm_block_size,
             # Spec-decode models expose fewer trailing blocks, so gate the floor.
             min_hit_tokens=(
@@ -707,6 +727,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             perf_prompt_tokens=case.perf_prompt_tokens or case.prompt_tokens,
             perf_shared_tokens=case.perf_shared_tokens,
             perf_seed_block_tokens=case.perf_seed_block_tokens,
+            perf_reset_local=case.reset_pool_leg_local_cache,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
             trim_perf_waves=case.trim_perf_waves,
         )
