@@ -30,6 +30,12 @@ SpecReuseRules = Mapping[type[KVCacheSpec], bool | Callable[[KVCacheSpec], bool]
 
 
 @dataclass(frozen=True)
+class CacheReusePolicy:
+    spec_reuse_rules: SpecReuseRules
+    supported_backends: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class LayerwiseReuseLayout:
     layers: tuple[int, ...]
     cache_layer_indices: dict[str, int]

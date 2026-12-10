@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections import defaultdict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -37,8 +36,8 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
+from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
-from vllm.v1.worker.utils import extract_layer_index
 from xlite._C import (
     AttnDSA,
     AttnHybridGdn,
@@ -53,7 +52,7 @@ from xlite._C import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec, get_group_layout
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_kv_cache_compression_ratio
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.xlite.utils import (
@@ -62,6 +61,7 @@ from vllm_ascend.xlite.utils import (
     XModel,
     XModelConfig,
     _TensorRepr,
+    as_cache_tuple,
     get_dotted_attr,
     get_layer_weights,
     has_real_tensor,
@@ -76,8 +76,19 @@ if TYPE_CHECKING:
 
     XliteModelRunner: TypeAlias = XliteModelRunnerV2
 
-KVCacheInput: TypeAlias = list[torch.Tensor] | dict[str, Any]
+
+def _legacy_group_specs(group: Any) -> tuple[Any, ...]:
+    group_spec = group.kv_cache_spec
+    per_layer_specs = getattr(group_spec, "kv_cache_specs", None)
+    return tuple(per_layer_specs.values()) if per_layer_specs is not None else (group_spec,)
+
+
 XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
+XliteLayerCaches: TypeAlias = Mapping[int, Mapping[str, Any]]
+"""Per-layer runner cache views, keyed by layer index then cache name (see
+:meth:`XliteModelRunnerV2._xlite_kv_caches` for how the runner builds it)."""
+_INDEXER_CACHE_TAG = ".indexer."
+"""Family tag of DSA indexer cache names; the model registers them as ``self_attn.indexer.k_cache``."""
 
 
 _architecture_strategy_map: dict[str, type[XliteModelBase]] = {}
@@ -110,8 +121,6 @@ class XliteModelBase(ABC):
     _decoder_layer_mlp_module: str = "mlp"
     """The module name used to identify MLP modules (including MoE) in the decoder layers (nn.Module) of the runnable
     model: e.g., in `Glm4MoeForCausalLM`, the MLP modules need to be accessed via `.model.layers[i].mlp`, thus `mlp`."""
-    _structured_kv_cache: bool = False
-    """Whether this adapter consumes structured per-layer KV cache views."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Automatically register subclasses in the architecture strategy map."""
@@ -169,15 +178,15 @@ class XliteModelBase(ABC):
         self.npu_runnable = None  # type: ignore[assignment]
 
     @abstractmethod
-    def extract_kv_cache(self, kv_caches: KVCacheInput, /) -> list[tuple[torch.Tensor, ...]]:
-        """Extract xlite-compatible KV cache from the vLLM-ascend KV cache.
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
+        """Extract xlite-compatible KV cache from the runner's per-layer cache groups.
 
-        Two real contracts behind this one hook: regular adapters (Standard line) receive the
-        legacy flat per-layer tensor list; hybrid adapters (HybridXliteBase, V2-only) receive
-        the runner's ``name -> view`` mapping and resolve ownership from the ``layers.<N>`` names.
+        The runner hands every adapter the same ``layer -> name -> view`` groups with draft,
+        hidden-state, and shared-alias entries already dropped, so each layer binds exactly its
+        own views - never by list position.
 
         Args:
-            kv_caches: The KV cache from the upstream vLLM/vLLM-ascend (flat list or name mapping).
+            kv_caches: Per-layer cache views keyed by layer index, then cache name.
 
         Returns:
             list[tuple[torch.Tensor, ...]]: The KV cache in the format expected by xlite model implementations.
@@ -675,13 +684,17 @@ class StandardXliteModel(XliteModelBase):
         # TODO: remove the type conversion once `xlite` accepts and defaults the cache in FP32 format
         return super()._precompute_rope_cache().to(dtype=self.dtype, device=self.device)
 
-    def extract_kv_cache(self, kv_caches: KVCacheInput, /) -> list[tuple[torch.Tensor, ...]]:
-        if not isinstance(kv_caches, list):
-            raise TypeError("xlite: standard adapters require a flat KV cache list")
-        kv_caches = kv_caches[: 2 * self.xlite_config.n_layers]
-        if wrong_dims := set(cache.shape[-1] for cache in kv_caches) - set([self.xlite_config.head_dim]):
-            raise ValueError(f"xlite: kv_cache dimension mismatch (wrong dims: {', '.join(map(str, wrong_dims))})")
-        return [(k_cache, v_cache) for k_cache, v_cache in zip(kv_caches[0::2], kv_caches[1::2])]
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
+        result: list[tuple[torch.Tensor, ...]] = []
+        for layer in range(self.xlite_config.n_layers):
+            entries = kv_caches.get(layer, {})
+            if len(entries) != 1:
+                raise ValueError(
+                    f"xlite: layer {layer} has {len(entries)} cache entries ({', '.join(entries)}), "
+                    "expected one attention entry"
+                )
+            result.append(as_cache_tuple(next(iter(entries.values()))))
+        return result
 
     def _resolve_aux_layer_ids(self) -> list[int]:
         """EAGLE3 aux capture layers from the spec config (or the loaded model's default)."""
@@ -750,7 +763,6 @@ class HybridXliteBase(StandardXliteModel):
     """
 
     _supported_architectures: list[str] = []  # abstract base: not a concrete adapter
-    _structured_kv_cache = True
     _kda_attn_module: str = "self_attn"
     """Module name of the KDA (linear-attention) module inside the decoder layer (`linear_attn` in Qwen3.5)."""
     _kda_layer_type: str = "linear_attention"
@@ -841,16 +853,20 @@ class HybridXliteBase(StandardXliteModel):
 
     def _resolve_attn_group_ids(self, kv_cache_groups: Sequence[Any]) -> tuple[int, list[int]]:
         """Resolve the main full-attention group id and extra Mamba/kpool family group ids."""
-        layouts = [get_group_layout(group) for group in kv_cache_groups]
-        groups = list(enumerate(layouts))
+        groups = list(enumerate(kv_cache_groups))
+
+        def is_mamba(group: Any) -> bool:
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            return any(isinstance(spec, MambaSpec) for spec in specs)
+
         main_gid = next(
-            (gid for gid, spec in groups if not isinstance(spec, LegacyMambaSpec)),
-            groups[0][0],
+            (gid for gid, group in groups if not is_mamba(group)),
+            groups[0][0] if groups else 0,
         )
-        extra_gids = [gid for gid, spec in groups if isinstance(spec, LegacyMambaSpec)]
+        extra_gids = [gid for gid, group in groups if is_mamba(group)]
         return main_gid, extra_gids
 
-    # ---- structured KV cache ---------------------------------------------------------------
+    # ---- KV cache -----------------------------------------------------------------------
 
     @staticmethod
     def _expect_cache_shape(cache: torch.Tensor, tail: Sequence[int], name: str, layer: int) -> torch.Tensor:
@@ -862,8 +878,8 @@ class HybridXliteBase(StandardXliteModel):
         return cache
 
     def _make_full_layer_cache(self, layer: int, entries: Sequence[Any]) -> tuple[torch.Tensor, ...]:
-        """Build the full-attention family tuple for one layer (adapter-specific)."""
-        raise NotImplementedError
+        """One full-attention layer's cache tuple; Glm5Next overrides for its sparse-MLA family."""
+        return as_cache_tuple(entries[0])
 
     def _make_kda_layer_cache(self, layer: int, entries: Sequence[Any]) -> tuple[torch.Tensor, ...]:
         """Build the linear-attention (KDA/GDN) state tuple for one layer (adapter-specific)."""
@@ -900,31 +916,19 @@ class HybridXliteBase(StandardXliteModel):
             raise ValueError(f"xlite hybrid: layer {layer} ssm pool must be {ssm_dtype}, got {ssm.dtype}")
         return conv, ssm
 
-    def extract_kv_cache(self, kv_caches: KVCacheInput, /) -> list[tuple[torch.Tensor, ...]]:
-        """Map the runner's ``name -> view`` cache mapping to per-layer family tuples.
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
+        """Map the per-layer cache groups to per-layer family tuples.
 
-        Resolve ownership from the name (`layers.<N>`) so group-by-group registration cannot swap
-        hybrid states. The legacy flat list cannot express hybrid ownership — this adapter is V2-only.
+        The runner's per-layer grouping keeps registration from swapping hybrid states across
+        layer families.
         """
-        if not isinstance(kv_caches, dict):
-            raise TypeError("xlite hybrid: structured adapters require a named KV cache mapping")
-        by_layer: defaultdict[int, list[Any]] = defaultdict(list)
-        for name, cache in kv_caches.items():
-            try:
-                layer_id = extract_layer_index(name)
-            except (AssertionError, ValueError) as exc:
-                raise ValueError(f"xlite: cannot resolve the owning layer from KV cache name {name!r}.") from exc
-            by_layer[layer_id].append(cache)
         result: list[tuple[torch.Tensor, ...]] = []
         for layer in range(self.xlite_config.n_layers):
-            entries = by_layer.get(layer, [])
+            entries = list(kv_caches.get(layer, {}).values())
             if not entries:
                 raise ValueError(f"xlite hybrid: no KV cache registered for layer {layer}")
-            if layer in self.full_attn_layers:
-                result.append(self._make_full_layer_cache(layer, entries))
-            else:
-                result.append(self._make_kda_layer_cache(layer, entries))
-        logger.info_once("xlite hybrid: registered kv caches: %s", _TensorRepr(result, max_it=None))
+            make = self._make_full_layer_cache if layer in self.full_attn_layers else self._make_kda_layer_cache
+            result.append(make(layer, entries))
         return result
 
 
@@ -1072,11 +1076,7 @@ class Qwen35XliteModel(HybridXliteBase):
         # KDA gated RMSNorm is standard x*w already.
         xlite_model.linear_norm = get_layer_weights(layers, "linear_attn.norm.weight", mask=kda_mask)
 
-    # ---- structured KV cache ---------------------------------------------------------------
-
-    def _make_full_layer_cache(self, layer: int, entries: Sequence[Any]) -> tuple[torch.Tensor, ...]:
-        cache = entries[0]
-        return tuple(cache) if isinstance(cache, (list, tuple)) else (cache,)
+    # ---- KV cache -----------------------------------------------------------------------
 
     def _make_kda_layer_cache(self, layer: int, entries: Sequence[Any]) -> tuple[torch.Tensor, ...]:
         """Build one GDN layer's (conv, ssm) state tuple from the runner's single mamba entry."""
@@ -1161,19 +1161,10 @@ class DeepseekV3XliteModel(Glm4MoeXliteModel):
         sep = cossin_cache.shape[-1] // 2
         return torch.complex(cossin_cache[:, :sep], cossin_cache[:, sep:]).to(dtype=torch.complex64, device=self.device)
 
-    def extract_kv_cache(self, kv_caches: KVCacheInput, /) -> list[tuple[torch.Tensor, ...]]:
-        if not isinstance(kv_caches, list):
-            raise TypeError("xlite: MLA adapters require a flat KV cache list")
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
         if self.xlite_config.kv_lora_rank == self.xlite_config.rope_head_dim:
             raise RuntimeError("xlite does not support `kv_lora_rank == rope_head_dim` for MLA attention.")
-        n_layers = self.xlite_config.n_layers
-        kv_nope_caches = list(filter(lambda x: x.shape[-1] == self.xlite_config.kv_lora_rank, kv_caches))[:n_layers]
-        k_rope_caches = list(filter(lambda x: x.shape[-1] == self.xlite_config.rope_head_dim, kv_caches))[:n_layers]
-        if (n_nope := len(kv_nope_caches)) != n_layers:
-            raise ValueError(f"xlite: failed to extract MLA KV nope caches ({n_nope} vs. {n_layers})")
-        if (n_rope := len(k_rope_caches)) != n_layers:
-            raise ValueError(f"xlite: failed to extract MLA K rope caches ({n_rope} vs. {n_layers})")
-        return [(k_nope, k_rope) for k_nope, k_rope in zip(kv_nope_caches, k_rope_caches)]
+        return super().extract_kv_cache(kv_caches)
 
 
 class DeepseekV32XliteModel(DeepseekV3XliteModel):
@@ -1207,29 +1198,28 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_model.index_k_norm = get_layer_weights(layers, "self_attn.indexer.k_norm.weight", mask=mask)
         xlite_model.index_k_norm_bias = get_layer_weights(layers, "self_attn.indexer.k_norm.bias", mask=mask)
 
-    def extract_kv_cache(self, kv_caches: KVCacheInput, /) -> list[tuple[torch.Tensor, ...]]:
-        if not isinstance(kv_caches, list):
-            raise TypeError("xlite: DSA adapters require a flat KV cache list")
-        # For DSA, `kv_caches` is passed as [<index_k_cache (optional)>, kv_nope_cache, k_pe_cache, ..., <mtp_layer>].
-        # Under MRV2, all `index_k_cache` are passed first.
-        # For xlite, the `kv_caches` is expected as [(kv_nope_cache, k_pe_cache, index_k_cache), ...] for each layer.
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
+        # Full-indexer layers own an attention entry plus their indexer entry; the runner drops
+        # the shared-indexer aliases, so masked layers carry no indexer entry at all.
         # TODO: consider the compatibility with `enable_sparse_sfa_c8` and `enable_sparse_li_c8`
         xcfg = self.xlite_config
-        if xcfg.index_head_dim == xcfg.kv_lora_rank or xcfg.index_head_dim == xcfg.rope_head_dim:
+        if xcfg.index_head_dim in (xcfg.kv_lora_rank, xcfg.rope_head_dim):
             raise RuntimeError("xlite does not support `index_head_dim == kv_lora_rank or rope_head_dim` for DSA.")
         index_mask: list[bool] = (getattr(xcfg, "index_full_mask", None) or [True] * xcfg.n_layers)[: xcfg.n_layers]
-
-        mla_kv_caches: list[torch.Tensor] = list(filter(lambda x: x.shape[-1] != xcfg.index_head_dim, kv_caches))
-        mla_caches: list[tuple[torch.Tensor, ...]] = super().extract_kv_cache(mla_kv_caches)
-        index_caches: list[torch.Tensor] = list(filter(lambda x: x.shape[-1] == xcfg.index_head_dim, kv_caches))
-        if (n_index_layers := sum(index_mask)) != len(index_caches := index_caches[:n_index_layers]):
-            raise ValueError(f"xlite: index_k_cache count mismatch ({len(index_caches)} vs. {n_index_layers})")
-        if wrong_dims := set(cache.shape[-1] for cache in index_caches) - set([xcfg.index_head_dim]):
-            raise ValueError(f"xlite: index_k_cache dimension mismatch (wrong dims: {', '.join(map(str, wrong_dims))})")
-        for i, mask in enumerate(index_mask):
-            if not mask:
-                index_caches.insert(i, _DUMMY_TENSOR)
-        return [(mla_cache[0], mla_cache[1], i_cache) for mla_cache, i_cache in zip(mla_caches, index_caches)]
+        result: list[tuple[torch.Tensor, ...]] = []
+        for layer in range(xcfg.n_layers):
+            entries = kv_caches.get(layer, {})
+            attn = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG not in name), None)
+            if attn is None:
+                raise ValueError(f"xlite: no attention cache registered for layer {layer}")
+            index = _DUMMY_TENSOR
+            if index_mask[layer]:
+                indexer = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG in name), None)
+                if indexer is None:
+                    raise ValueError(f"xlite: no index_k_cache registered for full-indexer layer {layer}")
+                index = as_cache_tuple(indexer)[0]
+            result.append((*as_cache_tuple(attn), index))
+        return result
 
 
 class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
@@ -1497,31 +1487,40 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
 
     # ---- attention metadata ----------------------------------------------------------------
 
-    @staticmethod
-    def _glm5_cache_layout(kv_cache_groups: Sequence[Any]) -> Any:
-        from vllm_ascend.models.glm5next.cache_config import _get_glm5_next_cache_layout
-
-        layout = _get_glm5_next_cache_layout(list(kv_cache_groups))
-        if layout is None:
-            raise ValueError("xlite: unrecognized KV cache group layout")
-        return layout
-
     def _resolve_attn_group_ids(self, kv_cache_groups: Sequence[Any]) -> tuple[int, list[int]]:
-        layout = self._glm5_cache_layout(kv_cache_groups)
-        groups = list(layout.mamba_groups)
+        mamba_gids: list[int] = []
+        full_gid: int | None = None
+        tail_gid: int | None = None
+
+        for gid, group in enumerate(kv_cache_groups):
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            if any(isinstance(spec, MambaSpec) for spec in specs):
+                mamba_gids.append(gid)
+            elif any(
+                isinstance(spec, AscendIndexerKPoolTailSpec) and getattr(spec, "model_version", None) == "glm5_next"
+                for spec in specs
+            ):
+                tail_gid = gid
+            elif any(
+                isinstance(spec, MLAAttentionSpec)
+                and getattr(spec, "model_version", None) == "glm5_next"
+                and get_kv_cache_compression_ratio(spec) == 1
+                for spec in specs
+            ):
+                full_gid = gid
+
+        if full_gid is None:
+            raise ValueError("xlite glm5next: full-attention KV cache group not found")
+
+        extra_gids = list(mamba_gids)
         # The tail-ring family exists only for kpool compression (indexKpool > 1).
         if self.xlite_config.index_kpool > 1:
-            groups.append(layout.tail_group)
+            if tail_gid is None:
+                raise ValueError("xlite glm5next: compressor tail KV cache group not found")
+            extra_gids.append(tail_gid)
+        return full_gid, extra_gids
 
-        def gid_for(group: Any) -> int:
-            gid = next((i for i, candidate in enumerate(kv_cache_groups) if candidate is group), None)
-            if gid is None:
-                raise ValueError("xlite glm5next: KV cache group not found")
-            return gid
-
-        return gid_for(layout.full_group), [gid_for(group) for group in groups]
-
-    # ---- structured KV cache ---------------------------------------------------------------
+    # ---- KV cache -----------------------------------------------------------------------
 
     @classmethod
     def _cache_components(cls, entry: Any) -> list[torch.Tensor]:
@@ -1702,22 +1701,16 @@ class XliteWrapper:
         except Exception as e:  # runnable may raise various exceptions
             raise AttributeError(f"{self.__class__.__name__} object has no attribute {key}") from e
 
-    def register_kv_caches(self, kv_caches: list[Any] | dict[str, Any]) -> None:
+    def register_kv_caches(self, kv_caches: XliteLayerCaches) -> None:
         """Register KV cache references used by xlite runtime.
 
-        V2 hands the structured per-layer views, or the runner's ``name -> view`` mapping for
-        adapters that resolve ownership by layer id; legacy adapters keep receiving a flat list.
-
         Args:
-            kv_caches: Runtime KV cache views, one entry per layer, a flat list, or the V2
-                runner's name mapping.
+            kv_caches: Per-layer cache views keyed by layer index, then cache name.
         """
+        if not isinstance(kv_caches, Mapping):
+            raise TypeError("xlite: adapters register caches from the runner's per-layer name-keyed views")
         self.kv_caches = self.adapter_xlite_model.extract_kv_cache(kv_caches)
-
-    @property
-    def structured_kv_cache(self) -> bool:
-        """Whether the active adapter consumes structured per-layer cache views."""
-        return self.adapter_xlite_model._structured_kv_cache
+        logger.info_once("xlite: registered kv caches: %s", _TensorRepr(self.kv_caches, max_it=None))
 
     @contextmanager
     def dummy_batch(self) -> Generator[None, None, None]:
@@ -1815,16 +1808,20 @@ class XliteWrapper:
         return common.block_table_tensor
 
     @staticmethod
-    def _mamba_state_table(table: torch.Tensor, seq_lens: torch.Tensor, spec: LegacyMambaSpec) -> torch.Tensor:
+    def _mamba_state_table(
+        table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        spec: MambaSpec,
+        align: bool,
+        num_speculative_blocks: int,
+    ) -> torch.Tensor:
         """Resolve each request's active mamba state page using the native align rules."""
         from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 
         if vllm_version_is("0.34.0"):
-            state_table = mamba_get_block_table_tensor(table, seq_lens, spec, spec.mamba_cache_mode)
+            state_table = mamba_get_block_table_tensor(table, seq_lens, spec, "align" if align else "none")
         else:
-            state_table = mamba_get_block_table_tensor(
-                table, seq_lens, spec, spec.mamba_cache_mode == "align", spec.num_speculative_blocks
-            )
+            state_table = mamba_get_block_table_tensor(table, seq_lens, spec, align, num_speculative_blocks)
         return state_table[:, :1].to(dtype=torch.int32).contiguous()
 
     def _append_extra_block_tables(
@@ -1857,20 +1854,30 @@ class XliteWrapper:
             assert all(g.kernel_block_size is None for g in group_list), (
                 f"xlite hybrid: extra group {gid} gained a kernel block expansion; its table needs mapping"
             )
-            spec = get_group_layout(kv_cache_groups[gid])
-            if isinstance(spec, LegacyMambaSpec) and spec.mamba_cache_mode == "align":
-                common = by_group.get(gid)
-                table = common.block_table_tensor if common is not None else None
-                if common is not None and table is not None and table.shape[0] >= batch:
-                    table = table[:batch]
-                    seq_lens = common.seq_lens[:batch].to(dtype=torch.int32)
+            group = kv_cache_groups[gid]
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            mamba_spec = next((spec for spec in specs if isinstance(spec, MambaSpec)), None)
+            if mamba_spec is not None:
+                if vllm_version_is("0.34.0"):
+                    align = mamba_spec.mamba_cache_mode == "align"
+                    num_speculative_blocks = getattr(mamba_spec, "num_speculative_blocks", 0)
                 else:
-                    if input_block_tables is None or gid >= len(input_block_tables):
-                        raise ValueError(f"xlite hybrid: extra group {gid} has no block table")
-                    table = input_block_tables[gid][:batch]
-                    seq_lens = (meta.cached_lens + meta.lens)[:batch].to(dtype=torch.int32)
-                tables.append(self._mamba_state_table(table, seq_lens, spec))
-                continue
+                    params = group.manager_config.params
+                    align = bool(params.enable_prefix_caching)
+                    num_speculative_blocks = int(params.num_speculative_blocks)
+                if align:
+                    common = by_group.get(gid)
+                    table = common.block_table_tensor if common is not None else None
+                    if common is not None and table is not None and table.shape[0] >= batch:
+                        table = table[:batch]
+                        seq_lens = common.seq_lens[:batch].to(dtype=torch.int32)
+                    else:
+                        if input_block_tables is None or gid >= len(input_block_tables):
+                            raise ValueError(f"xlite hybrid: extra group {gid} has no block table")
+                        table = input_block_tables[gid][:batch]
+                        seq_lens = (meta.cached_lens + meta.lens)[:batch].to(dtype=torch.int32)
+                    tables.append(self._mamba_state_table(table, seq_lens, mamba_spec, align, num_speculative_blocks))
+                    continue
             if gid in by_group:
                 tables.append(by_group[gid].block_table_tensor)
                 continue

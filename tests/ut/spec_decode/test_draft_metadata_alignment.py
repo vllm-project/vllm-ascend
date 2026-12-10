@@ -122,17 +122,21 @@ def test_fullgraph_update_preserves_absent_block_tables(kind):
     assert metadata.block_tables is None
 
 
-def test_dspark_update_leaves_external_flashmla_metadata_untouched():
-    spec = _speculator("dspark_mla", 5)
+@pytest.mark.parametrize("kind", ["dspark_mla", "dflash"])
+def test_update_leaves_external_flashmla_metadata_untouched(kind):
+    spec = _speculator(kind, 5)
     # No FIA-specific fields: the external backend must be skipped entirely.
     external = SimpleNamespace(external_flashmla=object(), decode=object())
-    outer, metadata, _ = _metadata("dspark_mla", 4, 5, True)
+    outer, metadata, _ = _metadata(kind, 4, 5, True)
     before = vars(external).copy()
     layers = {"external": external, "fia": outer}
     assert spec._update_draft_attn_metadata(layers, 4) is layers
     assert vars(external) == before
     assert metadata.actual_seq_lengths_q == [5, 10, 15, 20]
-    assert len(metadata.seq_lens_list) == metadata.seq_lens.shape[0] == metadata.block_table.shape[0] == 5
+    expected_rows = 5 if kind == "dspark_mla" else 4
+    assert len(metadata.seq_lens_list) == metadata.seq_lens.shape[0] == expected_rows
+    table = metadata.block_table if kind == "dspark_mla" else metadata.block_tables
+    assert table.shape[0] == expected_rows
 
 
 class OtherAttentionBackend(AscendAttentionBackend):

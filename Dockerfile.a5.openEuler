@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-openeuler24.03-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-openeuler24.03-py3.12
 
 WORKDIR /workspace
 
@@ -102,8 +102,10 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     # Install flash-linear-attention-npu from the Ascend mirror
     python3 -m pip install --force-reinstall --no-deps \
         "${FLA_PACKAGE}==${FLA_VERSION}" && \
-    # Install flash-attention-npu from the Ascend mirror
-    FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
+    # Install flash-attention-npu from the Ascend mirror. FLASH_ATTN_BUILD_JOBS
+    # caps its source-build parallelism (default nproc); bind it to MAX_JOBS so
+    # the A5 flash-attn compile cannot OOM the shared buildkitd node.
+    FLASH_ATTN_BUILD_JOBS=$MAX_JOBS FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
         "flash-attn-npu==${FLASH_ATTN_NPU_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
@@ -122,5 +124,8 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
 
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
+
+RUN --mount=type=bind,source=tools/image_versions,target=/run/vllm-image-versions \
+    python3 -B /run/vllm-image-versions/collect.py Dockerfile.a5.openEuler
 
 CMD ["/bin/bash"]

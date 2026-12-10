@@ -1,5 +1,6 @@
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
+from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -16,7 +17,38 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (  # noqa
     AscendMultiConnector,
     MultiConnector,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import (
+    MooncakePushConnectorScheduler,  # noqa: E402
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker  # noqa: E402
 from vllm_ascend.utils import vllm_version_is  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("role", "enable_lookup", "with_mooncake", "expected"),
+    [
+        ("kv_consumer", False, True, True),
+        ("kv_consumer", True, True, False),
+        ("kv_consumer", False, False, False),
+        ("kv_producer", False, True, False),
+    ],
+)
+def test_divergent_local_hits_require_a_capable_lookup_provider(role, enable_lookup, with_mooncake, expected):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePushConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+
+    store = AscendStoreConnector.__new__(AscendStoreConnector)
+    store.kv_role = role
+    store.connector_scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    store.connector_scheduler.enable_lookup = enable_lookup
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._kv_transfer_config = KVTransferConfig(kv_connector="MultiConnector", kv_role=role)
+    multi._connectors = [store]
+    if with_mooncake:
+        multi._connectors.append(MooncakePushConnector.__new__(MooncakePushConnector))
+
+    assert multi.supports_divergent_local_hybrid_hits is expected
 
 
 def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
@@ -485,6 +517,38 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
     assert blocks.new_empty_calls == 0
 
 
+def test_layerwise_store_does_not_receive_sibling_hit_length():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+
+    request = SimpleNamespace(request_id="req-0")
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([7, 8],)
+    load_spec = SimpleNamespace(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=False)
+    scheduler = SimpleNamespace(
+        kv_cache_group_ids=[0],
+        _unfinished_requests={},
+        _newly_allocated_req_ids=set(),
+        load_specs={request.request_id: load_spec},
+    )
+    update = BaseKVPoolScheduler.update_state_after_alloc
+    scheduler.update_state_after_alloc = MagicMock(wraps=lambda *args: update(scheduler, *args))
+    store = AscendStoreConnector.__new__(AscendStoreConnector)
+    store.use_layerwise = True
+    store.connector_scheduler = scheduler
+    chosen = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [chosen, store]
+    connector._requests_to_connector = {request.request_id: 0}
+
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=32)
+
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
+    scheduler.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert scheduler.load_specs[request.request_id] is load_spec
+    assert not load_spec.can_load
+
+
 def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen():
     """A sibling connector's allocation must reach the offloading scheduler.
 
@@ -504,9 +568,14 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
-    offloading_scheduler._current_batch_allocated_block_ids = set()
+    recorded_block_ids: set[int] = set()
+    if vllm_version_is("0.34.0"):
+        offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
+    else:
+        offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
     sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
 
     chosen = _make_connector()
@@ -515,12 +584,17 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
     if not vllm_version_is("0.34.0"):
-        offloading_scheduler._req_status = {request.request_id: SimpleNamespace(num_locally_computed_tokens=0)}
+        offloading_scheduler._req_status = {
+            request.request_id: SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
+        }
         offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
         offloading_scheduler._group_configs_by_id = {
-            group_id: SimpleNamespace(sliding_window_size_in_chunks=None, tokens_per_block=16)
+            group_id: SimpleNamespace(
+                manager_cls=FullAttentionManager, sliding_window_size_in_chunks=None, tokens_per_block=16
+            )
             for group_id in offloading_scheduler._groups_sharing_offload_pool
         }
+        offloading_scheduler.manager = SimpleNamespace(lock=nullcontext(), commit_hits=MagicMock())
     blocks = KVCacheBlocks(
         blocks=(
             [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
@@ -532,7 +606,21 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
 
     chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
     # The null block (block_id == 0) is filtered out by the upstream scheduler.
-    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8, 12}
+    assert recorded_block_ids == {7, 8, 12}
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_multi_connector_disables_push_delay_free(role):
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    config.kv_transfer_config.kv_connector_extra_config["connectors"].append({"kv_connector": "MooncakePushConnector"})
+    scheduler = MooncakePushConnectorScheduler.__new__(MooncakePushConnectorScheduler)
+    worker = MooncakePushConnectorWorker.__new__(MooncakePushConnectorWorker)
+    push = SimpleNamespace(connector_scheduler=scheduler, connector_worker=worker)
+    children = [SimpleNamespace(), push]
+    assert scheduler.delay_free and worker.delay_free
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        AscendMultiConnector(config, role, None)
+    assert not (scheduler if role == KVConnectorRole.SCHEDULER else worker).delay_free
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])

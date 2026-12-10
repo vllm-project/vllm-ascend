@@ -50,6 +50,8 @@ class WeightUpdateModelCase:
     expert_intermediate_size: int | None = None
     trust_remote_code: bool = True
     extra_server_args: tuple[str, ...] = ()
+    # None preserves the existing single-file startup checkpoint.
+    checkpoint_shard_size_bytes: int | None = None
     prompts: tuple[str | tuple[int, ...], ...] = (
         "The capital of France is",
         "Explain why the sky is blue in one sentence:",
@@ -84,6 +86,52 @@ class WeightUpdateModelCase:
         ]
 
 
+def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import Step5WeightSource
+
+    return Step5WeightSource(case, device)
+
+
+STEP5_CASE = WeightUpdateModelCase(
+    id="step5-vl-tp2",
+    model="stepfun-ai/Step-5-Preview-BF16",
+    hf_overrides={
+        "text_config": {
+            # Keep three sliding-attention layers and one full-attention DSA/MoE layer.
+            "num_hidden_layers": 4,
+            "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+            "rope_theta": [10_000.0] * 3 + [10_000_000.0],
+            "partial_rotary_factors": [1.0] * 3 + [1 / 3],
+            "swiglu_limits": [7.0] * 4,
+            "swiglu_limits_shared": [7.0] * 4,
+            "num_nextn_predict_layers": 0,
+            "moe_num_experts": 16,
+            "moe_layer_list": [3],
+            "moe_layers_enum": "3",
+            # TP2 leaves one local KV head per rank in the DSA layer.
+            "num_attention_heads": 32,
+            "num_sliding_attention_heads": 32,
+            "num_attention_groups": 2,
+            "num_attention_groups_full_attention": 2,
+            "num_attention_groups_sliding_attention": 2,
+            "attention_other_setting": {"num_attention_heads": 32, "num_attention_groups": 2},
+            # Keep one past region so the indexer must rank candidates on the image request.
+            "sparse_config": {"sparse_indexer_num_heads": 8, "num_provider_groups": 2, "topk": 1},
+        },
+        "vision_config": {"layers": 2},
+    },
+    weight_source_factory=_step5_weight_source,
+    image_prompt=True,
+    extra_server_args=(
+        "--no-enable-prefix-caching",
+        "--max-num-seqs",
+        "1",
+        "--mm-processor-cache-gb",
+        "0",
+    ),
+)
+
+
 QWEN35_CASE = WeightUpdateModelCase(
     id="qwen3.5-35b-a3b-moe-layout",
     model="Qwen/Qwen3.5-35B-A3B",
@@ -109,6 +157,66 @@ QWEN35_CASE = WeightUpdateModelCase(
 
 
 QWEN_CASES = (QWEN35_CASE,)
+
+
+def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    """Payload source for Qwen3.8-Flash-Next with initialized PLE hash buffers."""
+    # Imported lazily: ``weight_source`` imports this module.
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import Qwen38WeightSource
+
+    return Qwen38WeightSource(case, device)
+
+
+# Keep Qwen3.8-Flash-Next separate from ``QWEN_CASES``: it currently exercises
+# unpacked TP2 IPC only and is not part of the HCCL / direct-reload Qwen matrix.
+QWEN38_CASE = WeightUpdateModelCase(
+    id="qwen3.8-flash-next-4layers-small-ple-mrope-head128",
+    model="Qwen/Qwen3.8-Flash-Next",
+    hf_overrides={
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "language_model_only": False,
+        "text_config": {
+            "num_hidden_layers": 4,
+            # Overrides run after config normalization; use the runtime QSA name.
+            "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+            "ple_layer_ids": [2],
+            "ngram_vocab_size_base": 4096,
+            "head_dim": 128,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.5,
+            },
+            "mtp_num_hidden_layers": 0,
+            "mtp": {
+                "hybrid": True,
+                "layer_types": [],
+                "mtp_use_hidden_state_from_layer": None,
+                "num_hidden_layers": 0,
+                "rope_theta": 10000000,
+            },
+        },
+    },
+    # Enumerate the text model on meta while retaining the conditional-generation
+    # architecture/MRoPE in both inference servers.
+    meta_config_attribute="text_config",
+    checkpoint_model_prefix="model.language_model.",
+    checkpoint_shard_size_bytes=2 * 2**30,
+    weight_source_factory=_qwen38_weight_source,
+    extra_server_args=(
+        "--max-num-seqs",
+        "4",
+        "--limit-mm-per-prompt",
+        '{"image":0,"video":0}',
+        "--engram-config",
+        '{"cpu_offload":false}',
+        "--kv-cache-memory-bytes",
+        str(4 * 2**30),
+    ),
+)
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",
@@ -201,6 +309,17 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
     },
     extra_server_args=("--tokenizer-mode", "deepseek_v41"),
     weight_source_factory=_deepseek_v41_weight_source,
+    # The lane derives its payload layout from the released checkpoint's index and
+    # shard headers, and a rerun whose checkpoint is already synced still goes to a
+    # mirror for the headers that `DSV41_HEADER_CACHE` does not hold: 429 from the
+    # mirror and 503 from huggingface.co fail the case before the NPU IPC transfer.
+    # #22162 makes those readers resolve the synced checkpoint locally; re-enable
+    # this case together with that fix.
+    skip_reason=(
+        "the V4.1 weight-transfer lane reads its payload layout from the released "
+        "index and shard headers, and a rerun with the checkpoint already on disk "
+        "still depends on HTTP range reads (429/503); unskip with #22162"
+    ),
 )
 
 
@@ -486,4 +605,15 @@ def pytest_qwen_reload_cases(backend: str) -> list[Any]:
         case, packed = parameter.values
         for mode in ("layerwise",) if packed else ("layerwise", "direct"):
             cases.append(pytest.param(case, packed, mode, marks=parameter.marks, id=f"{parameter.id}-{mode}"))
+    return cases
+
+
+def pytest_qwen38_flash_reload_cases(backend: str) -> list[Any]:
+    """Exercise layerwise unpacked reload for Qwen3.8-Flash-Next."""
+    import pytest
+
+    cases = []
+    for parameter in pytest_model_cases(backend, model_cases=(QWEN38_CASE,)):
+        case, packed = parameter.values
+        cases.append(pytest.param(case, packed, "layerwise", marks=parameter.marks, id=f"{parameter.id}-layerwise"))
     return cases
