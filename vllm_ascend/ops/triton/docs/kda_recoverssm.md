@@ -47,7 +47,9 @@
      reconstructed recurrent checkpoint. All aligned contexts use two disjoint on-device request filters
      to separate commits with and without a boundary snapshot. Non-crossing
      requests use two matrix buffers; crossing requests retain the existing
-     six-buffer recovery path. A5 distributes single-head value tiles across vector cores.
+     six-buffer recovery path. When vector-core properties are available, commit
+     distributes value tiles persistently across vector cores (`(num_cores,)` on
+     A5 and `(min(num_cores, total_tasks),)` on A2/A3).
 - **Supported modes**: Atlas A3 and Ascend 950DT (A5), inference only, eager and
   NPU graph execution. Atlas A2 and 950PR are not validated by these tests.
   Operator validation is separate from model/worker integration. Serving
@@ -157,12 +159,12 @@ for single-layer calls; it does not introduce a layer-count constexpr.
 - The caller prepares convolution state before commit. Commit writes only the
   accepted checkpoint destinations and the first `W` convolution positions;
   verification writes `out` and the valid correction/key/gate record spans.
-  On A5 the Kimi and GLM5Next integration also supplies two contiguous BF16
-  buffers of shape `[capacity, H, Q, K]` per layer. Verify stores the decay
-  and normalized key once per valid record. Commit loads both into FP32 for state updates. Together
+  The Kimi and GLM5Next integration also supplies two contiguous BF16
+  buffers of shape `[capacity, H, Q, K]` per layer (via `allocate_kda_verify_caches()`).
+  Verify stores the decay and normalized key once per valid record. Commit loads both into FP32 for state updates. Together
   the buffers require `4 * capacity * H * Q * K` bytes per layer. Callers
   that omit these optional buffers can still commit from the raw records.
-  When the A5 model commit context has a complete decay address table, verify leaves the raw gate half of the
+  When the model commit context has a complete decay address table and `store_raw_gate=False`, verify leaves the raw gate half of the
   key/gate record untouched. Its allocation and strides are preserved. The standalone verify default writes both halves.
   Input/output buffers must not alias these write regions unexpectedly.
 - `block_table`, `num_computed_tokens` and `mamba_block_size` must either all be
@@ -182,10 +184,15 @@ for single-layer calls; it does not introduce a layer-count constexpr.
   State and boundary commit cap their value tiles using the existing
   `triton_utils.get_ub_size_bytes()` result, the key tile and align buffers.
   A3 iterates accepted records at runtime to avoid compiler-expanded matrix
-  lifetimes. Ordinary A5 non-boundary launches use one program per reported
-  vector core and one buffer stage. Tiles are ordered by request, layer, head and value tile. Each program
-  starts at its own index and advances by the number of programs. The kernel unrolls the configured
-  window and applies the update only to steps in each request's accepted prefix.
+  lifetimes. Persistent commit launches use `(num_cores,)` on A5 and
+  `(min(num_cores, total_tasks),)` on A2/A3 (preventing 1D grid counts above
+  65,535 at large batches), falling back to `(total_tasks,)` when vector-core
+  properties are unavailable. Ordinary persistent launches use `num_stages=1`;
+  A2/A3 persistent launches also size the ordinary tile against
+  `RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES` (`BV=32` at 192 KiB UB) and keep
+  `num_stages=1` for boundary commits, while A5 preserves `num_stages=2` on
+  boundary commits. Tiles are ordered by request, layer, head and value tile. Each program
+  starts at its own index and advances by the number of programs.
   The estimate covers two matrix buffers without boundary reconstruction and
   six per head for the boundary recovery path.
   Non-crossing aligned requests do not reserve boundary matrices.
