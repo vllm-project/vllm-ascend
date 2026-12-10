@@ -21,6 +21,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
@@ -332,7 +333,7 @@ class DeepseekV41Indexer(nn.Module):
         # current stream, including during ACL graph capture/replay.
         op_metadata = source_metadata.qli_metadata
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
-        mode = 1 if is_candidate_source else 2 if uses_candidate_filter else 3
+        mode = 2 if uses_candidate_filter else 3
         candidate_block_length = candidate_lengths if uses_candidate_filter else None
         if uses_candidate_filter:
             if candidate_block_length is None:
@@ -348,25 +349,44 @@ class DeepseekV41Indexer(nn.Module):
                 max_seqlen_k=source_metadata.max_cache_seq_len,
                 **common,
             )
-        selected, _, candidate_out, candidate_len = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
-            quantized_query,
-            key,
-            weights,
-            query_scale,
-            key_scale,
-            topk,
-            2,
-            block_table=source_metadata.block_table,
-            metadata=op_metadata,
-            candidate_topk_index=candidates if uses_candidate_filter else None,
-            candidate_block_length=candidate_block_length,
-            candidate_mode=mode,
-            candidate_topk_blocks=candidate_topk_blocks,
-            candidate_block_size=candidate_block_size,
-            **common,
-        )
-        if is_candidate_source and candidate_lengths is not None:
-            candidate_lengths.copy_(candidate_len)
+        if is_candidate_source:
+            qli, _ = get_cann_qli_ops()
+            op_metadata = source_metadata.cann_qli_metadata
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+            selected, _, candidates, lengths = qli(
+                quantized_query,
+                key,
+                weights,
+                query_scale,
+                key_scale,
+                topk,
+                2,
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
+                candidate_topk_blocks=candidate_topk_blocks,
+                candidate_block_size=candidate_block_size,
+                **common,
+            )
+            if candidate_lengths is not None:
+                candidate_lengths.copy_(lengths)
+        else:
+            selected, _, _, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
+                quantized_query,
+                key,
+                weights,
+                query_scale,
+                key_scale,
+                topk,
+                2,
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
+                candidate_topk_index=candidates if uses_candidate_filter else None,
+                candidate_block_length=candidate_block_length,
+                candidate_mode=mode,
+                candidate_topk_blocks=candidate_topk_blocks,
+                candidate_block_size=candidate_block_size,
+                **common,
+            )
         selected = prepare_indexer_indices(
             selected.squeeze(1),
             positions,
@@ -374,4 +394,4 @@ class DeepseekV41Indexer(nn.Module):
             indices_output=indices_output,
             lengths_output=topk_lengths,
         )
-        return selected, candidate_out if is_candidate_source else candidates
+        return selected, candidates

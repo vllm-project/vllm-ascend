@@ -109,22 +109,11 @@ static ge::graphStatus InferShapeQuantLightningIndexerV2(gert::InferShapeContext
         candidateTopkIndexShape->SetDim(0, 0);
     }
 
-    // candidate_block_length_out: 仅 candidate_mode=1(source) 时输出每行有效候选块数，
-    // int32 [T1, N2]（N2 = kHeadNum）；其它模式为空 Tensor（rank 1, dim0 = 0）。
+    // Keep the output slot in the local operator ABI.
     gert::Shape *candidateBlockLenShape = context->GetOutputShape(CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX);
     OP_CHECK_NULL_WITH_CONTEXT(context, candidateBlockLenShape);
-    if (candidateMode == CANDIDATE_MODE_SOURCE) {
-        // 行数口径与 tiling 的 rows 一致：TND = T1(=q.dim0)；BSND = B*S1(=q.dim0*q.dim1)
-        int64_t lenRows = (inputLayoutQueryPtrStr == "TND") ?
-                          queryShape->GetDim(0) :
-                          queryShape->GetDim(0) * queryShape->GetDim(1);
-        candidateBlockLenShape->SetDimNum(2);
-        candidateBlockLenShape->SetDim(0, lenRows);
-        candidateBlockLenShape->SetDim(1, keyHeadNum);
-    } else {
-        candidateBlockLenShape->SetDimNum(1);
-        candidateBlockLenShape->SetDim(0, 0);
-    }
+    candidateBlockLenShape->SetDimNum(1);
+    candidateBlockLenShape->SetDim(0, 0);
 
     OP_LOGD(context->GetNodeName(), "QuantLightningIndexerV2 InferShape end.");
     return ge::GRAPH_SUCCESS;

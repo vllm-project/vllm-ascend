@@ -92,7 +92,7 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
                                          const c10::optional<at::Tensor> &cmpResidualK, int64_t batchSize,
                                          int64_t maxSeqlenQ, int64_t maxSeqlenK, c10::string_view layoutQ,
                                          c10::string_view layoutK, int64_t maskMode, int64_t cmpRatio,
-                                         const c10::optional<at::Tensor> &candidateBlockLength = c10::nullopt,
+                                         const c10::optional<at::Tensor> & /*candidateBlockLength*/ = c10::nullopt,
                                          int64_t enableDcp = 0, int64_t cpWorld = 1, int64_t cpRank = 0,
                                          int64_t cpInterleaveSize = 1,
                                          const c10::optional<at::Tensor> &causalSeqlensKvGlobal = c10::nullopt)
@@ -118,7 +118,6 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
     auto sequsedQVal = get_valid_tensor(sequsedQ, outputDevice);
     auto sequsedKVal = get_valid_tensor(sequsedK, outputDevice);
     auto cmpResidualKVal = get_valid_tensor(cmpResidualK, outputDevice);
-    auto candidateBlockLengthVal = get_valid_tensor(candidateBlockLength, outputDevice);
     auto causalSeqlensKvGlobalVal = get_valid_tensor(causalSeqlensKvGlobal, outputDevice);
 
     std::string layoutQStr = std::string(layoutQ);
@@ -127,7 +126,7 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
     char *layoutKPtr = const_cast<char *>(layoutKStr.c_str());
 
     ACLNN_CMD(aclnnVllmAscendQuantLightningIndexerV2Metadata, cuSeqlensQVal, cuSeqlensKVal, sequsedQVal, sequsedKVal,
-              cmpResidualKVal, candidateBlockLengthVal, causalSeqlensKvGlobalVal, numHeadsQ, numHeadsK, headDim,
+              cmpResidualKVal, causalSeqlensKvGlobalVal, numHeadsQ, numHeadsK, headDim,
               topk, quantMode, batchSize, maxSeqlenQ, maxSeqlenK, layoutQPtr, layoutKPtr, maskMode, cmpRatio,
               enableDcp, cpWorld, cpRank, cpInterleaveSize, output);
     return output;
@@ -253,23 +252,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> QuantLightningIndexer
 
     int64_t keyHeadNum = (keyLayoutStr == "TND") ? key.size(DIM_1) : key.size(DIM_2);
     at::Tensor candidateTopkIndexOut;
-    at::Tensor candidateBlockLengthOut;
+    // Keep the existing Torch return signature for QSLI callers.
+    const at::Tensor candidateBlockLengthOut = at::empty({0}, query.options().dtype(at::kInt));
     if (candidateMode == 1) {
         at::SmallVector<int64_t, SIZE> candSize;
-        at::SmallVector<int64_t, SIZE> candLenSize;
         if (queryLayoutStr == "BSND") {
             candSize = {query.size(DIM_0), query.size(DIM_1), keyHeadNum, candidateTopkBlocks};
-            candLenSize = {query.size(DIM_0) * query.size(DIM_1), keyHeadNum};
         } else {
             candSize = {query.size(DIM_0), keyHeadNum, candidateTopkBlocks};
-            candLenSize = {query.size(DIM_0), keyHeadNum};
         }
         candidateTopkIndexOut = at::empty(candSize, query.options().dtype(at::kInt));
-        // 每行有效候选块数：zeros 保证 kernel 未覆盖的行（coreZeroEnable==0）为 0
-        candidateBlockLengthOut = at::zeros(candLenSize, query.options().dtype(at::kInt));
     } else {
         candidateTopkIndexOut = at::empty({0}, query.options().dtype(at::kInt));
-        candidateBlockLengthOut = at::empty({0}, query.options().dtype(at::kInt));
     }
 
     char *queryLayoutPtr = const_cast<char *>(queryLayoutStr.c_str());

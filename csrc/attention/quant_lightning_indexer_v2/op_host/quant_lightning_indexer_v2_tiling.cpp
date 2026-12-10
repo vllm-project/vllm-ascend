@@ -534,39 +534,6 @@ ge::graphStatus QLIV2InfoParser::CheckAttrParaInfo()
                                 std::to_string(expectRows).c_str()),
                         return ge::GRAPH_FAILED);
         }
-        // candidate_block_length_out（mode=1 输出，DSL candidate_length 语义：每行有效候选块数）：
-        //   int32、形状 [行数, N2]。可选：调用方未传时 kernel 侧指针为空、跳过写入。
-        if (candidateMode == CANDIDATE_MODE_SOURCE) {
-            const gert::CompileTimeTensorDesc *candLenOutDesc =
-                context_->GetOutputDesc(CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX);
-            if (candLenOutDesc != nullptr) {
-                OP_CHECK_IF(candLenOutDesc->GetDataType() != ge::DT_INT32,
-                            OP_LOGE(opName_, "candidate_block_length_out dtype only supports int32."),
-                            return ge::GRAPH_FAILED);
-                const gert::StorageShape *candLenOutShape =
-                    context_->GetOutputShape(CANDIDATE_BLOCK_LENGTH_OUTPUT_INDEX);
-                if (candLenOutShape != nullptr && candLenOutShape->GetStorageShape().GetShapeSize() > 0) {
-                    int64_t expectRows = 0;
-                    if (std::string(opParamInfo_.layOutQuery) == "TND") {
-                        expectRows = opParamInfo_.query.shape->GetStorageShape().GetDim(0);
-                    } else {
-                        expectRows = opParamInfo_.query.shape->GetStorageShape().GetDim(0) *
-                                     opParamInfo_.query.shape->GetStorageShape().GetDim(1);
-                    }
-                    // N2 口径与 infershape 一致：layout_k=TND 取 key.dim1，PA_BBND 取 key.dim2
-                    const int64_t keyHeadNum = (std::string(opParamInfo_.layOutKey) == "TND") ?
-                        opParamInfo_.key.shape->GetStorageShape().GetDim(1) :
-                        opParamInfo_.key.shape->GetStorageShape().GetDim(2);
-                    const int64_t expectNumel = expectRows * keyHeadNum;
-                    OP_CHECK_IF(candLenOutShape->GetStorageShape().GetShapeSize() != expectNumel,
-                                OP_LOGE(opName_,
-                                        "candidate_block_length_out numel (%s) must equal rows x N2 (%s).",
-                                        std::to_string(candLenOutShape->GetStorageShape().GetShapeSize()).c_str(),
-                                        std::to_string(expectNumel).c_str()),
-                                return ge::GRAPH_FAILED);
-                }
-            }
-        }
     }
 
     // -------------------DCP (Decode Context Parallel, 解码上下文并行) 校验-------------------
@@ -1939,14 +1906,6 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
             V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_RES_ELEM_TYPE * TOPK_MAX_SIZE * V1_RES_ELEM_SIZE * aicNum;
         // 临时存储Decode中间参数信息大小: 2(头/尾)*8(s1Base)*16(paramNum)*sizeof(int64_t)*24=48k
         workspaceSize += V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_DECODE_PARAM_NUM * V1_DECODE_PARAM_ELEM_SIZE * aicNum;
-        // mode=1（candidate source）+ LD：块级 topk 分段结果备份区（与上面位置级那项同构，
-        // 但每行槽位宽 = 2 × candidate_topk_blocks 个 float，是位置级的 2 倍）
-        if (tilingInfo->candidateMode == CANDIDATE_MODE_SOURCE) {
-            constexpr uint32_t CAND_TOPK_BLOCKS_MAX = 2048;       // 块级 topk 最大块数
-            uint64_t candPairWidth = 2ULL * CAND_TOPK_BLOCKS_MAX; // 每行 value+index 对宽 (float 个数)
-            workspaceSize += V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_RES_ELEM_TYPE * candPairWidth *
-                             V1_RES_ELEM_SIZE * aicNum;
-        }
         // D3a: 候选驱动 staging（mode=2 且传入 candidate_block_length 时）：
         // v4 单 id 计数信号量，槽数不再受 flag id 限制（8 槽流水深度），与 kernel Init 一致
         if (tilingInfo->candidateMode == CANDIDATE_MODE_CONSUMER &&
