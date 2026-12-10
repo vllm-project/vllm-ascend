@@ -201,10 +201,18 @@ guide_sections:
     `--quantization` must match the checkpoint: `ascend` for W8A8, `mxfp8` for
     MXFP8, and no value for BF16 - a stray quant method aborts the load.
 
-    Send requests to `minimax-m3`. The [single-node examples](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#51-single-node-online-deployment)
-    and dual-node examples listen on port 11223. For 1M single-node serving,
-    use port 8000 on A3 or 31050 on 950DT. Set `VLLM_PORT` accordingly
-    when using client examples.
+    In the client examples, set `model` to `minimax-m3` and update the request
+    URL or OpenAI client's `base_url` to use the serving host and port.
+
+    | Deployment | Host | Default port |
+    | --- | --- | --- |
+    | 128K [single-node](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#51-single-node-online-deployment) or dual-node | Serving node or dual-node head | 11223 |
+    | 1M single-node | A3 serving node | 8000 |
+    | 1M single-node | 950DT serving node | 31050 |
+    | 128K PD | Ascend proxy | 8009 |
+    | A3 1M PD | Ascend proxy | 18919 |
+
+    For PD, use the proxy's `ROUTER_PORT` if you changed it.
 
     #### 1M context
 
