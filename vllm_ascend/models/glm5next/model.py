@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
+from functools import lru_cache
 from typing import Any, ClassVar, Literal
 
 import torch
+import torch_npu
 from torch import nn
 from transformers import Glm5NextTextConfig
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import (
@@ -23,8 +26,10 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    LinearBase,
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
@@ -38,6 +43,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    kMxfp8Dynamic,
     scaled_dequantize,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -80,7 +86,9 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -96,6 +104,49 @@ from .ops.mhc_ops import hc_contract, hc_expand
 _MHC_TAU = 0.05
 _MHC_POST_MULT_VALUE = 2.0
 _LOGIT_SCALE = 1.0
+
+
+@lru_cache(maxsize=1)
+def _norm_mx_quant_enabled() -> bool:
+    profile = get_current_hardware_profile()
+    return (
+        profile.supports(HardwareCapability.GRAPH_NORM_QUANT_FUSION)
+        and profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+        and get_ascend_config().ascend_compilation_config.fuse_norm_quant
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
+def _maybe_fused_rms_norm_quant(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    linear: LinearBase | None,
+) -> QuantizedActivation | torch.Tensor:
+    if (
+        get_ascend_input_quant_key(linear) == kMxfp8Dynamic
+        and epsilon in (1e-5, 1e-6)
+        and hidden_states.ndim == 2
+        and getattr(linear, "custom_op", None) is None
+        and _norm_mx_quant_enabled()
+    ):
+        scheme = linear.quant_method.quant_method
+        if getattr(scheme, "group_size", None) == 32:
+            quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+                hidden_states,
+                weight,
+                epsilon=epsilon,
+                dst_type=torch.float8_e4m3fn,
+                scale_alg=scheme.dynamic_mx_quant_scale_alg,
+            )
+            return QuantizedActivation(
+                data=quantized,
+                scale=scale,
+                orig_dtype=hidden_states.dtype,
+                orig_shape=hidden_states.shape,
+                quant_key=kMxfp8Dynamic,
+            )
+    return torch_npu.npu_rms_norm(hidden_states, weight, epsilon=epsilon)[0]
 
 
 def _is_moe(config: Glm5NextTextConfig) -> bool:
@@ -559,7 +610,7 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
         if norm_weight is not None:
-            layer_input = maybe_fused_rms_norm_quant(layer_input, norm_weight, norm_eps, norm_linear)
+            layer_input = _maybe_fused_rms_norm_quant(layer_input, norm_weight, norm_eps, norm_linear)
         return post_mix.unsqueeze(-1), res_mix, layer_input
 
     def hc_post(
