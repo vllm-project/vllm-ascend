@@ -1332,6 +1332,11 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             ),
         )
 
+    def _refresh_draft_rope(self, req: AscendDSAReqMetadata):
+        assert req.positions is not None and req.rope_buffers is not None
+        cos, _ = get_cos_and_sin_dsa(req.positions.long(), use_cache=False, layer_names=self.layer_names)
+        return cos.copy_to_buffers(req.rope_buffers, self.slot_mapping.shape[0])
+
     def _prepare_rope(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
@@ -1342,13 +1347,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         if req.cos is not None:
             return
         if req.rope_buffers is not None:
-            req.cos, req.sin = get_cos_and_sin_dsa(
-                common_attn_metadata.positions[: common_attn_metadata.num_input_tokens].long(),
-                use_cache=False,
-                layer_names=self.layer_names,
-                output_buffers=req.rope_buffers,
-                capacity=self.slot_mapping.shape[0],
-            )
+            req.cos, req.sin = self._refresh_draft_rope(req)
             return
         cache = self.common_ratio_to_sas_metadata
         assert cache is not None
@@ -1453,19 +1452,11 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         if metadata.num_decode_tokens == 0:
             return
         req = _require_req_metadata(metadata)
-        assert req.positions is not None
         assert req.raw_slot_mapping is not None
         assert req.slot_mapping is not None
         assert req.sas_metadata is not None
-        assert req.rope_buffers is not None
 
-        get_cos_and_sin_dsa(
-            req.positions.long(),
-            use_cache=False,
-            layer_names=self.layer_names,
-            output_buffers=req.rope_buffers,
-            capacity=self.slot_mapping.shape[0],
-        )
+        self._refresh_draft_rope(req)
         formatted_slots = get_dsa_attn_kv_plan(self.vllm_config).format_dsa_slot_mapping(
             req.raw_slot_mapping, self.storage_block_size
         )
