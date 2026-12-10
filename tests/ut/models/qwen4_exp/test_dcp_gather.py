@@ -32,11 +32,12 @@ from vllm_ascend.worker.worker import NPUWorker
     ],
 )
 def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, main_ends, local_reqs, expected):
+    page = qsa.GBSA_PAGE_SIZE
     workspace = WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
     for components in (1, 2):
-        qsa_dcp._workspace(2, 2, 4, 4, components, 1, 1, torch.int32, 2)
+        qsa_dcp._workspace(2, 2, True, components, (page, 1, 1), torch.int32, 2)
     workspace.lock()
     events = []
 
@@ -65,19 +66,19 @@ def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, mai
                 if i == 1 and second_prefill:
                     view.qsa_request_plan = object()
                 views.append((rows, rows, view))
-            result.append(qsa_dcp.QSAGatherBatch(torch.arange(start, end), views, 4, 2, end))
+            result.append(qsa_dcp.QSAGatherBatch(torch.arange(start, end), views, page, 2, end))
             start = end
         return result
 
     def attention(query, key, value, compact, table, requests, positions, lengths, output, *plan, **kwargs):
         i = int(positions.item())
         assert bool(plan) == (i == 1 and second_prefill)
-        assert requests.tolist() == [0] and compact[0, 0] == 4 * i
+        assert requests.tolist() == [0] and compact[0, 0] == page * i
         events.append("attn")
 
     monkeypatch.setattr(qsa, "dispatch_qsa_attention", attention)
     monkeypatch.setattr(qsa, "qsa_gbsa_attention", attention)
-    cache = torch.arange(8, dtype=torch.int32).reshape(2, 4, 1, 1)
+    cache = torch.arange(2 * page, dtype=torch.int32).reshape(2, page, 1, 1)
     indexer = SimpleNamespace(
         compressed_key_cache=SimpleNamespace(kv_cache=cache), token_topk=4, compress_ratio=4, skip_topk=False
     )
@@ -91,10 +92,10 @@ def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, mai
         None, layer, query, (cache + 10, cache + 20), metadata, query.clone(), *args, dcp_topk=topk
     )
     assert events == expected.split()
-    assert out[:, 0].tolist() == [0, 4][:local_reqs]
+    assert out[:, 0].tolist() == [0, page][:local_reqs]
 
 
-def _check_gather(rank, interleave, ratio, factor, decode=False):
+def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, heads=1):
     page = 128
     lengths = torch.tensor([3, 1023, 779], dtype=torch.int32)
     table = torch.arange(1, 16).view(5, 3).T
@@ -126,14 +127,19 @@ def _check_gather(rank, interleave, ratio, factor, decode=False):
         attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=factor),
     )
     # Exercise packed K/V at a nonzero storage offset and separate storage on decode.
-    slab = torch.full((17, 2 if ratio == 1 else 1, page, 1, 1), -1)[1:]
+    page_shape = (heads, page) if hnd else (page, heads)
+    slab = torch.full((17, 2 if ratio == 1 else 1, *page_shape, 1), -1)[1:]
     caches = (slab[:, 0], slab.clone()[:, 1]) if decode else slab.unbind(1)
+    head_offsets = 100000 * torch.arange(heads)
     for req, length in enumerate(lengths.tolist()):
         pos = torch.arange(length // ratio)
         owned = pos[pos * ratio // interleave % 2 == rank]
         offset = torch.arange(len(owned))
         for component, cache in enumerate(caches):
-            cache[table[req, offset // page], offset % page, 0, 0] = component * 10000 + req * 2000 + owned
+            token_first = cache.transpose(1, 2) if hnd else cache
+            token_first[table[req, offset // page], offset % page, :, 0] = (
+                component * 10000 + req * 2000 + owned[:, None] + head_offsets
+            )
     plans = qsa_dcp.qsa_gather_batches(common, config, metadata, page, ratio)
     assert [plan.request_end for plan in plans] == ([2, 3] if factor == 2 else [3])
     if not decode and len(plans) > 1:
@@ -156,8 +162,10 @@ def _check_gather(rank, interleave, ratio, factor, decode=False):
             for row, req in enumerate(local[rows]):
                 pos = torch.arange(lengths[req] // ratio)
                 for component, cache in enumerate(gathered):
-                    actual = cache[view.block_table[row, pos // page], pos % page, 0, 0]
-                    torch.testing.assert_close(actual, component * 10000 + req * 2000 + pos)
+                    if cache.size(1) != page:
+                        cache = cache.transpose(1, 2)
+                    actual = cache[view.block_table[row, pos // page], pos % page, :, 0]
+                    torch.testing.assert_close(actual, component * 10000 + req * 2000 + pos[:, None] + head_offsets)
             if ratio > 1:
                 torch.testing.assert_close(view.token_to_req, metadata.token_to_req[tokens] - rows.start)
                 torch.testing.assert_close(view.logical_positions, metadata.logical_positions[tokens])
@@ -177,6 +185,9 @@ def _distributed_worker(rank, init_method):
                 for factor in (2, 5):
                     _check_gather(rank, interleave, ratio, factor)
             _check_gather(rank, 128, 1, 2, decode=True)
+            for heads in (1, 2):
+                _check_gather(rank, 32, 1, 2, hnd=True, heads=heads)
+            _check_gather(rank, 128, 1, 2, decode=True, hnd=True, heads=2)
     finally:
         dist.destroy_process_group()
 

@@ -1322,7 +1322,12 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, manager_bloc
     interleave = config.parallel_config.cp_kv_cache_interleave_size // compressed.compress_ratio
     batch = qsa_dcp.QSAGatherBatch(torch.tensor([1]), [], interleave, budget, request_end=1)
     cache[1].copy_(torch.arange(keys_per_page)[:, None, None])
+    (reserved,) = batch.gather(cache)
+    # Auto-fit changes the batch budget after the workspace has been reserved.
+    config.model_config.max_model_len //= 2
+    batch.page_budget = qsa_dcp._page_budget(config, keys_per_page, compressed.compress_ratio)
     (gathered,) = batch.gather(cache)
+    assert gathered.data_ptr() == reserved.data_ptr()
     torch.testing.assert_close(gathered, cache[1:2].expand_as(gathered))
 
 
