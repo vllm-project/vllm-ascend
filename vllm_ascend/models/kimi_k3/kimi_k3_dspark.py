@@ -7,12 +7,13 @@ from copy import copy
 from dataclasses import replace
 
 import torch
+import torch_npu
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import logger
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -40,6 +41,8 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkModel as UpstreamK3DSparkModel,
 )
 
+from vllm_ascend.attention.flashmla import split_flashmla_cache
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
     store_mla_draft_context_kv,
@@ -47,6 +50,7 @@ from vllm_ascend.models.kimi_k3.kimi_k3 import (
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 
 
 def _uses_causal_draft_attention(config) -> bool:
@@ -217,6 +221,51 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
             prefix=maybe_prefix(prefix, "markov_head"),
         )
 
+    @torch.no_grad()
+    def _prepare_context_kv_prolog(self) -> None:
+        """Pack all draft layers' KV-only projections into a single BF16 KN_NZ weight."""
+        self._ctx_kv_prolog_ready = False
+        num_layers = len(self.layers)
+        if not is_950() or not (1 <= num_layers <= 5):
+            return
+        w_slices: list[torch.Tensor] = []
+        for layer in self.layers:
+            attn = layer.self_attn
+            proj = getattr(attn, "fused_qkv_a_proj", None)
+            ln = getattr(attn.impl, "kv_a_layernorm", None)
+            if (
+                not getattr(attn.impl, "use_quant_flashmla", False)
+                or proj is None
+                or ln is None
+                or not isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod)
+                or getattr(proj, "bias", None) is not None
+                or proj.weight.ndim != 2
+                or proj.weight.dtype != torch.bfloat16
+                or proj.weight.device.type != "npu"
+                or attn.q_lora_rank is None
+                or attn.impl.kv_lora_rank != 512
+                or attn.impl.qk_rope_head_dim != 64
+                or ln.weight.dtype != torch.bfloat16
+                or ln.weight.shape != (512,)
+            ):
+                return
+            w_raw = proj.weight
+            w_nd = (
+                torch_npu.npu_format_cast(w_raw.t(), ACL_FORMAT_FRACTAL_ND).t()
+                if not w_raw.is_contiguous() and w_raw.stride(0) == 1
+                else torch_npu.npu_format_cast(w_raw, ACL_FORMAT_FRACTAL_ND)
+            )
+            if w_nd.shape[0] != attn.q_lora_rank + 576:
+                return
+            w_slices.append(w_nd[attn.q_lora_rank :].t())
+
+        w_5l_kn_nz = torch_npu.npu_format_cast(torch.cat(w_slices, dim=1), ACL_FORMAT_FRACTAL_NZ)
+        if hasattr(self, "_ctx_kv_w_kn_nz") and self._ctx_kv_w_kn_nz.shape == w_5l_kn_nz.shape:
+            self._ctx_kv_w_kn_nz.copy_(w_5l_kn_nz)
+        else:
+            self._ctx_kv_w_kn_nz = w_5l_kn_nz
+        self._ctx_kv_prolog_ready = True
+
     @torch.inference_mode()
     def precompute_and_store_context_kv(
         self,
@@ -229,6 +278,52 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
         if context_states.numel() == 0:
             return
         cos, sin = get_cos_and_sin_mla(context_positions)
+        if context_slot_mapping is not None and not hasattr(self, "_ctx_kv_prolog_ready"):
+            self._prepare_context_kv_prolog()
+
+        # Project all layers in one GEMM. Each layer retains its own normalization and scale.
+        if (
+            getattr(self, "_ctx_kv_prolog_ready", False)
+            and context_states.dtype == torch.bfloat16
+            and context_states.dim() == 2
+            and context_slot_mapping is not None
+        ):
+            writes = []
+            for idx, layer in enumerate(self.layers):
+                slots = (
+                    context_slot_mapping[idx]
+                    if isinstance(context_slot_mapping, (list, tuple))
+                    else context_slot_mapping
+                )
+                if slots is None:
+                    continue
+                cache = layer.self_attn.kv_cache
+                impl = layer.self_attn.impl
+                if not (
+                    isinstance(cache, torch.Tensor)
+                    and cache.dtype == torch.float8_e4m3fn
+                    and cache.shape[1:] in ((128, 1, 576), (1, 18, 128, 32))
+                    and slots.ndim == 1
+                    and slots.numel() == context_states.shape[0]
+                    and impl.use_mla_rope
+                    and not impl.use_pcp
+                    and impl._flashmla_writer_buffers is not None
+                    and impl._flashmla_writer_buffers[2].numel() >= context_states.shape[0]
+                    and impl._quant_flashmla_writer_scales is not None
+                ):
+                    break
+                writes.append((idx, impl, cache, slots))
+            else:
+                if not writes:
+                    return
+                kv_by_layer = torch.matmul(context_states, self._ctx_kv_w_kn_nz).split(576, dim=-1)
+                for idx, impl, cache, slots in writes:
+                    cache_views = split_flashmla_cache(cache, 512, quantized=True)
+                    impl.exec_kv_prefill(
+                        kv_by_layer[idx].contiguous(), cos, sin, cache_views, slots, return_bf16_kv=False
+                    )
+                return
+
         store_mla_draft_context_kv(self.layers, context_states, cos, sin, context_slot_mapping)
 
     def forward(
@@ -278,6 +373,7 @@ class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         align_draft_weights(self, self.model.context_proj, vllm_config)
+        self.model._prepare_context_kv_prolog()
 
     def configure_target_aux_hidden_capture(self, target_model: nn.Module) -> None:
         """Select the raw-prefix-sum inputs required by this MLA checkpoint."""
