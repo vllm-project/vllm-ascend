@@ -70,11 +70,16 @@ if key_pe is None:
     key_pe = existing_key_rope_path(kv, cos, sin)
 ```
 
-## Validation evidence
-
 ## Validation results
 
-The combined MLA Q/K device suite passed 24 cases, including exact output comparison and changed-input graph replay at T=1 and T=8. The device validation used Ascend 950DT, CANN 9.3.0 and vLLM 0.34.0.
+On Ascend 950DT with CANN 9.3.0, the expanded MLA Q and K RoPE fusion suite passed
+51/51 cases, including FULL graph replay with changed inputs at 12 and 16 decode
+tokens and fallback at 17. See [PR #39](https://github.com/tgrhn/vllm-ascend/pull/39)
+for the test details and benchmark results.
+
+In the earlier baseline run, the combined MLA Q/K device suite passed 24 cases,
+including exact output comparison and changed-input graph replay at T=1 and T=8. The
+device validation used Ascend 950DT, CANN 9.3.0 and vLLM 0.34.0.
 
 The paired operator benchmark used nine AB/BA groups and 20 calls per group. Synchronized wall medians include Python, allocation and dispatch.
 
