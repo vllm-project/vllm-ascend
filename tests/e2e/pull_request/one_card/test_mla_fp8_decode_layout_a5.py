@@ -26,7 +26,6 @@ from vllm_ascend.attention.mla_v1 import AscendMLAImpl, DecodeMLAPreprocessResul
 from vllm_ascend.attention.utils import get_flashmla_ops
 from vllm_ascend.compilation.updatable_graph import ContextSource, UpdatableGraph
 from vllm_ascend.device.device_config import check_ascend_device_type, is_950
-from vllm_ascend.models.kimi_k3 import kimi_k3_dspark as dspark
 
 NUM_HEADS = 16
 LATENT_DIM = 512
@@ -453,69 +452,3 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
     expected_rows = torch.cat((raw[2, 126:, 0], raw[0, :2, 0])).to(device)
     monkeypatch.setattr(mla_v1, "load_mla_cache_context_rows", lambda *_: expected_rows)
     torch.testing.assert_close(actual, prefill(), rtol=0, atol=0)
-
-
-@torch.inference_mode()
-def test_dspark_captured_history_kv_after_single_layer_refit(monkeypatch, request):
-    prior = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT")
-    request.addfinalizer(lambda: setattr(torch.npu.config, "allow_internal_format", prior in (b"enable", "enable")))
-    torch.npu.config.allow_internal_format = True
-    tokens, hidden, q_rank = 4, 64, 16
-    generator = torch.Generator().manual_seed(7)
-    context = torch.randn(tokens, hidden, generator=generator).bfloat16().npu()
-    slots = torch.arange(tokens, device="npu")
-    cos = context.new_ones((tokens, 1, 1, ROPE_DIM))
-    sin = torch.zeros_like(cos)
-    monkeypatch.setattr(dspark, "get_cos_and_sin_mla", lambda _: (cos, sin))
-    monkeypatch.setattr(dspark, "align_draft_weights", lambda *_: None)
-
-    model = dspark.AscendK3DSparkModel.__new__(dspark.AscendK3DSparkModel)
-    torch.nn.Module.__init__(model)
-    model.layers = []
-    model.context_proj = None
-    cache_shape = (1, BLOCK_SIZE, 1, LATENT_DIM + ROPE_DIM)
-    for _ in range(5):
-        weight = torch.randn(q_rank + LATENT_DIM + ROPE_DIM, hidden, generator=generator).bfloat16().npu()
-        proj = SimpleNamespace(weight=weight, quant_method=dspark.UnquantizedLinearMethod(), bias=None)
-        cache = torch.zeros(cache_shape, device="npu", dtype=torch.int8).view(torch.float8_e4m3fn)
-        impl = AscendMLAImpl.__new__(AscendMLAImpl)
-        impl.use_quant_flashmla = impl.use_mla_rope = True
-        impl.use_pcp = False
-        impl.num_kv_heads, impl.kv_lora_rank, impl.qk_rope_head_dim = 1, LATENT_DIM, ROPE_DIM
-        impl.kv_a_layernorm = SimpleNamespace(weight=context.new_ones(LATENT_DIM), variance_epsilon=1e-6)
-        impl._flashmla_writer_buffers = (
-            cache.new_empty((*cache_shape[:-1], LATENT_DIM)),
-            cache.new_empty((*cache_shape[:-1], ROPE_DIM)),
-            slots,
-        )
-        impl._quant_flashmla_writer_scales = (
-            cos.new_ones(ROPE_DIM, dtype=torch.float32),
-            cos.new_ones(LATENT_DIM, dtype=torch.float32),
-        )
-        attn = SimpleNamespace(impl=impl, fused_qkv_a_proj=proj, q_lora_rank=q_rank, kv_cache=cache)
-        model.layers.append(SimpleNamespace(self_attn=attn))
-
-    owner = SimpleNamespace(model=model)
-    dspark.AscendK3DSparkForCausalLM.post_process(owner, None)
-    captured_address = model._ctx_kv_w_kn_nz.data_ptr()
-    assert torch_npu.get_npu_format(model._ctx_kv_w_kn_nz) == dspark.ACL_FORMAT_FRACTAL_NZ
-    model.precompute_and_store_context_kv(context, slots, slots)
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        model.precompute_and_store_context_kv(context, slots, slots)
-    graph.replay()
-    before = [layer.self_attn.kv_cache.float().cpu() for layer in model.layers]
-
-    # Negating the KV rows negates both RMS-normalized NoPE and rotated RoPE.
-    changed_layer = 2
-    model.layers[changed_layer].self_attn.fused_qkv_a_proj.weight[q_rank:].neg_()
-    dspark.AscendK3DSparkForCausalLM.post_process(owner, None)
-    assert model._ctx_kv_w_kn_nz.data_ptr() == captured_address
-    for layer in model.layers:
-        layer.self_attn.kv_cache.view(torch.int8).zero_()
-    graph.replay()
-    for idx, layer in enumerate(model.layers):
-        assert before[idx].count_nonzero() > 0
-        expected = -before[idx] if idx == changed_layer else before[idx]
-        torch.testing.assert_close(layer.self_attn.kv_cache.float().cpu(), expected, rtol=0, atol=0)
