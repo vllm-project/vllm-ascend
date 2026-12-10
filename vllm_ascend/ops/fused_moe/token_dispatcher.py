@@ -27,9 +27,10 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
+from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
+from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -108,7 +109,7 @@ class MoETokenDispatcher(ABC, Generic[TMoECombineMetadata]):
 
 
 class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
-    def __init__(self, **kwargs):
+    def __init__(self, *, fused_mc2: bool = False, **kwargs):
         super().__init__(**kwargs)
         device_group = get_mc2_group().device_group
         # TODO: Try local_rank = ep_group.rank_in_group
@@ -130,7 +131,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         vllm_config = get_current_vllm_config()
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         tp_size = vllm_config.parallel_config.tensor_parallel_size
-        mc2_tokens_capacity = get_mc2_tokens_capacity()
+        mc2_tokens_capacity = get_mc2_tokens_capacity() if fused_mc2 else get_standard_mc2_capacity(tp_size)
         num_tokens_per_tp_rank = mc2_tokens_capacity // tp_size
         # Surface the per-rank capacity for CANN MegaMoe's get_symm_buffer
         # sizing (used by FusedMC2CommImpl._get_cann_symm_buffer). Without
@@ -148,6 +149,11 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # should_skip_allreduce_across_dp_group in a future refactor.
         skip_dp_sync = should_skip_allreduce_across_dp_group(vllm_config) and not requires_lmhead_dp_sync(vllm_config)
         self.global_bs = _max_global_bs if skip_dp_sync else 0
+
+        # Fault tolerance: the dead-rank mask is passed to the MC2 operators
+        # as an explicit elastic_info tensor on every call; dead ranks are
+        # excluded purely via elastic_info.
+        self.fault_tolerance_enabled = vllm_config.parallel_config.enable_fault_tolerance
 
     def refresh_hccl_group(self) -> None:
         """Refresh MC2 communicator metadata after HCCL groups are recreated."""
@@ -188,6 +194,8 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             "global_bs": self.global_bs,
             "expert_token_nums_type": expert_token_nums_type,
         }
+        if self.fault_tolerance_enabled:
+            kwargs_mc2["elastic_info"] = get_ep_all2all_manager().get_elastic_info()
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = token_dispatch_input.routing.mc2_mask
 
@@ -315,6 +323,10 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             "moe_expert_num": self.moe_expert_num,
             "global_bs": self.global_bs,
         }
+        if self.fault_tolerance_enabled:
+            # The combine's alltoallv spans the same EP group and must
+            # exclude dead ranks with the identical elastic_info tensor.
+            kwargs_mc2["elastic_info"] = get_ep_all2all_manager().get_elastic_info()
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = combine_metadata.mc2_mask
 

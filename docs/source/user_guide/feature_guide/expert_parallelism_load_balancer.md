@@ -97,7 +97,7 @@ vllm serve Qwen/Qwen3-30B-A3B \
   --eplb-config.num_redundant_experts 16
 ```
 
-vllm-ascend uses the upstream `EPLBConfig` fields:
+vLLM Ascend uses the upstream `EPLBConfig` fields:
 
 | Parameter | Required | Value range | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -205,24 +205,16 @@ computation for non-matching batches.
 Additional rules:
 
 - A value other than `all` requires `--enable-eplb`.
+- Phase-filtered collection is not supported with data parallelism
+  (`data_parallel_size > 1`) yet. Such deployments force the value back to
+  `all` with a startup warning.
 - Classification is performed once per batch. A batch containing any prefill
   request is classified entirely as prefill; otherwise it is decode. On
   disaggregated decode nodes, requests that recompute a prompt tail segment
   are not counted as prefill, so such batches are classified as decode.
-- A batch that does not match `load_collection_phase` still advances the
-  shared EPLB window, which keeps load-window slots, scheduling, and
-  communication aligned across data-parallel ranks. On the AllGather path a
-  non-matching source rank contributes zero load through its source mask, so
-  a step that mixes phases across data-parallel ranks is collected with every
-  source keeping its own phase decision. On the other MoE communication paths
-  (below) the window slot of a mixed-phase step is dropped when rearranging.
-- On MoE communication paths other than AllGather, the rank that holds an
-  expert counts its load and cannot tell which data-parallel rank sent a
-  token. Such a step is collected only when every active data-parallel rank in
-  the EP group matches `load_collection_phase`; a step that mixes phases
-  across ranks is skipped. Idle data-parallel ranks still execute tokens sent
-  by the other ranks, so their load is collected together with the active
-  ranks' load.
+- A batch that does not match `load_collection_phase` contributes zero load
+  but still advances the shared EPLB window. This keeps load-window slots,
+  scheduling, and communication aligned across data-parallel ranks.
 - If no rank has recorded fresh load since the last rearrangement (for
   example, `prefill` is selected but traffic is pure decode), the next
   rearrangement is skipped instead of running on an empty window.
@@ -246,11 +238,11 @@ observed per-step peak-to-mean rank-load ratio without writing to disk; before
 each subsequent rearrangement, global rank 0 updates the file only when the
 active committed placement achieves a strictly lower observed peak-to-mean
 ratio (requiring at least two rearrangement intervals in calibration runs).
-Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported.
+Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported; the constraints in the section below still apply.
 
 #### EPLB Constraints
 
-vllm-ascend supports asynchronous EPLB only and normalizes `use_async=false` to
+vLLM Ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
 - elastic expert parallelism,

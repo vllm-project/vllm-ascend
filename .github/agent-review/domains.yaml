@@ -13,7 +13,19 @@
 #   Until such an entry exists, the /.github owner is the fallback owner.
 #
 # Collect every domain with a matching glob. A file can match multiple domains.
+# Specialized domains (model-tutorial, feature-guide) add their checklist on
+# top of the coarse doc-quality domain; they do not replace it.
 domains:
+  - name: model-tutorial
+    description: model deployment tutorials under docs/source/tutorials/models/
+      that must follow the fixed chapter template
+    paths:
+      - "docs/source/tutorials/models/*.md"
+  - name: feature-guide
+    description: inference feature guides under docs/source/user_guide/feature_guide/
+      that must follow the fixed chapter template
+    paths:
+      - "docs/source/user_guide/feature_guide/*.md"
   - name: doc-quality
     description: documentation accuracy, completeness, readability and Chinese translations
     paths:
@@ -21,6 +33,7 @@ domains:
       - "README.zh.md"
       - "docs/*.md"
       - "vllm_ascend/ops/triton/docs/*.md"
+      - "vllm_ascend/ops/tilelang/docs/*.md"
       - "docs/source/locale/zh_CN/LC_MESSAGES/*.po"
   - name: ci
     description: CI workflows, bot jobs, runner images, test selection
@@ -59,3 +72,18 @@ domains:
       - "tests/ut/spec_decode/**"
       - "tests/ut/_310p/spec_decode/**"
       - "tests/e2e/**/spec_decode/**"
+  - name: triton
+    description: Triton operator contracts, kernel indexing, numerics and specialization
+    paths:
+      - "vllm_ascend/ops/triton/**"
+      - "tests/ut/ops/**"
+      - "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/**"
+  - name: tilelang
+    description: TileLang operator contracts, 950PR&950DT Products kernel design, numerics and specialization
+    paths:
+      - "vllm_ascend/ops/tilelang/**"
+      - "vllm_ascend/model_executor/warmup/kernel_warmup.py"
+      - "tests/ut/ops/tilelang/**"
+      - "tests/ut/model_executor/warmup/*tilelang*.py"
+      - "tests/e2e/pull_request/one_card/test_tilelang_integration.py"
+      - "tests/e2e/nightly/single_node/ops/tilelang/**"

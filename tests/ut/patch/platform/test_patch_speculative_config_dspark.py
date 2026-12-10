@@ -14,6 +14,7 @@ from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
 from vllm_ascend.patch.platform import patch_speculative_config
 from vllm_ascend.patch.platform.patch_speculative_config import _normalize_deepseek_dspark_draft
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_legacy_qwen3_dspark_config_uses_qwen3_loader():
@@ -88,6 +89,9 @@ class _DraftModelConfig(SimpleNamespace):
     # These fixtures model self-contained DSpark drafts, as declared by the
     # Kimi/Qwen model classes; None would select the DeepSeek target-config path.
     speculator_config_class = "vllm.v1.worker.gpu.spec_decode.dspark.config.DSparkSpeculatorConfig"
+
+    if not vllm_version_is("0.34.0"):
+        verify_eplb_config = ModelConfig.verify_eplb_config
 
     @property
     def architectures(self):
@@ -393,9 +397,8 @@ def test_deepseek_v41_dspark_keeps_expert_count_when_optional_field_is_absent():
     assert draft_model_config.model_arch_config.num_experts_per_token == 6
 
 
-def test_minimax_dspark_draft_config_short_circuits_the_generic_override(monkeypatch):
-    # The generic override rewrites minimax_m3_vl configs into MTP drafts;
-    # the DSpark draft must be normalized before it reaches that branch.
+def test_minimax_dspark_draft_config_uses_upstream_override(monkeypatch):
+    # Native MiniMax DSpark normalization is delegated to upstream.
     seen = []
 
     def record_and_return(config, *args, **kwargs):
@@ -403,14 +406,11 @@ def test_minimax_dspark_draft_config_short_circuits_the_generic_override(monkeyp
         return config
 
     monkeypatch.setattr(patch_speculative_config, "_orig_hf_config_override", record_and_return)
-    monkeypatch.setattr(
-        "vllm_ascend.models.minimax_m3.minimax_m3_dspark.draft_hf_override", lambda hf_config: "normalized"
-    )
 
     draft = SimpleNamespace(model_type="minimax_m3_vl", architectures=["DSparkMiniMaxDraftModel"])
-    assert patch_speculative_config.SpeculativeConfig.hf_config_override(draft) == "normalized"
+    assert patch_speculative_config.SpeculativeConfig.hf_config_override(draft) is draft
 
     # Non-draft minimax configs keep going through the generic override.
     target = SimpleNamespace(model_type="minimax_m3_vl", architectures=["MiniMaxM3SparseForConditionalGeneration"])
     patch_speculative_config.SpeculativeConfig.hf_config_override(target)
-    assert seen == [target]
+    assert seen == [draft, target]

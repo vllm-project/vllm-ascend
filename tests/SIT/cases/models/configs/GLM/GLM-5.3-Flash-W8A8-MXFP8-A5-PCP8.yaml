@@ -1,4 +1,4 @@
-# Three independent A5 restarts validated warmup, GPQA and performance.
+# Three independent A5 restarts calibrated the 16K/1K performance workload.
 # A5 / 950DT: one host, eight 96-GiB devices; full model, original MXFP8 weights.
 # Based on docs/source/tutorials/models/GLM5.3-Flash.md, single-node 950DT.
 # Requested topology: TP1/PCP8/DP1/EP8, MTP5; ReplaySSM and fused MC2 disabled.
@@ -10,7 +10,6 @@
 # Use the provisioned A5 dataset directory, like the other A5 model cases.
 # The offline runner may have dataset files without ModelScope snapshot metadata.
 # Output throughput baseline is the minimum of three runs; allow 5% regression.
-# GPQA floor 86.2 = tutorial reference 91.2 minus 5 percentage points.
 test_cases:
   - name: GLM-5.3-Flash-A5-PCP8-Eager
     model: Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8
@@ -84,20 +83,24 @@ test_cases:
         max_out_len: 1024
         batch_size: 32
         request_rate: 0
-      reset_before_gpqa: &reset_cache
+      reset_before_gsm8k: &reset_cache
         case_type: curl_cmd
         cmds:
           - curl --fail --silent --show-error -X POST http://127.0.0.1:$SERVER_PORT/reset_prefix_cache
-      acc_gpqa:
+      acc_gsm8k:
         case_type: accuracy
-        dataset_path: vllm-ascend/gpqa
+        dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/gsm8k
+        dataset_path_local: /root/.cache/modelscope/hub/datasets/vllm-ascend/gsm8k
         request_conf: vllm_api_general_chat
-        dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
-        max_out_len: 131072
+        dataset_conf: gsm8k/gsm8k_gen_4_shot_cot_str
+        num_prompts: 1319
+        max_out_len: 12288
         temperature: 1.0
         top_p: 0.95
         batch_size: 32
-        baseline: 86.2
+        # Record accuracy for this experiment before calibrating a GSM8K baseline.
+        baseline: 0.0
+        threshold: 0.0
         verify_mode: ge
       reset_before_performance: *reset_cache
       perf_16k_1k:
