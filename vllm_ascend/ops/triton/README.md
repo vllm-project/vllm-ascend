@@ -165,8 +165,9 @@ configuration rather than the runner input or sampling interface.
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |
-| [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | Model/attention primitive; [compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) |
+| [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
 | [qwen4_exp/qsa_indexer_metadata.py](qwen4_exp/qsa_indexer_metadata.py) | [QSA token coordinates and paired raw and compressed cache slots](docs/build_qsa_indexer_metadata.md) |
+| [qwen4_exp/union_cache.py](qwen4_exp/union_cache.py) | [QSA Union page selection, restoration and current-token overlay](docs/union_cache.md) |
 | [rms_norm.py](rms_norm.py) | Model/attention primitive or shared utility |
 | [rope.py](rope.py) | Model/attention primitive or shared utility |
 | [sfa_indexer_store.py](sfa_indexer_store.py) | Indexer cache publication; see [operator documentation](docs/sfa_indexer_store.md). |
