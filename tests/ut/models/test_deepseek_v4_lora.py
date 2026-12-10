@@ -15,10 +15,11 @@ from vllm.lora.lora_weights import LoRALayerWeights
 from vllm.lora.model_manager import LoRAModelManager
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
+from vllm_ascend.lora.custom_layer import AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.lora.utils import refresh_all_lora_classes, register_lora_wrappers
-from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorLinear, AscendCompressorLinearWithLoRA
-from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoA, AscendDeepseekV4GroupedWoAWithLoRA
-from vllm_ascend.models.deepseek_v4.model import AscendDeepseekV4ForCausalLM
+from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorLinear
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoA
+from vllm_ascend.models.deepseek_v4.model import AscendDeepseekV4ForCausalLM, DeepseekV4Attention
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules, dsa_forward
 
 
@@ -87,7 +88,6 @@ def test_grouped_projection_constructor_inherits_tp_group_metadata():
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(o_groups=4, o_lora_rank=3)),
     )
     with (
-        patch("vllm_ascend.models.deepseek_v4.grouped_wo_a.get_current_vllm_config", return_value=config),
         patch("vllm_ascend.ops.linear.get_current_vllm_config", return_value=config),
         patch("vllm_ascend.ops.linear.get_parallel_op", return_value=(None, 1, 2)),
         patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=1),
@@ -209,19 +209,18 @@ def test_grouped_wo_a_mixed_adapters_preserves_tp_groups(tp_size, tp_rank, fully
 
 
 @pytest.mark.parametrize("prefill_size,decode_size,otp", [(2, 1, False), (1, 2, False), (1, 1, True)])
-def test_grouped_wo_a_rejects_unmapped_token_exchange(prefill_size, decode_size, otp):
+def test_compressor_only_lora_rejects_unmapped_token_exchange_during_attention_init(prefill_size, decode_size, otp):
     config = SimpleNamespace(
-        lora_config=object(),
+        lora_config=SimpleNamespace(target_modules=["wkv", "wgate"]),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=prefill_size, decode_context_parallel_size=decode_size
         ),
     )
     with (
-        patch("vllm_ascend.models.deepseek_v4.grouped_wo_a.get_current_vllm_config", return_value=config),
-        patch("vllm_ascend.models.deepseek_v4.grouped_wo_a.oproj_tp_enable", return_value=otp),
+        patch("vllm_ascend.lora.custom_layer.oproj_tp_enable", return_value=otp),
         pytest.raises(NotImplementedError, match="adapter mappings"),
     ):
-        AscendDeepseekV4GroupedWoA(4, 12)
+        DeepseekV4Attention(vllm_config=config, config=SimpleNamespace())
 
 
 def test_dsa_forward_refreshes_projection_aliases_after_lora_wrapping():
@@ -326,8 +325,8 @@ def test_dsa_applies_adapter_loaded_with_target_allowlist(monkeypatch, target, i
     if targets_alias:
         assert owner.wo_a is base
     elif target == module_name:
-        # The real manager intentionally leaves the non-matching alias unwrapped.
-        assert owner.dsa_attn.wo_a is base
+        # Newer managers also rewire untargeted aliases to the registered wrapper.
+        assert owner.dsa_attn.wo_a is base or owner.dsa_attn.wo_a is projection
     manager.add_adapter(LoRAModel(1, 2, {module_name: LoRALayerWeights(module_name, 2, 2, a, b)}))
     manager.activate_adapter(1)
 

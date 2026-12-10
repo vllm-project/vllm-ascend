@@ -56,9 +56,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.distributed.parallel_state import get_otp_group
+from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
-from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoAWithLoRA, grouped_wo_a_projection
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
 from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod

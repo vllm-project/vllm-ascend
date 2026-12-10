@@ -16,11 +16,11 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_deepseek_v4_co
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.lora.custom_layer import AscendCompressorLinearWithLoRA
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.deepseek_v4.compressor import (
     AscendCompressorLinear,
-    AscendCompressorLinearWithLoRA,
     AscendCompressorMetadata,
     Compressor,
 )

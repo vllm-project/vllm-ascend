@@ -33,7 +33,6 @@ from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.lora.layers import ReplicatedLinearWithLoRA
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -53,9 +52,6 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_dev
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-
-if typing.TYPE_CHECKING:
-    from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
 _PROJECTED_OWNERS_CACHE_KEY = "dsv4_projected_compressor_owners_cache"
 
@@ -161,24 +157,6 @@ class AscendCompressorLinear(AscendReplicatedLinear):
         if hidden_states.device.type == "cpu":
             return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
         return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
-
-
-class AscendCompressorLinearWithLoRA(ReplicatedLinearWithLoRA):
-    def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        output = self.base_layer(x)
-        # The compressor accumulates its base projection in FP32, whereas
-        # Punica expands in the adapter dtype. Add the two only after expand.
-        # DSA serializes compressor adapters, so all layers can reuse this
-        # scratch after adding it to their independently owned FP32 output.
-        punica = typing.cast("PunicaWrapperNPU", self.punica_wrapper)
-        delta = punica.get_lora_delta_buffer(
-            output.shape[0], output.shape[1], self.lora_b_stacked[0].dtype, output.device
-        )
-        return output.add_(self._apply_lora_to_output(x, delta))
-
-    @classmethod
-    def can_replace_layer(cls, source_layer, lora_config, packed_modules_list, model_config=None) -> bool:
-        return type(source_layer) is AscendCompressorLinear
 
 
 class Compressor(nn.Module):
