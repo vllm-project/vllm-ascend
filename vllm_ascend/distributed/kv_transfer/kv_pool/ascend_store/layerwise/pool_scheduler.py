@@ -38,7 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
 
 
-_MEMCACHE_LOOKUP_WORKERS = 4
+_MEMCACHE_LOOKUP_WORKERS = 18
 _MEMCACHE_LOOKUP_MAX_AGE_NS = 500_000_000
 
 
