@@ -1675,7 +1675,8 @@ class NPUWorker(GPUWorker):
                 validate = getattr(module, "validate_weight_reload", None)
                 if validate is not None:
                     validate()
-        self.model_runner.reload_weights(*args, **kwargs)
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
 
