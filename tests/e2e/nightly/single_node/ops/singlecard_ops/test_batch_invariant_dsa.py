@@ -126,6 +126,34 @@ def test_device_entry_native_vs_bi(counts, heads, replay, monkeypatch):
             torch.testing.assert_close(actual.cpu(), eager.cpu(), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("flags", [
+    {},
+    {"enable_mlapo": False},
+    {"enable_sparse_sfa_c8": False},
+    {"enable_mlapo": True, "enable_sparse_sfa_c8": False},
+    {"enable_mlapo": False, "enable_sparse_sfa_c8": True},
+], ids=["both-missing", "c8-missing", "mlapo-missing", "mlapo-enabled", "c8-enabled"])
+def test_attention_unknown_or_enabled_flags_keep_native(flags, monkeypatch):
+    from vllm_ascend.device.device_op import DeviceOperator
+    from vllm_ascend.ops.triton.batch_invariant import dsa
+
+    impl = SimpleNamespace(qk_rope_head_dim=64, scale=576**-0.5, **flags)
+    q = torch.ones((1, 16, 512), device="npu", dtype=torch.bfloat16)
+    k = q.new_ones((1, 128, 1, 512))
+    ids = torch.full((1, 1, 2048), -1, dtype=torch.int32, device="npu")
+    ids[..., 0] = 0
+    length = ids.new_tensor([1])
+    meta = SimpleNamespace(block_table=ids.new_tensor([[0]]))
+    monkeypatch.setattr(DeviceOperator, "dsa_backend", dsa)
+    native = torch.ops._C_ascend.npu_sparse_flash_attention
+    with patch.object(torch.ops._C_ascend, "npu_sparse_flash_attention", wraps=native) as fallback, \
+         patch.object(dsa, "npu_sparse_flash_attention", side_effect=AssertionError("unexpected BI dispatch")):
+        out = DeviceOperator.execute_sparse_flash_attention_process(
+            impl, q, q[..., :64].contiguous(), (k, k[..., :64].contiguous()), ids, meta, length, length)
+    fallback.assert_called_once()
+    torch.testing.assert_close(out.cpu(), torch.ones_like(out, device="cpu"), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("counts,lens", [((1, 1), (730, 700)), ((2, 3), (730, 700)),
                                         ((128, 129), (730, 700)), ((1, 1), (0, 700)),
                                         ((1, 1), (2190, 700))])
