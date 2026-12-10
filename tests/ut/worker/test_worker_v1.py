@@ -503,6 +503,7 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
         worker.model_runner = MagicMock()
         worker.model_runner.model.named_buffers.return_value = []
+        worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
         worker.sleep_wakeup_manager = MagicMock()
         _attach_sleep_backend(worker)
 
@@ -784,8 +785,8 @@ class TestNPUWorker(TestBase):
             worker.parallel_config.enable_fault_tolerance = False
             worker.vllm_config = MagicMock()
             worker.vllm_config.kv_transfer_config = None
-            worker.cache_config = MagicMock()
-            worker.cache_config.gpu_memory_utilization = 0.5
+            worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
+            worker.cache_config = CacheConfig(gpu_memory_utilization=0.5)
 
             # Test _init_device
             with (
@@ -2152,6 +2153,7 @@ class TestNPUWorker(TestBase):
 
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
+            worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
             worker.model_runner = MagicMock()
 
             worker.reload_weights(weights_path="/tmp/weights", is_checkpoint_format=True)
@@ -2167,6 +2169,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         worker = object.__new__(NPUWorker)
         worker.weight_transfer_engine = engine
+        worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
         worker._weight_update_active = False
         worker._static_kernel_runtime_initialized = False
         worker._weight_update_is_draft = False
