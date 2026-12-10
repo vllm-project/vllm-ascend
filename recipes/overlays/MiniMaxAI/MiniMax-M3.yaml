@@ -265,6 +265,13 @@ guide_sections:
     the Ascend proxy. The default `ROUTER_PORT` is 8009 for the sub-1M presets
     and 18919 for A3 1M.
 
+    For [PD with a KV cache pool](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#532-prefill-decode-disaggregation-with-kv-cache-pool),
+    use the tutorial's per-rank scripts. Both roles pass `--disable-hybrid-kv-cache-manager`
+    and use `MultiConnector` with `MooncakeConnectorV1` and `AscendStoreConnector`.
+    Set `HCCL_BUFFSIZE` to 1024 on A3 Prefill, 256 on 950DT Prefill and 2048 on
+    either Decode host. Set `lookup_rpc_port` to `37000 + DP_RANK` for Prefill
+    and `37100 + DP_RANK` for Decode.
+
     The 950DT SuperPod (UB) presets default to one Prefill and one Decode
     node. The three-node preset adds a second Decode node for 24 NPUs in
     total. Each Decode node runs two TP4 ranks in the same DP4 group.
@@ -352,6 +359,7 @@ presets:
     default: true
     env: *ascend_aiv
     args:
+      - --disable-hybrid-kv-cache-manager
       - --speculative-config
       - &ascend_a5_dspark '{"model":"nv-community/MiniMax-M3-DSpark","method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","enforce_eager":true}'
   ascend_w8a8_1m:
@@ -367,6 +375,7 @@ presets:
     remove_args: &ascend_w8a8_1m_remove
       [--api-server-count, --limit-mm-per-prompt, --enable-prefix-caching]
     args: [
+      --disable-hybrid-kv-cache-manager,
       --port, '8000', --pipeline-parallel-size, '4', --data-parallel-size, '1',
       --max-model-len, '1049600', --max-num-seqs, '1',
       --max-num-batched-tokens, '8192', --long-prefill-token-threshold, '8192',
@@ -395,6 +404,7 @@ presets:
     select: *ascend_single_1m_select
     remove_args: [--enable-expert-parallel, --async-scheduling, --enable-prefix-caching]
     args: [
+      --disable-hybrid-kv-cache-manager,
       --port, '31050', --pipeline-parallel-size, '1',
       --data-parallel-size, '1', --kv-cache-dtype-skip-layers, '0', '1', '2',
       --max-model-len, '1048576', --max-num-seqs, '1', --max-num-batched-tokens, '2048',
@@ -423,6 +433,7 @@ presets:
     select: *ascend_single_1m_select
     remove_args: [--enable-expert-parallel, --async-scheduling, --enable-prefix-caching, --limit-mm-per-prompt]
     args: [
+      --disable-hybrid-kv-cache-manager,
       --port, '31050', --pipeline-parallel-size, '2', --data-parallel-size, '1',
       --kv-cache-dtype-skip-layers, '0', '1', '2', --max-model-len, '1048576',
       --max-num-seqs, '1', --max-num-batched-tokens, '8192',
@@ -585,6 +596,7 @@ presets:
     default: true
     select: *ascend_pd_select
     args: &ascend_a5_pd_args
+      - --disable-hybrid-kv-cache-manager
       - --speculative-config
       - *ascend_a5_dspark
       - --host
@@ -683,6 +695,7 @@ presets:
     select: *ascend_pd_select
     remove_args: *ascend_w8a8_1m_remove
     args:
+      - --disable-hybrid-kv-cache-manager
       - --max-model-len
       - '1049600'
       - --max-num-seqs
