@@ -322,7 +322,7 @@ class AscendEplbState(_eplb_state.EplbState):
         self._placement_model_roles: dict[str, str] = {}
         self._last_included_load_steps: torch.Tensor | None = None
         self._has_local_load_windows = False
-        self._record_local_window_in_step = False
+        self._local_window_write_pending = False
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
@@ -789,33 +789,38 @@ class AscendEplbState(_eplb_state.EplbState):
                         self._load_stats_window_start_index + 1
                     ) % self.expert_load_window_size
                 self._load_stats_window_write_index = (index + 1) % self.expert_load_window_size
-        self._record_local_window_in_step = getattr(self, "_has_local_load_windows", False) and not (
+        self._local_window_write_pending = getattr(self, "_has_local_load_windows", False) and not (
             is_dummy or is_profile
         )
         try:
             super().step(is_dummy=is_dummy, is_profile=is_profile, log_stats=log_stats)
         finally:
-            self._record_local_window_in_step = False
+            self._local_window_write_pending = False
 
     def _should_record_current_step(self, log_stats: bool = False) -> bool:
         should_record = super()._should_record_current_step(log_stats=log_stats)
-        if not self._record_local_window_in_step:
+        if not self._local_window_write_pending:
             return should_record
 
-        # Both pinned upstream steps check this first after balancedness logging,
-        # immediately before copying the pass. Consume the flag here so the
-        # later check that sets the next forward's gate uses the regular result.
-        self._record_local_window_in_step = False
-        if should_record:
-            cursor = self.expert_load_window_step
-            for model_state in self.model_states.values():
-                load_pass = model_state.expert_load_pass
-                slots = getattr(model_state, "_local_load_window_slice", None)
-                sample = load_pass if slots is None else load_pass[..., slots]
-                model_state.expert_load_window[cursor].copy_(sample)
-                load_pass.zero_()
-            self.expert_load_window_step = (cursor + 1) % self.expert_load_window_size
+        # Upstream first checks the gate after balancedness logging, just before
+        # writing history. The next-forward gate must use the regular result.
+        self._local_window_write_pending = False
+        if not should_record:
+            return False
+
+        self._write_local_load_window()
+        # This sample has already been written. Skip the upstream copy.
         return False
+
+    def _write_local_load_window(self) -> None:
+        cursor = self.expert_load_window_step
+        for model_state in self.model_states.values():
+            load_pass = model_state.expert_load_pass
+            slots = getattr(model_state, "_local_load_window_slice", None)
+            sample = load_pass if slots is None else load_pass[..., slots]
+            model_state.expert_load_window[cursor].copy_(sample)
+            load_pass.zero_()
+        self.expert_load_window_step = (cursor + 1) % self.expert_load_window_size
 
     def _sync_load_pass(self, *args: Any, **kwargs: Any) -> list[torch.Tensor]:
         """Observability hook point; upstream owns the behaviour.

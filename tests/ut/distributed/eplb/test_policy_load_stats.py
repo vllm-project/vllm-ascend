@@ -217,12 +217,12 @@ def _new_stair_state(window_size):
     state._should_record_value = False
     state._pending_balancedness = deque()
     state._has_local_load_windows = False
-    state._record_local_window_in_step = False
+    state._local_window_write_pending = False
     state.model_states = {}
     return state
 
 
-def _stair_state(rank, compact):
+def _stair_state(rank, compact_models=()):
     state = _new_stair_state(window_size=4)
     for name, physical_to_logical in {
         "target": torch.tensor([[0, 1, 2, 0], [2, 1, 0, 1]]),
@@ -239,12 +239,13 @@ def _stair_state(rank, compact):
         )
         state.model_states[name] = model_state
         state._initialize_load_stats_state(model_state)
-        if compact:
+        if name in compact_models:
             state._init_local_load_window(model_state, 2, rank)
     return state
 
 
-def test_local_stair_window_matches_full_window_through_upstream_step(monkeypatch):
+@pytest.mark.parametrize("compact_models", [("target", "draft"), ("target",)], ids=["both-local", "mixed-widths"])
+def test_local_stair_window_matches_full_window_through_upstream_step(monkeypatch, compact_models):
     ranks = [SimpleNamespace(size=lambda: 2, rank=lambda rank=rank: rank) for rank in range(2)]
     groups = [
         SimpleNamespace(world_size=2, rank_in_group=rank, device_group=device_group, cpu_group=object())
@@ -263,8 +264,8 @@ def test_local_stair_window_matches_full_window_through_upstream_step(monkeypatc
         return values
 
     monkeypatch.setattr(AscendEplbState, "_allreduce_list", reduce_log_passes)
-    full_states = [_stair_state(rank, compact=False) for rank in range(2)]
-    compact_states = [_stair_state(rank, compact=True) for rank in range(2)]
+    full_states = [_stair_state(rank) for rank in range(2)]
+    compact_states = [_stair_state(rank, compact_models) for rank in range(2)]
     rank_counts = (
         {"target": torch.tensor([[1, 80], [70, 2]]), "draft": torch.tensor([[3, 5, 7]])},
         {"target": torch.tensor([[2, 1], [1, 1]]), "draft": torch.tensor([[11, 13, 2000]])},
@@ -289,6 +290,12 @@ def test_local_stair_window_matches_full_window_through_upstream_step(monkeypatc
                     slots = slice(rank * width, (rank + 1) * width)
                     if eligible:
                         model_state.expert_load_pass[..., slots] = rank_counts[rank][name] * (sample + 1)
+                if sample == 0:
+                    target = state.model_states["target"]
+                    assert state._should_record_current_step(log_stats=True)
+                    assert state.expert_load_window_step == 0
+                    assert not target.expert_load_window.any()
+                    assert target.expert_load_pass[0, 2 * rank].item() == rank_counts[rank]["target"][0, 0].item()
                 state.step(log_stats=True)
                 assert state.expert_load_window_step == (sample + 1) % state.expert_load_window_size
                 assert state.should_record_tensor.item()
@@ -298,9 +305,15 @@ def test_local_stair_window_matches_full_window_through_upstream_step(monkeypatc
                 local_model = compact.model_states[name]
                 width = rank_counts[rank][name].shape[-1]
                 slots = slice(rank * width, (rank + 1) * width)
-                assert local_model._local_load_window_slice == slots
-                assert local_model.expert_load_window.shape[-1] == width
-                torch.testing.assert_close(local_model.expert_load_window, full_model.expert_load_window[..., slots])
+                if name in compact_models:
+                    assert local_model._local_load_window_slice == slots
+                    assert local_model.expert_load_window.shape[-1] == width
+                    torch.testing.assert_close(
+                        local_model.expert_load_window, full_model.expert_load_window[..., slots]
+                    )
+                else:
+                    assert not hasattr(local_model, "_local_load_window_slice")
+                    torch.testing.assert_close(local_model.expert_load_window, full_model.expert_load_window)
     assert len(logged_passes) == 8
     assert logged_passes[0].any()
     for full_index, compact_index in ((0, 2), (1, 3), (4, 6), (5, 7)):
