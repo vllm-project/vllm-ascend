@@ -55,21 +55,30 @@ tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
 | `pages`, `destinations`, `restore_indices` | Input | Contiguous integer vectors | Mapping from the planner. The bounded single-request path also permits padded entries. |
 | Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, H, D]` | Temporary storage owned by this call |
 
-For channel `d`, restore K by multiplying the E4M3 payload by the E8M0
+For MXFP8, restore channel `d` of K by multiplying the E4M3 payload by the E8M0
 scale at `d // 32` for that token. Restore V using the first copy of the
 static scale at channel `d`. Multiplication uses FP32 before conversion to
-BF16. Four programs per KV head restore a page in tiles of 32 tokens. The scatter then
-copies each current row to its nonnegative destination, overwriting any
-restored value there. Only visible rows can be consumed. An empty page list
-returns a single zero page for each output.
+BF16. Four programs per KV head restore a page in tiles of 32 tokens.
+
+For INT8 C8, `_restore_int8_pages` restores K by multiplying the INT8 payload
+`[P, 128, H, D]` by the per-token FP32 K scale `[P, H, 128, 1]` and restores V
+by multiplying the INT8 payload by the calibrated per-channel FP32 `v_scale`
+`[H, D]` in FP32 before converting to BF16, processing 64-token tiles per KV
+head (`_RESTORE_INT8_ROWS = 64`).
+
+In both formats, `_scatter_current` then copies each current BF16 row to its
+nonnegative destination within `[0, max(M, 1) * 128)`, overwriting any restored
+value there. Only visible rows can be consumed. An empty page list returns a
+single zero page for each output.
 
 ## Constraints
 
 - `H` is the local KV head count and `D = 256`. The table shows NHD.
-  HND swaps the two axes after the page axis for all four cache tensors
-  and both restored outputs. Current rows stay token-major. K and V share the
-  same page stride and each page is internally contiguous. Scale regions are
-  contiguous.
+  For MXFP8, HND swaps the two axes after the page axis for all four cache
+  tensors and both restored outputs. INT8 C8 K/V pages and restored outputs are
+  NHD-only (`[P, 128, H, D]`, with 4D HND FP32 K scales `[P, H, 128, 1]`).
+  Current rows stay token-major. K and V share the same page stride and each
+  page is internally contiguous. Scale views are dense per page.
 - The planner can use request pages when `N * G >= 16384` and either the
   table has at most 4,096 entries or the CPU bound covers at most 32,768
   active logical pages. A dense request plan can also select this path
@@ -96,6 +105,7 @@ The shared-prefix attention comparison also requires the Ascend custom operators
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_union_cache.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
 ```
 
 The reference constructs the expected BF16 pages directly and overlays

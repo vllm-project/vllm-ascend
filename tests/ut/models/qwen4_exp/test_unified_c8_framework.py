@@ -14,9 +14,10 @@ import torch
 
 from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
-from vllm_ascend.models.qwen4_exp import qsa, union_layout
+from vllm_ascend.models.qwen4_exp import c8_formats, qsa, union_layout
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
     QSAInt8C8Spec,
@@ -34,7 +35,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
-def test_int8_recipe_is_recognized_and_validated():
+def test_int8_recipe_is_recognized_and_validated(monkeypatch):
     prefix = "model.layers.0.self_attn"
     quant = SimpleNamespace(
         quant_description={
@@ -46,7 +47,93 @@ def test_int8_recipe_is_recognized_and_validated():
     indexer = resolve_qsa_indexer_format(quant, prefix, main_format=fmt)
     assert fmt is QSAKVCacheFormat.INT8_C8
     assert indexer is QSAIndexerFormat.INT8_DYNAMIC
-    qsa.validate_qsa_format_hardware_support(fmt, indexer)
+
+    monkeypatch.setattr(torch.npu, "is_available", lambda: True)
+    a3_caps = {HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION, HardwareCapability.NATIVE_INT8_SPARSE}
+    a5_caps = {HardwareCapability.INDEXER_QUANT_CACHE}
+    a3_profile = SimpleNamespace(supports=lambda cap: cap in a3_caps, supports_weight_format=lambda wf: False)
+    a5_profile = SimpleNamespace(
+        supports=lambda cap: cap in a5_caps,
+        supports_weight_format=lambda wf: wf is WeightFormat.MXFP8,
+    )
+
+    monkeypatch.setattr(c8_formats, "get_current_hardware_profile", lambda: a3_profile)
+    qsa.validate_qsa_format_hardware_support(QSAKVCacheFormat.INT8_C8, QSAIndexerFormat.INT8_DYNAMIC)
+    with pytest.raises(ValueError, match="MXFP8"):
+        qsa.validate_qsa_format_hardware_support(QSAKVCacheFormat.MXFP8_C8, QSAIndexerFormat.BF16)
+    with pytest.raises(ValueError, match="INDEXER_QUANT_CACHE"):
+        qsa.validate_qsa_format_hardware_support(QSAKVCacheFormat.BF16, QSAIndexerFormat.FP8_E4M3)
+
+    monkeypatch.setattr(c8_formats, "get_current_hardware_profile", lambda: a5_profile)
+    qsa.validate_qsa_format_hardware_support(QSAKVCacheFormat.MXFP8_C8, QSAIndexerFormat.FP8_E4M3)
+    with pytest.raises(ValueError, match="INT8 sparse attention"):
+        qsa.validate_qsa_format_hardware_support(QSAKVCacheFormat.INT8_C8, QSAIndexerFormat.BF16)
+    with pytest.raises(ValueError, match="INT8 sparse indexer"):
+        qsa.validate_qsa_format_hardware_support(QSAKVCacheFormat.BF16, QSAIndexerFormat.INT8_DYNAMIC)
+
+
+def test_int8_skip_layers_and_hisparse_guard(monkeypatch):
+    def init_indexer(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.index_head_dim = 128
+        self.index_n_heads = 4
+        self.raw_key_cache = SimpleNamespace()
+        self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
+
+    def init_attention(self, *, prefix, quant_config, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.head_dim = 256
+        self.num_kv_heads = 1
+        self.total_num_kv_heads = 2
+        self.kv_cache_dtype = "auto"
+        self.kv_cache_torch_dtype = torch.bfloat16
+        self.attn_backend = qsa.AscendQSABackend
+        self.impl = SimpleNamespace()
+        self.indexer = qsa.upstream_qsa.QSAIndexer(prefix=f"{prefix}.indexer", quant_config=quant_config)
+
+    monkeypatch.setattr(qsa.upstream_indexer.QSAIndexer, "__init__", init_indexer)
+    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
+    monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *args: None)
+    monkeypatch.setattr(qsa, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(qsa, "get_tensor_model_parallel_rank", lambda: 0)
+
+    target_prefix = "model.layers.0.self_attn"
+    draft_prefix = "model.mtp.layers.48.self_attn"
+    quant = SimpleNamespace(
+        quant_description={
+            f"{target_prefix}.quant_type": "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL",
+            f"{target_prefix}.indexer.quant_type": "QK_INT8_DYNAMIC",
+            f"{draft_prefix}.quant_type": "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL",
+            f"{draft_prefix}.indexer.quant_type": "QK_INT8_DYNAMIC",
+        }
+    )
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=256, kv_cache_dtype_skip_layers=["48"]),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type="qwen4_exp")),
+    )
+    target = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=target_prefix, quant_config=quant)
+    draft = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=draft_prefix, quant_config=quant)
+
+    assert target.qsa_kv_format is QSAKVCacheFormat.INT8_C8
+    assert target.kv_cache_torch_dtype == torch.int8
+    assert target.indexer.qsa_indexer_format is QSAIndexerFormat.INT8_DYNAMIC
+    assert hasattr(target, "fa_v")
+
+    assert draft.qsa_kv_format is QSAKVCacheFormat.BF16
+    assert draft.kv_cache_torch_dtype == torch.bfloat16
+    assert draft.indexer.qsa_indexer_format is QSAIndexerFormat.BF16
+    assert not hasattr(draft, "fa_v")
+
+    hisparse_cfg = SimpleNamespace(
+        cache_config=config.cache_config,
+        attention_config=SimpleNamespace(hisparse_config=object()),
+        parallel_config=config.parallel_config,
+        model_config=config.model_config,
+    )
+    with pytest.raises(NotImplementedError, match="HiSparse"):
+        qsa.AscendQwen4ExpQSAAttention(vllm_config=hisparse_cfg, prefix=target_prefix, quant_config=quant)
 
 
 def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):

@@ -19,7 +19,7 @@ QLI_V2_QUERY_HEADS = 32
 QLI_V2_MAX_QUERY_HEADS = 64
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_rows", "blocks_per_core"))
 def _quantize_c8_query(
     query,
     codes,
@@ -78,7 +78,18 @@ def quantize_qsa_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     return codes, scales
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "rows",
+        "num_requests",
+        "table_width",
+        "table_row_stride",
+        "table_column_stride",
+        "request_stride",
+        "position_stride",
+        "length_stride",
+    )
+)
 def _prepare_qli_metadata_inputs_kernel(
     block_table,
     token_to_req,
@@ -161,7 +172,7 @@ def prepare_qli_metadata_inputs(
     return cu_query, visible, row_table
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_tokens", "rows_per_core"))
 def _quantize_and_pad_qli_query(
     query,
     padded_codes,
@@ -273,7 +284,18 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
     return padded_codes, padded_scales, weights
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "row_stride",
+        "dim_stride",
+        "code_page_stride",
+        "code_token_stride",
+        "scale_page_stride",
+        "scale_token_stride",
+        "num_rows",
+        "capacity",
+    )
+)
 def _store_c8_rows(
     rows,
     slots,
@@ -321,7 +343,27 @@ def _store_c8_rows(
             )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "k_row_stride",
+        "k_head_stride",
+        "k_dim_stride",
+        "v_row_stride",
+        "v_head_stride",
+        "v_dim_stride",
+        "kc_page_stride",
+        "kc_token_stride",
+        "kc_head_stride",
+        "vc_page_stride",
+        "vc_token_stride",
+        "vc_head_stride",
+        "ks_page_stride",
+        "ks_token_stride",
+        "ks_head_stride",
+        "num_rows",
+        "capacity",
+    )
+)
 def _store_c8_kv_rows(
     keys,
     values,

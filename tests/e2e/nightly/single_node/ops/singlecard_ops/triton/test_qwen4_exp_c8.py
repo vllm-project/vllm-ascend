@@ -24,6 +24,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.c8 import (  # noqa: E402
+    prepare_qli_metadata_inputs,
     prepare_qli_query,
     qli_padded_query_heads,
     store_qsa_c8_kv_rows,
@@ -98,7 +99,8 @@ def test_c8_store_rounding_strides_and_invalid_slots():
     unfused_res = qsa_compress_groups_with_ratio(raw_k, raw_pos, ring_k, btable, t2req, cu_q, lpos, cslots, 4, ring_pos)
     assert unfused_res is not None
     pooled, _ = unfused_res
-    normed = (pooled.float() * torch.rsqrt(pooled.float().pow(2).mean(-1, keepdim=True) + 1e-6)).bfloat16()
+    weight = 1.0 + norm_w.float()
+    normed = (pooled.float() * torch.rsqrt(pooled.float().pow(2).mean(-1, keepdim=True) + 1e-6) * weight).bfloat16()
     store_qsa_c8_rows(unfused_cache, cslots, normed)
     qsa_compress_groups_with_ratio(
         raw_k,
@@ -248,14 +250,26 @@ def test_c8_qli_query_and_selection():
         torch.testing.assert_close(selected[row, :groups].sort().values, torch.arange(groups, dtype=torch.int32))
         assert (selected[row, groups:512] == -1).all()
 
+    meta_table = torch.tensor([[10, 11], [20, 21], [30, 31]], dtype=torch.int32, device="npu")
+    meta_req = torch.tensor([0, 1, -1, 2], dtype=torch.int32, device="npu")
+    meta_pos = torch.tensor([3, 4, -1, 7], dtype=torch.int32, device="npu")
+    meta_lens = torch.tensor([8, 3, 7], dtype=torch.int32, device="npu")
+    npu_cu, npu_vis, npu_rt = prepare_qli_metadata_inputs(meta_table, meta_req, meta_pos, meta_lens, 4)
+    ref_cu, ref_vis, ref_rt = prepare_qli_metadata_inputs(
+        meta_table.cpu(), meta_req.cpu(), meta_pos.cpu(), meta_lens.cpu(), 4
+    )
+    torch.testing.assert_close(npu_cu.cpu(), ref_cu)
+    torch.testing.assert_close(npu_vis.cpu(), ref_vis)
+    torch.testing.assert_close(npu_rt.cpu(), ref_rt)
+
 
 @torch.inference_mode()
 def test_c8_union_page_materialization():
-    pages, page_size, heads, dim = 4, 128, 1, 256
+    pages, page_size, heads, dim = 4, 128, 2, 256
     generator = torch.Generator().manual_seed(19)
     backing = torch.randint(-128, 128, (pages, 2, page_size, heads, dim), generator=generator, dtype=torch.int8).npu()
     key, value = backing.unbind(dim=1)
-    k_scale = torch.rand(pages, heads, page_size, generator=generator).mul_(0.1).npu()
+    k_scale = torch.rand(pages, heads, page_size, 1, generator=generator).mul_(0.1).npu()
     v_scale = torch.rand(heads, dim, generator=generator).mul_(0.1).npu()
     fresh = torch.randn(4, 2, heads, dim, generator=generator, dtype=torch.bfloat16).npu()
     current_kv = fresh.unbind(1)
@@ -265,10 +279,38 @@ def test_c8_union_page_materialization():
     unified_k, unified_v = materialize_prepared_pages(
         (key, value, k_scale), current_kv, selection, destinations, v_scale=v_scale
     )
-    expected_k = (key[selection].float() * k_scale[selection].transpose(1, 2).unsqueeze(-1)).bfloat16()
+    ks_3d = k_scale.squeeze(-1)
+    expected_k = (key[selection].float() * ks_3d[selection].transpose(1, 2).unsqueeze(-1)).bfloat16()
     expected_v = (value[selection].float() * v_scale).bfloat16()
     valid = destinations[:3].long()
     expected_k.flatten(0, 1)[valid] = current_kv[0][:3]
     expected_v.flatten(0, 1)[valid] = current_kv[1][:3]
     torch.testing.assert_close(unified_k, expected_k, rtol=0, atol=0)
     torch.testing.assert_close(unified_v, expected_v, rtol=0, atol=0)
+
+    # Exercise _restore_int8_pages(USE_RESTORE_INDICES=True) with -1 and a non-identity permutation.
+    perm_pages = torch.tensor([3, 1, 2], dtype=torch.int64, device="npu")
+    restore_indices = torch.tensor([2, -1, 0], dtype=torch.int32, device="npu")
+    perm_dest = torch.tensor([page_size, page_size + 5, 2 * page_size + 3, -1], dtype=torch.int32, device="npu")
+    part_k, part_v = materialize_prepared_pages(
+        (key, value, k_scale),
+        current_kv,
+        perm_pages,
+        perm_dest,
+        v_scale=v_scale,
+        restore_indices=restore_indices,
+    )
+    exp_k0 = (key[3].float() * ks_3d[3].transpose(0, 1).unsqueeze(-1)).bfloat16()
+    exp_v0 = (value[3].float() * v_scale).bfloat16()
+    exp_k2 = (key[2].float() * ks_3d[2].transpose(0, 1).unsqueeze(-1)).bfloat16()
+    exp_v2 = (value[2].float() * v_scale).bfloat16()
+    exp_k2[3] = current_kv[0][2]
+    exp_v2[3] = current_kv[1][2]
+    torch.testing.assert_close(part_k[0], exp_k0, rtol=0, atol=0)
+    torch.testing.assert_close(part_v[0], exp_v0, rtol=0, atol=0)
+    torch.testing.assert_close(part_k[1, 0], current_kv[0][0], rtol=0, atol=0)
+    torch.testing.assert_close(part_v[1, 0], current_kv[1][0], rtol=0, atol=0)
+    torch.testing.assert_close(part_k[1, 5], current_kv[0][1], rtol=0, atol=0)
+    torch.testing.assert_close(part_v[1, 5], current_kv[1][1], rtol=0, atol=0)
+    torch.testing.assert_close(part_k[2], exp_k2, rtol=0, atol=0)
+    torch.testing.assert_close(part_v[2], exp_v2, rtol=0, atol=0)

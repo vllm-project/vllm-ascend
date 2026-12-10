@@ -7,9 +7,15 @@ import torch
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.models.qwen4_exp import gbsa, lightning_indexer
-from vllm_ascend.models.qwen4_exp.c8_formats import qsa_int8_c8_indexer_cache_views
+from vllm_ascend.models.qwen4_exp.c8_formats import (
+    QSAIndexerFormat,
+    QSAKVCacheFormat,
+    qsa_int8_c8_indexer_cache_views,
+    quantize_qsa_rows,
+)
+from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
 from vllm_ascend.ops.triton.qwen4_exp.c8 import qli_padded_query_heads, store_qsa_c8_kv_rows
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import _mark_pages_vectorized, materialize_prepared_pages
 
 
 def cpu_gbsa(query, keys, values, indices, counts, block_shape, **kwargs):
@@ -48,8 +54,9 @@ def cpu_gbsa(query, keys, values, indices, counts, block_shape, **kwargs):
     return output, torch.empty(0)
 
 
+@pytest.mark.parametrize("kv_heads", [1, 2])
 @pytest.mark.parametrize("tail", [0, 3])
-def test_c8_sparse_attention_matches_dense_quantized_reference(monkeypatch, tail):
+def test_c8_sparse_attention_matches_dense_quantized_reference(monkeypatch, kv_heads, tail):
     monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
     monkeypatch.setattr(
         gbsa, "generic_block_sparse_attention_metadata", lambda *a, **k: torch.zeros(1, dtype=torch.int32)
@@ -57,21 +64,21 @@ def test_c8_sparse_attention_matches_dense_quantized_reference(monkeypatch, tail
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", cpu_gbsa)
     torch.manual_seed(7)
     seq_len = 132 + tail
-    k_cache = torch.zeros((2, 128, 1, 128), dtype=torch.int8)
+    k_cache = torch.zeros((2, 128, kv_heads, 128), dtype=torch.int8)
     v_cache = torch.zeros_like(k_cache)
-    k_scales = torch.ones((2, 1, 128, 1), dtype=torch.float32)
-    v_scale = torch.full((1, 128), 0.05, dtype=torch.float32)
+    k_scales = torch.ones((2, kv_heads, 128, 1), dtype=torch.float32)
+    v_scale = torch.full((kv_heads, 128), 0.05, dtype=torch.float32)
     p_scale = torch.tensor([127.0], dtype=torch.float32)
-    raw_k = torch.randn(seq_len, 1, 128, dtype=torch.bfloat16)
-    raw_v = torch.randn(seq_len, 1, 128, dtype=torch.bfloat16)
+    raw_k = torch.randn(seq_len, kv_heads, 128, dtype=torch.bfloat16)
+    raw_v = torch.randn(seq_len, kv_heads, 128, dtype=torch.bfloat16)
     store_qsa_c8_kv_rows(k_cache, v_cache, k_scales, torch.arange(seq_len), raw_k, raw_v, v_scale)
 
     query = torch.randn(2, 4, 128, dtype=torch.bfloat16)
     compact = torch.full((2, 515), -1, dtype=torch.int32)
     compact[:, 0] = 0
-    compact[:, 1] = 128
+    compact[:, 1] = 32
     for off in range(tail):
-        compact[:, 2 + off] = 132 + off
+        compact[:, 512 + off] = 132 + off
     # Row 1 simulates a padded graph slot with logical_position = -1 -> zero-masked output.
     out = torch.ones_like(query)
     gbsa.qsa_gbsa_attention(
@@ -90,8 +97,20 @@ def test_c8_sparse_attention_matches_dense_quantized_reference(monkeypatch, tail
         v_scale=v_scale,
         p_scale=p_scale,
     )
-    assert torch.isfinite(out).all()
-    assert out[0].abs().sum() > 0
+    q_codes, q_scales = quantize_qsa_rows(query[:1])
+    selected_tokens = [0, 1, 2, 3, 128, 129, 130, 131, *(132 + off for off in range(tail))]
+    tok = torch.tensor(selected_tokens)
+    pages = tok // 128
+    offs = tok % 128
+    for h in range(4):
+        kvh = h // (4 // kv_heads)
+        k_ref = k_cache[pages, offs, kvh].float() * k_scales[pages, kvh, offs, 0].unsqueeze(-1)
+        v_ref = v_cache[pages, offs, kvh].float() * v_scale[kvh]
+        q_ref = q_codes[0, h].float() * q_scales[0, h]
+        scores = (k_ref @ q_ref) * (128**-0.5)
+        exp = (scores - scores.max()).exp()
+        expected = (((exp * 127.0).round() / 127.0) @ v_ref / exp.sum()).to(torch.bfloat16)
+        torch.testing.assert_close(out[0, h], expected, rtol=1e-2, atol=1e-2)
     assert (out[1] == 0).all()
 
 
@@ -169,3 +188,120 @@ def test_int8_union_page_materialization_with_restore_indices_and_overlay():
     torch.testing.assert_close(out_v[0, 0, 0], torch.full((128,), 5.0, dtype=torch.bfloat16))
     torch.testing.assert_close(out_k[1, 0, 0], fresh_k[0, 0])
     torch.testing.assert_close(out_v[1, 0, 0], fresh_v[0, 0])
+
+
+def test_grouped_int8_prefill_schedule_not_shadowed_by_input_adapter(monkeypatch):
+    tokens = 512
+    captured_meta_kwargs: list[dict] = []
+    monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
+
+    def record_gbsa_meta(*args, **kwargs):
+        captured_meta_kwargs.append(kwargs)
+        return torch.zeros(1, dtype=torch.int32)
+
+    monkeypatch.setattr(gbsa, "generic_block_sparse_attention_metadata", record_gbsa_meta)
+    monkeypatch.setattr(
+        gbsa,
+        "generic_block_sparse_attention",
+        lambda q, *a, **kw: (torch.ones_like(q, dtype=kw["attention_out_dtype"]), torch.empty(0)),
+    )
+
+    layer = torch.nn.Module()
+    layer.layer_name = "model.layers.0.self_attn"
+    layer.qsa_kv_format = QSAKVCacheFormat.INT8_C8
+    layer.num_heads = 4
+    layer.num_kv_heads = 1
+    layer.head_dim = 128
+    layer.kv_cache = (torch.zeros((4, 128, 1, 128), dtype=torch.int8),)
+    layer.rotary_emb = SimpleNamespace(cos_sin_cache=torch.zeros((16, 8)))
+    layer.q_norm = SimpleNamespace(weight=torch.ones(1))
+    layer.indexer = SimpleNamespace(
+        qsa_indexer_format=QSAIndexerFormat.INT8_DYNAMIC,
+        index_n_heads=4,
+        index_head_dim=128,
+        token_topk=2048,
+        compress_ratio=4,
+        skip_topk=False,
+        raw_key_cache=SimpleNamespace(prefix="raw"),
+        compressed_key_cache=SimpleNamespace(prefix="compressed", dtype=torch.int8),
+    )
+
+    block_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32)
+    seq_lens = torch.tensor([tokens], dtype=torch.int32)
+    token_to_req = torch.zeros(tokens, dtype=torch.int32)
+    positions = torch.arange(tokens, dtype=torch.int32)
+    query_start_loc = torch.tensor([0, tokens], dtype=torch.int32)
+    main_meta = SimpleNamespace(
+        num_actual_tokens=tokens,
+        max_query_len=tokens,
+        block_table=block_table,
+        c8_prefill_kv_length=tokens,
+    )
+    side_meta = SimpleNamespace(
+        num_actual_tokens=tokens,
+        max_query_len=tokens,
+        num_prefills=1,
+        block_table=block_table,
+        seq_lens=seq_lens,
+        token_to_req=token_to_req,
+        logical_positions=positions,
+        query_start_loc=query_start_loc,
+    )
+    monkeypatch.setattr(
+        lightning_indexer,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda _cap: False),
+    )
+    adapter = Qwen4ExpPreparedInputAdapter([layer])
+    adapter.prepare_attention_metadata(
+        {layer.layer_name: main_meta, "raw": side_meta, "compressed": side_meta},
+        full_graph=False,
+    )
+    assert getattr(main_meta, "qsa_c8_gbsa_metadata", None) is None
+
+    query = torch.randn(tokens, 4, 128, dtype=torch.bfloat16)
+    k_cache = torch.zeros((4, 128, 1, 128), dtype=torch.int8)
+    v_cache = torch.zeros_like(k_cache)
+    k_scales = torch.ones((4, 1, 128, 1), dtype=torch.float32)
+    v_scale = torch.ones((1, 128), dtype=torch.float32)
+    p_scale = torch.tensor([127.0], dtype=torch.float32)
+    compact = torch.full((tokens, 515), -1, dtype=torch.int32)
+    compact[:, 0] = 0
+    out = torch.zeros_like(query)
+    gbsa.qsa_int8_c8_attention(
+        query,
+        k_cache,
+        v_cache,
+        compact,
+        block_table,
+        token_to_req,
+        positions,
+        seq_lens,
+        out,
+        v_scale,
+        p_scale,
+        key_scales=k_scales,
+        prefill_kv_length=main_meta.c8_prefill_kv_length,
+        layer=layer,
+        attn_metadata=main_meta,
+    )
+    assert len(captured_meta_kwargs) == 1
+    assert captured_meta_kwargs[0]["cu_seqlens_q"].tolist() == [0, tokens]
+    assert captured_meta_kwargs[0]["max_seqlen_q"] == tokens
+
+
+def test_vectorized_sparse_page_marker_matches_reference():
+    indices = torch.full((3, 7), -1, dtype=torch.int32)
+    indices[0, :3] = torch.tensor([0, 33, 99], dtype=torch.int32)
+    indices[1, :2] = torch.tensor([1, 32], dtype=torch.int32)
+    indices[2, :2] = torch.tensor([0, 1], dtype=torch.int32)
+    positions = torch.tensor([134, 129, -1], dtype=torch.int32)
+    lengths = torch.tensor([260, 130], dtype=torch.int32)
+    requests = torch.tensor([0, 1, -1], dtype=torch.int32)
+    table = torch.tensor([[5, 2, 7], [4, 6, -1]], dtype=torch.int32)
+    used = torch.zeros(8, dtype=torch.int32)
+    _mark_pages_vectorized(indices, positions, lengths, requests, table, used, groups=4, num_pages=8)
+    # Row 0 (visible=135, complete < 33): group 0 -> page 5, 33 ignored, tail -> page 2.
+    # Row 1 (visible=130, complete < 32): group 1 -> page 4, 32 ignored, tail -> page 6.
+    # Row 2 (invalid request -1 / pos -1): ignored.
+    assert used.tolist() == [0, 0, 1, 0, 1, 1, 1, 0]

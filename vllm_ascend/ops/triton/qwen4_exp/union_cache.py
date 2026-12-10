@@ -218,7 +218,16 @@ def _scatter_current(
     tl.store(out_v + dest * DIM + col, tl.load(v + row * vr + head * vh + col * vc, mask, other=0), mask)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "k_page_stride",
+        "v_page_stride",
+        "ks_page_stride",
+        "ks_head_stride",
+        "total_tiles",
+        "num_out_pages",
+    )
+)
 def _restore_int8_pages(
     pages,
     restore_indices,

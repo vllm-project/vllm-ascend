@@ -1303,8 +1303,18 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         **kwargs: Any,
     ) -> None:
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
-        kv_format = resolve_qsa_kv_cache_format(quant_config, prefix, effective_cache_dtype=effective_cache_dtype)
-        indexer_format = resolve_qsa_indexer_format(quant_config, prefix, main_format=kv_format)
+        kv_format = resolve_qsa_kv_cache_format(
+            quant_config,
+            prefix,
+            effective_cache_dtype=effective_cache_dtype,
+            cache_config=vllm_config.cache_config,
+        )
+        indexer_format = resolve_qsa_indexer_format(
+            quant_config,
+            prefix,
+            main_format=kv_format,
+            cache_config=vllm_config.cache_config,
+        )
         validate_qsa_format_hardware_support(kv_format, indexer_format)
 
         use_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
@@ -1313,6 +1323,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         hisparse = is_qsa_hisparse_enabled(vllm_config)
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")
+        if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
+            raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
         if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
@@ -1370,6 +1382,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         elif use_int8_c8:
             if self.head_dim % INT8_C8_SCALE_BYTES or self.kv_cache_dtype != "auto":
                 raise ValueError("Native QSA INT8 C8 requires aligned heads and --kv-cache-dtype auto")
+            self.kv_cache_torch_dtype = torch.int8
             self.fa_v = QSAStaticInt8VParameters(
                 self.total_num_kv_heads,
                 self.head_dim,

@@ -94,13 +94,31 @@ def layer_kv_format(layer: Any, fallback_dtype: str = "auto") -> QSAKVCacheForma
     return QSAKVCacheFormat.BF16
 
 
+def is_qsa_kv_cache_layer_skipped(cache_config: Any, prefix: str) -> bool:
+    """Return whether ``prefix`` is opted out via ``--kv-cache-dtype-skip-layers``."""
+    skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None) or ()
+    if not skip_layers:
+        return False
+    if prefix in skip_layers:
+        return True
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    try:
+        return str(extract_layer_index(prefix)) in skip_layers
+    except (IndexError, ValueError):
+        return False
+
+
 def resolve_qsa_kv_cache_format(
     quant_config: Any,
     prefix: str,
     *,
     effective_cache_dtype: str,
+    cache_config: Any = None,
 ) -> QSAKVCacheFormat:
     """Resolve the format backend for one QSA main attention layer."""
+    if is_qsa_kv_cache_layer_skipped(cache_config, prefix):
+        return QSAKVCacheFormat.BF16
     if effective_cache_dtype == "mxfp8":
         return QSAKVCacheFormat.MXFP8_C8
     if uses_qsa_int8_c8_quantization(quant_config, prefix, indexer=False):
@@ -113,8 +131,11 @@ def resolve_qsa_indexer_format(
     prefix: str,
     *,
     main_format: QSAKVCacheFormat,
+    cache_config: Any = None,
 ) -> QSAIndexerFormat:
     """Resolve the compressed-key format for one QSA LightningIndexerV2."""
+    if is_qsa_kv_cache_layer_skipped(cache_config, prefix):
+        return QSAIndexerFormat.BF16
     description = getattr(quant_config, "quant_description", {}) or {}
     if main_format is QSAKVCacheFormat.MXFP8_C8:
         recipe_key = f"{prefix}.indexer.quant_type"
@@ -281,6 +302,7 @@ __all__ = [
     "QSAKVCacheFormat",
     "QSAMXFP8Spec",
     "QSAStaticInt8VParameters",
+    "is_qsa_kv_cache_layer_skipped",
     "layer_kv_format",
     "qsa_int8_c8_indexer_cache_views",
     "quantize_qsa_rows",
