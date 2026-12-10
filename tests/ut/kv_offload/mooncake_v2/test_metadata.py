@@ -7,6 +7,7 @@ import pytest
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
+    MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
 )
 
@@ -56,7 +57,7 @@ def test_transfer_metadata_groups_msgpack_round_trip() -> None:
     groups = make_metadata_groups()
 
     encoded = msgspec.msgpack.encode(groups)
-    decoded = msgspec.msgpack.decode(encoded, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(encoded, type=MooncakeTransferMetadataGroups)
 
     assert decoded == groups
     assert decoded.metadata_by_pp_rank[0].metadata_by_pcp_rank[0].metadata_by_tp_rank[0].te_rpc_port == 9000
@@ -93,7 +94,7 @@ def test_connector_metadata_adds_complete_request() -> None:
 def test_transfer_metadata_accepts_indexer_replication_sizes(sizes) -> None:
     metadata = replace(make_transfer_metadata(), indexer_replication_sizes=sizes)
     encoded = msgspec.msgpack.encode(metadata)
-    decoded = msgspec.msgpack.decode(encoded, type=type(metadata))
+    decoded: MooncakeTransferMetadata = msgspec.msgpack.decode(encoded, type=type(metadata))
     assert decoded.indexer_replication_sizes == sizes
 
 

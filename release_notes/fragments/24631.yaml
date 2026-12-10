@@ -1,0 +1,9 @@
+pr: 24631
+entries:
+  - category: bugfix
+    text: >-
+      Reverted the QuaRot fallback introduced in #23439, which could run draft
+      alignment with an undefined rotation configuration. When resolving QuaRot,
+      startup fails if a quantized target checkpoint has a global_rotation
+      tensor in an optional/ safetensors file but quant_model_description.json
+      lacks optional.quarot.rotation_map.global_rotation.

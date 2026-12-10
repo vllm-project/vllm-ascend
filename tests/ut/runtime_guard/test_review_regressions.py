@@ -514,6 +514,79 @@ def test_v12b_logits_finite_decode_rows_still_attributed():
     assert alerts[0].req_id == "b"
 
 
+def test_v12b2_logits_finite_misaligned_without_indices_does_not_guess_req():
+    """nrows != num_reqs and no logits_indices → warn, never req_ids[row].
+
+    Spec-style layout [A, A, B] with NaN on the second A row used to hard-map
+    row=1 → req_ids[1]=B when indices were missing.
+    """
+    from ._helpers import capture_logger_text
+
+    section = {"enabled": True}
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    input_batch = SimpleNamespace(req_ids=["A", "B"])
+    runner = SimpleNamespace(input_batch=input_batch)
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+
+    logits = torch.randn(3, 8)
+    logits[1, :] = float("nan")
+    with capture_logger_text(
+        "vllm_ascend.observability.runtime_guard.detector.logits_finite",
+        level=logging.WARNING,
+    ) as buf:
+        det.check_all(logits=logits, logits_indices=None, input_batch=input_batch)
+        assert det.check_deferred() == []
+    assert "cannot attribute" in buf.getvalue()
+
+
+def test_v12b3_logits_finite_misaligned_with_indices_maps_correct_req():
+    """Same [A, A, B] layout: indices + qsl attribute the NaN row to A."""
+    section = {"enabled": True}
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    qsl = np.array([0, 2, 3], dtype=np.int64)
+    input_batch = SimpleNamespace(req_ids=["A", "B"], query_start_loc_np=qsl)
+    runner = SimpleNamespace(input_batch=input_batch)
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+
+    logits = torch.randn(3, 8)
+    logits[1, :] = float("nan")
+    idx = torch.tensor([0, 1, 2], dtype=torch.int64)
+    det.check_all(logits=logits, logits_indices=idx, input_batch=input_batch)
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "A"
+    assert alerts[0].detail.get("logits_row") == 1
+
+
+@pytest.mark.parametrize("item_sync", [False, True])
+def test_logits_finite_uses_admitted_query_boundaries(item_sync):
+    section = {"enabled": True, "item_sync": item_sync}
+    config = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    # The host splits two draft slots evenly. The device admitted both for A.
+    batch = SimpleNamespace(
+        req_ids=["A", "B"],
+        query_start_loc_np=np.array([0, 2, 4]),
+        query_start_loc=torch.tensor([0, 3, 4]),
+    )
+    runner = SimpleNamespace(input_batch=batch, adaptive_verification=object(), use_fia=False)
+    detector = LogitsFiniteDetector(runtime_config=config, runner=runner)
+    logits = torch.zeros(4, 2)
+    logits[2, 0] = float("nan")
+    detector.check_all(logits=logits, logits_indices=torch.arange(4), input_batch=batch)
+    # The next wave may reuse the device buffer before the deferred check.
+    batch.query_start_loc.copy_(torch.tensor([0, 1, 4]))
+    assert [alert.req_id for alert in detector.check_deferred()] == ["A"]
+
+
 def test_v12c_logits_finite_alerts_same_step_no_window():
     """Dirty logits alert on the same step's check_deferred (no multi-step OR)."""
     section = {"enabled": True}
@@ -693,8 +766,22 @@ def test_v14_quota_try_consume_atomic_and_refund():
     assert q.try_consume() is True
     assert q.try_consume() is True
     assert q.try_consume() is False  # cap reached, atomically
+    assert q.reject_reason() == "quota_exceeded"
     q.refund()
     assert q.try_consume() is True  # refund restored one unit
+
+
+def test_v14_quota_auto_max_times_allows_exactly_n():
+    """P1 validation: auto_max_times=3 must allow 3 successful consumes (not N-1)."""
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=3, cooldown=0.0))
+    assert q.try_consume() is True
+    assert q.try_consume() is True
+    assert q.try_consume() is True
+    assert q.total_count == 3
+    assert q.try_consume() is False
+    assert q.reject_reason() == "quota_exceeded"
 
 
 def test_v14b_quota_cooldown_block_must_not_burn():
@@ -703,12 +790,28 @@ def test_v14b_quota_cooldown_block_must_not_burn():
     q = DumpQuota(_quota_rc(max_times=5, cooldown=3600.0))
     assert q.try_consume() is True
     assert q.try_consume() is False  # inside cooldown
+    assert q.reject_reason() == "cooldown_active"
     assert q.total_count == 1  # blocked consume must not count
     q.refund()  # captured-nothing scenario
     assert q.total_count == 0
     # Refund must clear cooldown so the next arm is not stuck for 3600s.
     assert q.try_consume() is True
     assert q.total_count == 1
+
+
+def test_v14d_quota_try_consume_reason_is_atomic():
+    """Consume + reject cause must come from one lock window."""
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=1, cooldown=0.0))
+    assert q.try_consume_reason() == (True, None)
+    assert q.try_consume_reason() == (False, "quota_exceeded")
+
+    q2 = DumpQuota(_quota_rc(max_times=5, cooldown=3600.0))
+    assert q2.try_consume_reason() == (True, None)
+    assert q2.try_consume_reason() == (False, "cooldown_active")
+    # try_consume keeps its plain-bool contract for existing callers.
+    assert q2.try_consume() is False
 
 
 def test_v14c_refund_clears_cooldown_without_prior_count():
@@ -944,38 +1047,82 @@ def test_v17e_spec_acceptance_low_rate_triggers_incident():
     assert alerts[0].detail["acceptance_rate"] < 0.3
 
 
-def test_v17b_spec_acceptance_v2_threads_req_ids_without_input_batch():
-    """v2: runner.input_batch is None; req_ids must come from SamplePhaseResult."""
-    from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
+@pytest.fixture
+def spec_acceptance_detector(monkeypatch):
+    from vllm_ascend.observability.runtime_guard.detector import spec_acceptance
 
-    section = {
-        "enabled": True,
-        "window": 1,
-        "low_threshold": 0.3,
-        "len_low_threshold": 1.4,
-        "high_threshold": 0.96,
-        "len_high_threshold": 2.8,
-    }
-    rc = SimpleNamespace(
-        detector_section=lambda name: section,
-        detector_get=lambda sec, key, default=None: section.get(key, default),
+    monkeypatch.setattr(spec_acceptance, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+    monkeypatch.setattr(spec_acceptance, "runner_tp_rank", lambda runner: 0)
+    rc = SimpleNamespace(detector_section=lambda name: {"enabled": True, "window": 1})
+    runner = SimpleNamespace(speculative_config=object(), input_batch=None, requests={})
+    return spec_acceptance.SpecAcceptanceDetector(runtime_config=rc, runner=runner)
+
+
+def test_v17f_spec_acceptance_padded_row_uses_num_draft_tokens(spec_acceptance_detector):
+    det = spec_acceptance_detector
+    sampled = torch.tensor([[10, 11, 12, -1, -1]])
+    wave = SimpleNamespace(req_ids=["r1"], num_draft_tokens_per_req=np.array([4]))
+
+    assert det.check_all(sampled, [3], req_ids=wave.req_ids, input_batch=wave) == []
+    assert det._history["r1"][0][:2] == (2, 4)
+
+
+def test_v17g_spec_acceptance_skips_without_draft_metadata(spec_acceptance_detector):
+    det = spec_acceptance_detector
+    sampled = torch.tensor([[10, 11, 12, -1, -1]])
+
+    assert det.check_all(sampled, [3], req_ids=["r1"]) == []
+    assert "r1" not in det._history
+    det._runner.requests["r1"] = SimpleNamespace(prev_num_draft_len=3)
+    assert det.check_all(sampled, [3], req_ids=["r1"]) == []
+    assert det._history["r1"][0][:2] == (2, 3)
+
+
+def test_v17b_spec_acceptance_v2_threads_req_ids_without_input_batch(spec_acceptance_detector):
+    det = spec_acceptance_detector
+    sampled = torch.tensor([[7, 8, -1], [7, 8, 9]])
+    wave = SimpleNamespace(num_draft_tokens_per_req=np.array([1, 2]))
+
+    assert det.check_all(sampled, [2, 3], input_batch=wave) == []
+    assert not det._history
+    det.check_all(sampled, [2, 3], req_ids=["r1", "r2"], input_batch=wave)
+    assert det._history["r1"][0][:2] == (1, 1)
+    assert det._history["r2"][0][:2] == (2, 2)
+
+
+@pytest.mark.parametrize("host_counts", [True, False], ids=["host-copy", "device-offsets"])
+def test_spec_acceptance_uses_admitted_drafts(spec_acceptance_detector, host_counts):
+    from vllm_ascend.observability.runtime_guard.detector import spec_acceptance
+
+    det = spec_acceptance_detector
+    det._runner.adaptive_verification = SimpleNamespace(num_bonus_tokens=1)
+    det._runner.requests["no-draft"] = SimpleNamespace(prev_num_draft_len=4)
+    wave = SimpleNamespace(
+        req_ids=["trimmed", "no-draft"],
+        num_draft_tokens_per_req=np.array([4, 4]),
+        num_draft_tokens=1,
+        num_admitted_draft_tokens=SimpleNamespace(wait=lambda: np.array([1, 0])) if host_counts else None,
     )
-    runner = SimpleNamespace(
-        tp_rank=0,
-        speculative_config=SimpleNamespace(),
-        input_batch=None,
-        requests=None,
-    )
-    det = SpecAcceptanceDetector(runtime_config=rc, runner=runner)
-    sampled = torch.tensor([[7, 8, 9, 10], [7, 8, 9, 10]])
-    with patch(
-        "vllm_ascend.observability.runtime_guard.detector.spec_acceptance.get_pp_group",
-        return_value=SimpleNamespace(is_last_rank=True),
-    ):
-        assert det.check_all(sampled, [0, 0]) == []
-        alerts = det.check_all(sampled, [0, 0], req_ids=["r1", "r2"])
-    assert "r1" in det._history and "r2" in det._history
-    assert isinstance(alerts, list)
+    if not host_counts:
+        wave.cu_num_logits = torch.tensor([0, 2, 3], dtype=torch.int32)
+    sampled = torch.tensor([[10, 11, -1, -1, -1], [20, -1, -1, -1, -1]])
+
+    with patch.object(spec_acceptance.logger, "warning_once") as warning:
+        assert det.check_all(sampled, [2, 1], req_ids=wave.req_ids, input_batch=wave) == []
+        warning.assert_not_called()
+    assert det._history["trimmed"][0][:2] == (1, 1)
+    assert "no-draft" not in det._history
+
+
+def test_spec_acceptance_skips_zero_budget(spec_acceptance_detector):
+    from vllm_ascend.observability.runtime_guard.detector import spec_acceptance
+
+    det = spec_acceptance_detector
+    wave = SimpleNamespace(req_ids=["r1"], num_draft_tokens_per_req=np.array([4]), num_draft_tokens=0)
+    with patch.object(spec_acceptance.logger, "warning_once") as warning:
+        assert det.check_all(torch.tensor([[42]]), [1], req_ids=wave.req_ids, input_batch=wave) == []
+        warning.assert_not_called()
+    assert not det._history
 
 
 def test_v17c_check_after_spec_forwards_req_ids():
@@ -985,9 +1132,10 @@ def test_v17c_check_after_spec_forwards_req_ids():
     seen: dict[str, object] = {}
 
     class _FakeSpec:
-        def check_all(self, sampled, accepted, skip_req_ids=None, req_ids=None):
+        def check_all(self, sampled, accepted, skip_req_ids=None, req_ids=None, input_batch=None):
             seen["req_ids"] = req_ids
             seen["skip"] = skip_req_ids
+            seen["input_batch"] = input_batch
             return []
 
     runner = SimpleNamespace(tp_rank=0, input_batch=None)
@@ -998,8 +1146,15 @@ def test_v17c_check_after_spec_forwards_req_ids():
     mgr = DetectorManager(runtime_config=rc, runner=runner, detection_gate=lambda: True)
     mgr._spec_det = _FakeSpec()  # type: ignore[method-assign]
     mgr._gated = lambda _phase: False  # type: ignore[method-assign]
-    mgr.check_after_spec(sampled_tokens=[[1]], accepted_token_nums=[0], req_ids=["cmpl-a"])
+    wave = SimpleNamespace(num_draft_tokens_per_req=[2])
+    mgr.check_after_spec(
+        sampled_tokens=[[1]],
+        accepted_token_nums=[0],
+        req_ids=["cmpl-a"],
+        input_batch=wave,
+    )
     assert seen["req_ids"] == ["cmpl-a"]
+    assert seen["input_batch"] is wave
 
 
 # ---------------------------------------------------------------- payload (B'6)
@@ -1009,7 +1164,22 @@ def test_v18_dump_payload_carries_tp_rank_and_heads(tmp_path: Path):
     from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
 
     cache = torch.randn(4, 8, 2, 16)  # [blocks, block_size, kv_heads, head_dim]
-    runner = SimpleNamespace(kv_caches={"L0": cache}, tp_rank=3, dp_rank=0, dcp_rank=0, dcp_size=1)
+    runner = SimpleNamespace(
+        kv_caches={"L0": cache},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["L0"])],
+        ),
+        requests={"r1": SimpleNamespace(block_ids=([0, 2],))},
+        block_tables=SimpleNamespace(blocks_per_kv_block=[1]),
+        compilation_config=None,
+        input_batch=None,
+        execute_model_state=None,
+        req_states=None,
+        tp_rank=3,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
     reader = KvCacheReader(runner)
     snaps = reader.snapshot_request_blocks(
         req_id="r1",
@@ -1032,6 +1202,12 @@ def test_v18c_list_kv_caches_use_global_layer_names(tmp_path: Path):
     runner = SimpleNamespace(
         kv_caches=[cache0, cache1],
         kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        requests={"r1": SimpleNamespace(block_ids=([0],))},
+        block_tables=SimpleNamespace(blocks_per_kv_block=[1]),
+        compilation_config=None,
+        input_batch=None,
+        execute_model_state=None,
+        req_states=None,
         model=SimpleNamespace(start_layer=14),
         tp_rank=0,
         dp_rank=0,
@@ -1053,8 +1229,19 @@ def test_v18d_list_kv_caches_fallback_start_layer(tmp_path: Path):
     from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
 
     cache = torch.randn(2, 4, 1, 8)
+    # Fallback list name is layer_{start}; it must still be registered in
+    # kv_cache_groups so dump does not silent-fallback to group 0.
     runner = SimpleNamespace(
         kv_caches=[cache],
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["layer_14"])],
+        ),
+        requests={"r1": SimpleNamespace(block_ids=([0],))},
+        block_tables=SimpleNamespace(blocks_per_kv_block=[1]),
+        compilation_config=None,
+        input_batch=None,
+        execute_model_state=None,
+        req_states=None,
         model=SimpleNamespace(start_layer=14),
         tp_rank=0,
         dp_rank=0,
@@ -1069,8 +1256,37 @@ def test_v18d_list_kv_caches_fallback_start_layer(tmp_path: Path):
     assert snaps[0].payload["layer"] == "layer_14"
 
 
+def test_v18d2_missing_kv_cache_groups_skips_dump(tmp_path: Path):
+    """No layer→group map: refuse silent group-0 dump (alex #1)."""
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    cache = torch.randn(2, 4, 1, 8)
+    runner = SimpleNamespace(
+        kv_caches=[cache],
+        model=SimpleNamespace(start_layer=14),
+        tp_rank=0,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
+    snaps = KvCacheReader(runner).snapshot_request_blocks(
+        req_id="r1",
+        block_ids=[0],
+        out_dir=tmp_path / "kv",
+    )
+    assert snaps == []
+
+
 @pytest.mark.parametrize("tp_rank", [0, 1])
-def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int):
+@pytest.mark.parametrize(
+    "job_fields",
+    [
+        {"incident_type": "token_repeat", "manager_block_ids_by_group": [[0]]},
+        {"incident_type": "manual_trigger"},
+        {"incident_type": "manual_trigger", "manager_block_ids_by_group": [[]]},
+    ],
+)
+def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_fields):
     from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
     from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
@@ -1078,6 +1294,15 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int):
     cache = torch.randn(2, 4, 1, 8)
     runner = SimpleNamespace(
         kv_caches={"L0": cache},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["L0"])],
+        ),
+        requests={"r1": SimpleNamespace(block_ids=([0],))},
+        block_tables=SimpleNamespace(blocks_per_kv_block=[1]),
+        compilation_config=None,
+        input_batch=None,
+        execute_model_state=None,
+        req_states=None,
         tp_rank=tp_rank,
         dp_rank=0,
         dcp_rank=0,
@@ -1085,27 +1310,33 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int):
     )
     proc = SimpleNamespace(
         runner=runner,
-        runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path / "kv_cache")),
+        runtime_config=SimpleNamespace(
+            dump_root=lambda: str(tmp_path / "kv_cache"),
+            report_save_sensitive_info=lambda: False,
+            report_decode_token_ids=lambda: True,
+            report_max_prompt_token_ids=lambda: 100000,
+            report_max_output_token_ids=lambda: 100000,
+        ),
         action_executor=SimpleNamespace(
             _kv_reader=KvCacheReader(runner),
             submit_heavy=None,
         ),
         quota=MagicMock(),
+        wave_tracker=SimpleNamespace(current_wave=lambda: 2),
     )
     jobs = [
         {
             "req_id": "r1",
-            "incident_type": "token_repeat",
+            "dump_block_table_wave": 1,
+            **job_fields,
         }
     ]
-    with patch(
-        "vllm_ascend.observability.runtime_guard.processor_dump.block_ids_for_request",
-        return_value=[0],
-    ):
-        RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
-    shard = tmp_path / "kv_cache" / "token_repeat" / "r1" / "wave_unknown" / dump_rank_tag(runner)
+    RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
+    shard = tmp_path / "kv_cache" / job_fields["incident_type"] / "r1" / "wave_unknown" / dump_rank_tag(runner)
     assert shard.is_dir()
-    assert list(shard.glob("*.pt"))
+    payload = torch.load(next(shard.glob("*.pt")), weights_only=True)
+    assert payload["dump_block_table_wave"] == (2 if job_fields["incident_type"] == "manual_trigger" else 1)
+    assert payload["dump_copy_wave"] == 2
 
 
 def test_v18e_local_stash_drops_when_dump_inactive():
@@ -1388,12 +1619,14 @@ def _dump_ctx(incident, runtime_config, kv_reader, quota, *, req_ids=None) -> Si
         detail={},
         action_overrides={},
         submit_async=lambda job: None,
+        wave_tracker=None,
     )
 
 
 def _quota_stub(ok: bool = True):
     q = MagicMock()
     q.try_consume.return_value = ok
+    q.try_consume_reason.return_value = (ok, None if ok else "quota_exceeded")
     return q
 
 
@@ -1589,7 +1822,7 @@ def test_v19c_empty_block_ids_manual_still_queues(monkeypatch):
     )
     DumpKvAction().run(ctx)
     assert rc.consume_calls == 0  # manual count consumed in processor, not here
-    quota.try_consume.assert_called_once_with(consume_quota=False)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=False)
     assert ctx.runner.runtime_guard.queue_kv_dump.call_count == 1
 
 
@@ -1621,8 +1854,7 @@ def test_v19d_dump_kv_queues_jobs_on_leader():
     job = guard.queue_kv_dump.call_args[0][0]
     assert job["req_id"] == "r1"
     assert job["incident_type"] == "token_repeat"
-    # Arm freezes block_ids so end-of-wave D2H still works after finish/reap.
-    assert job["block_ids"] == [0]
+    assert job["manager_block_ids_by_group"] == [[0]]
 
 
 def test_v19e_queue_fail_refunds_quota():
@@ -1650,12 +1882,16 @@ def test_v19e_queue_fail_refunds_quota():
         return_value=0,
     ):
         DumpKvAction().run(ctx)
-    quota.try_consume.assert_called_once_with(consume_quota=True)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=True)
     quota.refund.assert_called_once_with(consume_quota=True)
 
 
-def test_v19f_multi_job_arm_refunds_once_when_all_fail(tmp_path: Path):
-    """Same arm_id + consume_quota: all skips → single refund (not N)."""
+@pytest.mark.parametrize("marker_writable", [True, False])
+def test_v19f_multi_job_arm_refunds_when_no_kv_snapshots(tmp_path: Path, monkeypatch, marker_writable):
+    """Same arm_id + empty block_ids: skip marker may exist, but quota is refunded.
+
+    Empty outcomes (no .pt) must not burn ``auto_max_times``.
+    """
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
@@ -1666,7 +1902,13 @@ def test_v19f_multi_job_arm_refunds_once_when_all_fail(tmp_path: Path):
         runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
         proc = SimpleNamespace(
             runner=runner,
-            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            runtime_config=SimpleNamespace(
+                dump_root=lambda: str(tmp_path),
+                report_save_sensitive_info=lambda: False,
+                report_decode_token_ids=lambda: True,
+                report_max_prompt_token_ids=lambda: 100000,
+                report_max_output_token_ids=lambda: 100000,
+            ),
             action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
             quota=quota,
         )
@@ -1685,7 +1927,109 @@ def test_v19f_multi_job_arm_refunds_once_when_all_fail(tmp_path: Path):
                 "arm_id": arm,
             },
         ]
+        if not marker_writable:
+            monkeypatch.setattr(Path, "write_text", MagicMock(side_effect=OSError("disk full")))
         RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
+        quota.refund.assert_called_once_with(consume_quota=True)
+        assert (tmp_path / "token_repeat" / "r1").is_dir()
+        assert (tmp_path / "token_repeat" / "r2").is_dir()
+        assert len(list(tmp_path.rglob("dump_skipped.json"))) == (2 if marker_writable else 0)
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_v19g_split_drain_arm_refunds_only_once(tmp_path: Path):
+    """Same arm_id split across two drains must refund exactly one unit.
+
+    ``_run_kv_dumps`` bookkeeping is per-call; without cross-drain settlement
+    a split batch (deferred / manual paths) would refund one consumed unit
+    twice and inflate ``auto_max_times``.
+    """
+    from collections import deque
+
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        RequestGuardStore.get().mark_finished(["r1", "r2"], wave=0)
+        quota = MagicMock()
+        runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
+        proc = SimpleNamespace(
+            runner=runner,
+            runtime_config=SimpleNamespace(
+                dump_root=lambda: str(tmp_path),
+                report_save_sensitive_info=lambda: False,
+                report_decode_token_ids=lambda: True,
+                report_max_prompt_token_ids=lambda: 100000,
+                report_max_output_token_ids=lambda: 100000,
+            ),
+            action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
+            quota=quota,
+            _settled_dump_arms=set(),
+            _settled_dump_arms_order=deque(),
+        )
+        arm = "arm-split"
+        jobs1 = [
+            {"req_id": "r1", "incident_type": "token_repeat", "consume_quota": True, "arm_id": arm},
+        ]
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs1)
+        quota.refund.assert_called_once_with(consume_quota=True)
+        assert arm in proc._settled_dump_arms
+
+        # Split second batch for the same arm: still no .pt, but the unit was
+        # already refunded — a second refund would inflate auto_max_times.
+        jobs2 = [
+            {"req_id": "r2", "incident_type": "token_repeat", "consume_quota": True, "arm_id": arm},
+        ]
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs2)
+        quota.refund.assert_called_once_with(consume_quota=True)  # still exactly once
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_v19f2_multi_job_arm_refunds_once_when_no_dump_tree(tmp_path: Path):
+    """Same arm_id: if skip markers cannot be written, refund once (not N)."""
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        RequestGuardStore.get().mark_finished(["r1", "r2"], wave=0)
+        quota = MagicMock()
+        runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
+        proc = SimpleNamespace(
+            runner=runner,
+            runtime_config=SimpleNamespace(
+                dump_root=lambda: str(tmp_path),
+                report_save_sensitive_info=lambda: False,
+                report_decode_token_ids=lambda: True,
+                report_max_prompt_token_ids=lambda: 100000,
+                report_max_output_token_ids=lambda: 100000,
+            ),
+            action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
+            quota=quota,
+        )
+        arm = "arm-shared"
+        jobs = [
+            {
+                "req_id": "r1",
+                "incident_type": "token_repeat",
+                "consume_quota": True,
+                "arm_id": arm,
+            },
+            {
+                "req_id": "r2",
+                "incident_type": "token_repeat",
+                "consume_quota": True,
+                "arm_id": arm,
+            },
+        ]
+        with patch(
+            "vllm_ascend.observability.runtime_guard.processor_dump.write_kv_dump_skipped",
+            return_value=None,
+        ):
+            RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
         quota.refund.assert_called_once_with(consume_quota=True)
     finally:
         RequestGuardStore.reset_for_tests()
@@ -1944,12 +2288,68 @@ def test_v25b_dump_rank_tag_uses_global_dp_rank(monkeypatch):
     assert rank_gate.runner_dp_rank(runner) == 1
     assert rank_gate.dump_rank_tag(runner).startswith("dp1_tp")
 
+
+def test_v25c_dump_rank_tag_reads_pcp_manager_rank(monkeypatch):
+    """PCP rank lives on pcp_manager; runner.pcp_rank is usually unset."""
+    import vllm_ascend.observability.runtime_guard.rank_gate as rank_gate
+
+    monkeypatch.setattr(
+        rank_gate,
+        "get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+    )
+    monkeypatch.setattr(
+        rank_gate,
+        "get_pp_group",
+        lambda: SimpleNamespace(rank_in_group=0, is_last_rank=True),
+    )
+    runner = SimpleNamespace(
+        dp_rank=0,
+        dcp_rank=1,
+        dcp_size=2,
+        pcp_manager=SimpleNamespace(pcp_rank=3),
+    )
+    assert rank_gate.runner_pcp_rank(runner) == 3
+    assert rank_gate.runner_dcp_rank(runner) == 1
+    assert rank_gate.dump_rank_tag(runner) == "dp0_tp0_pp0_pcp3_dcp1"
+
     monkeypatch.setattr(rank_gate, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=2))
     runner0 = SimpleNamespace(use_async_scheduling=True, tp_rank=0, tp_size=2)
     assert rank_gate.anomaly_check_rank_skip_reason(runner0) is None
 
     monkeypatch.setattr(rank_gate, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
     assert rank_gate.anomaly_check_rank_skip_reason(runner0) == "not last PP rank"
+
+
+def test_v25d_pcp_manager_without_rank_warns_once(monkeypatch):
+    """Manager present but no pcp_rank must not silently collide without a log."""
+    import vllm_ascend.observability.runtime_guard.rank_gate as rank_gate
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(rank_gate.logger, "warning_once", lambda *a, **_k: calls.append(a))
+    monkeypatch.setattr(
+        rank_gate,
+        "get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+    )
+    monkeypatch.setattr(
+        rank_gate,
+        "get_pp_group",
+        lambda: SimpleNamespace(rank_in_group=0, is_last_rank=True),
+    )
+
+    # Legitimate PCP rank 0 on the manager — no warning.
+    assert rank_gate.runner_pcp_rank(SimpleNamespace(pcp_manager=SimpleNamespace(pcp_rank=0))) == 0
+    assert calls == []
+
+    # Manager bound but attribute missing → soft-fail 0 + warning_once.
+    assert rank_gate.runner_pcp_rank(SimpleNamespace(pcp_manager=SimpleNamespace())) == 0
+    assert calls and "pcp_manager present but pcp_rank unresolved" in calls[0][0]
+
+    # PCP off (no manager) → 0 without warning.
+    calls.clear()
+    assert rank_gate.runner_pcp_rank(SimpleNamespace()) == 0
+    assert calls == []
 
 
 def test_v25b_manager_skips_when_gated(tmp_path, monkeypatch):
@@ -1988,7 +2388,7 @@ def test_v26a_after_sample_cpu_does_not_block_return():
     p = _bare_processor()
     snap = AfterSampleCpuSnapshot(
         req_ids=["r1"],
-        has_nonempty_sampled=True,
+        output_ends={"r1": 1},
         skip_req_ids=None,
     )
     logits = Incident(incident_type="logits_finite", req_id="r1")
@@ -2069,7 +2469,7 @@ def test_v27b_dump_prepare_exception_refunds_quota():
         pytest.raises(RuntimeError, match="boom"),
     ):
         DumpKvAction().prepare(ctx)
-    quota.try_consume.assert_called_once_with(consume_quota=True)
+    quota.try_consume_reason.assert_called_once_with(consume_quota=True)
     quota.refund.assert_called_once_with(consume_quota=True)
 
 
@@ -2497,3 +2897,88 @@ def test_v30d_refresh_skips_unchanged_config_version():
     det.refresh_from_config()
     assert det.enabled is False
     assert det._applied_config_version == 2.0
+
+
+# ------------------------------------------- V31a (AI review F002)
+
+
+def test_v31a_derive_blocks_per_kv_block_resolves_attn_alias_layers():
+    """.attn-wrapped layer names must hit the per-layer KV spec.
+
+    A heterogeneous group keys ``kv_cache_specs`` by config layer names; the
+    forward-context name (``...self_attn.attn``) missed the lookup and fell
+    back to the group spec, which cannot answer ``num_states`` — the dump
+    then degraded to R=1 with ``expansion_unknown`` and kept
+    manager-granularity pages for compressed/C8 layouts.
+    """
+    from vllm_ascend.observability.runtime_guard.dump import _derive_blocks_per_kv_block
+
+    layer_spec = SimpleNamespace(num_states=256, block_size=128)
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    layer_names=["model.layers.0.self_attn"],
+                    kv_cache_spec=SimpleNamespace(kv_cache_specs={"model.layers.0.self_attn": layer_spec}),
+                )
+            ]
+        ),
+        kernel_block_sizes=[128],
+    )
+    assert _derive_blocks_per_kv_block(runner, 0, "model.layers.0.self_attn") == (2, False)
+    assert _derive_blocks_per_kv_block(runner, 0, "model.layers.0.self_attn.attn") == (2, False)
+
+
+# ------------------------------------------- V31b (AI review F001)
+
+
+def test_v31b_drain_request_info_block_ids_match_shard_kernel_pages(tmp_path: Path):
+    """Drain-written request_info.block_ids must be kernel pages like the .pt.
+
+    The local manual fire path froze the manager (scheduler) row into
+    ``block_ids``; with ``blocks_per_kv_block > 1`` the shards record
+    physical pages while request_info recorded scheduler ids, so offline
+    alignment selected the wrong page range.
+    """
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    cache = torch.randn(2, 4, 1, 8)
+    runner = SimpleNamespace(
+        kv_caches={"L0": cache},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["L0"])],
+        ),
+        requests={"r1": SimpleNamespace(block_ids=([0],))},
+        # Manager row [0] expands to kernel pages [0, 1].
+        block_tables=SimpleNamespace(blocks_per_kv_block=[2]),
+        compilation_config=None,
+        input_batch=None,
+        execute_model_state=None,
+        req_states=None,
+        tp_rank=0,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
+    proc = SimpleNamespace(
+        runner=runner,
+        runtime_config=SimpleNamespace(
+            dump_root=lambda: str(tmp_path / "kv_cache"),
+            report_save_sensitive_info=lambda: False,
+            report_decode_token_ids=lambda: True,
+            report_max_prompt_token_ids=lambda: 100000,
+            report_max_output_token_ids=lambda: 100000,
+        ),
+        action_executor=SimpleNamespace(_kv_reader=KvCacheReader(runner), submit_heavy=None),
+        quota=MagicMock(),
+        wave_tracker=SimpleNamespace(current_wave=lambda: 2),
+    )
+    # Local manual fire: no arm-time commit, rows resolved from live state.
+    RuntimeGuardProcessor._run_kv_dumps(proc, [{"req_id": "r1", "incident_type": "manual_trigger"}])
+    wave_dir = tmp_path / "kv_cache" / "manual_trigger" / "r1" / "wave_unknown"
+    shard = torch.load(next(wave_dir.rglob("*.pt")), weights_only=True)
+    info = json.loads((wave_dir / "request_info.json").read_text(encoding="utf-8"))
+    assert shard["block_ids"] == [0, 1]
+    assert info["block_ids"] == shard["block_ids"]
+    assert info["detail"]["block_ids"] == shard["block_ids"]
+    assert info["manager_block_ids_by_group"] == [[0]]

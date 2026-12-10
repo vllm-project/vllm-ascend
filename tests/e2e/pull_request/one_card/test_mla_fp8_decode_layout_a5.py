@@ -146,7 +146,11 @@ def _case(monkeypatch, num_tokens, speculative, fp8):
         query_tokens_per_seq = min(query_tokens_per_seq, FP8_MAX_QUERY_TOKENS_PER_SEQ)
     num_seqs = num_tokens // query_tokens_per_seq
     impl.speculative_config = (
-        SimpleNamespace(use_eagle=lambda: True, num_speculative_tokens=query_tokens_per_seq - 1)
+        SimpleNamespace(
+            use_eagle=lambda: True,
+            uses_target_hidden_states=True,
+            num_speculative_tokens=query_tokens_per_seq - 1,
+        )
         if speculative
         else None
     )

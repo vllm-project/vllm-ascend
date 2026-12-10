@@ -44,6 +44,8 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image based on your machine type and start the Docker image on your node, refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "A3 series"
@@ -142,7 +144,7 @@ vllm serve Eco-Tech/Kimi-K2.6-w4a8 \
 
 Key Parameter Descriptions:
 
-- Setting `additional_config.scheduler_config.enable_balance_scheduling=true` enables balance scheduling. This may help increase output throughput and reduce TPOT in v1 scheduler. However, TTFT may degrade in some scenarios (Influx of long prompts, multimodal inputs (Kimi-K2.6 specific), and sudden surge of concurrent requests, etc.). Furthermore, enabling this feature is not recommended in scenarios where PD is separated.
+- `additional_config.scheduler_config.enable_balance_scheduling` is deprecated as of v0.33.0 and planned for removal in a future release. Enabled configurations remain active with a startup warning. The example above already uses `false`, so its scheduling behavior is unchanged. For existing enabled deployments, switching to `false` disables the global admission gate across DP ranks and can change throughput, TTFT, and TPOT; remeasure them for your workload. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229).
 - `--max-model-len` specifies the maximum context length — that is, the sum of input and output tokens for a single request. For performance testing with an input length of 3.5k and output length of 1.5k, a value of `15000` is sufficient, however, for precision testing, please set it at least `35000`.
 - `--no-enable-prefix-caching` indicates that prefix caching is disabled. To enable it, remove this option.
 - `--allowed-local-media-path` allows multimodal requests to load local media files, such as images and videos, from `/data/media` and its subdirectories on the server. Place the media files in this directory, or change the path to the directory containing your media files.
@@ -760,8 +762,12 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: What transformer version is required for tool_calls feature?**
 
   A: For vLLM-Ascend versions earlier than v0.21, transformers must be version 4.57.6 or lower to use the tool_calls feature.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

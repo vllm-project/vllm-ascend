@@ -16,9 +16,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
@@ -403,6 +403,18 @@ def test_m3_fixed_scale_fp8_cache_cast_clamps_e4m3_range() -> None:
 
     assert actual.dtype == torch.float8_e4m3fn
     assert torch.equal(actual.float(), torch.tensor([-448.0, -1.0, 1.0, 448.0]))
+
+
+@pytest.mark.parametrize(("replicas", "head"), [(1, 1), (2, 0)])
+@patch("vllm_ascend.models.minimax_m3.minimax_m3.get_tensor_model_parallel_rank", return_value=1)
+def test_m3_c8_v_scale_follows_v_projection_head(_rank, replicas, head):
+    layer = SimpleNamespace(
+        qkv_proj=SimpleNamespace(num_kv_head_replicas=replicas), total_num_kv_heads=2, num_kv_heads=1, head_dim=4
+    )
+    weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    param = torch.nn.Parameter(torch.empty(1, 4), requires_grad=False)
+    MiniMaxM3SparseAttention._load_int8_v_scale(layer, param, weight.flatten())
+    torch.testing.assert_close(param, weight[head : head + 1])
 
 
 @patch("vllm_ascend.models.minimax_m3.msa_m3.get_current_vllm_config")

@@ -137,7 +137,7 @@ def test_fused_decode_matches_generic_metadata(query_len, num_spec, projection_s
             :rows
         ]
         drafts = torch.tensor(draft_counts[:rows], dtype=torch.int32) if num_spec else None
-        if not any(d > 0 for d in draft_counts[:count]):
+        if not num_spec or not any(d >= 0 for d in draft_counts[:count]):
             accepted = None
         # The generic implementation is the oracle for every metadata field.
         generic = _build_generic_metadata(builder, common, accepted, drafts, count)
