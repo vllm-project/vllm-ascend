@@ -663,6 +663,56 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertEqual(len(keys), 1)
         self.assertEqual(sizes, [[16384, 512]])
 
+    def test_boundary_put_uses_only_locally_projected_groups(self):
+        thread, store = self._make_thread([0])
+        thread.token_database = make_projected_database()
+        thread.block_size = [16, 16]
+        store.exists = MagicMock(return_value=[0])
+        request = make_projected_request(1)
+        request.boundary_puts = [(0, 1, 16), (1, 1, 16)]
+
+        self.assertTrue(thread._store_boundary_puts(request))
+
+        store.exists.assert_called_once()
+        ((keys, addrs, sizes),) = store.put_calls
+        self.assertEqual((len(keys), addrs, sizes), (1, [[1016]], [[16]]))
+        self.assertIn("@group:0@", keys[0])
+
+    def test_boundary_put_without_local_groups_does_not_publish_empty_values(self):
+        thread, store = self._make_thread()
+        thread.token_database = make_projected_database()
+        store.exists = MagicMock()
+        request = make_projected_request(1)
+        request.boundary_puts = [(1, 1, 16)]
+
+        self.assertTrue(thread._store_boundary_puts(request))
+
+        store.exists.assert_not_called()
+        self.assertEqual(store.put_calls, [])
+
+    def test_boundary_put_keeps_validation_for_locally_owned_groups(self):
+        for block, boundary in ((0, 16), (1, 15), (1, 32)):
+            with self.subTest(block=block, boundary=boundary):
+                thread, store = self._make_thread()
+                thread.token_database = make_projected_database()
+                request = make_projected_request(1)
+                request.boundary_puts = [(0, block, boundary)]
+                with self.assertRaises(ValueError):
+                    thread._store_boundary_puts(request)
+                self.assertEqual(store.put_calls, [])
+
+    def test_boundary_put_rejects_missing_buffers_in_locally_owned_group(self):
+        thread, store = self._make_thread()
+        thread.token_database = make_projected_database()
+        request = make_projected_request(1)
+        request.boundary_puts = [(0, 1, 16)]
+        with (
+            patch.object(thread, "_prepare_value", return_value=([], [], 1)),
+            self.assertRaisesRegex(ValueError, "no transferable buffers"),
+        ):
+            thread._store_boundary_puts(request)
+        self.assertEqual(store.put_calls, [])
+
     def test_put_uses_only_locally_projected_groups(self):
         thread, store = self._make_thread([0])
         thread.token_database = make_projected_database()

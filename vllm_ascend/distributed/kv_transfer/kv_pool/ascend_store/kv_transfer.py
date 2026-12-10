@@ -758,7 +758,14 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             current_event.synchronize()
         boundary_values = {}
         assert req_meta.boundary_puts is not None
+        # Core reports global boundary groups, including groups with no buffers
+        # on this PP stage. Match the normal whole-block PUT projection.
+        local_groups = set(
+            self.token_database.project_group_ids(list(dict.fromkeys(group for group, _, _ in req_meta.boundary_puts)))
+        )
         for group, block, boundary in req_meta.boundary_puts:
+            if group not in local_groups:
+                continue
             if block <= 0 or boundary <= 0 or boundary % self.token_database.hash_block_size:
                 raise ValueError("Invalid Core boundary-state handoff")
             index = boundary // self.token_database.hash_block_size - 1
@@ -770,6 +777,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if not addrs or len(addrs) != len(sizes):
                 raise ValueError("Boundary state has no transferable buffers")
             boundary_values[key] = (addrs, sizes)
+        if not boundary_values:
+            return True
         keys = list(boundary_values)
         missing_indices = self._get_missing_indices(keys)
         if not missing_indices:
