@@ -4,12 +4,15 @@
 
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
 
+from vllm_ascend.attention import attention_int8_gqa
 from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl, qfa_int8_cache_spec
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
 PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
@@ -63,6 +66,55 @@ def test_rejects_unsupported_device():
         pytest.raises(NotImplementedError, match="A2/A3 hardware"),
     ):
         _impl_with(_config())._validate_supported_config()
+
+
+@pytest.mark.parametrize("device_type,use_fused", [(AscendDeviceType.A2, False), (AscendDeviceType.A3, True)])
+def test_write_uses_fused_scatter_only_on_a3(monkeypatch, device_type, use_fused):
+    def init_backend(self, *args, **kwargs):
+        self.vllm_config = _config()
+
+    monkeypatch.setattr(attention_int8_gqa.AscendAttentionBackendImpl, "__init__", init_backend)
+    monkeypatch.setattr(attention_int8_gqa, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    impl = AscendQFA3Int8Impl()
+
+    tokens, heads, head_dim, page_size = 2, 1, 32, 4
+    query = torch.zeros(tokens, heads, head_dim, dtype=torch.bfloat16)
+    key_payload = torch.zeros_like(query, dtype=torch.int8)
+    value_payload = torch.ones_like(key_payload)
+    descale = torch.ones(tokens, heads)
+    v_scale = torch.ones(heads)
+    page_bytes = attention_int8_gqa.qfa_int8_page_size_bytes(heads, page_size, head_dim)
+    cache = attention_int8_gqa.qfa_int8_paged_cache_views(
+        torch.zeros(2 * page_bytes, dtype=torch.int8), 2, heads, head_dim, page_size
+    )
+    metadata = SimpleNamespace(num_actual_tokens=tokens, slot_mapping=torch.tensor([1, 7]))
+    fused, payload, scale, notify = (MagicMock() for _ in range(4))
+    monkeypatch.setattr(attention_int8_gqa, "scatter_qfa_kv", fused)
+    monkeypatch.setattr(attention_int8_gqa, "scatter_kv_payload", payload)
+    monkeypatch.setattr(attention_int8_gqa, "scatter_k_descale", scale)
+    monkeypatch.setattr(attention_int8_gqa, "notify_kv_cache_written", notify)
+    monkeypatch.setattr(
+        attention_int8_gqa.torch_npu, "npu_dynamic_quant", MagicMock(return_value=(key_payload, descale))
+    )
+    monkeypatch.setattr(
+        attention_int8_gqa.torch_npu, "npu_quantize", MagicMock(return_value=value_payload), raising=False
+    )
+
+    impl.reshape_and_cache(query, query, query, cache, metadata, query, v_scale=v_scale)
+
+    slot_index = metadata.qfa_int8_step_cache["slot_index"]
+    if use_fused:
+        fused.assert_called_once_with(key_payload, value_payload, descale, cache, slot_index)
+        payload.assert_not_called()
+        scale.assert_not_called()
+    else:
+        fused.assert_not_called()
+        assert payload.call_args_list == [
+            call(key_payload, cache[0], slot_index),
+            call(value_payload, cache[2], slot_index),
+        ]
+        scale.assert_called_once_with(descale, cache[1], slot_index)
+    notify.assert_called_once_with()
 
 
 @dataclass
