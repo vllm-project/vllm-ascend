@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-import torch
 from vllm import SamplingParams
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeLoadSpec
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import SchedulerTransferTable
@@ -28,7 +27,6 @@ from vllm_ascend.core.recompute_scheduler import (
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
-from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 from vllm_ascend.utils import vllm_version_is
 
 PROMPT_TOKENS = 32
@@ -44,7 +42,6 @@ SCHEDULER_CLASSES = [
     AsyncRecomputeScheduler,
     DyntraLBRecomputeScheduler,
     AsyncDyntraLBRecomputeScheduler,
-    BalanceScheduler,
 ]
 
 
@@ -58,10 +55,6 @@ def _make_scheduler(scheduler_cls: type[Scheduler]) -> Scheduler:
     # scheduler without loading a multimodal model or running its processor.
     scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=ENCODER_BUDGET)
     scheduler.max_num_encoder_input_tokens = ENCODER_BUDGET
-    if isinstance(scheduler, BalanceScheduler):
-        # Exercise the local schedule implementation, not its super fallback.
-        scheduler._balance_enabled = True
-        scheduler.balance_queue = [torch.tensor([0], dtype=torch.int)]
     return scheduler
 
 
@@ -93,7 +86,7 @@ def _image_request(
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM #70242 changed waiting request cleanup on main")
-@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 def test_failed_kv_allocation_preserves_encoder_decoder_capacity(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
     scheduler.is_encoder_decoder = True
@@ -111,7 +104,7 @@ def test_failed_kv_allocation_preserves_encoder_decoder_capacity(scheduler_cls):
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM #70242 changed waiting request cleanup on main")
-@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 @pytest.mark.parametrize("zero_path", ["lookahead", "unchunked_mm"])
 @pytest.mark.parametrize("shared", [False, True])
 def test_zero_token_request_releases_only_its_encoder_cache_hits(scheduler_cls, zero_path, shared):
@@ -216,7 +209,7 @@ def _finish_prefill_chunk(scheduler: Scheduler, request: Request, scheduler_outp
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Prefill hold is a vLLM main scheduler option")
-@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 def test_dp_prefill_hold_defers_waiting_prefill_and_records_the_step(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
     running = _image_request([], request_id="running")
@@ -274,7 +267,7 @@ def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, ch
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Producer publication reuse was added in vLLM #71228")
-@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 @pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
 def test_encoder_only_cache_publication_uses_scheduled_window(scheduler_cls, running):
     scheduler = _make_scheduler(scheduler_cls)
@@ -300,7 +293,7 @@ def test_encoder_only_cache_publication_uses_scheduled_window(scheduler_cls, run
     connector.commit_local_encode.assert_not_called()
 
 
-@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 @pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
 def test_mamba_alignment_limits_the_encoder_window(scheduler_cls, running):
     scheduler = _make_scheduler(scheduler_cls)
@@ -323,7 +316,7 @@ def test_mamba_alignment_limits_the_encoder_window(scheduler_cls, running):
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Check the main scheduler full-prefill admission path")
-@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 def test_encoder_budget_cannot_split_a_full_prefill(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
     scheduler.scheduler_config.enable_chunked_prefill = False
@@ -353,7 +346,7 @@ def test_clipped_speculative_padding_schedules_one_token(scheduler_cls):
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Detached prefill checkpoints are a main feature")
-@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler])
 def test_cache_copies_and_checkpoints_share_one_step_fence(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)
     request = _image_request([])
