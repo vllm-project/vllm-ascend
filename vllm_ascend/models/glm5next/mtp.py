@@ -92,9 +92,12 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         buffer_width = topk_tokens + (kpool - 1 if kpool > 1 else 0)
         sparse_topk_block_n = 128
         buffer_width = ((buffer_width + sparse_topk_block_n - 1) // sparse_topk_block_n) * sparse_topk_block_n
-        topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            buffer_width,
+        # Align to 128 for Sparse MLA, but keep padding columns as -1 so MTP
+        # skip_topk reuse (compact_topk_indices) never feeds uninitialized
+        # indices into QSFA after TP indexer row sharding.
+        topk_indices_buffer = torch.full(
+            (vllm_config.scheduler_config.max_num_batched_tokens, buffer_width),
+            -1,
             dtype=torch.int32,
             device=current_platform.device_type,
         )
@@ -339,12 +342,18 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             ("wk_weights_proj", "wk", 0),
             ("wk_weights_proj", "weights_proj", 1),
         ]
+        # ``__init__`` -> ``set_moe_parameters`` -> ``extract_moe_parameters``
+        # sets this for real deployments. Modules built without ``__init__``
+        # (weight-loading tests, PP-missing-layer stubs) simply have no
+        # redundant slots.
+        num_redundant_experts = getattr(self, "num_redundant_experts", 0)
         expert_params_mapping = fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="gate_proj",
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts,
+            num_redundant_experts=num_redundant_experts,
         )
 
         params_dict = dict(self.named_parameters())

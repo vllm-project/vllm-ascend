@@ -18,6 +18,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import heartbeat as heartbeat_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
@@ -75,8 +76,8 @@ def make_sending_thread(
     )
 
 
-def make_pull_scheduler() -> MooncakePullConnectorScheduler:
-    scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
+def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
+    scheduler = scheduler_cls.__new__(scheduler_cls)
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
@@ -269,6 +270,19 @@ def test_sending_thread_uses_configured_kvpp_when_worker_layers_match() -> None:
     )
 
     assert decoded.use_kv_pp
+
+
+def test_shared_host_only_rank_zero_publishes_main():
+    common = dict(hisparse_host_layers=("main",), hisparse_shared_host=True)
+    rank0 = replace(make_transfer_metadata(layer_names=["index", "main"], base_addrs=[[10], [20]]), **common)
+    rank1 = replace(make_transfer_metadata(layer_names=["index"], base_addrs=[[30]]), **common)
+    thread = make_sending_thread({0: rank0, 1: rank1}, tp_size=2)
+    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    pp = decoded.metadata_by_pp_rank[0]
+    assert pp.hisparse_host_layers == ("main",)
+    ranks = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank
+    assert ranks[0].kv_caches_base_addr == [[10], [20]]
+    assert ranks[1].kv_caches_base_addr == [[30], []]
 
 
 def test_sending_thread_rejects_layer_split_when_kvpp_is_disabled() -> None:
@@ -615,11 +629,14 @@ def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens
     ]
     blocks = (list(range(100, 120)), list(range(200, 220)))
     assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
-    # The shared base helper still supplies complete positional tables to push.
+    # Push and Pull share the same SWA suffix publication contract.
     assert MooncakeBaseConnectorScheduler._get_transfer_block_ids(scheduler, blocks, 256) == (
-        list(range(100, 116)),
+        list(range(first_block, 116)),
         list(range(200, 216)),
     )
+    # Intermediate P chunks still publish every allocated page.
+    partial = tuple(group[:4] for group in blocks)
+    assert scheduler._get_transfer_block_ids(partial, 256) == partial
 
 
 def test_get_num_new_matched_tokens_records_local_prefix() -> None:
@@ -897,17 +914,22 @@ class _StopLoop(BaseException):
 def test_base_scheduler_detects_state_and_compressed_prefill_truncation() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace()))
-    scheduler.group_unique_specs = [[make_full_spec()]]
+
+    def set_layouts(*specs):
+        scheduler.kv_cache_groups = [KVCacheGroupSpec([f"layer.{i}"], spec) for i, spec in enumerate(specs)]
+        scheduler.group_unique_specs = [scheduler._get_group_unique_specs(group) for group in scheduler.kv_cache_groups]
+
+    set_layouts(make_full_spec())
     assert scheduler._needs_prefill_token_truncation() is False
 
     scheduler.vllm_config.model_config.hf_config.compress_ratios = [2]
     assert scheduler._needs_prefill_token_truncation() is True
 
     scheduler.vllm_config.model_config.hf_config.compress_ratios = None
-    scheduler.group_unique_specs = [[make_full_spec()], [make_mamba_spec()]]
+    set_layouts(make_full_spec(), make_mamba_spec())
     assert scheduler._needs_prefill_token_truncation() is True
 
-    scheduler.group_unique_specs = [[make_full_spec()], [make_circular_spec()]]
+    set_layouts(make_full_spec(), make_circular_spec())
     assert scheduler._needs_prefill_token_truncation() is False
 
 
@@ -2021,6 +2043,7 @@ def test_consumer_always_starts_heartbeat_with_configured_interval(monkeypatch, 
     def init_base(self, vllm_config, engine_id, kv_cache_config):
         self.kv_transfer_config = config
         self.engine_id = engine_id
+        self.ascend_config = SimpleNamespace(sparse_kv_offload_config=None)
 
     monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init_base)
     logger = MagicMock()

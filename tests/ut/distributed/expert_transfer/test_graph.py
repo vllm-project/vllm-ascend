@@ -12,6 +12,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
+from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import ACL_MEMCPY_HOST_TO_DEVICE
 
 
 def test_graph_capacity_includes_speculative_and_padding_rows():
@@ -71,7 +72,9 @@ def test_graph_replay_refreshes_experts_and_reuses_storage(expert_factory, manag
     )
     desc = SimpleNamespace(num_tokens=1, uniform_token_count=1)
     capture = Mock(side_effect=lambda *a, **k: not manager.has_prefill)
-    graph = SimpleNamespace(device=binding.device, _capture_descs={"full": [desc]}, _candidates={}, capture=capture)
+    graph = SimpleNamespace(
+        device=binding.device, _capture_descs={"full": [desc]}, _candidates={}, capture=capture, run_fullgraph=Mock()
+    )
     manager.prepare_graph_capture(graph, lambda: True)
     assert graph.capture("model", progress_bar_desc="test") is True
     capture.assert_called_once_with("model", progress_bar_desc="test")
@@ -91,7 +94,7 @@ def test_graph_replay_refreshes_experts_and_reuses_storage(expert_factory, manag
             physical = binding.prepare_graph(ids)
             assert native_runtime.npu._launch_host_func.call_args.args[-1] == ids.numel()
         else:
-            _, physical, _ = binding.prepare(layer, ids)
+            _, physical, _, _ = binding.prepare(layer, ids, torch.ones_like(ids, dtype=torch.float32))
         assert binding.slot_to_expert == expected_slots
         for name in binding.adapter.output_names:
             torch.testing.assert_close(binding.resident[name][physical.long()], reference[name][ids.long()])
@@ -109,6 +112,74 @@ def test_graph_replay_refreshes_experts_and_reuses_storage(expert_factory, manag
     native_runtime.npu._unsubscribe_report.assert_called_once_with(native_runtime.stream)
 
 
+def test_graph_padding_does_not_load_experts_or_change_real_outputs(
+    expert_factory, manager_factory, native_runtime, load_hook_class, monkeypatch
+):
+    layer, _ = expert_factory(experts=102, top_k=6, slots=84)
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    reference_weights = manager.full_pool.tensors["w13_weight"]
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    binding.device = SimpleNamespace(type="npu")
+    monkeypatch.setattr(native_runtime.npu, "is_current_stream_capturing", lambda: True, raising=False)
+
+    padding = torch.empty(12, dtype=torch.bool)
+    runner = load_hook_class(
+        "vllm_ascend/worker/v2/model_runner.py",
+        "NPUModelRunner",
+        {"prepare_padding_mask"},
+        object,
+        {},
+    )()
+    runner.input_buffers = SimpleNamespace(is_padding=padding)
+    forward_context = SimpleNamespace(is_padding=padding)
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.expert_transfer.expert_offload_manager.get_forward_context",
+        lambda: forward_context,
+        raising=False,
+    )
+
+    class ReferenceMoEMethod:
+        def apply(self, layer, x, topk_weights, topk_ids, **kwargs):
+            self.slots = topk_ids
+            return x * (layer.w13_weight[topk_ids, 0, 0].float() * topk_weights).sum(dim=1, keepdim=True)
+
+    method = load_hook_class(
+        "vllm_ascend/distributed/expert_transfer/expert_offload_method.py",
+        "ExpertOffloadMoEMethod",
+        {"apply"},
+        ReferenceMoEMethod,
+        {"_EXTRA_CTX": SimpleNamespace(moe_comm_method=None)},
+    )()
+
+    real_ids = torch.stack([torch.arange(84, 90).roll(row) for row in range(6)])
+    real_weights = torch.arange(1, 7, dtype=torch.float32).repeat(6, 1) / 21
+    x = torch.arange(1, 13, dtype=torch.float32)[:, None]
+    expected = x[:6] * (reference_weights[real_ids, 0, 0].float() * real_weights).sum(dim=1, keepdim=True)
+
+    for padding_start, expected_loads in ((90, 6), (96, 0)):
+        # Simulate reuse of the same buffer after a batch with a different mask.
+        padding.fill_(padding_start == 90)
+        assert runner.prepare_padding_mask(6, 12).data_ptr() == padding.data_ptr()
+        padding_ids = torch.arange(padding_start, padding_start + 6).repeat(6, 1)
+        ids = torch.cat((real_ids, padding_ids)).to(torch.int32)
+        native_runtime.calls.clear()
+        output = method.apply(layer, x, real_weights.repeat(2, 1), ids)
+
+        copies = [
+            call for call in native_runtime.calls if isinstance(call, tuple) and call[0] == ACL_MEMCPY_HOST_TO_DEVICE
+        ]
+        # Contiguous expert copies may be coalesced; measure the transferred bytes.
+        expert_bytes = sum(prepared.expert_bytes for prepared in binding.host_store.prepared.values())
+        assert sum(size for _, size in copies) == expected_loads * expert_bytes
+        assert set(range(84, 90)).issubset(binding.slot_to_expert)
+        assert set(range(90, 102)).isdisjoint(binding.slot_to_expert)
+        assert padding.tolist() == [False] * 6 + [True] * 6
+        torch.testing.assert_close(method.slots[6:], method.slots[:1].expand(6, -1), rtol=0, atol=0)
+        torch.testing.assert_close(output[:6], expected, rtol=0, atol=0)
+        torch.testing.assert_close(output[6:], torch.zeros_like(expected), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("graph_callback", [False, True])
 def test_partial_transfer_failure_cannot_publish_residency(
     expert_factory, manager_factory, native_runtime, monkeypatch, graph_callback
@@ -124,11 +195,11 @@ def test_partial_transfer_failure_cannot_publish_residency(
     copy = acl.rt.memcpy_async
     copies = []
 
-    def fail_second_expert(*args):
+    def fail_second_copy(*args):
         copies.append(args)
-        return 1 if len(copies) == len(binding.adapter.output_names) + 1 else copy(*args)
+        return 1 if len(copies) == 2 else copy(*args)
 
-    monkeypatch.setattr(acl.rt, "memcpy_async", fail_second_expert)
+    monkeypatch.setattr(acl.rt, "memcpy_async", fail_second_copy)
     exit_worker = Mock(side_effect=SystemExit(1))
     monkeypatch.setattr(os, "_exit", exit_worker)
     if graph_callback:
@@ -141,7 +212,7 @@ def test_partial_transfer_failure_cannot_publish_residency(
         with pytest.raises(RuntimeError, match="asynchronous expert host copy failed"):
             binding.load_resident(slots, loads)
         exit_worker.assert_not_called()
-    assert len(copies) == len(binding.adapter.output_names) + 1
+    assert len(copies) == 2
     assert native_runtime.calls[-1] == "sync"
     assert binding.slot_to_expert == before
     torch.testing.assert_close(binding.mapping.host_map, host_map)
@@ -172,6 +243,7 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
             pass  # Model torch_npu clearing callback exceptions before continuing the graph.
         raise SystemExit(99)
     """)
-    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=30)
+    # Cold torch and vLLM imports can exceed 30 seconds on a loaded CPU runner.
+    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "terminating worker" in result.stdout + result.stderr

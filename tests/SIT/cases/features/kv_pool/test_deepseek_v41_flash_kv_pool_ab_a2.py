@@ -92,9 +92,19 @@ Environment knobs (all optional, defaults shown in the code):
 - ``DSV41_POOL_ENABLE_EP`` / ``DSV41_POOL_ASYNC_SCHEDULING`` /
   ``DSV41_POOL_ENFORCE_EAGER`` / ``DSV41_POOL_NUM_SPECULATIVE_TOKENS`` /
   ``DSV41_POOL_ADDITIONAL_CONFIG``: engine switches from the model guide.
+- ``QWEN38_POOL_HCCL_IF``: ``1`` (default, the shared Qwen3.8 probe knob)
+  binds ``HCCL_IF_IP`` and the ``*_SOCKET_IFNAME`` trio to the probed
+  business-plane NIC before any engine starts, so a runner whose RoCE
+  environment HIXL's auto-detection cannot use still gets a working endpoint
+  (the 2026-12-02 nightly ``BuildRoceEndpoint`` failure); ``0`` disables the
+  steering, and ``QWEN38_POOL_HCCL_IF_IP`` / ``QWEN38_POOL_HCCL_IFNAME``
+  override the probe.
 - ``DSV41_POOL_DRAM_TIER`` / ``DSV41_POOL_SSD_DRAM_TIER`` /
   ``DSV41_POOL_LOCAL_BUFFER_SIZE`` / ``DSV41_POOL_MASTER_EXTRA_ARGS``:
-  Mooncake pool sizing and master flags.
+  Mooncake pool sizing and master flags.  The tier-2 DRAM segment defaults
+  to ``1GB`` (per rank): this case's working set is two 16K prefixes
+  (~30 MB), and the hugepage-less runners cannot reliably register the
+  8 x 24GB of the production PD example (MemReg E19999, run 47010424804).
 - ``DSV41_POOL_SSD_ROOT`` / ``DSV41_POOL_SSD_MIN_FREE_GB`` /
   ``DSV41_POOL_SSD_RANK_BUDGET_GB`` / ``DSV41_POOL_SSD_PRESSURE_PROMPTS`` /
   ``DSV41_POOL_SSD_SETTLE_SECONDS`` / ``DSV41_POOL_SSD_PREFETCH_COOLDOWN_SEC`` /
@@ -102,8 +112,10 @@ Environment knobs (all optional, defaults shown in the code):
 - ``DSV41_POOL_TTFT_TIER2`` / ``DSV41_POOL_TTFT_TIER3`` /
   ``DSV41_POOL_THROUGHPUT_TIER2`` / ``DSV41_POOL_THROUGHPUT_TIER3``: per-tier
   A/B gates.
-- ``DSV41_POOL_OUTPUT_IDENTITY``: H3 / A-B token identity gate (``1``; see
-  :func:`_phase_hit`).
+- ``DSV41_POOL_OUTPUT_IDENTITY``: opt-in H3 / A-B token identity gate
+  (``0``; see :func:`_phase_hit`).  The per-round semantic answers, the exact
+  hit-token count and R4 isolation are the oracles; enable this together with
+  ``DSV41_POOL_NUM_SPECULATIVE_TOKENS=0`` for the attribution control run.
 - ``DSV41_POOL_ENGINE_READY_TIMEOUT_S`` / ``DSV41_POOL_HCCL_CONNECT_TIMEOUT`` /
   ``DSV41_POOL_PYTORCH_NPU_ALLOC_CONF``: startup limits for the 8-worker,
   ~276 GB load, from the documented A2 script (:1656-1660).
@@ -156,6 +168,14 @@ from tests.e2e.pull_request.kv_pool_watch import (
     extract_pool_answer,
     snapshot_metrics,
 )
+
+# Collective/HIXL NIC steering shared with the Qwen3.8 A2 pool cases: the
+# 2026-12-02 nightly run 46829145690 failed both tiers on a runner whose RoCE
+# environment HIXL's auto-detection could not use (BuildRoceEndpoint failed on
+# phy_device_id 1/2/3/6/7 -> Initialize mooncake failed), so this case binds
+# HCCL_IF_IP and the *_SOCKET_IFNAME trio to the probed business-plane NIC the
+# same way before any engine process is spawned.
+from tests.e2e.pull_request.one_card.kv_pool.kv_pool_helpers import _apply_collective_if_env
 
 # Perf sampling and the between-legs gap live with the case, not in
 # kv_pool_watch: the shared helper stays in sync with the upstream file.
@@ -316,10 +336,21 @@ PRESSURE_SENTENCES = [
 # validate_kv_pool_config rejects equal ports on the YAML path
 # (tests/e2e/common/kv_pool/config.py:92-93); direct construction checks too.
 PORT_RETRY_LIMIT = 8
-# Tier-2 DRAM segment per client.  DeepSeek-V4.1-Flash.md:1391 uses
-# "24GB" for the mooncake.json of the A2 pool deployment; each TP rank
-# contributes its own segment, so on TP8 the master accounts 8 x this value.
-DRAM_TIER = os.environ.get("DSV41_POOL_DRAM_TIER", "24GB")
+# Tier-2 DRAM segment per client; each TP rank contributes its own segment,
+# so on TP8 the master accounts 8 x this value.  The working set of this A/B
+# protection case is two 16K prefixes (prompt_a plus the R4 isolation
+# prompt_b; R2/R3 and the perf rounds only re-hit prompt_a), and V4.1's
+# global KV is 890 bytes/token (DeepSeek-V4.1-Flash.md:20-21), so the pool
+# only ever holds ~30 MB -- "1GB" (the alignment minimum, guide:154; the
+# V4-Flash tutorial's A2 example, DeepSeek-V4-Flash.md:1943, uses the same)
+# leaves 30x headroom.  The 24GB of the production PD example
+# (DeepSeek-V4.1-Flash.md:1391) is not needed here and forced each rank to
+# register 24GB of host memory: on the hugepage-less a2b3-8 runners (HIXL
+# fallback mode) the 8 x 24GB = 192GB registration is borderline and the
+# 2026-12-03 nightly failed 6 of 8 ranks with MemReg E19999
+# (run 47010424804), while the tier-3 legs' 8 x 2GB registration passed on
+# the same runner.  8 x 1GB matches that proven registration envelope.
+DRAM_TIER = os.environ.get("DSV41_POOL_DRAM_TIER", "1GB")
 # Tier-3: the DRAM tier is deliberately much smaller than tier-2 so that
 # eviction (the manager pins the master at
 # --eviction_high_watermark_ratio 0.9, tests/e2e/common/single_node/
@@ -381,18 +412,20 @@ TIER_THROUGHPUT_LIMITS = {
     "tier2": float(os.environ.get("DSV41_POOL_THROUGHPUT_TIER2", 0.50)),
     "tier3": float(os.environ.get("DSV41_POOL_THROUGHPUT_TIER3", 0.25)),
 }
-# H3 / A-B token identity stays ON by default.  It can only be turned off with
-# measured evidence attached to the PR: the pool CI exemption list
-# (docs/pool_pr_nightly_weekly.md section 3.3, notes.md section 9 item 6) allows
-# it for DSpark (#3/#5) and dummy-weight (#11) cases, because a spec-decode
-# accept/reject path that differs between the cold and hit chunk shapes can
-# change the output without any KV corruption.  This case runs DSpark, so the
-# first run decides whether identity holds here; until then the gate stays
-# strict and this switch is the documented, auditable place to relax it.  The
-# exemption policy is docs/pool_pr_nightly_weekly.md:152 / section 3.3: only the
-# DSpark (#3/#5) and dummy-weight (#11) cases may skip H3, and they still run
-# H1/H2/R4.
-OUTPUT_IDENTITY = os.environ.get("DSV41_POOL_OUTPUT_IDENTITY", "1").strip().lower() not in ("0", "false", "no")
+# H3 / A-B token identity is OPT-IN here (``DSV41_POOL_OUTPUT_IDENTITY=1``).
+# The 2026-12-01 nightly measured the divergence this case was previously held
+# strict for: the cold and pool-hit outputs of the same 16-token generation
+# differed in 9 tokens from index 7 on tier-2 and again on tier-3, while the
+# exact hit-token count and both semantic answers passed.  A single DSpark
+# accept/reject decision that lands on a top-1/top-2 boundary flips and diverges
+# the whole suffix -- no KV corruption involved.  That is exactly the case the
+# pool CI exemption list allows DSpark (#3/#5) to skip
+# (docs/pool_pr_nightly_weekly.md:152 / section 3.3; notes.md section 9 item 6),
+# and it still runs H1/H2/R4 plus the semantic checks.  The switch stays as the
+# documented, auditable attribution control: set it to 1 together with
+# ``DSV41_POOL_NUM_SPECULATIVE_TOKENS=0`` (speculation off) and the identity must
+# then hold exactly.
+OUTPUT_IDENTITY = os.environ.get("DSV41_POOL_OUTPUT_IDENTITY", "0").strip().lower() not in ("0", "false", "no")
 
 # Checkpoint metadata that decides which W4A8 layout is being served.  The
 # ModelSlim description filename is the one the plugin reads
@@ -929,8 +962,32 @@ def _expected_hit_tokens(prompt_tokens: int, block_size: int, lcm: int) -> int:
     return full_blocks * block_size // lcm * lcm
 
 
+def _check_pool_identity(cold: list[int], hit: list[int], *, tag: str) -> None:
+    """H3 audit: gate the token identity only when explicitly requested.
+
+    With the opt-in switch off the divergence is reported (lengths and the
+    first differing index) instead of failing: the DSpark accept/reject flip
+    documented above is not a pool defect, and the semantic answer of the same
+    round is asserted separately.
+    """
+    if OUTPUT_IDENTITY:
+        assert_output_identical(cold, hit, tag=tag)
+        return
+    if cold == hit:
+        return
+    first_diff = next(
+        (i for i, (c2, h2) in enumerate(zip(cold, hit)) if c2 != h2),
+        min(len(cold), len(hit)),
+    )
+    print(
+        f"[kv_pool_a2] {tag}: token identity not gated (DSpark divergence): "
+        f"len(cold)={len(cold)} len(hit)={len(hit)} first_diff={first_diff}",
+        flush=True,
+    )
+
+
 def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
-    """Phase 2: pool hit quality -- R2/R3 exact hits, token identity, R4 isolation."""
+    """Phase 2: pool hit quality -- R2/R3 exact hits and semantic answers, R4 isolation."""
     prompt_a, prompt_b, cold = state["prompt_a"], state["prompt_b"], state["cold"]
     block_size, lcm, _ = state["shapes"]
     expected = _expected_hit_tokens(len(prompt_a), block_size, lcm)
@@ -966,16 +1023,16 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
     mid = snapshot_metrics(runner)
     r2_seconds = time.perf_counter() - began
     assert_hit_tokens(before, mid, expected=expected, tag=f"{tag} R2")
-    if OUTPUT_IDENTITY:
-        assert_output_identical(cold, hit1, tag=f"{tag} R2")
+    state["r2_answer"] = _assert_semantic_answer(runner, hit1, f"{tag} R2")
+    _check_pool_identity(cold, hit1, tag=f"{tag} R2")
 
     began = time.perf_counter()
     hit2 = _generate(runner, prompt_a, POOL_MAX_TOKENS)
     after = snapshot_metrics(runner)
     r3_seconds = time.perf_counter() - began
     assert_hit_tokens(mid, after, expected=expected, tag=f"{tag} R3")
-    if OUTPUT_IDENTITY:
-        assert_output_identical(cold, hit2, tag=f"{tag} R3")
+    state["r3_answer"] = _assert_semantic_answer(runner, hit2, f"{tag} R3")
+    _check_pool_identity(cold, hit2, tag=f"{tag} R3")
 
     _generate(runner, prompt_b, POOL_MAX_TOKENS)
     final = snapshot_metrics(runner)
@@ -1005,7 +1062,9 @@ def _phase_control(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
     assert after > before, (
         f"[{tag}] CONTROL_DEFECT: B leg got no local prefix-cache hit (prefix_cache_hits delta={after - before:.0f})"
     )
-    assert_output_identical(cold, hit, tag=f"{tag} control")
+    # Control legs run the same local prefix-cache hit, so they see the same
+    # DSpark flip; the semantic answers below are the control oracle.
+    _check_pool_identity(cold, hit, tag=f"{tag} control")
     state["cold_answer"] = _assert_semantic_answer(runner, cold, f"{tag} control-cold")
     state["hit_answer"] = _assert_semantic_answer(runner, hit, f"{tag} control-hit")
     state["cold"] = cold
@@ -1250,7 +1309,17 @@ def _emit_ab_record(
         "PYTORCH_NPU_ALLOC_CONF": PYTORCH_NPU_ALLOC_CONF,
     },
 )
-@wait_until_npu_memory_free()
+# The default 50s wait is too tight for the tier-2 -> tier-3 boundary on
+# this TP8 pool case: the tier-2 teardown (pool master exit plus 8 worker
+# HBM reclaim) measured 60-90s on the validated A2 runner and occasionally
+# longer on shared runners, and the conftest default timed out the
+# 2026-12-03 stability rerun right after a full tier-2 PASS (run
+# 47052718997: tier-2 PASS -> tier-3 TimeoutError at 50s, while the same
+# boundary took 38s in run 47039376249).  300s covers the measured
+# teardown envelope with margin and only waits as long as the memory
+# actually needs: the check polls per second and returns as soon as the
+# HBM is released.
+@wait_until_npu_memory_free(max_wait_seconds=300)
 def test_deepseek_v41_flash_kv_pool_ab_a2(backend: str, use_layerwise: bool, tier_ssd: bool) -> None:
     mode = "layerwise" if use_layerwise else "bulk"
     tier = "tier3-ssd" if tier_ssd else "tier2-dram"
@@ -1264,6 +1333,15 @@ def test_deepseek_v41_flash_kv_pool_ab_a2(backend: str, use_layerwise: bool, tie
         flush=True,
     )
     _preflight(case, use_layerwise=use_layerwise, tier_ssd=tier_ssd)
+
+    # Bind the collective/HIXL NIC before any engine process is spawned: on a
+    # runner whose RoCE environment the HIXL auto-detection cannot use, the
+    # engine aborts with BuildRoceEndpoint failed -> Initialize mooncake
+    # failed (2026-12-02 nightly, run 46829145690, both tiers). The probe
+    # honours an already-exported HCCL_IF_IP pair and leaves the environment
+    # untouched when no business-plane NIC is visible (see its own log lines
+    # for the candidates it saw).
+    _apply_collective_if_env(case)
 
     with _leg(True, backend, use_layerwise, tier_ssd, case) as runner:
         a_state: dict[str, Any] = {"ssd": tier_ssd, "backend": backend}

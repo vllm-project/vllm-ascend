@@ -2,6 +2,8 @@
 
 ## Version Specific FAQs
 
+- [[v0.34.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/23465)
+- [[v0.32.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/19888)
 - [[v0.30.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/17748)
 - [[v0.26.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/14766)
 - [[v0.23.0] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/12916)
@@ -16,14 +18,14 @@
 
 ### 1. What devices are currently supported?
 
-Currently, **ONLY** Atlas A2 series (Ascend-cann-kernels-910b), Atlas A3 series (Atlas-A3-cann-kernels) and Atlas 300I (Ascend-cann-kernels-310p) series are supported:
+The following devices are supported. See
+[Installation > Environment requirements](getting_started/installation.md#installation-environment-requirements)
+for the validated hardware and software stack of each release:
 
-- Atlas A2 Training series (Atlas 800T A2, Atlas 900 A2 PoD, Atlas 200T A2 Box16, Atlas 300T A2)
-- Atlas 800I A2 Inference series (Atlas 800I A2)
-- Atlas A3 Training series (Atlas 800T A3, Atlas 900 A3 SuperPoD, Atlas 9000 A3 SuperPoD)
-- Atlas 800I A3 Inference series (Atlas 800I A3)
-- [Experimental] Atlas 300I Inference series (Atlas 300I Duo).
-- [Experimental] Currently for 310I Duo the stable version is vllm-ascend v0.10.0rc1.
+- Atlas A2 Products: Atlas 800T A2, Atlas 900 A2 PoD, Atlas 200T A2 Box16, Atlas 300T A2, Atlas 800I A2, and others
+- Atlas A3 Products: Atlas 800T A3, Atlas 900 A3 SuperPoD, Atlas 9000 A3 SuperPoD, Atlas 800I A3, and others
+- 950PR & 950DT Products: Atlas 850E, Atlas 650E, Atlas 850, Atlas 650, and others
+- [Experimental] Atlas Inference Series Products: Atlas 300I Duo and Atlas 200I Pro
 
 Below series are NOT supported yet:
 
@@ -411,3 +413,19 @@ from storage again.
 Steps 2 and 3 are most effective right before a (re)start, because weight
 loading fills the page cache again and compaction recovers the blocks only for a
 short while.
+
+### 27. Why is prefix cache reuse low when requests share a long prefix?
+
+For hybrid GDN and KDA models with prefix caching enabled, reuse requires a
+recurrent-state checkpoint within the shared prefix. With the default retention
+interval of `0`, a cold request may leave its replay checkpoint in its unique
+suffix. A later request with a different suffix may then recompute the shared prefix.
+
+For this workload, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval)
+to the serving command (Prefill in a PD deployment). Denser retention can
+increase cache use. Compare against the default using fresh prefixes in each
+run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
+
+### 28. Why does the container fail to start with a GLIBC version error? {: #faq-glibc-version-error }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

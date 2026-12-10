@@ -30,12 +30,17 @@ on:
         type: choice
         options:
           - main
+          - v0.34.0rc1
+          - v0.32.0rc1
           - v0.26.0rc1
           - v0.23.0
           - v0.23.0rc1
           - v0.22.1rc1
           - v0.21.0rc1
           - v0.20.2rc1
+
+permissions:
+  contents: read
 
 jobs:
   build_and_release_code:

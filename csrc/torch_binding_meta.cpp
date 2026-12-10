@@ -47,58 +47,18 @@ c10::SymInt ceil_div(const c10::SymInt& value, int64_t divisor)
     return (value + c10::SymInt(divisor - 1)) / c10::SymInt(divisor);
 }
 
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
-at::Tensor bgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y,
-                        int64_t slice_offset, int64_t slice_size) {
-    at::Tensor y_out = at::empty_like(y);
-    return y_out;
-}
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
+// LoRA kernels update the values in the output buffer without changing its
+// metadata. Meta kernels must repeat the exact PrivateUse1 kernel signatures:
+// the dispatcher rejects mismatched C++ signatures across dispatch keys.
+void bgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, double) {}
 
-at::Tensor sgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
-                        at::Tensor &y, int64_t slice_offset, int64_t slice_size) {
-    at::Tensor y_out = at::empty_like(y);
-    return y_out;
-}
+void bgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t) {}
 
-std::tuple<at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &> mla_preprocess(
-    const at::Tensor &hiddenState,
-    const at::Tensor &wdqkv,
-    const c10::optional<at::Tensor> &descale0,
-    const at::Tensor &gamma1,
-    const c10::optional<at::Tensor> &beta1,
-    const at::Tensor &wuq,
-    const c10::optional<at::Tensor> &descale1,
-    const at::Tensor &gamma2,
-    const c10::optional<at::Tensor> &cos,
-    const c10::optional<at::Tensor> &sin,
-    const at::Tensor &wuk,
-    const at::Tensor &kv_cache,
-    const at::Tensor &kv_cache_rope,
-    const at::Tensor &slotmapping,
-    const c10::optional<at::Tensor> &quant_scale0,
-    const c10::optional<at::Tensor> &quant_offset0,
-    const c10::optional<at::Tensor> &bias0,
-    const c10::optional<at::Tensor> &quant_scale1,
-    const c10::optional<at::Tensor> &quant_offset1,
-    const c10::optional<at::Tensor> &bias1,
-    const c10::optional<at::Tensor> &ctkv_scale,
-    const c10::optional<at::Tensor> &q_nope_scale,
-    c10::optional<c10::string_view> cache_mode,
-    c10::optional<c10::string_view> quant_mode,
-    c10::optional<bool> enable_inner_out,
-    at::Tensor &q_out0,
-    at::Tensor &kv_cache_out0,
-    at::Tensor &q_out1,
-    at::Tensor &kv_cache_out1,
-    at::Tensor &inner_out
-    )
-{
-    TORCH_CHECK(
-        cos.has_value() == sin.has_value(),
-        "mla_preprocess requires cos and sin to both be tensors or both be None.");
-    return {q_out0, kv_cache_out0, q_out1, kv_cache_out1, inner_out};
-}
+void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, double) {}
 
+void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
+                      int64_t) {}
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -215,7 +175,7 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2_meta(
 
     return std::tuple<at::Tensor, at::Tensor>(output, output_scale);
 }
-std::tuple<at::Tensor&, at::Tensor&> dispatch_ffn_combine_meta(
+void dispatch_ffn_combine_meta(
     const at::Tensor& x,
     const at::TensorList& weight1,
     const at::TensorList& weight2,
@@ -227,14 +187,12 @@ std::tuple<at::Tensor&, at::Tensor&> dispatch_ffn_combine_meta(
     const at::Tensor& probs,
     c10::string_view group,
     int64_t max_output_size,
-    at::Tensor& out,
-    at::Tensor& expert_token_nums,
+    at::Tensor&,
+    at::Tensor&,
     const c10::optional<at::Tensor> &x_active_mask,
     double swiglu_limit,
     int64_t world_size
-) {
-    return {out, expert_token_nums};
-}
+) {}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention_meta(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
@@ -573,20 +531,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_union_inputs_meta(
     return {union_idx, union_count, exact_mask};
 }
 
-at::Tensor npu_sign_bits_pack_meta(const at::Tensor& input,
-                                   const int64_t size) {
-    auto ySize = ceil_div(input.sym_size(0), 8);
-    c10::SymInt outDim(0);
-    if (size != 0) {
-        outDim = ySize / c10::SymInt(size);
-    }
-
-    at::Tensor out = at::empty_symint(
-        c10::SymDimVector{c10::SymInt(size), outDim},
-        torch::TensorOptions().dtype(torch::kUInt8).device(input.device()));
-    return out;
-}
-
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm_meta(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -625,36 +569,6 @@ void transpose_kv_cache_by_block_meta(
     int64_t layer_num)
 {
     return;
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-npu_copy_and_expand_eagle_inputs_meta(
-    const at::Tensor &target_token_ids,
-    const at::Tensor &target_positions,
-    const at::Tensor &next_token_ids,
-    const at::Tensor &query_start_loc,
-    const at::Tensor &query_end_loc,
-    int64_t padding_token_id,
-    int64_t parallel_drafting_token_id,
-    int64_t num_padding_slots_per_request,
-    bool shift_input_ids,
-    int64_t total_draft_tokens)
-{
-    auto total_input_tokens = target_token_ids.sym_size(0);
-    auto num_reqs = query_start_loc.sym_size(0) - c10::SymInt(1);
-
-    c10::SymDimVector draft_shape = {c10::SymInt(total_draft_tokens)};
-    at::Tensor out_input_ids = at::empty_symint(draft_shape, target_token_ids.options());
-    at::Tensor out_positions = at::empty_symint(draft_shape, target_token_ids.options());
-    at::Tensor out_is_rejected_token_mask = at::empty_symint(draft_shape, target_token_ids.options().dtype(at::kChar));
-    at::Tensor out_is_masked_token_mask = at::empty_symint(draft_shape, target_token_ids.options().dtype(at::kChar));
-    at::Tensor out_new_token_indices = at::empty_symint(
-        c10::SymDimVector{num_reqs * c10::SymInt(num_padding_slots_per_request)}, target_token_ids.options());
-    at::Tensor out_hidden_state_mapping = at::empty_symint(
-        c10::SymDimVector{total_input_tokens}, target_token_ids.options());
-
-    return {out_input_ids, out_positions, out_is_rejected_token_mask, out_is_masked_token_mask,
-            out_new_token_indices, out_hidden_state_mapping};
 }
 
 at::Tensor npu_causal_conv1d_310_meta(
@@ -723,14 +637,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash_meta(
 
     TORCH_CHECK(group_select_mode == 0 || group_select_mode == 1,
                 "group_select_mode must be 0 or 1, but got ", group_select_mode);
-    TORCH_CHECK(renorm == 0,
-                "renorm can only be 0 currently, but got ", renorm);
+    TORCH_CHECK(renorm == 0 || (renorm == 1 && (norm_type == 0 || norm_type == 1)),
+                "renorm must be 0, or 1 for softmax/sigmoid, but got ", renorm);
     TORCH_CHECK(norm_type == 0 || norm_type == 1 || norm_type ==2,
                 "norm_type must be 0 (softmax) or 1 (sigmoid) or 2 (softplus), but got ", norm_type);
 
-    if (expert_replica_routing_table_opt.has_value() && expert_replica_routing_table_opt->defined()) {
+    const bool has_routing_table = expert_replica_routing_table_opt.has_value() &&
+                                   expert_replica_routing_table_opt->defined();
+    if ((norm_type == 0 || norm_type == 1) && (renorm == 1 || has_routing_table)) {
+        TORCH_CHECK((!input_ids_opt.has_value() || !input_ids_opt->defined()) &&
+                        (!tid2eid_opt.has_value() || !tid2eid_opt->defined()) &&
+                        (!bias_vl_opt.has_value() || !bias_vl_opt->defined()),
+                    "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision inputs");
+    }
+
+    if (has_routing_table) {
         const auto& table = *expert_replica_routing_table_opt;
-        TORCH_CHECK(group_count == 1 && norm_type == 2,
+        TORCH_CHECK(norm_type != 2 || group_count == 1,
                     "Fused EPLB mapping requires ungrouped sqrtsoftplus routing");
         TORCH_CHECK(table.dim() == 2 && table.sym_size(0) > 0 && table.sym_size(1) == x.sym_size(1),
                     "EPLB table must have shape [period, logical_experts]");
@@ -1557,42 +1480,6 @@ at::Tensor chunk_fwd_o_vllm_meta(
     return o;
 }
 
-at::Tensor kda_gate_cumsum_vllm_meta(
-    const at::Tensor &g,
-    int64_t chunk_size,
-    const c10::optional<at::Tensor> &A_log,
-    const c10::optional<at::Tensor> &dt_bias,
-    c10::optional<at::IntArrayRef> cu_seqlens,
-    c10::optional<bool> use_gate_in_kernel,
-    c10::optional<bool> safe_gate,
-    c10::optional<double> lower_bound,
-    c10::string_view layout)
-{
-    (void)chunk_size;
-    (void)A_log;
-    (void)dt_bias;
-    (void)cu_seqlens;
-    (void)use_gate_in_kernel;
-    (void)safe_gate;
-    (void)lower_bound;
-    (void)layout;
-    return at::empty_symint(g.sym_sizes(), g.options().dtype(at::kFloat));
-}
-
-at::Tensor kda_layout_swap12_meta(
-    const at::Tensor &x,
-    const c10::optional<at::Tensor> &dependency)
-{
-    c10::SymDimVector y_sizes(x.sym_sizes().begin(), x.sym_sizes().end());
-    if (x.dim() == 3) {
-        std::swap(y_sizes[0], y_sizes[1]);
-    } else {
-        std::swap(y_sizes[1], y_sizes[2]);
-    }
-    (void)dependency;
-    return at::empty_symint(y_sizes, x.options());
-}
-
 std::tuple<at::Tensor, at::Tensor> dequant_situ_quant_meta(
     const at::Tensor& x,
     const c10::optional<at::Tensor>& weight_scale,
@@ -1633,44 +1520,6 @@ std::tuple<at::Tensor, at::Tensor> dequant_situ_quant_meta(
     at::Tensor y = at::empty_symint(y_shape, x.options().dtype(at::kChar));
     at::Tensor scale = at::empty_symint(scale_shape, x.options().dtype(at::kFloat));
     return {y, scale};
-}
-
-std::tuple<at::Tensor, at::Tensor> situ_mx_quant_meta(
-    const at::Tensor& x,
-    double beta,
-    double linear_beta,
-    bool activate_left,
-    int64_t dst_type)
-{
-    constexpr int64_t DST_TYPE_E5M2 = 35;
-    constexpr int64_t DST_TYPE_E4M3FN = 36;
-    constexpr int64_t MX_BLOCK_SPAN = 64;
-    constexpr int64_t MX_SCALE_ALIGN = 2;
-
-    TORCH_CHECK(x.dim() >= 1,
-                "situ_mx_quant: x must be at least 1-dimensional, but got ",
-                x.dim());
-    TORCH_CHECK(x.scalar_type() == at::kBFloat16,
-                "situ_mx_quant: x must be bfloat16, but got ", x.scalar_type());
-    TORCH_CHECK(beta > 0.0,
-                "situ_mx_quant: beta must be greater than 0, but got ", beta);
-    TORCH_CHECK(dst_type == DST_TYPE_E4M3FN || dst_type == DST_TYPE_E5M2,
-                "situ_mx_quant: dst_type must be 36 (E4M3FN) or 35 (E5M2), but got ",
-                dst_type);
-
-    (void)linear_beta;
-    (void)activate_left;
-
-    c10::SymDimVector y_shape(x.sym_sizes().begin(), x.sym_sizes().end());
-    y_shape.back() = y_shape.back() / 2;
-    c10::SymDimVector mxscale_shape(y_shape.begin(), y_shape.end());
-    mxscale_shape.back() = (mxscale_shape.back() + MX_BLOCK_SPAN - 1) / MX_BLOCK_SPAN;
-    mxscale_shape.emplace_back(MX_SCALE_ALIGN);
-
-    auto y_dtype = dst_type == DST_TYPE_E5M2 ? at::kFloat8_e5m2 : at::kFloat8_e4m3fn;
-    at::Tensor y = at::empty_symint(y_shape, x.options().dtype(y_dtype));
-    at::Tensor mxscale = at::empty_symint(mxscale_shape, x.options().dtype(at::kFloat8_e8m0fnu));
-    return {y, mxscale};
 }
 
 std::tuple<at::Tensor, at::Tensor> make_grouped_matmul_situ_quant_meta_output(
@@ -1834,6 +1683,25 @@ void npu_indexer_region_score_ids_out_meta(
     }
 }
 
+std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
+    const at::Tensor& x, at::TensorList weight, at::TensorList, const at::Tensor&,
+    const at::Tensor&, c10::optional<int64_t>, c10::optional<double>,
+    c10::optional<double>, c10::optional<double>, c10::optional<double>)
+{
+    TORCH_CHECK(!weight.empty(), "weight must not be empty");
+    bool fp4 = x.scalar_type() == at::ScalarType::Float4_e2m1fn_x2 || x.scalar_type() == at::kByte;
+    auto m = x.sym_size(0);
+    auto n = weight[0].sym_size(fp4 ? 1 : 2);
+    c10::SymDimVector output_shape = {m, n / (fp4 ? 4 : 2)};
+    c10::SymDimVector scale_shape = {m, n / 128, 2};
+    auto output = at::empty_symint(output_shape, x.options().dtype(fp4 ? at::kByte : at::ScalarType::Float8_e4m3fn));
+    if (fp4) {
+        output = output.view(at::ScalarType::Float4_e2m1fn_x2);
+    }
+    auto scale = at::empty_symint(scale_shape, x.options().dtype(at::kByte));
+    return {output, scale.view(at::ScalarType::Float8_e8m0fnu)};
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1852,10 +1720,12 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
-    // kda_gate_cumsum_vllm
-    ops.impl("kda_gate_cumsum_vllm", &vllm_ascend::meta::kda_gate_cumsum_vllm_meta);
-    // kda_layout_swap12
-    ops.impl("kda_layout_swap12", &vllm_ascend::meta::kda_layout_swap12_meta);
+#ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
+    // Bgmv expand
+    ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
+    // Sgmv expand
+    ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+#endif
 }
 }
 #else
@@ -1866,7 +1736,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);
     ops.impl("dequant_situ_quant", &vllm_ascend::meta::dequant_situ_quant_meta);
-    ops.impl("situ_mx_quant", &vllm_ascend::meta::situ_mx_quant_meta);
+    ops.impl("gmm_swiglu_oai_mx_quant", &vllm_ascend::meta::gmm_swiglu_oai_mx_quant_meta);
 
     ops.impl("grouped_matmul_situ_quant", &vllm_ascend::meta::grouped_matmul_situ_quant_meta);
     ops.impl("grouped_matmul_situ_quant.list", &vllm_ascend::meta::grouped_matmul_situ_quant_list_meta);
@@ -1886,12 +1756,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("device_print_tensor", &vllm_ascend::meta::device_print_tensor_meta);
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     // Direct kernel meta implementations
-    // Bgmv expand
+    ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
-    // Sgmv expand
+    ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
-    // MLA preprocess
-    ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);
@@ -1930,10 +1798,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("qsa_union_inputs", &vllm_ascend::meta::qsa_union_inputs_meta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
-    // npu_sign_bits_pack
-    ops.impl("npu_sign_bits_pack", &vllm_ascend::meta::npu_sign_bits_pack_meta);
-    // CopyAndExpandEagleInputs
-    ops.impl("npu_copy_and_expand_eagle_inputs", &vllm_ascend::meta::npu_copy_and_expand_eagle_inputs_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);
     ops.impl("compressor", &vllm_ascend::meta::compressor_meta);
     ops.impl("compressor_metadata", &vllm_ascend::meta::compressor_metadata_meta);
@@ -1960,10 +1824,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
-    // kda_gate_cumsum_vllm
-    ops.impl("kda_gate_cumsum_vllm", &vllm_ascend::meta::kda_gate_cumsum_vllm_meta);
-    // kda_layout_swap12
-    ops.impl("kda_layout_swap12", &vllm_ascend::meta::kda_layout_swap12_meta);
     // hisparse_resolve_residency mutates caller-owned buffers and returns no
     // values, so the meta registration is a no-op.
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);

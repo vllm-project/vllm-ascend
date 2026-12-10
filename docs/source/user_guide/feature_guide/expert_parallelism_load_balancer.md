@@ -43,16 +43,17 @@ traffic before production deployment.
 
 #### Weight Formats
 
-The following table summarizes the code paths supported by MRv2 EPLB. W8A8 is covered by an in-repository model-level regression test that runs on Ascend NPUs (`tests/e2e/pull_request/four_card/test_qwen3_mrv2_eplb.py`). Other enabled formats have not undergone the same level of validation and must be validated with the target model and hardware configuration before production deployment.
+The following table summarizes the code paths supported by EPLB. W8A8 is covered by an in-repository model-level regression test that runs on Ascend NPUs (`tests/e2e/pull_request/four_card/test_qwen3_mrv2_eplb.py`). Other enabled formats have not undergone the same level of validation and must be validated with the target model and hardware configuration before production deployment.
 
-| Weight format | MRv2 EPLB | Notes |
+| Weight format | EPLB | Notes |
 | --- | --- | --- |
 | BF16 / FP16 | Enabled | Uses the unquantized expert weights and biases. |
 | W8A8 / W8A8 Dynamic | Enabled | Uses persistent per-expert weight and scale tensors. |
 | W4A8 | Enabled | Uses persistent per-expert weight, scale, and scale-bias tensors. |
 | W4A4 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
 | W8A8 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
-| W4A8 MXFP | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
+| W4A8 MXFP | Enabled | 950PR&950DT Products; moves per-expert MXFP4 weight lists in NZ layout (scales stay ND). |
+| FP8 (block-wise) | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 MXFP | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 
@@ -96,14 +97,14 @@ vllm serve Qwen/Qwen3-30B-A3B \
   --eplb-config.num_redundant_experts 16
 ```
 
-MRv2 uses the upstream `EPLBConfig` fields:
+vllm-ascend uses the upstream `EPLBConfig` fields:
 
 | Parameter | Required | Value range | Default | Description |
 | --- | --- | --- | --- | --- |
 | `window_size` | No | positive integer | `1000` | Number of recent steps used for expert-load recording. |
 | `step_interval` | No | positive integer | `3000` | Interval between expert rearrangements. If it exceeds `window_size`, only the last `window_size` steps of metrics are used. |
 | `num_redundant_experts` | No | non-negative integer | `0` | Number of redundant physical experts. Must be `0` on A2. `(num_experts + num_redundant_experts)` must be divisible by the expert-parallel size. |
-| `use_async` | No | `true` / `false` | `true` | Ascend MRv2 always runs asynchronously. `false` is normalized to `true` with a warning. |
+| `use_async` | No | `true` / `false` | `true` | Ascend always runs EPLB asynchronously. `false` is normalized to `true` with a warning. |
 | `policy` | No | `stair`, `default` | `stair` on Ascend | Select `stair` for the Ascend policy or `default` for upstream-policy comparison experiments. |
 | `log_balancedness` | No | `true` / `false` | `false` | Log expert balancedness metrics. Incurs extra communication; recommended to leave disabled and only enable it temporarily when debugging. Do not set it in production configuration. |
 | `log_balancedness_interval` | No | positive integer | `1` | Interval between balancedness log entries. Only relevant when `log_balancedness` is explicitly enabled for debugging. |
@@ -163,7 +164,7 @@ Constraints:
   the same snapshot.
 - `load_collection_phase` may remain set and is ignored in `static` mode.
 
-#### MRv2 Communicator Selection
+#### EPLB Communicator Selection
 
 Automatic selection requires the same HIXL binding class on every EPLB rank:
 each rank resolves either the official `hixl` Python package distributed with
@@ -187,9 +188,9 @@ HIXL requires the CANN HIXL runtime and working device connectivity on every
 EPLB rank. HIXL initialization or runtime failures fail fast instead of
 falling back mid-flight, because ranks may disagree on transfer progress.
 
-#### MRv2 Load Collection Phase
+#### EPLB Load Collection Phase
 
-`load_collection_phase` is an MRv2 EPLB field under
+`load_collection_phase` is an EPLB field under
 `additional_config.eplb_config`. It controls which batch phases contribute to
 the load window when the STAIR policy is active; it has no effect with
 `--eplb-config.policy default`, and it does not disable routing or MoE
@@ -204,6 +205,9 @@ computation for non-matching batches.
 Additional rules:
 
 - A value other than `all` requires `--enable-eplb`.
+- Phase-filtered collection is not supported with data parallelism
+  (`data_parallel_size > 1`) yet. Such deployments force the value back to
+  `all` with a startup warning.
 - Classification is performed once per batch. A batch containing any prefill
   request is classified entirely as prefill; otherwise it is decode. On
   disaggregated decode nodes, requests that recompute a prompt tail segment
@@ -236,9 +240,9 @@ active committed placement achieves a strictly lower observed peak-to-mean
 ratio (requiring at least two rearrangement intervals in calibration runs).
 Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported.
 
-#### MRv2 Constraints
+#### EPLB Constraints
 
-MRv2 supports asynchronous EPLB only and normalizes `use_async=false` to
+vllm-ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
 - elastic expert parallelism,

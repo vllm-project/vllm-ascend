@@ -13,6 +13,10 @@ configuration; no separate hybrid-pooling switch is required.
 
 For the basic transfer mechanism, Mooncake preparation, and common parameters,
 see [Mooncake Layerwise KV Cache Pooling](mooncake_layerwise_adaptation_and_optimization.md).
+The pooling configuration on this page keeps per-layer KV buffers resident in
+NPU memory. For shared-buffer Prefill offload, see the supported models and PD
+configuration in the
+[Layerwise and Sparse KV Cache Offloading Guide](layerwise_and_sparse_kv_cache_offloading.md).
 
 ### Usage Scenarios
 
@@ -33,8 +37,8 @@ The common Mooncake dependency and deployment requirements are listed in the
 | Parallelism | Use matching TP, PP, PCP, and DCP sizes and the same PP layer partitions on sharing instances. PCP and DCP cannot be enabled together. TP mismatch is not supported. |
 | PP | Uneven partitions and stage-local groups are supported only when every stage owns layers in every required group. Empty stage-local groups are not supported. |
 | PCP | Replicated cache groups share Store objects and only one PCP rank saves them. PCP-sharded Mamba groups retain a distinct state shard per PCP rank. |
-| KVPP | Hybrid layerwise pooling does not support KVPP. Mooncake layerwise PCP or DCP also cannot be combined with `enable_kvpp`. |
-| Cache storage | Partial-block offloading and cross-layer cache-buffer reuse are not supported. |
+| KVPP | Hybrid layerwise pooling does not support KVPP. Mooncake layerwise DCP also cannot be combined with `enable_kvpp`. |
+| Cache storage | The pool publishes complete block snapshots for prefix reuse. |
 | Load failures | Hybrid models do not support `kv_load_failure_policy=recompute`. A load failure must not continue with incomplete state. |
 
 Model-specific quantization, graph mode, and speculative-decoding support should
