@@ -863,7 +863,7 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
     [
         ("shared", "decode", False),
         ("distinct", "decode", False),
-        ("qkv_only", "decode", False),
+        ("qkv_only", "verify", False),
         ("gate_only", "decode", False),
         ("shared", "decode", True),
         ("shared", "verify", False),
