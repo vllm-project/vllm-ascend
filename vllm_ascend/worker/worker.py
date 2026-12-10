@@ -1550,6 +1550,12 @@ class NPUWorker(GPUWorker):
             self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        if vllm_version_is("0.34.0"):
+            # This release predates WeightReloadValidator in the upstream loader.
+            for module in self.model_runner.get_model().modules():
+                validate = getattr(module, "validate_weight_reload", None)
+                if validate is not None:
+                    validate()
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
