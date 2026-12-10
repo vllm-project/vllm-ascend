@@ -952,16 +952,14 @@ class TestNPUWorker(TestBase):
             self.assertIs(worker.profiler, mock_profiler_wrapper.return_value)
             mock_profiler_wrapper.return_value.start.assert_called_once()
 
-    def test_profile_restart_reuses_existing_profiler(self):
-        """[RFC #6954] Restarting profile reuses existing profiler."""
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
+    def test_profile_restart_refreshes_trace_name(self, native):
         from vllm_ascend.worker.worker import NPUWorker
 
         profiler_config = ProfilerConfig(
             profiler="torch",
             torch_profiler_dir="/path/to/traces",
         )
-        mock_profiler = MagicMock()
-
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
             worker.profiler_config = profiler_config
@@ -969,21 +967,19 @@ class TestNPUWorker(TestBase):
             worker.rank = 0
 
         with (
-            patch("vllm.distributed.utils.get_worker_rank_suffix", return_value="dp0_pp0_tp0_dcp0_ep0_rank0"),
-            patch("vllm_ascend.worker.worker.TorchNPUProfilerWrapper", return_value=mock_profiler) as mock_wrapper,
+            patch("vllm.distributed.utils.get_worker_rank_suffix", return_value="rank0"),
+            patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config", side_effect=RuntimeError),
         ):
-            worker.profile(is_start=True, profile_prefix="session1")
-            mock_wrapper.assert_called_once_with(
-                profiler_config,
-                "session1_dp0_pp0_tp0_dcp0_ep0_rank0",
-            )
-
+            worker.profile(profile_prefix="first")
+            first_wrapper = worker.profiler
+            for prefix in ("second", None):
+                worker.profile(is_start=False)
+                worker.profile(profile_prefix=prefix)
             worker.profile(is_start=False)
-            worker.profile(is_start=True)  # Restart without new prefix
-            # Should NOT create new profiler, just restart existing
-            mock_wrapper.assert_called_once()
-            self.assertEqual(mock_profiler.start.call_count, 2)
-            mock_profiler.stop.assert_called_once()
+
+        self.assertIs(worker.profiler, first_wrapper)
+        names = [call.kwargs["worker_name"] for call in native.tensorboard_trace_handler.call_args_list]
+        self.assertEqual(names, ["first_rank0", "second_rank0", "rank0"])
 
     @patch("vllm_ascend.worker.worker.logger")
     def test_profile_stop_without_start_logs_warning(self, mock_logger):
@@ -1831,6 +1827,7 @@ class TestNPUWorker(TestBase):
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
+            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
@@ -1897,6 +1894,7 @@ class TestNPUWorker(TestBase):
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
+            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
@@ -1947,6 +1945,7 @@ class TestNPUWorker(TestBase):
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
+            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
             patch("vllm_ascend.worker.worker.maybe_save_startup_plan") as mock_save_startup_plan,
             patch("vllm_ascend.worker.worker.get_ascend_config") as mock_get_ascend_config,
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as mock_get_hardware_profile,

@@ -960,8 +960,19 @@ def test_deferred_draft_publication_propagates_pin_failure(monkeypatch, fail_pin
     metadata = PoolPDMetadata(step(), tails=[PoolPDRequest("r", 3, "ok", [[1]], [], handoff_ttl_s=60)])
     worker.prepare(metadata)
     connector = object.__new__(LayerwisePoolConnector)
+    connector._kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
     connector.worker = worker
     connector._connector_metadata = metadata
+    # The connector is built without __init__, so the transfer config that the
+    # vLLM base class sets is missing. The runtime reads it when it asks the
+    # connector whether the hand-off needs reliable delivery, so provide it
+    # here: this connector is the producer side of the hand-off.
+    connector._kv_transfer_config = SimpleNamespace(
+        kv_role="kv_producer",
+        kv_connector_extra_config={},
+        is_kv_producer=True,
+        is_kv_consumer=False,
+    )
     monkeypatch.setattr("vllm.v1.worker.gpu.kv_connector.get_kv_transfer_group", lambda: connector)
     monkeypatch.setattr(connector, "register_kv_caches", MagicMock())
     runtime = ActiveKVConnector(MagicMock(), {})
