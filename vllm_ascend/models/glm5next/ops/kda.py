@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM bounded-gate contracts for the AscendC KDA operators."""
 
-from vllm.models.glm5next.nvidia.ops.third_party.kda import fused_recurrent_kda
-
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
@@ -34,6 +32,10 @@ def recurrent_kda(
     if num_accepted_tokens is not None:
         num_accepted_tokens = num_accepted_tokens[:num_seqs]
     if use_upstream_recurrent:
+        # The upstream GLM package imports FLA, which can initialize an NPU
+        # context before the worker selects its device during model discovery.
+        from vllm.models.glm5next.nvidia.ops.third_party.kda import fused_recurrent_kda
+
         output, _ = fused_recurrent_kda(
             q=q,
             k=k,
