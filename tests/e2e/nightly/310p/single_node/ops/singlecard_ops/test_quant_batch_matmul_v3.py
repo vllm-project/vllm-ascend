@@ -23,3 +23,19 @@ def test_pertoken_scale_before_fp16_rounding(m):
     assert expected[0, 0].item() == 82.5625
     actual = quant_batch_matmul(x.npu(), nd_to_zn(weight.npu()), scale.npu(), pertoken_scale=pt.npu()).cpu()
     torch.testing.assert_close(actual, expected, rtol=0.001, atol=0)
+
+
+def test_pertoken_group_cancellation():
+    enable_custom_op()
+    k, n = 1024, 272
+    x = torch.full((2, k), 127, dtype=torch.int8)
+    weight = torch.full((n, k), 127, dtype=torch.int8)
+    weight[:, k // 2 :].neg_()
+    scale = torch.tensor([1 / 32, 31 / 1024], dtype=torch.float32)[:, None].repeat(1, n)
+    pt = torch.tensor([0.25, -1 / 64], dtype=torch.float32)
+
+    # Each scaled partial overflows FP16. Their difference must remain finite.
+    acc = 127 * 127 * (k // 2)
+    expected = ((acc * scale[0] - acc * scale[1]) * pt[:, None]).half()
+    actual = quant_batch_matmul(x.npu(), nd_to_zn(weight.npu()), scale.npu(), pertoken_scale=pt.npu()).cpu()
+    torch.testing.assert_close(actual, expected, rtol=0.001, atol=0)
