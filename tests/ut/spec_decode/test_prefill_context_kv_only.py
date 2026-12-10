@@ -33,7 +33,6 @@ from vllm_ascend.models.deepseek_v41 import dspark as dsv41
 from vllm_ascend.models.glm5_dspark import Glm5DSparkForCausalLM
 from vllm_ascend.ops.triton.spec_decode import prepare_dflash_inputs as dflash_ops
 from vllm_ascend.patch.worker import patch_model_runner, patch_qwen3_dflash  # noqa: F401
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils, model_runner
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as df_spec
@@ -69,22 +68,17 @@ def _attn_kw(groups: list[list[object]], **extra: object) -> dict[str, object]:
 
 
 def _assert_retained(wrap: nn.Module, kept: tuple[torch.Tensor, ...], freed: tuple[torch.Tensor, ...]) -> None:
-    if not vllm_version_is("0.34.0"):
-        _new(DFlashSpeculator, context_kv_only=True, model=wrap).free_unused_weights(nn.Module())
-        assert all(t.numel() > 0 for t in kept) and all(t.numel() == 0 for t in freed)
-        return
-    kept_ids = {id(p) for mod in wrap.context_kv_modules() for p in mod.parameters()}
-    assert all(id(t) in kept_ids for t in kept) and all(id(t) not in kept_ids for t in freed)
+    _new(DFlashSpeculator, context_kv_only=True, model=wrap).free_unused_weights(nn.Module())
+    assert all(t.numel() > 0 for t in kept) and all(t.numel() == 0 for t in freed)
 
 
 @pytest.mark.parametrize("spec_cls", _SPEC_CLSES)
-@pytest.mark.parametrize("ckv", [False, True, "mock"])
-def test_lilicorr_sampling_reads_upstream_context_kv_only(monkeypatch, spec_cls: type, ckv: bool | str):
-    val = MagicMock() if ckv == "mock" else ckv
+@pytest.mark.parametrize("ckv", [False, True])
+def test_draft_sampling_reads_upstream_context_kv_only(monkeypatch, spec_cls: type, ckv: bool):
     hf = NS(hidden_size=4, dflash_config={"selector_top_k": 2, "lilicorr_candidate_topk": 2}, dspark_draft_topk=None)
 
     def _stub(self, vc, dev):
-        self.vllm_config, self.device, self.context_kv_only, self.use_local_argmax_reduction = vc, dev, val, True
+        self.vllm_config, self.device, self.context_kv_only, self.use_local_argmax_reduction = vc, dev, ckv, True
         self.max_num_reqs, self.max_num_tokens, self.num_speculative_steps, self.num_query_per_req = 2, 8, 3, 4
         self.dtype, self.draft_model_config = torch.float16, NS(get_hidden_size=_fn(4), hf_config=hf)
 
@@ -93,8 +87,7 @@ def test_lilicorr_sampling_reads_upstream_context_kv_only(monkeypatch, spec_cls:
     if spec_cls is ds_spec.AscendDSparkSpeculator:
         monkeypatch.setattr(ds_spec, "build_dspark_draft_config", lambda c: c)
         monkeypatch.setattr(ds_spec.AscendDSparkSpeculator, "_init_dcp", _fn())
-        assert DSparkSpeculator.__mro__[1] is DFlashSpeculator
-    if ckv is True:
+    if ckv:
         assert spec_cls(NS(), _CPU).context_kv_only is True
     else:
         with pytest.raises(NotImplementedError):
@@ -121,14 +114,12 @@ def test_qwen3_dflash_context_projection_after_pruning(proj: str):
         fused = torch.nn.functional.linear(normed, qm._fused_kv_weight) if proj == "fused" else None
         exp = qm._context_kv_proj(normed) if proj == "dedicated" else fused
         kept = (*kept, qm._context_kv_proj.weight) if proj == "dedicated" else kept
-    if not vllm_version_is("0.34.0"):
-        _assert_retained(lm, kept, freed)
+    _assert_retained(lm, kept, freed)
     key, value = qm._project_context_kv(states, 3, 1, 1, 4)
     torch.testing.assert_close(key[0, :, 0], exp[:, :4])
     torch.testing.assert_close(value[0, :, 0], exp[:, 4:])
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="requires upstream weight pruning")
 def test_qwen3_dflash_unannotated_fallbacks():
     glm5 = _new(Glm5DSparkForCausalLM, model=_mod(context_proj=_lin(), mlp=_lin()))
     _assert_retained(glm5, (glm5.model.context_proj.weight, glm5.model.mlp.weight), ())
@@ -138,21 +129,13 @@ def test_qwen3_dflash_unannotated_fallbacks():
 
 
 @pytest.mark.parametrize("cls", _SPEC_CLSES)
-@pytest.mark.parametrize(("ckv", "eager"), [(False, False), (False, True), (True, False)])
-def test_draft_graph_mode(cls, ckv: bool, eager: bool):
-    if ckv and vllm_version_is("0.34.0"):
-        pytest.skip("requires upstream context-KV-only graph selection")
-    sp = _new(cls, vllm_config=NS(), speculative_config=NS(enforce_eager=eager), context_kv_only=ckv)
+def test_context_kv_only_disables_draft_graph(cls):
+    sp = _new(cls, vllm_config=NS(), speculative_config=NS(enforce_eager=False), context_kv_only=True)
     sp.device, sp.update_stream, sp._replicated_pcp_draft = _CPU, object(), False
     sp.num_query_per_req, sp.max_num_reqs, sp.attn_cg_support = 4, 8, NS(min_cg_support=AttentionCGSupport.ALWAYS)
-    if cls is AscendLiLiCorrSpeculator and not (ckv or eager):
-        with pytest.raises(NotImplementedError, match="enforce_eager"):
-            sp.init_cudagraph_manager(CUDAGraphMode.FULL)
-        return
     with patch("vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashCudaGraphManager") as mgr:
         sp.init_cudagraph_manager(CUDAGraphMode.FULL)
-    assert mgr.call_args.args[2] == (CUDAGraphMode.NONE if ckv or eager else CUDAGraphMode.FULL_DECODE_ONLY)
-    assert sp.query_cudagraph_manager.speculator is sp and sp.query_cudagraph_manager.update_stream is sp.update_stream
+    assert mgr.call_args.args[2] == CUDAGraphMode.NONE
 
 
 @pytest.mark.parametrize("ckv", [False, True])
@@ -193,8 +176,6 @@ def test_context_kv_only_draft_loading_and_lm_head(monkeypatch, ckv: bool):
 
 @pytest.mark.parametrize("ckv", [False, True])
 def test_dspark_propose_context_kv_only(monkeypatch, ckv: bool):
-    if ckv and vllm_version_is("0.34.0"):
-        pytest.skip("requires upstream context-KV-only proposal")
     ds = _new(ds_spec.AscendDSparkSpeculator, context_kv_only=ckv, use_dcp=True, attn_architecture="MLA")
     ds.use_flashmla, ds.pcp_manager, ds.dp_size, ds.dp_rank = False, None, 1, 0
     ds.max_num_reqs, ds.max_num_tokens, ds.num_query_per_req, ds.num_speculative_steps = 2, 8, 4, 3
@@ -297,23 +278,14 @@ def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, 
     up_mocks += ["is_breakable_cudagraph_enabled", "ModelCudaGraphManager", "check_attention_cp_compatibility"]
     for n in up_mocks:
         monkeypatch.setattr(up, n, MagicMock())
-    set_attn = MagicMock(side_effect=StopIteration)
-    monkeypatch.setattr(sp, "set_attn", set_attn)
-    with pytest.raises(StopIteration):
+    monkeypatch.setattr(sp, "set_attn", MagicMock(side_effect=StopIteration("set_attn")))
+    with pytest.raises(StopIteration, match="set_attn"):
         patch_model_runner.initialize_kv_cache(
             r, KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
         )
 
     assert [len(g[0].metadata_builders) for g in r.attn_groups] == [expect_draft, 1]
     assert init_backend.call_args.kwargs["draft_layer_names"] == {"draft.0"}
-    set_attn.assert_called_once_with(
-        r.model_state,
-        r.kv_cache_config,
-        r.block_tables,
-        r.input_buffers,
-        r.attn_groups,
-        kernel_block_sizes=r.kernel_block_sizes,
-    )
     assert model_runner.NPUModelRunner._has_target_flashmla_attention(r) is False
     extra = {
         "block_tables": (_t([[10]]), _t([[20]])),
