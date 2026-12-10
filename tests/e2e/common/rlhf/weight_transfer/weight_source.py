@@ -481,6 +481,24 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 # then the public mirror, then huggingface.co.
 _DSV41_HEADER_CACHE = Path(os.environ.get("DSV41_HEADER_CACHE", "/tmp/dsv41_safetensors_headers"))
 _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flash")
+# The layout comes from the V4.1 export the cluster already synced, resolved the way
+# `kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py` resolves its model: the share
+# path, else the released ModelScope id (whose snapshot the runner caches offline).
+_DSV41_LAYOUT_DIR = os.environ.get("DSV41_MODEL_PATH", "/mnt/share/weight/DeepSeek-V4.1-Flash-1017-w4a8")
+_DSV41_LAYOUT_REPO = "Eco-Tech/DeepSeek-V4.1-Flash-w4a8"
+
+
+def _dsv41_layout_model() -> str:
+    """The checkpoint directory (or id) the layout is read from."""
+
+    if os.path.isdir(_DSV41_LAYOUT_DIR):
+        return _DSV41_LAYOUT_DIR
+    try:
+        from modelscope import snapshot_download  # type: ignore[import-untyped]
+
+        return str(snapshot_download(_DSV41_LAYOUT_REPO, local_files_only=True))
+    except Exception:  # noqa: BLE001 - fall back to the published bf16 repository
+        return _DSV41_HF_REPO
 # Ascend's released quantized checkpoints (``Eco-Tech/DeepSeek-V4.1-Flash-*``) ship
 # ``quant_model_weights.safetensors.index.json``; the bf16 repo uses the plain name.
 _DSV41_INDEX_FILES = (
@@ -589,16 +607,16 @@ def _model_file(model: str, name: str) -> Path | None:
         return None
 
 
-def _dsv41_local_file(name: str) -> Path | None:
+def _dsv41_local_file(name: str, model: str) -> Path | None:
     """One checkpoint file from local storage, never downloading a shard."""
-    for directory in _dsv41_local_dirs(_DSV41_HF_REPO):
+    for directory in _dsv41_local_dirs(model):
         candidate = directory / name
         if candidate.is_file():
             return candidate
     try:
         from huggingface_hub import try_to_load_from_cache
 
-        cached = try_to_load_from_cache(_DSV41_HF_REPO, name)
+        cached = try_to_load_from_cache(model, name)
     except Exception:  # noqa: BLE001 - no cache entry is a normal miss
         return None
     return Path(cached) if isinstance(cached, str) else None
@@ -725,17 +743,32 @@ def _checkpoint_http_get(
     raise RuntimeError(f"could not read {path!r} from any checkpoint host: " + "; ".join(failures))
 
 
-def _dsv41_fetch_weight_map() -> dict[str, str]:
+def _dsv41_fetch_weight_map(model: str) -> dict[str, str]:
     """The checkpoint's ``weight_map`` (tensor name -> shard file)."""
     _DSV41_HEADER_CACHE.mkdir(parents=True, exist_ok=True)
     cached = _DSV41_HEADER_CACHE / "weight_map.json"
     if cached.exists():
         return json.loads(cached.read_text())
 
+    root = Path(model)
+    if root.is_dir():
+        # The lane points at the synced checkpoint, the same way the SIT cases pass a
+        # local directory; read the index from there and report the exact path when
+        # the sync left it out.
+        for name in _DSV41_INDEX_FILES:
+            local = root / name
+            if local.is_file():
+                weight_map = json.loads(local.read_text())["weight_map"]
+                cached.write_text(json.dumps(weight_map))
+                return weight_map
+        raise FileNotFoundError(
+            f"{model}: no checkpoint index ({' or '.join(_DSV41_INDEX_FILES)}) in the directory"
+        )
+
     # The index is a few MiB, so the hub SDK may fetch it when the cache misses;
     # shard headers are the ones that must stay cache-only.
     for name in _DSV41_INDEX_FILES:
-        local = _model_file(_DSV41_HF_REPO, name)
+        local = _model_file(model, name)
         if local is not None:
             weight_map = json.loads(local.read_text())["weight_map"]
             cached.write_text(json.dumps(weight_map))
@@ -743,7 +776,7 @@ def _dsv41_fetch_weight_map() -> dict[str, str]:
 
     failures: list[str] = []
     for name in _DSV41_INDEX_FILES:
-        path = f"{_DSV41_HF_REPO}/resolve/main/{name}"
+        path = f"{model}/resolve/main/{name}"
         try:
             weight_map = json.loads(_checkpoint_http_get(path))["weight_map"]
         except Exception as exc:  # noqa: BLE001 - reported after every name failed
@@ -754,7 +787,7 @@ def _dsv41_fetch_weight_map() -> dict[str, str]:
     raise RuntimeError("could not read the checkpoint index from any source: " + "; ".join(failures))
 
 
-def _dsv41_fetch_header(shard: str) -> dict:
+def _dsv41_fetch_header(shard: str, model: str) -> dict:
     """Read one shard's header through a range request; never the weights.
 
     A shard starts with a ``<u64 header_len>`` followed by a JSON blob of
@@ -770,13 +803,22 @@ def _dsv41_fetch_header(shard: str) -> dict:
     if cached.exists():
         return json.loads(cached.read_text())
 
-    local = _dsv41_local_file(shard)
+    root = Path(model)
+    if root.is_dir():
+        local = root / shard
+        if not local.is_file():
+            raise FileNotFoundError(f"{model}: shard {shard} is missing from the checkpoint directory")
+        header = _read_safetensors_header(local)
+        cached.write_text(json.dumps(header))
+        return header
+
+    local = _dsv41_local_file(shard, model)
     if local is not None:
         header = _read_safetensors_header(local)
         cached.write_text(json.dumps(header))
         return header
 
-    path = f"{_DSV41_HF_REPO}/resolve/main/{shard}"
+    path = f"{model}/resolve/main/{shard}"
     header_len = 0
     for limit in (1 << 20, 8 << 20, 64 << 20):
         raw = _checkpoint_http_get(path, headers={"Range": f"bytes=0-{limit - 1}"}, limit=limit)
@@ -910,7 +952,8 @@ class DeepseekV41WeightSource(WeightSource):
         return _DSV41_TORCH_DTYPES[dtype], shape
 
     def _read_layout(self) -> list[TensorSpec]:
-        weight_map = _dsv41_fetch_weight_map()
+        model = _dsv41_layout_model()
+        weight_map = _dsv41_fetch_weight_map(model)
         # ``weight_offset``/``scale_bias`` belong to an Ascend quantized export; the
         # packed-FP4 bf16 export has neither, so their presence identifies the
         # storage format without guessing from shapes.
@@ -925,7 +968,7 @@ class DeepseekV41WeightSource(WeightSource):
                 needed.setdefault(shard, set()).add(name)
         specs: list[TensorSpec] = []
         for shard, names in sorted(needed.items()):
-            for name, entry in _dsv41_fetch_header(shard).items():
+            for name, entry in _dsv41_fetch_header(shard, model).items():
                 if name not in names:
                     continue
                 dtype, shape = self._payload_spec(
