@@ -309,6 +309,17 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
     },
     extra_server_args=("--tokenizer-mode", "deepseek_v41"),
     weight_source_factory=_deepseek_v41_weight_source,
+    # The lane derives its payload layout from the released checkpoint's index and
+    # shard headers, and a rerun whose checkpoint is already synced still goes to a
+    # mirror for the headers that `DSV41_HEADER_CACHE` does not hold: 429 from the
+    # mirror and 503 from huggingface.co fail the case before the NPU IPC transfer.
+    # #22162 makes those readers resolve the synced checkpoint locally; re-enable
+    # this case together with that fix.
+    skip_reason=(
+        "the V4.1 weight-transfer lane reads its payload layout from the released "
+        "index and shard headers, and a rerun with the checkpoint already on disk "
+        "still depends on HTTP range reads (429/503); unskip with #22162"
+    ),
 )
 
 

@@ -72,7 +72,12 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from vllm_ascend.ascend_config import EngramOffloadConfig, SharedEngramConfig, get_ascend_config
+from vllm_ascend.ascend_config import (
+    EngramOffloadConfig,
+    SharedEngramConfig,
+    get_ascend_config,
+    is_deepgemm_mega_moe_requested,
+)
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
@@ -89,7 +94,12 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
+from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
+    DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
+    deepseek_v4_image_token_mask,
+)
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
@@ -280,11 +290,14 @@ class DeepseekV41MoE(nn.Module):
             return_bias=False,
         )
 
-        # Load balancing settings.
-        eplb_config = parallel_config.eplb_config
+        # Keep the configured placement for static snapshots and other MoE backends.
+        ascend_config = get_ascend_config()
         self.enable_eplb = parallel_config.enable_eplb
-
-        self.n_redundant_experts = eplb_config.num_redundant_experts
+        self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
+        if is_draft_layer and is_deepgemm_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
+            # The DeepGEMM draft keeps its checkpoint placement during target migration.
+            self.enable_eplb = False
+            self.n_redundant_experts = 0
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
@@ -292,7 +305,7 @@ class DeepseekV41MoE(nn.Module):
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
         self.physical_expert_end = self.physical_expert_start + self.n_local_physical_experts
 
-        self.is_fusion_moe_shared_experts_enabled = getattr(get_ascend_config(), "mix_placement", False)
+        self.is_fusion_moe_shared_experts_enabled = getattr(ascend_config, "mix_placement", False)
         if config.n_shared_experts is None or self.is_fusion_moe_shared_experts_enabled:
             self.shared_experts = None
         else:
@@ -352,12 +365,63 @@ class DeepseekV41MoE(nn.Module):
             swiglu_limit=self.swiglu_limit,
             e_score_correction_bias=self.gate.e_score_correction_bias,
             bias_vl=self.gate.bias_vl,
-            image_sentinel_lo=getattr(config, "image_sentinel_base_id", 129257),
+            image_sentinel_lo=getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID),
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
             is_sequence_parallel=self.is_sequence_parallel,
             n_shared_experts=config.n_shared_experts if self.is_fusion_moe_shared_experts_enabled else 0,
             hash_indices_table=self.gate.tid2eid,
+        )
+
+    def forward_after_mega_mhc(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        pre: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        projection: torch.Tensor,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+        gamma: torch.Tensor,
+        norm_eps: float,
+        hc_eps: float,
+        iterations: int,
+        *,
+        input_ids: torch.Tensor | None,
+        image_token_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Use the model's mHC producer and consume its MXFP8 in one graph op."""
+        if self.tp_size != 1 or self.is_sequence_parallel:
+            return None
+        config = get_ascend_config()
+        if not is_deepgemm_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
+            return None
+        runner = self.experts
+        routed = getattr(runner, "routed_experts", None)
+        if (
+            routed is None
+            or getattr(routed, "_deepgemm_mega_moe", None) is None
+            or not runner.is_internal_router
+            or routed.enable_npugraph_ex_static_kernel
+        ):
+            return None
+        return mega_mhc_moe(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            projection,
+            scale,
+            base,
+            gamma,
+            norm_eps,
+            hc_eps,
+            iterations,
+            runner.layer_name,
+            input_ids,
+            image_token_mask,
         )
 
     def forward(
@@ -615,6 +679,7 @@ class DeepseekV41SharedAttentionState:
     """Per-forward handoff between index sources and their consumer layers."""
 
     def __init__(self, topk_indices, candidates, candidate_lengths=None, topk_lengths=None):
+        self.flashmla_c1_plan = None
         self.topk_indices = topk_indices
         self.candidates = candidates
         self.candidate_lengths = candidate_lengths
@@ -1073,6 +1138,14 @@ class DecoderMHCState:
 
     attention_inputs: tuple[torch.Tensor, MHCMixes] | None = None
     attention_qkv: tuple[torch.Tensor, torch.Tensor] | None = None
+    image_token_mask: torch.Tensor | None = None
+
+
+def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
+    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_deepgemm_mega_moe_requested():
+        return None
+    base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
+    return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 
 
 class DeepseekV41DecoderLayer(nn.Module):
@@ -1221,7 +1294,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_sinkhorn_iters,
         )
 
-    def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids):
+    def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
         norm = self.post_attention_layernorm
         if self._supports_deepgemm_mega_mhc(x, residual, norm):
             args = self._mega_mhc_args(
@@ -1242,7 +1315,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 and self.mlp.tp_size == 1
                 and x.shape[0] > 0
             ):
-                outputs = fused_ffn(*args, input_ids=input_ids)
+                outputs = fused_ffn(*args, input_ids=input_ids, image_token_mask=image_token_mask)
                 if outputs is not None:
                     residual, x, post, comb, pre = outputs
                     return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
@@ -1330,7 +1403,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv)
         if self.use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
             x = sp_reduce_scatter(x)
-        residual, x, ffn_mixes = self._forward_ffn(x, hidden_states, attn_mixes, input_ids)
+        image_token_mask = mhc_state.image_token_mask if mhc_state is not None else None
+        residual, x, ffn_mixes = self._forward_ffn(x, hidden_states, attn_mixes, input_ids, image_token_mask)
         if mhc_state is not None and next_layer is not None:
             prepared = next_layer._try_fuse_attention_input(x, residual, ffn_mixes, mhc_state)
             if prepared is not None:
@@ -2403,7 +2477,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
             pre_mix[:, 0] = 1.0
         last_layer = None
-        mhc_state = DecoderMHCState()
+        image_token_mask = prepare_mega_gate_image_mask(input_ids, self.config) if input_ids is not None else None
+        mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
         fusion_end = self.end_layer if self.decoder_replay_layers is None else self.decoder_replay_start
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
@@ -2420,6 +2495,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     input_ids,
                     num_late_aux,
                     self.decoder_replay_layer_name,
+                    image_token_mask,
                 )
                 hidden_states, pre_mix, *late_aux = replay_outputs
                 aux_hidden_states.extend(late_aux)
@@ -2490,16 +2566,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
+        hidden_states = self.norm(hidden_states)
         if use_sequence_parallel and self._mtp_hidden_buffer is None:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-        hidden_states = self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
 
-    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids):
+    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids, image_token_mask=None):
         aux = []
-        mhc_state = DecoderMHCState()
+        mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
         for layer_idx in range(self.decoder_replay_start, self.end_layer):
             layer = self.layers[layer_idx]
             if layer.layer_idx in self.aux_hidden_state_layers:
@@ -2603,6 +2679,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                     quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "lm_head"),
                 )
+                from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
+
+                configure_deepgemm_lmhead(self.lm_head, vllm_config)
             else:
                 self.lm_head = PPMissingLayer()
             self.logits_processor = LogitsProcessor(config.vocab_size)

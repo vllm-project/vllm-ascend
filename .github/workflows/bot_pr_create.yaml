@@ -150,7 +150,6 @@ jobs:
               '- none of these — only `pre-commit` and `cpu-ut` run.\n' +
               '- `skip_ci` — on [Revert] PRs, waive the repository CI checks; the label must be applied by a user with write permission or above.\n\n' +
               '**Other action labels:**\n\n' +
-              '- `model-dataset-download` — download the models and datasets this PR adds into the CI caches.\n' +
               '- `ai-review` — start an AI code review (allowlisted operators).\n' +
               '- `image-build` / `nightly-image-build` — build-only image verification for this PR.\n\n' +
               'PRs are also auto-labeled by changed paths (`documentation`, `recipe`, `ci/build`, `module:*`) — informational only.\n\n' +
