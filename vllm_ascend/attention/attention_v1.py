@@ -24,6 +24,7 @@ import torch_npu
 import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
@@ -41,6 +42,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -50,6 +52,7 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
     _select_seq_lens,
+    is_dcp_enabled,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
     split_decodes_and_prefills,
@@ -67,6 +70,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.ops.triton.paged_decode_attn import kv_layout, paged_decode_attention
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -716,6 +720,115 @@ class AscendAttentionBackendImpl(AttentionImpl):
             0 if self.sliding_window else SWA_INT_MAX,
         )
 
+    def _triton_decode_enabled(self) -> bool:
+        """Read the ``triton_decode_attn`` switch once per attention impl."""
+        cached = getattr(self, "_triton_decode_attn", None)
+        if cached is None:
+            try:
+                cached = get_ascend_config().triton_decode_attn
+            except RuntimeError:
+                # Some unit tests build the impl without engine config.
+                cached = False
+            self._triton_decode_attn = cached
+        return cached
+
+    def _triton_decode_active(self, attn_metadata: AscendMetadata) -> bool:
+        """All guards for the Triton decode path.
+
+        This runs inside ACL-graph capture, where raising would take the engine
+        down, so it only returns a bool: every precondition of
+        ``paged_decode_attention`` must be checked here, and any failure falls
+        back to FIA without side effects.
+        """
+        if not self._triton_decode_enabled():
+            return False
+        if attn_metadata.attn_state != AscendAttentionState.DecodeOnly:
+            return False
+        if self.sliding_window is not None or self.sinks is not None:
+            return False
+        if self.enable_c8_quant:
+            return False
+        if self.attn_type != AttentionType.DECODER:
+            return False
+        if self.is_pcp_decode_sharded or self.use_pcp or is_dcp_enabled():
+            return False
+        block_table = attn_metadata.block_tables
+        seq_lens = attn_metadata.seq_lens_gpu
+        if block_table is None or seq_lens is None:
+            return False
+        if not block_table.is_contiguous() or block_table.dtype != torch.int32:
+            return False
+        if seq_lens.dtype != torch.int32:
+            return False
+        # The kernel pads dummy rows with 1, but cannot drop real rows.
+        if seq_lens.numel() > block_table.shape[0]:
+            return False
+        if not attn_metadata.actual_seq_lengths_q:
+            return False
+        if attn_metadata.actual_seq_lengths_q[-1] != block_table.shape[0]:
+            return False
+        if self.key_cache is None or self.value_cache is None:
+            return False
+        if self.key_cache.shape != self.value_cache.shape:
+            return False
+        if self.key_cache.dtype != self.value_cache.dtype:
+            return False
+        if self.key_cache.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        if self.head_size & (self.head_size - 1) or self.head_size > 256:
+            return False
+        if self.num_heads % self.num_kv_heads != 0:
+            return False
+        return kv_layout(self.key_cache, self.num_kv_heads, self._kv_block_size()) is not None
+
+    def _full_graph_fia_triton(
+        self,
+        query: torch.Tensor,
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+    ) -> tuple[torch.Tensor, int]:
+        num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+        block_table = attn_metadata.block_tables
+        seq_lens = attn_metadata.seq_lens_gpu
+        if seq_lens.numel() < block_table.shape[0]:
+            # Dummy requests: pad with 1 (a valid single-token context).
+            pad = torch.ones(
+                block_table.shape[0] - seq_lens.numel(),
+                dtype=torch.int32,
+                device=seq_lens.device,
+            )
+            seq_lens = torch.cat((seq_lens, pad), dim=0)
+
+        # The block table width is ceil(max_model_len / block_size), so the
+        # static page bound always covers the full configured context.
+        max_pages = block_table.shape[1]
+        logger.info_once(
+            "triton_decode_attn: %d pages (%d tokens) per request",
+            max_pages,
+            max_pages * self._kv_block_size(),
+        )
+
+        paged_decode_attention(
+            query=query,
+            key_cache=self.key_cache,
+            value_cache=self.value_cache,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            out=output[:num_tokens],
+            scale=self.scale,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            max_pages=max_pages,
+            block_size=self._kv_block_size(),
+        )
+        return output, num_tokens
+
+    def _kv_block_size(self) -> int:
+        cache = self.key_cache
+        if cache.shape[1] == self.num_kv_heads:
+            return cache.shape[2]
+        return cache.shape[1]
+
     def full_graph_fia(
         self,
         query: torch.Tensor,
@@ -725,6 +838,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
         output: torch.Tensor,
         layer=None,
     ) -> torch.Tensor:
+        if self._triton_decode_active(attn_metadata):
+            return self._full_graph_fia_triton(query, attn_metadata, output)
+
         key, value, block_size, block_table, actual_seq_lengths_kv = self._get_fia_params(key, value, attn_metadata)
 
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
