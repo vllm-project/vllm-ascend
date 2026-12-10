@@ -2230,7 +2230,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
             getattr(selector, flag, False)
             for flag in (
                 "has_sink",
-                "use_pcp",
                 "use_dcp",
                 "use_mm_prefix",
                 "use_per_head_quant_scales",
@@ -2263,7 +2262,7 @@ def _validate_paged_gqa_fa3(config, selector) -> bool:
         return False
 
     parallel = config.parallel_config
-    if (
+    if getattr(selector, "use_pcp", False) or (
         parallel.pipeline_parallel_size,
         parallel.prefill_context_parallel_size,
         parallel.decode_context_parallel_size,
@@ -2318,6 +2317,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and not getattr(selector, "use_pcp", False)
         and _validate_fa3_common_constraints(config, selector)
         and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
