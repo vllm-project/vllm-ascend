@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
-from functools import lru_cache
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -106,7 +105,6 @@ _MHC_POST_MULT_VALUE = 2.0
 _LOGIT_SCALE = 1.0
 
 
-@lru_cache(maxsize=1)
 def _norm_mx_quant_enabled() -> bool:
     profile = get_current_hardware_profile()
     return (
@@ -122,30 +120,30 @@ def _maybe_fused_rms_norm_quant(
     weight: torch.Tensor,
     epsilon: float,
     linear: LinearBase | None,
+    norm_mx_quant_enabled: bool,
 ) -> QuantizedActivation | torch.Tensor:
     if (
         get_ascend_input_quant_key(linear) == kMxfp8Dynamic
         and epsilon in (1e-5, 1e-6)
         and hidden_states.ndim == 2
         and getattr(linear, "custom_op", None) is None
-        and _norm_mx_quant_enabled()
+        and norm_mx_quant_enabled
+        and getattr((scheme := linear.quant_method.quant_method), "group_size", None) == 32
     ):
-        scheme = linear.quant_method.quant_method
-        if getattr(scheme, "group_size", None) == 32:
-            quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
-                hidden_states,
-                weight,
-                epsilon=epsilon,
-                dst_type=torch.float8_e4m3fn,
-                scale_alg=scheme.dynamic_mx_quant_scale_alg,
-            )
-            return QuantizedActivation(
-                data=quantized,
-                scale=scale,
-                orig_dtype=hidden_states.dtype,
-                orig_shape=hidden_states.shape,
-                quant_key=kMxfp8Dynamic,
-            )
+        quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+            hidden_states,
+            weight,
+            epsilon=epsilon,
+            dst_type=torch.float8_e4m3fn,
+            scale_alg=scheme.dynamic_mx_quant_scale_alg,
+        )
+        return QuantizedActivation(
+            data=quantized,
+            scale=scale,
+            orig_dtype=hidden_states.dtype,
+            orig_shape=hidden_states.shape,
+            quant_key=kMxfp8Dynamic,
+        )
     return torch_npu.npu_rms_norm(hidden_states, weight, epsilon=epsilon)[0]
 
 
@@ -440,6 +438,7 @@ class Glm5NextDecoderLayer(nn.Module):
         self._fuse_mhc_dense_norm_quant = not self._mlp_is_moe and vllm_config.lora_config is None
 
         if self.mhc and not is_mtp_layer:
+            self._norm_mx_quant_enabled = _norm_mx_quant_enabled()
             # mhc config
             self.mhc_num_residual_streams = config.hc_mult
             self.mhc_tau = _MHC_TAU
@@ -610,7 +609,9 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
         if norm_weight is not None:
-            layer_input = _maybe_fused_rms_norm_quant(layer_input, norm_weight, norm_eps, norm_linear)
+            layer_input = _maybe_fused_rms_norm_quant(
+                layer_input, norm_weight, norm_eps, norm_linear, self._norm_mx_quant_enabled
+            )
         return post_mix.unsqueeze(-1), res_mix, layer_input
 
     def hc_post(
