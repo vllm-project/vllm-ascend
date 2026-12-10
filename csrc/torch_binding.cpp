@@ -61,6 +61,7 @@
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/situ_mx_quant/situ_mx_quant_torch_adpt.h"
 #include "attention/mla_prolog_v3_k3/mla_prolog_v3_k3_torch_adpt.h"
+#include "attention/mla_prolog_v3_serial/mla_prolog_v3_serial_torch_adpt.h"
 #include <c10/core/Device.h>
 #include <c10/core/Scalar.h>
 #include <c10/util/Exception.h>
@@ -3009,6 +3010,24 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "           float qc_qr_scale=1.0, float kc_scale=1.0)"
         " -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
     ops.impl("npu_mla_prolog_v3_k3", torch::kPrivateUse1, &vllm_ascend::npu_mla_prolog_v3_k3);
+
+    ops.def(
+        "npu_mla_prolog_norm_serial(Tensor x, Tensor gamma_q, Tensor gamma_kv, Tensor? sin, Tensor? cos,"
+        "           Tensor? index, Tensor? clip_alpha, Tensor? smooth_scales,"
+        "           Tensor(a!) kv_cache, Tensor(b!) kr_cache, Tensor? dequant_scale_w, Tensor? dequant_scale_x,"
+        "           int weight_quant_mode, int kv_cache_quant_mode, int tile_size,"
+        "           float eps_q, float eps_kv, str cache_mode, float qc_qr_scale, float kc_scale)"
+        " -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_mla_prolog_norm_serial", torch::kPrivateUse1, &vllm_ascend::npu_mla_prolog_norm_serial);
+    ops.def(
+        "npu_mla_prolog_qc_qr_split_serial(Tensor input, Tensor? rope_sin, Tensor? rope_cos,"
+        "           Tensor? dequant_scale_w, Tensor? dequant_scale_x,"
+        "           int num_heads, int dim_head, int dim_rope, int token_group=0) -> (Tensor, Tensor)");
+    ops.impl("npu_mla_prolog_qc_qr_split_serial", torch::kPrivateUse1,
+             &vllm_ascend::npu_mla_prolog_qc_qr_split_serial);
+    ops.def("npu_mla_prolog_matmul_v3_serial(Tensor x, Tensor weight) -> Tensor");
+    ops.impl("npu_mla_prolog_matmul_v3_serial", torch::kPrivateUse1,
+             &vllm_ascend::npu_mla_prolog_matmul_v3_serial);
 
     // swap_blocks_batch takes CPU tensors (int64 pointer/size arrays), not NPU
     // tensors, so dispatch must be registered on the CPU backend. The function

@@ -1795,6 +1795,80 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_mla_p
     return {query, query_rope, dequant_scale_q_nope, query_norm, dequant_scale_q_norm};
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_mla_prolog_norm_serial_meta(
+    const at::Tensor &x, const at::Tensor &gammaQ, const at::Tensor &gammaKv,
+    const c10::optional<at::Tensor> &sin, const c10::optional<at::Tensor> &cos,
+    const c10::optional<at::Tensor> &index, const c10::optional<at::Tensor> &clipAlpha,
+    const c10::optional<at::Tensor> &smoothScales, at::Tensor &kvCache, at::Tensor &krCache,
+    const c10::optional<at::Tensor> &dequantScaleW, const c10::optional<at::Tensor> &dequantScaleX,
+    int64_t weightQuantMode, int64_t kvCacheQuantMode, int64_t tileSize,
+    double epsQ, double epsKv, c10::string_view cacheMode, double qcQrScale, double kcScale)
+{
+    constexpr int64_t WEIGHT_QUANT_FULL = 2;
+    const bool fullQuant = weightQuantMode == WEIGHT_QUANT_FULL;
+    c10::SymInt rows = 1;
+    for (int64_t axis = 0; axis + 1 < x.dim(); ++axis) {
+        rows = rows * x.sym_size(axis);
+    }
+    c10::SymDimVector normalizedShape(x.sym_sizes().begin(), x.sym_sizes().end());
+    normalizedShape.back() = gammaQ.sym_size(0);
+    auto normalized = at::empty_symint(fullQuant ? c10::SymDimVector{0} : normalizedShape,
+                                       x.options().dtype(at::kBFloat16));
+    auto quantized = at::empty_symint(fullQuant ? c10::SymDimVector{rows, gammaQ.sym_size(0)}
+                                                : c10::SymDimVector{0},
+                                      x.options().dtype(at::kChar));
+    auto quantScale = at::empty_symint(fullQuant ? c10::SymDimVector{rows} : c10::SymDimVector{0},
+                                       x.options().dtype(at::kFloat));
+    (void)gammaKv;
+    (void)sin;
+    (void)cos;
+    (void)index;
+    (void)clipAlpha;
+    (void)smoothScales;
+    (void)kvCache;
+    (void)krCache;
+    (void)dequantScaleW;
+    (void)dequantScaleX;
+    (void)kvCacheQuantMode;
+    (void)tileSize;
+    (void)epsQ;
+    (void)epsKv;
+    (void)cacheMode;
+    (void)qcQrScale;
+    (void)kcScale;
+    return {normalized, quantized, quantScale};
+}
+
+std::tuple<at::Tensor, at::Tensor> npu_mla_prolog_qc_qr_split_serial_meta(
+    const at::Tensor &input, const c10::optional<at::Tensor> &ropeSin,
+    const c10::optional<at::Tensor> &ropeCos, const c10::optional<at::Tensor> &dequantScaleW,
+    const c10::optional<at::Tensor> &dequantScaleX,
+    int64_t numHeads, int64_t dimHead, int64_t dimRope, int64_t tokenGroup)
+{
+    c10::SymInt totalTokens = 1;
+    for (int64_t axis = 0; axis + 1 < input.dim(); ++axis) {
+        totalTokens = totalTokens * input.sym_size(axis);
+    }
+    c10::SymDimVector qrShape(input.sym_sizes().begin(), input.sym_sizes().end());
+    qrShape.back() = numHeads;
+    qrShape.push_back(dimRope);
+    auto qc = at::empty_symint({numHeads, totalTokens, dimHead}, input.options().dtype(at::kBFloat16));
+    auto queryRope = at::empty_symint(qrShape, input.options().dtype(at::kBFloat16));
+    (void)ropeSin;
+    (void)ropeCos;
+    (void)dequantScaleW;
+    (void)dequantScaleX;
+    (void)tokenGroup;
+    return {qc, queryRope};
+}
+
+at::Tensor npu_mla_prolog_matmul_v3_serial_meta(const at::Tensor &x, const at::Tensor &weight)
+{
+    c10::SymDimVector outputShape(x.sym_sizes().begin(), x.sym_sizes().end());
+    outputShape.back() = weight.sym_size(1);
+    return at::empty_symint(outputShape, x.options());
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_h_meta(
     const at::Tensor & k,
     const at::Tensor & w,
@@ -2247,6 +2321,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_lightning_indexer_quant", &vllm_ascend::meta::npu_lightning_indexer_quant_meta);
     // K3 MLA prolog (MlaPrologV3K3), Ascend950-only.
     ops.impl("npu_mla_prolog_v3_k3", &vllm_ascend::meta::npu_mla_prolog_v3_k3_meta);
+    ops.impl("npu_mla_prolog_norm_serial", &vllm_ascend::meta::npu_mla_prolog_norm_serial_meta);
+    ops.impl("npu_mla_prolog_qc_qr_split_serial", &vllm_ascend::meta::npu_mla_prolog_qc_qr_split_serial_meta);
+    ops.impl("npu_mla_prolog_matmul_v3_serial", &vllm_ascend::meta::npu_mla_prolog_matmul_v3_serial_meta);
     // chunk_gated_delta_rule_fwd_h
     ops.impl("chunk_gated_delta_rule_fwd_h", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_meta);
     // chunk_fwd_o

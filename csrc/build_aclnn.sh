@@ -198,6 +198,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "k2q_csr"
         "msa_index_score"
         "fused_sparse_attention_overlap"
+        "mla_prolog_v3_serial"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend910_93"
