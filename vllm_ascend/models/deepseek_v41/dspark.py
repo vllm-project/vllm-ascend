@@ -514,6 +514,20 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             context_slot_mapping,
         )
 
+    def context_kv_modules(self) -> tuple[nn.Module, ...]:
+        """Keep the projections and norms used by prefill_context_kv_only."""
+        attention_modules = tuple(
+            module
+            for layer in self.model.layers.values()
+            for module in (layer.self_attn.kv_norm, layer.self_attn.rotary_emb)
+        )
+        return (
+            self.model.main_proj,
+            self.model.main_norm,
+            self.model.context_wkv_proj,
+            *attention_modules,
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the ``mtp.{i}.*`` draft weights from the target checkpoint.
 

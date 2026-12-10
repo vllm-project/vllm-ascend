@@ -1634,6 +1634,17 @@ def refresh_block_size(vllm_config):
             cache_config.block_size = 32
         return
 
+    if (
+        cache_config.block_size == 64
+        and getattr(cache_config, "user_specified_block_size", False)
+        and getattr(model_config, "architecture", None) == "DeepseekV41ForCausalLM"
+    ):
+        from vllm_ascend.models.deepseek_v41.encoder_only_config import uses_dsv41_encoder_only_handoff
+
+        if uses_dsv41_encoder_only_handoff(vllm_config):
+            # Encoder-only P/D builds its cache and transfer groups from this explicit page size.
+            return
+
     if model_config.is_hybrid:
         # Hybrid attention+mamba models rely on the model-specific sizing
         # logic rather than the generic platform default.

@@ -20,10 +20,12 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -291,6 +293,17 @@ class FusedMC2CommImpl(MoECommMethod):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
         self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        vllm_config = get_current_vllm_config_or_none()
+        transfer = vllm_config.kv_transfer_config if vllm_config is not None else None
+        self._bound_dispatch_workspace = (
+            self.enable_fused_mc2 == 1
+            and vllm_config is not None
+            and transfer is not None
+            and transfer.kv_role == "kv_consumer"
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and vllm_config.model_config is not None
+            and vllm_config.model_config.architecture == "DeepseekV41ForCausalLM"
+        )
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
             self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
@@ -676,6 +689,16 @@ class FusedMC2CommImpl(MoECommMethod):
         # return value, so there is nothing to keep on the instance.
         return out, expert_tokens
 
+    def _dispatch_output_size(self, num_routes: int) -> int:
+        max_output_size = 65536
+        if not self._bound_dispatch_workspace or self.token_dispatcher.global_bs != 0:
+            return max_output_size
+        # In uniform mode, MC2 pads all inputs to the same length. Even if
+        # every expert selected by every rank is local, the workspace only
+        # needs one row per route across the EP group.
+        routed_rows = num_routes * self.token_dispatcher.ep_world_size
+        return min(max_output_size, round_up(max(1, routed_rows), 256))
+
     def fused_experts(
         self,
         fused_experts_input: MoEFusedExpertsInput,
@@ -704,11 +727,7 @@ class FusedMC2CommImpl(MoECommMethod):
                 )
 
                 out = torch.empty_like(fused_experts_input.hidden_states)
-                # The plain-MC2 dispatch_ffn_combine kernel has no auto mode:
-                # keep its historical fixed output capacity. It must NOT read
-                # mega_moe_max_tokens, whose 0 now means "operator
-                # auto-compute" for the MegaMoe symm buffer only.
-                max_output_size = 65536
+                max_output_size = self._dispatch_output_size(fused_experts_input.topk_ids.numel())
                 torch.ops._C_ascend.dispatch_ffn_combine(  # type: ignore
                     x=fused_experts_input.hidden_states,
                     weight1=weights.w1,

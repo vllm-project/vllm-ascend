@@ -24,6 +24,7 @@ from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.deepseek_v41.encoder_only_config import _configure_dsv41_encoder_only_handoff
 from vllm_ascend.platform import (
     NPUPlatform,
     _install_device_id_narrowing,
@@ -341,6 +342,79 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     )
 
     assert config.use_sequence_parallel_moe is expected
+
+
+@pytest.fixture
+def dsv41_encoder_only_producer_config(monkeypatch):
+    parallel = SimpleNamespace(
+        tensor_parallel_size=4,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        use_ubatching=False,
+        use_sequence_parallel_moe=False,
+    )
+    scheduler = SimpleNamespace(async_scheduling=False, disable_hybrid_kv_cache_manager=False, scheduler_cls=None)
+    config = SimpleNamespace(
+        additional_config={"dsv41_encoder_only_prefill": True},
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer"),
+        cache_config=SimpleNamespace(swa_bounded_replay=True),
+        scheduler_config=scheduler,
+        parallel_config=parallel,
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            enforce_eager=True,
+            hf_text_config=SimpleNamespace(
+                num_hidden_layers=40,
+                kv_source_layer_ids=(2, 8, 14, 20),
+                index_source_layer_ids=(2, 8, 14, 20, 24, 28, 32, 36),
+                sliding_window=128,
+            ),
+        ),
+        is_mm_encoder_only=False,
+        speculative_config=None,
+    )
+    ascend_config = SimpleNamespace(finegrained_tp_config=SimpleNamespace(lmhead_tensor_parallel_size=1))
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.encoder_only_config.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A3),
+    )
+    return config, ascend_config
+
+
+@pytest.mark.parametrize("use_sequence_parallel_moe", [False, True])
+def test_dsv41_encoder_only_producer_accepts_tensor_parallelism(
+    dsv41_encoder_only_producer_config, use_sequence_parallel_moe
+):
+    config, ascend_config = dsv41_encoder_only_producer_config
+    config.parallel_config.use_sequence_parallel_moe = use_sequence_parallel_moe
+
+    _configure_dsv41_encoder_only_handoff(config, ascend_config)
+
+    assert (
+        config.scheduler_config.scheduler_cls
+        == "vllm_ascend.core.dsv41_cache_only_scheduler.DeepseekV41CacheOnlyScheduler"
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("num_hidden_layers", 39),
+        ("kv_source_layer_ids", (2, 8, 14)),
+        ("kv_source_layer_ids", (2, 8, 14, 20, 24)),
+        ("index_source_layer_ids", (2, 8, 14, 24, 28, 32, 36)),
+        ("engram_layer_ids", (1, 14, 20)),
+    ],
+)
+def test_dsv41_encoder_only_rejects_invalid_topology_at_startup(dsv41_encoder_only_producer_config, field, value):
+    config, ascend_config = dsv41_encoder_only_producer_config
+    setattr(config.model_config.hf_text_config, field, value)
+
+    with pytest.raises(ValueError, match="Main-KV/Indexer-K boundary at L20"):
+        _configure_dsv41_encoder_only_handoff(config, ascend_config)
+
+    assert config.scheduler_config.scheduler_cls is None
 
 
 @pytest.mark.parametrize("method", ["dspark", "mtp"])

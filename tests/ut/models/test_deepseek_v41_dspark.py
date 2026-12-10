@@ -36,6 +36,39 @@ from vllm_ascend.models.deepseek_v41.model import (
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 
 
+def test_context_only_draft_retains_the_kv_parameters():
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
+    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = torch.nn.Module()
+    draft.model.main_proj = torch.nn.Linear(4, 4)
+    draft.model.main_norm = torch.nn.LayerNorm(4)
+    draft.model.context_wkv_proj = torch.nn.Linear(4, 8)
+    draft.model.layers = torch.nn.ModuleDict()
+    for layer_index in ("0", "1"):
+        layer = torch.nn.Module()
+        layer.self_attn = torch.nn.Module()
+        layer.self_attn.kv_norm = torch.nn.LayerNorm(4)
+        layer.self_attn.rotary_emb = torch.nn.Linear(4, 4)
+        layer.mlp = torch.nn.Linear(4, 4)
+        draft.model.layers[layer_index] = layer
+    draft.lm_head = torch.nn.Linear(4, 4)
+
+    target = torch.nn.Module()
+    target.main_proj = draft.model.main_proj
+    speculator = SimpleNamespace(model=draft, context_kv_only=True, _speculator_name="DSpark")
+    DFlashSpeculator.free_unused_weights(speculator, target)
+    assert draft.model.main_proj.weight.numel() == 16
+    assert draft.model.main_norm.weight.numel() == 4
+    assert draft.model.context_wkv_proj.weight.numel() == 32
+    assert draft.lm_head.weight.numel() == 0
+    for layer in draft.model.layers.values():
+        assert layer.self_attn.kv_norm.weight.numel() == 4
+        assert layer.self_attn.rotary_emb.weight.numel() == 16
+        assert layer.mlp.weight.numel() == 0
+
+
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
     spec = AscendSlidingWindowMLASpec(
         block_size=128,

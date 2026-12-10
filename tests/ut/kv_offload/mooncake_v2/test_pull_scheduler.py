@@ -16,6 +16,9 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
@@ -25,6 +28,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.dsv41_encoder_only import (
+    DeepseekV41EncoderOnlyPrefillScheduler,
+    DeepseekV41EncoderOnlyPullConnector,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heartbeat import (
     HEARTBEAT_MSG,
     MooncakeHeartbeatThread,
@@ -646,6 +653,121 @@ def test_get_num_new_matched_tokens_records_local_prefix() -> None:
     assert request.kv_transfer_params["num_computed_tokens"] == 16
 
 
+@pytest.mark.parametrize(("prompt_len", "cached_tokens"), [(47, 32), (48, 48), (7, 0)])
+def test_cache_only_producer_keeps_the_prompt_and_publishes_global_blocks(prompt_len, cached_tokens) -> None:
+    scheduler = make_pull_scheduler(scheduler_cls=DeepseekV41EncoderOnlyPrefillScheduler)
+    assert not scheduler._needs_prefill_token_truncation()
+    scheduler._transfer_group_ids = frozenset({0})
+    scheduler._handoff_block_size = 16
+    scheduler.group_block_size = [16, 16]
+    scheduler.group_unique_specs = [[make_full_spec()], [make_sliding_spec()]]
+    scheduler._sending_thread = MagicMock()
+    params = {"do_remote_decode": True, "cache_only": True}
+    request = make_request(
+        prompt_token_ids=list(range(prompt_len)),
+        num_prompt_tokens=prompt_len,
+        num_computed_tokens=prompt_len,
+        output_token_ids=[],
+        kv_transfer_params=params,
+    )
+
+    scheduler.on_new_request(request)
+    assert request.num_prompt_tokens == prompt_len
+    assert request.prompt_token_ids == list(range(prompt_len))
+    assert "_p_side_truncated" not in params
+    assert scheduler.request_finished(request, ([20, 21, 22], [30, 31, 32])) == (False, None)
+    request.status = RequestStatus.FINISHED_STOPPED
+    request.num_computed_tokens -= 1
+    assert scheduler.request_finished(request, ([20, 21, 22], [30, 31, 32])) == (False, None)
+    request.num_computed_tokens += 1
+
+    delay_free, handoff = scheduler.request_finished(request, ([20, 21, 22], [30, 31, 32]))
+    assert delay_free == bool(cached_tokens)
+    assert handoff is not None
+    assert handoff["cache_only"] is True
+    assert handoff["do_remote_prefill"] is True
+    assert handoff["remote_num_prompt_tokens"] == prompt_len
+    assert handoff["remote_num_cached_tokens"] == cached_tokens
+    assert handoff["remote_block_ids"] == ([20, 21, 22][: cached_tokens // 16], [])
+    assert "last_token_id" not in handoff
+    assert scheduler._sending_thread.add_delayed_request.call_count == int(bool(cached_tokens))
+
+
+@pytest.mark.parametrize(
+    ("local_tokens", "matched_tokens", "allocated_tokens"),
+    [(0, 64, 32), (32, 32, 32), (64, 0, 0)],
+)
+def test_cache_only_consumer_aligns_the_advertised_prefix_and_releases_lease(
+    local_tokens, matched_tokens, allocated_tokens
+):
+    scheduler = make_pull_scheduler(scheduler_cls=DeepseekV41EncoderOnlyPrefillScheduler)
+    scheduler._handoff_block_size = 32
+    scheduler._recving_thread = MagicMock()
+    scheduler._heartbeat_thread = MagicMock()
+    request = make_request(
+        num_prompt_tokens=81,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "cache_only": True,
+            "remote_num_prompt_tokens": 81,
+            "remote_num_cached_tokens": 80,
+            "remote_block_ids": ([20, 21, 22, 23, 24], []),
+            "remote_engine_id": "engine-p",
+            "remote_host": "10.0.0.1",
+            "remote_port": 6000,
+            "remote_request_id": "request-p",
+            "remote_kv_lease_duration": 30,
+        },
+    )
+    scheduler.on_new_request(request)
+    assert scheduler.get_num_new_matched_tokens(request, local_tokens) == (matched_tokens, bool(matched_tokens))
+    scheduler.update_state_after_alloc(request, make_blocks(), allocated_tokens)
+    meta = scheduler.build_connector_meta(MagicMock())
+    assert not request.kv_transfer_params["do_remote_prefill"]
+    if allocated_tokens:
+        assert meta.requests[request.request_id].num_external_tokens == allocated_tokens
+        assert meta.requests[request.request_id].num_computed_tokens == local_tokens
+        scheduler._recving_thread.add_request.assert_not_called()
+        scheduler.update_connector_output(KVConnectorOutput(finished_recving={request.request_id}))
+    else:
+        assert not meta.requests
+    scheduler._recving_thread.add_request.assert_called_once_with("10.0.0.1", 6000, "request-p")
+    scheduler._heartbeat_thread.remove_request.assert_called_once_with(request.request_id)
+
+
+@pytest.mark.parametrize("prompt_len", [256, 271])
+def test_cache_only_global_load_is_followed_by_swa_replay_in_core(prompt_len):
+    connector = DeepseekV41EncoderOnlyPullConnector.__new__(DeepseekV41EncoderOnlyPullConnector)
+    connector._kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["global"], make_full_spec()),
+            KVCacheGroupSpec(["swa"], make_sliding_spec(), enable_kv_transfer=False),
+        ],
+    )
+    core = Scheduler.__new__(Scheduler)
+    core.connector = connector
+    core.kv_cache_manager = MagicMock()
+    core.prefix_replay_group_ids = (1,)
+    core.prefix_replay_tokens = 128
+    core.failed_recving_kv_req_ids = set()
+    request = make_request(
+        num_prompt_tokens=prompt_len,
+        num_computed_tokens=256,
+        output_token_ids=[],
+        kv_transfer_params={"cache_only": True, "do_remote_prefill": False},
+    )
+    core.finished_recving_kv_req_ids = {request.request_id}
+
+    core._update_waiting_for_remote_kv(request)
+
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0,)
+    core.kv_cache_manager.cache_blocks.assert_called_once_with(request, 256)
+    assert request.replay_start == request.num_computed_tokens == 128
+    assert not request.output_token_ids
+
+
 def test_update_after_alloc_and_build_metadata() -> None:
     scheduler = make_pull_scheduler()
     request = make_request(
@@ -669,6 +791,8 @@ def test_update_after_alloc_and_build_metadata() -> None:
     assert metadata.reqs_in_batch == {"request-d"}
     assert metadata.requests["request-d"].local_block_ids == ([10, 11],)
     assert metadata.requests["request-d"].local_full_block_ids == ([1, 2, 10, 11],)
+    assert metadata.requests["request-d"].num_computed_tokens == 16
+    assert metadata.requests["request-d"].num_external_tokens == 16
     assert scheduler._reqs_need_recv == {}
 
 
@@ -1836,7 +1960,7 @@ def test_invalid_lease_configuration_fails_before_starting_threads(monkeypatch, 
         MooncakeBaseConnectorScheduler, "__init__", lambda self, *args: setattr(self, "kv_transfer_config", config)
     )
     with pytest.raises(ValueError, match="kv_lease_duration"):
-        MooncakePullConnectorScheduler(MagicMock(), "engine", MagicMock())
+        MooncakePullConnectorScheduler(MagicMock(additional_config={}), "engine", MagicMock())
 
 
 def test_heartbeat_batches_large_groups_and_reconnects_after_bad_ack(monkeypatch) -> None:
@@ -2054,7 +2178,7 @@ def test_consumer_always_starts_heartbeat_with_configured_interval(monkeypatch, 
     monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerRecvingThread", create_receiver)
     heartbeat = MagicMock()
     monkeypatch.setattr(pull_scheduler, "MooncakeHeartbeatThread", heartbeat)
-    scheduler = MooncakePullConnectorScheduler(MagicMock(), "engine", MagicMock())
+    scheduler = MooncakePullConnectorScheduler(MagicMock(additional_config={}), "engine", MagicMock())
     logger.debug.assert_called_once()
     message, *args = logger.debug.call_args.args
     assert message % tuple(args) == (

@@ -4,7 +4,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import pytest
@@ -19,6 +19,7 @@ from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import ECConnectorOutput, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
@@ -836,6 +837,156 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
     debugger.step.assert_called_once_with()
 
 
+def test_cache_only_runner_updates_chunks_and_waits_for_kv_writes(monkeypatch, stub_dp_skip_gate):
+    from vllm_ascend.models.deepseek_v41.cache_only_prefill import DeepseekV41CacheOnlyModelState
+
+    runner = _make_runner()
+    model_state = DeepseekV41CacheOnlyModelState.__new__(DeepseekV41CacheOnlyModelState)
+    model_state.device = torch.device("cpu")
+    model_state.finish_execution = Mock()
+    model_state.postprocess_state = Mock()
+    runner.model_state = model_state
+    runner._returns_prefill_output = True
+    runner.eplb = Mock()
+    runner._finalize_dump_data = Mock()
+    runner.kvpp.complete_forward = Mock()
+    runner.sync_spec_pp_cpu_counts = False
+    computed = torch.tensor([0, 0])
+    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=computed))
+    event, stream = Mock(), Mock()
+    monkeypatch.setattr(torch.npu, "Event", Mock(return_value=event))
+    monkeypatch.setattr(torch.npu, "current_stream", Mock(return_value=stream))
+
+    def advance_computed(idx, counts, offsets):
+        counts[idx] += torch.diff(offsets)
+
+    monkeypatch.setattr(vllm_model_runner, "post_update_num_computed_tokens", advance_computed)
+    kv_output = KVConnectorOutput(finished_sending={"old"})
+    ec_output = ECConnectorOutput()
+    graph_stats = object()
+    runner.kv_connector = Mock()
+    runner.kv_connector.post_forward.return_value = kv_output
+    runner.runtime_guard = guard = Mock()
+    guard.is_fully_off.return_value = False
+    completion_results = []
+
+    def complete_wave(*, sample_fn, speculative_config, use_async):
+        result = sample_fn()
+        completion_results.append(result)
+        guard.end_of_wave(has_scheduled_tokens=True)
+        return result
+
+    guard.run_sample_phase.side_effect = complete_wave
+
+    for step, (offsets, expected) in enumerate([([0, 64, 128], [64, 64]), ([0, 8, 12], [72, 68])], start=1):
+        event.reset_mock()
+        batch = SimpleNamespace(req_ids=["a", "b"], idx_mapping=torch.arange(2), query_start_loc=torch.tensor(offsets))
+        state = SimpleNamespace(
+            input_batch=batch, finished_req_ids={"old"}, ec_connector_output=ec_output, cudagraph_stats=graph_stats
+        )
+        scheduler_output = SimpleNamespace(
+            total_num_scheduled_tokens=offsets[-1],
+            num_scheduled_tokens={"a": offsets[1], "b": offsets[2] - offsets[1]},
+        )
+
+        def forward(*args, state=state, **kwargs):
+            runner.execute_model_state = state
+
+        def post_forward(finished_req_ids, step=step):
+            assert runner.model_state.finish_execution.call_count == step
+            assert runner.kvpp.complete_forward.call_count == step
+            return kv_output
+
+        runner.kv_connector.post_forward.side_effect = post_forward
+        with patch.object(GPUModelRunner, "execute_model", side_effect=forward):
+            result = runner.execute_model(scheduler_output)
+
+        assert runner.execute_model_state is None
+        assert computed.tolist() == expected
+        assert completion_results[-1].input_batch is batch
+        assert completion_results[-1].finished_req_ids == {"old"}
+        event.record.assert_called_once_with(stream)
+        event.synchronize.assert_not_called()
+        assert result.get_kv_connector_output() is kv_output
+        output = result.get_output()
+        event.synchronize.assert_called_once_with()
+        assert output.req_ids == ["a", "b"]
+        assert output.sampled_token_ids == [[], []]
+        assert output.ec_connector_output is ec_output
+        assert output.cudagraph_stats is graph_stats
+
+    assert runner.model_state.postprocess_state.call_count == 2
+    assert runner.kv_connector.post_forward.call_args_list == [(({"old"},), {})] * 2
+    assert runner.eplb.step.call_count == 2
+    assert runner._finalize_dump_data.call_count == 2
+    assert guard.end_of_wave.call_args_list == [call(has_scheduled_tokens=True)] * 2
+
+
+@pytest.mark.parametrize("mode", ["no_forward", "dummy", "profile"])
+def test_cache_only_runner_preserves_no_forward_and_dummy_paths(stub_dp_skip_gate, mode):
+    runner = _make_runner()
+    runner._returns_prefill_output = True
+    runner.kv_connector = Mock()
+    no_forward = mode == "no_forward"
+    state = None if no_forward else object()
+    output = ModelRunnerOutput(req_ids=[]) if no_forward else None
+    num_tokens = 0 if no_forward else 4
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=num_tokens, num_scheduled_tokens={"a": num_tokens} if num_tokens else {}
+    )
+
+    def forward(*args, **kwargs):
+        runner.execute_model_state = state
+        return output
+
+    with patch.object(GPUModelRunner, "execute_model", side_effect=forward):
+        assert runner.execute_model(scheduler_output, dummy_run=not no_forward, is_profile=mode == "profile") is output
+
+    assert runner.execute_model_state is state
+    runner.kv_connector.post_forward.assert_not_called()
+    runner.eplb.step.assert_not_called()
+
+
+def test_cache_only_runner_rejects_legacy_kv_connector(monkeypatch):
+    from vllm_ascend.models.deepseek_v41.cache_only_prefill import DeepseekV41CacheOnlyModelState
+
+    runner = _make_runner()
+    runner.model_state = DeepseekV41CacheOnlyModelState.__new__(DeepseekV41CacheOnlyModelState)
+    runner._returns_prefill_output = True
+    module = "vllm_ascend.worker.v2.model_runner"
+    monkeypatch.setattr(f"{module}.has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(f"{module}.get_kv_transfer_group", lambda: SimpleNamespace())
+
+    with pytest.raises(ValueError, match="zero-output completion support"):
+        runner.initialize_kv_cache(runner.kv_cache_config)
+
+
+@pytest.mark.parametrize("cache_only", [False, True])
+def test_dummy_sampler_runs_only_for_states_that_use_sampling(monkeypatch, cache_only):
+    from vllm_ascend.models.deepseek_v41.cache_only_prefill import DeepseekV41CacheOnlyModelState
+    from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
+
+    runner = _make_runner()
+    state_cls = DeepseekV41CacheOnlyModelState if cache_only else EngramModelState
+    runner.model_state = state_cls.__new__(state_cls)
+    runner.sampler = Mock()
+    logits = torch.empty(1, 1)
+    runner.model.compute_logits = Mock(return_value=logits)
+    input_batch = object()
+    monkeypatch.setattr(InputBatch, "make_dummy", Mock(return_value=input_batch))
+    monkeypatch.setattr(vllm_model_runner.current_platform, "is_cpu", lambda: True)
+    hidden_states = torch.empty(1, 1)
+
+    runner._dummy_sampler_run(hidden_states)
+
+    if cache_only:
+        runner.model.compute_logits.assert_not_called()
+        runner.sampler.assert_not_called()
+    else:
+        runner.model.compute_logits.assert_called_once_with(hidden_states)
+        runner.sampler.assert_called_once_with(logits, input_batch)
+
+
 @pytest.mark.parametrize("load_dummy_weights", [False, True])
 def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights):
     debugger = Mock(spec=["start", "step"])
@@ -869,14 +1020,19 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights)
     ]
 
 
-def test_load_model_skips_dump_in_eager_mode():
+@pytest.mark.parametrize("returns_prefill_output", [False, True])
+def test_load_model_skips_dump_in_eager_mode(returns_prefill_output):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
 
-    with patch.object(GPUModelRunner, "load_model"):
+    def parent_load_model(*args, **kwargs):
+        runner.model_state = SimpleNamespace(returns_prefill_output=returns_prefill_output)
+
+    with patch.object(GPUModelRunner, "load_model", side_effect=parent_load_model):
         runner.load_model()
 
+    assert runner._returns_prefill_output is returns_prefill_output
     debugger.start.assert_not_called()
 
 

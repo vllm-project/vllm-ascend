@@ -57,6 +57,24 @@ class TestMoECommMethod(TestBase):
         self.moe_config.dp_group = MagicMock()
         self.moe_config.global_redundant_expert_num = 0
 
+    def test_fused_dispatch_workspace_bounded_by_uniform_ep_routes(self):
+        comm = object.__new__(FusedMC2CommImpl)
+        comm.token_dispatcher = object.__new__(TokenDispatcherWithMC2)
+        comm.token_dispatcher.ep_world_size = 8
+        comm.token_dispatcher.global_bs = 0
+        comm._bound_dispatch_workspace = True
+
+        self.assertEqual(comm._dispatch_output_size(240 * 6), 11520)
+        self.assertEqual(comm._dispatch_output_size(6 * 6), 512)
+        self.assertEqual(comm._dispatch_output_size(0), 256)
+        self.assertEqual(comm._dispatch_output_size(65536), 65536)
+
+        comm.token_dispatcher.global_bs = 480
+        self.assertEqual(comm._dispatch_output_size(240 * 6), 65536)
+        comm.token_dispatcher.global_bs = 0
+        comm._bound_dispatch_workspace = False
+        self.assertEqual(comm._dispatch_output_size(240 * 6), 65536)
+
     def _make_fused_mc2_comm_for_buffer_init(self):
         comm_impl = object.__new__(FusedMC2CommImpl)
         comm_impl.moe_config = self.moe_config

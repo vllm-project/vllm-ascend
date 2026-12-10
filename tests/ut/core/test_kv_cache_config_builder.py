@@ -46,6 +46,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.models.deepseek_v41.cache_config import select_encoder_only_transfer_groups
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     SLOT_BYTES,
     TURBOQUANT_CACHE_DTYPE,
@@ -75,6 +76,24 @@ def generic_specs():
 
 def builder_inputs(specs):
     return specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+
+
+def test_dsv41_encoder_only_profile_marks_only_main_and_indexer_groups():
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    main = "model.layers.20.self_attn.long_kv_cache"
+    indexer = "model.layers.20.self_attn.indexer.k_cache"
+    swa = "model.layers.20.self_attn.swa_cache"
+    state = "model.layers.20.self_attn.compressor.state_cache"
+    draft = "model.mtp.0.self_attn.swa_cache"
+    groups = [KVCacheGroupSpec(names, spec) for names in ([main, indexer], [swa], [state], [draft])]
+
+    select_encoder_only_transfer_groups(groups, [20])
+
+    assert [group.enable_kv_transfer for group in groups] == [True, False, False, False]
+    with pytest.raises(ValueError, match="separate global KV groups"):
+        select_encoder_only_transfer_groups([KVCacheGroupSpec([main, indexer, swa], spec)], [20])
+    with pytest.raises(ValueError, match="missing KV layers"):
+        select_encoder_only_transfer_groups([KVCacheGroupSpec([main], spec)], [20])
 
 
 def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
