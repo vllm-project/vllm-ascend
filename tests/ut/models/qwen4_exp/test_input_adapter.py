@@ -288,9 +288,13 @@ def test_compatible_layers_share_one_schedule_per_step(monkeypatch):
         "compressed2": compressed,
     }
 
-    adapter.prepare_attention_metadata(metadata, full_graph=False)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        adapter.prepare_attention_metadata(metadata, full_graph=False)
     adapter.prepare_positions(torch.arange(4), 2)
 
+    op_counts = {event.key: event.count for event in profile.key_averages()}
+    assert op_counts["aten::floor_divide"] == 2  # One each for LI and GBSA.
+    assert op_counts["aten::remainder"] == 1
     assert calls == {"li": 1, "gbsa": 1}
     assert main1.qsa_gbsa_metadata.data_ptr() == main2.qsa_gbsa_metadata.data_ptr()
     assert first._qsa_prepared_cos_sin.data_ptr() == second._qsa_prepared_cos_sin.data_ptr()
