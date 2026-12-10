@@ -145,12 +145,13 @@ async def test_models(model: str, tp_size: int) -> None:
             assert choices[0].text, "empty response"
         # Run both GSM8K-lite rounds and measure acceptance only in round 2.
         run_aisbench_cases(model, port, aisbench_cases)
-        baseline = capture_baseline(server, num_speculative_tokens=3)
+        num_speculative_tokens = speculative_config["num_speculative_tokens"]
+        baseline = capture_baseline(server, num_speculative_tokens=num_speculative_tokens)
 
         run_aisbench_cases(model, port, aisbench_cases)
 
         _, acceptance_rates = measure_acceptance_rate(
-            server, num_speculative_tokens=3, baseline=baseline
+            server, num_speculative_tokens=num_speculative_tokens, baseline=baseline
         )
         print(f"GSM8K-lite TP{tp_size} round=2 EAGLE3 acceptance rates: {acceptance_rates}")
         validate_acceptance_rates(acceptance_rates, ACCEPTANCE_BASELINES[tp_size], tolerance=0.05)
