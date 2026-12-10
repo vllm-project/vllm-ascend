@@ -23,7 +23,6 @@ namespace {
 constexpr int64_t kHeads = 6;
 constexpr int64_t kDim = 128;
 constexpr int64_t kWindow = 4;
-constexpr int64_t kMinBatch = 10;
 constexpr int64_t kMaxBatch = 32;
 constexpr int64_t kCubeBlocks = 24;
 constexpr int64_t kVectorLanes = 2;
@@ -38,7 +37,7 @@ void verify(
     const c10::DeviceGuard device_guard(q.device());
     TORCH_CHECK(pages.dim() == 1, "A3 Verify pages must be a vector");
     const auto batch = pages.numel();
-    TORCH_CHECK(batch >= kMinBatch && batch <= kMaxBatch, "Unsupported A3 Verify batch");
+    TORCH_CHECK(batch > 0 && batch <= kMaxBatch, "Unsupported A3 Verify batch");
     const auto tokens = batch * kWindow;
     const std::array<int64_t, 4> activation_shape{1, tokens, kHeads, kDim};
     for (const auto *input : {&q, &k, &v}) {
