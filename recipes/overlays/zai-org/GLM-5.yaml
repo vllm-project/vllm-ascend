@@ -7,7 +7,7 @@ hardware_notes:
   ascend_910c:
     title: GLM-5 on one, two or four A3 nodes
     body: 'Validated W8A8 serving on 16-NPU A3 nodes with vLLM Ascend 0.23.0: single-node TP16, two-node data/expert
-      parallelism and four-node prefill/decode disaggregation.'
+      parallelism and four-node prefill/decode disaggregation. Only Eco-Tech/GLM-5-w8a8 was validated on A3.'
     link:
       label: v0.23.0 Ascend tutorial
       href: https://github.com/vllm-project/vllm-ascend/blob/v0.23.0/docs/source/tutorials/models/GLM5.md
@@ -28,6 +28,8 @@ variants:
     supported_frontends:
     - python
     tp: 16
+    # Keep the validated chat-template auto detection, which resolves to openai
+    # for this checkpoint; do not inherit the base recipe's string override.
     base_args:
     - --host
     - 0.0.0.0
@@ -57,6 +59,9 @@ variants:
           docker:
             vllm_version: 0.23.0
             note: Validated vLLM / vLLM Ascend 0.23.0 A3 image.
+# These presets target v0.23.0: its Ascend config supports the environment
+# fallbacks below and reads recompute_scheduler_enable at the top level.
+# https://github.com/vllm-project/vllm-ascend/blob/v0.23.0/vllm_ascend/ascend_config.py
 presets:
   ascend_a3_single:
     label: A3 single-node TP16
@@ -295,6 +300,8 @@ presets:
     runbook: |
       Four A3 nodes: two Prefill hosts (external DP2, one TP16 engine per host) and two Decode hosts (DP8, four TP4 engines per host), transferring KV over Ascend Direct via MooncakeConnectorV1. Decode keeps VLLM_ASCEND_ENABLE_FUSED_MC2=0.
 
+      The validated Decode budget is 32 batched tokens with 8 sequences and 3 speculative tokens: 8 x (1 + 3) = 32. These settings reproduce the recorded 32-question GSM8K-Lite run.
+
       Prefill serves on port 6700 (DP RPC port 10521); Decode serves on ports 6721-6724 per host (DP RPC port 10523); the router listens on 8090. Set IFACE_NAME to each host's communication NIC.
 
       Before starting the containers, export the image's `LD_LIBRARY_PATH`:
@@ -310,6 +317,12 @@ guide_sections:
 
     The A3 presets use [Eco-Tech/GLM-5-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5-w8a8) with
     `quay.io/ascend/vllm-ascend:v0.23.0-a3` on Atlas 800I A3 (16 x 64 GB NPUs per host).
+
+    Validation covers the W8A8 checkpoint above. The base recipe's other precision variants have separate validation requirements.
+
+    Chat template content format uses automatic detection. The validated checkpoint resolved to `openai` in all three deployments, and the A3 presets retain that behavior.
+
+    Configuration matches the pinned v0.23.0 image: its Ascend environment-variable fallbacks are supported, and Decode reads `recompute_scheduler_enable` directly under `--additional-config`.
 
     | Deployment | Topology | GSM8K-Lite (32 questions) |
     | --- | --- | --- |
