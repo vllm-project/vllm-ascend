@@ -22,7 +22,7 @@ from vllm_ascend.ops.kimi_kda import (
     _KDAFusedBFGLinear,
     _prepare_beta,
 )
-from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+from vllm_ascend.ops.linear import AscendUnquantizedGMMLinearMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -928,8 +928,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(projection_module, "_kda_bfg_stream", lambda: aux)
     monkeypatch.setattr(projection_module, "npu_stream_switch", switch)
-    profile = SimpleNamespace(supports=MagicMock(return_value=False))
-    monkeypatch.setattr(projection_module, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=2))
 
     def gather(hidden, dim):
@@ -1087,7 +1085,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     layer._forward_local_tp = AscendKimiK3DeltaAttention._forward_local_tp.__get__(layer)
     with override_mrv2_in_profile_run(in_profile_run):
         output = AscendKimiK3DeltaAttention.forward(layer, hidden, torch.arange(len(hidden)))
-    profile.supports.assert_not_called()
     sync_qkv_gather = q_group is not None and in_profile_run
     sync_gate_gather = g_group is not None and g_group is not q_group
     assert trace.count(("AG", "main")) == int(sync_qkv_gather) + int(sync_gate_gather)
@@ -1217,8 +1214,7 @@ def test_kimi_projection_checks_its_own_head_contract(qkv_size, gate_size, heads
         AscendKimiK3DeltaAttention(config, vc)
 
 
-@pytest.mark.parametrize("hardware_support", [False, True])
-def test_local_tp_bf16_projections_bind_ascend_weight_processing(monkeypatch, hardware_support):
+def test_local_tp_bf16_projections_bind_ascend_weight_processing(monkeypatch):
     def init(attention, config, vllm_config, prefix):
         nn.Module.__init__(attention)
         attention.recoverssm_records = None
@@ -1245,11 +1241,6 @@ def test_local_tp_bf16_projections_bind_ascend_weight_processing(monkeypatch, ha
     monkeypatch.setattr(projection_module, "HeadParallelMergedColumnLinear", column)
     monkeypatch.setattr(projection_module, "get_qkv_iproj_tp_group", lambda: group)
     monkeypatch.setattr(projection_module, "get_gproj_tp_group", lambda: group)
-    monkeypatch.setattr(
-        projection_module,
-        "get_current_hardware_profile",
-        lambda: SimpleNamespace(supports=lambda capability: hardware_support),
-    )
     config = SimpleNamespace(linear_attn_config={"use_full_rank_gate": True}, rms_norm_eps=1e-6)
     vllm_config = SimpleNamespace(
         quant_config=SimpleNamespace(uses_kimi_k3_mixed_kda_projection=lambda prefix: True),
@@ -1260,9 +1251,8 @@ def test_local_tp_bf16_projections_bind_ascend_weight_processing(monkeypatch, ha
     )
     attention = AscendKimiK3DeltaAttention(config, vllm_config)
     for layer in (attention.b_proj, attention.g_proj):
-        assert isinstance(layer.quant_method, AscendUnquantizedLinearMethod)
-        assert layer.prefer_transposed_nz
-    assert attention.b_proj.output_projection_alignment == 16
+        assert isinstance(layer.quant_method, AscendUnquantizedGMMLinearMethod)
+    assert attention.b_proj.quant_method.output_alignment == 16
     assert type(attention.f_a_proj.quant_method) is UnquantizedLinearMethod
     assert type(attention.f_b_proj.quant_method) is UnquantizedLinearMethod
 

@@ -34,7 +34,6 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, get_qkv_iproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
@@ -47,7 +46,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
-from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+from vllm_ascend.ops.linear import AscendUnquantizedGMMLinearMethod
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
@@ -347,12 +346,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             self.qkv_layout = KDAInputProjectionTPLayout(qkv_group, self.num_heads, self.head_dim)
             self.gate_layout = KDAInputProjectionTPLayout(gate_group, self.num_heads, self.head_dim)
-            # Bind Ascend's linear policy on every device. Linear decides which
-            # weight layout and GEMM are supported; scheduling is independent.
-            for projection in (self.b_proj, self.g_proj):
-                projection.quant_method = AscendUnquantizedLinearMethod()
-                projection.prefer_transposed_nz = True
-            self.b_proj.output_projection_alignment = _BETA_OUTPUT_ALIGNMENT
+            # Choose the layout explicitly; shared linear dispatch never infers
+            # a model or GEMM implementation from dtype/stride/device heuristics.
+            self.b_proj.quant_method = AscendUnquantizedGMMLinearMethod(output_alignment=_BETA_OUTPUT_ALIGNMENT)
+            self.g_proj.quant_method = AscendUnquantizedGMMLinearMethod()
         elif uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
@@ -678,7 +675,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             type(inner_quant_method) is AscendW8A8DynamicLinearMethod
             and hidden_states.dtype in (torch.float16, torch.bfloat16)
             and hidden_states.ndim == 2
-            and get_current_hardware_profile().supports(HardwareCapability.KDA_INT8_QUANT_OVERLAP)
         ):
             # Prepare on main before the BFG completion wait. apply() consumes
             # the INT8 tensor and per-token scales without quantizing again.

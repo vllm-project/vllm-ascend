@@ -65,32 +65,23 @@ from vllm_ascend.utils import (
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 
 
-def _transposed_weight_view(weight: torch.Tensor) -> torch.Tensor:
-    """Recover the KN matrix, including load-time padding of narrow gates."""
-    output_size, input_size = weight.shape
-    padded_output_size = weight.stride(1)
-    if padded_output_size > output_size and weight.storage_offset() == 0:
-        return weight.as_strided((input_size, padded_output_size), (padded_output_size, 1))
-    return weight.t()
-
-
-def _pack_transposed_nz_weight(layer: nn.Module) -> None:
+def _pack_gmm_weight(layer: nn.Module, output_alignment: int) -> None:
     """Prepare padded KN storage while retaining the configured ND/NZ policy."""
     weight = layer.weight.data
     output_size = weight.shape[0]
-    if not weight.is_contiguous() and weight.stride(0) == 1:
-        weight = torch_npu.npu_format_cast(_transposed_weight_view(weight), ACL_FORMAT_FRACTAL_ND).t()
+    previous = getattr(layer, "_gmm_weight", None)
+    if previous is not None and weight.data_ptr() == previous.data_ptr():
+        # Reprocessing our packed view must restore from its full KN buffer.
+        weight = torch_npu.npu_format_cast(previous, ACL_FORMAT_FRACTAL_ND).t()
         weight = weight[:output_size].contiguous()
     else:
         weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
-    alignment = getattr(layer, "output_projection_alignment", 1)
-    padding = -output_size % alignment
+    padding = -output_size % output_alignment
     if padding:
         weight = F.pad(weight, (0, 0, 0, padding))
     # Both ND and NZ KN storage support the grouped-matmul projection path.
     # Preparing its stride must not enable NZ for ordinary BF16 weights.
     packed = maybe_trans_nz(weight.t().contiguous())
-    previous = getattr(layer, "_transposed_nz_weight_buf", None)
     if (
         previous is not None
         and previous.shape == packed.shape
@@ -99,24 +90,10 @@ def _pack_transposed_nz_weight(layer: nn.Module) -> None:
     ):
         previous.copy_(packed)
     else:
-        layer._transposed_nz_weight_buf = packed
+        layer._gmm_weight = packed
     # Keep the checkpoint shape and Parameter object, and retain the buffer
     # address captured by ACLGraph when weights are reloaded.
-    layer.weight.data = layer._transposed_nz_weight_buf.t()[:output_size]
-
-
-def _should_pack_transposed_nz_weight(layer: nn.Module) -> bool:
-    weight = layer.weight
-    return (
-        getattr(layer, "prefer_transposed_nz", False)
-        and not getattr(layer, "precast_fp32_weight", False)
-        and weight.dtype == torch.bfloat16
-        and weight.ndim == 2
-        and min(weight.shape) > 1
-        and weight.device.type == "npu"
-        and getattr(layer, "bias", None) is None
-        and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
-    )
+    layer.weight.data = layer._gmm_weight.t()[:output_size]
 
 
 def unquantized_gemm(
@@ -124,25 +101,6 @@ def unquantized_gemm(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if (
-        bias is None
-        and weight.dtype == torch.bfloat16
-        and weight.ndim == 2
-        and not weight.is_contiguous()
-        and weight.stride(0) == 1
-    ):
-        transposed_weight = _transposed_weight_view(weight)
-        if (
-            x.device.type == "npu"
-            and x.ndim == 2
-            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
-        ):
-            # The ordinary MatMulV3 still reserves AIV cores on A5. A list
-            # GMM with one matrix uses AIC only and needs no device group list.
-            output = torch_npu.npu_grouped_matmul(x=[x], weight=[transposed_weight], split_item=0, group_type=-1)[0]
-        else:
-            output = torch.matmul(x, transposed_weight)
-        return output[..., : weight.shape[0]]
     return torch.nn.functional.linear(x, weight, bias)
 
 
@@ -151,18 +109,6 @@ def unquantized_gemm_fake(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if (
-        bias is None
-        and weight.dtype == torch.bfloat16
-        and weight.ndim == 2
-        and not weight.is_contiguous()
-        and weight.stride(0) == 1
-        and weight.stride(1) > weight.shape[0]
-        and weight.storage_offset() == 0
-    ):
-        # Narrow beta is a view of a padded output; preserve its row stride
-        # when compilation infers metadata without running the NPU kernel.
-        return x.new_empty((*x.shape[:-1], weight.stride(1)))[..., : weight.shape[0]]
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
@@ -170,6 +116,27 @@ direct_register_custom_op(
     op_name="unquantized_gemm",
     op_func=unquantized_gemm,
     fake_impl=unquantized_gemm_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def unquantized_gmm(x: torch.Tensor, weight: torch.Tensor, output_size: int) -> torch.Tensor:
+    """Multiply by explicit KN storage, retaining padding only in the row stride."""
+    (output,) = torch_npu.npu_grouped_matmul(
+        x=[x.reshape(-1, x.shape[-1])], weight=[weight], split_item=0, group_type=-1
+    )
+    return output.reshape((*x.shape[:-1], weight.shape[1]))[..., :output_size]
+
+
+def unquantized_gmm_fake(x: torch.Tensor, weight: torch.Tensor, output_size: int) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[1]))[..., :output_size]
+
+
+direct_register_custom_op(
+    op_name="unquantized_gmm",
+    op_func=unquantized_gmm,
+    fake_impl=unquantized_gmm_fake,
     mutates_args=[],
     dispatch_key="PrivateUse1",
 )
@@ -243,10 +210,7 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's
             # shared_expert_gate in ND format, leaving non-310P policy intact.
             if not keep_nd_weight:
-                if _should_pack_transposed_nz_weight(layer):
-                    _pack_transposed_nz_weight(layer)
-                else:
-                    layer.weight.data = maybe_trans_nz(layer.weight.data)
+                layer.weight.data = maybe_trans_nz(layer.weight.data)
 
     def apply(
         self,
@@ -256,9 +220,30 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
     ) -> torch.Tensor:
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
 
+
+class AscendUnquantizedGMMLinearMethod(AscendUnquantizedLinearMethod):
+    """Bias-free FP16/BF16 projections with explicit KN storage for GMM."""
+
+    def __init__(self, output_alignment: int = 1) -> None:
+        super().__init__()
+        self.output_alignment = output_alignment
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        # Run upstream processing, then own the layout instead of applying
+        # AscendUnquantizedLinearMethod's ordinary NK weight conversion.
+        UnquantizedLinearMethod.process_weights_after_loading(self, layer)
+        if layer.weight.ndim != 2 or layer.weight.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("GMM linear requires a 2D FP16 or BF16 weight.")
+        _pack_gmm_weight(layer, self.output_alignment)
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        if bias is not None:
+            raise ValueError("GMM linear requires bias=None.")
+        return torch.ops.vllm.unquantized_gmm(x, layer._gmm_weight, layer.weight.shape[0])
+
     def restore_weights_for_rl_loading(self, layer: torch.nn.Module) -> None:
         """Restore checkpoint-shaped ND storage before writing reloaded weights."""
-        packed = getattr(layer, "_transposed_nz_weight_buf", None)
+        packed = getattr(layer, "_gmm_weight", None)
         if packed is None:
             return
         output_size = layer.weight.shape[0]

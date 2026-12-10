@@ -23,10 +23,10 @@ from vllm_ascend.ops.linear import (
     AscendQKVParallelLinear,
     AscendReplicatedLinear,
     AscendRowParallelLinear,
+    AscendUnquantizedGMMLinearMethod,
     AscendUnquantizedLinearMethod,
-    _pack_transposed_nz_weight,
-    unquantized_gemm,
-    unquantized_gemm_fake,
+    unquantized_gmm,
+    unquantized_gmm_fake,
 )
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
@@ -34,93 +34,66 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8Dynamic
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, vllm_version_is
 
 
-@pytest.mark.parametrize("output_size,alignment", [(12, 16), (32, 1)])
+@pytest.mark.parametrize(
+    "output_size,alignment,input_shape,dtype",
+    [(12, 16, (6, 64), torch.bfloat16), (32, 1, (2, 3, 64), torch.bfloat16), (1, 16, (64,), torch.float16)],
+)
 @pytest.mark.parametrize("nz_mode", [0, 1, 2])
-def test_transposed_nz_projection_preserves_values_padding_and_reload(output_size, alignment, nz_mode):
-    weight = torch.randn(output_size, 64, dtype=torch.bfloat16)
-    layer = SimpleNamespace(
-        weight=torch.nn.Parameter(weight.clone(), requires_grad=False),
-        output_projection_alignment=alignment,
-    )
+def test_gmm_projection_preserves_values_padding_and_reload(output_size, alignment, input_shape, dtype, nz_mode):
+    weight = torch.randn(output_size, 64, dtype=dtype)
+    layer = SimpleNamespace(weight=torch.nn.Parameter(weight.clone(), requires_grad=False))
+    method = AscendUnquantizedGMMLinearMethod(output_alignment=alignment)
     parameter = layer.weight
-    x = torch.randn(6, 64, dtype=torch.bfloat16)
+    x = torch.randn(input_shape, dtype=dtype)
     with (
+        patch.object(UnquantizedLinearMethod, "process_weights_after_loading"),
         patch("torch_npu.npu_format_cast", side_effect=lambda tensor, *args, **kwargs: tensor.clone()) as cast,
+        patch("torch_npu.npu_grouped_matmul", side_effect=lambda *, x, weight, **kwargs: [x[0] @ weight[0]]),
+        patch("torch.ops.vllm.unquantized_gmm", side_effect=unquantized_gmm, create=True),
         patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=nz_mode)),
         patch(
             "vllm_ascend.utils.get_current_hardware_profile",
             return_value=SimpleNamespace(weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE),
         ),
     ):
-        _pack_transposed_nz_weight(layer)
-        pointer = layer._transposed_nz_weight_buf.data_ptr()
+        method.process_weights_after_loading(layer)
+        pointer = layer._gmm_weight.data_ptr()
         for _ in range(3):
+            method.process_weights_after_loading(layer)
             assert layer.weight is parameter
             assert layer.weight.shape == weight.shape
-            actual = unquantized_gemm(x, layer.weight)
+            actual = method.apply(layer, x)
             torch.testing.assert_close(actual, torch.nn.functional.linear(x, weight))
-            metadata = unquantized_gemm_fake(x, layer.weight)
+            metadata = unquantized_gmm_fake(x, layer._gmm_weight, output_size)
             assert metadata.shape == actual.shape
             assert metadata.stride() == actual.stride()
-            assert layer._transposed_nz_weight_buf.data_ptr() == pointer
+            assert layer._gmm_weight.data_ptr() == pointer
             if output_size < alignment:
                 torch.testing.assert_close(
-                    layer._transposed_nz_weight_buf[:, output_size:],
-                    torch.zeros(64, alignment - output_size, dtype=torch.bfloat16),
+                    layer._gmm_weight[:, output_size:],
+                    torch.zeros(64, alignment - output_size, dtype=dtype),
                 )
-            AscendUnquantizedLinearMethod.restore_weights_for_rl_loading(None, layer)
+            method.restore_weights_for_rl_loading(layer)
             assert layer.weight.is_contiguous()
             torch.testing.assert_close(layer.weight, weight)
             weight = torch.randn_like(weight)
             layer.weight.data.copy_(weight)
-            _pack_transposed_nz_weight(layer)
+            method.process_weights_after_loading(layer)
         assert any(call.args[1] == ACL_FORMAT_FRACTAL_NZ for call in cast.call_args_list) is (nz_mode == 2)
 
 
-@pytest.mark.parametrize("case", ["eligible", "ordinary", "cpu", "fp16", "unsupported"])
-def test_transposed_projection_preparation_eligibility(case):
-    weight = MagicMock(spec=torch.Tensor)
-    weight.data = weight
-    weight.dtype, weight.ndim, weight.shape = torch.bfloat16, 2, (12, 64)
-    weight.device = SimpleNamespace(type="npu")
-    layer = SimpleNamespace(prefix="kimi.b_proj", weight=weight, prefer_transposed_nz=True)
-    if case == "ordinary":
-        layer.prefer_transposed_nz = False
-    elif case == "cpu":
-        weight.device.type = "cpu"
-    elif case == "fp16":
-        weight.dtype = torch.float16
-    with (
-        patch.object(UnquantizedLinearMethod, "process_weights_after_loading"),
-        patch.object(linear, "_should_keep_nd_for_compatibility_weight", return_value=False),
-        patch.object(
-            linear,
-            "get_current_hardware_profile",
-            return_value=SimpleNamespace(supports=lambda _: case != "unsupported"),
-        ),
-        patch.object(linear, "maybe_trans_nz"),
-        patch.object(linear, "_pack_transposed_nz_weight") as pack,
-    ):
-        AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
-    assert pack.called is (case == "eligible")
-
-
-def test_padded_nd_projection_dispatches_to_grouped_matmul():
-    packed = torch.randn(64, 16, dtype=torch.bfloat16)
-    weight = packed.t()[:12]
-    x = SimpleNamespace(device=SimpleNamespace(type="npu"), ndim=2)
-    output = torch.randn(6, 16, dtype=torch.bfloat16)
-    with (
-        patch.object(linear, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda _: True)),
-        patch("torch_npu.npu_grouped_matmul", return_value=[output]) as grouped_matmul,
-    ):
-        actual = unquantized_gemm(x, weight)
-    arguments = grouped_matmul.call_args.kwargs
-    assert arguments["x"] == [x]
-    assert arguments["split_item"] == 0 and arguments["group_type"] == -1
-    torch.testing.assert_close(arguments["weight"][0], packed)
-    torch.testing.assert_close(actual, output[:, :12])
-    assert actual.stride() == (16, 1)
+@pytest.mark.parametrize("case", ["fp32", "3d", "bias"])
+def test_gmm_projection_rejects_unsupported_contract(case):
+    method = AscendUnquantizedGMMLinearMethod()
+    weight = torch.empty(
+        (2, 12, 64) if case == "3d" else (12, 64), dtype=torch.float32 if case == "fp32" else torch.bfloat16
+    )
+    layer = SimpleNamespace(weight=torch.nn.Parameter(weight, requires_grad=False))
+    with patch.object(UnquantizedLinearMethod, "process_weights_after_loading"), pytest.raises(ValueError):
+        if case == "bias":
+            method.apply(layer, torch.ones(2, 64, dtype=torch.bfloat16), bias=torch.ones(12))
+        else:
+            method.process_weights_after_loading(layer)
 
 
 class BaseLinearTest(unittest.TestCase):
