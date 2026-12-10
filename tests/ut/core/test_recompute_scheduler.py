@@ -53,6 +53,43 @@ def test_recompute_scheduler_keeps_local_schedule_for_ascend_spec_padding():
     assert RecomputeScheduler.update_from_output is not Scheduler.update_from_output
 
 
+@pytest.mark.parametrize("receive", ["stateful_tail", "failed", "full_prompt", "local", "prompt_logprobs"])
+def test_remote_prompt_tail_marker_requires_successful_stateful_handoff(receive):
+    with patch.object(Scheduler, "__init__", return_value=None):
+        scheduler = RecomputeScheduler()
+    scheduler.vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
+    )
+    scheduler.cache_config = SimpleNamespace(cache_dtype="mxfp4")
+    scheduler.has_mamba_layers = True
+    request = create_request(request_id=1, do_remote_prefill=receive != "local")
+    req_id = request.request_id
+    request.num_computed_tokens = request.num_prompt_tokens - 1
+    if receive != "local":
+        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        scheduler.finished_recving_kv_req_ids = {req_id}
+        scheduler.failed_recving_kv_req_ids = {req_id} if receive == "failed" else set()
+        if receive == "full_prompt":
+            request.num_computed_tokens += 1
+        if receive == "prompt_logprobs":
+            request.sampling_params.prompt_logprobs = 0
+
+        def complete(received):
+            # Upstream consumes the completion marker and rewinds full-prompt hits.
+            scheduler.finished_recving_kv_req_ids.remove(received.request_id)
+            received.num_computed_tokens = received.num_prompt_tokens - 1
+
+        with patch.object(Scheduler, "_update_waiting_for_remote_kv", side_effect=complete):
+            scheduler._update_waiting_for_remote_kv(request)
+
+    assert scheduler._take_pd_remote_prompt_tails([], {}, {}) is None
+    tokens = {req_id: 4}
+    drafts = {req_id: [-1, -1, -1]}
+    marker = scheduler._take_pd_remote_prompt_tails([request], tokens, drafts)
+    assert marker == ({req_id} if receive == "stateful_tail" else None)
+    assert scheduler._take_pd_remote_prompt_tails([request], tokens, drafts) is None
+
+
 def test_recompute_scheduler_config_picks_sync_and_async_class():
     vllm_config = make_dyntra_test_config()
 
