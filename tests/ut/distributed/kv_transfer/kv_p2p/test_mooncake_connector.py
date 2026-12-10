@@ -1907,7 +1907,7 @@ def wire_transfer_contract(monkeypatch, request):
     monkeypatch.setattr(module, "get_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(module, "get_tp_group", lambda: types.SimpleNamespace(rank_in_group=0, world_size=1))
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(module, "get_decode_context_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(module, "get_dcp_group", lambda: types.SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(module, "get_ascend_config", lambda: types.SimpleNamespace(enable_kv_nz=False))
     # Constructor writes this setting; restore it after the case.
     monkeypatch.setenv("ASCEND_TRANSFER_TIMEOUT", "30")
@@ -3386,12 +3386,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 return_value=types.SimpleNamespace(rank_in_group=0, world_size=1),
             ),
             patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_decode_context_model_parallel_world_size",
-                return_value=1,
-            ),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_decode_context_model_parallel_rank",
-                return_value=0,
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_dcp_group",
+                return_value=types.SimpleNamespace(world_size=1, rank_in_group=0),
             ),
             patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ip", mock_get_ip),
             patch(
@@ -3909,8 +3905,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         for dcp_rank in (0, 1):
             with self.subTest(dcp_rank=dcp_rank):
                 with patch(
-                    "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_decode_context_model_parallel_rank",
-                    return_value=dcp_rank,
+                    "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_dcp_group",
+                    return_value=types.SimpleNamespace(world_size=2, rank_in_group=dcp_rank),
                 ):
                     worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
 

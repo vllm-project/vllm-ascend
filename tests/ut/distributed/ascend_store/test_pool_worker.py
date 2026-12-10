@@ -265,8 +265,9 @@ def make_worker(
     pcp_group = start_patch(test, f"{module}.get_pcp_group")
     pcp_group.return_value.world_size = pcp_size
     pcp_group.return_value.rank_in_group = pcp_rank
-    start_patch(test, f"{module}.get_decode_context_model_parallel_world_size", return_value=dcp_size)
-    start_patch(test, f"{module}.get_decode_context_model_parallel_rank", return_value=dcp_rank)
+    start_patch(
+        test, f"{module}.get_dcp_group", return_value=SimpleNamespace(world_size=dcp_size, rank_in_group=dcp_rank)
+    )
     importlib = start_patch(test, f"{module}.importlib")
     importlib.import_module.return_value = MagicMock()
 
@@ -469,7 +470,7 @@ class TestPCPPoolWorker(unittest.TestCase):
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
         start_patch(self, f"{module}.get_tensor_model_parallel_rank", return_value=0)
         start_patch(self, f"{module}.get_tensor_model_parallel_world_size", return_value=1)
-        start_patch(self, f"{module}.get_decode_context_model_parallel_world_size", return_value=1)
+        start_patch(self, f"{module}.get_dcp_group", return_value=SimpleNamespace(world_size=1, rank_in_group=0))
         pp_group = start_patch(self, f"{module}.get_pp_group").return_value
         pcp_group = start_patch(self, f"{module}.get_pcp_group").return_value
         pcp_group.world_size = 16
@@ -2023,24 +2024,18 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         return config
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_init_basic(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib):
+    def test_init_basic(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_group, mock_importlib):
         mock_tp_rank.return_value = 0
         mock_tp_size.return_value = 1
         pcp_group = MagicMock()
         pcp_group.world_size = 1
         pcp_group.rank_in_group = 0
         mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
+        mock_dcp_group.return_value = SimpleNamespace(world_size=1, rank_in_group=0)
 
         mock_backend = MagicMock()
         mock_importlib.import_module.return_value = mock_backend
@@ -2057,23 +2052,17 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         self.assertEqual(worker.tp_rank, 0)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_init_mla(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib):
+    def test_init_mla(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_group, mock_importlib):
         mock_tp_rank.return_value = 0
         mock_tp_size.return_value = 1
         pcp_group = MagicMock()
         pcp_group.world_size = 1
         mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
+        mock_dcp_group.return_value = SimpleNamespace(world_size=1, rank_in_group=0)
         mock_importlib.import_module.return_value = MagicMock()
 
         config = self._make_vllm_config()
@@ -2085,25 +2074,19 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         self.assertEqual(worker.num_kv_head, 1)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
     def test_init_kv_head_less_than_tp(
-        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
+        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_group, mock_importlib
     ):
         mock_tp_rank.return_value = 2
         mock_tp_size.return_value = 8
         pcp_group = MagicMock()
         pcp_group.world_size = 1
         mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
+        mock_dcp_group.return_value = SimpleNamespace(world_size=1, rank_in_group=0)
         mock_importlib.import_module.return_value = MagicMock()
 
         config = self._make_vllm_config()
@@ -2115,25 +2098,17 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         self.assertEqual(worker.head_or_tp_rank, 1)  # 2 // 2
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_get_kv_events_empty(
-        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
-    ):
+    def test_get_kv_events_empty(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_group, mock_importlib):
         mock_tp_rank.return_value = 0
         mock_tp_size.return_value = 1
         pcp_group = MagicMock()
         pcp_group.world_size = 1
         mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
+        mock_dcp_group.return_value = SimpleNamespace(world_size=1, rank_in_group=0)
         mock_importlib.import_module.return_value = MagicMock()
 
         config = self._make_vllm_config()
@@ -2144,25 +2119,19 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         self.assertEqual(events, [])
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
     def test_get_kv_events_with_send_thread(
-        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
+        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_group, mock_importlib
     ):
         mock_tp_rank.return_value = 0
         mock_tp_size.return_value = 1
         pcp_group = MagicMock()
         pcp_group.world_size = 1
         mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
+        mock_dcp_group.return_value = SimpleNamespace(world_size=1, rank_in_group=0)
         mock_importlib.import_module.return_value = MagicMock()
 
         config = self._make_vllm_config()
@@ -2177,25 +2146,19 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         self.assertEqual(len(events), 1)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
     def test_consumer_partition_config(
-        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
+        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_group, mock_importlib
     ):
         mock_tp_rank.return_value = 0
         mock_tp_size.return_value = 1
         pcp_group = MagicMock()
         pcp_group.world_size = 1
         mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
+        mock_dcp_group.return_value = SimpleNamespace(world_size=1, rank_in_group=0)
         mock_importlib.import_module.return_value = MagicMock()
 
         config = self._make_vllm_config(
@@ -2231,13 +2194,9 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 return_value=1,
             ),
             "pcp_group": patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group"),
-            "dcp_ws": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size",
-                return_value=1,
-            ),
-            "dcp_rank": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank",
-                return_value=0,
+            "dcp_group": patch(
+                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group",
+                return_value=SimpleNamespace(world_size=1, rank_in_group=0),
             ),
             "importlib": patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib"),
         }
@@ -2999,13 +2958,9 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 return_value=2,
             ),
             "pcp_group": patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group"),
-            "dcp_ws": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size",
-                return_value=1,
-            ),
-            "dcp_rank": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank",
-                return_value=0,
+            "dcp_group": patch(
+                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group",
+                return_value=SimpleNamespace(world_size=1, rank_in_group=0),
             ),
             "importlib": patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib"),
         }
@@ -4817,12 +4772,8 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
             ),
             patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group"),
             patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size",
-                return_value=1,
-            ),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank",
-                return_value=0,
+                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_dcp_group",
+                return_value=SimpleNamespace(world_size=1, rank_in_group=0),
             ),
             patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib"),
         ]
@@ -4832,7 +4783,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         pcp_group = MagicMock()
         pcp_group.world_size = 1
         mocks[2].return_value = pcp_group  # get_pcp_group -> pcp_group
-        mocks[5].import_module.return_value = MagicMock()  # importlib.import_module
+        mocks[-1].import_module.return_value = MagicMock()  # importlib.import_module
         return mocks
 
     def _make_worker(
