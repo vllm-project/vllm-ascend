@@ -1,0 +1,4 @@
+pr: 25412
+entries:
+  - category: bugfix
+    text: Mooncake Push sends sharded GLM-5.3-Flash KPool pages to the matching decode ranks when the prefill and decode DCP sizes differ.

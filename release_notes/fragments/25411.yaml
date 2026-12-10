@@ -1,0 +1,4 @@
+pr: 25411
+entries:
+  - category: bugfix
+    text: Mooncake Pull uses the producer and consumer DCP layouts to locate GLM-5.3-Flash KPool pages during KV transfer.

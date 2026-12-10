@@ -514,7 +514,7 @@ def test_sfa_backend_selects_dcp_subclass_and_layout_specific_builder(pcp_size, 
     with (
         patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=config),
         patch("vllm_ascend.attention.sfa_v1.get_ascend_config") as ascend_config,
-        patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp_replicated_indexer", return_value=dcp_enabled),
+        patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp", return_value=dcp_enabled),
     ):
         ascend_config.return_value.sparse_kv_offload_config.enabled = False
         assert AscendSFABackend.get_impl_cls() is (AscendSFADCPImpl if dcp_enabled else AscendSFAImpl)
@@ -1551,6 +1551,7 @@ def test_sfa_dcp_builder_sizes_replicated_view_from_padded_block_table() -> None
     def fake_base_init(self, *args, **kwargs) -> None:
         self.dcp_size = 2
         self.kernel_block_size = 128
+        self.nope = False
 
     kv_cache_spec = SimpleNamespace(block_size=128)
     for pcp_size, expected_num_reqs in ((1, 5), (2, 9)):
@@ -2267,7 +2268,7 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
         patch("vllm_ascend.attention.context_parallel.common_cp.get_tp_group", return_value=tp_group),
         patch("vllm_ascend.attention.context_parallel.common_cp.get_dcp_group", return_value=dcp_group),
         patch("vllm_ascend.attention.context_parallel.sfa_cp.get_pcp_group", return_value=pcp_group),
-        patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp_replicated_indexer", return_value=dcp_size > 1),
+        patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp", return_value=dcp_size > 1),
         patch.object(
             _PCPOProjLinearMethod, "prepare_layer_for_parallel_weight_load", return_value=WeightSwitchLoadState(4, 2)
         ) as prepare,

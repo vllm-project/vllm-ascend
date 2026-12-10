@@ -57,9 +57,10 @@ from vllm_ascend.utils import (
     FP8_METHOD,
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
+    get_mamba_cache_mode,
     bootstrap_custom_op_env,
     check_kv_extra_config,
-    enable_sfa_dcp_replicated_indexer,
+    enable_sfa_dcp,
     is_c8_mxfp_kv_quant,
     is_moe_model,
     model_supports_dcp,
@@ -794,10 +795,9 @@ class NPUPlatform(Platform):
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and vllm_config.kv_transfer_config
         )
         if (
-            vllm_version_is("0.34.0")
-            and not cache_config.enable_prefix_caching
+            not cache_config.enable_prefix_caching
             and using_kv_transfer_with_hybrid
-            and cache_config.mamba_cache_mode == "align"
+            and get_mamba_cache_mode(vllm_config) == "align"
         ):
             if cache_config.mamba_block_size is None or cache_config.mamba_block_size == model_config.max_model_len:
                 cache_config.mamba_block_size = cache_config.block_size
@@ -2015,7 +2015,7 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
     kv_transfer_config = vllm_config.kv_transfer_config
 
     use_dcp = parallel_config.decode_context_parallel_size > 1
-    use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
+    use_sparse = model_uses_sfa_sparse(vllm_config.model_config, include_kpool=True)
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
     interleave_hint = (
@@ -2593,14 +2593,13 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     ):
         return
 
-    sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(vllm_config)
-    if sfa_dcp_replicated_indexer:
+    if enable_sfa_dcp(vllm_config):
         pcp_size = parallel_config.prefill_context_parallel_size
         full_dcp_size = parallel_config.tensor_parallel_size * pcp_size
         supported_dcp_sizes = {pcp_size, full_dcp_size}
         if parallel_config.decode_context_parallel_size not in supported_dcp_sizes:
             raise AssertionError(
-                "DCP for SFA with replicated indexer is only supported when "
+                "DCP for SFA is only supported when "
                 f"dcp_size({parallel_config.decode_context_parallel_size}) "
                 f"is pcp_size({pcp_size}) or tp_size({parallel_config.tensor_parallel_size}) "
                 f"* pcp_size({pcp_size}) ({full_dcp_size})."

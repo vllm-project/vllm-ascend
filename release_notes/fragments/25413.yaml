@@ -1,0 +1,4 @@
+pr: 25413
+entries:
+  - category: bugfix
+    text: GLM-5.3-Flash can reuse recurrent checkpoints from layerwise MemCache with local HBM prefix caching disabled. Sharded and replicated KPool pages now use separate cache namespaces.

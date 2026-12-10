@@ -39,9 +39,11 @@ import inspect
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
-if not vllm_version_is("0.34.0"):
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+else:
     from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
@@ -61,6 +63,30 @@ _EXPECTED_PARAMETERS = (
 )
 
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
+
+
+def _uses_store_align(vllm_config) -> bool:
+    return (
+        not vllm_config.cache_config.enable_prefix_caching
+        and _using_kv_store(vllm_config)
+        and get_mamba_cache_mode(vllm_config) == "align"
+    )
+
+
+if not vllm_version_is("0.34.0"):
+    _original_scheduler_init = Scheduler.__init__
+
+    @functools.wraps(_original_scheduler_init)
+    def _init_with_store_align(self: Scheduler, *args, **kwargs) -> None:
+        _original_scheduler_init(self, *args, **kwargs)
+        # External Store reuse needs checkpoint materialization even when local
+        # HBM APC is disabled. Keep Core's cache and partial-hit policies intact.
+        if self.has_mamba_layers and _uses_store_align(self.vllm_config):
+            self.need_mamba_block_aligned_split = True
+            # Core disables PP microbatch capping for block-aligned prefills.
+            self.pp_microbatch_cap = None
+
+    Scheduler.__init__ = _init_with_store_align
 
 
 @functools.wraps(_original_mamba_block_aligned_split)
@@ -105,6 +131,14 @@ def _mamba_block_aligned_split(
     suppress the backoff too: the coordinator never drops there, so backing
     the split off would only erase cacheable hit length.
     """
+    if not vllm_version_is("0.34.0") and not _uses_store_align(self.vllm_config):
+        return _original_mamba_block_aligned_split(
+            self,
+            request,
+            num_new_tokens,
+            num_new_local_computed_tokens,
+            num_external_computed_tokens,
+        )
     kv_transfer_config = self.vllm_config.kv_transfer_config
     # Extra verifier or asynchronous output rows need an unsplit window.
     # Ordinary prefills must still stop at reusable checkpoints.
@@ -128,13 +162,28 @@ def _mamba_block_aligned_split(
             request.num_tokens - 1,
         ):
             block_size = self.block_size
+            skips_eagle_drop = _skips_eagle_block_drop(kv_transfer_config)
+            use_partial_checkpoint = (
+                skips_eagle_drop
+                and self.mamba_partial_cache_hit
+                and self.cache_config.enable_prefix_caching
+                and request.num_tokens == request.num_prompt_tokens
+            )
             if vllm_version_is("0.34.0"):
                 last_cache_position = request.num_tokens - request.num_tokens % block_size
-                if self.use_eagle and not _skips_eagle_block_drop(kv_transfer_config):
+                if self.use_eagle and not skips_eagle_drop:
                     last_cache_position = max(last_cache_position - block_size, 0)
+                elif use_partial_checkpoint:
+                    last_cache_position = get_mamba_prefill_checkpoint_position(
+                        request.num_prompt_tokens, self.hash_block_size, False, self.num_hash_lookahead_tokens
+                    )
             else:
+                # DCP shards attention pages, but reusable Mamba state can end
+                # inside one. Match the boundary published by MambaManager.
                 last_cache_position = get_reusable_prefix_length(
-                    request.num_tokens, self.num_hash_lookahead_tokens, alignment_tokens=block_size
+                    request.num_tokens,
+                    self.num_hash_lookahead_tokens,
+                    alignment_tokens=self.hash_block_size if use_partial_checkpoint else block_size,
                 )
             scheduled_end = num_computed_tokens + num_new_tokens
             if scheduled_end < last_cache_position:

@@ -496,6 +496,30 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
     )
 
 
+def get_group_physical_specs(group) -> Collection[kvi.KVCacheSpec]:
+    """Global specs, including layers absent from this PP worker."""
+    if not vllm_version_is("0.34.0") and isinstance(group, kvi.KVCacheGroup):
+        return group.distinct_specs
+    layout = group.kv_cache_spec
+    return layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
+
+
+def get_dcp_pool_storage_formats(config: kvi.KVCacheConfig | None) -> tuple[str, ...]:
+    """Storage versions declared by the global cache layout, independent of PP projection."""
+    if config is None:
+        return ()
+    snapshot = getattr(config, "dcp_pool_storage_formats", None)
+    if isinstance(snapshot, tuple):
+        return snapshot
+    formats = {
+        version
+        for group in config.kv_cache_groups
+        for spec in get_group_physical_specs(group)
+        if isinstance(version := getattr(spec, "dcp_pool_storage_format", None), str)
+    }
+    return tuple(sorted(formats))
+
+
 def legacy_group_view(group) -> KVCacheGroupSpec:
     """Keep the native group intact while an Ascend layout planner reads it."""
     if vllm_version_is("0.34.0") or not isinstance(group, kvi.KVCacheGroup):
