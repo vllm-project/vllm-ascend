@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -117,6 +118,44 @@ def test_eager_fallback_cannot_pass_decode_replay_validation(recovery):
     with pytest.raises(RuntimeError, match="did not replay"):
         ns["recover_acl_graphs"](worker, "round")
     assert worker.model_runner.cudagraph_manager.recovery_replayed_graphs is None
+
+
+@pytest.mark.parametrize("has_reset_api", [True, False])
+def test_renew_graph_pool_discards_the_cached_pool(has_reset_api):
+    # Older vLLM (before #67201) has no Platform.reset_global_graph_pool, so the
+    # fallback must drop the class-level cache get_global_graph_pool reads.
+    reset_calls = []
+
+    class FakePlatform:
+        _global_graph_pool: Any = object()
+
+        def get_global_graph_pool(self):
+            cls = type(self)
+            if cls._global_graph_pool is None:
+                cls._global_graph_pool = "new-pool"
+            return cls._global_graph_pool
+
+    class FakePlatformWithReset(FakePlatform):
+        @classmethod
+        def reset_global_graph_pool(cls):
+            reset_calls.append("reset")
+            cls._global_graph_pool = None
+
+    wrapper = NS(graph_pool="old-pool")
+    manager = NS(pool="old-pool")
+    ns = load_definitions(
+        "vllm_ascend/worker/sentinel/graph_recovery.py",
+        ["_discard_cached_graph_pool", "_renew_graph_pool"],
+        current_platform=FakePlatformWithReset() if has_reset_api else FakePlatform(),
+        acl_graph=NS(_acl_graph_wrappers=[wrapper]),
+        BreakableACLGraphWrapper=type("BreakableWrapper", (), {"_all_instances": []}),
+    )
+
+    ns["_renew_graph_pool"](NS(cudagraph_manager=manager))
+
+    assert wrapper.graph_pool == "new-pool"
+    assert manager.pool == "new-pool"
+    assert reset_calls == (["reset"] if has_reset_api else [])
 
 
 @pytest.fixture

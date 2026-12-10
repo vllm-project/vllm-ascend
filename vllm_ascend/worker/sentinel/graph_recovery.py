@@ -98,10 +98,23 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
     )
 
 
+def _discard_cached_graph_pool() -> None:
+    """Make the next get_global_graph_pool() call allocate a fresh pool."""
+    platform_cls = type(current_platform)
+    reset = getattr(platform_cls, "reset_global_graph_pool", None)
+    if reset is not None:
+        reset()
+        return
+    # vLLM versions before #67201 (v0.34.0 and older) have no reset helper.
+    # get_global_graph_pool() caches the handle on the platform class, so
+    # dropping that cache has the same effect.
+    platform_cls._global_graph_pool = None
+
+
 def _renew_graph_pool(runner) -> None:
     """Replace the retired graph pool for every owner without moving model or KV storage."""
     # The old pool handle is retired at use_count == 0 and cannot be reused.
-    current_platform.reset_global_graph_pool()
+    _discard_cached_graph_pool()
     pool = current_platform.get_global_graph_pool()
     for wrapper in list(acl_graph._acl_graph_wrappers):
         wrapper.graph_pool = pool
