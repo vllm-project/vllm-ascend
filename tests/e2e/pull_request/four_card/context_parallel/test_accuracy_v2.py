@@ -213,7 +213,7 @@ class DCPQReplicationWorker:
         implementations = {}
         for layer in config.compilation_config.static_forward_context.values():
             impl = getattr(layer, "impl", None)
-            if hasattr(impl, "dcp_q_replicate_enabled"):
+            if impl is not None and hasattr(impl, "dcp_q_replicate_enabled"):
                 implementations[id(impl)] = impl
         assert len(implementations) == config.model_config.hf_text_config.num_hidden_layers
         assert all(impl.dcp_q_replicate_enabled is enabled for impl in implementations.values())
