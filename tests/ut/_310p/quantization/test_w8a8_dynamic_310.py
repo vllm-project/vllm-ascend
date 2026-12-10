@@ -104,10 +104,13 @@ class TestAscendW8A8DynamicLinearMethod310(TestBase):
         bias = torch.randn(256, dtype=torch.float32)
         mock_quant_batch_matmul.return_value = dequantized
 
-        output = self.method.apply(layer, x, bias=bias, tp_rank=0)
+        for token_shape in ((32,), (32, 1), (4, 8)):
+            with self.subTest(token_shape=token_shape):
+                output = self.method.apply(layer, x.reshape(*token_shape, 128), bias=bias, tp_rank=0)
+                expected = (dequantized + bias.to(x.dtype)).reshape(*token_shape, 256)
+                torch.testing.assert_close(output, expected)
 
-        mock_npu_dynamic_quantize.assert_called_with(x.contiguous())
-        mock_quant_batch_matmul.assert_called_once()
+        torch.testing.assert_close(mock_npu_dynamic_quantize.call_args.args[0], x)
         (args, kwargs) = mock_quant_batch_matmul.call_args
 
         self.assertTrue(torch.equal(args[0], expect_x_output))
@@ -118,8 +121,6 @@ class TestAscendW8A8DynamicLinearMethod310(TestBase):
         self.assertIsNone(kwargs.get("bias"))
         self.assertFalse(kwargs["transpose_x2"])
         self.assertEqual(kwargs["output_dtype"], x.dtype)
-
-        torch.testing.assert_close(output, dequantized + bias.to(x.dtype))
 
     @patch("vllm_ascend._310p.quantization.methods.w8a8_dynamic.maybe_trans_zn", side_effect=lambda x: x.T)
     def test_process_weights_after_loading_uses_zn_kn_layout_310p(self, mock_trans_zn):

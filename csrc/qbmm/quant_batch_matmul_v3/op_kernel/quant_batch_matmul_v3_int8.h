@@ -20,11 +20,13 @@
  *   Kq = K / Q; collapses to the line above when Q = 1):
  *
  *     Y[b, m, n] = pt[b*M + m] *
- *                  \sum_{q=0..Q-1} fp16(
+ *                  \sum_{q=0..Q-1} (
  *                    scale[q, n] *
  *                    \sum_{k = q*Kq .. (q+1)*Kq - 1} X1[b, m, k] * X2[b, k, n]
  *                  )
  *
+ *   With pt, all scales and group sums are FP32 until the final FP16 cast.
+ *   Without pt, the static path uses VDEQ16 and FP16 group sums.
  *   pt is omitted when perTokenScale is absent. scale is [Q, N]
  *   grouped or [1] per-tensor (broadcast).
  *
@@ -61,10 +63,10 @@
  *               L0A <- xL1 slice                    // ZZ -> L0A
  *               L0B <- wL1 slice                    // ZN -> L0B
  *               L0C += L0A @ L0B                    // Mmad int32 acc
- *             UB[m, n] <- fp16(L0C * scale[q, n])   // VDEQ16
+ *             UB[m, n] <- L0C * scale[q, n]         // FP32 with pt, VDEQ16 otherwise
  *             foOut    += UB                        // channel acc (NZ)
+ *           if pt: cast the FP32 group sum * pt[m] to FP16
  *           NZ->ND scatter (V Muls) -> copyOutBuf
- *           if pt: copyOutBuf[m, n] *= pertokenLT[m]
  *           Y[b, mStart..mEnd, cb*baseN..] <- copyOutBuf  // MTE3
  *
  * Per-pipe:
@@ -136,6 +138,10 @@ private:
                                                uint64_t x2BatchOff,
                                                uint32_t nSize,
                                                bool usePing);
+
+    __aicore__ inline void DequantizePerTokenGroup(
+        LocalTensor<int32_t> l0c, LocalTensor<float> channelScale,
+        uint32_t mAligned, uint32_t ngCount, uint32_t group);
 
     // ============================================================
     // Member var declarations.
@@ -223,9 +229,12 @@ private:
     LocalTensor<int8_t> xPongLT_;         // X1 pong [M_a * kHalf] int8
 
     // UB -- Phase D workspace (aliased with Phase X at offWs)
-    LocalTensor<half> dequantScratchLT_;  // VDEQ16 scratch + pertoken broadcast [M_a * Nb] fp16
+    LocalTensor<half> dequantScratchLT_;  // static VDEQ16 scratch [M_a * Nb] fp16
     LocalTensor<float> scaleFp32StagingLT_; // float32 scale staging [Nb] float
-    LocalTensor<half> ptBroadcastLT_;     // Q>1 pertoken pre-broadcast [M_a * Nb] fp16 (allocated only when Q>1 + hasPertoken)
+    LocalTensor<int32_t> rawAccumulator_;   // one [M_a, N0] L0C stripe
+    LocalTensor<float> fp32Stripe_;
+    LocalTensor<float> tokenScaleStripe_;  // [M_a, N0] broadcast
+    LocalTensor<float> groupSum_;          // [Nb / N0, M_a, N0], only for grouped dynamic quantization
 };
 
 }  // namespace QBM

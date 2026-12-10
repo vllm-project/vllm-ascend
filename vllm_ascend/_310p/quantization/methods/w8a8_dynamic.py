@@ -192,9 +192,8 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
 
     Notes:
       - This scheme is discovered via 310P local registry.
-      - Uses true per-token dynamic act quant (``npu_dynamic_quant``) +
-        ``npu_quant_matmul``. Known accuracy issues on some shapes/Graph paths
-        are deferred; do not fall back to load-time fp16 dequant / ``F.linear``.
+      - Quantizes each token with ``npu_dynamic_quant`` and applies its scale
+        in the custom 310P quantized matmul.
     """
 
     def get_perchannel_param(
@@ -215,14 +214,9 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
         del tp_rank
-        # NOTE(310P):
-        # - There is an accuracy issue currently, which is expected to be fixed in the next version.
-        quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
-        need_unsqz = False
-        if pertoken_scale.dim() == 2:
-            need_unsqz = True
-            quantized_x = quantized_x.squeeze(dim=1)
-            pertoken_scale = pertoken_scale.squeeze(dim=1)
+        # QBM consumes one scale per row. Fold all leading token dimensions
+        # together so batched prefill and decode use the same weight matrix.
+        quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x.reshape(-1, x.shape[-1]))
 
         # NOTE(310P):
         # - Currently, W8A8 dynamic quantization supports only symmetric quantization.
@@ -239,9 +233,7 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
             # (pre-dequant); vLLM's linear bias is a floating-point addend,
             # so apply it on the dequantized output instead.
             output = output + bias.to(output.dtype)
-        if need_unsqz:
-            output = output.unsqueeze(dim=1)
-        return output
+        return output.reshape(*x.shape[:-1], output.shape[-1])
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # cast quantized weight tensors into the ZN layout for higher inference speed

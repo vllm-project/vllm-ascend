@@ -209,6 +209,52 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::PrefetchWeightToL1(uint32_t c
         }
     }
 
+// Drain one N0 stripe at a time. L0C and the FP16 result use the same
+// NZ order [N1, M_aligned, N0]. Only the final cast narrows the result.
+template <int SCALE_TYPE>
+__aicore__ inline void QBMInt8Compute<SCALE_TYPE>::DequantizePerTokenGroup(
+    LocalTensor<int32_t> l0c, LocalTensor<float> channelScale,
+    uint32_t mAligned, uint32_t ngCount, uint32_t group)
+{
+    DataCopyEnhancedParams rawCopy;
+    rawCopy.blockMode = BlockMode::BLOCK_MODE_MATRIX;
+    rawCopy.deqScale = DeqScale::DEQ_NONE;
+    const uint32_t stripeElems = mAligned * CUBE_N0;
+    auto weighted = rawAccumulator_.ReinterpretCast<float>();
+    for (uint32_t ng = 0; ng < ngCount; ++ng) {
+        const uint32_t offset = ng * stripeElems;
+        DataCopy(rawAccumulator_, l0c[offset], {1, static_cast<uint16_t>(mAligned / CUBE_M0), 0, 0}, rawCopy);
+        PipeBarrier<PIPE_V>();
+        Cast(fp32Stripe_, rawAccumulator_, RoundMode::CAST_NONE, stripeElems);
+        PipeBarrier<PIPE_V>();
+
+        // One FP32 repeat reads the same 16 channel scales for each row.
+        // Each row occupies two 32-byte blocks.
+        for (uint32_t row = 0; row < mAligned; ) {
+            const uint8_t rows = static_cast<uint8_t>(Min(mAligned - row, 255U));
+            Mul(weighted[row * CUBE_N0], fp32Stripe_[row * CUBE_N0], channelScale[ng * CUBE_N0],
+                CUBE_N0, rows, {1, 1, 1, 2, 2, 0});
+            row += rows;
+        }
+        PipeBarrier<PIPE_V>();
+        auto sum = weighted;
+        if (group > 0) {
+            Add(fp32Stripe_, groupSum_[offset], weighted, stripeElems);
+            PipeBarrier<PIPE_V>();
+            sum = fp32Stripe_;
+        }
+        if (group + 1 < Q_) {
+            Adds(groupSum_[offset], sum, 0.0f, stripeElems);
+        } else {
+            auto scaled = group > 0 ? weighted : fp32Stripe_;
+            Mul(scaled, sum, tokenScaleStripe_, stripeElems);
+            PipeBarrier<PIPE_V>();
+            Cast(finalOutputLT_[offset], scaled, RoundMode::CAST_NONE, stripeElems);
+        }
+        PipeBarrier<PIPE_V>();
+    }
+}
+
 }  // namespace QBM
 
 #endif  // QUANT_BATCH_MATMUL_V3_INT8_HELPERS_H

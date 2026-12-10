@@ -277,30 +277,19 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Init(
         uint64_t phaseXSize = pingPong_
             ? (static_cast<uint64_t>(chunkBufSize) * 2 + UB_BANK_PAD)
             : static_cast<uint64_t>(chunkBufSize);
-        // Phase D: dequantScratch [singleFo] + scaleFp32Staging [singleFo
-        // upper bound] + ptBroadcast [singleFo] when Q>1 + hasPertoken.
-        // ptBroadcast holds pre-broadcast pertoken values for the whole
-        // mTile so the cb loop can issue ONE Mul instead of mSize Muls +
-        // mSize GetValue scalar reads per cb.
-        const bool needPtBroadcast = hasPertoken_ && Q_ > 1;
-        // Slot 1 (scaleFp32StagingLT_) is baseN*4 or N*4 bytes, not
-        // singleFo. The tight phaseDSize formula here must match the
-        // ptBroadcast offset computed below.
+        // A dynamic stripe covers all aligned rows and one 16-column cube
+        // fragment. Raw int32, converted FP32 and per-token factors stay
+        // disjoint. Only grouped quantization needs a full FP32 sum tile.
+        const uint32_t stripeElems = mAligned * CUBE_N0;
+        const uint64_t stripeBytes = static_cast<uint64_t>(stripeElems) * sizeof(float);
+        const uint64_t scratchBytes = hasPertoken_ ? 3 * stripeBytes : singleFoSize;
         const uint32_t fp32StagingElems =
             (scaleCoalesce_ && scaleType_ != SCALE_UINT64) ? N_ : baseN_;
-        const uint64_t fp32StagingBytes =
-            static_cast<uint64_t>(fp32StagingElems) * sizeof(float);
-        const uint64_t fp32StagingAligned =
-            (fp32StagingBytes + 31) & ~31ULL;
-        uint64_t phaseDSize;
-        if (needPtBroadcast) {
-            phaseDSize = singleFoSize + UB_BANK_PAD +
-                         fp32StagingAligned + UB_BANK_PAD +
-                         singleFoSize + UB_BANK_PAD;
-        } else {
-            phaseDSize = singleFoSize + UB_BANK_PAD +
-                         fp32StagingAligned + UB_BANK_PAD;
-        }
+        const uint64_t stagingBytes = static_cast<uint64_t>(fp32StagingElems) * sizeof(float);
+        const uint64_t stagingOffset = scratchBytes + UB_BANK_PAD;
+        const uint64_t groupSumOffset = stagingOffset + stagingBytes + UB_BANK_PAD;
+        const uint64_t phaseDSize = groupSumOffset +
+            (hasPertoken_ && Q_ > 1 ? 2 * singleFoSize : 0);
         uint64_t wsSize = (phaseXSize > phaseDSize) ? phaseXSize : phaseDSize;
 
         pipe_->InitBuffer(ubBuf_, static_cast<uint32_t>(offWs + wsSize));
@@ -345,35 +334,17 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Init(
                 chunkBufSize, static_cast<int64_t>(offWs + chunkBufSize + UB_BANK_PAD));
         }
 
-        // Phase D workspace tensors (aliased with Phase X workspace)
-        // dequantScratchLT_: VDEQ16 ch>0 accumulate + pertoken pre-broadcast (dual use, no conflict)
-        dequantScratchLT_ = ubBuf_.GetWithOffset<half>(
-            mAligned * baseN_, static_cast<int64_t>(offWs));
-        // scaleFp32StagingLT_: float32 scale staging (separate from
-        // dequantScratchLT_). When the fp32 coalesce path is active the
-        // buffer must hold the full N floats so a single MTE2 covers the
-        // whole row of the scale; otherwise it just holds one cb (baseN).
-        uint64_t offScaleStaging = offWs + singleFoSize + UB_BANK_PAD;
-        // fp32StagingElems was declared at the top of InitBuffer for
-        // the tight Phase D budget; the staging buffer lives here.
-        scaleFp32StagingLT_ = ubBuf_.GetWithOffset<float>(
-            fp32StagingElems, static_cast<int64_t>(offScaleStaging));
-        // ptBroadcastLT_: Q>1 + hasPertoken pre-broadcast destination,
-        // sized like dequantScratchLT_ so the cb pertoken Mul can take
-        // it as the RHS of a single element-wise Mul over
-        // (mAligned * baseN) elements. Placed tightly after the actual
-        // scaleFp32StagingLT_ extent so high-baseM cells fit UB. The
-        // host's Phase D budget must mirror this offset.
-        if (needPtBroadcast) {
-            const uint64_t fp32StagingBytes =
-                static_cast<uint64_t>(fp32StagingElems) * sizeof(float);
-            const uint64_t fp32StagingAligned =
-                (fp32StagingBytes + 31) & ~31ULL;  // 32-byte align
-            uint64_t offPtBroadcast =
-                offWs + singleFoSize + UB_BANK_PAD +
-                fp32StagingAligned + UB_BANK_PAD;
-            ptBroadcastLT_ = ubBuf_.GetWithOffset<half>(
-                mAligned * baseN_, static_cast<int64_t>(offPtBroadcast));
+        // Phase X has finished using these bytes before Phase D begins.
+        scaleFp32StagingLT_ = ubBuf_.GetWithOffset<float>(fp32StagingElems, offWs + stagingOffset);
+        if (hasPertoken_) {
+            rawAccumulator_ = ubBuf_.GetWithOffset<int32_t>(stripeElems, offWs);
+            fp32Stripe_ = ubBuf_.GetWithOffset<float>(stripeElems, offWs + stripeBytes);
+            tokenScaleStripe_ = ubBuf_.GetWithOffset<float>(stripeElems, offWs + 2 * stripeBytes);
+            if (Q_ > 1) {
+                groupSum_ = ubBuf_.GetWithOffset<float>(mAligned * baseN_, offWs + groupSumOffset);
+            }
+        } else {
+            dequantScratchLT_ = ubBuf_.GetWithOffset<half>(mAligned * baseN_, offWs);
         }
     }
 

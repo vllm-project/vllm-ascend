@@ -276,38 +276,14 @@ static Int8TilingResult ComputeInt8Tiling(
             uint64_t phaseX = pxPingPong
                 ? (2ULL * AlignUpU(tryM * chunk, 32U) + UB_BANK_PAD)
                 : AlignUpU(static_cast<uint32_t>(tryM) * K, 32U);
-            // Phase D layout (must match init.h offset arithmetic):
-            //   slot 0 @ offWs                : dequantScratchLT [singleFo]
-            //   slot 1 @ offWs + singleFo+PAD : scaleFp32StagingLT
-            //                                   [N*4 if fp32+coalesce, else baseN*4]
-            //   slot 2 @ offWs + (slot 0 + slot 1 sizes + PADs) :
-            //                                   ptBroadcastLT [singleFo]
-            //                                   (only when Q>1 + hasPertoken)
-            //
-            // For non-pt path, the kernel uses ONLY slot 0 + slot 1,
-            // packed tightly so high-tryM cells fit UB. The cost-gated
-            // tail-aware override below stops the picker from preferring
-            // a large-baseN cell (e.g. baseN=320) when the L2-hit
-            // predictor flags it as bad.
-            const bool needPtBroadcastLocal = (hasPertoken != 0) && (Q > 1);
-            const uint64_t scaleStagingBytes =
-                (coalesceLocal != 0 && scaleType != 2)
-                    ? (static_cast<uint64_t>(N) * 4)
-                    : (static_cast<uint64_t>(baseN) * 4);
-            const uint64_t scaleStagingAligned =
-                AlignUpU(static_cast<uint32_t>(scaleStagingBytes), 32U);
-            uint64_t phaseD;
-            if (needPtBroadcastLocal) {
-                // Tight ptBroadcast layout: slot 2 sits at
-                //   offWs + singleFo + PAD + scaleStagingAligned + PAD,
-                // then ptBroadcast (singleFo) + PAD.
-                phaseD = singleFo + UB_BANK_PAD +
-                         scaleStagingAligned + UB_BANK_PAD +
-                         singleFo + UB_BANK_PAD;
-            } else {
-                phaseD = singleFo + UB_BANK_PAD +
-                         scaleStagingAligned + UB_BANK_PAD;
-            }
+            // Match Init's phase-D layout. Dynamic quantization processes
+            // one 16-column stripe in FP32, retaining a full sum only for Q>1.
+            const uint64_t stripeBytes = static_cast<uint64_t>(tryM) * COL_ALIGN * sizeof(float);
+            const uint64_t scratchBytes = hasPertoken ? 3 * stripeBytes : singleFo;
+            const uint64_t stagingBytes =
+                static_cast<uint64_t>((coalesceLocal && scaleType != 2) ? N : baseN) * sizeof(float);
+            const uint64_t phaseD = scratchBytes + UB_BANK_PAD + stagingBytes + UB_BANK_PAD +
+                                    (hasPertoken && Q > 1 ? 2 * singleFo : 0);
             uint64_t workspace = std::max(phaseX, phaseD);
 
             if (persistent + workspace > ubSize) continue;

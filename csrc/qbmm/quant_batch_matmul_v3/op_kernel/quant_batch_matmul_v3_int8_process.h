@@ -87,7 +87,7 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
 
         // Per-channel fp32 scale: build idx[i] = 8*i so Scatter places each
         // fp32 word in the even int32 slot of a u64 (odd slot = VDEQ16 marker).
-        if (scaleType_ != SCALE_UINT64 && !isPerTensor_) {
+        if (!hasPertoken_ && scaleType_ != SCALE_UINT64 && !isPerTensor_) {
             LocalTensor<int32_t> idxI32 = scatterIdxLT_.ReinterpretCast<int32_t>();
             // idxI32[i] = i  (linear ramp, Muls below scales by 8)
             CreateVecIndex<int32_t>(idxI32, static_cast<int32_t>(0), baseN_);
@@ -104,8 +104,8 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
             // pertokenLT[0..B*M-1] <- pt[0..B*M-1]  (one MTE2, full pertoken vector)
             DataCopy<float>(pertokenLT_, pertokenGm_,
                             AlignUp(batch_ * M_, 8U));
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID3);
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID3);
         }
 
         // Bias coalesce: single MTE2 covers all N int32 bias values.
@@ -202,7 +202,7 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
                 DataCopy<float>(pertokenLT_, pertokenGm_[ptOff],
                                 AlignUp(mSize, 8U));
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
+                SetFlag<HardEvent::MTE2_S>(EVENT_ID3);
             }
 
             // Phase X: xL1 <- X1[b, mStart..+mSize, 0..K] in ZZ fractal.
@@ -389,26 +389,15 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                 WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
 
-            // Pertoken pre-broadcast lets the cb loop run a single
-            // element-wise Mul against the [mAligned, baseN] scratch
-            // instead of mSize per-row Muls + mSize S-pipe GetValues
-            // per cb. Q==1 broadcasts into dequantScratchLT_ (free for
-            // Q==1 because VDEQ16 writes finalOutputLT_ directly when
-            // ch==0). Q>1 broadcasts into a dedicated ptBroadcastLT_
-            // slot -- dequantScratchLT_ is needed across every ch>0
-            // for the VDEQ16 accumulate.
+            // Every N0 stripe reuses these FP32 row factors.
             if (hasPertoken_) {
                 if (!pertokenCoalesce_) {
-                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+                    WaitFlag<HardEvent::MTE2_S>(EVENT_ID3);
                 }
-                // Coalesce mode: index globally; per-mTile mode: index local.
-                uint32_t ptBase = pertokenCoalesce_ ? ptOff : 0u;
-                LocalTensor<half> ptDst =
-                    (Q_ == 1) ? dequantScratchLT_ : ptBroadcastLT_;
-                for (uint32_t m = 0; m < mSize; m++) {
-                    half pts = static_cast<half>(pertokenLT_.GetValue(ptBase + m));
-                    // ptDst[m, 0..baseN-1] <- pt[ptBase+m]  (broadcast scalar across baseN cols)
-                    Duplicate<half>(ptDst[m * baseN_], pts, baseN_);
+                const uint32_t ptBase = pertokenCoalesce_ ? ptOff : 0;
+                for (uint32_t row = 0; row < mAligned; ++row) {
+                    const float factor = row < mSize ? pertokenLT_.GetValue(ptBase + row) : 0.0f;
+                    Duplicate(tokenScaleStripe_[row * CUBE_N0], factor, CUBE_N0);
                 }
                 PipeBarrier<PIPE_V>();
             }
@@ -417,10 +406,6 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
             uint32_t mTurns = mAligned / CUBE_M0;
             uint32_t scatterMRows = mSize;
             uint32_t srcNZStride = mAligned * CUBE_N0;
-            // Mul covers full ND row stride (baseN_); junk past nSize is harmless
-            // because CopyOut uses ngCount/srcStride to skip it.
-            uint32_t pertokenMulCount = mSize * baseN_;
-
             // Inner-tile Phase D (full-buffer case): when ubCalcM_ > 0
             // and Q_ == 1 and mAligned > ubCalcM_, wrap the cb-loop
             // tail (VDEQ16 + scatter + pertoken Mul + CopyOut) in an
@@ -428,7 +413,7 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
             // supported (cross-ch accumulator carry needs full
             // finalOutputLT_).
             const bool useInnerTilePhaseD =
-                (Q_ == 1) && (ubCalcM_ > 0) && (ubCalcM_ < mAligned);
+                !hasPertoken_ && (Q_ == 1) && (ubCalcM_ > 0) && (ubCalcM_ < mAligned);
             const uint32_t mUbLoops = useInnerTilePhaseD
                 ? ((mAligned + ubCalcM_ - 1) / ubCalcM_)
                 : 1u;
@@ -781,22 +766,24 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                             // not the later VDEQ. Consume once per mTile load.
                             WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
                         }
-                        // When fp32 coalesce fires (Q==1 only), the
-                        // staging buffer holds [N] fp32s; this cb's slice
-                        // starts at offset nStart.
-                        const uint32_t fp32SrcOff =
-                            (scaleCoalesce_) ? nStart : 0u;
-                        LocalTensor<int32_t> scaleI32 = curScaleLT.ReinterpretCast<int32_t>();
-                        LocalTensor<uint32_t> srcU32 = scaleFp32StagingLT_[fp32SrcOff].ReinterpretCast<uint32_t>();
-                        // scaleI32[0..2*nSize-1] <- VDEQ16_MARKER  (Scatter below overwrites even slots with fp32 bits)
-                        Duplicate<int32_t>(scaleI32, static_cast<int32_t>(qbmv3::VDEQ16_MARKER), nSize * 2);
-                        LocalTensor<uint32_t> scaleU32 = curScaleLT.ReinterpretCast<uint32_t>();
-                        // scaleU32[idx[i]/4] <- srcU32[i]  for i in [0, nSize)
-                        //   idx = even-int32-slot byte offsets (i*8 from CreateVecIndex+Muls);
-                        //   packs each fp32 word into the lo32 of u64 slot i.
-                        PipeBarrier<PIPE_V>();
-                        Scatter<uint32_t>(scaleU32, srcU32, scatterIdxLT_, 0, nSize);
-                        PipeBarrier<PIPE_V>();
+                        if (!hasPertoken_) {
+                            // When fp32 coalesce fires (Q==1 only), the
+                            // staging buffer holds [N] fp32s; this cb's slice
+                            // starts at offset nStart.
+                            const uint32_t fp32SrcOff =
+                                (scaleCoalesce_) ? nStart : 0u;
+                            LocalTensor<int32_t> scaleI32 = curScaleLT.ReinterpretCast<int32_t>();
+                            LocalTensor<uint32_t> srcU32 = scaleFp32StagingLT_[fp32SrcOff].ReinterpretCast<uint32_t>();
+                            // scaleI32[0..2*nSize-1] <- VDEQ16_MARKER  (Scatter below overwrites even slots with fp32 bits)
+                            Duplicate<int32_t>(scaleI32, static_cast<int32_t>(qbmv3::VDEQ16_MARKER), nSize * 2);
+                            LocalTensor<uint32_t> scaleU32 = curScaleLT.ReinterpretCast<uint32_t>();
+                            // scaleU32[idx[i]/4] <- srcU32[i]  for i in [0, nSize)
+                            //   idx = even-int32-slot byte offsets (i*8 from CreateVecIndex+Muls);
+                            //   packs each fp32 word into the lo32 of u64 slot i.
+                            PipeBarrier<PIPE_V>();
+                            Scatter<uint32_t>(scaleU32, srcU32, scatterIdxLT_, 0, nSize);
+                            PipeBarrier<PIPE_V>();
+                        }
                     }
 
                     // Scale is ready -- signal V before VDEQ16. Skipped for
@@ -824,7 +811,25 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                     // partial drains after the ch loop. Q == 1 means a
                     // single ch=0 iteration so the deferred VDEQ16
                     // reads a fully populated L0C.
-                    if (!useInnerTilePhaseD) {
+                    if (hasPertoken_) {
+                        auto channelScale = scaleFp32StagingLT_;
+                        if (isPerTensor_ || scaleType_ == SCALE_UINT64) {
+                            // Encoded scales store the FP32 multiplier in the low word
+                            // of each 64-bit entry. Synchronize scalar reads/writes
+                            // with the V pipe before reusing the staging buffer.
+                            SetFlag<HardEvent::V_S>(EVENT_ID0);
+                            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+                            auto scaleWords = curScaleLT.ReinterpretCast<float>();
+                            for (uint32_t n = 0; n < nSize; ++n) {
+                                channelScale.SetValue(n, scaleWords.GetValue(2 * n));
+                            }
+                            SetFlag<HardEvent::S_V>(EVENT_ID0);
+                            WaitFlag<HardEvent::S_V>(EVENT_ID0);
+                        } else if (scaleCoalesce_) {
+                            channelScale = scaleFp32StagingLT_[nStart];
+                        }
+                        DequantizePerTokenGroup(l0c[l0cOff], channelScale, mAligned, ngCount, ch);
+                    } else if (!useInnerTilePhaseD) {
                         LocalTensor<half> vdeqDst = (ch == 0) ? finalOutputLT_ : dequantScratchLT_;
                         DataCopy(vdeqDst, l0c[l0cOff],
                                  {static_cast<uint16_t>(ngCount), static_cast<uint16_t>(mTurns), 0, 0},
@@ -846,7 +851,7 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                     //   accumDst[m, n] = finalOutput[m, n] + dequantScratch[m, n]
                     // Non-inplace: accumDst != finalOutput by (cb+ch) parity
                     // because V-pipe Add is undefined when src and dst alias.
-                    if (ch > 0) {
+                    if (!hasPertoken_ && ch > 0) {
                         LocalTensor<half> accumDst = ((cb + ch) & 1)
                             ? outPong_ : outPing_;
                         Add(accumDst, finalOutputLT_, dequantScratchLT_,
@@ -919,29 +924,9 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                             mOff += chunk;
                         }
 
-                        // Partial pertoken Mul (Q==1 path uses
-                        // dequantScratchLT_ which holds the pre-broadcast
-                        // pertoken[m] tiled across baseN columns).  Writes
-                        // IN-PLACE to copyOutBuf so the next mu's partial
-                        // VDEQ16 -- which writes finalOutputLT_ in NZ
-                        // stride overlapping this mu's ND-slice region -- does not
-                        // race with this mu's still-in-flight MTE3 CopyOut.
-                        if (hasPertoken_) {
-                            PipeBarrier<PIPE_V>();
-                            // copyOutBuf[m, n] *= ptBroadcast[m, n]
-                            //   for m in [mStart_u, mStart_u+scatterRows_u), n in [0, baseN)
-                            Mul(copyOutBuf[mStart_u * baseN_],
-                                copyOutBuf[mStart_u * baseN_],
-                                dequantScratchLT_[mStart_u * baseN_],
-                                scatterRows_u * baseN_);
-                        }
                         PipeBarrier<PIPE_V>();
 
-                        // Partial CopyOut.  Always reads copyOutBuf (the
-                        // pertoken Mul above wrote in-place into it).  The
-                        // cb-level MTE3_V back-edge (below the if/else
-                        // block) fires once after the LAST mu MTE3 op
-                        // since MTE3 is in-order.
+                        // Copy the completed ND slice before releasing the output buffer.
                         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                         DataCopyParams outP_mu = {
@@ -969,7 +954,7 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                 //   copyOutBuf[m, n] = finalOutput[ng = n/N0, m, n%N0]
                 // copyOutBuf picked from the opposite ping/pong slot via
                 // (cb+Q)&1 to ensure no alias with finalOutput.
-                LocalTensor<half> copyOutBuf = ((cb + Q_) & 1)
+                LocalTensor<half> copyOutBuf = ((cb + (hasPertoken_ ? 1 : Q_)) & 1)
                     ? outPong_ : outPing_;
                 // Chunk in 255-row blocks -- Muls repeatTimes is uint8_t and
                 // wraps to 0 at mSize=256.
@@ -987,16 +972,6 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                     mOff += chunk;
                 }
 
-                // Pertoken: finalOutput[m, n] = copyOutBuf[m, n] * pt[m].
-                // Both Q==1 and Q>1 use a single element-wise Mul
-                // against the pre-broadcast scratch (mTile-local, reused
-                // across every cb in the mTile).
-                if (hasPertoken_) {
-                    PipeBarrier<PIPE_V>();
-                    LocalTensor<half> ptSrc =
-                        (Q_ == 1) ? dequantScratchLT_ : ptBroadcastLT_;
-                    Mul(finalOutputLT_, copyOutBuf, ptSrc, pertokenMulCount);
-                }
                 PipeBarrier<PIPE_V>();
 
                 // CopyOut: Y[b, mStart..mEnd, nStart..+nSize] <- UB(ND).
@@ -1009,11 +984,7 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
                     static_cast<uint16_t>(ngCount),
                     static_cast<uint16_t>(baseNG_ - ngCount),
                     static_cast<uint16_t>(N1_ - ngCount)};
-                // Pertoken path writes to finalOutputLT_; no-pertoken path
-                // leaves scatter result in copyOutBuf. The (cb+Q) parity above
-                // guarantees finalOutputLT_ and copyOutBuf are always distinct.
-                LocalTensor<half> coSrc = hasPertoken_ ? finalOutputLT_ : copyOutBuf;
-                DataCopy(yGm_[gmOff], coSrc, outP);
+                DataCopy(yGm_[gmOff], copyOutBuf, outP);
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID6);
                 }  // close else (single-shot Phase D)
 
