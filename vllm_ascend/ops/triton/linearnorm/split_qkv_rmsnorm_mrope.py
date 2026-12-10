@@ -140,9 +140,10 @@ def split_qkv_rmsnorm_mrope_kernel(
         k_bias = tl.load(k_bias_ptr + tl.arange(0, HEAD_SIZE))
 
     for index in range(loop_num):
+        # Widen the token index before multiplying by any row stride.
+        token_id = (block_offset + index).to(tl.int64)
         ## load ##
         # q
-        token_id = block_offset + index
         in_q_offset = in_qkv_ptr + token_id * INPUT_ROW_SIZE
         if GATE_SIZE > 0:
             in_q_gate_tensor = (
@@ -207,7 +208,7 @@ def split_qkv_rmsnorm_mrope_kernel(
             h_cos_offset = cos_sin_ptr + h_pos.to(tl.int64) * cache_stride
             w_cos_offset = cos_sin_ptr + w_pos.to(tl.int64) * cache_stride
         else:
-            t_cos_offset = cos_sin_ptr + (block_offset + index) * ROPE_DIM
+            t_cos_offset = cos_sin_ptr + token_id * ROPE_DIM
             h_cos_offset = t_cos_offset + num_tokens * ROPE_DIM
             w_cos_offset = h_cos_offset + num_tokens * ROPE_DIM
         t_sin_offset = t_cos_offset + HALF_ROPE_DIM

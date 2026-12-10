@@ -127,6 +127,51 @@ def test_npu_worker_supports_shared_region_view_apis(
     worker.shutdown()
 
 
+@pytest.mark.parametrize("pin_available,expected", [(True, [True]), (False, [])])
+def test_npu_worker_marks_pinned_allocator_for_migration_skip(
+    monkeypatch: pytest.MonkeyPatch,
+    pin_available: bool,
+    expected: list[bool],
+) -> None:
+    marked = []
+
+    class FakeHandler:
+        def __init__(self, **kwargs):
+            pass
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: pin_available)
+    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    monkeypatch.setattr(cpu_npu_mod, "SingleDirectionNPUOffloadingHandler", FakeHandler)
+    real_zeros = torch.zeros
+
+    def cpu_zeros(shape, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_zeros(shape, **kwargs)
+
+    monkeypatch.setattr(cpu_npu_mod.torch, "zeros", cpu_zeros)
+    kv_caches = SimpleNamespace(
+        tensors=[
+            SimpleNamespace(
+                page_size_bytes=4,
+                tensor=torch.empty((6, 4), dtype=torch.int8),
+            )
+        ],
+        group_data_refs=[],
+    )
+
+    worker = cpu_npu_mod.NPUOffloadingWorker(
+        kv_caches=kv_caches,
+        blocks_per_chunk=2,
+        num_cpu_blocks=3,
+    )
+
+    assert marked == expected
+    worker.shutdown()
+
+
 def test_npu_worker_cleans_shared_region_for_unsupported_view_api() -> None:
     class FakeRegion:
         cleaned = False

@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
 
 
 def make_block_key(
@@ -27,6 +28,11 @@ def make_block_key(
     if pp_rank:
         raise ValueError("Mooncake PP keys require a layout namespace")
     return f"{model_name}@{block_hash_or_tail}@{head_or_tp_rank}"
+
+
+def stacked_cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
+    return f"mooncake-cp-v1:{digest}"
 
 
 def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) -> str:

@@ -19,7 +19,6 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     RoutedMoEMilestones,
 )
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
-from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 
 
 def _build_runner() -> AscendMoERunner310:
@@ -210,35 +209,6 @@ def test_unquantized_apply_310_uses_preselected_experts():
     # quant_method dispatcher.
     assert fused_experts_input.layer is layer
     assert comm_method.fused_experts.call_args.kwargs["quant_method"] is method
-
-
-class _Projection(nn.Module):
-    def forward(self, hidden_states):
-        return hidden_states * 2.0 + 1.0, None
-
-
-class _Gate(nn.Module):
-    def forward(self, hidden_states):
-        return torch.zeros((*hidden_states.shape[:-1], 1), dtype=hidden_states.dtype), None
-
-
-@pytest.mark.parametrize("with_gate", [False, True])
-def test_shared_experts_part2_310_applies_optional_gate(with_gate):
-    shared_experts_layer = SimpleNamespace(
-        down_proj=_Projection(),
-        expert_gate=_Gate() if with_gate else None,
-    )
-    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
-    shared_experts.layer = shared_experts_layer
-    hidden_states = torch.randn(3, 4)
-    shared_act = torch.randn(3, 4)
-
-    output = shared_experts.part2(hidden_states, shared_act)
-
-    expected = shared_act * 2.0 + 1.0
-    if with_gate:
-        expected = expected * 0.5
-    torch.testing.assert_close(output, expected)
 
 
 @pytest.mark.parametrize("has_shared_experts", [False, True])

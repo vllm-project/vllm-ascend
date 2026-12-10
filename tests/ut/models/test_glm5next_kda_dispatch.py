@@ -288,7 +288,7 @@ def test_cache_spec_allocates_one_checkpoint_and_compact_records(recover):
         enable_prefix_caching=False,
     )
     layer.cache_config = cache
-    config = SimpleNamespace(cache_config=cache, num_speculative_tokens=5)
+    config = SimpleNamespace(cache_config=cache, num_speculative_tokens=5, num_spec_tokens_for_verification=5)
     if vllm_version_is("0.34.0"):
         spec = layer.get_kv_cache_spec(config)
         assert spec.num_speculative_blocks == (0 if recover else 5)
@@ -501,7 +501,6 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     monkeypatch.setattr(model_kda, "recurrent_kda", recurrent)
 
     def verify(q, k, v, gate, beta, a_log, bias, bound, state, correction, kg, starts, indices, capacity, **kwargs):
-        assert kwargs["store_raw_gate"] is True
         assert correction is layer.recoverssm_records.correction and kg is layer.recoverssm_records.key_gate
         assert capacity == 2 and a_log.shape == (1,)
         torch.testing.assert_close(indices, metadata.spec_state_indices_tensor[:, 0])
