@@ -324,6 +324,10 @@ opens from the `submitter-dev` fork. The command only acts on the PR it is
 commented on, and refuses personal `main2main` PRs whose author is not
 `submitter-dev`.
 
+**Permission:** the PR author, a user listed in the repository variable
+`MAIN2MAIN_OPERATORS` (ask a repository admin to be added), or a user with
+triage+ permission.
+
 **Usage:**
 
 | Syntax | Description |
@@ -528,7 +532,7 @@ use the general dispatcher flow:
 | `/cancel` | PR author, or users with triage+ permission on the repository |
 | `/cherry-pick` | PR author, or users with triage+ permission on the repository |
 | `/revert` | PR author, or users with triage+ permission on the repository |
-| `/main2main` | PR author, or users with triage+ permission on the repository |
+| `/main2main` | PR author, users listed in `MAIN2MAIN_OPERATORS`, or users with triage+ permission on the repository |
 | `/nightly` | Users with triage+ permission on the repository only |
 | `/download` | Users with triage+ permission on the repository only |
 | `/presmoke` | Users with triage+ permission on the repository only |
