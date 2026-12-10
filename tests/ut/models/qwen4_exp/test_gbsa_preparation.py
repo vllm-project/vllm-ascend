@@ -32,6 +32,7 @@ class _Pointer:
 
 class _Language:
     int32, int64, float32 = np.int32, np.int64, np.float32
+    uint32, uint64 = np.uint32, np.uint64
     constexpr = object
     static_range = staticmethod(range)
     row = 0
@@ -79,6 +80,10 @@ class _Language:
     def where(condition, a, b):
         return _value(np.where(condition, a, b))
 
+    @staticmethod
+    def gather(value, indices, axis):
+        return _value(np.take(value, indices, axis=axis))
+
 
 class _Kernel:
     def __init__(self, function, language):
@@ -100,6 +105,16 @@ class _Kernel:
                 self.function(*pointers, **kwargs)
 
         return launch
+
+
+def load_triton_functions(source, names, namespace):
+    # NumPy and Triton expose integer widths in bytes and bits respectively.
+    module = ast.parse(source.read_text().replace(".dtype.primitive_bitwidth", ".dtype.itemsize * 8"))
+    functions = [node for node in ast.walk(module) if isinstance(node, ast.FunctionDef) and node.name in names]
+    for node in functions:
+        node.decorator_list = []
+    module.body[:] = functions
+    exec(compile(module, str(source), "exec"), namespace)
 
 
 def load_cpu_preparation():

@@ -314,12 +314,17 @@ def test_nope_dcp_prefill_gathers_one_latent_cache_at_logical_page_size(dtype):
     metadata.dcp_context = SimpleNamespace(
         kv_gather_block_ids=blocks, kv_gather_block_table=torch.tensor([[0, 1]]), gather_context=None
     )
-    context = object()
-    with patch.object(impl, "_start_dcp_gather", return_value=context) as gather:
+    gathered = (torch.zeros(8, 128, 1, 8, dtype=dtype),)
+    handle = Mock()
+    with patch(
+        "vllm_ascend.attention.context_parallel.sfa_cp.gather_kv_rows", return_value=(gathered, handle)
+    ) as gather:
         impl._record_dcp_kv_gather_context((cache,), metadata)
-    torch.testing.assert_close(gather.call_args.args[0], cache.view(4, 128, 1, 8)[blocks])
-    assert gather.call_args.kwargs == {"dim": 0, "split_sizes": (8,)}
-    assert metadata.dcp_context.gather_context is context
+    torch.testing.assert_close(gather.call_args.args[0][0], cache.view(4, 128, 1, 8))
+    torch.testing.assert_close(gather.call_args.args[1], blocks)
+    assert gather.call_args.kwargs == {"async_op": True}
+    assert metadata.dcp_context.gather_context.gathered is gathered
+    assert metadata.dcp_context.gather_context.handle is handle
 
 
 @pytest.mark.parametrize("pcp_size", [1, 4])
@@ -384,6 +389,7 @@ def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pc
         ),
         kv_gather_block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         kv_gather_block_ids=torch.arange(2) if prefill else None,
+        kv_chunks=None,
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         seq_lens=lengths,
     )
@@ -476,7 +482,10 @@ def test_dcp_prefill_consumes_gather_once_for_prefetched_and_direct_attention(tu
     metadata.num_prefills = 1
     metadata.pcp_has_global_prefill = False
     metadata.dcp_context = SimpleNamespace(
-        gather_context=None, kv_gather_block_table=torch.tensor([[0, 1]]), kv_gather_block_ids=torch.arange(2)
+        gather_context=None,
+        kv_gather_block_table=torch.tensor([[0, 1]]),
+        kv_gather_block_ids=torch.arange(2),
+        kv_chunks=None,
     )
     failure = RuntimeError("injected gather wait failure")
 
@@ -532,3 +541,25 @@ def test_dcp_prefill_consumes_gather_once_for_prefetched_and_direct_attention(tu
     assert metadata.dcp_context.gather_context is None
     impl._start_dcp_query_gather.assert_not_called()
     impl._merge_dcp_outputs.assert_not_called()
+
+
+def test_direct_prefill_selects_chunks_before_attention_dispatch():
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.dcp_group = object()
+    impl.qk_rope_head_dim = 1
+    context = SimpleNamespace(kv_gather_block_ids=torch.arange(2), gather_context=None, kv_chunks=None)
+    metadata = SimpleNamespace(dcp_context=context)
+    cache = (torch.ones(2, 128, 1, 8),)
+    output = torch.ones(1, 1, 8)
+
+    def start(actual_cache, actual_metadata):
+        assert actual_cache is cache and actual_metadata is metadata
+        context.kv_chunks = [object(), object()]
+        context.gather_context = object()
+
+    impl._record_dcp_kv_gather_context = Mock(side_effect=start)
+    impl._execute_chunked_prefill = Mock(return_value=output)
+    actual = impl._execute_sparse_flash_attention_process(None, None, cache, None, metadata, None, None)
+    assert actual is output
+    impl._record_dcp_kv_gather_context.assert_called_once()
+    impl._execute_chunked_prefill.assert_called_once_with(None, None, cache, None, metadata, None)
