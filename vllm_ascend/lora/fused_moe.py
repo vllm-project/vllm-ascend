@@ -58,6 +58,7 @@ def has_lora(lora_context) -> bool:
 
 
 def reset_lora_indices(lora_context) -> None:
+    lora_context.capacity_lora_indices = False
     for field in _MOE_LORA_INDEX_FIELDS:
         if hasattr(lora_context, field):
             delattr(lora_context, field)
@@ -245,6 +246,14 @@ def _recover_moe_lora_routing_all2all(
     if exchanged_lora_indices is None:
         raise AssertionError("AlltoAll MoE LoRA requires exchanged_lora_indices in lora_context.")
 
+    if getattr(lora_context, "capacity_lora_indices", False):
+        # Capture buckets have fixed storage; only the counted prefix is valid.
+        lora_per_row = exchanged_lora_indices.reshape(-1).to(torch.long)
+        rows = torch.arange(lora_per_row.numel(), device=group_list.device)
+        boundaries = group_list.cumsum(0)
+        expert_per_row = torch.searchsorted(boundaries, rows, right=True).clamp(max=num_local_experts - 1)
+        return expert_per_row, torch.where(rows < boundaries[-1], lora_per_row, -1)
+
     # Build per-token expert IDs
     expert_per_row = torch.repeat_interleave(
         torch.arange(num_local_experts, device=group_list.device),
@@ -318,6 +327,7 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
 @dataclass(slots=True)
 class AscendMoELoRAContext(MoELoRAContext):
     use_ep: bool = False
+    capacity_lora_indices: bool = False
     split_lora_indices: torch.Tensor | None = None
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None

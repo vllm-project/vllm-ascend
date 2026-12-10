@@ -22,6 +22,37 @@ from vllm_ascend.quantization.methods.base import QuantType
 
 
 class TestMoECommMethod(TestBase):
+    def test_device_count_dispatcher_selection(self):
+        comm = object.__new__(AlltoAllCommImpl)
+        comm.moe_config = self.moe_config
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
+            for full_graph in (False, True):
+                for with_lora in (False, True):
+                    config = MagicMock()
+                    config.lora_config = object() if with_lora else None
+                    config.compilation_config.cudagraph_mode.has_full_cudagraphs.return_value = full_graph
+                    with (
+                        self.subTest(device=device_type, full=full_graph, lora=with_lora),
+                        patch(
+                            "vllm_ascend.ops.fused_moe.moe_comm_method.get_current_vllm_config_or_none",
+                            return_value=config,
+                        ),
+                        patch(
+                            "vllm_ascend.ops.fused_moe.moe_comm_method.get_current_hardware_profile",
+                            return_value=get_hardware_profile(device_type),
+                        ),
+                        patch("vllm_ascend.ops.fused_moe.moe_comm_method.TokenDispatcherWithDeviceCounts") as native,
+                        patch("vllm_ascend.ops.fused_moe.moe_comm_method.TokenDispatcherWithAll2AllV") as legacy,
+                    ):
+                        result = comm._get_token_dispatcher()
+                        use_native = (
+                            device_type in (AscendDeviceType.A3, AscendDeviceType.A5) and full_graph and with_lora
+                        )
+                        selected, unused = (native, legacy) if use_native else (legacy, native)
+                        self.assertIs(result, selected.return_value)
+                        selected.assert_called_once_with(top_k=2, num_experts=8, num_local_experts=2)
+                        unused.assert_not_called()
+
     def setUp(self):
         self.mock_ascend_config = MagicMock()
         self.mock_ascend_config.ascend_fusion_config.fusion_ops_gmmswigluquant = False
