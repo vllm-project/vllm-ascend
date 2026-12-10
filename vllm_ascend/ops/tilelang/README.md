@@ -33,4 +33,6 @@ and documentation examples and links together.
 
 | Module | Production callers | Documentation |
 | --- | --- | --- |
-| [candidate_blocks.py](candidate_blocks.py), [_candidate_blocks.py](_candidate_blocks.py) | DeepSeek V4.1 C1 indexer | [Candidate block selection](docs/candidate_blocks.md) |
+| [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_blocks.md) |
+| [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_blocks.md) |
+| [restore_candidate_indices.py](restore_candidate_indices.py) | DeepSeek V4.1 C1 indexer | [Logical token indices](docs/candidate_blocks.md) |

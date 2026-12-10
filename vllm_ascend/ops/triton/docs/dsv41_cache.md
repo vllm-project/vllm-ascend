@@ -54,7 +54,7 @@ and request lengths may change between steps.
 
 ## Paged MQA row preparation
 
-`build_mqa_rows` in [prepare_indexer_indices.py](../prepare_indexer_indices.py) takes physical SWA slots and logical
+`build_mqa_rows` in [paged_mqa_rows.py](../paged_mqa_rows.py) takes physical SWA slots and logical
 positions [T], request query boundaries [R+1], used cache lengths [R], and
 an INT32 request page table [R,P]. It is used by the C1 dense producer and
 C2 dense MQA. Each live row receives its request owner and the visible bound

@@ -77,7 +77,7 @@ def test_folded_writer_matches_two_pass_graph_replay(with_query):
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("with_lengths", [False, True])
 def test_paged_mqa_rows_match_reference(ratio, with_lengths):
-    from vllm_ascend.ops.triton.prepare_indexer_indices import build_mqa_rows
+    from vllm_ascend.ops.triton.paged_mqa_rows import build_mqa_rows
 
     positions = [0, 7, 9, 125, 253, 355, 0, 0]
     slots = [5, -1, 7, 8, 9, 10, -1, -1]

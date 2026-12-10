@@ -8,11 +8,6 @@ import torch
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.ops.tilelang.candidate_blocks import (
-    candidate_block_max,
-    candidate_compact_lengths,
-    restore_candidate_indices_,
-)
 
 pytestmark = pytest.mark.skipif(
     not (HAS_TILELANG and is_950() and find_spec("tile_kernels") is not None),
@@ -22,6 +17,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize("block_size", [8, 16])
 def test_candidate_blocks_graph_replay(block_size):
+    from vllm_ascend.ops.tilelang.candidate_block_max import candidate_block_max
+    from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
+    from vllm_ascend.ops.tilelang.restore_candidate_indices import restore_candidate_indices_
+
     rows, width, topk, topk_blocks = 5, 139264, 512, 2048
     gen = torch.Generator().manual_seed(42)
     logits_cpu = torch.randn(rows, width, generator=gen).to(torch.bfloat16)

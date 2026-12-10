@@ -23,14 +23,9 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
-from vllm_ascend.ops.tilelang.candidate_blocks import (
-    candidate_block_max,
-    candidate_compact_lengths,
-    restore_candidate_indices_,
-)
 from vllm_ascend.ops.triton.fold_indexer_cache import INDEX_KEY_BYTES, INDEX_SCALE_BYTES
+from vllm_ascend.ops.triton.paged_mqa_rows import build_mqa_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
-    build_mqa_rows,
     prepare_indexer_indices,
     register_indexer_warmup,
 )
@@ -647,12 +642,16 @@ def _topk(scores, valid, output, *, sorted_index=False):
 
 
 def _make_candidates(scores, visible, candidates, block_size):
+    from vllm_ascend.ops.tilelang.candidate_block_max import candidate_block_max
+    from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
+
     block_scores, block_counts = candidate_block_max(scores, visible, block_size)
     _topk(block_scores, block_counts, candidates, sorted_index=True)
     return candidate_compact_lengths(candidates, visible, block_size)
 
 
 def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths):
+    from vllm_ascend.ops.tilelang.restore_candidate_indices import restore_candidate_indices_
     from vllm_ascend.third_party.deepgemm import load_deepgemm
 
     deep_gemm = load_deepgemm()
