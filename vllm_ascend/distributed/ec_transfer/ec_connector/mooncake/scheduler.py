@@ -11,6 +11,7 @@ from typing import Any
 
 from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
     _RESERVATION_TTL_SECONDS,
+    MooncakeECConfig,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
     ECMooncakeScheduler,
@@ -31,6 +32,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
 )
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadAckMailbox, LoadAckTransferTable
 
 
 class _StoreGetState(Enum):
@@ -65,28 +67,56 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         self._store_get_to_discard: set[str] = set()
         self._pool_full_transfers: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._pool_full_requests: set[str] = set()
+        self._load_ack_mailbox: LoadAckMailbox | None = None
+        self._load_ack_transfers: LoadAckTransferTable | None = None
         self._text_prefix_window = 0
         scheduler_config = vllm_config.scheduler_config
         kv_config = vllm_config.kv_transfer_config
-        if (
-            self._is_consumer
-            and not self._is_producer
-            and kv_config is not None
-            and kv_config.kv_role == "kv_producer"
-            and scheduler_config.enable_chunked_prefill
-            and vllm_config.parallel_config.prefill_context_parallel_size == 1
-            and init_ascend_config(vllm_config).scheduler_config.enable_ec_mooncake_text_prefix_overlap
-        ):
-            # Include positions that a speculative drafter can read past the chunk.
-            lookahead = max(1, getattr(vllm_config, "num_prefill_lookahead_tokens", vllm_config.num_speculative_tokens))
-            self._text_prefix_window = (
-                max(
-                    scheduler_config.max_num_batched_tokens,
-                    getattr(scheduler_config, "max_num_scheduled_tokens", None) or 0,
+        if self._is_consumer and not self._is_producer and kv_config is not None and kv_config.kv_role == "kv_producer":
+            parallel_config = vllm_config.parallel_config
+            ascend_scheduler_config = init_ascend_config(vllm_config).scheduler_config
+            if parallel_config.pipeline_parallel_size > 1 and ascend_scheduler_config.enable_ec_mooncake_early_load_ack:
+                self._initialize_load_acks(vllm_config)
+            if (
+                scheduler_config.enable_chunked_prefill
+                and parallel_config.prefill_context_parallel_size == 1
+                and ascend_scheduler_config.enable_ec_mooncake_text_prefix_overlap
+            ):
+                # Include positions that a speculative drafter can read past the chunk.
+                lookahead = max(
+                    1, getattr(vllm_config, "num_prefill_lookahead_tokens", vllm_config.num_speculative_tokens)
                 )
-                + lookahead
-            )
-            logger.info("Mooncake EC text-prefix overlap enabled with a %d-token window", self._text_prefix_window)
+                self._text_prefix_window = (
+                    max(
+                        scheduler_config.max_num_batched_tokens,
+                        getattr(scheduler_config, "max_num_scheduled_tokens", None) or 0,
+                    )
+                    + lookahead
+                )
+                logger.info("Mooncake EC text-prefix overlap enabled with a %d-token window", self._text_prefix_window)
+
+    def _initialize_load_acks(self, vllm_config: Any) -> None:
+        config = MooncakeECConfig.from_vllm_config(vllm_config)
+        shards = vllm_config.parallel_config.tensor_parallel_size
+        try:
+            self._load_ack_mailbox = LoadAckMailbox()
+        except OSError as error:
+            logger.warning("Mooncake EC cannot open a local load ACK socket: %s", error)
+            return
+        # Replace the empty base table before handling any request.
+        self._load_ack_transfers = LoadAckTransferTable(config.pool_size, _RESERVATION_TTL_SECONDS, shards)
+        self._transfers = self._load_ack_transfers
+        logger.info("Mooncake EC early load ACK enabled for %d receiving TP ranks", shards)
+
+    def _drain_push_notifications(self) -> None:
+        super()._drain_push_notifications()
+        if self._load_ack_mailbox is None or self._load_ack_transfers is None:
+            return
+        now = time.monotonic()
+        for generation, rank in self._load_ack_mailbox.drain():
+            completed = self._load_ack_transfers.acknowledge(generation, rank, now)
+            if completed is not None:
+                logger.debug("Mooncake EC acknowledged load %d early: %s", completed.number, completed.transfer_id)
 
     def _release_store_get(self, identifier: str) -> None:
         """Remove GET bookkeeping and return its admission byte budget."""
@@ -194,6 +224,11 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             store_get_recompute=self._store_get_to_recompute,
             store_get_discard=self._store_get_to_discard,
         )
+        if self._load_ack_mailbox is not None and self._load_ack_transfers is not None and base.loads:
+            metadata.load_ack_address = self._load_ack_mailbox.address
+            metadata.load_generations = {
+                spec.transfer_id: self._load_ack_transfers.register_load(spec) for spec in base.loads
+            }
         self._store_get_to_dispatch = {}
         self._store_get_to_consume = set()
         self._store_get_to_recompute = set()
@@ -206,6 +241,14 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         metadata = connector_output.ec_connector_worker_meta
         if not isinstance(metadata, AscendECMooncakeWorkerMetadata):
             return
+        if self._load_ack_transfers is not None:
+            now = time.monotonic()
+            for generation in metadata.failed_load_generations:
+                self._load_ack_transfers.apply_result(generation, failed=True, now=now)
+            for generation in metadata.loaded_generations:
+                self._load_ack_transfers.apply_result(generation, failed=False, now=now)
+            for generation in metadata.reclaimed_generations:
+                self._load_ack_transfers.reclaim_generation(generation, now)
         if metadata.pool_full_transfers:
             deadline = time.monotonic() + _RESERVATION_TTL_SECONDS
             for key in metadata.pool_full_transfers:
@@ -262,3 +305,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
                 state in (_StoreGetState.PENDING, _StoreGetState.ABANDONED) for state in self._store_get_states.values()
             )
         )
+
+    def close(self) -> None:
+        if self._load_ack_mailbox is not None:
+            self._load_ack_mailbox.close()
+        super().close()

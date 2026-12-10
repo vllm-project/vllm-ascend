@@ -192,6 +192,8 @@ def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeSch
     consumer._store_get_to_discard = set()
     consumer._pool_full_transfers = OrderedDict()
     consumer._pool_full_requests = set()
+    consumer._load_ack_mailbox = None
+    consumer._load_ack_transfers = None
     connector = AscendECMooncakeConnector.__new__(AscendECMooncakeConnector)
     connector._scheduler = consumer
     connector._worker = None
@@ -569,7 +571,7 @@ def test_ec_text_prefix_uses_prefill_lookahead(enabled, lookahead, expected_wind
         ec_transfer_config=SimpleNamespace(ec_connector_extra_config={}),
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
         scheduler_config=SimpleNamespace(enable_chunked_prefill=True, max_num_batched_tokens=64),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pipeline_parallel_size=1),
         num_speculative_tokens=3,
         num_prefill_lookahead_tokens=lookahead,
     )
