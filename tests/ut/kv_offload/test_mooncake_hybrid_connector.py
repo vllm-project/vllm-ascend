@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import torch
 
 fake_engine = types.ModuleType("mooncake.engine")
@@ -89,18 +90,33 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.engine = MagicMock()
         thread._send_done_recv_signal = MagicMock()
 
-        for outcome in ("success", "empty", "failure"):
+        for outcome in ("success", "empty", "failure", "rejected", "rejected_non_hybrid", "full_prefix_hit"):
             with self.subTest(outcome=outcome):
+                rejected = outcome.startswith("rejected")
+                full_prefix_hit = outcome == "full_prefix_hit"
+                empty = outcome == "empty" or rejected or full_prefix_hit
+                thread.use_hybrid = outcome != "rejected_non_hybrid"
                 request_id = f"decode-{outcome}"
                 remote_request_id = f"prefill-{outcome}"
                 thread.engine.reset_mock()
                 thread.engine.batch_transfer_sync_read.return_value = -1 if outcome == "failure" else 0
-                thread._send_done_recv_signal.reset_mock()
-                thread.task_tracker.add_req_to_process(request_id)
+                thread._send_done_recv_signal = MagicMock()
+                if rejected:
+                    # Keep the real DONE encoding; only the network is fake.
+                    remote_socket = MagicMock()
+                    remote_socket.recv.return_value = b"ACK"
+                    thread.encoder = msgspec.msgpack.Encoder()
+                    thread._get_remote_socket = MagicMock(return_value=remote_socket)
+                    thread._return_remote_socket = MagicMock()
+                    thread._send_done_recv_signal = MagicMock(
+                        wraps=lambda *args: KVCacheRecvingThread._send_done_recv_signal(thread, *args)
+                    )
+                else:
+                    thread.task_tracker.add_req_to_process(request_id)
                 thread.add_request(
                     request_id=request_id,
                     remote_request_id=remote_request_id,
-                    local_block_ids=([], []) if outcome == "empty" else ([2, 3], [4]),
+                    local_block_ids=() if full_prefix_hit else (([], []) if empty else ([2, 3], [4])),
                     remote_block_ids=([1, 2], [3]),
                     remote_engine_id="prefill",
                     remote_host="192.0.2.1",
@@ -111,12 +127,18 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                 )
                 req_meta = thread.request_queue.get_nowait()
                 thread._mark_request_task_submitted(req_meta)
-                with patch(
-                    "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.exception"
-                ) as log_exception:
+                with (
+                    patch(
+                        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.exception"
+                    ) as log_exception,
+                    patch(
+                        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.error"
+                    ) as log_error,
+                ):
                     thread._handle_request(req_meta)
                 self.assertEqual(log_exception.call_count, int(outcome == "failure"))
-                if outcome == "empty":
+                self.assertEqual(log_error.call_count, int(outcome == "failure"))
+                if empty:
                     thread.engine.batch_transfer_sync_read.assert_not_called()
                 else:
                     thread.engine.batch_transfer_sync_read.assert_called_once_with(
@@ -126,13 +148,37 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                         [32, 16, 32],
                     )
                 thread._send_done_recv_signal.assert_called_once_with(remote_request_id, "192.0.2.1", 31002, {})
-                self.assertEqual(thread.get_and_clear_finished_requests(), {request_id})
+                expected_finished = set() if rejected or full_prefix_hit else {request_id}
+                self.assertEqual(thread.get_and_clear_finished_requests(), expected_finished)
                 self.assertEqual(thread.get_and_clear_finished_requests(), set())
-                self.assertFalse(thread.task_tracker.reqs_to_process)
+                expected_pending = {request_id} if full_prefix_hit else set()
+                self.assertEqual(thread.task_tracker.reqs_to_process, expected_pending)
                 self.assertFalse(thread.request_task_counts)
                 self.assertFalse(thread.finished_request_markers)
                 self.assertFalse(thread.proc_not_transfer_request)
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+
+                if rejected:
+                    # Deliver D's encoded DONE to the real P message handler.
+                    # Completion removes the delayed-free entry immediately.
+                    sender = object.__new__(KVCacheSendingThread)
+                    sender.metadata = MooncakeAgentMetadata("prefill", 7777, 128, [], 0, [], (0, 0))
+                    sender.task_tracker = KVCacheTaskTracker()
+                    sender.task_tracker.add_req_to_process(remote_request_id)
+                    sender.add_delayed_request(remote_request_id, time.time())
+                    remote_socket.send.assert_called_once()
+                    done_message = remote_socket.send.call_args.args[0]
+                    sender_socket = MagicMock()
+                    sender_socket.recv_multipart.side_effect = [
+                        [b"decode", b"", done_message],
+                        KeyboardInterrupt,
+                    ]
+                    with self.assertRaises(KeyboardInterrupt):
+                        sender.run_busy_loop(sender_socket)
+                    self.assertFalse(sender.task_tracker.delayed_free_requests)
+                    self.assertFalse(sender.task_tracker.reqs_to_process)
+                    self.assertEqual(sender.get_and_clear_finished_requests(), {remote_request_id})
+                    self.assertEqual(sender.get_and_clear_finished_requests(), set())
 
     def test_executor_workers_bind_kv_cache_device_before_handling_requests(self):
         expected_device_index = 5
@@ -881,6 +927,9 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
         scheduler.num_swa_blocks = [0, 2]
         # C4 exposes a 512-token logical block backed by one 128-token page.
         scheduler.group_block_size = [512, 128]
+        scheduler.kv_cache_config = types.SimpleNamespace(kv_cache_groups=[MagicMock(), MagicMock()])
+        scheduler._reqs_need_recv = {}
+        scheduler._reqs_in_batch = set()
         scheduler._reqs_need_send = {}
         scheduler.block_size = 128
         scheduler.engine_id = "engine"
@@ -890,6 +939,86 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
         scheduler.pcp_size = 1
         scheduler.multi_nodes_meta_mapping = {}
         return scheduler
+
+    def test_rejected_remote_prefill_enqueues_empty_receive_once(self):
+        for num_groups in (1, 2, 3):
+            with self.subTest(num_groups=num_groups):
+                scheduler = self._make_scheduler()
+                scheduler.kv_cache_config.kv_cache_groups = [MagicMock() for _ in range(num_groups)]
+                remote_block_ids = tuple([i + 1] for i in range(num_groups))
+                request = MockRequest(
+                    "decode-rejected",
+                    prompt_token_ids=[1, 2, 3],
+                    kv_transfer_params={
+                        "do_remote_prefill": True,
+                        "do_remote_decode": False,
+                        "remote_block_ids": remote_block_ids,
+                        "remote_engine_id": "prefill",
+                        "remote_request_id": "prefill-rejected",
+                        "remote_host": "192.0.2.1",
+                        "remote_port": 31000,
+                    },
+                    status=RequestStatus.FINISHED_ABORTED,
+                )
+
+                # Rejection happens before local block allocation.
+                self.assertEqual(scheduler.request_finished_all_groups(request, ()), (False, None))
+                self.assertFalse(request.kv_transfer_params["do_remote_prefill"])
+                empty_block_ids = tuple([] for _ in range(num_groups))
+                self.assertEqual(scheduler._reqs_need_recv[request.request_id], (request, empty_block_ids, 0))
+
+                metadata = scheduler.build_connector_meta(MagicMock())
+                recv = metadata.requests[request.request_id]
+                self.assertEqual(recv.local_block_ids, empty_block_ids)
+                self.assertEqual(recv.remote_block_ids, remote_block_ids)
+                self.assertEqual(recv.remote_request_id, "prefill-rejected")
+                self.assertEqual(recv.num_external_tokens, 0)
+                self.assertFalse(metadata.reqs_in_batch)
+                self.assertFalse(metadata.requests_to_send)
+                self.assertFalse(scheduler._reqs_need_recv)
+
+                self.assertEqual(scheduler.request_finished_all_groups(request, ()), (False, None))
+                self.assertFalse(scheduler.build_connector_meta(MagicMock()).requests)
+
+    def test_finished_remote_prefill_preserves_scheduled_receive(self):
+        scheduler = self._make_scheduler()
+        request = MockRequest(
+            "decode-allocated",
+            prompt_token_ids=[1, 2, 3],
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "remote_block_ids": ([1], [2]),
+                "remote_engine_id": "prefill",
+                "remote_request_id": "prefill-allocated",
+                "remote_host": "192.0.2.1",
+                "remote_port": 31000,
+            },
+            status=RequestStatus.FINISHED_ABORTED,
+        )
+        blocks = MagicMock()
+        blocks.get_unhashed_block_ids_all_groups.return_value = ([10], [20])
+        scheduler.update_state_after_alloc(request, blocks, 2)
+
+        self.assertEqual(scheduler.request_finished_all_groups(request, ([10], [20])), (False, None))
+
+        metadata = scheduler.build_connector_meta(MagicMock())
+        self.assertEqual(metadata.requests[request.request_id].local_block_ids, ([10], [20]))
+        self.assertEqual(metadata.requests[request.request_id].num_external_tokens, 2)
+
+    def test_finished_without_remote_transfer_does_not_enqueue_receive(self):
+        for params in (None, {}, {"do_remote_prefill": False}, {"do_remote_decode": True}):
+            with self.subTest(params=params):
+                scheduler = self._make_scheduler()
+                request = MockRequest(
+                    "local-aborted",
+                    prompt_token_ids=[1, 2, 3],
+                    kv_transfer_params=params,
+                    status=RequestStatus.FINISHED_ABORTED,
+                )
+
+                self.assertEqual(scheduler.request_finished_all_groups(request, ()), (False, None))
+                self.assertFalse(scheduler._reqs_need_recv)
+                self.assertFalse(scheduler._reqs_need_send)
 
     def test_compute_transfer_block_ids_trims_swa_groups(self):
         scheduler = self._make_scheduler()
