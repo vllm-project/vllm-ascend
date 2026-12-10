@@ -283,7 +283,7 @@ class HiSparseNPUOps:
             arguments["hot_cache"].shape[1],
             arguments["source_block_size"],
             arguments["resident_block_size"],
-            0,
+            int(arguments["resident_null_block"]),
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,

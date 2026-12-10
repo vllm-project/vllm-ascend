@@ -43,11 +43,74 @@ constexpr uint64_t resolver_hash_capacity(uint64_t hot, uint64_t union_rows, uin
 // and hash values plus the LRU permutation store int16 slot IDs. Keeping 10
 // tiles of vector scratch above the permutation preserves vectorized union,
 // and emit while fitting MTP7+ (hot >= 16384) inside 176 KiB UB.
+inline constexpr uint64_t kResolverMaxHotSlots = 32768;
+inline constexpr uint64_t kResolverFp32ExactLimit = 1ULL << 24;
 inline constexpr uint64_t kResolverArch22ReserveBytes = 16 * 1024;
 inline constexpr uint64_t kResolverArch22Tile = 256;
+inline constexpr uint64_t kResolverArch22VecChunk = 512;
+inline constexpr uint64_t kResolverArch22VecMaskWords = kResolverArch22VecChunk / 32;
+inline constexpr uint64_t kResolverArch22HashBuildWideChunk = 2 * kResolverArch22VecChunk;
+inline constexpr uint64_t kResolverArch22FastBlockSize = 128;
+inline constexpr uint64_t kResolverArch22MinCoopCores = 2;
+// UB reservation policy for legacy valuesBuffer: only reserve extra space for
+// resident page tables when hot >= 3072 so tiny hot configs do not inflate UB.
+// PublishResident() itself gates on actual valuesBytes/orderWords, not this value.
 inline constexpr uint64_t kResolverArch22MinResidentHot = 3072;
 inline constexpr uint64_t kResolverArch22MaxResidentColumns = 2048;
 inline constexpr uint64_t kResolverArch22OrderScratchWords = 10 * kResolverArch22Tile;
+// Minimum order[] words required across cooperative & single-group vector stages:
+// 1024-wide BuildColdHashTableVec uses 9 * 1024 = 9216 words (also envelopes
+// TranslateTiles512Vec's 16 * 512 = 8192 and ProcessSingleGroupVec's 7808 + 1024 = 8832).
+inline constexpr uint64_t kResolverArch22CoopMinOrderWords = 9 * kResolverArch22HashBuildWideChunk;
+// Vector scratch words needed by CoopMergeAndExtractMisses above ordBuf[0..union_rows):
+// 5 x 512-wide tiles (h32, hOff, vGathered, vF, hFiltered) + 64-word aligned mask = 2624 words.
+inline constexpr uint64_t kResolverArch22MergeScratchWords =
+    5 * kResolverArch22VecChunk + 4 * kResolverArch22VecMaskWords;
+// Vector scratch words needed by PartitionLru512Vec and 512-wide BuildColdHashTableVec:
+// 8 x 512-wide tiles + 4 x 16-word masks/LUT = 4160 words.
+inline constexpr uint64_t kResolverArch22LruVecExtraWords =
+    8 * kResolverArch22VecChunk + 4 * kResolverArch22VecMaskWords;
+// Minimum extra[] words required by cooperative Step 1B/2/3/4 vector kernels:
+// 128-word (512B) aligned ceiling above the 512-wide vector scratch (4160 -> 4224).
+inline constexpr uint64_t kResolverArch22CoopMinExtraWords =
+    ((kResolverArch22LruVecExtraWords + 127ULL) & ~127ULL);
+// Vector scratch reserve (words) kept for 1024-wide hash build & cooperative path
+// when auto-expanding the power-of-two hash table to reduce probe collisions.
+inline constexpr uint64_t kResolverArch22PreferredExtraWords = kResolverArch22CoopMinOrderWords;
+// CoopEmitSwapListsVec slices values[] (int16) into 8 x 512 int32 scratch tiles (4096 int32s),
+// requiring at least 8192 int16 hash slots (also envelopes CoopEmitRows' keys[] scratch: 6704 int32s).
+inline constexpr uint64_t kResolverArch22SwapListValuesWords = 8 * kResolverArch22VecChunk;
+inline constexpr uint64_t kResolverArch22CoopMinHashSize =
+    kResolverArch22SwapListValuesWords * (sizeof(int32_t) / sizeof(int16_t));
+inline constexpr uint64_t kResolverArch22MaxHashSize = 32768;
+// int16 slot sentinel headroom: 32767 is reserved by signed int16 max bounds check.
+inline constexpr uint64_t kResolverArch22CoopMaxHotSlots = 32766;
+// Cooperative ws.metaG layout (int32 word offsets; each slot is 64B = 16 int32s):
+//   [0 .. Zone1Off)                 : Zone 0 — group header (8 int32s, padded to 256B)
+//   [Zone1Off .. Zone1Off + k*16)   : Zone 1 — Step 1A fallback / Step 2 per-core hit counts
+//   [Zone2Off .. Zone2Off + p3W*16) : Zone 2 — Step 3 per-worker LRU counts (disjoint from Step 2 Zone 1)
+inline constexpr uint64_t kResolverArch22MetaSlotWords = 16;
+inline constexpr uint64_t kResolverArch22MetaZone1Off = 64;
+inline constexpr uint64_t kResolverArch22MaxHotChunks =
+    kResolverArch22CoopMaxHotSlots / kResolverArch22VecChunk;
+inline constexpr uint64_t kResolverArch22Step2ChunksPerCore = 2;    // ping-pong double buffering
+inline constexpr uint64_t kResolverArch22Step3ChunksPerWorker = 4;  // keep LRU slices UB-resident
+inline constexpr uint64_t kResolverArch22MaxStep2Cores =
+    (kResolverArch22MaxHotChunks + kResolverArch22Step2ChunksPerCore - 1) /
+    kResolverArch22Step2ChunksPerCore;
+inline constexpr uint64_t kResolverArch22Step2MergeChunk = 2048;
+// Worst-case Step 2 merge tasks: each active core emits ceil(cnt_s / chunk) tasks,
+// and sum(cnt_s) <= kResolverArch22CoopMaxHotSlots.
+inline constexpr uint64_t kResolverArch22MaxStep2MergeTasks =
+    kResolverArch22MaxStep2Cores + kResolverArch22CoopMaxHotSlots / kResolverArch22Step2MergeChunk;
+inline constexpr uint64_t kResolverArch22MaxStep3Workers =
+    kResolverArch22MaxHotChunks / kResolverArch22Step3ChunksPerWorker;
+static_assert((kResolverArch22MaxStep2Cores + kResolverArch22MaxStep2MergeTasks) * 2 <= 2 * kResolverArch22Tile,
+              "Step 2 (core, count) table plus merge task list must fit in ioBuffer");
+static_assert((1 + kResolverArch22MaxStep3Workers) * kResolverArch22MetaSlotWords <= 2 * kResolverArch22Tile,
+              "Step 3 worker metadata slots must fit in ioBuffer");
+inline constexpr uint64_t kResolverArch22MetaZone2Off =
+    kResolverArch22MetaZone1Off + kResolverArch22MaxStep2Cores * kResolverArch22MetaSlotWords;
 
 inline constexpr uint64_t resolver_arch22_ub_budget(uint64_t platform_ub_bytes) {
     return platform_ub_bytes > kResolverArch22ReserveBytes ?
@@ -93,17 +156,93 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint
            kResolverDescriptorBytes;
 }
 
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_coop_order_words(uint64_t union_rows) {
+    // CoopMergeAndExtractMisses places ordBuf[0..union_rows) (int16) below kResolverArch22MergeScratchWords.
+    const uint64_t union_need = (((union_rows + 1) / 2) + kResolverArch22MergeScratchWords + 7) & ~7ULL;
+    return union_need > kResolverArch22CoopMinOrderWords ? union_need : kResolverArch22CoopMinOrderWords;
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_coop_min_extra_words(uint64_t union_rows, uint64_t hash_size) {
+    const uint64_t bound = union_rows < hash_size ? union_rows : hash_size;
+    const uint64_t half_union = (bound + 1ULL) / 2ULL;
+    return half_union > kResolverArch22CoopMinExtraWords ? half_union : kResolverArch22CoopMinExtraWords;
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_coop_extra_words(
+    uint64_t hot, uint64_t union_rows, uint64_t hash_size, uint64_t ub_budget) {
+    const uint64_t coop_ord_w = resolver_arch22_coop_order_words(union_rows);
+    const uint64_t used_bytes = resolver_arch22_align(hash_size * sizeof(int32_t)) +
+                                resolver_arch22_values_bytes(hot, hash_size) +
+                                coop_ord_w * sizeof(int32_t) +
+                                2ULL * kResolverArch22Tile * sizeof(int32_t) +
+                                kResolverDescriptorBytes;
+    return used_bytes < ub_budget ? (((ub_budget - used_bytes) & ~255ULL) / sizeof(int32_t)) : 0ULL;
+}
+
+inline constexpr uint64_t kResolverArch22WsAlignBytes = 64;
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_align64(uint64_t bytes) {
+    return (bytes + kResolverArch22WsAlignBytes - 1ULL) & ~(kResolverArch22WsAlignBytes - 1ULL);
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_coop_meta_bytes(uint64_t aiv_num) {
+    const uint64_t zone1_end = kResolverArch22MetaZone1Off + aiv_num * kResolverArch22MetaSlotWords;
+    const uint64_t zone2_end = kResolverArch22MetaZone2Off +
+                               kResolverArch22MaxStep3Workers * kResolverArch22MetaSlotWords;
+    const uint64_t total_words = zone1_end > zone2_end ? zone1_end : zone2_end;
+    return resolver_arch22_align64(total_words * sizeof(int32_t));
+}
+
+struct ResolverArch22CoopWsLayout {
+    uint64_t keys_off;
+    uint64_t values_off;
+    uint64_t ordered_off;
+    uint64_t bitmap_off;
+    uint64_t p2_hits_off;
+    uint64_t p3_evict_off;
+    uint64_t p3_hits_off;
+    uint64_t meta_off;
+    uint64_t stride_bytes;
+};
+
+HISPARSE_ARCH22_LAYOUT ResolverArch22CoopWsLayout resolver_arch22_coop_ws_layout(
+    uint64_t hot, uint64_t hash_size, uint64_t aiv_num) {
+    ResolverArch22CoopWsLayout layout{};
+    uint64_t off = 0;
+    layout.keys_off = off;
+    off += resolver_arch22_align64(hash_size * sizeof(int32_t));
+    layout.values_off = off;
+    off += resolver_arch22_align64(hash_size * sizeof(int16_t));
+    layout.ordered_off = off;
+    off += resolver_arch22_align64(hash_size * sizeof(int16_t));
+    layout.bitmap_off = off;
+    off += resolver_arch22_align64(((hot + 255ULL) / 256ULL) * 32ULL);
+    layout.p2_hits_off = off;
+    off += resolver_arch22_align64(hot * sizeof(int32_t));
+    layout.p3_evict_off = off;
+    off += resolver_arch22_align64(hot * sizeof(int16_t));
+    layout.p3_hits_off = off;
+    off += resolver_arch22_align64(hot * sizeof(int16_t));
+    layout.meta_off = off;
+    off += resolver_arch22_coop_meta_bytes(aiv_num);
+    layout.stride_bytes = off;
+    return layout;
+}
+
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_rows, uint64_t ub_budget) {
     uint64_t lower = union_rows + 1;
     uint64_t upper = 1;
     while (upper <= union_rows) upper <<= 1;
-    // Grow power-of-2 hash table up to 16384 when UB easily allows it while
-    // keeping >= 36 KiB extra scratch for 512/1024-wide vectorized kernels.
-    // Eliminates 50% load-factor collisions on small-union shapes (e.g. MTP0/draft).
-    constexpr uint64_t kPreferredExtraBytes = 36 * 1024;
-    constexpr uint64_t kMaxAutoPow2Hash = 16384;
-    while (upper < kMaxAutoPow2Hash &&
-           resolver_arch22_scratch_bytes(hot, upper << 1) + kPreferredExtraBytes <= ub_budget) {
+    // Grow power-of-2 hash table toward <= 25% load (and covering hot when UB permits)
+    // while preserving kResolverArch22PreferredExtraWords for vectorized kernels.
+    const uint64_t preferred_extra_bytes = kResolverArch22PreferredExtraWords * sizeof(int32_t);
+    const uint64_t target_load = union_rows <= (kResolverArch22MaxHashSize / 4)
+        ? union_rows * 4 : kResolverArch22MaxHashSize;
+    const uint64_t target_hash = target_load > hot ? target_load : hot;
+    const uint64_t max_auto_hash = target_hash < kResolverArch22MaxHashSize
+        ? target_hash : kResolverArch22MaxHashSize;
+    while ((upper << 1) <= max_auto_hash &&
+           resolver_arch22_scratch_bytes(hot, upper << 1) + preferred_extra_bytes <= ub_budget) {
         upper <<= 1;
     }
     // The caller already validated that lower fits; keep the largest usable hash.

@@ -17,7 +17,7 @@
 
 struct HiSparseArch22Descriptor {
     uint64_t pointers[20];
-    uint64_t geometry[28];
+    uint64_t geometry[29];
 };
 
 namespace {
@@ -28,7 +28,7 @@ constexpr int32_t kHostMask = 0x7FFFFFFF;
 constexpr int32_t kTile = int32_t(kResolverArch22Tile);
 constexpr int32_t kMaxResidentColumns = int32_t(kResolverArch22MaxResidentColumns);
 constexpr int32_t kTagBatch = 32;
-constexpr uint64_t kResidentNullBlockFp32Limit = 1ULL << 24;
+constexpr uint64_t kResidentNullBlockFp32Limit = kResolverFp32ExactLimit;
 
 
 template <typename T>
@@ -109,33 +109,32 @@ public:
         hot = d.geometry[2];
         hashSize = d.geometry[22];
         permWords = int32_t(resolver_arch22_perm_words(uint64_t(hot)));
-        uint64_t orderWordsU64 = resolver_arch22_order_words(uint64_t(hot));
-        if (d.geometry[25] != 0) {
-            constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;
-            if (orderWordsU64 < kCoopMinOrderWords) orderWordsU64 = kCoopMinOrderWords;
-        }
-        orderWords = int32_t(orderWordsU64);
         valuesBytes = int32_t(resolver_arch22_values_bytes(uint64_t(hot), uint64_t(hashSize)));
         const uint64_t keysBytes = resolver_arch22_align(uint64_t(hashSize) * sizeof(int32_t));
-        const uint64_t orderBytes = orderWordsU64 * sizeof(int32_t);
-        const uint64_t usedBytes = keysBytes + uint64_t(valuesBytes) + orderBytes +
-                                   uint64_t(2 * kTile * sizeof(int32_t)) + kResolverDescriptorBytes;
-        constexpr uint64_t kArch22SafeUbBudget = 196608ULL - kResolverArch22ReserveBytes;  // 180224 bytes
-        const uint64_t availExtra = usedBytes < kArch22SafeUbBudget ? ((kArch22SafeUbBudget - usedBytes) & ~255ULL) : 0ULL;
-        extraWords = int32_t(availExtra / sizeof(int32_t));
+        const uint64_t fixedBytes = keysBytes + uint64_t(valuesBytes) +
+                                    uint64_t(2 * kTile * sizeof(int32_t)) + kResolverDescriptorBytes;
+        const uint64_t legacyOrdBytes = resolver_arch22_order_words(uint64_t(hot)) * sizeof(int32_t);
+        const uint64_t minUbBudget = fixedBytes + legacyOrdBytes;
+        const uint64_t ubBudget = (d.geometry[28] >= minUbBudget) ? uint64_t(d.geometry[28]) : minUbBudget;
+        // Align down to 32 B (UB vector alignment) so workBytes never truncates below
+        // legacyOrdBytes and kernel extraWords is always >= tiling's coopExW.
+        const uint64_t workBytes = ubBudget > fixedBytes ? ((ubBudget - fixedBytes) & ~31ULL) : 0ULL;
+        workWords = int32_t(workBytes / sizeof(int32_t));
         pipe.InitBuffer(keysBuffer, uint32_t(keysBytes));
         pipe.InitBuffer(valuesBuffer, uint32_t(valuesBytes));
-        pipe.InitBuffer(orderBuffer, uint32_t(orderBytes));
         pipe.InitBuffer(ioBuffer, 2 * kTile * sizeof(int32_t));
-        if (extraWords > 0) {
-            pipe.InitBuffer(extraBuffer, uint32_t(extraWords * sizeof(int32_t)));
-            extra = extraBuffer.Get<int32_t>();
+        if (workWords > 0) {
+            pipe.InitBuffer(workBuffer, uint32_t(workBytes));
+            work = workBuffer.Get<int32_t>();
         }
         keys = keysBuffer.Get<int32_t>();
         values = valuesBuffer.Get<int16_t>();
-        order = orderBuffer.Get<int32_t>();
         io = ioBuffer.Get<int32_t>();
-        useVecHash = (d.geometry[3] <= (1ULL << 24)) && hashSize >= 2 && hashSize <= 32768;
+        // Default slice for legacy and high-concurrency single-core paths; ProcessCoopEntry
+        // re-slices work[] dynamically before ProcessCooperative to free extra UB.
+        ConfigureWorkSlice(int32_t(resolver_arch22_order_words(uint64_t(hot))));
+        useVecHash = (d.geometry[3] <= kResolverFp32ExactLimit) && hashSize >= 2 &&
+                     hashSize <= int32_t(kResolverArch22MaxHashSize);
         if (useVecHash) {
             uint32_t hPow2 = 1U;
             uint32_t hBits = 0U;
@@ -866,8 +865,7 @@ public:
         if (!d.pointers[3] || !d.pointers[4] || request < 0 || request >= d.geometry[7] ||
             state >= d.geometry[11] || cols <= 0 || cols > kMaxResidentColumns || cols != d.geometry[12] ||
             cols > hashSize || cols * int32_t(sizeof(int32_t)) > valuesBytes ||
-            neededOrderWords > orderWords || hot < int32_t(kResolverArch22MinResidentHot) ||
-            topk < kTile || topk > 2048 || topk % kTile ||
+            neededOrderWords > orderWords || topk < kTile || topk % kTile ||
             d.geometry[10] != 128 || d.geometry[14] != 128 || d.geometry[16] != 128) return false;
         auto residentValues = valuesBuffer.Get<int32_t>();
         auto mappedTable = order[mappedBase];
@@ -1886,9 +1884,12 @@ public:
         const int32_t maxValidPage = compact
             ? int32_t((attentionCapacity + int64_t(gap) - 1) / int64_t(gap))
             : 0;
-        constexpr int32_t eTile = 512;
+        constexpr int32_t eTile = int32_t(kResolverArch22VecChunk);
+        constexpr int32_t eMaskWords = int32_t(kResolverArch22VecMaskWords);
+        static_assert(13 * eTile + 3 * eMaskWords <= int32_t(kResolverArch22CoopMinHashSize),
+                      "CoopEmitRows keys[] scratch exceeds kResolverArch22CoopMinHashSize");
 
-        // keys[] has >= 8192 ints (16384 for typical shapes) and is completely free during CoopEmitRows.
+        // keys[] has >= kResolverArch22CoopMinHashSize ints and is completely free during CoopEmitRows.
         LocalTensor<int32_t> stageBufs[2] = {keys[0], keys[eTile]};
         LocalTensor<int32_t> devBufs[2] = {keys[2 * eTile], keys[3 * eTile]};
         LocalTensor<int32_t> resBufs[2] = {keys[4 * eTile], keys[5 * eTile]};
@@ -1900,8 +1901,8 @@ public:
         auto minusOne5 = keys[11 * eTile];
         auto blkTile = keys[12 * eTile];   // hot/128 <= 256 ints
         auto vMask5 = keys[13 * eTile].ReinterpretCast<uint8_t>();
-        auto vMissMask5 = keys[13 * eTile + 16].ReinterpretCast<uint8_t>();
-        auto vCapMask5 = keys[13 * eTile + 32].ReinterpretCast<uint8_t>();
+        auto vMissMask5 = keys[13 * eTile + eMaskWords].ReinterpretCast<uint8_t>();
+        auto vCapMask5 = keys[13 * eTile + 2 * eMaskWords].ReinterpretCast<uint8_t>();
 
         if (!allResidentFast) {
             PreloadHotBlocks(blkTile);
@@ -2157,9 +2158,13 @@ public:
         int32_t tStart, int32_t tEnd, int32_t p1Cols)
     {
         if (tStart >= tEnd) return 0;
-        constexpr int32_t p1Tile = 512;
+        constexpr int32_t p1Tile = int32_t(kResolverArch22VecChunk);
         constexpr int32_t p1MaskHalf = p1Tile / 16;
-        constexpr int32_t p1MaskWords = p1MaskHalf / 2;
+        constexpr int32_t p1MaskWords = int32_t(kResolverArch22VecMaskWords);
+        static_assert(16 * p1Tile <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "TranslateTiles512Vec order[] scratch exceeds kResolverArch22CoopMinOrderWords");
+        static_assert(2688 + p1Tile <= int32_t(kResolverArch22CoopMinExtraWords),
+                      "TranslateTiles512Vec multi-window extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
         const int32_t tilesPerRow = topk / p1Tile;
         const int32_t myTiles = tEnd - tStart;
 
@@ -2204,11 +2209,16 @@ public:
         const int32_t maxSrcPage = hostRowsLim > 0 ? int32_t((int64_t(hostRowsLim) + 127) / 128) : 0;
         const int32_t nullBlock = int32_t(d.geometry[15]);
 
+        const int32_t valsCols = valuesBytes / int32_t(sizeof(int32_t));
+        const int32_t winCap = (hashSize < valsCols ? hashSize : valsCols) & ~7;
+        const bool singleWindow = (p1Cols <= winCap);
+
+        const int32_t win0Len = singleWindow ? p1Cols : winCap;
         DataCopyPad(srcPages, srcPageG[int64_t(request) * d.geometry[9]],
-                    DataCopyExtParams{1, uint32_t(p1Cols * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyExtParams{1, uint32_t(win0Len * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         DataCopyPad(resPages, resPageG[int64_t(state) * d.geometry[13]],
-                    DataCopyExtParams{1, uint32_t(p1Cols * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyExtParams{1, uint32_t(win0Len * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_V>();
 
@@ -2223,8 +2233,117 @@ public:
         bool outBusy[2] = {false, false};
         int32_t coldCnt = 0;
 
+        if (singleWindow) {
+            const int32_t r0 = first + tStart / tilesPerRow;
+            const int32_t b0 = (tStart % tilesPerRow) * p1Tile;
+            DataCopyPad(tokenBufs[0], logicalG[int64_t(r0) * logicalStride + b0],
+                        DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            SetFlag<HardEvent::MTE2_V>(kInEv[0]);
+
+            for (int32_t ti = 0; ti < myTiles; ++ti) {
+                const int32_t cur = ti & 1;
+                const int32_t nxt = cur ^ 1;
+                const int32_t gTile = tStart + ti;
+                const int32_t row = first + gTile / tilesPerRow;
+                const int32_t base = (gTile % tilesPerRow) * p1Tile;
+
+                if (ti + 1 < myTiles) {
+                    if (ti >= 1) WaitFlag<HardEvent::V_MTE2>(kInEv[nxt]);
+                    const int32_t nTile = gTile + 1;
+                    const int32_t nRow = first + nTile / tilesPerRow;
+                    const int32_t nBase = (nTile % tilesPerRow) * p1Tile;
+                    DataCopyPad(tokenBufs[nxt], logicalG[int64_t(nRow) * logicalStride + nBase],
+                                DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    SetFlag<HardEvent::MTE2_V>(kInEv[nxt]);
+                }
+                WaitFlag<HardEvent::MTE2_V>(kInEv[cur]);
+                auto curTok = tokenBufs[cur];
+                auto curHost = hostBufs[cur];
+                auto curDev = devBufs[cur];
+                auto curStage = stageBufs[cur];
+
+                Max(w0, curTok, zeros5, p1Tile);
+                Min(w1, curTok, upper5, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Sub(w2, curTok, w0, p1Tile);
+                Sub(w1, curTok, w1, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Or(w2.ReinterpretCast<uint16_t>(), w2.ReinterpretCast<uint16_t>(),
+                   w1.ReinterpretCast<uint16_t>(), p1Tile * 2);
+                PipeBarrier<PIPE_V>();
+                Cast(floats, w2, RoundMode::CAST_NONE, p1Tile);
+                Min(w0, w0, upper5, p1Tile);
+                PipeBarrier<PIPE_V>();
+                CompareScalar(vHostMask, floats, 0.0f, CMPMODE::EQ, p1Tile);
+                ShiftRight(w1.ReinterpretCast<uint32_t>(), w0.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+                PipeBarrier<PIPE_V>();
+                ShiftLeft(w2.ReinterpretCast<uint32_t>(), w1.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+                PipeBarrier<PIPE_V>();
+                Sub(w2, w0, w2, p1Tile);
+                ShiftLeft(w1.ReinterpretCast<uint32_t>(), w1.ReinterpretCast<uint32_t>(), uint32_t(2), p1Tile);
+                PipeBarrier<PIPE_V>();
+                if (ti + 2 < myTiles) SetFlag<HardEvent::V_MTE2>(kInEv[cur]);
+
+                if (outBusy[cur]) {
+                    WaitFlag<HardEvent::MTE3_V>(kOutEv[cur]);
+                    outBusy[cur] = false;
+                }
+                TranslateBlock128TileVec(
+                    curHost, curDev, srcPages, resPages, w1, w2, lower5, floats,
+                    vHostMask, vValidH, vTmpM, hostRowsLim, maxSrcPage, nullBlock, p1Tile);
+                Cast(floats, curHost, RoundMode::CAST_NONE, p1Tile);
+                PipeBarrier<PIPE_V>();
+                CompareScalar(vValidH, floats, 0.0f, CMPMODE::GE, p1Tile);
+                Cast(floats, curDev, RoundMode::CAST_NONE, p1Tile);
+                PipeBarrier<PIPE_V>();
+                CompareScalar(vValidD, floats, 0.0f, CMPMODE::GE, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Not(vCold.ReinterpretCast<uint16_t>(), vValidD.ReinterpretCast<uint16_t>(), p1MaskHalf);
+                PipeBarrier<PIPE_V>();
+                And(vCold.ReinterpretCast<uint16_t>(), vCold.ReinterpretCast<uint16_t>(),
+                    vValidH.ReinterpretCast<uint16_t>(), p1MaskHalf);
+                PipeBarrier<PIPE_V>();
+                Select(curStage.ReinterpretCast<float>(), vCold, curHost.ReinterpretCast<float>(),
+                       lower5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+                uint64_t coldU64 = 0;
+                GatherMask(w5, curHost, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(p1Tile), params, coldU64);
+                PipeBarrier<PIPE_V>();
+                coldCnt += int32_t(coldU64);
+
+                Sync<HardEvent::V_MTE3>();
+                const int64_t rowOff = int64_t(row) * topk + base;
+                DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
+                DataCopyPad(devG[int64_t(row) * devStride + base], curDev,
+                            DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
+                DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
+                SetFlag<HardEvent::MTE3_V>(kOutEv[cur]);
+                outBusy[cur] = true;
+            }
+            if (outBusy[0]) WaitFlag<HardEvent::MTE3_V>(kOutEv[0]);
+            if (outBusy[1]) WaitFlag<HardEvent::MTE3_V>(kOutEv[1]);
+            Sync<HardEvent::V_S>();
+            return coldCnt;
+        }
+
+        // Dynamic multi-window page-table translation for wide tables (p1Cols > winCap, e.g. 2M/3M+).
+        // Window 0 runs double-buffered and tracks maxColV; short requests (maxColSeen < winCap)
+        // finish immediately after Window 0 with zero extra page-table DMAs.
+        auto vInWin = extra[4 * p1MaskWords].ReinterpretCast<uint8_t>();
+        auto tmpHost = extra[128];
+        auto tmpDev = extra[640];
+        auto colVec = extra[1152];
+        auto winUpper = extra[1664];
+        auto maxColV = extra[2176];
+        auto redWork = extra[2688].ReinterpretCast<float>();
+        Duplicate(winUpper, winCap - 1, p1Tile);
+        Duplicate(maxColV, int32_t(-1), p1Tile);
+        PipeBarrier<PIPE_V>();
+
         const int32_t r0 = first + tStart / tilesPerRow;
         const int32_t b0 = (tStart % tilesPerRow) * p1Tile;
+        Sync<HardEvent::V_MTE2>();
         DataCopyPad(tokenBufs[0], logicalG[int64_t(r0) * logicalStride + b0],
                     DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
@@ -2266,14 +2385,32 @@ public:
             Min(w0, w0, upper5, p1Tile);
             PipeBarrier<PIPE_V>();
             CompareScalar(vHostMask, floats, 0.0f, CMPMODE::EQ, p1Tile);
-            ShiftRight(w1.ReinterpretCast<uint32_t>(), w0.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+            ShiftRight(colVec.ReinterpretCast<uint32_t>(), w0.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
             PipeBarrier<PIPE_V>();
-            ShiftLeft(w2.ReinterpretCast<uint32_t>(), w1.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+            ShiftLeft(w2.ReinterpretCast<uint32_t>(), colVec.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
             PipeBarrier<PIPE_V>();
             Sub(w2, w0, w2, p1Tile);
+            if (ti + 2 < myTiles) SetFlag<HardEvent::V_MTE2>(kInEv[cur]);
+
+            // Track maximum valid column across myTiles (int32 exact).
+            Select(tmpHost.ReinterpretCast<float>(), vHostMask, colVec.ReinterpretCast<float>(),
+                   lower5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Max(maxColV, maxColV, tmpHost, p1Tile);
+
+            // vInWin = vHostMask && (colVec <= winCap - 1); w1 = clamped(colVec, 0..winCap-1) << 2.
+            Min(w1, colVec, winUpper, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Sub(w5, colVec, w1, p1Tile);
+            PipeBarrier<PIPE_V>();
+            Cast(floats, w5, RoundMode::CAST_NONE, p1Tile);
             ShiftLeft(w1.ReinterpretCast<uint32_t>(), w1.ReinterpretCast<uint32_t>(), uint32_t(2), p1Tile);
             PipeBarrier<PIPE_V>();
-            if (ti + 2 < myTiles) SetFlag<HardEvent::V_MTE2>(kInEv[cur]);
+            CompareScalar(vInWin, floats, 0.0f, CMPMODE::EQ, p1Tile);
+            PipeBarrier<PIPE_V>();
+            And(vInWin.ReinterpretCast<uint16_t>(), vInWin.ReinterpretCast<uint16_t>(),
+                vHostMask.ReinterpretCast<uint16_t>(), p1MaskHalf);
+            PipeBarrier<PIPE_V>();
 
             if (outBusy[cur]) {
                 WaitFlag<HardEvent::MTE3_V>(kOutEv[cur]);
@@ -2281,7 +2418,7 @@ public:
             }
             TranslateBlock128TileVec(
                 curHost, curDev, srcPages, resPages, w1, w2, lower5, floats,
-                vHostMask, vValidH, vTmpM, hostRowsLim, maxSrcPage, nullBlock, p1Tile);
+                vInWin, vValidH, vTmpM, hostRowsLim, maxSrcPage, nullBlock, p1Tile);
             Cast(floats, curHost, RoundMode::CAST_NONE, p1Tile);
             PipeBarrier<PIPE_V>();
             CompareScalar(vValidH, floats, 0.0f, CMPMODE::GE, p1Tile);
@@ -2312,6 +2449,155 @@ public:
         }
         if (outBusy[0]) WaitFlag<HardEvent::MTE3_V>(kOutEv[0]);
         if (outBusy[1]) WaitFlag<HardEvent::MTE3_V>(kOutEv[1]);
+
+        // Single ReduceMax over maxColV (columns <= INT32_MAX/128 < 2^24 are exact in fp32).
+        Cast(floats, maxColV, RoundMode::CAST_NONE, p1Tile);
+        PipeBarrier<PIPE_V>();
+        ReduceMax(floats, floats, redWork, p1Tile, false);
+        PipeBarrier<PIPE_V>();
+        Sync<HardEvent::V_S>();
+        const int32_t maxColSeen = int32_t(floats.GetValue(0));
+        if (maxColSeen < winCap) {
+            return coldCnt;
+        }
+
+        // Remaining windows [winCap .. maxColSeen]: merge per-window hits into hostG/devG,
+        // and finalize stageG + coldCnt on the last window.
+        coldCnt = 0;
+        PipeBarrier<PIPE_ALL>();
+        for (int32_t winOff = winCap; winOff <= maxColSeen; winOff += winCap) {
+            const int32_t winLen = (p1Cols - winOff < winCap) ? (p1Cols - winOff) : winCap;
+            const bool isLastWin = (winOff + winCap > maxColSeen);
+            bool winPagesLoaded = false;
+            Duplicate(winUpper, winLen - 1, p1Tile);
+            PipeBarrier<PIPE_V>();
+
+            for (int32_t ti = 0; ti < myTiles; ++ti) {
+                const int32_t gTile = tStart + ti;
+                const int32_t row = first + gTile / tilesPerRow;
+                const int32_t base = (gTile % tilesPerRow) * p1Tile;
+                const int64_t rowOff = int64_t(row) * topk + base;
+                const int64_t devOff = int64_t(row) * devStride + base;
+                auto curTok = tokenBufs[0];
+                auto curHost = hostBufs[0];
+                auto curDev = devBufs[0];
+                auto curStage = stageBufs[0];
+
+                Sync<HardEvent::V_MTE2>();
+                DataCopyPad(curTok, logicalG[int64_t(row) * logicalStride + base],
+                            DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_V>();
+
+                Max(w0, curTok, zeros5, p1Tile);
+                Min(w1, curTok, upper5, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Sub(w2, curTok, w0, p1Tile);
+                Sub(w1, curTok, w1, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Or(w2.ReinterpretCast<uint16_t>(), w2.ReinterpretCast<uint16_t>(),
+                   w1.ReinterpretCast<uint16_t>(), p1Tile * 2);
+                PipeBarrier<PIPE_V>();
+                Cast(floats, w2, RoundMode::CAST_NONE, p1Tile);
+                Min(w0, w0, upper5, p1Tile);
+                PipeBarrier<PIPE_V>();
+                CompareScalar(vHostMask, floats, 0.0f, CMPMODE::EQ, p1Tile);
+                ShiftRight(colVec.ReinterpretCast<uint32_t>(), w0.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+                PipeBarrier<PIPE_V>();
+                ShiftLeft(w2.ReinterpretCast<uint32_t>(), colVec.ReinterpretCast<uint32_t>(), uint32_t(7), p1Tile);
+                PipeBarrier<PIPE_V>();
+                Sub(w2, w0, w2, p1Tile);
+
+                // localCol = colVec - winOff; vInWin = vHostMask && (0 <= localCol <= winLen - 1).
+                Adds(w0, colVec, -winOff, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Max(w1, w0, zeros5, p1Tile);
+                Min(w5, w0, winUpper, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Sub(tmpHost, w0, w1, p1Tile);
+                Sub(w5, w0, w5, p1Tile);
+                PipeBarrier<PIPE_V>();
+                Or(tmpHost.ReinterpretCast<uint16_t>(), tmpHost.ReinterpretCast<uint16_t>(),
+                   w5.ReinterpretCast<uint16_t>(), p1Tile * 2);
+                PipeBarrier<PIPE_V>();
+                Cast(floats, tmpHost, RoundMode::CAST_NONE, p1Tile);
+                Min(w1, w1, winUpper, p1Tile);
+                PipeBarrier<PIPE_V>();
+                CompareScalar(vInWin, floats, 0.0f, CMPMODE::EQ, p1Tile);
+                ShiftLeft(w1.ReinterpretCast<uint32_t>(), w1.ReinterpretCast<uint32_t>(), uint32_t(2), p1Tile);
+                PipeBarrier<PIPE_V>();
+                And(vInWin.ReinterpretCast<uint16_t>(), vInWin.ReinterpretCast<uint16_t>(),
+                    vHostMask.ReinterpretCast<uint16_t>(), p1MaskHalf);
+                PipeBarrier<PIPE_V>();
+
+                Sync<HardEvent::V_S>();
+                auto *inWinPtr = reinterpret_cast<const __ubuf__ uint32_t *>(vInWin.GetPhyAddr());
+                uint32_t maskOr = 0;
+                for (int32_t mw = 0; mw < p1MaskWords; ++mw) maskOr |= inWinPtr[mw];
+                Sync<HardEvent::S_V>();
+                if (maskOr == 0 && !isLastWin) continue;
+
+                Sync<HardEvent::V_MTE2>();
+                if (maskOr != 0 && !winPagesLoaded) {
+                    // Lazy-load page-table slice only once a tile actually hits this window,
+                    // skipping page-table DMA completely for empty intermediate windows.
+                    DataCopyPad(srcPages, srcPageG[int64_t(request) * d.geometry[9] + winOff],
+                                DataCopyExtParams{1, uint32_t(winLen * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    DataCopyPad(resPages, resPageG[int64_t(state) * d.geometry[13] + winOff],
+                                DataCopyExtParams{1, uint32_t(winLen * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    winPagesLoaded = true;
+                }
+                DataCopyPad(curHost, hostG[rowOff], DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                DataCopyPad(curDev, devG[devOff], DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_V>();
+
+                if (maskOr != 0) {
+                    TranslateBlock128TileVec(
+                        tmpHost, tmpDev, srcPages, resPages, w1, w2, lower5, floats,
+                        vInWin, vValidH, vTmpM, hostRowsLim, maxSrcPage, nullBlock, p1Tile);
+                    Select(curHost.ReinterpretCast<float>(), vInWin, tmpHost.ReinterpretCast<float>(),
+                           curHost.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+                    Select(curDev.ReinterpretCast<float>(), vInWin, tmpDev.ReinterpretCast<float>(),
+                           curDev.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+                    PipeBarrier<PIPE_V>();
+                }
+                if (isLastWin) {
+                    Cast(floats, curHost, RoundMode::CAST_NONE, p1Tile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(vValidH, floats, 0.0f, CMPMODE::GE, p1Tile);
+                    Cast(floats, curDev, RoundMode::CAST_NONE, p1Tile);
+                    PipeBarrier<PIPE_V>();
+                    CompareScalar(vValidD, floats, 0.0f, CMPMODE::GE, p1Tile);
+                    PipeBarrier<PIPE_V>();
+                    Not(vCold.ReinterpretCast<uint16_t>(), vValidD.ReinterpretCast<uint16_t>(), p1MaskHalf);
+                    PipeBarrier<PIPE_V>();
+                    And(vCold.ReinterpretCast<uint16_t>(), vCold.ReinterpretCast<uint16_t>(),
+                        vValidH.ReinterpretCast<uint16_t>(), p1MaskHalf);
+                    PipeBarrier<PIPE_V>();
+                    Select(curStage.ReinterpretCast<float>(), vCold, curHost.ReinterpretCast<float>(),
+                           lower5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+                    uint64_t coldU64 = 0;
+                    GatherMask(w5, curHost, vCold.ReinterpretCast<uint32_t>(), true, uint32_t(p1Tile), params, coldU64);
+                    PipeBarrier<PIPE_V>();
+                    coldCnt += int32_t(coldU64);
+                }
+
+                Sync<HardEvent::V_MTE3>();
+                if (maskOr != 0) {
+                    DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
+                    DataCopyPad(devG[devOff], curDev, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
+                }
+                if (isLastWin) {
+                    DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
+                }
+                Sync<HardEvent::MTE3_V>();
+            }
+            PipeBarrier<PIPE_ALL>();
+        }
         Sync<HardEvent::V_S>();
         return coldCnt;
     }
@@ -2321,8 +2607,15 @@ public:
     // Used by both ProcessCooperative (Step 1B) and ProcessSingleGroupVec (Phase 1B).
     __aicore__ __attribute__((noinline)) void BuildColdHashTableVec()
     {
-        const bool use1024 = (topk % 1024 == 0) && (orderWords >= 9 * 1024) && (extraWords >= 8 * 1024 + 256);
-        const int32_t chunk = use1024 ? 1024 : 512;
+        static_assert(9 * int32_t(kResolverArch22HashBuildWideChunk) <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "BuildColdHashTableVec 1024-wide order[] scratch exceeds kResolverArch22CoopMinOrderWords");
+        static_assert(8 * int32_t(kResolverArch22VecChunk) + 4 * int32_t(kResolverArch22VecMaskWords) <=
+                          int32_t(kResolverArch22CoopMinExtraWords),
+                      "BuildColdHashTableVec 512-wide extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
+        const bool use1024 = (topk % int32_t(kResolverArch22HashBuildWideChunk) == 0) &&
+                             (orderWords >= int32_t(kResolverArch22CoopMinOrderWords)) &&
+                             (extraWords >= 8 * int32_t(kResolverArch22HashBuildWideChunk) + 256);
+        const int32_t chunk = use1024 ? int32_t(kResolverArch22HashBuildWideChunk) : int32_t(kResolverArch22VecChunk);
         const int32_t maskHalf = chunk / 16;
         const int32_t maskWords = maskHalf / 2;
         const int32_t totalElems = (end - first) * topk;
@@ -2607,9 +2900,13 @@ public:
 
         int32_t totalSubHits = 0;
         if (numMyChunks > 0) {
-            constexpr int32_t p2Chunk = 512;
+            constexpr int32_t p2Chunk = int32_t(kResolverArch22VecChunk);
             constexpr int32_t p2MaskHalf = p2Chunk / 16;
-            constexpr int32_t p2MaskWords = p2MaskHalf / 2;
+            constexpr int32_t p2MaskWords = int32_t(kResolverArch22VecMaskWords);
+            static_assert(12 * p2Chunk + 6 * p2MaskWords <= int32_t(kResolverArch22CoopMinOrderWords),
+                          "CoopScanTagsVec order[] scratch exceeds kResolverArch22CoopMinOrderWords");
+            static_assert(3 * p2Chunk <= int32_t(kResolverArch22CoopMinExtraWords),
+                          "CoopScanTagsVec extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
             LocalTensor<int32_t> tagBufs[2] = {order[0], order[p2Chunk]};
             auto tSafe = order[2 * p2Chunk];
             auto tA = order[3 * p2Chunk];
@@ -2740,7 +3037,8 @@ public:
             auto mBuf = io[0];
             mBuf.SetValue(0, totalSubHits);
             Sync<HardEvent::S_MTE3>();
-            DataCopyPad(ws.metaG[64 + sub * 16 + 1], mBuf, DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
+            DataCopyPad(ws.metaG[kResolverArch22MetaZone1Off + sub * kResolverArch22MetaSlotWords + 1], mBuf,
+                        DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
             Sync<HardEvent::MTE3_S>();
         }
     }
@@ -2756,13 +3054,14 @@ public:
     {
         Duplicate(values, int16_t(-1), hashSize);
         PipeBarrier<PIPE_V>();
-        DataCopyPad(order[0], ws.metaG[64], DataCopyExtParams{1, uint32_t(s2K * 16 * sizeof(int32_t)), 0, 0, 0},
+        DataCopyPad(order[0], ws.metaG[kResolverArch22MetaZone1Off],
+                    DataCopyExtParams{1, uint32_t(s2K * kResolverArch22MetaSlotWords * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
         Sync<HardEvent::V_S>();
         int32_t activeCnt = 0;
         for (int32_t s = 0; s < s2K; ++s) {
-            const int32_t cVal = order.GetValue(s * 16 + 1);
+            const int32_t cVal = order.GetValue(s * int32_t(kResolverArch22MetaSlotWords) + 1);
             if (cVal > 0) {
                 io.SetValue(activeCnt * 2 + 0, s);
                 io.SetValue(activeCnt * 2 + 1, cVal);
@@ -2771,18 +3070,23 @@ public:
         }
         auto *valuesPtr = reinterpret_cast<__ubuf__ int16_t *>(values.GetPhyAddr());
         int32_t uniqueHits = 0, totalHits = 0;
-        constexpr int32_t kMergeChunk = 2048;
+        constexpr int32_t kMergeChunk = int32_t(kResolverArch22Step2MergeChunk);
+        constexpr int32_t kTaskListOff = int32_t(kResolverArch22MaxStep2Cores) * 2;
+        static_assert(kTaskListOff + int32_t(kResolverArch22MaxStep2MergeTasks) * 2 <= 2 * kTile,
+                      "Step 2 merge task list exceeds ioBuffer");
+        static_assert(2 * kMergeChunk <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "Step 2 merge ping-pong buffers exceed kResolverArch22CoopMinOrderWords");
         LocalTensor<int32_t> mergeBufs[2] = {order[0], order[kMergeChunk]};
         int32_t taskCnt = 0;
         for (int32_t ai = 0; ai < activeCnt; ++ai) {
             const int32_t s = io.GetValue(ai * 2 + 0);
             const int32_t cnt = io.GetValue(ai * 2 + 1);
             const int32_t sOff = s < s2Rem ? s * (s2Q + 1) : s2Rem * (s2Q + 1) + (s - s2Rem) * s2Q;
-            const int32_t wsP2Base32 = sOff * 512;
+            const int32_t wsP2Base32 = sOff * int32_t(kResolverArch22VecChunk);
             for (int32_t off = 0; off < cnt; off += kMergeChunk) {
                 const int32_t n = cnt - off < kMergeChunk ? cnt - off : kMergeChunk;
-                io.SetValue(64 + taskCnt * 2 + 0, wsP2Base32 + off);
-                io.SetValue(64 + taskCnt * 2 + 1, n);
+                io.SetValue(kTaskListOff + taskCnt * 2 + 0, wsP2Base32 + off);
+                io.SetValue(kTaskListOff + taskCnt * 2 + 1, n);
                 totalHits += n;
                 ++taskCnt;
             }
@@ -2793,8 +3097,8 @@ public:
             static constexpr event_t kMgEv[2] = {EVENT_ID0, EVENT_ID1};
             Sync<HardEvent::S_MTE2>();
             const int32_t lastIdx = taskCnt - 1;
-            DataCopyPad(mergeBufs[0], ws.p2HitsG[io.GetValue(64 + lastIdx * 2)],
-                        DataCopyExtParams{1, uint32_t(io.GetValue(64 + lastIdx * 2 + 1) * sizeof(int32_t)), 0, 0, 0},
+            DataCopyPad(mergeBufs[0], ws.p2HitsG[io.GetValue(kTaskListOff + lastIdx * 2)],
+                        DataCopyExtParams{1, uint32_t(io.GetValue(kTaskListOff + lastIdx * 2 + 1) * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             SetFlag<HardEvent::MTE2_S>(kMgEv[0]);
             for (int32_t step = 0; step < taskCnt; ++step) {
@@ -2804,13 +3108,13 @@ public:
                 if (step + 1 < taskCnt) {
                     if (step >= 1) WaitFlag<HardEvent::S_MTE2>(kMgEv[nxt]);
                     const int32_t tiNxt = ti - 1;
-                    DataCopyPad(mergeBufs[nxt], ws.p2HitsG[io.GetValue(64 + tiNxt * 2)],
-                                DataCopyExtParams{1, uint32_t(io.GetValue(64 + tiNxt * 2 + 1) * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyPad(mergeBufs[nxt], ws.p2HitsG[io.GetValue(kTaskListOff + tiNxt * 2)],
+                                DataCopyExtParams{1, uint32_t(io.GetValue(kTaskListOff + tiNxt * 2 + 1) * sizeof(int32_t)), 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     SetFlag<HardEvent::MTE2_S>(kMgEv[nxt]);
                 }
                 WaitFlag<HardEvent::MTE2_S>(kMgEv[cur]);
-                const int32_t n = io.GetValue(64 + ti * 2 + 1);
+                const int32_t n = io.GetValue(kTaskListOff + ti * 2 + 1);
                 auto *mp = reinterpret_cast<const __ubuf__ uint32_t *>(mergeBufs[cur].GetPhyAddr());
                 int32_t i = n - 1;
                 for (; i >= 3; i -= 4) {
@@ -2839,7 +3143,7 @@ public:
         auto *ordPtr = reinterpret_cast<const __ubuf__ int16_t *>(ordBuf.GetPhyAddr());
         auto *mhPtr = reinterpret_cast<__ubuf__ int16_t *>(missHashBuf.GetPhyAddr());
         int32_t mFound = 0;
-        const int32_t mScratchBase = orderWords - 2624;
+        const int32_t mScratchBase = orderWords - int32_t(kResolverArch22MergeScratchWords);
         if (totalHits == 0) {
             // 100% miss fast path: ws.orderedG already holds exact missHashIdx = ordBuf!
             int32_t i = 0;
@@ -2854,6 +3158,9 @@ public:
             }
             mFound = uniqueCold;
         } else if (uniqueCold <= extraWords * 2 && uniqueCold <= mScratchBase * 2) {
+            static_assert(5 * int32_t(kResolverArch22VecChunk) + int32_t(kResolverArch22VecMaskWords) <=
+                              int32_t(kResolverArch22MergeScratchWords),
+                          "CoopMergeAndExtractMisses scratch exceeds kResolverArch22MergeScratchWords");
             auto h32 = order[mScratchBase + 0];
             auto hOff = order[mScratchBase + 512];
             auto vGathered = order[mScratchBase + 1024].ReinterpretCast<int16_t>();
@@ -2964,7 +3271,11 @@ public:
         const int32_t cEnd = ((w + 1) * totalLruChunks) / p3W;
         const int32_t myLruChunks = cEnd - cStart;
         int32_t hSub = 0, mSub = 0, errSub = 0;
-        constexpr int32_t p3Chunk = 512;
+        constexpr int32_t p3Chunk = int32_t(kResolverArch22VecChunk);
+        static_assert(4112 + int32_t(kResolverArch22VecMaskWords) <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "CoopPartitionLruWorker order[] scratch exceeds kResolverArch22CoopMinOrderWords");
+        static_assert(1024 + 8 <= int32_t(kResolverArch22CoopMinExtraWords),
+                      "CoopPartitionLruWorker extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
         const int32_t hitBitmapBytes = ((hot + 255) / 256) * 32;
         auto hitBitmap16 = extra[0].ReinterpretCast<uint16_t>();
         auto bitLut16 = extra[1024].ReinterpretCast<uint16_t>();
@@ -3125,7 +3436,8 @@ public:
         mBuf.SetValue(1, mSub);
         mBuf.SetValue(2, errSub);
         Sync<HardEvent::S_MTE3>();
-        DataCopyPad(ws.metaG[320 + w * 16], mBuf, DataCopyExtParams{1, uint32_t(3 * sizeof(int32_t)), 0, 0, 0});
+        DataCopyPad(ws.metaG[kResolverArch22MetaZone2Off + w * kResolverArch22MetaSlotWords], mBuf,
+                    DataCopyExtParams{1, uint32_t(3 * sizeof(int32_t)), 0, 0, 0});
         Sync<HardEvent::MTE3_S>();
     }
 
@@ -3242,7 +3554,13 @@ public:
             for (int32_t z = misses; z < evPadEnd; ++z) evPadPtr[z] = 0;
         }
         // Double-buffered 512-wide PIPE_V swapHostG + swapDevG!
-        // values[] has >= 4096 int32s (8192 for hashSize=16384), extra[] has >= 4224 int32s.
+        // values[] has >= kResolverArch22SwapListValuesWords int32s (kResolverArch22CoopMinHashSize int16s).
+        constexpr int32_t swChunk = int32_t(kResolverArch22VecChunk);
+        static_assert(8 * swChunk == int32_t(kResolverArch22SwapListValuesWords) &&
+                          int32_t(kResolverArch22SwapListValuesWords) * 2 <= int32_t(kResolverArch22CoopMinHashSize),
+                      "CoopEmitSwapListsVec values[] scratch exceeds kResolverArch22CoopMinHashSize");
+        static_assert(swChunk <= int32_t(kResolverArch22CoopMinExtraWords),
+                      "CoopEmitSwapListsVec extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
         auto valAsI32 = values.ReinterpretCast<int32_t>();
         auto blkTile = valAsI32[0];
         PreloadHotBlocks(blkTile);
@@ -3345,8 +3663,8 @@ public:
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
         }
-        constexpr int32_t kTagScatterThreshold = 64;
-        const bool canBulkTags = (misses > kTagScatterThreshold) && (hot <= hashSize) &&
+        const int32_t tagScatterThreshold = TagScatterThreshold(hot);
+        const bool canBulkTags = (misses > tagScatterThreshold) &&
                                  (((misses + 63) & ~63) <= orderWords) && (misses <= extraWords * 2);
         if (!canBulkTags) {
             auto evictSlots16 = order.ReinterpretCast<int16_t>();
@@ -3430,19 +3748,45 @@ public:
                 PipeBarrier<PIPE_V>();
             }
             Sync<HardEvent::V_S>();
-            Sync<HardEvent::S_MTE2>();
-            DataCopyPad(keys, globalTags[tagRowBase],
-                        DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
-                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-            Sync<HardEvent::MTE2_S>();
             auto *keysPtr = reinterpret_cast<__ubuf__ int32_t *>(keys.GetPhyAddr());
             auto *evPtr = reinterpret_cast<const __ubuf__ int16_t *>(evictSlots16.GetPhyAddr());
             auto *shPtr = reinterpret_cast<const __ubuf__ int32_t *>(order.GetPhyAddr());
-            ScatterTagsInUb4x(keysPtr, evPtr, shPtr, misses);
-            Sync<HardEvent::S_MTE3>();
-            DataCopyPad(globalTags[tagRowBase], keys,
-                        DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0});
-            Sync<HardEvent::MTE3_S>();
+            if (hot <= hashSize) {
+                Sync<HardEvent::S_MTE2>();
+                DataCopyPad(keys, globalTags[tagRowBase],
+                            DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_S>();
+                ScatterTagsInUb4x(keysPtr, evPtr, shPtr, misses);
+                Sync<HardEvent::S_MTE3>();
+                DataCopyPad(globalTags[tagRowBase], keys,
+                            DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0});
+                Sync<HardEvent::MTE3_S>();
+            } else {
+                for (int32_t seg = 0; seg < hot; seg += hashSize) {
+                    const int32_t segLen = (hot - seg < hashSize) ? (hot - seg) : hashSize;
+                    const int32_t segEnd = seg + segLen;
+                    Sync<HardEvent::S_MTE2>();
+                    DataCopyPad(keys, globalTags[tagRowBase + seg],
+                                DataCopyExtParams{1, uint32_t(segLen * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    Sync<HardEvent::MTE2_S>();
+                    bool dirty = false;
+                    for (int32_t i = 0; i < misses; ++i) {
+                        const int32_t sl = int32_t(evPtr[i]);
+                        if (sl >= seg && sl < segEnd) {
+                            keysPtr[sl - seg] = shPtr[i];
+                            dirty = true;
+                        }
+                    }
+                    if (dirty) {
+                        Sync<HardEvent::S_MTE3>();
+                        DataCopyPad(globalTags[tagRowBase + seg], keys,
+                                    DataCopyExtParams{1, uint32_t(segLen * sizeof(int32_t)), 0, 0, 0});
+                        Sync<HardEvent::MTE3_S>();
+                    }
+                }
+            }
         }
     }
 
@@ -3460,28 +3804,14 @@ public:
         const int32_t k = blockDim / G;  // >= 2 guaranteed by caller
         const int32_t myGroup = (b < G * k) ? (b / k) : -1;
         const int32_t sub = (myGroup >= 0) ? (b % k) : -1;
-        // Discover (myFirst, myEnd) from io[0..validRows) before Publish(false) reuses io[].
+        // Discover (myFirst, myEnd) before Publish(false) reuses io[].
         int32_t myFirst = 0, myEnd = 0;
         if (myGroup >= 0) {
             if (!d.pointers[1]) {
                 myFirst = myGroup;
                 myEnd = myGroup + 1;
             } else {
-                int32_t groups = 0, previous = -1;
-                myFirst = -1;
-                myEnd = validRows;
-                for (int32_t row = 0; row < validRows; ++row) {
-                    const int32_t req = io.GetValue(row);
-                    if (row == 0 || req != previous) {
-                        if (groups == myGroup) myFirst = row;
-                        else if (groups == myGroup + 1) {
-                            myEnd = row;
-                            break;
-                        }
-                        ++groups;
-                    }
-                    previous = req;
-                }
+                FindGroupBounds(validRows, myGroup, validRows <= 2 * kTile, myFirst, myEnd);
             }
         }
 
@@ -3493,27 +3823,21 @@ public:
             Publish(false);
         }
 
-        // Compute per-group GM workspace pointers (64-byte aligned, identical to tiling.cpp).
-        const uint64_t wsKeysBytes = (uint64_t(hashSize) * sizeof(int32_t) + 63ULL) & ~63ULL;
-        const uint64_t wsValuesBytes = (uint64_t(hashSize) * sizeof(int16_t) + 63ULL) & ~63ULL;
-        const uint64_t wsOrderedBytes = (uint64_t(hashSize) * sizeof(int16_t) + 63ULL) & ~63ULL;
-        const uint64_t wsBitmapBytes = ((((uint64_t(hot) + 255ULL) / 256ULL) * 32ULL) + 63ULL) & ~63ULL;
-        const uint64_t wsP2HitsBytes = (uint64_t(hot) * sizeof(int32_t) + 63ULL) & ~63ULL;
-        const uint64_t wsP3EvictBytes = (uint64_t(hot) * sizeof(int16_t) + 63ULL) & ~63ULL;
-        const uint64_t wsP3HitsBytes = (uint64_t(hot) * sizeof(int16_t) + 63ULL) & ~63ULL;
+        // Compute per-group GM workspace pointers via shared layout helper (identical to tiling.cpp).
+        const ResolverArch22CoopWsLayout wsLayout = resolver_arch22_coop_ws_layout(
+            uint64_t(hot), uint64_t(hashSize), uint64_t(blockDim));
         const uint64_t wsBase = myGroup >= 0 ? (d.pointers[19] + uint64_t(myGroup) * d.geometry[26]) : 0ULL;
 
         CoopGroupWorkspace ws;
         if (myGroup >= 0) {
-            uint64_t off = wsBase;
-            ws.keysG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(off)); off += wsKeysBytes;
-            ws.valuesG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsValuesBytes;
-            ws.orderedG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsOrderedBytes;
-            ws.bitmapG.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(off)); off += wsBitmapBytes;
-            ws.p2HitsG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(off)); off += wsP2HitsBytes;
-            ws.p3EvictG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsP3EvictBytes;
-            ws.p3HitsG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(off)); off += wsP3HitsBytes;
-            ws.metaG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(off));
+            ws.keysG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(wsBase + wsLayout.keys_off));
+            ws.valuesG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(wsBase + wsLayout.values_off));
+            ws.orderedG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(wsBase + wsLayout.ordered_off));
+            ws.bitmapG.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(wsBase + wsLayout.bitmap_off));
+            ws.p2HitsG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(wsBase + wsLayout.p2_hits_off));
+            ws.p3EvictG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(wsBase + wsLayout.p3_evict_off));
+            ws.p3HitsG.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(wsBase + wsLayout.p3_hits_off));
+            ws.metaG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(wsBase + wsLayout.meta_off));
         }
 
         bool groupActive = false;
@@ -3543,8 +3867,7 @@ public:
         // STEP 1A: Parallel 512-tile translation across all k cores.
         const bool canWaveCold = (blockDim * 8 <= hot) && (blockDim * 8 <= orderWords);
         GlobalTensor<int32_t> wsWaveColdG;
-        wsWaveColdG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
-            d.pointers[19] + wsKeysBytes + wsValuesBytes + wsOrderedBytes + wsBitmapBytes));
+        wsWaveColdG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[19] + wsLayout.p2_hits_off));
         int32_t coldCntSub = 0;
         if (groupActive) {
             const int32_t totalTiles = (end - first) * (topk / 512);
@@ -3562,7 +3885,8 @@ public:
             auto mBuf = io[0];
             mBuf.SetValue(0, coldCntSub);
             Sync<HardEvent::S_MTE3>();
-            DataCopyPad(ws.metaG[64 + sub * 16], mBuf, DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
+            DataCopyPad(ws.metaG[kResolverArch22MetaZone1Off + sub * kResolverArch22MetaSlotWords], mBuf,
+                        DataCopyExtParams{1, uint32_t(sizeof(int32_t)), 0, 0, 0});
             Sync<HardEvent::MTE3_S>();
         }
 
@@ -3595,8 +3919,12 @@ public:
         }
 
         // STEP 1B: Leader (sub == 0) builds cold hash table; workers (sub > 0) prefetch globalTags chunk 0.
-        const int32_t totalTagChunks = hot / 512;
-        const int32_t s2MaxK = totalTagChunks > 14 ? 14 : totalTagChunks;
+        // Aim for kResolverArch22Step2ChunksPerCore chunks/core (double buffering) up to kResolverArch22MaxStep2Cores.
+        const int32_t totalTagChunks = hot / int32_t(kResolverArch22VecChunk);
+        const int32_t s2Div = totalTagChunks / int32_t(kResolverArch22Step2ChunksPerCore);
+        const int32_t s2Target = s2Div > 1 ? s2Div : 1;
+        const int32_t s2MaxK = s2Target < int32_t(kResolverArch22MaxStep2Cores)
+            ? s2Target : int32_t(kResolverArch22MaxStep2Cores);
         const int32_t s2K = k < s2MaxK ? k : s2MaxK;
         const int32_t s2Q = s2K > 0 ? (totalTagChunks / s2K) : 0;
         const int32_t s2Rem = s2K > 0 ? (totalTagChunks % s2K) : 0;
@@ -3612,12 +3940,13 @@ public:
             if (canWaveCold) {
                 references = myGroupCold;
             } else {
-                DataCopyPad(order[0], ws.metaG[64], DataCopyExtParams{1, uint32_t(k * 16 * sizeof(int32_t)), 0, 0, 0},
+                DataCopyPad(order[0], ws.metaG[kResolverArch22MetaZone1Off],
+                            DataCopyExtParams{1, uint32_t(k * kResolverArch22MetaSlotWords * sizeof(int32_t)), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>();
                 int32_t totalColdRefs = 0;
                 for (int32_t s = 0; s < k; ++s) {
-                    totalColdRefs += order.GetValue(s * 16);
+                    totalColdRefs += order.GetValue(s * int32_t(kResolverArch22MetaSlotWords));
                 }
                 references = totalColdRefs;
             }
@@ -3685,8 +4014,13 @@ public:
         SyncAll<true>();
 
         // STEP 3: Leader merges tag hits & extracts misses; workers (1..p3W) partition LRU in parallel.
-        const int32_t totalLruChunks = hot / 512;
-        const int32_t p3W = (k >= 2) ? ((k - 1 < 7) ? (k - 1) : 7) : 0;
+        // Aim for kResolverArch22Step3ChunksPerWorker chunks/worker up to kResolverArch22MaxStep3Workers.
+        const int32_t totalLruChunks = hot / int32_t(kResolverArch22VecChunk);
+        const int32_t p3Div = totalLruChunks / int32_t(kResolverArch22Step3ChunksPerWorker);
+        const int32_t p3Target = p3Div > 1 ? p3Div : 1;
+        const int32_t p3Cap = p3Target < int32_t(kResolverArch22MaxStep3Workers)
+            ? p3Target : int32_t(kResolverArch22MaxStep3Workers);
+        const int32_t p3W = (k >= 2) ? ((k - 1 < p3Cap) ? (k - 1) : p3Cap) : 0;
         bool lruInUb = false;
         int32_t lruSubHits = 0, lruSubEvict = 0;
         if (groupActive && groupState == 0) {
@@ -3715,19 +4049,21 @@ public:
             return;
         }
 
+        constexpr int32_t kMetaSlotW = int32_t(kResolverArch22MetaSlotWords);
         DataCopyPad(io[0], ws.metaG[0], DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        DataCopyPad(io[16], ws.metaG[320], DataCopyExtParams{1, uint32_t(p3W * 16 * sizeof(int32_t)), 0, 0, 0},
+        DataCopyPad(io[kMetaSlotW], ws.metaG[kResolverArch22MetaZone2Off],
+                    DataCopyExtParams{1, uint32_t(p3W * kMetaSlotW * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
         const int32_t totalHits = io.GetValue(4);
         misses = io.GetValue(5);
         int32_t sumHits = 0, sumEvict = 0, sumErr = 0;
-        int32_t p3EvCnt[8], p3HtCnt[8];
+        int32_t p3EvCnt[kResolverArch22MaxStep3Workers], p3HtCnt[kResolverArch22MaxStep3Workers];
         for (int32_t w = 0; w < p3W; ++w) {
-            const int32_t hW = io.GetValue(16 + w * 16 + 0);
-            const int32_t eW = io.GetValue(16 + w * 16 + 1);
-            const int32_t rW = io.GetValue(16 + w * 16 + 2);
+            const int32_t hW = io.GetValue(kMetaSlotW + w * kMetaSlotW + 0);
+            const int32_t eW = io.GetValue(kMetaSlotW + w * kMetaSlotW + 1);
+            const int32_t rW = io.GetValue(kMetaSlotW + w * kMetaSlotW + 2);
             p3HtCnt[w] = hW;
             p3EvCnt[w] = eW;
             sumHits += hW;
@@ -3754,7 +4090,7 @@ public:
 
         const bool hasSwap = (misses > 0);
         const bool doesSwapLists = (sub == 0 && hasSwap);
-        const int32_t tagCore = (k >= 2 && misses >= 1536) ? 1 : 0;
+        const int32_t tagCore = (k >= 2 && misses >= int32_t(3 * kResolverArch22VecChunk)) ? 1 : 0;
         const bool doesUpdateTags = (sub == tagCore && hasSwap);
 
         bool doesEmit = false;
@@ -3849,18 +4185,26 @@ public:
                       reinterpret_cast<const __ubuf__ int16_t *>(values.GetPhyAddr()), uniqueCold);
 
         // =====================================================================
-        // PHASE 2: 512-wide double-buffered VecHash2ProbeTags in order[0..7776)
-        //          + hitBitmap at order[7808] + miss rank + swapHostG writeback
+        // PHASE 2: 512-wide double-buffered VecHash2ProbeTags in order[0..kHitBmOff)
+        //          + hitBitmap at order[kHitBmOff] + miss rank + swapHostG writeback
         // =====================================================================
-        constexpr int32_t kHitBmOff = 7808;  // 7808 + 512 = 8320 <= 9216 <= orderWords
+        constexpr int32_t p2Chunk = int32_t(kResolverArch22VecChunk);
+        constexpr int32_t p2MaskWords = (p2Chunk / 16) / 2;
+        constexpr int32_t kP2MaskOff = 15 * p2Chunk;
+        constexpr int32_t kP2MaskCount = 6;
+        // Align to 256 B (64 int32 words) above the Phase 2 scratch tiles and masks (7776 -> 7808).
+        constexpr int32_t kHitBmAlignWords = 256 / int32_t(sizeof(int32_t));
+        constexpr int32_t kHitBmOff =
+            ((kP2MaskOff + kP2MaskCount * p2MaskWords) + (kHitBmAlignWords - 1)) & ~(kHitBmAlignWords - 1);
+        constexpr int32_t kMaxHitBmWords = ((int32_t(kResolverArch22CoopMaxHotSlots) + 255) / 256) * 8;
+        static_assert(kHitBmOff + kMaxHitBmWords <= int32_t(kResolverArch22CoopMinOrderWords),
+                      "ProcessSingleGroupVec hitBitmap exceeds kResolverArch22CoopMinOrderWords");
         const int32_t hitBitmapWords = (hot + 255) / 256 * 8;
         auto hitBitmap = order[kHitBmOff].ReinterpretCast<uint32_t>();
         int32_t totalHits = 0;
         {
             Duplicate(values, int16_t(-1), hSize);
             for (int32_t w = 0; w < hitBitmapWords; ++w) hitBitmap.SetValue(w, uint32_t(0));
-            constexpr int32_t p2Chunk = 512;
-            constexpr int32_t p2MaskWords = (p2Chunk / 16) / 2;
             LocalTensor<int32_t> tagBufs[2] = {order[0 * p2Chunk], order[1 * p2Chunk]};
             auto tSafe = order[2 * p2Chunk];
             auto tA = order[3 * p2Chunk];
@@ -3875,13 +4219,12 @@ public:
             auto fSafe = order[12 * p2Chunk].ReinterpretCast<float>();
             auto tZeros = order[13 * p2Chunk];
             auto collOutBuf = order[14 * p2Chunk];
-            const int32_t mOff = 15 * p2Chunk;
-            auto vPosMask = order[mOff + 0 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vExact0 = order[mOff + 1 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vColl0 = order[mOff + 2 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vExact1 = order[mOff + 3 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vColl1 = order[mOff + 4 * p2MaskWords].ReinterpretCast<uint8_t>();
-            auto vTmpMask = order[mOff + 5 * p2MaskWords].ReinterpretCast<uint8_t>();
+            auto vPosMask = order[kP2MaskOff + 0 * p2MaskWords].ReinterpretCast<uint8_t>();
+            auto vExact0 = order[kP2MaskOff + 1 * p2MaskWords].ReinterpretCast<uint8_t>();
+            auto vColl0 = order[kP2MaskOff + 2 * p2MaskWords].ReinterpretCast<uint8_t>();
+            auto vExact1 = order[kP2MaskOff + 3 * p2MaskWords].ReinterpretCast<uint8_t>();
+            auto vColl1 = order[kP2MaskOff + 4 * p2MaskWords].ReinterpretCast<uint8_t>();
+            auto vTmpMask = order[kP2MaskOff + 5 * p2MaskWords].ReinterpretCast<uint8_t>();
 
             CreateVecIndex(idxTile, int32_t(0), uint32_t(p2Chunk));
             Duplicate(tZeros, int32_t(0), p2Chunk);
@@ -4018,7 +4361,7 @@ public:
         }
 
         // Vectorized 512-wide PIPE_V miss extraction + PIPE_V Gather(keys) + double-buffered swapHostG!
-        // order[0..7808) is 100% free (hitBitmap sits at order[7808]).
+        // order[0..kHitBmOff) is 100% free (hitBitmap sits at order[kHitBmOff]).
         {
             auto *ordPtr = reinterpret_cast<const __ubuf__ int16_t *>(orderedSave16.GetPhyAddr());
             auto *keysPtr = reinterpret_cast<const __ubuf__ int32_t *>(keys.GetPhyAddr());
@@ -4169,15 +4512,24 @@ public:
 
         // =====================================================================
         // PHASE 3: 512-wide double-buffered PartitionLru512Vec -> direct globalLru
-        //   keys[] and extra[] are now 100% free! hitBitmap16 sits at order[7808].
+        //   keys[] and extra[] are now 100% free! hitBitmap16 sits at order[kHitBmOff].
         // =====================================================================
         const bool lruSplitsInKeys = (hot <= hSize);
         auto evictFull16 = keys[0].ReinterpretCast<int16_t>();
         auto hitsFull16 = lruSplitsInKeys ? keys[hot / 2].ReinterpretCast<int16_t>()
-                                          : extra[4160].ReinterpretCast<int16_t>();
+                                          : extra[kResolverArch22LruVecExtraWords].ReinterpretCast<int16_t>();
+        const int32_t evCap = lruSplitsInKeys ? hot : (hSize * 2);
+        const int32_t htCap = lruSplitsInKeys
+            ? hot
+            : (extraWords - int32_t(kResolverArch22LruVecExtraWords)) * 2;
+        const int32_t maxAllowedHits = totalHits < htCap ? totalHits : htCap;
+        bool lruOverflow = false;
         int32_t hits = 0, evictCnt = 0;
         {
-            constexpr int32_t p3Chunk = 512;
+            constexpr int32_t p3Chunk = int32_t(kResolverArch22VecChunk);
+            static_assert(4128 + 32 <= int32_t(kResolverArch22LruVecExtraWords) &&
+                              int32_t(kResolverArch22LruVecExtraWords) <= int32_t(kResolverArch22CoopMinExtraWords),
+                          "PartitionLru512Vec extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
             auto hitBitmap16 = order[kHitBmOff].ReinterpretCast<uint16_t>();
             LocalTensor<int16_t> lruBufs[2] = {
                 extra[0].ReinterpretCast<int16_t>(),
@@ -4239,17 +4591,25 @@ public:
                 if (hc > 0 || mc > 0) {
                     Sync<HardEvent::V_S>();
                     if (hc > 0) {
-                        CopyInt16Fast(htDst + hits, reinterpret_cast<const __ubuf__ int16_t *>(hitOut16.GetPhyAddr()), hc);
-                        hits += hc;
+                        if (hits + hc > maxAllowedHits) {
+                            lruOverflow = true;
+                        } else {
+                            CopyInt16Fast(htDst + hits, reinterpret_cast<const __ubuf__ int16_t *>(hitOut16.GetPhyAddr()), hc);
+                            hits += hc;
+                        }
                     }
                     if (mc > 0) {
-                        CopyInt16Fast(evDst + evictCnt, reinterpret_cast<const __ubuf__ int16_t *>(missOut16.GetPhyAddr()), mc);
-                        evictCnt += mc;
+                        if (evictCnt + mc > evCap) {
+                            lruOverflow = true;
+                        } else {
+                            CopyInt16Fast(evDst + evictCnt, reinterpret_cast<const __ubuf__ int16_t *>(missOut16.GetPhyAddr()), mc);
+                            evictCnt += mc;
+                        }
                     }
                     Sync<HardEvent::S_V>();
                 }
             }
-            if (!ValidateLruMinMax512Vec(minV, maxV, slotF, slot32) ||
+            if (lruOverflow || !ValidateLruMinMax512Vec(minV, maxV, slotF, slot32) ||
                 hits != totalHits || evictCnt != hot - totalHits) {
                 error = -1;
                 Publish(true);
@@ -4304,10 +4664,10 @@ public:
             }
             Sync<HardEvent::V_S>();
 
-            constexpr int32_t kTagScatterThreshold = 64;
+            const int32_t tagScatterThreshold = TagScatterThreshold(hot);
             Sync<HardEvent::MTE3_MTE2>();
             auto *evPtr = reinterpret_cast<const __ubuf__ int16_t *>(evictSlots16.GetPhyAddr());
-            if (misses <= kTagScatterThreshold || hot > hSize) {
+            if (misses <= tagScatterThreshold || hot > hSize) {
                 auto swChunk = keys[0];
                 auto scatterStage = keys[512];
                 auto *shPtr = reinterpret_cast<const __ubuf__ int32_t *>(swChunk.GetPhyAddr());
@@ -4353,6 +4713,71 @@ public:
         CoopEmitRows(first, 1, first, end, references, misses, false, evictSlots16);
     }
 
+    __aicore__ inline static int32_t TagScatterThreshold(int32_t hotSlots)
+    {
+        // Bulk RMW bandwidth scales with hotSlots; keep scatter below ~hotSlots/256 clamped to [16, 128].
+        const int32_t thresh = hotSlots / 256;
+        return thresh < 16 ? 16 : (thresh > 128 ? 128 : thresh);
+    }
+
+    __aicore__ inline void ConfigureWorkSlice(int32_t reqOrderWords)
+    {
+        const int32_t alignedOrd = (reqOrderWords + 7) & ~7;
+        orderWords = alignedOrd < workWords ? alignedOrd : workWords;
+        extraWords = workWords > orderWords ? (workWords - orderWords) : 0;
+        order = work[0];
+        if (extraWords > 0) {
+            extra = work[orderWords];
+        }
+    }
+
+    __aicore__ inline void FindGroupBounds(
+        int32_t validRows, int32_t targetGroup, bool ioHasAllReqs, int32_t &outFirst, int32_t &outEnd)
+    {
+        outFirst = -1;
+        outEnd = validRows;
+        int32_t groups = 0;
+        int32_t prev = -1;
+        if (ioHasAllReqs) {
+            for (int32_t row = 0; row < validRows; ++row) {
+                const int32_t req = io.GetValue(row);
+                if (row == 0 || req != prev) {
+                    if (groups == targetGroup) outFirst = row;
+                    else if (groups == targetGroup + 1) {
+                        outEnd = row;
+                        break;
+                    }
+                    ++groups;
+                }
+                prev = req;
+            }
+            return;
+        }
+        GlobalTensor<int32_t> reqG;
+        reqG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[1]));
+        constexpr int32_t kReqChunk = 2 * kTile;
+        for (int32_t base = 0; base < validRows; base += kReqChunk) {
+            const int32_t cnt = (validRows - base < kReqChunk) ? (validRows - base) : kReqChunk;
+            Sync<HardEvent::S_MTE2>();
+            DataCopyPad(io, reqG[base], DataCopyExtParams{1, uint32_t(cnt * sizeof(int32_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            Sync<HardEvent::MTE2_S>();
+            for (int32_t i = 0; i < cnt; ++i) {
+                const int32_t row = base + i;
+                const int32_t req = io.GetValue(i);
+                if (row == 0 || req != prev) {
+                    if (groups == targetGroup) outFirst = row;
+                    else if (groups == targetGroup + 1) {
+                        outEnd = row;
+                        return;
+                    }
+                    ++groups;
+                }
+                prev = req;
+            }
+        }
+    }
+
     __aicore__ inline void ProcessCoopEntry()
     {
         int32_t validRows = rows;
@@ -4366,7 +4791,7 @@ public:
             const int32_t stateRows = int32_t(d.geometry[5]);
             const int32_t tagRows = int32_t(d.geometry[6]);
             bool cachedStates = false;
-            if (validRows > 0 && d.pointers[2] && stateRows > 0 && stateRows <= 512) {
+            if (validRows > 0 && d.pointers[2] && stateRows > 0 && stateRows <= 2 * kTile) {
                 GlobalTensor<int32_t> stG;
                 stG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[2]));
                 DataCopyPad(order[0], stG[0], DataCopyExtParams{1, uint32_t(stateRows * sizeof(int32_t)), 0, 0, 0},
@@ -4390,23 +4815,29 @@ public:
                 } else {
                     GlobalTensor<int32_t> reqG;
                     reqG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[1]));
-                    DataCopyPad(io, reqG[0], DataCopyExtParams{1, uint32_t(validRows * sizeof(int32_t)), 0, 0, 0},
-                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    Sync<HardEvent::MTE2_S>();
+                    constexpr int32_t kReqChunk = 2 * kTile;
                     int32_t prev = -1;
-                    for (int32_t r = 0; r < validRows; ++r) {
-                        const int32_t req = io.GetValue(r);
-                        if (r == 0 || req != prev) {
-                            ++G;
-                            prev = req;
-                            if (allInvalid) {
-                                int32_t st = req;
-                                if (d.pointers[2]) {
-                                    st = (req >= 0 && req < stateRows)
-                                        ? (cachedStates ? order.GetValue(req) : Read<int32_t>(d.pointers[2], req))
-                                        : -1;
+                    for (int32_t base = 0; base < validRows; base += kReqChunk) {
+                        const int32_t cnt = (validRows - base < kReqChunk) ? (validRows - base) : kReqChunk;
+                        if (base > 0) Sync<HardEvent::S_MTE2>();
+                        DataCopyPad(io, reqG[base], DataCopyExtParams{1, uint32_t(cnt * sizeof(int32_t)), 0, 0, 0},
+                                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                        Sync<HardEvent::MTE2_S>();
+                        for (int32_t i = 0; i < cnt; ++i) {
+                            const int32_t r = base + i;
+                            const int32_t req = io.GetValue(i);
+                            if (r == 0 || req != prev) {
+                                ++G;
+                                prev = req;
+                                if (allInvalid) {
+                                    int32_t st = req;
+                                    if (d.pointers[2]) {
+                                        st = (req >= 0 && req < stateRows)
+                                            ? (cachedStates ? order.GetValue(req) : Read<int32_t>(d.pointers[2], req))
+                                            : -1;
+                                    }
+                                    if (st >= 0 && st < tagRows) allInvalid = false;
                                 }
-                                if (st >= 0 && st < tagRows) allInvalid = false;
                             }
                         }
                     }
@@ -4430,15 +4861,17 @@ public:
             // groups independently via ProcessSingleGroup with ZERO SyncAll and ZERO
             // GM workspace traffic. Otherwise, a single cooperative wave (k >= kMinCoopCores)
             // spreads each request group across multiple AIV cores.
-            constexpr int32_t kMinCoopCores = 2;
+            constexpr int32_t kMinCoopCores = int32_t(kResolverArch22MinCoopCores);
             if (G * kMinCoopCores <= blockDim) {
+                // Re-slice unified work[] for cooperative path: order only needs coopOrdW,
+                // maximizing extraWords for large hot buffers (e.g. 24K..32K).
+                ConfigureWorkSlice(int32_t(resolver_arch22_coop_order_words(uint64_t(d.geometry[21]))));
                 ProcessCooperative(validRows, G, blockDim, p1Cols);
                 return;
             }
             // High-concurrency single-core-per-group path (zero SyncAll, zero workspace):
-            // Track whether io[0..validRows) still holds req_ids: Publish(false) and
-            // ProcessSingleGroup* overwrite io, so any subsequent group scan must reload reqG.
-            bool ioReqValid = true;
+            // Track whether io[0..validRows) still holds req_ids when validRows <= 2 * kTile.
+            bool ioReqValid = (validRows <= 2 * kTile);
             // 1. Clear tail graph-padding rows [validRows..rows).
             for (int32_t r = validRows + b; r < rows; r += blockDim) {
                 ResetGroupState();
@@ -4448,34 +4881,24 @@ public:
                 ioReqValid = false;
             }
             // 2. Process assigned request groups g = b, b + blockDim, ...
+            const int32_t maxU = int32_t(d.geometry[21]) < hashSize ? int32_t(d.geometry[21]) : hashSize;
+            const int32_t ordSaveW = ((maxU + 63) & ~63) / 2;
+            const int32_t vecOrdW = ordSaveW > int32_t(kResolverArch22CoopMinOrderWords)
+                ? ordSaveW : int32_t(kResolverArch22CoopMinOrderWords);
+            const int32_t vecExW = workWords > vecOrdW ? (workWords - vecOrdW) : 0;
+            const int32_t minVecExW = ordSaveW > int32_t(kResolverArch22CoopMinExtraWords)
+                ? ordSaveW : int32_t(kResolverArch22CoopMinExtraWords);
+            const bool hasVecSingleUb =
+                (workWords >= vecOrdW) && (vecExW >= minVecExW) &&
+                ((hot <= hashSize) ||
+                 (hot / 2 <= hashSize &&
+                  vecExW >= int32_t(kResolverArch22LruVecExtraWords) + ordSaveW));
             for (int32_t g = b; g < G; g += blockDim) {
                 int32_t gFirst = g;
                 int32_t gEnd = g + 1;
                 if (d.pointers[1]) {
-                    if (!ioReqValid) {
-                        GlobalTensor<int32_t> reqG;
-                        reqG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[1]));
-                        Sync<HardEvent::S_MTE2>();
-                        DataCopyPad(io, reqG[0], DataCopyExtParams{1, uint32_t(validRows * sizeof(int32_t)), 0, 0, 0},
-                                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                        Sync<HardEvent::MTE2_S>();
-                        ioReqValid = true;
-                    }
-                    int32_t groups = 0, prev = -1;
-                    gFirst = -1;
-                    gEnd = validRows;
-                    for (int32_t row = 0; row < validRows; ++row) {
-                        const int32_t req = io.GetValue(row);
-                        if (row == 0 || req != prev) {
-                            if (groups == g) gFirst = row;
-                            else if (groups == g + 1) {
-                                gEnd = row;
-                                break;
-                            }
-                            ++groups;
-                        }
-                        prev = req;
-                    }
+                    FindGroupBounds(validRows, g, ioReqValid, gFirst, gEnd);
+                    ioReqValid = (validRows <= 2 * kTile);
                 }
                 if (gFirst >= 0 && gFirst < gEnd) {
                     ioReqValid = false;
@@ -4487,12 +4910,14 @@ public:
                         Publish(false);
                     } else if (!PublishResident()) {
                         const bool canVecSingle =
+                            hasVecSingleUb &&
                             request >= 0 && request < int32_t(d.geometry[7]) &&
-                            state >= 0 && state < int32_t(d.geometry[11]) &&
-                            ((hot <= hashSize) || (hot / 2 <= hashSize && extraWords >= 4160 + hot / 2));
+                            state >= 0 && state < int32_t(d.geometry[11]);
                         if (canVecSingle) {
+                            ConfigureWorkSlice(vecOrdW);
                             ProcessSingleGroupVec(p1Cols);
                         } else {
+                            ConfigureWorkSlice(int32_t(resolver_arch22_order_words(uint64_t(hot))));
                             ProcessSingleGroup();
                         }
                     }
@@ -4575,8 +5000,8 @@ public:
             windowColumns > 0 && orderWords >= kPageBase + 2 * windowColumns &&
             topk >= 64 && topk % 64 == 0 &&
             request >= 0 && request < d.geometry[7] &&
-            state >= 0 && state < d.geometry[11] && d.geometry[3] <= (1 << 24) &&
-            d.geometry[8] <= int64_t(INT32_MAX) / 128 &&
+            state >= 0 && state < d.geometry[11] && d.geometry[3] <= kResolverFp32ExactLimit &&
+            d.geometry[8] <= int64_t(INT32_MAX) / int64_t(kResolverArch22FastBlockSize) &&
             // At 2^24 an adjacent int32 block ID can round to the sentinel.
             d.geometry[15] < kResidentNullBlockFp32Limit;
         // The union pass already computes host and device per reference, so it
@@ -4832,7 +5257,9 @@ public:
         globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
         const int64_t lruRowBase = int64_t(state) * hot;
         int32_t hits = 0, evictable = 0;
-        const bool vecLegacyLru = (hot % 512 == 0) && (hot <= 32766) && (extraWords >= 4160);
+        const bool vecLegacyLru = (hot % int32_t(kResolverArch22VecChunk) == 0) &&
+                                  (hot <= int32_t(kResolverArch22CoopMaxHotSlots)) &&
+                                  (extraWords >= int32_t(kResolverArch22LruVecExtraWords));
         if (vecLegacyLru) {
             constexpr int32_t p3Chunk = 512;
             auto hitBitmap16 = order[permWords].ReinterpretCast<uint16_t>();
@@ -4980,7 +5407,8 @@ public:
         int32_t tagSlots[kTagBatch];
         int32_t rank = 0, buffered = 0, tagCount = 0;
         const int64_t swapBase = int64_t(first) * topk;
-        const bool bulkTagRmw = vecEmitGM && d.pointers[6] && d.pointers[12] && hot <= hashSize && misses > 128;
+        const bool bulkTagRmw = vecEmitGM && d.pointers[6] && d.pointers[12] &&
+                                hot <= hashSize && misses > TagScatterThreshold(hot);
         if (vecEmitGM) {
             EmitHandoff(emitBase, vecEmitMask, vecEmitTagStage, bulkTagRmw);
             if (bulkTagRmw) {
@@ -5111,10 +5539,13 @@ public:
         int32_t remaining = hot - hits - misses;
         // Write back globalLru using 2 x 4 KiB Ping-Pong buffers above perm[]
         // (order[permWords .. permWords + 2048), always <= 10 * kTile).
-        constexpr int32_t kLruOutChunk = 2048;  // 4 KiB = 1024 int32 words
+        constexpr int32_t kLruOutChunk = 2048;
+        constexpr int32_t kLruOutChunkWords = kLruOutChunk / int32_t(sizeof(int32_t) / sizeof(int16_t));
+        static_assert(2 * kLruOutChunkWords <= int32_t(kResolverArch22OrderScratchWords),
+                      "Legacy LRU ping-pong buffers exceed order scratch above perm[]");
         LocalTensor<int16_t> lruOutBufs[2] = {
             order[permWords].ReinterpretCast<int16_t>(),
-            order[permWords + 1024].ReinterpretCast<int16_t>(),
+            order[permWords + kLruOutChunkWords].ReinterpretCast<int16_t>(),
         };
         bool lruBusy[2] = {false, false};
         int32_t lruBufIdx = 0;
@@ -5337,7 +5768,7 @@ public:
 
 private:
     const HiSparseArch22Descriptor &d;
-    int32_t rows, topk, hot, hashSize, permWords, orderWords, valuesBytes, extraWords = 0;
+    int32_t rows, topk, hot, hashSize, permWords, workWords = 0, orderWords = 0, valuesBytes, extraWords = 0;
     int32_t first = 0, end = 0, request = -1, state = -1;
     int32_t references = 0, uniqueCold = 0, misses = 0, error = 0;
     bool hotBlkCached = false;
@@ -5347,8 +5778,8 @@ private:
     uint32_t hashKeepShift = 0;
     // Last valid page/block-table entries cached by Translate/Physical.
     int32_t reqCol = -1, reqPage = 0, stCol = -1, stPage = 0, blkCol = -1, blkPage = 0;
-    TBuf<TPosition::VECCALC> keysBuffer, valuesBuffer, orderBuffer, ioBuffer, extraBuffer;
-    LocalTensor<int32_t> keys, order, io, extra, hotBlkCache;
+    TBuf<TPosition::VECCALC> keysBuffer, valuesBuffer, workBuffer, ioBuffer;
+    LocalTensor<int32_t> keys, work, order, io, extra, hotBlkCache;
     LocalTensor<int16_t> values;
 };
 
