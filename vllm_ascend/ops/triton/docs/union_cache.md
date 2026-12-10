@@ -99,8 +99,10 @@ dispatch. See the [Triton implementation](../qwen4_exp/union_cache.py),
 
 ## Test cases
 
-Run the planner tests and the A5 single-device tests from the repository root.
-The shared-prefix attention comparison also requires the Ascend custom operators.
+Run the planner unit tests and the single-device NPU tests from the repository
+root (`test_qwen4_exp_union_cache.py` targets A5 MXFP8; `test_qwen4_exp_c8.py`
+requires A2/A3 INT8 sparse-attention hardware). The shared-prefix attention
+comparison also requires the Ascend custom operators.
 
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
