@@ -1,0 +1,8 @@
+pr: 25455
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missing checkpoint weights in redundant expert slots when using EPLB
+      with DeepSeek V4.1 DSpark drafts or GLM-5.2 and GLM-5.3 MoE DSA MTP
+      drafts. Missing weights could cause incorrect predictions when tokens
+      were routed to the affected replicas.

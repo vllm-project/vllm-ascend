@@ -598,6 +598,37 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
 
 
+def test_draft_loads_local_redundant_down_proj(monkeypatch):
+    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
+    torch.nn.Module.__init__(draft.model)
+    draft.model.config = draft.config = SimpleNamespace(n_routed_experts=1, num_hidden_layers=3, num_attention_heads=1)
+    draft.model.num_dspark_layers = 1
+    draft.num_redundant_experts = 1
+    layer = torch.nn.Module()
+    draft.model.layers = torch.nn.ModuleDict({"3": layer})
+    layer.mlp = torch.nn.Module()
+    layer.mlp.experts = torch.nn.Module()
+    routed = layer.mlp.experts.routed_experts = torch.nn.Module()
+    routed.w2_weight = torch.nn.Parameter(torch.tensor(-1.0), requires_grad=False)
+
+    def load_on_replica_rank(param, value, name, *, expert_id, shard_id, return_success):
+        assert shard_id == "w2" and return_success
+        if expert_id == 0:
+            return False
+        assert expert_id == 1
+        param.data.copy_(value)
+        return True
+
+    routed.w2_weight.weight_loader = load_on_replica_rank
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_rank", lambda: 0)
+    loaded = draft.load_weights([("mtp.0.ffn.experts.0.w2.weight", torch.tensor(5.0))])
+    assert loaded == {"model.layers.3.mlp.experts.routed_experts.w2_weight"}
+    assert routed.w2_weight.item() == 5.0
+
+
 def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch):
     load_calls = []
 
@@ -613,7 +644,8 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch):
         "model.context_wkv_proj.weight": merged_param,
     }
     model = SimpleNamespace(
-        model=SimpleNamespace(num_dspark_layers=1, get_expert_mapping=lambda: []),
+        model=SimpleNamespace(num_dspark_layers=1, get_expert_mapping=lambda *, num_redundant_experts: []),
+        num_redundant_experts=0,
         config=SimpleNamespace(num_attention_heads=1),
         rotation_path=None,
         named_parameters=lambda: params.items(),

@@ -47,6 +47,7 @@ else:
 # left to rebind on Ascend.
 
 import vllm_ascend.patch.worker.patch_kimi_k25  # noqa
+import vllm_ascend.patch.worker.patch_deepseek_mtp  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
 
 import vllm_ascend.patch.worker.patch_fused_moe  # noqa
