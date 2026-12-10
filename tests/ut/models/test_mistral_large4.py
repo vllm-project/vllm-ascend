@@ -331,17 +331,13 @@ def test_global_sp_eligibility_does_not_reject_the_upstream_moe_layout():
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("moe_sp", [False, True])
-def test_flashcomm_constructor_selection_is_scoped(monkeypatch, enabled, moe_sp):
+def test_flashcomm_constructor_selection_is_scoped(enabled):
     from vllm.models.mistral.mistral_large4.amd import model as upstream_model
 
     original_moe = upstream_model.MistralMoE
     original_attention = upstream_model.MistralMLAAttention
-    monkeypatch.setattr(ml4, "get_ascend_config", lambda: SimpleNamespace(enable_mistral_moe_sp=moe_sp))
     with ml4._use_ascend_mistral_layers(_vllm_config(use_sequence_parallel_moe=enabled)):
-        assert upstream_model.MistralMoE is (
-            ml4.AscendMistralSequenceParallelMoE if enabled and moe_sp else original_moe
-        )
+        assert upstream_model.MistralMoE is (ml4.AscendMistralSequenceParallelMoE if enabled else original_moe)
         assert upstream_model.MistralMLAAttention is ml4.AscendMistralMLAAttention
     assert upstream_model.MistralMoE is original_moe
     assert upstream_model.MistralMLAAttention is original_attention
@@ -407,13 +403,13 @@ class _FlashCommAttention(torch.nn.Module):
 
 
 class _FlashCommLayer(torch.nn.Module):
-    def __init__(self, is_moe, rank, world_size, use_moe_sp):
+    def __init__(self, is_moe, rank, world_size, use_sp):
         super().__init__()
         self.input_layernorm = _FlashCommNorm()
         self.post_attention_layernorm = _FlashCommNorm()
         self.self_attn = _FlashCommAttention(rank, world_size)
         if is_moe:
-            moe_cls = ml4.AscendMistralSequenceParallelMoE if use_moe_sp else ml4.MistralMoE
+            moe_cls = ml4.AscendMistralSequenceParallelMoE if use_sp else ml4.MistralMoE
             self.mlp = moe_cls.__new__(moe_cls)
             torch.nn.Module.__init__(self.mlp)
             self.mlp.experts = _FlashCommExperts()
@@ -463,11 +459,11 @@ def _check_flashcomm_distributed_layout(rank, world_size, rendezvous):
         for layout in ((False, True, True), (True, False, True), (True,), (False,)):
             for num_tokens in (1, 3, 8):
                 models = []
-                for use_sp, use_moe_sp in ((False, False), (True, True), (True, False)):
+                for use_sp in (False, True):
                     model = ml4.MistralLarge4Model.__new__(ml4.MistralLarge4Model)
                     torch.nn.Module.__init__(model)
                     model.layers = torch.nn.ModuleList(
-                        [_FlashCommLayer(is_moe, rank, world_size, use_moe_sp) for is_moe in layout]
+                        [_FlashCommLayer(is_moe, rank, world_size, use_sp) for is_moe in layout]
                     )
                     model.norm = _FlashCommNorm()
                     model.rotary_emb = None

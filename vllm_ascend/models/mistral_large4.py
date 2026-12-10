@@ -101,7 +101,6 @@ from vllm.models.mistral.mistral_large4.amd.model import (
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -835,13 +834,7 @@ class AscendMistralFlashCommModel(MistralLarge4Model):
                 hidden_states = layer.self_attn(positions, attn_input, log_positions, self.rotary_emb)
                 hidden_states = sp_reduce_scatter(hidden_states)
                 hidden_states, residual = layer.post_attention_layernorm(hidden_states, residual)
-                if isinstance(layer.mlp, AscendMistralSequenceParallelMoE):
-                    hidden_states = layer.mlp(hidden_states)
-                else:
-                    # Diagnostic fallback: retain attention/norm SP while
-                    # running the original MoE on full token rows.
-                    hidden_states = sp_all_gather(hidden_states)[:num_tokens]
-                    hidden_states = sp_shard(layer.mlp(hidden_states))
+                hidden_states = layer.mlp(hidden_states)
             else:
                 hidden_states, residual = layer(positions, hidden_states, residual, log_positions, self.rotary_emb)
         if self.end_layer < len(self.layers):
@@ -917,11 +910,7 @@ def _use_ascend_mistral_layers(vllm_config: VllmConfig | None = None) -> Iterato
     original_moe = upstream_model.MistralMoE
     try:
         upstream_model.MistralMLAAttention = AscendMistralMLAAttention
-        if (
-            vllm_config is not None
-            and vllm_config.parallel_config.use_sequence_parallel_moe
-            and get_ascend_config().enable_mistral_moe_sp
-        ):
+        if vllm_config is not None and vllm_config.parallel_config.use_sequence_parallel_moe:
             upstream_model.MistralMoE = AscendMistralSequenceParallelMoE
         yield
     finally:

@@ -2398,19 +2398,19 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_mistral_moe_sp_can_be_disabled_without_disabling_flashcomm(self, mock_fix):
-        vc = VllmConfig()
-        vc.model_config.hf_text_config.model_type = "mistral_large4"
-        vc.parallel_config.enable_expert_parallel = True
-        vc.parallel_config.tensor_parallel_size = 2
-        vc.parallel_config.all2all_backend = "allgather_reducescatter"
-        vc.additional_config = {"enable_flashcomm1": True, "enable_mistral_moe_sp": False}
+    def test_mistral_large4_flashcomm_disabled_disables_moe_sp(self, mock_fix):
+        with patch.dict(os.environ, {"VLLM_ASCEND_ENABLE_FLASHCOMM1": "0"}):
+            vc = VllmConfig()
+            vc.model_config.hf_text_config.model_type = "mistral_large4"
+            vc.parallel_config.enable_expert_parallel = True
+            vc.parallel_config.tensor_parallel_size = 2
+            vc.parallel_config.all2all_backend = "allgather_reducescatter"
+            vc.additional_config = {"enable_flashcomm1": False}
 
-        config = init_ascend_config(vc)
+            init_ascend_config(vc)
 
-        self.assertFalse(config.enable_mistral_moe_sp)
-        self.assertTrue(vc.parallel_config.use_sequence_parallel_moe)
-        self.assertTrue(enable_sp(vc))
+            self.assertFalse(vc.parallel_config.use_sequence_parallel_moe)
+            self.assertFalse(enable_sp(vc))
 
     @_clean_up
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=False)
