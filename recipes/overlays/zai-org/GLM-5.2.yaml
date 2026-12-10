@@ -120,6 +120,8 @@ variants:
     - ascend
     - --kv-cache-dtype
     - int8
+    # v0.30.0 accepts underscores and dotted JSON keys; equivalent to
+    # --attention-config '{"indexer_kv_dtype":"int8"}'.
     - --attention_config.indexer_kv_dtype
     - int8
     extra_env:
@@ -424,6 +426,7 @@ presets:
                 decode:
                   dp_size: 16
                   tp_size: 2
+                  # json_args null deletes this key before CLI rendering (Decode PP defaults to 1).
                   pp_size: null
       decode:
         nodes: 2
@@ -489,6 +492,7 @@ presets:
                 decode:
                   dp_size: 16
                   tp_size: 2
+                  # Delete the inherited key; the connector never receives an explicit null.
                   pp_size: null
     runbook: |
       Four A3 nodes: two Prefill hosts (TP16 x PP2, 42/36 layer partition) and two Decode hosts (DP16, eight TP2 engines per host), transferring KV over Ascend Direct via MooncakeConnectorV2 (`engine_id` 0 for Prefill, 2 for Decode). Decode enables `npugraph_ex` with `enable_static_kernel=false`.
