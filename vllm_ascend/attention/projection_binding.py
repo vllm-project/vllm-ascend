@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bind MLA projection attributes to the modules the LoRA manager replaces."""
+"""Projection-reference binding helpers for attention implementations."""
 
 from typing import Any
 

@@ -33,8 +33,8 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 
-from vllm_ascend.attention.mla_projections import MLA_PROJECTION_NAMES
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
+from vllm_ascend.attention.projection_binding import MLA_PROJECTION_NAMES
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 
 

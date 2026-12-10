@@ -51,7 +51,7 @@ from vllm_ascend.attention.flashmla import (
     get_flashmla_ops,
     split_flashmla_requests,
 )
-from vllm_ascend.attention.mla_projections import MLAProjectionMixin
+from vllm_ascend.attention.projection_binding import MLAProjectionMixin
 from vllm_ascend.attention.utils import (
     ATTENTION_UPDATE_MAX_INPUTS,
     MLA_FLASH_SUPPORTED_Q_HEADS,

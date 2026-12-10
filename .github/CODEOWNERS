@@ -94,6 +94,7 @@
 /vllm_ascend/attention/indexer_kpool.py @weijinqian0 @lijiahang226
 /vllm_ascend/attention/mixed_quant_sparse_flash_mla.py @kunpengW-code
 /vllm_ascend/attention/mla_v1.py @hust17yixuan @Dawn952
+# /vllm_ascend/attention/projection_binding.py
 # /vllm_ascend/attention/sfa_kv_offload.py
 /vllm_ascend/attention/sfa_v1.py @lijiahang226
 /vllm_ascend/attention/sparse_flash_mla.py @kunpengW-code 

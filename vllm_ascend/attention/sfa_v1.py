@@ -32,7 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
-from vllm_ascend.attention.mla_projections import MLAProjectionMixin
+from vllm_ascend.attention.projection_binding import MLAProjectionMixin
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
