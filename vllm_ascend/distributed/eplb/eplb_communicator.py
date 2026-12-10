@@ -113,7 +113,20 @@ def _view_layout(view: Any) -> tuple[Any, ...]:
 
 
 def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
-    return [torch.empty_like(view) for view in layer_views]
+    """Return a receive buffer that keeps the layout of every view.
+
+    ``empty_like`` of an ``EplbExpertTensorList`` goes through its
+    ``__torch_function__``, which keeps the ACL storage format and the NZ cast
+    spec of the source; the layout check below turns a silent mismatch into an
+    error at registration.
+    """
+    buffer = [torch.empty_like(view) for view in layer_views]
+    allocated = tuple(_view_layout(tensor) for tensor in buffer)
+    source = tuple(_view_layout(tensor) for tensor in layer_views)
+    assert allocated == source, (
+        f"EPLB receive buffer does not keep the expert layout of its layer: {allocated} vs {source}"
+    )
+    return buffer
 
 
 def _group_receive_buffers(
@@ -122,37 +135,34 @@ def _group_receive_buffers(
 ) -> tuple[list[Sequence[Any]], list[Sequence[Any]]]:
     """Return the receive buffer of every layer, and every distinct buffer.
 
-    ``expert_buffer`` is allocated from the first layer, so the layers sharing
-    its expert layout reuse it when its layout matches that layer. A model
-    mixing quantization formats across MoE layers exports views of other
-    shapes, and each further layout gets a buffer allocated from its first
-    layer so that NZ casts and formats carry over; every further layout thus
-    costs one more full set of receive buffers for all local experts.
+    ``all_expert_weights`` is dense over the MoE layers and indexed by the MoE
+    layer index, the same index upstream uses for ``expert_weights[layer_idx]``.
+    ``expert_buffer`` describes the first of them, so the layers sharing its
+    expert layout reuse it. A model mixing quantization formats across MoE
+    layers exports views of other shapes, and each further layout gets a buffer
+    allocated from its first layer; every further layout thus costs one more
+    full set of receive buffers for all local experts.
+
+    Raises:
+        ValueError: If the expert buffer does not describe the first MoE layer,
+            which would let a layer receive into a buffer of another layout.
     """
-    buffers_by_layer: list[Sequence[Any]] = []
-    group_buffers: list[Sequence[Any]] = []
-    layouts: dict[tuple[Any, ...], Sequence[Any]] = {}
-    if expert_buffer and not all_expert_weights:
+    if not all_expert_weights:
         # No layer views describe the expected layout; the caller owns it.
-        group_buffers.append(expert_buffer)
-    elif expert_buffer:
-        # Upstream allocates the buffer from layer 0 with the same ``empty_like``
-        # as below, so the layouts agree in production. Reuse it only when they
-        # really do: a buffer of another layout must not receive layer 0, and
-        # the replacement allocated below keeps that layer's cast and format.
-        # The replaced buffer stays owned by the caller's model state.
-        buffer_layout = tuple(_view_layout(view) for view in expert_buffer)
-        first_layout = tuple(_view_layout(view) for view in all_expert_weights[0])
-        if buffer_layout == first_layout:
-            layouts[first_layout] = expert_buffer
-            group_buffers.append(expert_buffer)
-        else:
-            logger.warning(
-                "EPLB expert receive buffer does not match the expert layout of the first MoE layer "
-                "(buffer %s vs layer 0 %s); allocating a separate buffer for it",
-                buffer_layout,
-                first_layout,
-            )
+        return [], [expert_buffer] if expert_buffer else []
+    if not expert_buffer:
+        raise ValueError("EPLB needs an expert receive buffer for the first MoE layer")
+    buffer_layout = tuple(_view_layout(view) for view in expert_buffer)
+    first_layout = tuple(_view_layout(view) for view in all_expert_weights[0])
+    if buffer_layout != first_layout:
+        raise ValueError(
+            "EPLB expert receive buffer does not match the expert layout of the first MoE layer: "
+            f"{buffer_layout} vs {first_layout}"
+        )
+
+    buffers_by_layer: list[Sequence[Any]] = []
+    group_buffers: list[Sequence[Any]] = [expert_buffer]
+    layouts: dict[tuple[Any, ...], Sequence[Any]] = {first_layout: expert_buffer}
     for layer_views in all_expert_weights:
         layout = tuple(_view_layout(view) for view in layer_views)
         if layout not in layouts:

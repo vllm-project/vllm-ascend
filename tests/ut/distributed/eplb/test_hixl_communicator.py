@@ -808,22 +808,17 @@ def test_hixl_layers_of_another_expert_layout_get_their_own_receive_buffer():
     assert list(communicator._expert_buffer) == [*shared, *packed]
 
 
-def test_hixl_drops_a_layer_zero_buffer_of_another_layout(monkeypatch):
-    """A buffer of another layout than layer 0 is replaced, and only the replacement is registered."""
+def test_hixl_refuses_a_layer_zero_buffer_of_another_layout(monkeypatch):
+    """A buffer of another layout than layer 0 is refused before registration."""
     session, _models, _engine = _shared_models(monkeypatch)
     device = session._device
     layers = [[_Tensor(1000, device), _Tensor(1100, device, (2, 4), 16)]]
     mismatched = [_Tensor(5000, device, (2, 2), 8)]
-    replacement = [_Tensor(6000, device), _Tensor(6100, device, (2, 4), 16)]
-    monkeypatch.setattr(eplb_communicator, "_allocate_receive_buffer", lambda _layer_views: replacement)
-    communicator = eplb_communicator.AscendHixlEplbCommunicator(session._cpu_group, layers, mismatched)
 
-    assert communicator.expert_buffer_for_layer(0) is replacement
-    assert list(communicator._expert_buffer) == replacement
+    with pytest.raises(ValueError, match="does not match the expert layout"):
+        eplb_communicator.AscendHixlEplbCommunicator(session._cpu_group, layers, mismatched)
 
-    session.initialize({"main": communicator})
-    # Two weights and two replacement buffers: the mismatched buffer is not registered.
-    assert len(session._storage_refs) == 4
+    assert len(session._storage_refs) == 0
 
 
 def test_hixl_session_registers_and_reads_into_every_layout_buffer(monkeypatch):

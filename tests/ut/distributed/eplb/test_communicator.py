@@ -269,41 +269,32 @@ def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():
     assert communicator._destination_cast_kwargs(packed[0][1]) == packed_spec.cast_kwargs()
 
 
-def test_a_receive_buffer_whose_layout_differs_from_layer_zero_is_replaced(monkeypatch):
-    """A buffer that does not describe layer 0 must not receive its experts."""
-    warning = MagicMock()
-    monkeypatch.setattr(eplb_communicator.logger, "warning", warning)
+def test_a_receive_buffer_whose_layout_differs_from_layer_zero_is_rejected():
+    """A buffer that does not describe layer 0 must be refused at registration."""
     packed_layer = [
         EplbExpertTensorList([torch.ones(2, 2, dtype=torch.int8) for _ in range(2)]),
         EplbExpertTensorList([torch.ones(4, 1) for _ in range(2)]),
     ]
     mismatched_buffer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
-    communicator = AscendGlooEplbCommunicator(
-        cpu_group=MagicMock(),
-        expert_buffer=mismatched_buffer,
-        all_expert_weights=[packed_layer],
-    )
 
-    layer_zero_buffer = communicator.expert_buffer_for_layer(0)
-    assert layer_zero_buffer is not mismatched_buffer
-    assert [[tuple(tensor.shape) for tensor in view] for view in layer_zero_buffer] == [
-        [(2, 2), (2, 2)],
-        [(4, 1), (4, 1)],
-    ]
-    assert "does not match the expert layout of the first MoE layer" in warning.call_args.args[0]
+    with pytest.raises(ValueError, match="does not match the expert layout of the first MoE layer"):
+        AscendGlooEplbCommunicator(
+            cpu_group=MagicMock(),
+            expert_buffer=mismatched_buffer,
+            all_expert_weights=[packed_layer],
+        )
 
 
-def test_an_empty_receive_buffer_with_registered_layers_is_replaced():
-    """An empty buffer must be replaced at registration, not after flattening hides it."""
+def test_an_empty_receive_buffer_with_registered_layers_is_rejected():
+    """An empty buffer must be refused at registration, not after flattening hides it."""
     layer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
-    communicator = AscendGlooEplbCommunicator(
-        cpu_group=MagicMock(),
-        expert_buffer=[],
-        all_expert_weights=[layer],
-    )
 
-    buffer = communicator.expert_buffer_for_layer(0)
-    assert [[tuple(tensor.shape) for tensor in view] for view in buffer] == [[(2, 4), (2, 4)]]
+    with pytest.raises(ValueError, match="needs an expert receive buffer"):
+        AscendGlooEplbCommunicator(
+            cpu_group=MagicMock(),
+            expert_buffer=[],
+            all_expert_weights=[layer],
+        )
 
 
 def test_layers_whose_views_only_differ_in_stride_get_their_own_buffer():
@@ -330,15 +321,17 @@ def test_layers_whose_views_only_differ_in_stride_get_their_own_buffer():
 def test_layers_whose_views_only_differ_in_npu_storage_format_get_their_own_buffer(monkeypatch):
     """The ACL storage format is layout identity as much as the stride."""
     formats: dict[int, int] = {}
-    monkeypatch.setattr(eplb_communicator, "_npu_storage_format", lambda tensor: formats[id(tensor)])
+    monkeypatch.setattr(eplb_communicator, "_npu_storage_format", lambda tensor: formats.get(id(tensor)))
     nz = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
     nd = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
     for tensor, fmt in [(tensor, ACL_FORMAT_FRACTAL_NZ) for tensor in nz[0]] + [
         (tensor, ACL_FORMAT_FRACTAL_ND) for tensor in nd[0]
     ]:
         formats[id(tensor)] = fmt
+    own = [torch.empty(2, 4, dtype=torch.int8) for _ in range(2)]
+    monkeypatch.setattr(eplb_communicator, "_allocate_receive_buffer", lambda _layer_views: own)
 
     communicator = AscendGlooEplbCommunicator(cpu_group=MagicMock(), expert_buffer=nz, all_expert_weights=[nz, nd])
 
     assert communicator.expert_buffer_for_layer(0) is nz
-    assert communicator.expert_buffer_for_layer(1) is not nz
+    assert communicator.expert_buffer_for_layer(1) is own
