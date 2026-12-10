@@ -501,9 +501,6 @@ def _run_pd_case(backend: str, case_name: str) -> None:
         perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
         # Trim the highest and lowest per-wave throughput before averaging.
         trim_perf_waves=True,
-        # Diagnostic order: start the no-pool control leg first so an engine
-        # that cannot come up without the pool is isolated from pool failures.
-        pool_first=False,
     )
     run_pool_ab_case(config, case)
 
