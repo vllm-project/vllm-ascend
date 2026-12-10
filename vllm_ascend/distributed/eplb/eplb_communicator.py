@@ -24,6 +24,7 @@ from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
+from vllm_ascend.ops.fused_moe.routed_experts import _empty_like_preserving_npu_format
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
 
@@ -73,7 +74,7 @@ def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
     return [getattr(view, "nz_cast_spec", None) for view in views]
 
 
-def _npu_storage_format(tensor: Any) -> Any:
+def _npu_storage_format(tensor: Any) -> int | None:
     """Return the NPU ACL storage format when the runtime can report one.
 
     CPU-only runs (unit tests) and non-NPU tensors have no format identity;
@@ -101,6 +102,16 @@ def _view_layout(view: Any) -> tuple[Any, ...]:
     if not tensors:
         raise ValueError("an expert weight view must expose at least one tensor")
     first = tensors[0]
+    for tensor in tensors[1:]:
+        if (
+            tuple(tensor.shape) != tuple(first.shape)
+            or tuple(tensor.stride()) != tuple(first.stride())
+            or tensor.dtype != first.dtype
+        ):
+            raise ValueError(
+                "per-expert tensors in one expert weight view must share the "
+                "shape, stride and dtype of the first tensor"
+            )
     return (
         len(tensors),
         tuple(first.shape),
@@ -116,10 +127,15 @@ def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
 
     ``empty_like`` of an ``EplbExpertTensorList`` goes through its
     ``__torch_function__``, which keeps the ACL storage format and the NZ cast
-    spec of the source; the layout check below turns a silent mismatch into an
-    error at registration.
+    spec of the source. Plain stacked tensors take the explicit NPU allocator
+    instead: ACLNN-only devices force ``allow_internal_format=False`` and a
+    bare ``empty_like`` silently converts internal formats to ND. The layout
+    check below turns a silent mismatch into an error at registration.
     """
-    buffer = [torch.empty_like(view) for view in layer_views]
+    buffer = [
+        _empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
+        for view in layer_views
+    ]
     allocated = tuple(_view_layout(tensor) for tensor in buffer)
     source = tuple(_view_layout(tensor) for tensor in layer_views)
     if allocated != source:

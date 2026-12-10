@@ -306,6 +306,35 @@ class TestMiniMaxM3EPLB(unittest.TestCase):
 
         self.assertEqual(written, [0, 8])
 
+    def test_load_weights_counts_once_when_a_replica_is_not_local(self) -> None:
+        """A failed replica slot must not lose the parameter nor count it twice."""
+        model = minimax_module.MiniMaxM3Model.__new__(minimax_module.MiniMaxM3Model)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(num_hidden_layers=1, num_mtp_modules=0)
+        model.layers = nn.ModuleList()
+        model.get_expert_mapping = lambda: [
+            ("experts.w13_weight", "experts.0.w1.weight", 0, "w1"),
+            ("experts.w13_weight", "experts.0.w1.weight", 8, "w1"),
+        ]
+
+        written: list[int] = []
+        param = nn.Parameter(torch.zeros(2, 2))
+
+        def weight_loader(_param, _weight, _name, shard_id, expert_id, return_success):
+            self.assertEqual(shard_id, "w1")
+            self.assertTrue(return_success)
+            written.append(expert_id)
+            return expert_id == 0
+
+        param.weight_loader = weight_loader
+        model._parameters["layers.0.block_sparse_moe.experts.w13_weight"] = param
+
+        loaded_params = model.load_weights([("layers.0.block_sparse_moe.experts.0.w1.weight", torch.zeros(2, 2))])
+
+        # Both local slots are attempted; the checkpoint tensor is counted once.
+        self.assertEqual(written, [0, 8])
+        self.assertEqual(loaded_params, {"layers.0.block_sparse_moe.experts.w13_weight"})
+
     def test_expert_mapping_spreads_redundant_slots_over_ep_ranks(self) -> None:
         """With EP > 1 the replicated slots are spread over the ranks, so the mapping must follow that layout."""
         from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
