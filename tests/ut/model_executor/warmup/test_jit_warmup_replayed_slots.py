@@ -220,9 +220,33 @@ def test_engram_model_state_skips_when_no_replay_or_no_slot_mappings():
         )
         state._replay_groups = (4096, torch.tensor([0], dtype=torch.int32))
         assert state.register_post_kv_warmup(PostKVWarmupContext()) == 0
+        # Missing positions buffer skips registration instead of guessing a dtype.
+        assert (
+            state.register_post_kv_warmup(
+                PostKVWarmupContext(
+                    block_tables=SimpleNamespace(slot_mappings=torch.zeros((1, 64), dtype=torch.int32)),
+                    input_buffers=None,
+                )
+            )
+            == 0
+        )
+        assert (
+            state.register_post_kv_warmup(
+                PostKVWarmupContext(
+                    block_tables=SimpleNamespace(slot_mappings=torch.zeros((1, 64), dtype=torch.int32)),
+                    input_buffers=SimpleNamespace(positions=None),
+                )
+            )
+            == 0
+        )
         zero_stride = torch.zeros(64, dtype=torch.int32).as_strided((2, 64), (0, 1))
         assert (
-            state.register_post_kv_warmup(PostKVWarmupContext(block_tables=SimpleNamespace(slot_mappings=zero_stride)))
+            state.register_post_kv_warmup(
+                PostKVWarmupContext(
+                    block_tables=SimpleNamespace(slot_mappings=zero_stride),
+                    input_buffers=SimpleNamespace(positions=torch.zeros(64, dtype=torch.int64)),
+                )
+            )
             == 0
         )
         state._replay_groups = None

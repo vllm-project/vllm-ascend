@@ -164,6 +164,8 @@ class EngramModelState(AscendModelState):
 
         slot_mappings = getattr(context.block_tables, "slot_mappings", None)
         positions = getattr(context.input_buffers, "positions", None)
+        if positions is None:
+            return registered
 
         # ``group_stride`` is marked ``do_not_specialize``, so valid 2D layouts
         # sharing a dtype map to the same CompileKey and only register once.
@@ -180,7 +182,7 @@ class EngramModelState(AscendModelState):
         if not layouts:
             return registered
 
-        positions_dtype = positions.dtype if positions is not None else torch.int64
+        positions_dtype = positions.dtype
         for slot_mappings_dtype, group_stride in layouts.items():
             registered += int(
                 register_pad_v2_replayed_slots_warmup(
