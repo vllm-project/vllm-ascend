@@ -32,12 +32,15 @@ PROMPTS = [
 ]
 
 # Long prompts whose prefill batch exceeds the dense-SP fusion threshold
-# (_DENSE_SP_FUSED_MIN_TOKENS = 8192), so the fused matmul-collective
-# kernels (AllGather+Matmul / Matmul+ReduceScatter) take the fused path
-# instead of the unfused fallback covered by the short-prompt cases.
+# (_DENSE_SP_FUSED_MIN_TOKENS = 8192): each prompt alone tokenizes to
+# ~12k tokens (10 tokens per repetition with the Qwen tokenizer), so a
+# single-prompt prefill already crosses the threshold and the fused
+# matmul-collective kernels (AllGather+Matmul / Matmul+ReduceScatter)
+# take the fused path instead of the unfused fallback covered by the
+# short-prompt cases.
 FUSED_PROMPTS = [
-    "The quick brown fox jumps over the lazy dog. " * 220,
-    "A long prefill prompt to trigger the fused matmul-collective kernels. " * 220,
+    "The quick brown fox jumps over the lazy dog. " * 1200,
+    "A long prefill prompt to trigger the fused matmul-collective kernels. " * 750,
 ]
 
 RUNNER_KWARGS = {
@@ -99,8 +102,8 @@ def test_qwen3_8_27b_dense_sequence_parallel_tp2_fused_eager(monkeypatch) -> Non
     compare_logprobs(
         runner_kwargs={
             **RUNNER_KWARGS,
-            "max_model_len": 4096,
-            "max_num_seqs": 2,
+            "max_model_len": 16384,
+            "max_num_seqs": 1,
             "max_num_batched_tokens": 16384,
             "enforce_eager": True,
         },
