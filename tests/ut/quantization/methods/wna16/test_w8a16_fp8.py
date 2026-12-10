@@ -171,6 +171,36 @@ class TestAscendW8A16FP8MoEMethod(TestBase):
         self.assertTrue(layer.w13_weight_scale.is_contiguous())
         self.assertTrue(layer.w2_weight_scale.is_contiguous())
 
+    @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.dispose_tensor")
+    @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8.torch_npu")
+    def test_apply_gmm1_uses_activation_dtype(self, mock_npu, mock_dispose):
+        layer = nn.Module()
+        layer.w13_weight = nn.Parameter(
+            torch.empty(
+                self.num_experts,
+                self.hidden_size,
+                2 * self.intermediate_size,
+                dtype=torch.float8_e4m3fn,
+            ),
+            requires_grad=False,
+        )
+        layer.w13_weight_scale = nn.Parameter(
+            torch.ones(self.num_experts, 2 * self.intermediate_size, dtype=torch.float16),
+            requires_grad=False,
+        )
+        mlp_compute_input = Mock()
+        mlp_compute_input.layer = layer
+        mlp_compute_input.hidden_states = torch.randn(4, self.hidden_size, dtype=torch.bfloat16)
+        expected = torch.randn(4, 2 * self.intermediate_size, dtype=torch.bfloat16)
+        mock_npu.npu_grouped_matmul.return_value = [expected]
+
+        output = self.scheme.apply_gmm1(mlp_compute_input)
+
+        self.assertIs(output, expected)
+        call_kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
+        self.assertEqual(call_kwargs["output_dtype"], torch.bfloat16)
+        mock_dispose.assert_called_once_with(mlp_compute_input.hidden_states)
+
     @patch("vllm_ascend.quantization.methods.wna16.w8a16_fp8._EXTRA_CTX")
     def test_apply_full_params(self, mock_ctx):
         tokens = 4

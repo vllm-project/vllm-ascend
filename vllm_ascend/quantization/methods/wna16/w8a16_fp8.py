@@ -248,7 +248,7 @@ class AscendW8A16FP8FusedMoEMethod(AscendMoEScheme):
             group_list_type=mlp_compute_input.group_list_type,
             group_type=0,
             group_list=mlp_compute_input.group_list,
-            output_dtype=layer.w2_weight_scale.dtype,
+            output_dtype=mlp_compute_input.hidden_states.dtype,
         )[0]
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states
