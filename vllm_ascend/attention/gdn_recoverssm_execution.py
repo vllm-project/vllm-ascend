@@ -326,6 +326,13 @@ class AscendGDNRecoverSSMState(RecoverSSMState):
                 width=commit.block_table.shape[1],
             )
 
+    def close(self) -> None:
+        self._step = None
+        self.runner.close()
+        super_close = getattr(super(), "close", None)
+        if callable(super_close):
+            super_close()
+
 
 def should_capture_gdn_recovery_graphs(config) -> bool:
     if not uses_tilelang_gdn_recovery(config):
