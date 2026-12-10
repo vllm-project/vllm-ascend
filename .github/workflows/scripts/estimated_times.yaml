@@ -279,7 +279,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/test_indexer_region_score.py: 45
   tests/e2e/pull_request/two_card/ops/test_kv_quant_sparse_flash_attention_vllm.py: 45
   tests/e2e/pull_request/two_card/ops/test_minimax_m3_sparse_attn.py: 45
-  tests/e2e/pull_request/two_card/ops/test_mla_preprocess.py: 45
   tests/e2e/pull_request/two_card/ops/test_mrv2_padding_mask.py: 45
   tests/e2e/pull_request/two_card/ops/test_qsa_union_inputs.py: 45
   tests/e2e/pull_request/two_card/ops/test_qsfa_native_heads.py: 45
