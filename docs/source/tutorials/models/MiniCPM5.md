@@ -215,6 +215,7 @@ Use a workload representative of the target service:
 ```bash
 vllm bench serve \
   --model minicpm5-2b \
+  --tokenizer <YOUR_MODEL_PATH> \
   --dataset-name random \
   --random-input 1024 \
   --random-output 256 \
