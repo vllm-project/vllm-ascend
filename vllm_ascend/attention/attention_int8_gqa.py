@@ -153,6 +153,115 @@ def qfa_int8_paged_cache_views(
     )
 
 
+def _qfa_metadata_kwargs(
+    cu_seqlens_q: torch.Tensor,
+    seqused_kv: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_kv: int,
+    mask_mode: int,
+) -> dict:
+    """Keyword geometry shared by the metadata op and the main call.
+
+    The pre-deploy and the per-step path must agree on layouts, mask and length
+    bounds or the two calls plan different kernels; building the dict here keeps
+    them from drifting apart (the deploy-time copy had already drifted once).
+    """
+    return dict(
+        quant_mode=QFA_INT8_GQA_QUANT_MODE,
+        layout_q="TND",
+        layout_q_descale="NT",
+        layout_kv="PA_NZ",
+        layout_out="TND",
+        mask_mode=mask_mode,
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_kv=seqused_kv,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_kv=max_seqlen_kv,
+    )
+
+
+def deploy_qfa_int8_metadata_package(vllm_config, device: torch.device | None = None) -> bool | None:
+    """Deploy the INT8-KV metadata AICPU package before any KV pool store.
+
+    An AscendStore ``memcache`` store leaves the process in a state where the
+    *first* custom AICPU kernel deployment never completes: it parks on a
+    runtime eventfd instead of returning, so the first
+    ``quant_flash_attn_metadata`` call issued from graph capture hangs the worker
+    forever (the scheduler then reports "No available shared memory broadcast
+    block found in 60 seconds"). The store backend initializes with
+    ``init_bm=True`` by default, so this applies to every AscendStore store; the
+    layerwise variant is simply where it was observed. Deploying the package
+    here, before a connector builds its store, keeps the first-load ordering
+    safe; later steps reuse the deployed package.
+
+    Geometry only has to be legal, not equal to the served one: the deployment is
+    per operator, not per shape or mask variant, so a package deployed for
+    one-token geometry serves decode and prefill alike (verified on A3 with the
+    pool store initialized in between).
+
+    The device defaults to the current NPU device. Returns ``True`` when the
+    package was deployed, ``False`` when the deployment was attempted and
+    failed, and ``None`` when this configuration or installation does not need
+    one (no engine config, flashinfer unavailable, or an unresolved
+    ``max_model_len``). Remove it once the pool SDK and the CANN AICPU loader
+    agree on first-load ordering (#15896).
+    """
+    model_config = getattr(vllm_config, "model_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if model_config is None or parallel_config is None:
+        return None
+    try:
+        import flashinfer
+    except Exception:  # pragma: no cover - package not installed
+        logger.warning("QFA INT8 metadata pre-deploy skipped: flashinfer is unavailable")
+        return None
+
+    # -1 means the engine has not resolved the served length yet. The operator
+    # takes max_seqlen_kv as a plan invariant, so deploying with -1 would seed a
+    # corrupt plan that the captured graphs then reuse.
+    max_seqlen_kv = int(getattr(model_config, "max_model_len", -1) or -1)
+    if max_seqlen_kv <= 0:
+        logger.warning("QFA INT8 metadata pre-deploy skipped: max_model_len is unresolved (%s)", max_seqlen_kv)
+        return None
+
+    try:
+        num_heads = model_config.get_num_attention_heads(parallel_config)
+        num_kv_heads = model_config.get_num_kv_heads(parallel_config)
+        head_size = model_config.get_head_size()
+        if device is None:
+            # Resolved inside the try: on a host without a usable NPU this must
+            # degrade to "not deployed" instead of raising out of worker init.
+            device = torch.device("npu", torch.npu.current_device())
+        cu_seqlens_q = torch.zeros(2, dtype=torch.int32, device=device)
+        cu_seqlens_q[1] = 1
+        seqused_kv = torch.ones(1, dtype=torch.int32, device=device)
+        flashinfer.quant_flash_attn_metadata(
+            num_heads,
+            num_kv_heads,
+            head_size,
+            **_qfa_metadata_kwargs(
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_kv=seqused_kv,
+                max_seqlen_q=1,
+                max_seqlen_kv=max_seqlen_kv,
+                # Any legal mask deploys the same package; decode steps may then
+                # run with NO_MASK (verified on A3).
+                mask_mode=QFA_MASK_CAUSAL,
+            ),
+        )
+        if device.type == "npu":
+            # Bind the barrier to the deployed device: synchronize() without an
+            # argument waits on the current device, which is not necessarily the
+            # one the package was deployed on.
+            torch.npu.synchronize(device)
+    except Exception as exc:
+        logger.warning("QFA INT8 metadata pre-deploy failed: %s", exc)
+        return False
+
+    logger.info("QFA INT8 metadata package deployed before the KV pool store is created")
+    return True
+
+
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     """INT8 KV cache backend computed by the A3 QFA paged operator.
 
@@ -266,13 +375,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         cache = self._step_cache(attn_metadata)
         options = cache.get("qfa_options")
         if options is None:
-            options = dict(
-                quant_mode=QFA_INT8_GQA_QUANT_MODE,
-                layout_q="TND",
-                layout_q_descale="NT",
-                layout_kv="PA_NZ",
-                layout_out="TND",
-                mask_mode=mask_mode,
+            options = _qfa_metadata_kwargs(
                 cu_seqlens_q=cu_seqlens_q,
                 seqused_kv=seqused_kv,
                 max_seqlen_q=max_seqlen_q,
@@ -280,6 +383,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 # -1 default corrupts numerics and a per-step .item() is a
                 # capture-rejected D2H sync -- pin the model-length constant.
                 max_seqlen_kv=int(self.vllm_config.model_config.max_model_len),
+                mask_mode=mask_mode,
             )
             cache["qfa_options"] = options
         return options

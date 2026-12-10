@@ -1,0 +1,8 @@
+pr: 25439
+entries:
+  - category: bugfix
+    text: >-
+      Fixed start-up hangs of Ascend QFA INT8-GQA attention with an AscendStore
+      KV pool on the memcache backend: the metadata AICPU package is now deployed
+      before the pool store is initialized, instead of blocking forever once the
+      store has taken the device's first custom AICPU slot (#15896).
