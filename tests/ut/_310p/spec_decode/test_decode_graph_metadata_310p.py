@@ -119,18 +119,15 @@ def test_decode_replay_updates_captured_tensors_before_launch(shared_block_table
     manager._decode_step_hidden_states = torch.empty(2, 1)
 
     def replay(self, batch_desc):
+        del self
         assert batch_desc == desc
         torch.testing.assert_close(captured.seq_lens, runtime.seq_lens)
         torch.testing.assert_close(captured.block_tables, runtime.block_tables)
-        self._decode_step_draft_tokens.fill_(42)
-        self._decode_step_hidden_states.fill_(7)
 
     with patch.object(CudaGraphManager, "run_fullgraph", replay):
         tokens, hidden = manager.run_fullgraph(desc)
     assert tokens is manager._decode_step_draft_tokens
     assert hidden is manager._decode_step_hidden_states
-    assert tokens.eq(42).all()
-    assert hidden.eq(7).all()
     assert captured.seq_lens.data_ptr() == seq_ptr
     assert captured.block_tables.data_ptr() == block_ptr
     assert model_state.attn_metadata is pending

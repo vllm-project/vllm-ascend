@@ -45,17 +45,14 @@ class TestAscendKVBlockZeroer310(TestBase):
             static_forward_context={"layer_0": SimpleNamespace(kv_cache=(k_cache, v_cache))},
         )
 
-    def test_zero_block_ids_noop_when_empty(self):
-        kv = torch.ones(4, 2, 3)
-        self._init_kv_cache(kv, kv)
-
-        self.zeroer.zero_block_ids([])
-        self.assertTrue(torch.all(kv == 1))
-
     def test_zero_block_ids_zeros_target_slices(self):
         k_cache = torch.ones(6, 2, 3)
         v_cache = torch.ones_like(k_cache)
         self._init_kv_cache(k_cache, v_cache)
+
+        self.zeroer.zero_block_ids([])
+        for kv in (k_cache, v_cache):
+            self.assertTrue(torch.all(kv == 1))
 
         self.zeroer.zero_block_ids([1])
 
@@ -73,6 +70,7 @@ class TestAscendKVBlockZeroer310(TestBase):
             patch.object(kv_block_zeroer, "_get_acl_memset") as get_memset,
             patch("torch.npu.current_stream", return_value=SimpleNamespace(npu_stream=123)) as current_stream,
         ):
+            # K and V alias the same storage, so only one memset is needed.
             self._init_kv_cache(kv, kv)
             memset = get_memset.return_value
             memset.return_value = 0
@@ -98,13 +96,6 @@ class TestAscendKVBlockZeroer310(TestBase):
         self.assertTrue(torch.all(kv[:2] == 1))
         self.assertTrue(torch.all(kv[2:4] == 0))
         self.assertTrue(torch.all(kv[4:] == 1))
-
-    def test_init_meta_deduplicates_kv_pointers(self):
-        kv = torch.zeros(4, 2, 3)
-        with patch.object(kv_block_zeroer, "_can_use_direct_memset", return_value=(False, 0)) as can_memset:
-            self._init_kv_cache(kv, kv)
-
-        can_memset.assert_called_once_with(kv)
 
     def test_zero_block_ids_falls_back_when_acl_binding_is_missing(self):
         kv = torch.ones(6, 2, 3)
