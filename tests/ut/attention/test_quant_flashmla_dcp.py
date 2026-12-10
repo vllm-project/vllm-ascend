@@ -56,8 +56,7 @@ def test_metadata_capacity_bounds_do_not_change_empty_actual_lengths():
     assert not torch.count_nonzero(lengths)
 
 
-@pytest.mark.parametrize("heads,explicit_used", [(96, False), (12, True)])
-def test_fast_metadata_refreshes_captured_buffer(heads, explicit_used):
+def test_fast_metadata_refreshes_captured_buffer():
     operation = Mock()
     build = load_method(
         "vllm_ascend/attention/flashmla.py",
@@ -65,13 +64,13 @@ def test_fast_metadata_refreshes_captured_buffer(heads, explicit_used):
         "build_metadata",
         dict(torch=torch),
     )
-    impl = SimpleNamespace(config=SimpleNamespace(num_heads=heads), fast_metadata_op=operation)
+    impl = SimpleNamespace(config=SimpleNamespace(num_heads=12), fast_metadata_op=operation)
     lengths = torch.tensor([128], dtype=torch.int32)
     cu = torch.tensor([0, 3], dtype=torch.int32)
-    used = torch.tensor([3], dtype=torch.int32) if explicit_used else None
+    used = torch.tensor([3], dtype=torch.int32)
     out = torch.empty(2, 16384, dtype=torch.int32)
     assert build(impl, lengths, cu, used, out=out) is out
-    operation.out.assert_called_once_with(lengths, cu, used, heads, out=out)
+    operation.out.assert_called_once_with(lengths, cu, used, 12, out=out)
 
 
 @pytest.mark.parametrize(

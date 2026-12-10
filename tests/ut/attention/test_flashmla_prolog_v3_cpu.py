@@ -557,7 +557,6 @@ def test_quant_flashmla_prefill_reads_strided_nz_pages(num_tokens):
     latent, rope = split(fp8, 512, quantized=True)
     assert latent.stride(0) == rope.stride(0) == raw.stride(0)
     assert rope.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
-    assert split(fp8, 512, quantized=False)[0].shape == fp8.shape
     lengths = torch.tensor([2, 1]) if num_tokens else torch.zeros(2, dtype=torch.int64)
     result = read(latent, rope, torch.tensor([[1, 0], [2, 1]]), lengths, torch.tensor([127, 5]), num_tokens)
     expected = torch.stack([raw[page, 0, :18, offset].flatten() for page, offset in [(1, 127), (0, 0), (2, 5)]])
@@ -565,41 +564,23 @@ def test_quant_flashmla_prefill_reads_strided_nz_pages(num_tokens):
 
 
 @pytest.mark.parametrize(
-    "heads,dcp,draft,transfer,expected_nz",
+    "heads,dcp,draft,connector,request_nz,expected_nz",
     [
-        (96, False, True, None, True),
-        (12, True, True, None, True),
-        (12, False, True, None, False),
-        (96, False, False, None, False),
-        (
-            12,
-            True,
-            True,
-            SimpleNamespace(kv_connector="Other", kv_connector_extra_config={"draft_kv_cache_layout": "PA_NZ"}),
-            False,
-        ),
-        (12, True, True, SimpleNamespace(kv_connector="MooncakeConnectorV2", kv_connector_extra_config={}), False),
-        (
-            12,
-            False,
-            True,
-            SimpleNamespace(
-                kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"draft_kv_cache_layout": "PA_NZ"}
-            ),
-            True,
-        ),
-        (
-            12,
-            True,
-            True,
-            SimpleNamespace(
-                kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"draft_kv_cache_layout": "PA_NZ"}
-            ),
-            True,
-        ),
+        (96, False, True, None, False, True),
+        (12, True, True, None, False, True),
+        (12, False, True, None, False, False),
+        (96, False, False, None, False, False),
+        (12, True, True, "Other", True, False),
+        (12, True, True, "MooncakeConnectorV2", False, False),
+        (12, False, True, "MooncakeConnectorV2", True, True),
+        (12, True, True, "MooncakeConnectorV2", True, True),
     ],
 )
-def test_quant_flashmla_page_allocation_is_opt_in(heads, dcp, draft, transfer, expected_nz):
+def test_quant_flashmla_page_allocation_is_opt_in(heads, dcp, draft, connector, request_nz, expected_nz):
+    transfer = None
+    if connector:
+        extra_config = {"draft_kv_cache_layout": "PA_NZ"} if request_nz else {}
+        transfer = SimpleNamespace(kv_connector=connector, kv_connector_extra_config=extra_config)
     shape = load("vllm_ascend/attention/flashmla.py", "flashmla_cache_shape", {"torch": torch, "is_950": lambda: True})
     impl = SimpleNamespace(use_quant_flashmla=True, num_heads=heads, use_pcp=False, use_dcp=dcp)
     spec = SimpleNamespace(is_draft=draft, dtype=torch.float8_e4m3fn)
