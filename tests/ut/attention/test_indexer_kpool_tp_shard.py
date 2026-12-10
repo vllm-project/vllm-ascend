@@ -403,6 +403,13 @@ def test_build_indexer_row_shard_declines_below_floor():
     assert _builder()._build_indexer_row_shard(short, graph_capture=False) is None
 
 
+def test_lora_configuration_does_not_disable_tp_row_sharding():
+    builder = _builder(tp_size=4)
+    builder.vllm_config.lora_config = SimpleNamespace(max_loras=2)
+    rows = MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * builder.tp_size
+    assert builder._indexer_row_sharding_supported(rows, graph_capture=False)
+
+
 def test_topk_buffer_padding_survives_exchange_and_mtp_compact():
     """Aligned Sparse-MLA padding columns stay -1 across TP exchange and MTP
     compact_topk_indices reuse (the skip_topk path that previously fed dirty
