@@ -60,6 +60,7 @@ from vllm_ascend.utils import (
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
+    is_c8_mxfp_kv_quant,
     is_moe_model,
     model_supports_dcp,
     model_uses_kpool_indexer,
@@ -732,10 +733,31 @@ class NPUPlatform(Platform):
 
         return AscendMLAPrefillBackend
 
+    @staticmethod
+    def _validate_explicit_mxfp_block_size(vllm_config: VllmConfig) -> None:
+        """MXFP8 layers can bind backends outside the attention selector. Validate
+        explicit sizes here before upstream skips selection or aligns hybrid pages.
+        """
+        from vllm.config.vllm import get_layers_from_vllm_config, set_current_vllm_config
+        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+        block_size = vllm_config.cache_config.block_size
+        with set_current_vllm_config(vllm_config):
+            layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+            for backend in dict.fromkeys(layer.get_attn_backend() for layer in layers.values()):
+                if not backend.is_ssm() and not backend.supports_block_size(block_size):
+                    raise ValueError(
+                        f"{backend.__name__} does not support --block-size {block_size}. "
+                        f"Supported kernel block sizes: {backend.get_supported_kernel_block_sizes()}."
+                    )
+
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
+        if model_config is None:
+            return
+
         # DeepSeek V4 keys its page-padding tables on the physical block size, which
         # check_and_update_config has already settled, and nothing this hook would do
         # applies to it. The parent's Phase 1 would replace that size with one derived from
@@ -743,7 +765,7 @@ class NPUPlatform(Platform):
         # in logical units -- AscendDSAC128Backend reports 4096 for the same physical page.
         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba handling
         # below is gated on mamba_cache_mode; none of those is a DeepSeek V4 configuration.
-        if model_config is not None and model_config.hf_config.model_type == "deepseek_v4":
+        if model_config.hf_config.model_type == "deepseek_v4":
             return
 
         # DeepSeek V4.1 keys its page geometry on the physical block size as well, and
@@ -758,8 +780,11 @@ class NPUPlatform(Platform):
         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba
         # handling below is gated on mamba_cache_mode; none of those is a DeepSeek V4.1
         # configuration either. Keep the settled size, exactly as for DeepSeek V4.
-        if model_config is not None and _get_deepseek_v4_variant(model_config) == "V4.1":
+        if _get_deepseek_v4_variant(model_config) == "V4.1":
             return
+
+        if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
+            cls._validate_explicit_mxfp_block_size(vllm_config)
 
         super().update_block_size_for_backend(vllm_config)
 
@@ -1257,7 +1282,9 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         # Notify the user that the backend will be managed by Ascend plugins.
         # FA3 is selected directly in get_attn_backend_cls when RL training
         # consistency is enabled, so it does not depend on this field.
-        if getattr(att_config, "backend", None) is not None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if getattr(att_config, "backend", None) not in (None, AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
             logger.info(
                 "User specified attention backend '%s'. Note that Ascend NPU "
                 "will use its registered plugin backend instead. Resetting to None.",
@@ -2260,7 +2287,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
             getattr(selector, flag, False)
             for flag in (
                 "has_sink",
-                "use_pcp",
                 "use_dcp",
                 "use_mm_prefix",
                 "use_per_head_quant_scales",
@@ -2282,7 +2308,6 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     parallel = config.parallel_config
     return (
         parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )
@@ -2351,10 +2376,10 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     from vllm.compilation import backends
 
     architectures = config.model_config.hf_config.architectures or ()
-    if (
-        FlashAttentionNpu3Model.QWEN not in get_current_hardware_profile().flash_attn_npu_3_models
-        or QWEN_FA3_TARGETS.isdisjoint(architectures)
-    ):
+    models = get_current_hardware_profile().flash_attn_npu_3_models
+    if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
+        return True
+    if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
     # DFlash keeps the target model config while loading the draft.
     spec = config.speculative_config
@@ -2529,9 +2554,16 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
 
     if model_config is None or model_config.architecture != "DeepseekV41ForCausalLM":
         raise ValueError("Ascend Engram requires DeepSeek V4.1.")
-    if engram_config.embedding_across_dp:
-        raise ValueError("Ascend Engram does not support embedding_across_dp")
     parallel_config = vllm_config.parallel_config
+    if engram_config.embedding_across_dp:
+        if (
+            engram_config.cpu_offload
+            or parallel_config.tensor_parallel_size != 1
+            or parallel_config.prefill_context_parallel_size != 1
+        ):
+            raise ValueError("Engram embedding_across_dp requires TP=1, PCP=1 and cpu_offload=False")
+        if not get_current_hardware_profile().supports(HardwareCapability.CROSS_DP_HBM_ENGRAM):
+            raise ValueError("Engram embedding_across_dp is supported on Ascend 950.")
     if (
         parallel_config.enable_elastic_ep
         or parallel_config.tensor_parallel_size not in (1, 2, 4, 8)

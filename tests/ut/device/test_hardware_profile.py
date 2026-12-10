@@ -118,6 +118,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
             HardwareCapability.DSV4_COMPRESSED_CACHE,
             HardwareCapability.DSV41_PACKED_CACHE,
+            HardwareCapability.CROSS_DP_HBM_ENGRAM,
             HardwareCapability.ENGRAM_UNROTATED_GATE,
             HardwareCapability.ENGRAM_MXFP8,
             HardwareCapability.DEEPGEMM_MEGA_MHC,
@@ -358,7 +359,10 @@ def test_every_device_type_has_a_profile() -> None:
     ("device_type", "models"),
     [
         (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
-        (AscendDeviceType.A3, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
+        (
+            AscendDeviceType.A3,
+            frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
+        ),
         (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
         (AscendDeviceType._310P, frozenset()),
     ],

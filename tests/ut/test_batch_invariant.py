@@ -95,21 +95,19 @@ class TestBatchInvariant:
         assert os.environ["HCCL_DETERMINISTIC"] == "strict"
         assert os.environ["LCCL_DETERMINISTIC"] == "1"
 
+    @patch("vllm_ascend.batch_invariant.torch")
     @patch("vllm_ascend.batch_invariant.torch_npu")
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", True)
-    def test_enable_batch_invariant_mode_ascendc_path(self, mock_torch_npu):
+    def test_enable_batch_invariant_mode_ascendc_path(self, mock_torch_npu, mock_torch):
         """Test enable_batch_invariant_mode with AscendC ops available"""
-        # Mock dependencies
-        mock_library = MagicMock()
-        batch_invariant.torch.library.Library = MagicMock(return_value=mock_library)
-        batch_invariant.torch.ops.batch_invariant_ops = MagicMock()
+        mock_library = mock_torch.library.Library.return_value
 
         # Call function
         batch_invariant.enable_batch_invariant_mode()
 
         # Verify library created
-        batch_invariant.torch.library.Library.assert_called_once_with("aten", "IMPL")
+        mock_torch.library.Library.assert_called_once_with("aten", "IMPL")
 
         # Verify operator registrations
         assert mock_library.impl.call_count == 2
@@ -159,22 +157,17 @@ class TestBatchInvariant:
             bound()
         assert "cudagraph_mm_encoder" in str(excinfo.value)
 
+    @patch("vllm_ascend.batch_invariant.torch")
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", True)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", False)
     @patch("vllm_ascend.batch_invariant.torch_npu")
-    def test_enable_batch_invariant_mode_triton_path(self, mock_torch_npu):
+    def test_enable_batch_invariant_mode_triton_path(self, mock_torch_npu, mock_torch, monkeypatch):
         """Test enable_batch_invariant_mode with only Triton available"""
-        # Mock dependencies
-        mock_library = MagicMock()
-        batch_invariant.torch.library.Library = MagicMock(return_value=mock_library)
+        mock_library = mock_torch.library.Library.return_value
 
         # Mock triton imports
-        batch_invariant.addmm_batch_invariant = MagicMock()
-        batch_invariant.bmm_batch_invariant = MagicMock()
-        batch_invariant.mm_batch_invariant = MagicMock()
-        batch_invariant.matmul_batch_invariant = MagicMock()
-        batch_invariant.linear_batch_invariant = MagicMock()
-        batch_invariant.softmax_batch_invariant = MagicMock()
+        for name in ("addmm", "bmm", "mm", "matmul", "linear", "softmax"):
+            monkeypatch.setattr(batch_invariant, f"{name}_batch_invariant", MagicMock(), raising=False)
 
         # Call function
         batch_invariant.enable_batch_invariant_mode()
@@ -190,19 +183,17 @@ class TestBatchInvariant:
         mock_library.impl.assert_any_call("aten::softmax", batch_invariant.softmax_batch_invariant, "NPU")
         mock_library.impl.assert_any_call("aten::_softmax", batch_invariant.softmax_batch_invariant, "NPU")
 
+    @patch("vllm_ascend.batch_invariant.torch")
+    @patch("vllm_ascend.batch_invariant.torch_npu")
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
     @patch("vllm_ascend.batch_invariant.HAS_ASCENDC_BATCH_INVARIANT", False)
-    def test_enable_batch_invariant_mode_no_backend(self):
+    def test_enable_batch_invariant_mode_no_backend(self, mock_torch_npu, mock_torch):
         """Test enable_batch_invariant_mode with no backends available"""
-        # Mock library
-        mock_library = MagicMock()
-        batch_invariant.torch.library.Library = MagicMock(return_value=mock_library)
-
         # Call function
         batch_invariant.enable_batch_invariant_mode()
 
         # Verify no operators registered
-        mock_library.impl.assert_not_called()
+        mock_torch.library.Library.return_value.impl.assert_not_called()
 
     @pytest.mark.parametrize(
         "batch_invariant_enabled, has_backend, expected_logger_call",

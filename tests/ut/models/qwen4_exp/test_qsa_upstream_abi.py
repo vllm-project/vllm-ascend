@@ -722,18 +722,21 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=parallel_config,
+        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_key_heads=4, linear_num_value_heads=4)),
     )
 
     def init_attention(self, *, vllm_config, **kwargs):
         torch.nn.Module.__init__(self)
         assert vllm_config.parallel_config.prefill_context_parallel_size == 1
-        self.indexer = SimpleNamespace(configure_pcp_cache_backends=Mock())
+        self.indexer = SimpleNamespace(configure_pcp_cache_backends=Mock(), configure_cache_format=Mock())
         self.register_buffer("topk_indices_buffer", torch.empty(8, 4, dtype=torch.int32), persistent=False)
 
     def init_backbone(self, **kwargs):
         torch.nn.Module.__init__(self)
-        self.layers = torch.nn.ModuleList(qsa.AscendQwen4ExpQSAAttention(vllm_config=config) for _ in range(3))
+        self.layers = torch.nn.ModuleList(
+            qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=f"model.layers.{i}.self_attn") for i in range(3)
+        )
         self.start_layer, self.end_layer = 0, len(self.layers)
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
@@ -757,7 +760,7 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
     assert all(buffer is buffers[0] for buffer in buffers)
     assert not hasattr(first, "topk_indices_buffer")
     second = model.AscendQwen4ExpModel(vllm_config=config)
-    draft = [qsa.AscendQwen4ExpQSAAttention(vllm_config=config) for _ in range(2)]
+    draft = [qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=f"model.layers.{i}.self_attn") for i in range(2)]
     assert all(attention.topk_indices_buffer is not buffers[0] for attention in [*second.layers, *draft])
     assert draft[0].topk_indices_buffer is not draft[1].topk_indices_buffer
 
@@ -836,7 +839,9 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
     assert eligible == (layout == "contiguous")
 
 
-def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
+@pytest.mark.parametrize("layout", ["PA_BBND", "PA_BNBD"])
+def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, layout):
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     starts = torch.tensor([0, 3, 5], dtype=torch.int32)
     seq_lens = torch.tensor([6, 9], dtype=torch.int32)
     pages = torch.tensor([[1], [0]], dtype=torch.int32)
@@ -868,7 +873,9 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
         topk_indices_buffer=torch.zeros((5, 515), dtype=torch.int32),
     )
     query = torch.zeros(5, 2, 128, dtype=torch.bfloat16)
-    cache = torch.zeros(2, 128, 1, 128, dtype=query.dtype)
+    shape = (2, 128, 1, 128) if layout == "PA_BBND" else (2, 1, 128, 128)
+    cache = torch.zeros(shape, dtype=query.dtype)
+    layer.kv_cache = (cache, cache)
     schedule = torch.tensor([17], dtype=torch.int32)
     generate = Mock(return_value=schedule)
     attention = Mock(return_value=(query, None))
@@ -879,7 +886,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
     adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
     impl = qsa.AscendQSAImpl(2, 128, 128**-0.5, 1, "auto")
     impl._dispatch_qsa(
-        layer, query, (cache, cache), main, torch.empty_like(query), raw.token_to_req, raw.logical_positions, seq_lens
+        layer, query, layer.kv_cache, main, torch.empty_like(query), raw.token_to_req, raw.logical_positions, seq_lens
     )
 
     generate.assert_called_once()
@@ -891,4 +898,5 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
     assert executed["cu_seqlens_q"] is prepared["cu_seqlens_q"]
     assert executed["seqused_kv"] is prepared["seqused_kv"] is seq_lens
     assert executed["block_table"] is pages
+    assert prepared["layout_kv"] == executed["layout_kv"] == layout
     assert executed["metadata"] is schedule

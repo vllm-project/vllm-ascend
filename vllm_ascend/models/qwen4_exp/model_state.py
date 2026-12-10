@@ -147,7 +147,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     ) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope
 
-        full_graph = cudagraph_mode == CUDAGraphMode.FULL
+        full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
         # FULL padding inserts dummy query boundaries. The Torch builder
         # uses the live CPU boundaries to keep those rows unmapped.
         use_triton_indexer = (
@@ -155,7 +155,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             and cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
             and not input_batch.is_dummy
             and not for_capture
-            and (not full_graph or input_batch.num_tokens == input_batch.num_tokens_after_padding)
+            and (
+                cudagraph_mode != CUDAGraphMode.FULL
+                or input_batch.num_tokens == input_batch.num_tokens_after_padding
+            )
         )
         with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
             metadata = super().prepare_attn(
@@ -207,6 +210,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         """Bind length consumers once, after target and draft KV initialization."""
         from vllm_ascend.models.qwen4_exp.cpu_length_sync import can_skip_qwen_cpu_length_sync
 
+        drafter = getattr(runner, "speculator", None) or getattr(runner, "drafter", None)
+        draft_model = getattr(drafter, "model", None)
+        if isinstance(draft_model, nn.Module):
+            from .qsa import AscendQwen4ExpQSAAttention
+
+            layers = (layer for layer in draft_model.modules() if isinstance(layer, AscendQwen4ExpQSAAttention))
+            self.qsa_prepared_input_adapter.register_layers(layers, is_draft=True)
         self._skip_spec_cpu_length_sync = False
         if not can_skip_qwen_cpu_length_sync(runner):
             return
