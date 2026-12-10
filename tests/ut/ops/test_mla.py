@@ -638,3 +638,61 @@ class TestAscendMultiHeadLatentAttention(TestBase):
 
             self.assertTrue(attn.skip_topk)
             self.assertEqual(mock_mla_attn_cls.call_args.kwargs.get("skip_topk"), True)
+
+    @patch("vllm_ascend.ops.mla.get_tensor_model_parallel_world_size", return_value=1)
+    @patch("vllm_ascend.ops.mla.get_current_vllm_config")
+    @patch("vllm_ascend.ops.mla.AscendMLAAttention")
+    def test_projection_container_follows_lora_config(self, mock_backend, mock_get_vllm_config, _mock_tp_size):
+        config = mock_get_vllm_config.return_value
+        config.model_config.hf_text_config.num_hidden_layers = 1
+
+        direct_names = ("q_proj", "kv_a_proj_with_mqa", "o_proj")
+        low_rank_names = ("q_b_proj", "fused_qkv_a_proj", "o_proj", "g_proj")
+        all_projection_names = set(direct_names) | set(low_rank_names)
+        cases = (
+            (True, None, direct_names),
+            (True, self.q_lora_rank, low_rank_names),
+            (False, None, direct_names),
+        )
+        for lora_enabled, q_lora_rank, projection_names in cases:
+            with self.subTest(lora_enabled=lora_enabled, q_lora_rank=q_lora_rank):
+                config.compilation_config = CompilationConfig()
+                config.lora_config = object() if lora_enabled else None
+                model = nn.Module()
+                model.kv_b_proj = nn.Identity()
+                for name in projection_names:
+                    model.add_module(name, nn.Identity())
+
+                modules = MLAModules(
+                    kv_a_layernorm=nn.Identity(),
+                    kv_b_proj=model.kv_b_proj,
+                    rotary_emb=None,
+                    q_a_layernorm=None,
+                    indexer=None,
+                    is_sparse=False,
+                    topk_indices_buffer=None,
+                    **{name: getattr(model, name, None) for name in all_projection_names},
+                )
+                model.attn = AscendMultiHeadLatentAttention(
+                    hidden_size=self.hidden_size,
+                    num_heads=self.num_heads,
+                    scale=self.scale,
+                    qk_nope_head_dim=self.qk_nope_head_dim,
+                    qk_rope_head_dim=self.qk_rope_head_dim,
+                    v_head_dim=self.v_head_dim,
+                    q_lora_rank=q_lora_rank,
+                    kv_lora_rank=self.kv_lora_rank,
+                    mla_modules=modules,
+                    prefix=self.prefix,
+                )
+
+                projections = mock_backend.call_args.kwargs["projections"]
+                tree = dict(model.named_modules(remove_duplicate=False))
+                if lora_enabled:
+                    self.assertIs(projections, tree["attn.projections"])
+                    self.assertEqual(set(projections), set(projection_names))
+                    for name in projection_names:
+                        self.assertIs(tree[f"attn.projections.{name}"], tree[name], name)
+                else:
+                    self.assertIsNone(projections)
+                    self.assertNotIn("attn.projections", tree)

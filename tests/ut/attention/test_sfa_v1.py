@@ -1152,6 +1152,24 @@ class TestAscendSFAImpl(TestBase):
 
         self.impl = AscendSFAImpl(**self.impl_kwargs)
 
+    def test_constructor_shares_projection_container(self):
+        projections = torch.nn.ModuleDict(
+            {name: torch.nn.Identity() for name in ("q_b_proj", "fused_qkv_a_proj", "o_proj")}
+        )
+        impl_kwargs = dict(self.impl_kwargs, projections=projections)
+        impl_kwargs.update(projections.items())
+        with patch.multiple(
+            "vllm_ascend.attention.sfa_v1",
+            get_current_vllm_config=MagicMock(return_value=self.impl.vllm_config),
+            get_ascend_config=MagicMock(return_value=self.mock_ascend_config),
+            get_tensor_model_parallel_world_size=MagicMock(return_value=1),
+            enable_sp=MagicMock(return_value=False),
+        ):
+            impl = AscendSFAImpl(**impl_kwargs)
+
+        projections["q_b_proj"] = torch.nn.Identity()
+        self.assertIs(impl.q_proj, projections["q_b_proj"])
+
     def test_custom_qsfa_dispatch_for_a3_glm_int8(self):
         config = self.impl.vllm_config
         impl_kwargs = dict(self.impl_kwargs, kv_lora_rank=512, qk_rope_head_dim=64, qk_head_dim=128)
