@@ -67,6 +67,22 @@ def test_fuses_dense_w8a8_decode_chain(pass_module):
     assert torch.ops.npu.npu_dequant_swiglu_quant.default in targets
     assert torch.ops.npu.npu_swiglu.default not in targets
     assert torch.ops.npu.npu_dynamic_quant.default not in targets
+    quant_matmul_nodes = [
+        node
+        for node in graph.graph.nodes
+        if node.op == "call_function" and node.target == torch.ops.npu.npu_quant_matmul.default
+    ]
+    assert quant_matmul_nodes
+    assert all(node.kwargs.get("output_dtype") in (torch.bfloat16, 15) for node in quant_matmul_nodes)
+
+    fused_nodes = [
+        node
+        for node in graph.graph.nodes
+        if node.op == "call_function" and node.target == torch.ops.npu.npu_dequant_swiglu_quant.default
+    ]
+    assert fused_nodes
+    assert all(node.kwargs.get("weight_scale") is None for node in fused_nodes)
+    assert all(node.kwargs.get("activation_scale") is None for node in fused_nodes)
 
 
 def test_registers_pattern_and_only_applies_to_decode_range(pass_module):

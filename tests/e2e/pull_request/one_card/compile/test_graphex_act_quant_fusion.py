@@ -25,6 +25,7 @@ from vllm_ascend.compilation.passes.act_quant_fusion_pass import (  # noqa: E402
 K = 128
 N = 24576
 FUSED_OP = torch.ops.npu.npu_dequant_swiglu_quant.default
+QUANT_MATMUL_OP = torch.ops.npu.npu_quant_matmul.default
 SWIGLU_OP = torch.ops.npu.npu_swiglu.default
 DYNAMIC_QUANT_OP = torch.ops.npu.npu_dynamic_quant.default
 
@@ -95,8 +96,11 @@ def test_activation_quant_fusion_is_decode_only() -> None:
     decode_graphs = _compile_and_capture(128, pattern)
     assert decode_graphs
     assert any(FUSED_OP in targets for targets in decode_graphs)
+    assert any(QUANT_MATMUL_OP in targets for targets in decode_graphs)
+    assert all(SWIGLU_OP not in targets and DYNAMIC_QUANT_OP not in targets for targets in decode_graphs)
 
     prefill_graphs = _compile_and_capture(129, pattern)
     assert prefill_graphs
     assert all(FUSED_OP not in targets for targets in prefill_graphs)
+    assert all(QUANT_MATMUL_OP in targets for targets in prefill_graphs)
     assert all(SWIGLU_OP in targets and DYNAMIC_QUANT_OP in targets for targets in prefill_graphs)

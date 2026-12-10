@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-import math
-
 import torch
 from torch._inductor.pattern_matcher import PatternMatcherPass
+from vllm.compilation.passes.inductor_pass import get_pass_context
 from vllm.compilation.passes.vllm_inductor_pass import VllmInductorPass
 from vllm.config import VllmConfig
 from vllm.config.compilation import Range
@@ -18,7 +17,15 @@ from vllm_ascend.compilation.passes.utils.npugraph_ex_utils_check import extra_s
 def _shape_within_decode_budget(shape) -> bool:
     if not shape:
         return False
-    token_count = math.prod(int(dim) for dim in shape[:-1])
+    token_count = 1
+    for dim in shape[:-1]:
+        if isinstance(dim, int):
+            token_count *= dim
+            continue
+        hint = getattr(getattr(dim, "node", None), "hint", None)
+        if hint is None:
+            return False
+        token_count *= int(hint)
     return token_count <= ACTIVATION_QUANT_DECODE_MAX_TOKENS
 
 
@@ -26,6 +33,13 @@ def _activation_quant_extra_check(match) -> bool:
     """Keep the global npugraph_ex registration decode-sized."""
     if not extra_stream_scope_check(match):
         return False
+
+    try:
+        compile_range = get_pass_context().compile_range
+    except (AssertionError, RuntimeError):
+        compile_range = None
+    if compile_range is not None:
+        return compile_range.end <= ACTIVATION_QUANT_DECODE_MAX_TOKENS
 
     quant_matmul = torch.ops.npu.npu_quant_matmul.default
     for node in match.nodes:
@@ -84,14 +98,14 @@ class QuantMatmulDequantSwigluQuantPattern(BasePattern):
                 weight,
                 weight_scale,
                 offset=None,
-                pertoken_scale=None,
+                pertoken_scale=activation_scale,
                 bias=None,
-                output_dtype=torch.int32,
+                output_dtype=self.dtype,
             )
             return torch.ops.npu.npu_dequant_swiglu_quant(
                 gate_up,
-                weight_scale=weight_scale,
-                activation_scale=activation_scale,
+                weight_scale=None,
+                activation_scale=None,
                 bias=None,
                 quant_scale=None,
                 quant_offset=None,
@@ -107,7 +121,7 @@ class QuantMatmulDequantSwigluQuantPattern(BasePattern):
 
 
 class ActivationQuantFusionPass(VllmInductorPass):
-    """Fuse dense W8A8 gate/up projection, SwiGLU and INT8 activation quant."""
+    """Fuse dense W8A8 SwiGLU and INT8 activation quant."""
 
     def __init__(self, vllm_config: VllmConfig):
         super().__init__(vllm_config)
