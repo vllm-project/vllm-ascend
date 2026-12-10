@@ -1631,7 +1631,7 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
         mlp_tensor_parallel_size=0,
     )
     spec_pp = SimpleNamespace(needs_aux_hidden_states=True)
-    speculator = SimpleNamespace(context_kv_only=scheduled_tokens == 0)
+    speculator = SimpleNamespace()
     broadcast_group = object()
 
     def parent_init(self, cfg, dev):
@@ -1682,7 +1682,6 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
     assert speculator.update_stream is runner.update_stream
     assert runner.sync_spec_pp_cpu_counts is (scheduled_tokens > 0)
-    assert runner._can_skip_spec_cpu_length_sync() is (scheduled_tokens == 0)
     with (
         patch.object(GPUModelRunner, "postprocess_num_computed_tokens"),
         patch.object(runner, "_copy_num_computed_tokens_to_cpu") as copy_counts,

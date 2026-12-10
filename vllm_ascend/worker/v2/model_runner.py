@@ -1622,9 +1622,6 @@ class NPUModelRunner(GPUModelRunner):
         if self.sync_spec_pp_cpu_counts:
             return False
 
-        if getattr(self.speculator, "context_kv_only", False) is True:
-            return True
-
         if is_deepseek_v41(self.model_config.hf_config):
             spec = self.speculative_config
             transfer = self.vllm_config.kv_transfer_config
