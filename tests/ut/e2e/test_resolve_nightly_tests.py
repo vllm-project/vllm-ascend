@@ -12,8 +12,10 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
-SCRIPT = Path(__file__).resolve().parents[3] / ".github/workflows/scripts/resolve_nightly_tests.py"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = REPO_ROOT / ".github/workflows/scripts/resolve_nightly_tests.py"
 SPEC = importlib.util.spec_from_file_location("resolve_nightly_tests", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 resolver = importlib.util.module_from_spec(SPEC)
@@ -147,4 +149,128 @@ def test_pr_config_without_base_counterpart_fails(tmp_path: Path, monkeypatch):
     # unvalidated matrix through.
     _write_yaml(tmp_path / "pr/.github/workflows/configs/nightly_config.yaml", PR_CONFIG)
     with pytest.raises(FileNotFoundError):
+        _run_matrix(tmp_path, monkeypatch, "./pr/.github/workflows/configs/nightly_config.yaml")
+
+
+LOOP_PATTERN_CONFIG = "allowed_runner_patterns:\n  - ^linux-aarch64-a2-loop-[0-9]+$\n"
+
+
+def _write_repo(tmp_path: Path, base_body: str, pr_body: str) -> None:
+    _write_yaml(tmp_path / ".github/workflows/configs/nightly_config.yaml", base_body)
+    _write_yaml(tmp_path / "pr/.github/workflows/configs/nightly_config.yaml", pr_body)
+
+
+def test_pr_runner_matching_trusted_pattern_is_kept(tmp_path: Path, monkeypatch, capsys):
+    # A label family declared in the base-branch config unlocks the same
+    # family in the PR config without the exact label being used on base.
+    pr_body = BASE_CONFIG + (
+        "      - name: loop-runner\n        os: linux-aarch64-a2-loop-16\n        tests: tests/e2e/test_loop.py\n"
+    )
+    _write_repo(tmp_path, BASE_CONFIG + LOOP_PATTERN_CONFIG, pr_body)
+    parsed = _run_matrix(tmp_path, monkeypatch, "./pr/.github/workflows/configs/nightly_config.yaml")
+
+    assert [entry["name"] for entry in parsed["single_node"]] == ["known-runner", "loop-runner"]
+    assert "unknown runner label" not in capsys.readouterr().out
+
+
+def test_trusted_runner_pattern_requires_full_match(tmp_path: Path, monkeypatch, capsys):
+    # fullmatch, not substring: labels that merely extend or deviate from the
+    # family stay unknown and are dropped.
+    pr_body = BASE_CONFIG + (
+        "      - name: loop-runner-partial\n"
+        "        os: linux-aarch64-a2-loop-16-extra\n"
+        "        tests: tests/e2e/test_loop.py\n"
+        "      - name: loop-runner-nonnumeric\n"
+        "        os: linux-aarch64-a2-loop-abc\n"
+        "        tests: tests/e2e/test_loop.py\n"
+    )
+    _write_repo(tmp_path, BASE_CONFIG + LOOP_PATTERN_CONFIG, pr_body)
+    parsed = _run_matrix(tmp_path, monkeypatch, "./pr/.github/workflows/configs/nightly_config.yaml")
+
+    assert [entry["name"] for entry in parsed["single_node"]] == ["known-runner"]
+    notices = capsys.readouterr().out
+    assert "unknown runner label" in notices
+    assert "loop-runner-partial" in notices
+    assert "loop-runner-nonnumeric" in notices
+
+
+def test_pr_config_patterns_are_not_trusted(tmp_path: Path, monkeypatch):
+    # Only the base-branch config may widen the allowlist: a pattern declared
+    # in the PR checkout must not unlock the PR's own entries.
+    pr_body = (
+        BASE_CONFIG
+        + (
+            "      - name: self-allowed-runner\n"
+            "        os: linux-aarch64-a2-loop-16\n"
+            "        tests: tests/e2e/test_loop.py\n"
+        )
+        + LOOP_PATTERN_CONFIG
+    )
+    _write_repo(tmp_path, BASE_CONFIG, pr_body)
+    parsed = _run_matrix(tmp_path, monkeypatch, "./pr/.github/workflows/configs/nightly_config.yaml")
+
+    assert [entry["name"] for entry in parsed["single_node"]] == ["known-runner"]
+
+
+def test_invalid_trusted_runner_pattern_fails_loudly(tmp_path: Path, monkeypatch):
+    # A broken pattern in the trusted config must fail the run instead of
+    # silently allowing or denying labels.
+    _write_repo(tmp_path, BASE_CONFIG + "allowed_runner_patterns:\n  - '['\n", BASE_CONFIG)
+    with pytest.raises(SystemExit):
+        _run_matrix(tmp_path, monkeypatch, "./pr/.github/workflows/configs/nightly_config.yaml")
+
+
+def _load_real_config(config_name: str) -> dict:
+    path = REPO_ROOT / ".github/workflows/configs" / config_name
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+@pytest.mark.parametrize("config_name", ["nightly_config.yaml", "weekly_config.yaml"])
+def test_real_config_runner_patterns_compile(config_name: str):
+    # Scheduled runs never compile the patterns (validation is PR-only), so a
+    # typo in the shipped configs would only surface on the next PR-triggered
+    # run; catch it here instead.
+    assert resolver._load_runner_patterns(_load_real_config(config_name))
+
+
+def test_real_config_runner_patterns_stay_in_sync():
+    # The two configs duplicate the pattern list on purpose (per-file
+    # allowlists); this lock keeps them from drifting apart silently.
+    nightly = _load_real_config("nightly_config.yaml").get("allowed_runner_patterns")
+    weekly = _load_real_config("weekly_config.yaml").get("allowed_runner_patterns")
+    assert nightly == weekly
+
+
+@pytest.mark.parametrize("config_name", ["nightly_config.yaml", "weekly_config.yaml"])
+def test_real_config_patterns_keep_dispatch_boxes_out_of_pr_reach(config_name: str):
+    # Policy lock: family patterns must not let a PR-derived entry schedule
+    # work onto the -0 dispatch boxes or CPU pools.
+    config = _load_real_config(config_name)
+    labels: set[str] = set()
+    resolver._collect_runner_labels(config, labels)
+    patterns = resolver._load_runner_patterns(config)
+
+    def allowed(label: str) -> bool:
+        return label in labels or any(p.fullmatch(label) for p in patterns)
+
+    assert allowed("linux-aarch64-a3-loop-16")
+    assert allowed("linux-aarch64-a2b3-loop-16")
+    for label in ("linux-aarch64-a2b3-0", "linux-aarch64-a3-800t-0", "linux-aarch64-a5-0"):
+        assert not allowed(label)
+    assert not allowed("linux-amd64-cpu-4")
+
+
+def test_malformed_trusted_runner_patterns_fail_loudly(tmp_path: Path, monkeypatch):
+    # Wrong shape (a string instead of a list) must fail the run instead of
+    # silently ignoring the declaration and dropping every PR entry.
+    _write_repo(tmp_path, BASE_CONFIG + "allowed_runner_patterns: '^linux-.*$'\n", BASE_CONFIG)
+    with pytest.raises(SystemExit):
+        _run_matrix(tmp_path, monkeypatch, "./pr/.github/workflows/configs/nightly_config.yaml")
+
+
+def test_non_string_trusted_runner_pattern_fails_loudly(tmp_path: Path, monkeypatch):
+    # A non-string entry must fail the run instead of being skipped silently.
+    _write_repo(tmp_path, BASE_CONFIG + "allowed_runner_patterns:\n  - 123\n", BASE_CONFIG)
+    with pytest.raises(SystemExit):
         _run_matrix(tmp_path, monkeypatch, "./pr/.github/workflows/configs/nightly_config.yaml")

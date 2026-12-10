@@ -379,7 +379,8 @@ class TestGLM53Store(unittest.TestCase):
                         for buf in buffers.values()
                     )
                 )
-                ctypes.memmove(gva if direction == 0 else address, address if direction == 0 else gva, size)
+                dst, src = (gva, address) if direction == 0 else (address, gva)
+                ctypes.memmove(int(dst), int(src), int(size))
             return 0
 
         source = [[1], [2], [3], [4], [5]]
@@ -584,10 +585,10 @@ class TestGLM53Store(unittest.TestCase):
         worker.prepare_layerwise_step(metadata)
         expected = {2: [False, True, False], 3: [True, False, False], 4: [False, False, True]}
         for group_id, mask in expected.items():
-            np.testing.assert_array_equal(request.store_masks[group_id], mask)
+            np.testing.assert_array_equal(request.transfer.store_masks[group_id], mask)
             for index, valid in enumerate(mask):
                 key = worker._make_layerwise_full_key(group_id, hashes[index].hex())
-                self.assertEqual(key in request.save_keys, valid)
+                self.assertEqual(key in request.transfer.save_keys, valid)
         for tasks in worker.layer_save_tasks:
             for task in tasks:
                 if task.group_id in expected:

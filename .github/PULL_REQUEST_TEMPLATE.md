@@ -1,6 +1,6 @@
 <!--  Thanks for sending a pull request!
 
-BEFORE SUBMITTING, PLEASE READ https://docs.vllm.ai/en/latest/contributing/overview.html
+BEFORE SUBMITTING, PLEASE READ https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/contribution/
 
 -->
 ### What this PR does / why we need it?
@@ -18,9 +18,13 @@ If possible, please consider writing useful notes for better and faster reviews 
 Note that it means *any* user-facing change including all aspects such as API, interface or other behavior changes.
 Documentation-only updates are not considered user-facing changes.
 
-If yes, add a release note fragment `release_notes/fragments/<PR number>.yaml` in this PR.
-If no, no fragment is needed. When unsure, add one; the release manager can drop extras later.
-See release_notes/README.md for the principles and format.
+Answer with one of these two lines, replacing this comment:
+  `No — <one sentence: what the change is and why users cannot observe it>`
+  `Yes — release_notes/fragments/<PR number>.yaml`
+
+A fragment is needed only if you can write a user sentence: "Users can now ...",
+"Users no longer ...", or "Users should be aware that ...". If you cannot, there is
+no fragment. Do not add one just to be safe. See release_notes/README.md.
 -->
 
 ### How was this patch tested?

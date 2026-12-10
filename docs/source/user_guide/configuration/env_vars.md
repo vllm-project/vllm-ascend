@@ -1,12 +1,12 @@
 # Environment Variables
 
-vllm-ascend uses the following environment variables to configure the system:
+vLLM Ascend uses the following environment variables to configure the system:
 
 For `ASCEND_RT_VISIBLE_DEVICES` and its interaction with `--device-ids`, see
 [NPU Device Selection](device_selection.md). The visibility variable is a runtime
 setting and remains supported alongside explicit device selection.
 
-Ascend uses vLLM's ordinary AOT compilation cache. The upstream
+Additionally, Ascend uses vLLM's ordinary AOT compilation cache. The upstream
 `VLLM_USE_MEGA_AOT_ARTIFACT` option is disabled on Ascend, including when set
 to `1`, because Ascend compilation backends do not support its Inductor
 artifact format. This prevents startup failures when reusing compilation

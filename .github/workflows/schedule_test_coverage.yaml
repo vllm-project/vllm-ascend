@@ -57,6 +57,7 @@ jobs:
     permissions:
       contents: read
       issues: read
+      pull-requests: read
     runs-on: linux-amd64-cpu-4-hk
     container:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
