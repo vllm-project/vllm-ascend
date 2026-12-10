@@ -179,7 +179,7 @@ targets:
       request_id = args[0] if args else kwargs.get("request_id")
       from_sending_thread = threading.current_thread().name == "KVCacheSendingThread"
       if request_id and kwargs.get("report_completion", True) and not from_sending_thread:
-          if os.getenv("ROLE") == "decode":
+          if os.getenv("ROLE") == "prefill":
               log_action("Prefill_Finish pull kv", request_id)
           else:
               log_action("Finish pull kv", request_id)
