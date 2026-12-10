@@ -115,7 +115,7 @@ def test_external_extension_of_partial_local_hit_counts_state_once():
     if not vllm_version_is("0.35.0"):
         kwargs.update(num_prompt_tokens=1536, retention_interval=0)
     base = upstream_reservation(manager, **kwargs)
-    expected = base + 1 if vllm_version_is("0.34.0") else base
+    expected = base + 1 if vllm_version_is("0.35.0") else base
     assert manager.get_num_blocks_to_allocate(**kwargs) == expected
 
 

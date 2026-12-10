@@ -65,7 +65,7 @@ class AscendMambaManager(MambaManager):
         # what local prefix-cache hits cover; sync loading when
         # num_tokens_main_model exceeds total_computed_tokens.)
         # vLLM #70743 includes the transferred state in new prefix-cache admissions.
-        if not vllm_version_is("0.34.0") and self.prefix_caching and not self.req_to_blocks[request_id]:
+        if not vllm_version_is("0.35.0") and self.prefix_caching and not self.req_to_blocks[request_id]:
             return num_new_blocks
         has_external_tokens = total_computed_tokens > local_hit_tokens
         has_new_scheduled_tokens = num_tokens_main_model > total_computed_tokens
