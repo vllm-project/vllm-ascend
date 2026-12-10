@@ -1,0 +1,7 @@
+pr: 25464
+entries:
+  - category: performance
+    text: >-
+      Reduced QFA INT8 KV cache write time on Atlas A3. A 16-token decode-shaped workload
+      using Qwen3.8-27B attention dimensions spent 32% less device time writing the cache.
+    hardware: [A3]
