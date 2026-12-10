@@ -5,7 +5,6 @@ from collections.abc import Iterable
 from typing import Any, ClassVar, Literal
 
 import torch
-import torch_npu
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.decorators import support_torch_compile
@@ -81,10 +80,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.models.common.ops.fused_norm_quant import (
-    fused_norm_quant,
-    get_ascend_input_quant_key,
-)
+from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -390,12 +386,7 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.is_sequence_parallel:
             self.self_attn.o_proj.reduce_results = False
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self._fuse_mhc_dense_norm_quant = (
-            not self._mlp_is_moe
-            and vllm_config.lora_config is None
-            and getattr(self.mlp.gate_up_proj, "custom_op", None) is None
-            and self.post_attention_layernorm.variance_epsilon in (1e-5, 1e-6)
-        )
+        self._fuse_mhc_dense_norm_quant = not self._mlp_is_moe and vllm_config.lora_config is None
 
         if self.mhc and not is_mtp_layer:
             # mhc config
@@ -568,17 +559,7 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
         if norm_weight is not None:
-            key = get_ascend_input_quant_key(norm_linear) if norm_linear is not None else None
-            quantized = (
-                fused_norm_quant(key, layer_input, norm_weight, norm_eps, norm_linear)
-                if norm_linear is not None and key is not None and layer_input.ndim == 2
-                else None
-            )
-            layer_input = (
-                quantized
-                if quantized is not None
-                else torch_npu.npu_rms_norm(layer_input, norm_weight, epsilon=norm_eps)[0]
-            )
+            layer_input = maybe_fused_rms_norm_quant(layer_input, norm_weight, norm_eps, norm_linear)
         return post_mix.unsqueeze(-1), res_mix, layer_input
 
     def hc_post(

@@ -134,36 +134,54 @@ def test_fused_norm_quant_producers_and_key_helper(monkeypatch):
     fq._fused_add_norm_quant_producers.cache_clear()
 
 
-def test_rms_norm_dynamic_mx_quant_producer():
+@pytest.mark.parametrize(
+    "reason",
+    ["supported", "no_linear", "batch_invariant", "unsupported_hardware", "disabled", "padding", "group_size", "dtype"],
+)
+def test_maybe_fused_rms_norm_quant(monkeypatch, reason):
     hidden = torch.ones(4, 64, dtype=torch.bfloat16)
     weight = torch.ones(64, dtype=hidden.dtype)
-    linear = MagicMock(mxfp8_tp_padding=(0, 0))
+    linear = MagicMock(mxfp8_tp_padding=(0, 0), custom_op=None, requires_unquantized_input=False)
     linear.quant_method.quant_method.group_size = 32
     linear.quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
-    data = torch.zeros_like(hidden, dtype=torch.float8_e4m3fn)
-    scale = torch.ones(4, 2)
-    with patch.object(fq.torch, "ops") as ops:
-        ops.npu.npu_rms_norm_dynamic_mx_quant.return_value = (data, scale, None)
-        result = fq._rms_norm_dynamic_mx_quant(hidden, weight, 1e-6, linear)
-    assert isinstance(result, QuantizedActivation)
-    assert result.data is data and result.scale is scale
-    assert result.orig_dtype == hidden.dtype and result.orig_shape == hidden.shape
-    assert result.quant_key == kMxfp8Dynamic
-
-
-def test_fused_norm_quant_registration(monkeypatch):
-    fq._fused_norm_quant_producers.cache_clear()
+    linear.quant_method.quant_method.input_quant_key.return_value = kMxfp8Dynamic
     profile = MagicMock()
-    profile.supports.return_value = True
+    profile.supports.return_value = reason != "unsupported_hardware"
     config = MagicMock()
-    config.ascend_compilation_config.fuse_norm_quant = True
+    config.ascend_compilation_config.fuse_norm_quant = reason != "disabled"
     monkeypatch.setattr(fq, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(fq, "get_ascend_config", lambda: config)
-    monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", reason == "batch_invariant")
+    if reason == "no_linear":
+        linear = None
+    elif reason == "padding":
+        linear.mxfp8_tp_padding = (0, 1)
+    elif reason == "group_size":
+        linear.quant_method.quant_method.group_size = 64
+    elif reason == "dtype":
+        hidden = hidden.float()
+    data = torch.zeros_like(hidden, dtype=torch.float8_e4m3fn)
+    scale = torch.ones(4, 2)
+    fallback = torch.zeros_like(hidden)
+    fq._norm_mx_quant_enabled.cache_clear()
     try:
-        assert fq._fused_norm_quant_producers()[kMxfp8Dynamic] is fq._rms_norm_dynamic_mx_quant
-        fq._fused_norm_quant_producers.cache_clear()
-        monkeypatch.setattr(fq.envs, "VLLM_BATCH_INVARIANT", True)
-        assert kMxfp8Dynamic not in fq._fused_norm_quant_producers()
+        with (
+            patch.object(fq.torch, "ops") as ops,
+            patch.object(fq.torch_npu, "npu_rms_norm", return_value=(fallback,)) as norm,
+        ):
+            fused = ops.npu.npu_rms_norm_dynamic_mx_quant
+            fused.return_value = (data, scale, None)
+            result = fq.maybe_fused_rms_norm_quant(hidden, weight, 1e-6, linear)
+        if reason == "supported":
+            assert isinstance(result, QuantizedActivation)
+            assert result.data is data and result.scale is scale
+            assert result.orig_dtype == hidden.dtype and result.orig_shape == hidden.shape
+            assert result.quant_key == kMxfp8Dynamic
+            fused.assert_called_once_with(hidden, weight, epsilon=1e-6, dst_type=torch.float8_e4m3fn, scale_alg=1)
+            norm.assert_not_called()
+        else:
+            assert result is fallback
+            fused.assert_not_called()
+            norm.assert_called_once_with(hidden, weight, epsilon=1e-6)
     finally:
-        fq._fused_norm_quant_producers.cache_clear()
+        fq._norm_mx_quant_enabled.cache_clear()
