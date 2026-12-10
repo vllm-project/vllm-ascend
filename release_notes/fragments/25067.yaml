@@ -1,0 +1,6 @@
+pr: 25067
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect per-token scales and INT8 activations in integer MoE
+      SwiGLU quantization on affected Ascend A2 and A3 paths.

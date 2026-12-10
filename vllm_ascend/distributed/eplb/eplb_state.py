@@ -34,15 +34,18 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+from vllm_ascend import ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
     count_allgather_tokens,
     make_allgather_mask,
 )
+from vllm_ascend.utils import vllm_version_is
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
 _EPLB_CLOSE_TIMEOUT_SECONDS = 300
@@ -57,6 +60,9 @@ _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
 @contextmanager
 def _configured_upstream_policy(name: str, policy: AbstractEplbPolicy | None) -> Iterator[None]:
     """Expose an Ascend policy only while upstream initializes its state."""
+    if not vllm_version_is("0.34.0"):
+        yield
+        return
     policies: dict[str, Any] = _eplb_state.EPLB_POLICIES
     if policy is None or name in policies:
         yield
@@ -291,8 +297,8 @@ class AscendEplbState(_eplb_state.EplbState):
         device: torch.device,
         policy: AbstractEplbPolicy | None = None,
     ) -> None:
-        super().__init__(parallel_config, device)
         self._configured_policy = policy
+        super().__init__(parallel_config, device)
         if policy is not None:
             self.policy = policy
         self.static_mode = False
@@ -301,7 +307,8 @@ class AscendEplbState(_eplb_state.EplbState):
         self._should_collect_local_load = False
         self.allgather_record_tensor: torch.Tensor | None = None
         self._uses_phase_filter = False
-        self._stop_async = threading.Event()
+        # Main creates and resets this event in the upstream worker lifecycle.
+        self._stop_async = threading.Event() if vllm_version_is("0.34.0") else self.async_worker_stop
         self._suspended = False
         self._close_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
@@ -351,6 +358,14 @@ class AscendEplbState(_eplb_state.EplbState):
             communicator=None,  # type: ignore[arg-type]
             num_unpadded_tokens_tensors=unpadded,
         )
+
+    def create_policy(self) -> AbstractEplbPolicy:
+        if self._configured_policy is not None:
+            return self._configured_policy
+        policy_name = self.parallel_config.eplb_config.policy or "stair"
+        config = ascend_config._ASCEND_CONFIG
+        stair_config = config.eplb_config.stair_config if config is not None else ascend_config.StairConfig()
+        return create_eplb_policy(policy_name, stair_config)
 
     @property
     def uses_custom_load_stats(self) -> bool:
@@ -541,28 +556,33 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def wait_for_rearrangement(self, stream) -> bool:
         """Allow an idle worker to stop without recording a fake device event."""
-        while not self.rearrange_event._recorded.wait(_EPLB_EVENT_POLL_SECONDS):
-            if self._stop_async.is_set():
-                return False
-        self.rearrange_event.wait(stream=stream)
-        return True
+        while not self._stop_async.is_set():
+            if self.rearrange_event._recorded.wait(_EPLB_EVENT_POLL_SECONDS):
+                if self._stop_async.is_set():
+                    break
+                self.rearrange_event.wait(stream=stream)
+                return not self._stop_async.is_set()
+        return False
+
+    def stop_async_loop(self) -> None:
+        worker = self.async_worker
+        if worker is None:
+            return
+        _raise_if_async_worker_stopped(self)
+        # Acknowledge pending results before stopping a worker waiting for consumption.
+        self.drain_async()
+        self._stop_async.set()
+        worker.join(timeout=_EPLB_CLOSE_TIMEOUT_SECONDS)
+        if worker.is_alive():
+            raise TimeoutError("EPLB background worker could not be stopped; worker must terminate")
+        self.async_worker = None
 
     def close(self) -> None:
         """Close EPLB while its CPU groups and NPU mappings are still alive."""
         self.raise_if_close_failed()
         try:
             self._suspended = True
-            worker = self.async_worker
-            if worker is not None:
-                _raise_if_async_worker_stopped(self)
-                # Acknowledge real completed results before stopping the idle loop.
-                # This also handles the worker waiting for consumed_event.
-                self.drain_async()
-                self._stop_async.set()
-                worker.join(timeout=_EPLB_CLOSE_TIMEOUT_SECONDS)
-                if worker.is_alive():
-                    raise TimeoutError("EPLB background worker could not be stopped; worker must terminate")
-                self.async_worker = None
+            self.stop_async_loop()
             exporter = getattr(self, "_exporter", None)
             if exporter is not None:
                 exporter.close()
@@ -711,6 +731,22 @@ class AscendEplbState(_eplb_state.EplbState):
                         is_dummy = False
             if not is_dummy and should_collect:
                 self._has_fresh_recorded_load = True
+        elif is_dummy and allgather_record is None and self._should_record_value:
+            # Operator-counted paths (MC2, FusedMC2 and All2All) have no
+            # gathered decision, and a dummy forward never passes through the
+            # controller, so ``should_collect`` holds the cleared value here.
+            # An idle DP rank still dispatches the tokens the other ranks
+            # sent, and its experts execute them: the execute_dummy_batch
+            # forward keeps the record gate alive, so the counts sit in
+            # ``expert_load_pass`` while the host mirror holds the very gate
+            # they were recorded under. Passing the dummy step upstream would
+            # zero the pass and drop that load; keep it and mark the slot
+            # complete instead. The fresh-load flag stays off, so a group
+            # where no rank executed real tokens never rearranges on this
+            # data.
+            is_dummy = False
+            is_sampling = True
+            should_collect = True
         is_sampling = is_sampling and not is_dummy
         self._is_load_sampling_step = False
         self._should_collect_local_load = False

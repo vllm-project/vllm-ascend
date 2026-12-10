@@ -520,6 +520,7 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
 
     import torch
 
+    from vllm_ascend.utils import vllm_version_is
     from vllm_ascend.worker.v2 import aclgraph_utils
 
     prepare(state, Builder(), full=True)
@@ -528,6 +529,10 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
 
     def fail(*args, **kwargs):
+        if vllm_version_is("0.34.0"):
+            assert "pp_handler" not in kwargs
+        else:
+            assert kwargs["pp_handler"] is None
         raise ValueError("capture input preparation failed")
 
     monkeypatch.setattr(aclgraph_utils.ModelCudaGraphManager, "capture", fail)

@@ -105,6 +105,8 @@ def _pooled_blocked(
     CHUNK_ROWS: tl.constexpr,
     HAS_RES,
     HAS_PREV_ROWS: tl.constexpr,
+    KV_STRIDE: tl.constexpr = 0,
+    SCORE_STRIDE: tl.constexpr = 0,
 ):
     """Pool a group in chunks using three passes: max, denominator and weighted sum.
 
@@ -132,7 +134,7 @@ def _pooled_blocked(
         seg_off = token_pos - start_pos
         in_seg = seg_off >= 0
         score_seg = tl.load(
-            score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * HEAD_DIM + offs_h[None, :],
+            score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * (SCORE_STRIDE or HEAD_DIM) + offs_h[None, :],
             mask=(row_valid & in_seg)[:, None],
             other=0.0,
         )
@@ -156,7 +158,7 @@ def _pooled_blocked(
         seg_off = token_pos - start_pos
         in_seg = seg_off >= 0
         score_seg = tl.load(
-            score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * HEAD_DIM + offs_h[None, :],
+            score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * (SCORE_STRIDE or HEAD_DIM) + offs_h[None, :],
             mask=(row_valid & in_seg)[:, None],
             other=0.0,
         )
@@ -180,7 +182,7 @@ def _pooled_blocked(
         seg_off = token_pos - start_pos
         in_seg = seg_off >= 0
         score_seg = tl.load(
-            score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * HEAD_DIM + offs_h[None, :],
+            score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * (SCORE_STRIDE or HEAD_DIM) + offs_h[None, :],
             mask=(row_valid & in_seg)[:, None],
             other=0.0,
         )
@@ -197,7 +199,7 @@ def _pooled_blocked(
         score = tl.where(row_valid[:, None], score, -float("inf"))
         prob = tl.exp(score - score_max[None, :]) / exp_sum[None, :]
         kv_seg = tl.load(
-            kv_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * HEAD_DIM + offs_h[None, :],
+            kv_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * (KV_STRIDE or HEAD_DIM) + offs_h[None, :],
             mask=(row_valid & in_seg)[:, None],
             other=0.0,
         )
@@ -241,6 +243,8 @@ def _pool_kernel(
     NO_PAD: tl.constexpr,
     HAS_PREV_ROWS: tl.constexpr,
     TOKEN_ALIGNED: tl.constexpr = False,
+    KV_STRIDE: tl.constexpr = 0,
+    SCORE_STRIDE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
@@ -290,22 +294,30 @@ def _pool_kernel(
                     CHUNK_ROWS,
                     True,
                     HAS_PREV_ROWS,
+                    KV_STRIDE,
+                    SCORE_STRIDE,
                 )
             else:
                 # Read groups without residuals directly if they fit in one block;
                 # otherwise, use chunked pooling.
                 if SINGLE_BLOCK:
                     if NO_PAD:
-                        score = tl.load(score_ptr + (seg_row_base + seg_off)[:, None] * HEAD_DIM + offs_h[None, :])
+                        score = tl.load(
+                            score_ptr + (seg_row_base + seg_off)[:, None] * (SCORE_STRIDE or HEAD_DIM) + offs_h[None, :]
+                        )
                         score_max = tl.max(score, axis=0)
                         e = tl.exp(score - score_max[None, :])
                         exp_sum = tl.sum(e, axis=0)
                         prob = e / exp_sum[None, :]
-                        kv_vals = tl.load(kv_ptr + (seg_row_base + seg_off)[:, None] * HEAD_DIM + offs_h[None, :])
+                        kv_vals = tl.load(
+                            kv_ptr + (seg_row_base + seg_off)[:, None] * (KV_STRIDE or HEAD_DIM) + offs_h[None, :]
+                        )
                     else:
                         row_valid = rows < RATIO
                         score = tl.load(
-                            score_ptr + (seg_row_base + seg_off)[:, None] * HEAD_DIM + offs_h[None, :],
+                            score_ptr
+                            + (seg_row_base + seg_off)[:, None] * (SCORE_STRIDE or HEAD_DIM)
+                            + offs_h[None, :],
                             mask=row_valid[:, None],
                             other=-float("inf"),
                         )
@@ -315,7 +327,7 @@ def _pool_kernel(
                         exp_sum = tl.sum(e, axis=0)
                         prob = e / exp_sum[None, :]
                         kv_vals = tl.load(
-                            kv_ptr + (seg_row_base + seg_off)[:, None] * HEAD_DIM + offs_h[None, :],
+                            kv_ptr + (seg_row_base + seg_off)[:, None] * (KV_STRIDE or HEAD_DIM) + offs_h[None, :],
                             mask=row_valid[:, None],
                             other=0.0,
                         )
@@ -340,6 +352,8 @@ def _pool_kernel(
                         CHUNK_ROWS,
                         False,
                         False,
+                        KV_STRIDE,
+                        SCORE_STRIDE,
                     )
             if TOKEN_ALIGNED:
                 # Keep Aurora's existing RMSNorm outside this kernel. Place
@@ -374,6 +388,8 @@ def _cache_update_kernel(
     BLOCK_STRIDE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PROTECT_NULL: tl.constexpr = False,
+    KV_STRIDE: tl.constexpr = 0,
+    SCORE_STRIDE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
@@ -393,8 +409,8 @@ def _cache_update_kernel(
             token_pos = tl.load(meta_ptr + batch) + token_in_seg
             slot = token_pos % CACHE_SIZE
             cache_row = tl.load(block_table_ptr + batch).to(tl.int64)
-            kv_vals = tl.load(kv_ptr + proj_row * HEAD_DIM + offs_h)
-            score_vals = tl.load(score_ptr + proj_row * HEAD_DIM + offs_h)
+            kv_vals = tl.load(kv_ptr + proj_row * (KV_STRIDE or HEAD_DIM) + offs_h)
+            score_vals = tl.load(score_ptr + proj_row * (SCORE_STRIDE or HEAD_DIM) + offs_h)
             row_ptr = cache_ptr + cache_row * BLOCK_STRIDE + slot * 2 * HEAD_DIM
             tl.store(row_ptr + offs_h, kv_vals)
             tl.store(row_ptr + HEAD_DIM + offs_h, score_vals)
@@ -470,6 +486,14 @@ def _cube_core_num():
     return _CUBE_CORE_NUM
 
 
+def _validate_ring_pages(ring, row_width, *, rows_per_page=None):
+    if ring.ndim != 3 or ring.shape[-1] != row_width or (rows_per_page is not None and ring.shape[1] != rows_per_page):
+        raise ValueError("Unexpected compressor ring page shape")
+    # Kernels use the physical block stride but address rows within a page as packed.
+    if ring.stride()[1:] != (row_width, 1) or ring.stride(0) < ring.shape[1] * row_width:
+        raise ValueError("Compressor ring pages require dense rows and non-overlapping blocks")
+
+
 def compressor(
     x,
     wkv,
@@ -493,6 +517,7 @@ def compressor(
     hidden_dim = x.shape[-1]
     head_dim = wkv.shape[0]
     assert hidden_dim == 5120 and head_dim == 512, f"规格约束 hidden=5120/D=512, got {hidden_dim}/{head_dim}"
+    _validate_ring_pages(state_cache, 2 * head_dim)
     ratio = int(cmp_ratio)
     assert 2 <= ratio <= 128
     # Normalize layouts to obtain the batch count and per-segment lengths.
@@ -727,6 +752,7 @@ def write_pcp_ring_rows(
     gathered_kv_scores, ring_state, ring_metadata, source_row_indices, request_indices, token_offsets
 ):
     """Write request-relative rows using rejection-corrected device ring starts."""
+    _validate_ring_pages(ring_state, gathered_kv_scores.shape[-1], rows_per_page=STATE_RING_ROWS)
     if source_row_indices.numel():
         _write_pcp_ring_rows_kernel[(source_row_indices.numel(),)](
             gathered_kv_scores,
@@ -763,15 +789,11 @@ def compressor_from_projected(
     tokens, width = kv.shape
     if width < 1 or width & (width - 1):
         raise ValueError("Compressor width must be a positive power of two")
-    if state_cache.ndim != 3 or state_cache.shape[1:] != (STATE_RING_ROWS, 2 * width):
-        raise ValueError(f"Expected [blocks, {STATE_RING_ROWS}, 2*width] ring state")
+    _validate_ring_pages(state_cache, 2 * width, rows_per_page=STATE_RING_ROWS)
     if out.dtype != torch.bfloat16 or out.shape != kv.shape:
         raise ValueError("Expected token-aligned BF16 pooled output")
     if metadata.dtype != torch.int32 or metadata.ndim != 2 or metadata.shape[0] != 5:
         raise ValueError("Expected INT32 [5, requests] device metadata")
-    # Different block IDs may be separated by other cache components.
-    if state_cache.stride()[1:] != (2 * width, 1) or state_cache.stride(0) < STATE_RING_ROWS * 2 * width:
-        raise ValueError("Compressor ring pages require dense rows and non-overlapping blocks")
     tensors = [kv, scores, metadata, out]
     if (prev_rows is None) != (prev_row_indices is None):
         raise ValueError("Expected both gathered rows and predecessor indices, or neither")
@@ -781,8 +803,10 @@ def compressor_from_projected(
         if prev_row_indices.dtype != torch.int64 or prev_row_indices.shape != (metadata.shape[1],):
             raise ValueError("Expected one INT64 predecessor index per local chunk")
         tensors.extend((prev_rows, prev_row_indices))
-    if not all(t.is_contiguous() for t in tensors):
-        raise ValueError("Compressor requires contiguous projections and controls")
+    if not all(t.is_contiguous() for t in tensors[2:]) or any(
+        t.stride(-1) != 1 or t.stride(0) < width for t in (kv, scores)
+    ):
+        raise ValueError("C2 projection rows must be dense and controls must be contiguous")
     if state_cache.device != kv.device or not all(t.device == kv.device for t in tensors):
         raise ValueError("Compressor tensors must share one device")
     if num_cores <= 0 or not 0 <= max_query_len <= tokens:
@@ -813,6 +837,8 @@ def compressor_from_projected(
         CACHE_SIZE=STATE_RING_ROWS,
         BLOCK_STRIDE=state_cache.stride(0),
         HEAD_DIM=width,
+        KV_STRIDE=kv.stride(0),
+        SCORE_STRIDE=scores.stride(0),
         RATIO=2,
         RATIO_PAD=2,
         CHUNK_ROWS=2,
@@ -837,6 +863,8 @@ def compressor_from_projected(
         CACHE_SIZE=STATE_RING_ROWS,
         BLOCK_STRIDE=state_cache.stride(0),
         HEAD_DIM=width,
+        KV_STRIDE=kv.stride(0),
+        SCORE_STRIDE=scores.stride(0),
         PROTECT_NULL=True,
     )
     return out

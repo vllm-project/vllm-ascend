@@ -24,6 +24,7 @@ import json
 import math
 import os
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,12 +34,13 @@ import regex as re
 import torch
 import torch_npu  # noqa: F401
 from packaging.version import InvalidVersion, Version
+from safetensors import safe_open
 from safetensors.torch import load_file
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
@@ -48,7 +50,7 @@ from vllm_ascend.device.device_config import (  # noqa: F401
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import CacheConfig, SpeculativeConfig, VllmConfig
 else:
     VllmConfig = None
 
@@ -56,6 +58,10 @@ COMPILATION_PASS_KEY = "graph_fusion_manager"
 ASCEND_QUANTIZATION_METHOD = "ascend"
 COMPRESSED_TENSORS_METHOD = "compressed-tensors"
 FP8_METHOD = "fp8"
+# Scheme-registry namespace for the ``fp8_mode: "native"`` execution of an
+# ``fp8`` checkpoint. Not a quantization config: the mode switch and its
+# validation stay in the "fp8" config so it cannot be selected directly.
+NATIVE_FP8_METHOD = "fp8_native"
 SOC_VERSION_INFERENCE_SERIES = ["Ascend310P3"]
 REGISTERED_ASCEND_OPS = {}
 
@@ -461,6 +467,11 @@ def is_internal_npu_format(tensor: torch.Tensor) -> bool:
     return int(torch_npu.get_npu_format(tensor)) not in (0, ACL_FORMAT_FRACTAL_ND)
 
 
+def transpose_expert_weight_last_two_dims(weight: torch.Tensor) -> torch.Tensor:
+    """Swap the last two dims into the NPU runtime layout."""
+    return weight.transpose(-2, -1).contiguous()
+
+
 # NZ conversion policy:
 # - 310P: always convert supported weights to FRACTAL_NZ
 # - non-310P: follow additional_config.weight_nz_mode
@@ -817,6 +828,25 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
+def scheduler_collects_stats(scheduler: object) -> bool:
+    """Read the stats flag shared by the scheduler and its KV cache manager."""
+    name = "log_stats" if vllm_version_is("0.34.0") else "collect_stats"
+    return bool(getattr(scheduler, name))
+
+
+def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
+    if vllm_version_is("0.34.0"):
+        return config.use_eagle()
+    return config.uses_target_hidden_states
+
+
+def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
+    """Expose the legacy mode to Ascend layout consumers."""
+    if vllm_version_is("0.34.0"):
+        return cache_config.mamba_cache_mode
+    return "align" if cache_config.enable_prefix_caching else "none"
+
+
 def get_kv_cache_tensor_layers(kv_cache_tensor) -> list[str]:
     """Layer names covered by a KVCacheTensor.
 
@@ -930,6 +960,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         AscendRotaryEmbedding,
         AscendYaRNRotaryEmbedding,
     )
+    from vllm_ascend.ops.transformers_rms_norm import AscendTPAwareRMSNorm
     from vllm_ascend.ops.vocab_parallel_embedding import (
         AscendLogitsProcessor,
         AscendParallelLMHead,
@@ -956,6 +987,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         "ParallelLMHead": AscendParallelLMHead,
         "LogitsProcessor": AscendLogitsProcessor,
         "RMSNorm": AscendRMSNorm,
+        "TPAwareRMSNorm": AscendTPAwareRMSNorm,
         "GemmaRMSNorm": AscendGemmaRMSNorm,
         "MultiHeadLatentAttentionWrapper": AscendMultiHeadLatentAttention,
         "MMEncoderAttention": AscendMMEncoderAttention,
@@ -994,6 +1026,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         )
         from vllm_ascend._310p.ops.mm_encoder_attention import AscendMMEncoderAttention310
         from vllm_ascend._310p.ops.rotary_embedding import AscendMRotaryEmbedding310, AscendRotaryEmbedding310
+        from vllm_ascend._310p.ops.transformers_rms_norm import AscendTPAwareRMSNorm310
         from vllm_ascend._310p.ops.vocab_parallel_embedding import (
             AscendParallelLMHead310,
             AscendVocabParallelEmbedding310,
@@ -1004,6 +1037,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
                 "SiluAndMul": AscendSiluAndMul310,
                 "RotaryEmbedding": AscendRotaryEmbedding310,
                 "RMSNorm": AscendRMSNorm310,
+                "TPAwareRMSNorm": AscendTPAwareRMSNorm310,
                 "GemmaRMSNorm": AscendGemmaRMSNorm310,
                 "RMSNormGated": AscendRMSNormGated310,
                 "ParallelLMHead": AscendParallelLMHead310,
@@ -1022,7 +1056,10 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
-        CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
+        registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
+        if name == "TPAwareRMSNorm":
+            # Lookup uses the class name, while custom_ops uses the upstream RMSNorm switch.
+            registered_cls.name = "rms_norm"
 
     # NOTE: Keep this at last to ensure all custom actions are registered
     _ASCEND_CUSTOMOP_IS_REIGISTERED = True
@@ -1247,16 +1284,22 @@ def has_rope(vllm_config: VllmConfig):
     return _HAS_ROPE
 
 
+_SUPER_KERNEL_SCOPE_ACTIVE: ContextVar[bool] = ContextVar("super_kernel_scope_active", default=False)
+
+
 @contextmanager
-def super_kernel_scope(scope: str, enabled: bool):
-    if not enabled:
+def super_kernel_scope(scope: str | None, enabled: bool):
+    # Only emit exclusions inside a named SuperKernel capture scope.
+    if not enabled or (scope is None and not _SUPER_KERNEL_SCOPE_ACTIVE.get()):
         yield
         return
 
     torch.npu.super_kernel_scope_begin(scope)
+    token = _SUPER_KERNEL_SCOPE_ACTIVE.set(scope is not None)
     try:
         yield
     finally:
+        _SUPER_KERNEL_SCOPE_ACTIVE.reset(token)
         torch.npu.super_kernel_scope_end(scope)
 
 
@@ -1453,22 +1496,18 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
 
     Skipping means each rank may have a different number of tokens, so MC2 needs
-    a non-zero global_bs and must NOT receive mc2_mask. CANN MegaMoe requires
-    uniform token counts across ranks, so its FUSED_MC2 path cannot skip.
+    a non-zero global_bs and must NOT receive mc2_mask.
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
+    FT-enabled MoE consumers also retain coordination across recovery batches.
 
     Recomputed per call (no memoization): potential_max_tokens is a set/get global
     computed once in init, and select_moe_comm_method is just config lookups, so
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
     ascend_config = get_ascend_config()
-    # 1. When mc2_comm_alg == "hierarchy", dispatch/combine op don't support dynamic bs;
-    # 2. When use mega_moe, op don't support dynamic global_bs;
-    # we need to do allreduce and pad token across dp every step.
-    # TODO(zzzzwwjj): remove it when op can support dynamic bs.
-    if ascend_config.get_mc2_comm_alg() == "hierarchy" or is_mega_moe_supported():
+    if ascend_config.get_mc2_comm_alg() == "hierarchy":
         return False
 
     # For dense models, since we don't actually need dp communication, we simply skip it.
@@ -1490,14 +1529,21 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     if not is_kv_consumer:
         return False
 
-    from vllm_ascend.ascend_forward_context import select_moe_comm_method, use_cann_megamoe
-    from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
-
-    if use_cann_megamoe(vllm_config):
+    # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
+    # Keep their graph and communication choices coordinated for every FT policy.
+    if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         return False
 
+    from vllm_ascend.ascend_forward_context import select_draft_moe_comm_routes, select_moe_comm_method
+    from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
+
+    mc2_methods = {MoECommType.MC2, MoECommType.FUSED_MC2}
+
     def needs_mc2(n: int) -> bool:
-        return select_moe_comm_method(n, vllm_config) in {MoECommType.MC2, MoECommType.FUSED_MC2}
+        if is_draft_model:
+            default_route, layer_routes = select_draft_moe_comm_routes(n, vllm_config)
+            return all(route in mc2_methods for route in (layer_routes.values() if layer_routes else (default_route,)))
+        return select_moe_comm_method(n, vllm_config) in mc2_methods
 
     scheduler_config = vllm_config.scheduler_config
     # potential_max_tokens is read from the set/get global (computed once in init).
@@ -1518,10 +1564,6 @@ def has_layer_idx(model_instance: torch.nn.Module) -> bool:
     return hasattr(model_instance, "model") and hasattr(model_instance.model, "start_layer")
 
 
-# C8_MXFP (FP8 KV + E8M0 scales) on Ascend A5 uses 512-token kernel blocks for
-# the QFA path (the QFA D=256 requirement doc allows block sizes 512/1024).
-A5_C8_MXFP_KV_CACHE_BLOCK_SIZE = 512
-
 # Enabled with ``--kv-cache-dtype mxfp8``, like the other Ascend C8 KV cache
 # flavors. The ModelSlim checkpoint recipe (fa_v.scale weights) is loaded when
 # present; it is not the switch.
@@ -1533,6 +1575,25 @@ def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     # a missing cache_config means the mxfp8 KV cache dtype is not enabled.
     cache_config = getattr(vllm_config, "cache_config", None)
     return cache_config is not None and cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+
+def is_qfa_int8_kv_quant(vllm_config: VllmConfig | None) -> bool:
+    """Weight-driven: the ModelSlim config detects QK_INT8_DYNAMIC_V_INT8.
+
+    Combines the ``--kv-cache-dtype int8`` switch (checked from the
+    parameter, not the global config context) with the checkpoint's
+    per-layer quant_type declaration.
+    """
+    if vllm_config is None:
+        return False
+    # Tolerate partially constructed configs (e.g. SimpleNamespace in
+    # upstream tests): a missing cache_config or cache_dtype means the
+    # QFA INT8 scheme is not enabled.
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "cache_dtype", None) != "int8":
+        return False
+    quant_config = getattr(vllm_config, "quant_config", None)
+    return bool(getattr(quant_config, "enable_qfa_int8_quant", False))
 
 
 # HIF8 C8 for sparse-attention MLA models (e.g. GLM-5.3-Flash): both the latent
@@ -1574,14 +1635,9 @@ def refresh_block_size(vllm_config):
     if cache_config.block_size is None:
         cache_config.block_size = 128
 
-    # Hybrid page padding is handled by the upstream cache planner. C8 only
-    # constrains the scheduler block to contain whole 512-token kernel blocks.
     if is_c8_mxfp_kv_quant(vllm_config):
-        kernel_size = A5_C8_MXFP_KV_CACHE_BLOCK_SIZE
-        if cache_config.block_size % kernel_size:
-            if getattr(cache_config, "user_specified_block_size", False):
-                raise ValueError(f"C8_MXFP requires --block-size to be a multiple of {kernel_size}.")
-            cache_config.block_size = kernel_size
+        # Preserve explicit sizes across the generic 128-token override below.
+        # The loaded backends resolve the page size before cache planning.
         return
 
     if not scheduler_config or not model_config:
@@ -1914,7 +1970,9 @@ def get_compressed_pos_and_indices(
     req_indices_compressed_list = []
     num_scheduled_tokens_compressed_list = []
 
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    from vllm_ascend.core.kv_cache_compat import (
+        UniformTypeKVCacheSpecs,
+    )
 
     for kv_cache_group_id, kv_cache_group_spec in enumerate(kv_cache_groups):
         # Calculate compressed length of historical & total tokens
@@ -2009,6 +2067,20 @@ def enable_sfa(vllm_config) -> bool:
     return hasattr(hf_text_config, "index_topk") and not hasattr(hf_text_config, "compress_ratios")
 
 
+def get_optional_path(model_path: str) -> Path:
+    return Path(model_path) / "optional"
+
+
+def _has_global_rotation_tensor(optional_path: Path) -> bool:
+    for weights_path in optional_path.rglob("*.safetensors"):
+        if weights_path.is_file():
+            with safe_open(weights_path, framework="pt") as weights:
+                tensor_keys = weights.keys()
+            if "global_rotation" in tensor_keys:
+                return True
+    return False
+
+
 def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     quant_config = vllm_config.quant_config
     if quant_config is None:
@@ -2018,6 +2090,11 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):
+        if _has_global_rotation_tensor(get_optional_path(target_model_path)):
+            raise ValueError(
+                f"Invalid model weights for {target_model_path}. "
+                "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."
+            ) from None
         return None
     return Path(target_model_path) / rotation_relative_path
 

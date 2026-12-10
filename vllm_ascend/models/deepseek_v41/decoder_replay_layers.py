@@ -56,7 +56,7 @@ class AscendDecoderReplayLayers:
         if self.write_batch_kv is not None:
             # The cut layer's cache is shared by later layers, so populate it
             # for every token before switching to replay-only metadata.
-            self.write_batch_kv(*states)
+            self.write_batch_kv(*states[:4])
         with self.context_factory():
             rows = self.rows
             for buffer in self.row_buffers:
@@ -107,6 +107,7 @@ def dsv41_decoder_replay_forward(
     input_ids: torch.Tensor | None,
     num_late_aux: int,
     layer_name: str,
+    image_token_mask: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
     """Run the decoder tail outside Dynamo's compiled model graph.
 
@@ -119,7 +120,9 @@ def dsv41_decoder_replay_forward(
     """
     forward_context = get_forward_context()
     replay = forward_context.no_compile_layers[layer_name]
-    outputs = replay(hidden_states, pre_mix, positions, input_ids)
+    states = (hidden_states, pre_mix, positions, input_ids)
+    # Compact the mask with the same row selection as the routing IDs.
+    outputs = replay(*states) if image_token_mask is None else replay(*states, image_token_mask)
     if len(outputs) - 2 != num_late_aux:
         raise RuntimeError(f"Decoder replay returned {len(outputs) - 2} auxiliary outputs, expected {num_late_aux}")
     return list(outputs)
@@ -132,6 +135,7 @@ def dsv41_decoder_replay_forward_fake(
     input_ids: torch.Tensor | None,
     num_late_aux: int,
     layer_name: str,
+    image_token_mask: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
     """Fake outputs for decoder replay, including configured auxiliary states."""
     return [

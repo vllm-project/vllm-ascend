@@ -26,6 +26,19 @@ from urllib.request import Request, urlopen
 
 PAGE_SIZE = 100
 FILE_LIST_LIMIT = 3000
+WAIVABLE_GITHUB_PATHS = frozenset(
+    {
+        ".github/workflows/configs/daily_config.yaml",
+        ".github/workflows/configs/nightly_config.yaml",
+        ".github/workflows/configs/weekly_config.yaml",
+        ".github/workflows/scripts/test_config.yaml",
+        ".github/workflows/scripts/estimated_times.yaml",
+        ".github/workflows/scripts/runner_label.json",
+        ".github/workflows/scripts/csrc_cache_targets.json",
+        ".github/workflows/scripts/upstream_config.yaml",
+        ".github/workflows/scripts/main2main_tests.json",
+    }
+)
 
 
 def read_api(url: str, token: str):
@@ -66,13 +79,17 @@ def label_actor_has_write_access(repo_url: str, token: str, event: dict) -> bool
     return permission["role_name"] in ("write", "maintain", "admin") or permission["permission"] in ("write", "admin")
 
 
-def touches_github(path: str) -> bool:
-    path = path.casefold()
-    return path == ".github" or path.startswith(".github/")
+def is_protected_github_path(path: str) -> bool:
+    """Return True only for .github/ paths that carry pipeline logic.
+
+    Pure-runtime data files listed in WAIVABLE_GITHUB_PATHS are not protected.
+    """
+    normalized = path.casefold()
+    return (normalized == ".github" or normalized.startswith(".github/")) and normalized not in WAIVABLE_GITHUB_PATHS
 
 
 def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
-    """Return the current PR and whether its verified diff touches .github."""
+    """Return the current PR and whether its verified diff touches protected .github logic."""
     changed_files = pr["changed_files"]
     if not 0 < changed_files < FILE_LIST_LIMIT:
         raise ValueError("The complete PR file list is unavailable.")
@@ -85,7 +102,7 @@ def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
             previous = change.get("previous_filename")
             if change["status"] == "renamed" and not previous:
                 raise ValueError("A renamed file is missing its previous path.")
-            if touches_github(filename) or (previous and touches_github(previous)):
+            if is_protected_github_path(filename) or (previous and is_protected_github_path(previous)):
                 protected_paths = True
             seen.add(filename)
 
@@ -110,12 +127,12 @@ def check_waiver(*, confirm: bool = False) -> int:
     token = os.environ["GH_TOKEN"]
     try:
         pr = read_api(pr_url, token)
-        if not (
-            pr["state"] == "open"
-            and pr["head"]["sha"] == expected_head
-            and "[revert]" in pr["title"].casefold()
-            and skip_ci_label(pr)
-        ):
+        title_lower = pr["title"].casefold()
+        # Accept both the vLLM-style "[Revert] ..." prefix and GitHub's auto-
+        # generated 'Revert "..."' title. GitHub Community PRs commonly use the
+        # latter form and otherwise cannot trigger the waiver job.
+        is_revert_title = ("[revert]" in title_lower) or title_lower.startswith('revert "')
+        if not (pr["state"] == "open" and pr["head"]["sha"] == expected_head and is_revert_title and skip_ci_label(pr)):
             raise ValueError("The PR no longer meets the waiver conditions.")
 
         label_event = active_label_event(repo_url, token, pr_number)
@@ -135,7 +152,7 @@ def check_waiver(*, confirm: bool = False) -> int:
 
         current, protected_paths = inspect_pr_paths(pr_url, token, pr)
         if protected_paths:
-            raise ValueError("PRs touching .github must run regular CI.")
+            raise ValueError("PRs touching protected .github paths must run regular CI.")
     except (OSError, ValueError, KeyError, TypeError) as error:
         if confirm:
             print(f"::error::Could not confirm the CI waiver ({error}).")

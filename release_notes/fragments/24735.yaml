@@ -1,0 +1,7 @@
+pr: 24735
+entries:
+  - category: bugfix
+    text: >-
+      Fixed intermittent incorrect text when serving DeepSeek V4.1 with
+      fine-grained MLP tensor parallelism enabled via `mlp_tensor_parallel_size`.
+    model: deepseek-v4.1

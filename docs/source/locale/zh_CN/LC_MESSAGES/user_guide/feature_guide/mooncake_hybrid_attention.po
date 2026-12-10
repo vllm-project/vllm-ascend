@@ -348,12 +348,6 @@ msgstr ""
 "| 并行 | 在共享实例上使用匹配的 TP、PP、PCP 和 DCP 大小以及相同的 PP 层分区。PCP 和 DCP 不能同时启用。不支持 TP "
 "不匹配。 |"
 
-msgid ""
-"| KVPP | Hybrid layerwise pooling does not support KVPP. Mooncake layerwise "
-"PCP or DCP also cannot be combined with `enable_kvpp`. |"
-msgstr ""
-"| KVPP | 混合分层池化不支持 KVPP。Mooncake 分层 PCP 或 DCP 也不能与 `enable_kvpp` 组合使用。 |"
-
 msgid "### Decode Context Parallelism (DCP)"
 msgstr "### 解码上下文并行（DCP）"
 
@@ -392,3 +386,8 @@ msgid ""
 "ensure that transfers access cache data after the relevant updates and that\n"
 "attention waits for its required loads."
 msgstr "后续层的加载可以与当前注意力计算重叠。主机事件确保传输在相关更新之后访问缓存数据，并确保注意力等待其所需的加载完成。"
+
+msgid ""
+"| KVPP | Hybrid layerwise pooling does not support KVPP. Mooncake layerwise "
+"DCP also cannot be combined with `enable_kvpp`. |"
+msgstr "| KVPP | 混合分层池化不支持 KVPP。Mooncake 分层 DCP 也不能与 `enable_kvpp` 组合使用。 |"

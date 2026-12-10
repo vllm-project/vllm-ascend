@@ -15,6 +15,7 @@ import torch
 
 from vllm_ascend.ascend_config import ExpertOffloadConfig
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
 from vllm_ascend.distributed.expert_transfer.expert_offload_method import ExpertOffloadMoEMethod
 from vllm_ascend.ops.fused_moe import routed_experts
@@ -62,7 +63,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         def gather_batch_req_state(self, scheduler_output, dummy_run):
             if dummy_run:
                 return None, 1
-            return SimpleNamespace(has_prefill=getattr(scheduler_output, "has_prefill", has_prefill)), 1
+            return SimpleNamespace(has_prefill=getattr(scheduler_output, "has_prefill", has_prefill), num_tokens=1), 1
 
         def shutdown(self):
             events.append("parent_shutdown")
@@ -83,6 +84,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "expert_offload": expert_offload,
             "logger": Mock(),
             "CUDAGraphMode": SimpleNamespace(NONE=0),
+            "AttentionBackendEnum": SimpleNamespace(FLASHMLA_MEGA_ATTN_DSV41=object()),
             "C8KVBlockZeroer": type("C8KVBlockZeroer", (), {}),
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             "IntermediateTensors": type("IntermediateTensors", (), {}),
@@ -102,7 +104,9 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
     runner = runner_class()
     runner.pcp_manager = None
     runner.model = torch.nn.Module()
+    runner.is_pooling_model = False
     if manager is not None:
+        manager.dspark_expert_pool = None
         runner.model._expert_offload_manager = manager
     runner._target_uses_flashmla = False
     runner.vllm_config = SimpleNamespace(kv_transfer_config=None, model_config=object())
@@ -137,6 +141,7 @@ def test_load_preserves_parent_contract_and_accounts_pool_memory(load_hook_class
     assert runner.model_memory_usage == 1064
     assert runner.pd_dspark_aux_layer_ids == [9]
     manager.unsubscribe_graph_streams.side_effect = lambda: events.append("unsubscribe_reports")
+    manager.shutdown.side_effect = lambda: manager.unsubscribe_graph_streams()
     runner.shutdown()
     assert events[-2:] == ["unsubscribe_reports", "parent_shutdown"]
     assert expert_offload.get_manager(runner.model) is None
@@ -157,6 +162,48 @@ def test_disabled_load_does_not_initialize_offload(load_hook_class, loading_memo
     loading_memory.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "rows,drafts,prefilling,width,graph_eligible",
+    [
+        ([6, 6], [5, 5], [False, False], 6, True),
+        ([6, 6], [5, 5], [True, False], 6, False),
+        ([6], [2], [False], 6, False),
+        ([3, 3], [2, 2], [False, False], 3, False),
+        ([1, 6], [0, 5], [False, False], None, True),
+        ([1], None, [False], 1, True),
+    ],
+)
+def test_batch_hook_leaves_dispatch_metadata_for_the_graph_manager(
+    load_hook_class, rows, drafts, prefilling, width, graph_eligible
+):
+    manager = ExpertOffloadManager()
+    runner, _ = make_runner(load_hook_class, manager=manager)
+    manager.dspark_expert_pool = DSparkExpertPool(
+        torch.device("cpu"), 12, 2, 2, num_speculative_tokens=5, num_device_experts=84
+    )
+    manager.dspark_expert_pool.active = True
+    manager.observation_tokens = torch.full((1,), -1, dtype=torch.int32)
+    state = SimpleNamespace(
+        num_tokens=sum(rows),
+        num_scheduled_tokens=rows,
+        num_draft_tokens_np=drafts,
+        is_prefilling_np=prefilling,
+        has_prefill=any(prefilling),
+    )
+    scheduled = SimpleNamespace()
+    parent = type(runner).__bases__[0]
+    with patch.object(parent, "gather_batch_req_state", return_value=(state, width)):
+        actual_state, actual_width = runner.gather_batch_req_state(scheduled, False)
+    assert actual_state is state
+    assert actual_width == width
+    assert manager.has_prefill is state.has_prefill
+    assert manager.can_dispatch_graph(width) is graph_eligible
+    assert not manager.dspark_expert_pool.active
+    expected_tokens = 0 if state.has_prefill else state.num_tokens
+    assert manager.num_observed_tokens == expected_tokens
+    assert manager.observation_tokens.tolist() == [expected_tokens]
+
+
 def test_execute_preserves_dummy_pool_and_restores_decode_phase(load_hook_class):
     manager = ExpertOffloadManager()
     runner, events = make_runner(load_hook_class, manager=manager)
@@ -174,6 +221,7 @@ def test_execute_preserves_dummy_pool_and_restores_decode_phase(load_hook_class)
         scheduler_output.has_prefill = prefill
         runner.execute_model(scheduler_output, is_profile=profile, dummy_run=dummy)
         assert manager.has_prefill is (dummy or prefill)
+        assert manager.num_observed_tokens == (0 if dummy or profile or prefill else 1)
         assert events[-1] == ("parent_execute", dummy, profile)
 
 
@@ -275,12 +323,15 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     original_comm, slot_comm, view = object(), object(), object()
     context = SimpleNamespace(moe_comm_method=original_comm)
     logical, physical = torch.tensor([[4, 5]]), torch.tensor([[0, 1]])
+    logical_weights = torch.ones(1, 2)
+    execution_weights = torch.zeros_like(logical_weights)
     x = torch.ones(1, 4)
 
     class Parent:
         def apply(self, **kwargs):
             assert kwargs["layer"] is view
             assert torch.equal(kwargs["topk_ids"], physical)
+            assert kwargs["topk_weights"] is execution_weights
             assert context.moe_comm_method is slot_comm
             return kwargs["x"]
 
@@ -292,8 +343,8 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
         {"_EXTRA_CTX": context},
     )
     binding = Mock()
-    binding.prepare.return_value = view, physical, slot_comm
+    binding.prepare.return_value = view, physical, execution_weights, slot_comm
     layer = SimpleNamespace(_expert_offload_binding=binding)
-    assert cls().apply(layer, x, torch.ones(1, 2), logical) is x
-    binding.prepare.assert_called_once_with(layer, logical)
+    assert cls().apply(layer, x, logical_weights, logical) is x
+    binding.prepare.assert_called_once_with(layer, logical, logical_weights)
     assert context.moe_comm_method is original_comm

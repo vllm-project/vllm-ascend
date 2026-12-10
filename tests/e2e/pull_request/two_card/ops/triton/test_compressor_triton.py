@@ -43,7 +43,10 @@ def test_compressor_matches_torch(ratio, packed):
     expected_state = state.clone()
     cumulative = torch.tensor([0] + lengths, dtype=torch.int32).cumsum(0).int() if packed else None
     expected = compressor_ref(x, wkv, wgate, expected_state, ratio, norm, blocks, cumulative, used, starts)
-    actual_state = state.npu()
+    # Packed inputs also exercise a physical block stride with one guard row.
+    backing = torch.full((6, STATE_RING_ROWS + int(packed), 2 * width), 17.0, device="npu")
+    actual_state = backing[:, :STATE_RING_ROWS]
+    actual_state.copy_(state)
     actual = compressor(
         x.npu(),
         wkv.npu(),
@@ -58,6 +61,8 @@ def test_compressor_matches_torch(ratio, packed):
     )
     torch.testing.assert_close(actual.cpu(), expected, rtol=2**-6, atol=2**-6)
     torch.testing.assert_close(actual_state.cpu(), expected_state, rtol=2**-10, atol=2**-16)
+    if packed:
+        assert torch.all(backing[:, STATE_RING_ROWS] == 17)
     # Projection and pooling must not change pages owned by another request.
     torch.testing.assert_close(actual_state[[2, 4, 5]].cpu(), state[[2, 4, 5]], rtol=0, atol=0)
 
@@ -317,10 +322,18 @@ def test_projected_compressor_strided_pages(gathered):
     torch.testing.assert_close(device_backing.cpu(), backing, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("stride", [(4095, 128, 1), (8192, 256, 2)])
-def test_projected_compressor_rejects_overlapping_blocks_or_non_dense_rows(stride):
-    width = 64
+@pytest.mark.parametrize("stride", [(32767, 1024, 1), (65536, 2048, 2), (65536, 2048, 1)])
+def test_compressor_entry_points_reject_overlapping_blocks_or_non_dense_rows(stride):
+    width = 512
     ring = torch.empty_strided((2, STATE_RING_ROWS, 2 * width), stride)
+    controls = torch.empty((5, 0), dtype=torch.int32)
+    indices = torch.empty(0, dtype=torch.int64)
+    with pytest.raises(ValueError, match="dense rows and non-overlapping blocks"):
+        write_pcp_ring_rows(torch.empty(0, 2 * width), ring, controls, indices, indices, indices)
+    with pytest.raises(ValueError, match="dense rows and non-overlapping blocks"):
+        x = torch.empty(0, 5120)
+        weight = torch.empty(width, 5120, device="meta")
+        compressor(x, weight, weight, ring, 2, torch.empty(width))
     kv = torch.empty(0, width)
     with pytest.raises(ValueError, match="dense rows and non-overlapping blocks"):
         compressor_from_projected(

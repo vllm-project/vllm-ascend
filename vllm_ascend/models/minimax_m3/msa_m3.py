@@ -68,6 +68,10 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
@@ -239,6 +243,7 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
+        "int8",
         "fp8",
         "fp8_e4m3",
         "fp8_e5m2",
@@ -319,6 +324,12 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            spec = self.get_kv_cache_spec(vllm_config)
+            return FullAttentionManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         return AscendSFAIndexerCacheSpec(
             block_size=vllm_config.cache_config.block_size,
@@ -326,6 +337,8 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             head_size=self.head_dim,
             dtype=self.dtype,
             cache_dtype_str=self.kv_cache_dtype,
+            scale_dim=int(self.dtype == torch.int8),
+            scale_dtype=torch.float32 if self.dtype == torch.int8 else torch.int8,
         )
 
     def forward(self) -> None: ...
@@ -742,6 +755,7 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
+        "int8",
         "fp8",
         "fp8_e4m3",
         "fp8_e5m2",
@@ -803,13 +817,11 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
 @dataclass
 class AscendMiniMaxM3SparsePrefillMetadata:
     cu_seqlens_q: torch.Tensor
-    cu_seqlens_k: torch.Tensor
     seq_lens: torch.Tensor
     context_lens: torch.Tensor
     block_table: torch.Tensor
     max_query_len: int
     max_seq_len: int
-    total_kv_blocks: int
     max_kv_blocks: int
     num_union_groups: int = 0
     cu_seqlens_q_int64: torch.Tensor | None = None
@@ -905,6 +917,10 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 or (
                     kv_cache_spec.dtype == torch.float8_e4m3fn
                     and hardware_profile.supports(HardwareCapability.FP8_ATTENTION)
+                )
+                or (
+                    kv_cache_spec.dtype == torch.int8
+                    and hardware_profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
                 )
             )
             and vllm_config.model_config.dtype == torch.bfloat16
@@ -1015,11 +1031,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 self.block_size,
                 rounding_mode="floor",
             )
-            total_kv_blocks = int(prefill_block_lens_cpu.sum().item())
             max_kv_blocks = int(prefill_block_lens_cpu.max().item()) if prefill_block_lens_cpu.numel() else 0
-            prefill_cu_seqlens_k = torch.empty(active_prefills + 1, dtype=torch.int32, device=seq_lens.device)
-            prefill_cu_seqlens_k[0] = 0
-            torch.cumsum(prefill_kv_lens, dim=0, out=prefill_cu_seqlens_k[1:])
             prefill_query_lens_cpu = qsl_cpu[num_decodes + 1 : prefill_end + 1] - qsl_cpu[num_decodes:prefill_end]
             prefill_context_lens = self.context_len_buffer[num_decodes:prefill_end]
             prefill_context_lens.copy_(
@@ -1038,13 +1050,11 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             )
             prefill_metadata = AscendMiniMaxM3SparsePrefillMetadata(
                 cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=prefill_cu_seqlens_k,
                 seq_lens=prefill_kv_lens,
                 context_lens=prefill_context_lens,
                 block_table=block_table[num_decodes:prefill_end],
                 max_query_len=common_attn_metadata.max_query_len,
                 max_seq_len=common_attn_metadata.max_seq_len,
-                total_kv_blocks=total_kv_blocks,
                 max_kv_blocks=max_kv_blocks,
                 num_union_groups=int(((prefill_query_lens_cpu + UNION_SIZE - 1) // UNION_SIZE).sum().item()),
             )
@@ -1120,6 +1130,10 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             HardwareCapability.FP8_ATTENTION
         ):
             raise TypeError("MiniMax-M3 FP8 sparse attention is not supported on this device")
+        if kv_cache_dtype == "int8" and not get_current_hardware_profile().supports(
+            HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION
+        ):
+            raise TypeError("MiniMax-M3 INT8 sparse attention requires CANN GBSA quantType=7 on Ascend A2/A3.")
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = scale
@@ -1159,6 +1173,14 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         q = query[:num_tokens].view(-1, self.num_heads, hd)
         out = output[:num_tokens].view(-1, self.num_heads, hd)
 
+        int8_scales = {}
+        if self.kv_cache_dtype == "int8":
+            int8_scales = {
+                "int8_k_scale": kv_cache[2].squeeze(-1),
+                "int8_v_scale": layer.int8_v_scale,
+                "int8_p_scale": layer.int8_p_scale,
+            }
+
         if main_md.num_decodes > 0:
             d = main_md.decode
             assert d is not None and decode_topk is not None
@@ -1192,12 +1214,13 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 cu_seqlens_q=d.cu_seqlens_q,
                 gbsa_metadata_cache=d.gbsa_metadata_cache,
                 indices_are_sorted=_USE_ASCENDC_INDEX_SCORE_DECODE or _TRITON_DECODE_SUPPORTS_SORTED_INDICES,
+                **int8_scales,
             )
 
         if main_md.num_prefills > 0:
             p = main_md.prefill
             assert p is not None and prefill_topk is not None
-            # Prefill priority: Union -> KV-gather-Q -> Q-gather-KV.
+            # Prefill priority: Union -> native GBSA.
             if self.use_union_attention:
                 assert p.union_gbsa_metadata is not None
                 minimax_m3_sparse_attn_union(
@@ -1229,8 +1252,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     self.scale,
                     out[num_decode_tokens:],
                     block_size=self.block_size,
-                    total_kv_blocks=p.total_kv_blocks,
-                    max_kv_blocks=p.max_kv_blocks,
+                    **int8_scales,
                 )
         return output
 

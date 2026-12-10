@@ -5,7 +5,7 @@ import math
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import torch
 import vllm.envs as envs
@@ -17,23 +17,36 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupRole,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_compat import (
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_group_cache_family,
+    get_sharded_mamba_group_ids,
+    infer_cache_transfer_granularity,
+    infer_cacheable_group_ids,
+    infer_group_block_sizes,
+    infer_group_cache_families,
+    infer_tp_mismatch_info,
+    uses_hybrid_kv_cache,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
     ExternalCachedBlockPool,
@@ -61,30 +74,27 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
-    ChunkedTokenDatabase,
-    KeyMetadata,
     ReqMeta,
     StoreLookupResult,
     TailKeyBoundary,
-    block_hash_to_bytes,
-    block_hash_to_str,
-    get_block_hashes,
-    get_group_cache_family,
-    get_sharded_mamba_group_ids,
-    infer_cache_transfer_granularity,
-    infer_cacheable_group_ids,
-    infer_group_block_sizes,
-    infer_group_cache_families,
-    infer_tp_mismatch_info,
-    uses_hybrid_kv_cache,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
+    KeyMetadata,
+    block_hash_to_bytes,
+    block_hash_to_str,
+    get_block_hashes,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
+    ChunkedTokenDatabase,
 )
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
+from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -93,6 +103,8 @@ DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 
 class BaseKVPoolWorker(ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
+
+    shared_pool = None
 
     def __init__(
         self,
@@ -106,6 +118,11 @@ class BaseKVPoolWorker(ABC):
         self.vllm_config = vllm_config
         self.use_recoverssm = getattr(vllm_config.cache_config, "use_kda_recoverssm", False) is True
         self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
+        if "store_tp_size" in extra_config:
+            if not model_config.use_mla and envs.VLLM_KV_CACHE_LAYOUT not in ("HND", "LBHNC"):
+                raise ValueError("Shared pool currently requires Ascend HND cache layout")
+            if self.use_kvpp:
+                raise ValueError("Shared pool KVPP buffer ownership is not implemented")
         self.kv_cache_config = kv_cache_config
         hf_text_config = getattr(model_config, "hf_text_config", None)
         hf_config = getattr(model_config, "hf_config", hf_text_config)
@@ -132,6 +149,11 @@ class BaseKVPoolWorker(ABC):
         self._transfer_threads_started = False
         self._kv_stats = AscendStoreKVConnectorStats()
         self._kv_stats_lock = threading.Lock()
+        self.shared_pool = None
+        if "store_tp_size" in extra_config:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+
+            self.shared_pool = SharedPoolTransfer(self)
 
     @abstractmethod
     def _start_kv_transfer_threads(self) -> None:
@@ -176,17 +198,6 @@ class BaseKVPoolWorker(ABC):
         self.pp_layer_offset = 0
         self.pp_layer_end = None
         self.total_layers = None
-        if self.pp_size > 1 and self.pcp_size > 1:
-            # vLLM 0.33.0 derives the PP stage without the PCP rank dimension.
-            # Fixed upstream: https://github.com/vllm-project/vllm/pull/65539
-            # TODO: Remove once vLLM 0.33.0 support is dropped and PP/PCP
-            # layer-range regression tests pass with the v0.34.0 baseline.
-            self.total_layers = model_config.get_total_num_hidden_layers()
-            start, end = get_pp_indices(self.total_layers, self.pp_rank, self.pp_size)
-            self.pp_layer_offset, self.pp_layer_end = start, end
-            self.num_layers = end - start
-            return
-
         try:
             start, end = model_config.get_layers_start_end_indices(parallel_config)
             self.total_layers = model_config.get_total_num_hidden_layers()
@@ -226,11 +237,16 @@ class BaseKVPoolWorker(ABC):
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
         speculative_config = getattr(vllm_config, "speculative_config", None)
-        use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-        self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.use_eagle = False
+        if vllm_version_is("0.34.0"):
+            use_eagle_fn = getattr(speculative_config, "use_eagle", None)
+            self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
-        self.grouped_block_size = [block_size * self.dcp_size for block_size in self.original_block_size]
+        self.grouped_block_size = infer_group_block_sizes(
+            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+        )
         self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
@@ -250,7 +266,6 @@ class BaseKVPoolWorker(ABC):
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
-        self.h2d_stagger_us = int(extra_config.get("h2d_stagger_us", 0))
 
         logger.info(
             "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, hash_block_size: %s, lcm_block_size: %s",
@@ -345,6 +360,18 @@ class BaseKVPoolWorker(ABC):
             self.effective_heads_per_rank = tp_mismatch_info.effective_heads_per_rank
             self.num_sub_keys = tp_mismatch_info.num_sub_keys
 
+    def _hisparse_pcp_group_sharding(self) -> tuple[tuple[int, int], ...]:
+        if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
+            return ()
+        assert self.kv_cache_config is not None
+        groups = []
+        for group_id in self.cacheable_group_ids:
+            group = self.kv_cache_config.kv_cache_groups[group_id]
+            if not group.host_resident and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+                raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={group.role}")
+            groups.append((group_id, self.get_group_tp_size(group_id)))
+        return tuple(groups)
+
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
         partitions = None
         if self.kv_role == "kv_consumer" and self.can_put:
@@ -370,7 +397,11 @@ class BaseKVPoolWorker(ABC):
                         partitions[-i] += 1
 
         pool_key_namespace = build_pool_key_namespace(
-            vllm_config, self.kv_cache_config, self.dcp_size, self.cache_transfer_granularity
+            vllm_config,
+            self.kv_cache_config,
+            self.dcp_size,
+            self.cache_transfer_granularity,
+            group_sharding=self._hisparse_pcp_group_sharding(),
         )
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
@@ -446,6 +477,8 @@ class BaseKVPoolWorker(ABC):
     def shutdown(self) -> None:
         if self._closed:
             return
+        if self.shared_pool is not None:
+            self.shared_pool.close()
         self._stop_transfer_threads()
         self.m_store.close()
         self._closed = True
@@ -463,6 +496,7 @@ class BaseKVPoolWorker(ABC):
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _infer_group_uses_align_state(self) -> list[bool]:
@@ -471,7 +505,7 @@ class BaseKVPoolWorker(ABC):
 
         group_uses_align_state: list[bool] = []
         for group in self.kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 specs = [kv_cache_spec.kv_cache_specs[layer_name] for layer_name in group.layer_names]
             else:
@@ -488,7 +522,7 @@ class BaseKVPoolWorker(ABC):
         if not use_hybrid or kv_cache_config is None:
             return False
         for group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 if any(isinstance(spec, MambaSpec) for spec in kv_cache_spec.kv_cache_specs.values()):
                     return True
@@ -682,6 +716,25 @@ class BaseKVPoolWorker(ABC):
         self.group_cache_entry_segments[group_id] = group_cache_entry_segments
         self.group_num_layers[group_id] = len(layer_names_by_physical)
 
+    def _include_registration_range(
+        self, regions: dict[int, tuple[int, int]], cache: torch.Tensor, address: int, size: int
+    ) -> None:
+        start, end = address, address + size
+        alignment = getattr(type(self.m_store), "direct_registration_alignment", None)
+        if self._transfer_layout is not None and isinstance(alignment, int):
+            # The transport registers whole pages. PyTorch storage bounds establish
+            # ownership, including when several layer views share one allocation.
+            owner = cache.untyped_storage()
+            storage_key = owner.data_ptr()
+            start -= start % alignment
+            end += (-end) % alignment
+            if size <= 0 or start < storage_key or end > storage_key + owner.nbytes():
+                raise ValueError("Aligned HiSparse registration exceeds the owning cache storage")
+        else:
+            storage_key = self._get_storage_key(cache)
+        old_start, old_end = regions.get(storage_key, (start, end))
+        regions[storage_key] = (min(old_start, start), max(old_end, end))
+
     def _align_kv_ptrs(self, registered_regions: dict[int, tuple[int, int]]):
         """
         In hybrid scenario, where a KVCacheTensor is shared by multiple layers,
@@ -693,6 +746,12 @@ class BaseKVPoolWorker(ABC):
         if not self.use_hybrid:
             return
         alignment = DEVICE_BUFFER_ALIGNMENT
+        if (
+            self._transfer_layout is not None
+            and getattr(type(self.m_store), "direct_registration_alignment", None) == alignment
+        ):
+            # _include_registration_range already aligned both ends within the owning storage.
+            return
         for storage_key in registered_regions:
             if self._transfer_layout is not None and storage_key in self._transfer_layout.host_storage_base_ptrs:
                 continue
@@ -710,7 +769,7 @@ class BaseKVPoolWorker(ABC):
         result = dict(kv_caches)
         copy_funcs = None
         for group in self.kv_cache_config.kv_cache_groups:
-            specs = group.kv_cache_spec
+            specs = get_group_layout(group)
             for name in group.layer_names:
                 spec = specs.kv_cache_specs[name] if isinstance(specs, UniformTypeKVCacheSpecs) else specs
                 if not isinstance(spec, MambaSpec):
@@ -738,6 +797,9 @@ class BaseKVPoolWorker(ABC):
         return layout.get_host_num_blocks(name) if layout is not None else None
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        if self.shared_pool is not None:
+            self.shared_pool.register(kv_caches)
+            return
         if self.use_recoverssm:
             kv_caches = self._recoverssm_store_caches(kv_caches)
         excluded_layer_names = None
@@ -818,14 +880,7 @@ class BaseKVPoolWorker(ABC):
                 if not isinstance(region_len, int):
                     region_len = 0
                 self.kv_caches_base_addr.append(base_addr)
-                storage_key = self._get_storage_key(cache)
-                start = base_addr
-                end = base_addr + region_len
-                if storage_key in registered_regions:
-                    old_start, old_end = registered_regions[storage_key]
-                    registered_regions[storage_key] = (min(old_start, start), max(old_end, end))
-                else:
-                    registered_regions[storage_key] = (start, end)
+                self._include_registration_range(registered_regions, cache, base_addr, region_len)
 
         self._align_kv_ptrs(registered_regions)
 
@@ -886,6 +941,7 @@ class BaseKVPoolWorker(ABC):
             else [BufferDescriptor(address=start, size_bytes=end - start) for start, end in registered_regions.values()]
         )
         self.m_store.register_buffer(buffers)
+        self._registered_buffers = buffers
         self._start_kv_transfer_threads()
 
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
@@ -900,11 +956,12 @@ class BaseKVPoolWorker(ABC):
             self._kv_stats = AscendStoreKVConnectorStats()
             return stats
 
-    def _record_invalid_blocks_ids(self, block_ids: list[int]) -> None:
-        if not block_ids:
+    def _record_invalid_blocks_ids(self, block_ids: Iterable[int]) -> None:
+        new_block_ids = tuple(block_ids)
+        if not new_block_ids:
             return
         with self._invalid_block_ids_lock:
-            self._invalid_block_ids.update(block_ids)
+            self._invalid_block_ids.update(new_block_ids)
 
     def _record_failed_request(self, request: ReqMeta) -> None:
         request.can_save = False
@@ -1017,6 +1074,8 @@ class BaseKVPoolWorker(ABC):
         Join first so a put already on the send thread cannot land after
         ``remove_all`` and repopulate the pool with the previous weights.
         """
+        if self.shared_pool is not None:
+            raise RuntimeError("Shared pool reset requires a new cache_prefix; global deletion is not allowed")
         if self.kv_send_thread is not None:
             self.kv_send_thread.request_queue.join()
         self.m_store.remove_all()
@@ -1235,7 +1294,9 @@ class BaseKVPoolWorker(ABC):
             if not keys:
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
-            pool = ExternalCachedBlockPool(self.hash_block_size, present)
+            pool = ExternalCachedBlockPool(
+                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+            )
             hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
@@ -1292,12 +1353,15 @@ class BaseKVPoolWorker(ABC):
         kv_cache_group_ids: list[int] | None = None,
         use_layerwise: bool = False,
         hbm_hit_tokens: int = 0,
+        draft_suffixes: list[int | str] | None = None,
     ) -> StoreLookupResult:
         """
         Checks the existence of KV cache of the tokens from the cache engine.
         :param tokens: the input tokens, with shape [seq_len]
         :return: Recoverable prefix length and per-group tail-key boundaries.
         """
+        if self.shared_pool is not None:
+            return StoreLookupResult(self.shared_pool.lookup(token_len, block_hashes, draft_suffixes or ()))
         try:
             hits: list[list[int]] = []
             max_hit_position = self.max_model_len
@@ -1446,6 +1510,10 @@ class BaseKVPoolWorker(ABC):
         return []
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        if self.shared_pool is not None:
+            events = self.shared_pool.completed_events
+            self.shared_pool.completed_events = {}
+            return AscendStoreKVConnectorWorkerMetadata(events) if events else None
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
             if ce := self.kv_send_thread.get_completed_events():
                 return AscendStoreKVConnectorWorkerMetadata(ce)
@@ -1505,7 +1573,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.tp_rank,
-                self.tp_size,
                 # KVPP owners hold different layers, not PCP replicas.
                 0 if self.use_kvpp else self.pcp_rank,
                 1 if self.use_kvpp else self.pcp_size,
@@ -1514,6 +1581,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.kv_role,
                 group_uses_align_state=self.group_uses_align_state,
                 enable_kv_event=self.enable_kv_events,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
@@ -1523,8 +1591,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.m_store,
                 self.token_database,
                 self.grouped_block_size,
-                self.tp_rank,
-                self.tp_size,
+                self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
@@ -1544,6 +1611,9 @@ class KVPoolWorker(BaseKVPoolWorker):
         self._transfer_threads_started = True
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
+        if self.shared_pool is not None:
+            self.shared_pool.start_load(metadata)
+            return
         self.current_layer = 0
         logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))
         if len(metadata.requests) == 0:
@@ -1676,7 +1746,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     ret,
                 )
                 if len(request.block_ids_by_group) == 1:
-                    self._invalid_block_ids.update(missing_block_ids)
+                    self._record_invalid_blocks_ids(missing_block_ids)
                 elif missing_block_ids:
                     logger.error(
                         "KV load failed for hybrid request %s. "
@@ -1691,7 +1761,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     [1] * len(block_id_list_c),
                 )
                 if len(request.block_ids_by_group) == 1:
-                    self._invalid_block_ids.update(missing_block_ids)
+                    self._record_invalid_blocks_ids(missing_block_ids)
                 elif missing_block_ids:
                     logger.error(
                         "KV load failed for hybrid request %s. "

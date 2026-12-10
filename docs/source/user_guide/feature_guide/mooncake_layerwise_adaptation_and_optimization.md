@@ -31,7 +31,7 @@ multiple cache groups, see [Mooncake Layerwise Hybrid Attention](mooncake_hybrid
 | PP | Uneven layer partitions are supported, but each stage must own layers in every cache group. Empty stage-local cache groups are not supported. |
 | Cache layout | Readers and writers must agree on model weights, cache format, block sizes, and transfer mode. Use separate pool namespaces for incompatible configurations. |
 | Buffer reuse | Mooncake layerwise transfer does not enable cross-layer reuse of NPU cache buffers. |
-| KVPP | Experimental for non-hybrid MLA/SFA models with `load_async=false`; cannot be combined with Mooncake layerwise PCP. See [KVPP](kvpp.md) for its support scope. |
+| KVPP | Experimental for non-hybrid MLA/SFA models with `load_async=false`. See [KVPP](kvpp.md) for its support scope. |
 
 Hybrid models have additional cache-state and execution-mode requirements in the
 [hybrid attention guide](mooncake_hybrid_attention.md#constraints-and-limitations).
@@ -164,7 +164,7 @@ to the corresponding model deployment guide.
 Mooncake block-key layerwise pooling supports standalone DCP
 (`prefill_context_parallel_size=1`, `decode_context_parallel_size>1`) with the
 same TP/PP/DCP topology and PP layer partition on both sides. See the
-[Context Parallel Guide](context_parallel.md#decode-context-parallel) for the
+[Context Parallel Guide](context_parallel.md#dcp-usage) for the
 topology constraints. Keys append `@dcp_size:N@dcp_rank:R`; DCP=1 keys are
 unchanged. A block is a hit only after every PP stage and DCP rank committed it.
 
@@ -214,19 +214,19 @@ Set these options in `kv_transfer_config.kv_connector_extra_config`.
 | `use_layerwise` | bool | `false` | Set to `true` to enable layerwise save and load. |
 | `load_async` | bool | `false` | Keep `false` for layerwise loading. Future-layer prefetch is managed by the layerwise transfer pipeline. |
 | `layerwise_prefetch_layers` | int | `2` | Positive prefetch distance in layers. Larger values submit loads earlier. |
-| `layerwise_max_transfer_blocks` | int | `0` | Maximum key/block rows per range transfer batch. Also batches session operations and lookup work. `0` adds no block limit. |
-| `layerwise_max_transfer_bytes` | int | `0` | Maximum size in bytes of an individual contiguous transfer segment. Larger segments are split. This is not a limit on total bytes per API call; `0` adds no segment-size limit. |
 
-Transfer batch limits are optional and are omitted from the examples. For
-roles, placement, tenancy, and other pool options, see
+Mooncake layerwise range transfers submit all active keys and their complete
+segments in one call per cache group. Remove `layerwise_max_transfer_blocks`
+and `layerwise_max_transfer_bytes` from `kv_connector_extra_config` when
+upgrading. These settings are now ignored.
+
+For roles, placement, tenancy, and other pool options, see
 [Ascend Store configuration](kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
 
 ## Tuning Suggestions
 
 - Start with the default prefetch distance of `2`. Increase it if layers wait
   for remote loads; reduce it if early transfers contend with other communication.
-- Use block and segment limits to control transfer batch size for long prompts.
-  Smaller batches reduce per-call work but increase the number of calls.
 - Evaluate time to first token and throughput with representative prompt lengths
   and prefix hit rates. Benefits depend on how much transfer the attention
   computation can hide and on contention with HCCL or expert-parallel traffic.

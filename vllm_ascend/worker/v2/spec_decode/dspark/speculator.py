@@ -32,22 +32,29 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
+from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
 )
+from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     detect_draft_attn_architecture,
-    draft_metadata_request_count,
     install_ascend_dflash_input_preparation,
+)
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
+    active_draft_request_count,
+    draft_metadata_request_count,
     prepare_draft_fia_lengths,
+    update_draft_attn_metadata,
 )
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
@@ -58,6 +65,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
+    context_kv_only = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -173,7 +181,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if not group_ids or not layer_group_ids:
             raise ValueError("DSpark context initialization requires loaded draft attention layers")
         block_sizes = {
-            group_id: self.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec.block_size for group_id in group_ids
+            group_id: get_group_layout(self.kv_cache_config.kv_cache_groups[group_id]).block_size
+            for group_id in group_ids
         }
         return group_ids, layer_group_ids, block_sizes
 
@@ -230,15 +239,20 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
+        kernel_block_sizes: list[int] | None = None,
     ) -> None:
         # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
+            assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
+                "kernel_block_sizes is required by vLLM main"
+            )
             super().set_attn(
                 model_state,
                 kv_cache_config,
                 block_tables,
                 target_input_buffers,
                 target_attn_groups,
+                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
             )
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
             # npu needs attn_backends to update full graph params in run_fullgraph.
@@ -259,7 +273,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
             self.attn_backends = attn_backends
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-                self.attn_groups
+                self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )
             install_ascend_dflash_input_preparation()
 
@@ -277,9 +291,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Graph capture builds metadata from the padded request shape.
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         assert self.input_batch is not None
-        num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
-        if num_reqs is None:
-            num_reqs = self.input_batch.num_reqs
+        num_reqs = active_draft_request_count(self)
         assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
         # GQA and MLA supply both values inside _build_attn_metadata.
@@ -317,12 +329,40 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
         return [attn_metadata]
 
-    def _build_uniform_attn_metadata(self, batch_desc: BatchExecutionDescriptor, *args, **kwargs):
+    def _build_uniform_attn_metadata(
+        self,
+        batch_desc: BatchExecutionDescriptor,
+        num_reqs: int,
+        num_query_per_req: int,
+        seq_lens_cpu_upper_bound: torch.Tensor,
+        step: int,
+        causal: bool | Mapping[int, bool] = True,
+        dcp_local_seq_lens: torch.Tensor | None = None,
+    ) -> dict[str, Any] | None:
         # propose() discards this result for FULL replay. The graph manager
         # refreshes A3 schedules through build_draft_attn_metadatas instead.
         if batch_desc.cg_mode == CUDAGraphMode.FULL and getattr(self, "use_a3_mla_sink", False):
             return None
-        return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
+
+        if (
+            batch_desc.cg_mode == CUDAGraphMode.FULL
+            and num_reqs == getattr(self, "_draft_metadata_num_reqs", None)
+            and isinstance(getattr(self, "query_cudagraph_manager", None), DFlashAclGraphManager)
+        ):
+            if self.attn_backends and all(
+                backend is DeepseekV41CacheBackend for backend in self.attn_backends.values()
+            ):
+                # FULL replay builds the metadata it consumes using the padded graph shape.
+                return None
+        return super()._build_uniform_attn_metadata(
+            batch_desc=batch_desc,
+            num_reqs=num_reqs,
+            num_query_per_req=num_query_per_req,
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            step=step,
+            causal=causal,
+            dcp_local_seq_lens=dcp_local_seq_lens,
+        )
 
     def _build_attn_metadata(
         self,
@@ -379,26 +419,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
         return attn_metadata
 
-    def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
-        """Match padded Q lengths and align KV rows only for the FIA backend."""
-        query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
-        for layer_name, metadata in attn_metadata.items():
-            if getattr(metadata, "external_flashmla", None) is not None:
-                continue
-            decode_metadata = metadata.decode if self.attn_architecture == "MLA" else metadata
-            decode_metadata.actual_seq_lengths_q = query_lens_list
-            # Backend subclasses can use different metadata contracts (e.g.
-            # device-length CANN FlashAttn). Restrict KV trimming to FIA itself.
-            if self.attn_backends[layer_name] is not AscendAttentionBackend:
-                continue
-            # The builder may append a synthetic request for the padded Q tail.
-            # Uniform Q already covers that tail, so discard its extra KV row.
-            decode_metadata.seq_lens_list = decode_metadata.seq_lens_list[:num_reqs_padded]
-            decode_metadata.seq_lens = decode_metadata.seq_lens[:num_reqs_padded]
-            decode_metadata.seq_lens_cpu = decode_metadata.seq_lens_cpu[:num_reqs_padded]
-            if decode_metadata.block_tables is not None:
-                decode_metadata.block_tables = decode_metadata.block_tables[:num_reqs_padded]
-        return attn_metadata
+    _update_draft_attn_metadata = update_draft_attn_metadata
 
     def propose(
         self,

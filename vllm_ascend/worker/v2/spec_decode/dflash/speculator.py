@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import replace
 from typing import Any, cast
 
@@ -21,62 +21,32 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
+from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
+    active_draft_request_count,
+    draft_metadata_request_count,
+    prepare_draft_fia_lengths,
+    update_draft_attn_metadata,
+)
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
 
-@contextmanager
-def draft_metadata_request_count(speculator: Any, num_reqs: int) -> Iterator[None]:
-    """Share the live request count and FIA lengths across builds within one proposal."""
-    previous_count = getattr(speculator, "_draft_metadata_num_reqs", None)
-    previous_lengths = getattr(speculator, "_proposal_host_lengths", None)
-    speculator._draft_metadata_num_reqs = num_reqs
-    speculator._proposal_host_lengths = {}
-    try:
-        yield
-    finally:
-        speculator._draft_metadata_num_reqs = previous_count
-        speculator._proposal_host_lengths = previous_lengths
-
-
-def prepare_draft_fia_lengths(
-    speculator: Any, num_reqs: int, num_reqs_padded: int, *, window_step: int | None = None
-) -> tuple[torch.Tensor, list[int] | None]:
-    """Prepare rejection-adjusted KV lengths and, for a capped window, the valid Q prefix."""
-    cache = getattr(speculator, "_proposal_host_lengths", None)
-    key = (num_reqs, num_reqs_padded, window_step)
-    if cache is not None and key in cache:
-        return cache[key]
-
-    kv_lens = torch.zeros(num_reqs_padded, dtype=torch.int32, device="cpu")
-    live = kv_lens[:num_reqs]
-    valid_queries = None
-    if window_step is None:
-        live.copy_(speculator.input_buffers.seq_lens[:num_reqs])
-    else:
-        # The clipped KV length alone cannot distinguish live query rows from padding.
-        stride = speculator.num_speculative_steps
-        live.copy_(speculator.sample_pos[: num_reqs * stride : stride])
-        live.add_(window_step - 1)
-        valid_queries = [max(0, window_step - max(0, end - speculator.max_model_len)) for end in live.tolist()]
-        live.clamp_(max=speculator.max_model_len)
-
-    result = kv_lens, valid_queries
-    if cache is not None:
-        cache[key] = result
-    return result
-
-
-def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
+def detect_draft_attn_architecture(
+    attn_groups: Any, *, inspect_mla_builders: bool = True
+) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
     backend = _get_graph_update_backend(attn_groups)
     if issubclass(backend, AscendMLABackend):
+        if not inspect_mla_builders:
+            return "MLA", False, False
         builders = [
             group.get_metadata_builder(0)
             for groups in attn_groups
@@ -177,28 +147,41 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         assert self.input_batch is not None
-        num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
-        if num_reqs is None:
-            num_reqs = self.input_batch.num_reqs
+        num_reqs = active_draft_request_count(self)
         assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
         # Core delegates the uniform build to the same _build_attn_metadata hook used in eager mode.
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL, num_tokens=num_tokens_padded, num_reqs=num_reqs_padded
         )
-        attn_metadata = super()._build_uniform_attn_metadata(
-            num_reqs=num_reqs,
-            batch_desc=batch_desc,
-            num_query_per_req=self.num_query_per_req,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            step=self.num_query_per_req,
-            causal=self._group_causal,
-        )
+        previous = getattr(self, "_building_replay_metadata", False)
+        self._building_replay_metadata = True
+        try:
+            attn_metadata = super()._build_uniform_attn_metadata(
+                num_reqs=num_reqs,
+                batch_desc=batch_desc,
+                num_query_per_req=self.num_query_per_req,
+                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                step=self.num_query_per_req,
+                causal=self._group_causal,
+            )
+        finally:
+            self._building_replay_metadata = previous
         return [attn_metadata]
 
     def _build_uniform_attn_metadata(self, batch_desc: BatchExecutionDescriptor, *args, **kwargs):
+        if batch_desc.cg_mode != CUDAGraphMode.FULL:
+            return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
         # The FULL graph manager refreshes the captured A3 schedule exactly once.
-        if self.use_a3_mla_sink and batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if self.use_a3_mla_sink:
+            return None
+        manager = getattr(self, "query_cudagraph_manager", None)
+        rebuilds_on_replay = (
+            isinstance(manager, DFlashAclGraphManager)
+            and bool(self.attn_backends)
+            and not all(backend is AscendFlashAttentionBackend for backend in self.attn_backends.values())
+        )
+        if rebuilds_on_replay and not getattr(self, "_building_replay_metadata", False):
             return None
         return super()._build_uniform_attn_metadata(batch_desc, *args, **kwargs)
 
@@ -300,38 +283,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 by_group[group] = replace(metadata, decode=split)
             attn_metadata[name] = by_group[group]
 
-    def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
-        """Rebuild ``actual_seq_lengths_q`` from the padded request count,
-        mirroring Eagle's ``_update_decode_attn_metadata``.
-
-        Upstream ``Speculator._build_draft_attn_metadata`` clamps
-        ``query_start_loc`` at the real ``num_reqs`` to keep the cumulative
-        series non-decreasing, so when a batch is padded to a capture size
-        (``num_reqs_padded > num_reqs``) the cumulative query lengths stop at
-        ``num_reqs * num_query_per_req`` instead of ``num_tokens_padded``. The
-        Ascend FIA operator requires, in TND layout, that the last element of
-        ``actual_seq_lengths_q`` equals the query token count of the graph
-        being replayed; otherwise tiling fails with
-        ``queryT != last element of actualSequenceLengthQ``.
-        """
-        query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
-        for layer_name, metadata in attn_metadata.items():
-            decode_metadata = getattr(metadata, "decode", None)
-            if decode_metadata is not None:
-                decode_metadata.actual_seq_lengths_q = query_lens_list
-            else:
-                metadata.actual_seq_lengths_q = query_lens_list
-            # Backend subclasses can use different metadata contracts (e.g.
-            # device-length CANN FlashAttn). Restrict KV trimming to FIA itself.
-            if self.attn_backends[layer_name] is not AscendAttentionBackend:
-                continue
-            # The builder may append a synthetic request for the padded Q tail.
-            # Uniform Q already covers that tail, so discard its extra KV row.
-            metadata.seq_lens_list = metadata.seq_lens_list[:num_reqs_padded]
-            metadata.seq_lens = metadata.seq_lens[:num_reqs_padded]
-            metadata.seq_lens_cpu = metadata.seq_lens_cpu[:num_reqs_padded]
-            if metadata.block_tables is not None:
-                metadata.block_tables = metadata.block_tables[:num_reqs_padded]
+    _update_draft_attn_metadata = update_draft_attn_metadata
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -354,13 +306,18 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
+        kernel_block_sizes: list[int] | None = None,
     ) -> None:
+        assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
+            "kernel_block_sizes is required by vLLM main"
+        )
         super().set_attn(
             model_state,
             kv_cache_config,
             block_tables,
             target_input_buffers,
             target_attn_groups,
+            **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
         )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
@@ -402,15 +359,19 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
-        self._windowed_flashmla_builders = tuple(
-            group.get_metadata_builder(0).flashmla_state
-            for groups in self.attn_groups
-            for group in groups
-            if not windowed_flashmla_layers.isdisjoint(group.layer_names)
-        )
+        # vLLM main skips draft metadata builders on context-KV-only prefill.
+        inspect_mla_builders = vllm_version_is("0.34.0") or not self.context_kv_only
+        self._windowed_flashmla_builders = ()
+        if inspect_mla_builders:
+            self._windowed_flashmla_builders = tuple(
+                group.get_metadata_builder(0).flashmla_state
+                for groups in self.attn_groups
+                for group in groups
+                if not windowed_flashmla_layers.isdisjoint(group.layer_names)
+            )
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-            self.attn_groups
+            self.attn_groups, inspect_mla_builders=inspect_mla_builders
         )
 
     def propose(

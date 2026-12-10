@@ -86,6 +86,44 @@ def test_engram_gate_matches_unfused(tokens, dim, strided, rotated, dtype):
 
 @pytest.mark.skipif(INTERPRET, reason="ACL graphs require NPU execution")
 @torch.inference_mode()
+def test_engram_packed_fetch_masks_dead_heads_and_clears_replayed_padding():
+    from vllm_ascend.models.deepseek_v41.engram.edp_buffer import allocate_mxfp8_lookup, stage_mxfp8_lookup
+
+    capacity, heads, width = 4, 2, 64
+    out = allocate_mxfp8_lookup(capacity, heads, width, "npu")
+    hashes = torch.ones((capacity, heads), dtype=torch.int32, device="npu")
+    values = torch.full((capacity, heads * width), 17, dtype=torch.uint8, device="npu")
+    scales = torch.full((capacity, heads), 0x7574, dtype=torch.int16, device="npu")
+
+    def stage():
+        stage_mxfp8_lookup(values.view(torch.float8_e4m3fn), scales, hashes, out, capacity)
+
+    stage()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        stage()
+
+    for live, value, scale in ((1, 23, 0x7372), (3, 31, 0x7170)):
+        ids = torch.ones((capacity, heads), dtype=torch.int32)
+        ids[live:] = -1
+        ids[live - 1, 0] = -1
+        hashes.copy_(ids)
+        values.fill_(value)
+        scales.fill_(scale)
+        graph.replay()
+
+        valid = ids >= 0
+        expected = (valid.unsqueeze(-1) * value).expand(capacity, heads, width).to(torch.uint8)
+        expected_scales = torch.where(valid, scale, 0x7F7F).to(torch.int16)
+        torch.testing.assert_close(out[0].view(torch.uint8).cpu().reshape_as(expected), expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            out[1].view(torch.int16).cpu().reshape_as(expected_scales), expected_scales, rtol=0, atol=0
+        )
+
+
+@pytest.mark.skipif(INTERPRET, reason="ACL graphs require NPU execution")
+@torch.inference_mode()
 def test_engram_gate_replay_reads_updated_inputs():
     hidden, kv, q, k, mask, rotation = _inputs(132, 5120, torch.bfloat16, False, "npu")
 
