@@ -160,21 +160,23 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
 
     def is_fused_supported(
         self,
-        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
     ) -> bool:
         topk_group = self.topk_group if self.topk_group is not None else 1
         num_expert_group = self.num_expert_group if self.num_expert_group is not None else 1
+        # The fused kernels (npu_moe_gating_top_k / moe_gating_top_k_hash)
+        # consume router_logits, so every constraint below is on the expert
+        # count, not on hidden_size.
+        num_experts = router_logits.shape[-1]
         if not (
             num_expert_group > 0
-            and hidden_states.shape[-1] % num_expert_group == 0
-            and hidden_states.shape[-1] // num_expert_group > 2
+            and num_experts % num_expert_group == 0
+            and num_experts // num_expert_group > 2
         ):
             return False
-        if self.top_k > (hidden_states.shape[-1] / (num_expert_group * topk_group)):
-            return False
-        if topk_group * hidden_states.shape[-1] / num_expert_group < self.top_k:  # noqa: SIM103
-            return False
-        return True
+        # top_k experts are drawn from the topk_group selected groups, so the
+        # reachable pool is topk_group * experts_per_group.
+        return self.top_k <= topk_group * (num_experts // num_expert_group)
 
     def _can_fuse_gating_map(self) -> bool:
         if self.eplb_state is None or self.capture_fn is not None:
@@ -231,7 +233,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         input_ids: torch.Tensor | None = None,
         input_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        fused_supported = self.is_fused_supported(hidden_states)
+        fused_supported = self.is_fused_supported(router_logits)
         # TODO: Revisit this one-time cache if hidden_states.shape[-1] changes
         # across calls: fused_supported is shape-dependent, but the cached
         # gating-map decision is not recomputed after the first call.
