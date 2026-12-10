@@ -15,11 +15,13 @@
 
 """Production Store -> manager CPU batch -> token_repeat lifecycle regressions."""
 
-import importlib
 import importlib.util
+import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, get_ident
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -29,6 +31,7 @@ from weakref import ref
 from vllm_ascend.observability.runtime_config.config import RuntimeConfig
 from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot, DetectorManager
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+from vllm_ascend.observability.runtime_guard.native_pattern import rules
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore, WaveTracker
 
 if TYPE_CHECKING:
@@ -42,7 +45,6 @@ class Backend:
     def __init__(self):
         self.calls = []
         self.fail = False
-        self.bad_slot = None
         self.bad_token = None
 
     def start(self):
@@ -52,7 +54,7 @@ class Backend:
         self.calls.append(rows)
         events = []
         for slot, (state, row) in enumerate(zip(states, rows)):
-            if slot == self.bad_slot or self.bad_token in row:
+            if self.bad_token in row:
                 state.failed = True
                 raise ValueError("invalid token in this request")
             state.received += len(row)
@@ -76,10 +78,7 @@ class _PatternFixture(unittest.TestCase):
     def setUp(self):
         RequestGuardStore.reset_for_tests()
         self.backend = Backend()
-        loader = patch(
-            BACKEND_LOADER,
-            return_value=self.backend,
-        )
+        loader = patch(BACKEND_LOADER, return_value=self.backend)
         self.load_backend = loader.start()
         self.addCleanup(loader.stop)
         self.config = RuntimeConfig(
@@ -95,8 +94,8 @@ class _PatternFixture(unittest.TestCase):
         self.config._invalidate_hot_path_gates()
         self.config._version += 1
 
-    def snapshot(self, keys, rows) -> AfterSampleCpuSnapshot:
-        _, snap = self.manager.after_sample_hot_path(rows, keys)
+    def snapshot(self, keys, rows, *, wave_by_req=None) -> AfterSampleCpuSnapshot:
+        _, snap = self.manager.after_sample_hot_path(rows, keys, wave_by_req=wave_by_req)
         assert snap is not None
         return snap
 
@@ -136,8 +135,7 @@ class ProductionPatternTests(_PatternFixture):
     def test_wave_ranges_keep_the_pending_tail_and_clear_on_disable(self):
         store = RequestGuardStore.get()
         for wave in range(32):
-            _, snap = self.manager.after_sample_hot_path([[1]], ["r"], wave_by_req={"r": wave})
-            assert snap is not None
+            snap = self.snapshot(["r"], [[1]], wave_by_req={"r": wave})
             self.manager.run_after_sample_cpu(snap)
         owner = store.get_state("r")
         assert owner is not None and owner.output_waves is not None
@@ -315,18 +313,6 @@ class ProductionPatternTests(_PatternFixture):
         self.assertFalse(self.backend.calls)
         self.sampled(["a"], [[9]])
         self.assertEqual(self.backend.calls, [[[9]]])
-
-    def test_partial_exception_keeps_committed_alert_and_never_replays(self):
-        self.backend.fail = True
-        alerts = self.sampled(["a", "b"], [[9], [2]])
-        self.assertEqual(alerts[0].detail["fired_at"], 1)
-        self.assertFalse(self.det._failed)
-        self.backend.fail = False
-        self.det.check_all(None, ["a", "b"])
-        self.assertEqual(self.backend.calls, [[[9], [2]], [[2]]])
-        self.assertEqual(self.det._consumed_len, {"a": 1, "b": 1})
-        self.manager.finish_requests(["a", "b"])
-        self.assertEqual(len(self.backend.calls), 2)
 
     def test_buffer_shrink_restarts_alert_state(self):
         self.sampled(["a"], [[1, 9]])
@@ -597,10 +583,14 @@ class ProductionPatternTests(_PatternFixture):
         self.configure(enabled=True)
         self.det.refresh_from_config()
         self.backend.fail = True
-        alerts = self.sampled(["a"], [[9]])
-        self.assertEqual(self.backend.calls[-1], [[9]])
-        self.assertEqual(alerts[0].detail["fired_at"], 4)
-        self.assertEqual(self.det._consumed_len["a"], 4)
+        (hit,) = self.sampled(["a", "b"], [[9], [2]])
+        self.assertEqual((hit.req_id, hit.detail["fired_at"]), ("a", 4))
+        self.assertFalse(self.det._failed)
+        self.backend.fail = False
+        self.det.check_all(None, ["a", "b"])
+        self.assertEqual(self.det._consumed_len, {"a": 4, "b": 1})
+        self.manager.finish_requests(["a", "b"])
+        self.assertEqual(self.backend.calls, [[[1, 2]], [[9], [2]], [[2]]])
 
     def test_detector_and_snapshot_do_not_retain_reaped_token_buffers(self):
         snap = self.snapshot(["a"], [[1] * 1024])
@@ -615,16 +605,8 @@ class ProductionPatternTests(_PatternFixture):
         (hit,) = self.sampled(["a"], [[9]])
         self.assertEqual(hit.detail["fired_at"], 1)
 
-    def test_resource_change_starts_at_current_output(self):
-        self.sampled(["a"], [[1, 2]])
-        self.configure(think_end=17)
-        self.det.refresh_from_config()
-        alerts = self.sampled(["a"], [[9]])
-        self.assertEqual(self.backend.calls[-1], [[9]])
-        self.assertEqual(alerts[0].detail["fired_at"], 3)
-
     def test_failed_slot_does_not_disable_untouched_or_completed_requests(self):
-        self.backend.bad_slot = 1
+        self.backend.bad_token = 2
         with self.assertLogs("vllm_ascend.observability.runtime_guard.detector.token_repeat", "WARNING") as logs:
             self.sampled(["a", "bad", "c"], [[1], [2], [3]])
         self.assertIn("retrying once from the suffix start", " ".join(logs.output))
@@ -653,9 +635,9 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("c", 3)])
 
     def test_failed_slot_retry_recovers_after_transient_failure(self):
-        self.backend.bad_slot = 1
+        self.backend.bad_token = 2
         self.sampled(["a", "bad", "c"], [[1], [2], [3]])
-        self.backend.bad_slot = None  # transient backend failure only
+        self.backend.bad_token = None  # transient backend failure only
         alerts = self.sampled(["a", "bad", "c"], [[9], [9], [9]])
         # "bad" re-consumes its monitored suffix with a fresh state and alerts.
         self.assertEqual(self.det._failed, set())
@@ -672,8 +654,8 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("good", 2)])
         self.assertEqual(self.det._failed, {"bad"})
 
-    def test_invalid_config_keeps_previous_enabled_and_state(self):
-        self.sampled(["a"], [[1]])
+    def test_invalid_then_valid_config_change_preserves_the_monitored_suffix(self):
+        self.sampled(["a"], [[1, 2]])
         state, epoch = self.det._states["a"], self.det.epoch
         self.configure(enabled=False, think_end=True)  # invalid type
         with self.assertRaises(ValueError):
@@ -681,13 +663,29 @@ class ProductionPatternTests(_PatternFixture):
         self.assertTrue(self.det.enabled)
         self.assertEqual(self.det.epoch, epoch)
         self.assertIs(self.det._states["a"], state)
+        self.configure(enabled=True, think_end=17)
+        self.det.refresh_from_config()
+        (hit,) = self.sampled(["a"], [[9]])
+        self.assertEqual(self.backend.calls[-1], [[9]])
+        self.assertEqual(hit.detail["fired_at"], 3)
 
+    @patch("vllm_ascend.observability.runtime_guard.rank_gate.should_run_anomaly_check_on_rank", new=lambda _: True)
     def test_warmup_only_on_enable_and_model_rebind(self):
         self.sampled(["a"], [[1]])
         self.det.check_all(None, ["a"])
         self.det.refresh_from_config()
         self.load_backend.assert_called_once()
-        self.det.rebind_runner(None)
+        sections = {"token_repeat": {"enabled": True, "think_end": 7}, "spec_acceptance": {"enabled": True}}
+        new = RuntimeConfig(ensure_file=False, hot_reload=False, startup_overlay={"detector": sections})
+        self.assertEqual(self.config.config_version, new.config_version)
+        runner = SimpleNamespace(ascend_config=SimpleNamespace(runtime_config=new))
+        epoch = self.det.epoch
+        self.manager.rebind_runner(runner)
+        self.config = new
+        self.assertTrue(all(det._runtime_config is new for det in self.manager._registry))
+        self.assertTrue(self.manager._spec_det.enabled)
+        self.assertGreater(self.det.epoch, epoch)
+        self.assertEqual(self.load_backend.call_args.args, (runner, 7))
         self.assertEqual(self.load_backend.call_count, 2)
         self.load_backend.side_effect = RuntimeError("extension unavailable")
         with self.assertLogs("vllm_ascend.observability.runtime_guard.detector.token_repeat", level="WARNING"):
@@ -701,13 +699,11 @@ class ProductionPatternTests(_PatternFixture):
         # Latched: refresh must not retry until disable/re-enable (or rebind clears latch).
         self.det.refresh_from_config()
         self.assertEqual(self.load_backend.call_count, 3)
-        self.assertIsNone(self.det._backend)
         # Disable then re-enable clears latch and retries.
         self.configure(enabled=False)
         self.det.refresh_from_config()
         self.assertFalse(self.det.warmup_failed)
         self.load_backend.side_effect = None
-        self.load_backend.return_value = self.backend
         self.configure(enabled=True)
         self.det.refresh_from_config()
         self.assertFalse(self.det.warmup_failed)
@@ -716,10 +712,27 @@ class ProductionPatternTests(_PatternFixture):
 
 
 class ResourceValidationTests(unittest.TestCase):
+    def test_unsupported_packaged_rules_fail_at_load(self):
+        contents = (Path(rules.__file__).parent / "resources" / "pattern.json").read_text(encoding="utf-8")
+        with TemporaryDirectory() as tmp:
+            for section, key, value in (
+                ("feature_windows", "wrep_long", 4096),
+                ("feature_windows", "sdup", 17),
+                ("exact", "pmin", 501),
+                ("exact", "pmax", 1201),
+                ("exact", "copies", 2**31),
+            ):
+                with self.subTest(key=key):
+                    cfg = json.loads(contents)
+                    target = cfg["exact"][0] if section == "exact" else cfg[section]
+                    target[key] = value
+                    path = Path(tmp) / f"{key}.json"
+                    path.write_text(json.dumps(cfg), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, key):
+                        rules.load_pattern_rules(str(path))
+
     def test_warmup_covers_sparse_token_ids_and_model_padding(self):
         import sys
-        import tempfile
-        from pathlib import Path
 
         from tokenizers import Tokenizer, decoders, models  # type: ignore[import-untyped]
 
@@ -727,7 +740,7 @@ class ResourceValidationTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "requires"):
             load_pattern_backend(None, -1)
-        with tempfile.TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp:
             source = Path(tmp) / "tokenizer.json"
             tokenizer = Tokenizer(models.BPE({"a": 0, "b": 1, "wait": 5}, []))
             tokenizer.decoder = decoders.ByteLevel()
@@ -757,30 +770,6 @@ class ResourceValidationTests(unittest.TestCase):
             with patch.dict(sys.modules, {module: None}), self.assertRaisesRegex(RuntimeError, "compiled vllm-ascend"):
                 load_pattern_backend(runner, -1)
 
-    @patch("vllm_ascend.observability.runtime_guard.rank_gate.should_run_anomaly_check_on_rank", new=lambda _: True)
-    def test_rebind_uses_new_runtime_config_even_when_versions_match(self):
-        def config(think_end):
-            sections = {
-                "token_repeat": {"enabled": True, "think_end": think_end},
-                "spec_acceptance": {"enabled": bool(think_end)},
-            }
-            return RuntimeConfig(ensure_file=False, hot_reload=False, startup_overlay={"detector": sections})
-
-        old, new = config(0), config(7)
-        self.assertEqual(old.config_version, new.config_version)
-        runner = SimpleNamespace(ascend_config=SimpleNamespace(runtime_config=new))
-        RequestGuardStore.reset_for_tests()
-        self.addCleanup(RequestGuardStore.reset_for_tests)
-        with patch(BACKEND_LOADER) as load:
-            manager = DetectorManager(runtime_config=old, runner=None)
-            epoch = manager._token_repeat_det.epoch
-            manager.rebind_runner(runner)
-            self.assertTrue(all(det._runtime_config is new for det in manager._registry))
-            self.assertTrue(manager._spec_det.enabled)
-            self.assertGreater(manager._token_repeat_det.epoch, epoch)
-            self.assertEqual(load.call_count, 2)
-            self.assertEqual(load.call_args.args, (runner, 7))
-
 
 class NativePatternTests(_PatternFixture):
     def setUp(self):
@@ -789,7 +778,9 @@ class NativePatternTests(_PatternFixture):
         super().setUp()
         try:
             from vllm_ascend.observability.runtime_guard.native_pattern import PatternDetector
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native":
+                raise
             self.skipTest("native_pattern extension not built with this install")
         from vllm_ascend.observability.runtime_guard.native_pattern.reference import ReferenceDetector
 
@@ -851,6 +842,11 @@ class NativePatternTests(_PatternFixture):
                     events(alerts), [] if fired_at is None else [(fired_at, "exact_x3", "vllm[32,2000]x3")]
                 )
 
+    def sample_next_wave(self, processor, ids, rows):
+        processor.wave_tracker.advance()
+        processor.wave_tracker.record_sample_waves(ids)
+        processor.check_after_sample(rows, ids)
+
     def test_queued_alert_uses_the_wave_containing_fired_at(self):
         self.det._backend = self.native(self.tables)
         processor = self.processor()
@@ -859,20 +855,15 @@ class NativePatternTests(_PatternFixture):
         tokens = list(range(32)) * 4
         self.assertEqual(self.sampled(ids, [tokens[:126], tokens[:127]]), [])
         with self.paused_queue(processor) as (queue, release):
-            for _ in range(10):
+            for _ in range(9):
                 tracker.advance()
-            tracker.record_sample_waves(ids)
-            processor.check_after_sample([[30], [31]], ids)
-            tracker.advance()
-            tracker.record_sample_waves(ids)
-            # The wave 11 job is dropped. The queued wave 10 job must stop at its own end.
-            processor.check_after_sample([[31, -1, 0], [0, 1]], ids)
+            self.sample_next_wave(processor, ids, [[30], [31]])
+            # Wave 11 is dropped; the queued wave 10 job must stop at its own end.
+            self.sample_next_wave(processor, ids, [[31, -1, 0], [0, 1]])
             release.set()
             queue._queue.join()
             self.assertEqual([call.args[0].req_id for call in processor._handle_alert.call_args_list], ["early"])
-            tracker.advance()
-            tracker.record_sample_waves(ids)
-            processor.check_after_sample([[1], [1]], ids)
+            self.sample_next_wave(processor, ids, [[1], [1]])
             queue._queue.join()
             self.assertEqual(
                 [
@@ -890,16 +881,10 @@ class NativePatternTests(_PatternFixture):
         store = RequestGuardStore.get()
         ids = ["reused"]
         tokens = list(range(32)) * 3
-        tracker.advance()
-        tracker.record_sample_waves(ids)
-        processor.check_after_sample([tokens], ids)
+        self.sample_next_wave(processor, ids, [tokens])
         store.clear("reused", detectors=self.manager)
-        tracker.advance()
-        tracker.record_sample_waves(ids)
-        processor.check_after_sample([tokens], ids)
-        tracker.advance()
-        tracker.record_sample_waves(ids)
-        processor.check_after_sample([[]], ids)
+        self.sample_next_wave(processor, ids, [tokens])
+        self.sample_next_wave(processor, ids, [[]])
         store.mark_finished(ids, wave=tracker.current_wave())
         processor._run_reap_locked()
         processor._handle_alert.assert_called_once()
@@ -907,70 +892,41 @@ class NativePatternTests(_PatternFixture):
         self.assertEqual((alert.detail["fired_at"], alert.wave), (96, 2))
         self.assertIsNone(store.get_state("reused"))
 
-    def test_reaper_recovers_first_native_tail_alert(self):
-        detector = self.native(self.tables)
-        for committed in (False, True):
-            backend = MagicMock(wraps=detector)
-            self.det._backend = backend
-            rid = str(committed)
-
-            def finish(state, committed=committed, backend=backend):
-                if backend.finish.call_count == 1:
-                    if committed:
-                        detector.finish(state)
-                    raise ValueError("interrupted finish")
-                return detector.finish(state)
-
-            backend.finish.side_effect = finish
-            _, snap = self.manager.after_sample_hot_path([list(range(32)) * 3], [rid], wave_by_req={rid: 0})
-            assert snap is not None
-            self.assertEqual(self.manager.run_after_sample_cpu(snap), [])
-            store = RequestGuardStore.get()
-            store.mark_finished([rid], wave=1)
-            processor = self.processor()
-            processor._run_reap_locked()
-            processor._handle_alert.assert_called_once()
-            alert = processor._handle_alert.call_args.args[0]
-            self.assertEqual(
-                alert.detail,
-                dict(
-                    fired_at=96,
-                    reason="exact_x3",
-                    rule="vllm[32,2000]x3",
-                ),
-            )
-            self.assertEqual(backend.finish.call_count, 1 if committed else 2)
-            self.assertEqual(alert.wave, 0)
-            self.assertEqual(backend.feed_events.call_count, 1 if committed else 2)
-            self.assertIsNone(store.get_state(rid))
-
     def test_failed_tail_restart_preserves_other_native_alert(self):
         detector = self.native(self.tables)
-        backend = MagicMock(wraps=detector)
-        self.det._backend = backend
-        tokens = list(range(32)) * 3
-        self.assertEqual(self.sampled(["healthy", "broken"], [tokens, tokens]), [])
-        broken = self.det._states["broken"]
-
-        def finish(state):
-            if state is broken:
-                raise ValueError("interrupted finish")
-            return detector.finish(state)
-
-        backend.finish.side_effect = finish
-        backend.start.side_effect = MemoryError
         store = RequestGuardStore.get()
-        store.mark_finished(["healthy", "broken"], wave=0)
-        processor = self.processor()
-        processor._run_reap_locked()
-        processor._handle_alert.assert_called_once()
-        alert = processor._handle_alert.call_args.args[0]
-        self.assertEqual(alert.req_id, "healthy")
-        self.assertEqual(alert.detail, dict(fired_at=96, reason="exact_x3", rule="vllm[32,2000]x3"))
-        self.assertEqual(backend.start.call_count, 3)
-        self.assertEqual(backend.feed_events.call_count, 1)
-        self.assertIsNone(store.get_state("healthy"))
-        self.assertIsNone(store.get_state("broken"))
+        ids = ["healthy", "interrupted"]
+        tokens = list(range(32)) * 3
+        for failure in ("before_commit", "after_commit", "restart_oom"):
+            with self.subTest(failure=failure):
+                backend = self.det._backend = MagicMock(wraps=detector)
+                snap = self.snapshot(ids, [tokens, tokens], wave_by_req=dict.fromkeys(ids, 0))
+                self.assertEqual(self.manager.run_after_sample_cpu(snap), [])
+                interrupted = self.det._states["interrupted"]
+
+                def finish(state, interrupted=interrupted, failure=failure):
+                    if state is interrupted:
+                        if failure == "after_commit":
+                            detector.finish(state)
+                        raise ValueError("interrupted finish")
+                    return detector.finish(state)
+
+                backend.finish.side_effect = finish
+                if failure == "restart_oom":
+                    backend.start.side_effect = MemoryError
+                store.mark_finished(ids, wave=1)
+                processor = self.processor()
+                processor._run_reap_locked()
+                hits = [call.args[0] for call in processor._handle_alert.call_args_list]
+                expected = ["healthy"] if failure == "restart_oom" else ids
+                self.assertCountEqual([hit.req_id for hit in hits], expected)
+                for hit in hits:
+                    self.assertEqual(hit.wave, 0)
+                    self.assertEqual(hit.detail, dict(fired_at=96, reason="exact_x3", rule="vllm[32,2000]x3"))
+                self.assertEqual(backend.start.call_count, 2 if failure == "after_commit" else 3)
+                self.assertEqual(backend.finish.call_count, 3 if failure == "before_commit" else 2)
+                self.assertEqual(backend.feed_events.call_count, 2 if failure == "before_commit" else 1)
+                self.assertFalse(store.list_req_ids())
 
     def test_native_bad_slot_preserves_other_requests(self):
         self.det._backend = self.native(self.tables)
@@ -987,6 +943,24 @@ class NativePatternTests(_PatternFixture):
             [(a.req_id, a.detail["fired_at"], a.detail["reason"], a.detail["rule"]) for a in alerts],
             [("after", 96, "exact_x3", "vllm[32,2000]x3")],
         )
+
+    def test_native_rejects_invalid_compiled_rules(self):
+        from vllm_ascend.observability.runtime_guard.native_pattern import adapter
+
+        for key, index, value, error in (
+            ("exact_params", (0, 2), 0, "exact"),
+            ("exact_params", (0, 1), 2**31 - 1, "exact"),
+            ("feature_windows", 4, 4096, "feature_windows"),
+        ):
+            with self.subTest(key=key, index=index):
+                params = rules.load_pattern_rules().copy()
+                params[key] = params[key].copy()
+                params[key][index] = value
+                with (
+                    patch.object(adapter, "load_pattern_rules", return_value=params),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    self.native(self.tables)
 
     def test_native_preflight_rejects_invalid_batch_before_consumption(self):
         backend = self.native(self.tables)
