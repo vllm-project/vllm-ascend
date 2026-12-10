@@ -36,6 +36,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -446,6 +447,24 @@ def test_gather_dummy_batch_bypasses_flashmla(uses_flashmla):
 
     parent.assert_called_once_with(scheduler_output, True)
     prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, recompute):
+    runner = _make_runner()
+    runner._target_uses_flashmla = False
+    runner.vllm_config.attention_config = AttentionConfig(backend="FLASHMLA_MEGA_ATTN_DSV41")
+    state = _make_batch_state([0, 0, 8], [1, 2, 1], [1, 2, 9])
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_runner.is_pd_decode_recompute_scheduler_enabled", lambda _: recompute
+    )
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, None)):
+        gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
+
+    np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [recompute, False, True])
+    np.testing.assert_array_equal(gathered.is_prefilling_np, [True, True, True])
+    assert not gathered.decode_graph_eligible
 
 
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
@@ -924,6 +943,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.use_aux_hidden_state_outputs = False
     runner.encoder_cache = None
     runner.num_speculative_steps = int(with_draft)
+    runner.vllm_config.num_spec_tokens_for_verification = int(with_draft)
     runner.speculative_config = (
         SimpleNamespace(prefill_context_kv_only=False, draft_model_config=SimpleNamespace(model="draft"))
         if with_draft
@@ -1344,6 +1364,27 @@ def test_pcp_manager_cls():
     assert _make_runner().pcp_manager_cls is AscendPCPManager
 
 
+def _pp_handler_with_group(group):
+    if vllm_version_is("0.34.0"):
+        return SimpleNamespace(broadcast_group=group)
+
+    from vllm.distributed.pp_transport import NcclBroadcast
+
+    device = torch.device("cpu")
+    return SimpleNamespace(
+        broadcasts={
+            "sampled": NcclBroadcast(group, 0, {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
+            "drafts": NcclBroadcast(group, 0, {"drafts": (torch.int64, 4)}, device),
+        },
+    )
+
+
+def _pp_handler_groups(handler):
+    if vllm_version_is("0.34.0"):
+        return (handler.broadcast_group,)
+    return tuple(channel.group for channel in handler.broadcasts.values())
+
+
 def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=False, use_pp=False):
     assert vllm_config.parallel_config.pipeline_parallel_size == (2 if use_pp else 1)
     self.vllm_config = vllm_config
@@ -1362,6 +1403,7 @@ def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=Fal
     self.max_model_len = 32
     self.max_num_tokens = 8
     self.num_speculative_steps = 1 if speculative else 0
+    vllm_config.num_spec_tokens_for_verification = self.num_speculative_steps
     self.vocab_size = 16
     self.dtype = torch.float16
     self.req_states = object()
@@ -1470,7 +1512,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     # The old group exposes no private backend API.
     old_group = object()
     new_group = object()
-    pp_handler = SimpleNamespace(broadcast_group=old_group)
+    pp_handler = _pp_handler_with_group(old_group)
     group_ranks = [[0, 2], [1, 3]]
     timeout = timedelta(seconds=30)
 
@@ -1481,7 +1523,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     def destroy_old_group(group):
         assert group is old_group
-        assert pp_handler.broadcast_group is new_group
+        assert all(channel_group is new_group for channel_group in _pp_handler_groups(pp_handler))
 
     get_backend = Mock(return_value=backend_name)
     new_subgroups = Mock(return_value=(new_group, [new_group, torch.distributed.GroupMember.NON_GROUP_MEMBER]))
@@ -1538,11 +1580,11 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
         destroy_group.assert_called_once_with(old_group)
-        assert runner.pp_handler.broadcast_group is new_group
+        assert all(channel_group is new_group for channel_group in _pp_handler_groups(runner.pp_handler))
     else:
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        assert pp_handler.broadcast_group is old_group
+        assert all(channel_group is old_group for channel_group in _pp_handler_groups(pp_handler))
     if use_pp:
         get_backend.assert_called_once_with(old_group)
         assert runner.pp_handler is pp_handler
@@ -1573,7 +1615,7 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     def parent_init(self, cfg, dev):
         _parent_init(self, cfg, dev, full_graph=True, speculative=True, use_pp=True)
         self.speculative_config.method = method
-        self.pp_handler.broadcast_group = broadcast_group
+        self.pp_handler = _pp_handler_with_group(broadcast_group)
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
@@ -1616,7 +1658,7 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
     assert speculator.update_stream is runner.update_stream
     assert runner.sync_spec_pp_cpu_counts is True
-    assert runner.pp_handler.broadcast_group is broadcast_group
+    assert all(channel_group is broadcast_group for channel_group in _pp_handler_groups(runner.pp_handler))
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
 
@@ -1934,11 +1976,13 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
         has_structured_output_requests=False,
         num_scheduled_tokens={"r0": 2, "r1": 2},
         scheduled_cached_reqs=SimpleNamespace(req_ids=["r0"] if speculator else []),
+        mamba_prefill_checkpoints=None,
     )
     batch_req_state = SimpleNamespace(
         num_tokens=4,
         req_ids=["r0", "r1"],
         num_scheduled_tokens=np.array([2, 2], dtype=np.int32),
+        num_draft_tokens_np=np.array([1, 2], dtype=np.int32) if draft else None,
         idx_mapping_np=np.array([0, 1], dtype=np.int32),
         has_prefill=True,
         decode_graph_eligible=False,
@@ -2005,6 +2049,10 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
+        if vllm_version_is("0.34.0"):
+            assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
+        else:
+            batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
@@ -2013,10 +2061,13 @@ def _run_prepare_inputs(
 
 def test_prepare_inputs_common_path():
     runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner()
+    scheduler_output.mamba_prefill_checkpoints = {1: {"r1": (2, 7)}}
     batch_req_state.prefill_runs_as_decode_np = np.array([False, False])
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
+    if not vllm_version_is("0.34.0"):
+        assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
@@ -2635,7 +2686,7 @@ def test_cpu_length_sync_preserves_original_condition_except_v41(model_type, spe
     ):
         runner.postprocess_sampled("idx", "tok", 3, 2)
     assert runner.num_computed_tokens_event.record.call_count == int(expected)
-    runner._update_seq_lens_cpu(output, batch.req_ids)
+    runner._update_seq_lens_cpu(output, batch)
     assert runner.num_computed_tokens_event.synchronize.call_count == int(expected)
     if expected:
         torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu[:2], runner.num_computed_tokens_cpu[:2])
@@ -2656,12 +2707,40 @@ def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_config.model_type = "deepseek_v41"
     before = runner.req_states.num_computed_tokens_cpu.clone()
-    runner._update_seq_lens_cpu(output, batch.req_ids)
+    runner._update_seq_lens_cpu(output, batch)
     runner.num_computed_tokens_event.synchronize.assert_not_called()
     torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
     for i, req_id in enumerate(batch.req_ids):
         index = runner.req_states.req_id_to_index[req_id]
         assert runner.input_buffers.seq_lens_cpu[i] == before[index] + output.num_scheduled_tokens[req_id]
+
+
+@pytest.mark.parametrize(
+    "connector,role,colocated",
+    [(None, None, True), ("AscendStoreConnector", "kv_both", True), ("MooncakeHybridConnector", "kv_consumer", False)],
+)
+def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(connector, role, colocated):
+    runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
+    runner.model_config.hf_config.model_type = "deepseek_v41"
+    runner.speculative_config = SimpleNamespace(method="dspark")
+    runner.vllm_config.attention_config = AttentionConfig(backend="FLASHMLA_MEGA_ATTN_DSV41")
+    runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True)
+    runner.vllm_config.kv_transfer_config = (
+        None if connector is None else SimpleNamespace(kv_connector=connector, kv_role=role)
+    )
+    before = runner.req_states.num_computed_tokens_cpu.clone()
+
+    runner._update_seq_lens_cpu(output, batch)
+
+    if colocated:
+        runner.num_computed_tokens_event.synchronize.assert_called_once()
+    else:
+        runner.num_computed_tokens_event.synchronize.assert_not_called()
+    cached = output.scheduled_cached_reqs.req_ids
+    for i, req_id in enumerate(batch.req_ids):
+        index = runner.req_states.req_id_to_index[req_id]
+        counts = runner.num_computed_tokens_cpu if colocated and req_id in cached else before
+        assert runner.input_buffers.seq_lens_cpu[i] == counts[index] + output.num_scheduled_tokens[req_id]
 
 
 def _device_length_runner(model_type="glm_moe_dsa"):
@@ -3071,7 +3150,7 @@ def test_mla_dspark_fallback_copies_and_waits(target):
         patch("torch.npu.stream", return_value=nullcontext()),
     ):
         runner.postprocess_sampled(None, None, 2, 1)
-    runner._update_seq_lens_cpu(output, batch.req_ids)
+    runner._update_seq_lens_cpu(output, batch)
     runner.num_computed_tokens_event.record.assert_called_once_with()
     runner.num_computed_tokens_event.synchronize.assert_called_once_with()
     assert runner.req_states.num_computed_tokens_cpu[0] == 98
@@ -3106,7 +3185,12 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
         before = runner.req_states.num_computed_tokens_cpu.clone()
         with patch.object(GPUModelRunner, "postprocess_sampled", reject):
             runner.postprocess_sampled(torch.tensor([1, 0]), None, 1, rejected)
-        runner._update_seq_lens_cpu(output, req_ids)
+        batch_req_state = SimpleNamespace(
+            req_ids=req_ids,
+            idx_mapping_np=np.array([runner.req_states.req_id_to_index[req_id] for req_id in req_ids], dtype=np.intp),
+            num_scheduled_tokens=np.array([output.num_scheduled_tokens[req_id] for req_id in req_ids], dtype=np.int32),
+        )
+        runner._update_seq_lens_cpu(output, batch_req_state)
         torch.testing.assert_close(runner.req_states.num_computed_tokens.gpu, expected_device)
         torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
         assert runner.input_buffers.seq_lens_cpu[:2].tolist() == [

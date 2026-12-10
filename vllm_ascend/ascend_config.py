@@ -646,6 +646,7 @@ class AscendConfig:
             "enable_mlapo": true,
             "mlapo_keep_prefill_weights": false,
             "msmonitor_use_daemon": false,
+            "torch_npu_profiler_with_stack": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
@@ -813,6 +814,10 @@ class AscendConfig:
     # existing memory-saving behavior).
     mlapo_keep_prefill_weights: bool = False
     msmonitor_use_daemon: bool = False
+    # Opt in to torch_npu.profiler's with_stack (operator-level call stacks) in
+    # addition to with_modules. Off by default because of its time overhead;
+    # only takes effect when profiler_config.torch_profiler_with_stack is true.
+    torch_npu_profiler_with_stack: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
@@ -1757,6 +1762,11 @@ class FinegrainedTPConfig:
             self.qkv_iproj_tensor_parallel_size,
             self.gproj_tensor_parallel_size,
         ]
+        if any(size > 1 for size in module_tp_sizes) and vc.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "finegrained_tp_config is not supported with pipeline_parallel_size > 1. "
+                "Set pipeline_parallel_size to 1 or disable fine-grained TP."
+            )
         for module_tp_size in module_tp_sizes:
             # If it is a dense model, then expert parallel is not needed,
             # and data parallel is also not needed. If the data parallel size is set

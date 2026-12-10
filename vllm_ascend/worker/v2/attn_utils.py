@@ -19,7 +19,7 @@
 
 
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -129,6 +129,7 @@ from vllm_ascend.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if not vllm_version_is("0.34.0"):
@@ -418,6 +419,7 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -472,7 +474,8 @@ def build_attn_metadata(
     step_metadata_builders: list[tuple[list[str], Any]] = []
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
-    common_v41_batch_metadata: dict[str, Any] = {}
+    common_v41_batch_metadata: dict[Hashable, Any] = {}
+    flashmla_swa_groups: list[SWAGroup] = []
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -516,7 +519,7 @@ def build_attn_metadata(
         slot_mapping = slot_mappings[i]
         # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
-        common_v41_metadata: dict[str, Any] = {}
+        common_v41_metadata: dict[Hashable, Any] = {}
 
         common_attn_metadata_extra_kwargs = (
             model_specific_attn_metadata.get_extra_common_attn_kwargs(i, num_reqs)
@@ -632,6 +635,9 @@ def build_attn_metadata(
                     skip_ring_state_update=skip_ring_state_update,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
+                    flashmla_swa_groups=flashmla_swa_groups
+                    if pcp_context is None and not for_cudagraph_capture
+                    else None,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
@@ -664,6 +670,14 @@ def build_attn_metadata(
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
+    # Builders queue compatible SWA groups so one launch can refresh their persistent
+    # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
+    if flashmla_swa_groups:
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
+
+        flush_swa_groups(flashmla_swa_groups)
+    if pre_step_metadata_callback is not None:
+        pre_step_metadata_callback(attn_metadata)
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()
@@ -1837,6 +1851,7 @@ def _reshape_kv_cache_v2(
                         head_size_v=kv_cache_spec.head_size_v,
                         storage_offset=slot_offset + region.offset,
                         block_stride=region.block_stride,
+                        kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
                     )
                     continue
                 if owner.role in (QSA_RAW, QSA_COMPRESSED):

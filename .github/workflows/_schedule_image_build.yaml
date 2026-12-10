@@ -152,7 +152,7 @@ jobs:
         cd "$GITHUB_WORKSPACE"
 
         # Match the standalone cache producer's tracked csrc build inputs.
-        CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
+        CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
         if [ -z "$CSRC_MANIFEST" ]; then
           echo "::error::No tracked csrc inputs found."
           exit 1
@@ -195,7 +195,6 @@ jobs:
           vllm_ascend/*.so
           vllm_ascend/lib
           vllm_ascend/include
-          ${{ contains(steps.get_base_image_tag.outputs.BASE_IMAGE_TAG, '-950-') && 'vllm_ascend/third_party/deep_gemm' || '' }}
         key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ steps.get_base_image_tag.outputs.BASE_IMAGE_TAG }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
 
     - name: Login to SWR
@@ -244,11 +243,15 @@ jobs:
     - name: Tag digest to prevent GC
       if: ${{ inputs.should_push }}
       run: |
+        SHORT_DIGEST="${{ steps.build.outputs.digest }}"
+        SHORT_DIGEST="${SHORT_DIGEST#sha256:}"
+        SHORT_DIGEST="${SHORT_DIGEST:0:12}"
+
         SUFFIX=""
         if [ -n "${{ inputs.suffix }}" ]; then
           SUFFIX="-${{ inputs.suffix }}"
         fi
-        TAG="nightly-${{ steps.tag_pattern.outputs.pattern }}${SUFFIX}-${{ matrix.runner_info.tag }}-temp"
+        TAG="nightly-${{ steps.tag_pattern.outputs.pattern }}${SUFFIX}-${{ matrix.runner_info.tag }}-${SHORT_DIGEST}-temp"
         echo "Creating temp tag: ${{ inputs.swr_temp_repo }}:$TAG"
 
         # Copy the digest to a temp tag to prevent GC. The build uses
