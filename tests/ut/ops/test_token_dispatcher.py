@@ -816,6 +816,61 @@ def test_allgather_bf16_lora_skips_quant_backend_validation():
 
     mock_validate.assert_not_called()
     assert output.dynamic_scale is None
+    assert output.group_list_type == EXPERT_TOKEN_NUMS_TYPE_COUNT
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "lora_mode", "expected_type"),
+    [
+        (QuantType.NONE, "none", EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.NONE, "inactive", EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W8A8, "none", EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W8A8FP, "none", EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W8A8MXFP, "none", EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W4A4MXFP, "none", EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W4A16, "none", EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W4A16MXFP, "none", EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W4A8, "none", EXPERT_TOKEN_NUMS_TYPE_COUNT),
+        (QuantType.W4A8MXFP, "none", EXPERT_TOKEN_NUMS_TYPE_COUNT),
+        (QuantType.NONE, "active", EXPERT_TOKEN_NUMS_TYPE_COUNT),
+        (QuantType.W8A8, "active", EXPERT_TOKEN_NUMS_TYPE_COUNT),
+    ],
+)
+def test_allgather_token_dispatch_selects_expert_tokens_num_type(quant_type, lora_mode, expected_type):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
+    if lora_mode == "active":
+        dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=False)))
+    elif lora_mode == "inactive":
+        dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=True)))
+
+    hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=torch.ones(2, 1),
+        topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
+        quant_type=quant_type,
+    )
+    init_routing_output = (
+        hidden_states,
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([1, 2] if expected_type == EXPERT_TOKEN_NUMS_TYPE_CUMSUM else [1, 1], dtype=torch.int32),
+        torch.ones(2, dtype=torch.float32),
+    )
+
+    with (
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.validate_quant_moe_lora_activation_input"),
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_dynamic_mx_quant_scale_alg", return_value=0),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=init_routing_output,
+        ) as mock_init_routing,
+    ):
+        output = dispatcher.token_dispatch(token_dispatch_input)
+
+    mock_init_routing.assert_called_once()
+    assert mock_init_routing.call_args.kwargs["expert_tokens_num_type"] == expected_type
+    assert output.group_list_type == expected_type
+    assert output.group_list.dtype == torch.int64
 
 
 class TestTokenDispatcherWithAllGather(TestBase):
@@ -865,7 +920,7 @@ class TestTokenDispatcherWithAllGather(TestBase):
         self.mock_npu_moe_init_routing_v2.assert_called_once()
         args, kwargs = self.mock_npu_moe_init_routing_v2.call_args
 
-        self.assertEqual(results.group_list_type, 1)
+        self.assertEqual(results.group_list_type, 0)
         self.assertIsInstance(results.combine_metadata, MoEAllGatherCombineMetadata)
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
@@ -886,7 +941,7 @@ class TestTokenDispatcherWithAllGather(TestBase):
         self.mock_npu_moe_init_routing_v2.assert_called_once()
         args, kwargs = self.mock_npu_moe_init_routing_v2.call_args
 
-        self.assertEqual(results.group_list_type, 1)
+        self.assertEqual(results.group_list_type, 0)
         self.assertIsInstance(results.combine_metadata, MoEAllGatherCombineMetadata)
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
@@ -911,7 +966,7 @@ class TestTokenDispatcherWithAllGather(TestBase):
         )
         results = self.dispatcher_quant.token_dispatch(token_dispatch_input=token_dispatch_input)
 
-        self.assertEqual(results.group_list_type, 1)
+        self.assertEqual(results.group_list_type, 0)
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
     def test_token_dispatch_with_quant(self):
@@ -939,7 +994,7 @@ class TestTokenDispatcherWithAllGather(TestBase):
         self.assertIsNotNone(results.hidden_states)
         self.assertIsNotNone(results.group_list)
         self.assertIsNotNone(results.dynamic_scale)
-        self.assertEqual(results.group_list_type, 1)
+        self.assertEqual(results.group_list_type, 0)
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
     def test_token_combine_with_expert_map(self):
