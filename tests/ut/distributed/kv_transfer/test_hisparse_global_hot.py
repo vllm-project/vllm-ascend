@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 
 import torch
+from vllm.v1.hisparse.decode_metrics import DecodeTopKMetrics
 from vllm.v1.hisparse.global_lru import GlobalHotPool
 
 
@@ -12,6 +13,8 @@ def test_global_pool_uses_resident_and_deduplicates_host_across_requests():
     host = torch.arange(16, dtype=torch.float32).view(-1, 1)
     resident = (100 + torch.arange(16, dtype=torch.float32)).view(8, 2, 1)
     copies = []
+    metrics = DecodeTopKMetrics(("layer.0",), 3, torch.device("cpu"))
+    metrics.start(("a", "b", "inactive"))
 
     def copy_host(source_cache, target_cache, source, destination, mask):
         copies.extend(source[mask].tolist())
@@ -23,6 +26,7 @@ def test_global_pool_uses_resident_and_deduplicates_host_across_requests():
     runtime = SimpleNamespace(
         cache_ops=SimpleNamespace(hisparse_gather_plan=copy_host),
         backend=SimpleNamespace(gather_resident_rows=copy_resident),
+        decode_topk_metrics=(metrics, 0),
         host_cache=host,
         request_state_indices=torch.tensor([1, 0, -1]),
     )
@@ -51,10 +55,12 @@ def test_global_pool_uses_resident_and_deduplicates_host_across_requests():
     assert physical[1, 1] == -1
     assert copies == [8]
     assert pool.storage[physical[0].long(), 0].tolist() == [8, 106]
+    assert metrics.counts.tolist() == [[[1, 1], [0, 1], [0, 0]]]
 
     assert resolve(0, [1], [[0, -1]])[0, 0] == physical[0, 0]
     assert copies == [8]
     assert resolve(0, [2], [[0, 1]]).tolist() == [[-1, -1]]
+    assert metrics.counts.tolist() == [[[1, 1], [1, 1], [0, 0]]]
 
     # A replay can shrink the active rows while the captured shapes and
     # request IDs stay unchanged. A padded row must not refill or touch LRU.

@@ -469,6 +469,7 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
 
 @pytest.mark.usefixtures("_require_npu_sfa")
 def test_global_hot_graph_replays_live_rows_and_invalidated_host_pages():
+    from vllm.v1.hisparse.decode_metrics import DecodeTopKMetrics
     from vllm.v1.hisparse.global_lru import GlobalHotPool
 
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
@@ -484,7 +485,9 @@ def test_global_hot_graph_replays_live_rows_and_invalidated_host_pages():
     host.copy_(torch.arange(64, dtype=torch.float32)[:, None].expand_as(host))
     mapping = MappedHostTensor(registered)
     pool = GlobalHotPool(4, 2, 16, torch.float32, device, block_size=128)
+    metrics = DecodeTopKMetrics(("layer.0",), 3, device)
     runtime = SimpleNamespace(
+        decode_topk_metrics=(metrics, 0),
         global_hot_pool=pool,
         global_hot_layer=0,
         backend=AscendHiSparseBackend(),
@@ -518,6 +521,7 @@ def test_global_hot_graph_replays_live_rows_and_invalidated_host_pages():
         with torch.npu.stream(stream):
             AscendHiSparseImpl._global_hot_attention(impl, query, None, logical, metadata)
             pool.reset()
+            metrics.start(("a", "b", "c"))
             metadata.query_start_loc[-1:].zero_()
         torch.npu.synchronize()
         with torch.npu.graph(graph, stream=stream):
@@ -527,17 +531,20 @@ def test_global_hot_graph_replays_live_rows_and_invalidated_host_pages():
         graph.replay()
         assert captured.cpu().tolist() == [[2, -1], [2, -1], [-1, -1]]
         assert pool.keys.cpu().tolist().count(2) == 1
+        assert metrics.counts.cpu().tolist() == [[[0, 1], [0, 1], [0, 0]]]
 
         host[2].fill_(42)
         pool.invalidate(torch.tensor([1], device=device, dtype=torch.int64), host.size(0), 2)
         metadata.query_start_loc[-1:].fill_(3)
         graph.replay()
         assert captured.cpu().tolist() == [[42, -1], [42, -1], [99, -1]]
+        assert metrics.counts.cpu().tolist() == [[[0, 2], [0, 2], [1, 0]]]
 
         keys, lru = pool.keys.clone(), pool.lru.clone()
         metadata.query_start_loc[-1:].zero_()
         graph.replay()
         assert captured.cpu().tolist() == [[-1, -1], [-1, -1], [-1, -1]]
+        assert metrics.counts.cpu().tolist() == [[[0, 2], [0, 2], [1, 0]]]
         torch.testing.assert_close(pool.keys, keys)
         torch.testing.assert_close(pool.lru, lru)
     finally:
