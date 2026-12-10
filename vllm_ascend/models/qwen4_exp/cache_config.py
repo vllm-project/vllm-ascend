@@ -276,7 +276,7 @@ class Qwen4KVCacheLayout:
         ]
 
     def owner_region(self, owner: CacheOwner) -> tuple[int, SlabRegion]:
-        """Base of the owner's slot and its anchor region relative to this owner."""
+        """Base of the owner's slot and its anchor region relative to the owner."""
         if owner.layer_name in self.private_qsa_regions:
             return 0, self.private_qsa_regions[owner.layer_name]
         name = {QSA_MAIN: "r0", QSA_RAW: "r4", QSA_COMPRESSED: "r5", GDN: "r1"}[owner.role]
