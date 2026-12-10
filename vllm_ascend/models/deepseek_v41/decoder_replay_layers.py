@@ -172,8 +172,24 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
     replay_start = max(start, cut if trim_cut_layer else cut + 1)
     if replay_start >= model.end_layer:
         return None
-    if model.use_sequence_parallel or parallel.decode_context_parallel_size > 1 or parallel.use_ubatching:
-        reason = "SP, DCP and microbatching need a separate replay layout"
+    transfer = getattr(config, "kv_transfer_config", None)
+    # With TP1 the DCP ranks are exactly the PCP owners of the retained rows.
+    # Ranks with no retained queries still supply their long-KV and index pages.
+    pcp_dcp_producer = (
+        parallel.decode_context_parallel_size == parallel.prefill_context_parallel_size
+        and parallel.prefill_context_parallel_size > 1
+        and parallel.tensor_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and transfer is not None
+        and transfer.is_kv_producer
+        and config.model_config.enforce_eager
+    )
+    if (
+        model.use_sequence_parallel
+        or (parallel.decode_context_parallel_size > 1 and not pcp_dcp_producer)
+        or parallel.use_ubatching
+    ):
+        reason = "unsupported parallel layout for decoder replay"
     elif config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         reason = "replay prefill requires eager execution; use NONE or FULL_DECODE_ONLY"
     elif any(layer > cut for layer in model.config.engram_layer_ids):

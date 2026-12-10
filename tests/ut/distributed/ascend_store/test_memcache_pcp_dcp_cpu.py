@@ -356,6 +356,29 @@ class TestMemcachePCPDCP(unittest.TestCase):
         self.assertNotEqual(original.namespace, different_partition.namespace)
         self.assertTrue(original.namespace.startswith("memcache-cp-v2:"))
 
+    def test_single_group_without_projected_specs_requires_both_shards(self):
+        config = self.config(pcp=2, dcp=2, pp=1)
+        keys = self.production["MemcacheBackend"].bind_layerwise_keys(
+            vllm_config=config, kv_cache_config=None, model_name="model", use_hybrid=False, grouped_block_size=[32]
+        )
+        expected = [keys.make_full_key(0, "hash", 0, 0, rank, rank) for rank in range(2)]
+        self.assertNotEqual(*expected)
+        self.assertEqual(keys.make_hit_check_keys(0, "hash", 1), expected)
+
+    def test_preload_model_identity_survives_worker_hf_config_updates(self):
+        config = self.config()
+        model = config.model_config
+        model.hf_config = {"quantization": "packed"}
+        model._ascend_cp_pool_model_hash = _config_hash(model)
+        groups = SimpleNamespace(kv_cache_groups=self.groups())
+        sizes = self.production["infer_group_block_sizes"](16, groups.kv_cache_groups, dcp_size=8)
+        namespace = self.production["_cp_layout_namespace"]
+        scheduler = namespace(config, groups, sizes)
+        model.hf_config["worker_metadata"] = True
+        self.assertEqual(scheduler, namespace(config, groups, sizes))
+        model.revision = "different-revision"
+        self.assertNotEqual(scheduler, namespace(config, groups, sizes))
+
     def test_projected_groups_and_normalized_cache_config_share_identity(self):
         config = self.config()
         groups = self.groups()
