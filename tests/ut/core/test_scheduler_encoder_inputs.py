@@ -9,16 +9,18 @@ import pytest
 import torch
 from vllm import SamplingParams
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeLoadSpec
-from vllm.distributed.ec_transfer.ec_connector.mooncake.state import SchedulerTransferTable
+from vllm.distributed.ec_transfer.ec_connector.mooncake.state import SchedulerTransferState, SchedulerTransferTable
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager, EncoderDecoderCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import ECConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
 from tests.ut.kv_offload.utils import EOS_TOKEN_ID, create_model_runner_output
+from vllm_ascend.ascend_config import SchedulerConfig as AscendSchedulerConfig
 from vllm_ascend.core.dyntra_lb_scheduler import AsyncDyntraLBScheduler, DyntraLBScheduler
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
@@ -26,6 +28,8 @@ from vllm_ascend.core.recompute_scheduler import (
     DyntraLBRecomputeScheduler,
     RecomputeScheduler,
 )
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import scheduler as mooncake_scheduler
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AscendECMooncakeWorkerMetadata
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
@@ -66,13 +70,17 @@ def _make_scheduler(scheduler_cls: type[Scheduler]) -> Scheduler:
 
 
 def _image_request(
-    images: list[tuple[str, int]], request_id: str = "image-request", prompt_tokens: int = PROMPT_TOKENS
+    images: list[tuple[str, int]],
+    request_id: str = "image-request",
+    prompt_tokens: int = PROMPT_TOKENS,
+    *,
+    text_prefix_tokens: int = 0,
 ) -> Request:
-    """Build a request whose prompt starts with the given (identifier, length) images."""
+    """Build a prompt with the given images after an optional text prefix."""
     sampling_params = SamplingParams(max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
     features = []
-    offset = 0
+    offset = text_prefix_tokens
     for identifier, length in images:
         features.append(
             MultiModalFeatureSpec(
@@ -173,6 +181,7 @@ def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeSch
     consumer._control_addr = ""
     consumer._drain_push_notifications = lambda: None
     consumer._note_awaiting_push = lambda *args, **kwargs: None
+    consumer._text_prefix_window = 0
     consumer._store_get_enabled = False
     consumer._store_get_states = {}
     consumer._store_get_sizes = {}
@@ -549,4 +558,86 @@ def test_resumed_waiting_request_loads_encoder_output_first(scheduler_cls):
     consumer._transfers.complete_load("second")
     resumed = scheduler.schedule()
     assert resumed.num_scheduled_tokens == {request.request_id: PROMPT_TOKENS - 2}
+    assert request.request_id not in resumed.scheduled_encoder_inputs
+
+
+@pytest.mark.parametrize(("enabled", "lookahead", "expected_window"), [(False, 1, 0), (True, 1, 65), (True, 3, 67)])
+def test_ec_text_prefix_uses_prefill_lookahead(enabled, lookahead, expected_window):
+    config = SimpleNamespace(
+        ec_transfer_config=SimpleNamespace(ec_connector_extra_config={}),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+        scheduler_config=SimpleNamespace(enable_chunked_prefill=True, max_num_batched_tokens=64),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        num_speculative_tokens=3,
+        num_prefill_lookahead_tokens=lookahead,
+    )
+    ascend_config = SimpleNamespace(
+        scheduler_config=AscendSchedulerConfig.from_additional_config(
+            {"scheduler_config": {"enable_ec_mooncake_text_prefix_overlap": enabled}}
+        )
+    )
+
+    def init_upstream(consumer, _config):
+        consumer._is_producer = False
+        consumer._is_consumer = True
+        consumer._cross_encoder_cache = False
+
+    with (
+        patch.object(mooncake_scheduler.ECMooncakeScheduler, "__init__", init_upstream),
+        patch.object(mooncake_scheduler, "init_ascend_config", return_value=ascend_config),
+    ):
+        consumer = AscendECMooncakeScheduler(config)
+
+    assert consumer._text_prefix_window == expected_window
+
+
+@pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
+@pytest.mark.parametrize("allow_text_prefix", [False, True], ids=["default", "enabled"])
+def test_ec_text_prefix_waits_for_all_workers_before_scheduling_image(scheduler_cls, allow_text_prefix):
+    scheduler = _make_scheduler(scheduler_cls)
+    chunk_tokens = 8
+    window_tokens = chunk_tokens + 1
+    scheduler.scheduler_config.long_prefill_token_threshold = chunk_tokens
+    scheduler.max_num_scheduled_tokens = chunk_tokens
+    connector, consumer = _mooncake_consumer()
+    if allow_text_prefix:
+        consumer._text_prefix_window = window_tokens
+    scheduler.ec_connector = connector
+    request = _image_request([("image", 2)], text_prefix_tokens=window_tokens)
+    _offer_from_encoder(consumer, request)
+    scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert _loads(first) == ["image"]
+    assert consumer._transfers.has_state("image", (SchedulerTransferState.LOADING,))
+    if not allow_text_prefix:
+        assert not first.num_scheduled_tokens
+        assert request.num_computed_tokens == 0
+        return
+
+    # The guard's conservative window ends exactly at the image placeholder.
+    assert first.num_scheduled_tokens == {request.request_id: chunk_tokens}
+    assert not first.scheduled_encoder_inputs
+    _finish_prefill_chunk(scheduler, request, first)
+    assert request.num_computed_tokens == chunk_tokens
+
+    deferred = scheduler.schedule()
+    assert not deferred.num_scheduled_tokens
+    assert _loads(deferred) == []
+
+    loaded_rank = AscendECMooncakeWorkerMetadata(loaded={"image"})
+    partial = create_model_runner_output([])
+    partial.ec_connector_output = ECConnectorOutput(
+        ec_connector_worker_meta=loaded_rank.aggregate(AscendECMooncakeWorkerMetadata())
+    )
+    scheduler.update_from_output(deferred, partial)
+    still_deferred = scheduler.schedule()
+    assert not still_deferred.num_scheduled_tokens
+    assert consumer._transfers.has_state("image", (SchedulerTransferState.LOADING,))
+
+    complete = create_model_runner_output([])
+    complete.ec_connector_output = ECConnectorOutput(ec_connector_worker_meta=loaded_rank.aggregate(loaded_rank))
+    scheduler.update_from_output(still_deferred, complete)
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens == {request.request_id: chunk_tokens}
     assert request.request_id not in resumed.scheduled_encoder_inputs
