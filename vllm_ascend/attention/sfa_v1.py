@@ -1557,7 +1557,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         )
 
-        # Switching to torch.bmm based on the packed token count changes rounding for the same request.
+        # Prefer the fused op when supported to keep rounding consistent across packed batch sizes.
         if q_nope.dtype in (torch.float16, torch.bfloat16) and hasattr(torch_npu, "npu_transpose_batchmatmul"):
             if q_nope.shape[0] == 0:
                 return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
