@@ -53,7 +53,7 @@ def dspark_config(tmp_path, monkeypatch, phase, draft_supports_eplb):
     monkeypatch.setattr(ascend_config, "_INIT_VLLM_CONFIG", None)
     validator = "_validate_model_runner"
     monkeypatch.setattr(VllmConfig, validator, getattr(VllmConfig, validator))
-    monkeypatch.setattr(ascend_logger, "configure_ascend_file_logging", lambda log_dir: None)
+    monkeypatch.setattr(ascend_logger, "configure_ascend_file_logging", lambda *args, **kwargs: None)
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
     # A local config is sufficient: no checkpoint/tokenizer download or weights.
     Qwen3MoeConfig(
