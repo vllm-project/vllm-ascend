@@ -51,15 +51,17 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from importlib.util import find_spec
 from itertools import islice
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_ep_group
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -109,6 +111,9 @@ from vllm_ascend.ops.rotary_embedding import (
     gather_mla_rope,
     refresh_cos_and_sin_cache_interleaved,
 )
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, KRoPEFusion
 
 __all__ = [
     "AscendMistralIndexerBackend",
@@ -382,8 +387,8 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         )
         impl = self.attn.mla_attn.impl
         impl.prepare_query_hook = self._prepare_sfa_query
-        impl.mistral_use_rope = spec.use_rope
-        impl.mistral_shares_kv = spec.shares_kv
+        impl.prepare_native_inputs_hook = self._prepare_sfa_inputs
+        impl.select_k_rope_fusion_hook = self._select_k_rope_fusion
 
         install_log_positions_hook(self, impl)
 
@@ -396,6 +401,30 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             # the producer whose next layer reuses it; otherwise the shared
             # model-wide buffer remains uninitialized when skip_topk reads it.
             impl.use_index_cache = True
+
+    def _prepare_sfa_inputs(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.spec.shares_kv:
+            return hidden_states, None
+        kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+        if not self.spec.use_rope:
+            kv = torch.nn.functional.pad(kv, (0, self.qk_rope_head_dim))
+        return hidden_states, kv
+
+    def _select_k_rope_fusion(
+        self, attn_metadata: "AscendSFAMetadata", cache_dtype: torch.dtype
+    ) -> "KRoPEFusion | None":
+        # Eager dispatch costs more than the native rotation, so fuse only in FULL graphs.
+        if (
+            self.spec.use_rope
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and cache_dtype == torch.float8_e4m3fn
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decode_tokens > 0
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        ):
+            return DeviceOperator.try_mistral_mla_key_rope
+        return None
 
     def _prepare_sfa_query(
         self,

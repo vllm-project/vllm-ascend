@@ -31,55 +31,88 @@ def load_method(relative, class_name, method_name, scope):
 
 
 @pytest.mark.parametrize(
-    "mode,prefills,decode_tokens,use_rope,query_eligible,key_eligible",
+    "mode,prefills,decode_tokens,use_rope,latent_dim,rope_dim,cache_dtype,eligible",
     [
-        (GraphMode.FULL, 0, 1, True, True, True),
-        (GraphMode.NONE, 0, 1, True, True, False),
-        (GraphMode.PIECEWISE, 0, 1, True, True, False),
-        (GraphMode.FULL, 1, 1, True, False, False),
-        (GraphMode.FULL, 1, 0, True, False, False),
-        (GraphMode.FULL, 0, 0, True, False, False),
-        (GraphMode.FULL, 0, 1, False, False, False),
-        (GraphMode.FULL, 0, 1, None, False, False),
+        (GraphMode.FULL, 0, 1, True, 512, 64, torch.float8_e4m3fn, True),
+        (GraphMode.NONE, 0, 1, True, 512, 64, torch.float8_e4m3fn, False),
+        (GraphMode.PIECEWISE, 0, 1, True, 512, 64, torch.float8_e4m3fn, False),
+        (GraphMode.FULL, 1, 1, True, 512, 64, torch.float8_e4m3fn, False),
+        (GraphMode.FULL, 0, 0, True, 512, 64, torch.float8_e4m3fn, False),
+        (GraphMode.FULL, 0, 1, False, 512, 64, torch.float8_e4m3fn, False),
+        (GraphMode.FULL, 0, 1, None, 512, 64, torch.float8_e4m3fn, False),
+        (GraphMode.FULL, 0, 1, True, 256, 64, torch.float8_e4m3fn, False),
+        (GraphMode.FULL, 0, 1, True, 512, 32, torch.float8_e4m3fn, False),
+        (GraphMode.FULL, 0, 1, True, 512, 64, torch.int8, False),
     ],
 )
-def test_query_and_key_workload_eligibility(mode, prefills, decode_tokens, use_rope, query_eligible, key_eligible):
-    decide = load_method(
-        "vllm_ascend/attention/sfa_v1.py",
-        "AscendSFAImpl",
-        "_use_mistral_decode_fusion",
+def test_key_fusion_dispatch(mode, prefills, decode_tokens, use_rope, latent_dim, rope_dim, cache_dtype, eligible):
+    fuse_rope = Mock()
+    select_fusion = load_method(
+        "vllm_ascend/models/mistral_large4.py",
+        "AscendMistralMLAAttention",
+        "_select_k_rope_fusion",
         {
+            "torch": torch,
+            "DeviceOperator": SimpleNamespace(try_mistral_mla_key_rope=fuse_rope),
             "get_forward_context": lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
             "CUDAGraphMode": GraphMode,
         },
     )
-    impl = SimpleNamespace()
-    if use_rope is not None:
-        impl.mistral_use_rope = use_rope
+    adapter = SimpleNamespace(
+        spec=SimpleNamespace(use_rope=use_rope), kv_lora_rank=latent_dim, qk_rope_head_dim=rope_dim
+    )
     metadata = SimpleNamespace(num_prefills=prefills, num_decode_tokens=decode_tokens)
-    assert decide(impl, metadata) is query_eligible
-    assert decide(impl, metadata, graph_only=True) is key_eligible
 
-    # Execute the real K caller as well: the policy must reach its dispatch.
-    fused = Mock(return_value=("key", "content"))
+    prepare_kv = Mock(return_value=("key", "content"))
     caller = load_method(
         "vllm_ascend/attention/sfa_v1.py",
         "AscendSFAImpl",
         "_exec_kv_local",
-        {"torch": torch, "M": object, "custom_kv_rmsnorm_rope": fused},
+        {"torch": torch, "M": object, "custom_kv_rmsnorm_rope": prepare_kv},
     )
-    impl._use_mistral_decode_fusion = MethodType(decide, impl)
-    impl.qk_rope_head_dim = 64
-    impl.kv_lora_rank = 512
-    impl.num_kv_heads = 1
-    impl.enable_sparse_sfa_c8 = True
-    impl.enable_sparse_sfa_turboquant = False
-    impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-5)
-    impl.c8_cache_dtype = torch.float8_e4m3fn
-    impl.sfa_qsfa_tile_size = 128
-    impl.use_rope = bool(use_rope)
-    assert caller(impl, torch.zeros(1, 576), None, None, (), torch.zeros(1), metadata) == ("key", "content")
-    assert fused.call_args.kwargs["try_fused_k_rope"] is key_eligible
+    impl = SimpleNamespace(
+        select_k_rope_fusion_hook=MethodType(select_fusion, adapter) if use_rope is not None else None,
+        kv_lora_rank=latent_dim,
+        qk_rope_head_dim=rope_dim,
+        num_kv_heads=1,
+        enable_sparse_sfa_c8=True,
+        enable_sparse_sfa_turboquant=False,
+        kv_a_layernorm=SimpleNamespace(weight=torch.ones(latent_dim), variance_epsilon=1e-5),
+        c8_cache_dtype=cache_dtype,
+        sfa_qsfa_tile_size=128,
+        use_rope=use_rope is not False,
+    )
+    kv = torch.zeros(1, latent_dim + rope_dim)
+    assert caller(impl, kv, None, None, (), torch.zeros(1), metadata) == ("key", "content")
+    assert prepare_kv.call_args.kwargs["try_fused_k_rope"] is (fuse_rope if eligible else None)
+
+
+@pytest.mark.parametrize("use_rope,shares_kv", [(True, False), (False, False), (True, True)])
+def test_mistral_native_inputs(use_rope, shares_kv):
+    prepare = load_method(
+        "vllm_ascend/models/mistral_large4.py",
+        "AscendMistralMLAAttention",
+        "_prepare_sfa_inputs",
+        {"torch": torch},
+    )
+    hidden_states = torch.ones(2, 4)
+    projected = torch.ones(2, 576 if use_rope else 512)
+    adapter = SimpleNamespace(
+        spec=SimpleNamespace(use_rope=use_rope, shares_kv=shares_kv),
+        kv_a_proj_with_mqa=Mock(return_value=(projected, None)),
+        qk_rope_head_dim=64,
+    )
+    query_input, kv_input = prepare(adapter, hidden_states)
+    assert query_input is hidden_states
+    if shares_kv:
+        assert kv_input is None
+        adapter.kv_a_proj_with_mqa.assert_not_called()
+    else:
+        adapter.kv_a_proj_with_mqa.assert_called_once_with(hidden_states)
+        if use_rope:
+            assert kv_input is projected
+        else:
+            torch.testing.assert_close(kv_input, torch.cat((projected, torch.zeros(2, 64)), dim=-1))
 
 
 @pytest.mark.parametrize(
