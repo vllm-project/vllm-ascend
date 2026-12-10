@@ -783,26 +783,27 @@ def test_build_fia_params_prefill():
     assert result[0]["block_table"].shape == (4, 3)
 
 
-def test_build_fia_params_decode():
+@pytest.mark.parametrize("max_model_len", [30, 2**31 - 1])
+def test_build_fia_params_decode(max_model_len):
     """Test building FIA parameters for decode."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.use_dcp = False
     metadata = SimpleNamespace(
         block_tables=torch.arange(12).reshape(4, 3),
-        decode=SimpleNamespace(actual_seq_lengths_q=[1, 2, 3], seq_lens_list=[10, 29]),
+        decode=SimpleNamespace(actual_seq_lengths_q=[1, 2, 3], seq_lens_list=[10, max_model_len - 1]),
     )
     speculator.model_state = SimpleNamespace(attn_metadata={"draft": metadata})
     speculator.draft_attn_layer_names = {"draft"}
-    speculator.input_batch = SimpleNamespace(num_reqs=2, seq_lens_np=np.array([10, 29]))
+    speculator.input_batch = SimpleNamespace(num_reqs=2, seq_lens_np=np.array([10, max_model_len - 1], dtype=np.int32))
     speculator.num_speculative_steps = 3
-    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=30))
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=max_model_len))
     result = speculator.build_fia_params(3, {"draft": metadata}, False)
     assert len(result) == 2
     assert result[0]["actual_seq_lengths"] == [1, 2, 3]
-    assert result[0]["actual_seq_lengths_kv"] == [11, 30, 0]
+    assert result[0]["actual_seq_lengths_kv"] == [11, max_model_len, 0]
     assert result[0]["actual_seq_qlen"] == [1, 2, 3]
-    assert result[0]["actual_seq_kvlen"] == [11, 30, 0]
-    assert result[1]["actual_seq_lengths_kv"] == [12, 30, 0]
+    assert result[0]["actual_seq_kvlen"] == [11, max_model_len, 0]
+    assert result[1]["actual_seq_lengths_kv"] == [12, max_model_len, 0]
 
 
 def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
