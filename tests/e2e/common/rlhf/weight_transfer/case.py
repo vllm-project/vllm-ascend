@@ -35,6 +35,8 @@ class WeightUpdateModelCase:
     id: str
     model: str
     hf_overrides: dict[str, Any]
+    # None preserves the shared IPC runner's TP2 default.
+    tensor_parallel_size: int | None = None
     # Build this case's payload source instead of ``FixedRandomWeightSource``.
     # DeepSeek-V4.1 overrides it: Transformers has no ``deepseek_v41``, so its
     # layout comes from the published checkpoint's safetensors headers
