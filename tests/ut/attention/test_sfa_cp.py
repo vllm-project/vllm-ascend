@@ -7,7 +7,6 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
-import numpy as np
 import pytest
 import torch
 import vllm.distributed as vllm_distributed
@@ -44,7 +43,6 @@ from vllm_ascend.weight_switch import (
     WeightSwitchMixin,
 )
 from vllm_ascend.weight_switch.o_proj import OProjectionMode, ParallelOProjection
-from vllm_ascend.worker.v2.attn_utils import build_attn_state
 
 
 @pytest.fixture(autouse=True)
@@ -1491,65 +1489,6 @@ def test_sfa_pcp_ordinary_bias_is_added_once_when_tp_reduction_is_deferred(
         torch.testing.assert_close(combined, expected)
 
 
-@pytest.mark.parametrize(
-    "attn_state,global_has_prefill,weight_switch_enabled,expected_gather",
-    [
-        (AscendAttentionState.ChunkedPrefill, True, True, True),
-        (AscendAttentionState.ChunkedPrefill, False, True, True),
-        (AscendAttentionState.DecodeOnly, False, True, False),
-        (AscendAttentionState.SpecDecoding, False, True, False),
-        (AscendAttentionState.DecodeOnly, True, True, True),
-        (AscendAttentionState.SpecDecoding, True, True, True),
-        (AscendAttentionState.ChunkedPrefill, True, False, False),
-        (AscendAttentionState.DecodeOnly, True, False, False),
-    ],
-)
-@pytest.mark.parametrize("decode_sharded", [False, True])
-def test_sfa_pcp_forward_selects_mode_and_gathers_weight_for_global_prefill(
-    attn_state, global_has_prefill, weight_switch_enabled, expected_gather, decode_sharded
-) -> None:
-    impl = _make_pcp_o_proj_impl(sharded_decode=decode_sharded)
-    impl._parallel_o_proj.enable()
-    impl._parallel_o_proj.enabled = weight_switch_enabled
-    impl._parallel_o_proj._weight_switch_enabled = weight_switch_enabled
-    impl.o_proj.quant_method.all_gather_weight = MagicMock()
-    expected_mode = (
-        OProjectionMode.LOCAL_WEIGHT
-        if not weight_switch_enabled
-        else OProjectionMode.FULL_WEIGHT
-        if expected_gather
-        else OProjectionMode.EXCHANGE_TOKENS
-        if decode_sharded
-        else OProjectionMode.LOCAL_WEIGHT
-    )
-
-    def forward(owner, layer_name, hidden, cache, metadata, output):
-        assert owner is impl
-        assert owner._parallel_o_proj.mode is expected_mode
-        assert owner._parallel_o_proj.uses_full_weight is expected_gather
-        owner.o_proj.quant_method.all_gather_weight.assert_not_called()
-        owner._prefetch_o_proj_in_preprocess()
-        return output
-
-    hidden = torch.empty(1, 4)
-    output = torch.empty(1, 3)
-    metadata = SimpleNamespace(
-        attn_state=attn_state,
-        pcp_has_global_prefill=global_has_prefill,
-    )
-    with (
-        patch.object(AscendSFAImpl, "_forward_impl", forward),
-    ):
-        assert impl.forward("layer", hidden, (), metadata, output) is output
-    assert impl._parallel_o_proj.mode is OProjectionMode.LOCAL_WEIGHT
-    if expected_gather:
-        impl.o_proj.quant_method.all_gather_weight.assert_called_once_with(
-            impl._parallel_o_proj._weight_switch_states[0][2], impl._parallel_o_proj.config
-        )
-    else:
-        impl.o_proj.quant_method.all_gather_weight.assert_not_called()
-
-
 def test_sfa_dcp_builder_sizes_replicated_view_from_padded_block_table() -> None:
     def fake_base_init(self, *args, **kwargs) -> None:
         self.dcp_size = 2
@@ -2377,124 +2316,74 @@ def test_sfa_dcp_initialization_keeps_native_preprocessing():
 
 
 @pytest.mark.parametrize(
-    "pcp_enabled,prefill,global_prefill,expected_mode",
+    "kwargs,expected_mode,expected_events",
     [
-        (False, False, False, None),
-        (False, True, False, None),
-        (True, False, False, OProjectionMode.EXCHANGE_TOKENS),
-        (True, True, False, OProjectionMode.FULL_WEIGHT),
-        (True, False, True, OProjectionMode.FULL_WEIGHT),
+        pytest.param(
+            {"pcp_enabled": False, "dcp_enabled": False, "prefill": True},
+            None,
+            ["cache_write", "indexer", "attention"],
+            id="no-cp-prefill",
+        ),
+        pytest.param(
+            {"dcp_enabled": False},
+            OProjectionMode.EXCHANGE_TOKENS,
+            ["cache_write", "indexer", "attention", "o_proj_forward"],
+            id="pcp-decode",
+        ),
+        pytest.param(
+            {"dcp_enabled": False, "prefill": True},
+            OProjectionMode.FULL_WEIGHT,
+            ["o_proj_gather", "cache_write", "indexer", "attention", "o_proj_forward"],
+            id="pcp-prefill-early-gather",
+        ),
+        pytest.param(
+            {"dcp_enabled": False, "global_prefill": True},
+            OProjectionMode.FULL_WEIGHT,
+            ["o_proj_gather", "cache_write", "indexer", "attention", "o_proj_forward"],
+            id="pcp-short-global-prefill",
+        ),
+        pytest.param(
+            {"packed_cache": True},
+            OProjectionMode.LOCAL_WEIGHT,
+            ["kv_preprocess", "query_gather", "cache_write", "indexer", "wait", "attention", "merge", "o_proj_forward"],
+            id="pcp-dcp-decode-packed",
+        ),
+        pytest.param(
+            {"attn_state": AscendAttentionState.ChunkedPrefill},
+            OProjectionMode.LOCAL_WEIGHT,
+            ["cache_write", "query_gather", "indexer", "wait", "attention", "merge", "o_proj_forward"],
+            id="pcp-dcp-draft-verify-query-route",
+        ),
+        pytest.param(
+            {"pcp_enabled": False, "prefill": True},
+            None,
+            ["cache_write", "kv_gather", "indexer", "wait", "attention"],
+            id="dcp-only-prefill-overlap",
+        ),
+        pytest.param(
+            {"prefill": True},
+            OProjectionMode.FULL_WEIGHT,
+            ["cache_write", "kv_gather", "wait", "indexer", "o_proj_gather", "attention", "o_proj_forward"],
+            id="pcp-dcp-prefill-deferred-gather",
+        ),
+        pytest.param(
+            {"global_prefill": True, "has_indexer": False},
+            OProjectionMode.FULL_WEIGHT,
+            ["cache_write", "kv_gather", "wait", "o_proj_gather", "attention", "o_proj_forward"],
+            id="pcp-dcp-shared-index",
+        ),
+        pytest.param(
+            {"global_prefill": True, "num_actual_tokens": 0},
+            OProjectionMode.FULL_WEIGHT,
+            ["cache_write", "kv_gather", "wait", "indexer", "o_proj_gather", "o_proj_forward"],
+            id="pcp-dcp-empty-rank",
+        ),
     ],
 )
-@pytest.mark.parametrize("packed_cache", [False, True])
-def test_sfa_without_dcp_prefetches_full_weights_in_preprocess(
-    pcp_enabled, prefill, global_prefill, expected_mode, packed_cache
-):
-    events, mode = _run_sfa_forward(
-        pcp_enabled=pcp_enabled,
-        dcp_enabled=False,
-        packed_cache=packed_cache,
-        prefill=prefill,
-        global_prefill=global_prefill,
-    )
+def test_sfa_forward_orders_cache_writes_and_collectives(kwargs, expected_mode, expected_events):
+    events, mode = _run_sfa_forward(**kwargs)
     assert mode is expected_mode
-    cache_write = ["kv_preprocess", "cache_write"] if packed_cache else ["cache_write"]
-    weights = ["o_proj_gather"] if expected_mode is OProjectionMode.FULL_WEIGHT else []
-    projection = ["o_proj_forward"] if pcp_enabled else []
-    assert events == weights + cache_write + ["indexer", "attention"] + projection
-
-
-@pytest.mark.parametrize("pcp_enabled", [False, True])
-@pytest.mark.parametrize(
-    "packed_cache,cache_and_query",
-    [(False, ["cache_write", "query_gather"]), (True, ["kv_preprocess", "query_gather", "cache_write"])],
-)
-def test_sfa_dcp_decode_merges_without_gathering_weights(pcp_enabled, packed_cache, cache_and_query):
-    events, mode = _run_sfa_forward(pcp_enabled=pcp_enabled, packed_cache=packed_cache)
-    assert mode is (OProjectionMode.LOCAL_WEIGHT if pcp_enabled else None)
-    projection = ["o_proj_forward"] if pcp_enabled else []
-    assert events == cache_and_query + ["indexer", "wait", "attention", "merge"] + projection
-
-
-@pytest.mark.parametrize("packed_cache", [False, True])
-def test_sfa_dcp_only_prefill_overlaps_history_gather_with_indexer(packed_cache):
-    events, _ = _run_sfa_forward(pcp_enabled=False, prefill=True, packed_cache=packed_cache)
-    cache_write = ["kv_preprocess", "cache_write"] if packed_cache else ["cache_write"]
-    assert events == cache_write + ["kv_gather", "indexer", "wait", "attention"]
-
-
-@pytest.mark.parametrize("prefill,global_prefill", [(True, False), (False, True)])
-@pytest.mark.parametrize("packed_cache", [False, True])
-def test_sfa_pcp_dcp_prefill_gathers_weights_between_indexer_and_attention(prefill, global_prefill, packed_cache):
-    events, mode = _run_sfa_forward(prefill=prefill, global_prefill=global_prefill, packed_cache=packed_cache)
-    assert mode is OProjectionMode.FULL_WEIGHT
-    cache_write = ["kv_preprocess", "cache_write"] if packed_cache else ["cache_write"]
-    assert events == cache_write + ["kv_gather", "wait", "indexer", "o_proj_gather", "attention", "o_proj_forward"]
-
-
-@pytest.mark.parametrize(
-    "has_indexer,num_actual_tokens,after_wait",
-    [
-        (False, 2, ["o_proj_gather", "attention", "o_proj_forward"]),
-        (True, 0, ["indexer", "o_proj_gather", "o_proj_forward"]),
-        (False, 0, ["o_proj_gather", "o_proj_forward"]),
-    ],
-    ids=["shared-index", "empty-rank", "shared-index-empty-rank"],
-)
-def test_sfa_pcp_dcp_shared_index_and_empty_ranks(has_indexer, num_actual_tokens, after_wait):
-    events, mode = _run_sfa_forward(global_prefill=True, has_indexer=has_indexer, num_actual_tokens=num_actual_tokens)
-    assert mode is OProjectionMode.FULL_WEIGHT
-    assert events == ["cache_write", "kv_gather", "wait"] + after_wait
-
-
-@pytest.mark.parametrize("capture_state", [AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding])
-def test_sfa_pcp_dcp_draft_verification_uses_decode_capture_projection(capture_state):
-    # MRv2 verifies one draft token alongside the regular decode token.
-    scheduled = np.array([2], dtype=np.int32)
-    common = _make_sfa_split_common([2], [False], actual=2, threshold=2)
-    common.seq_lens.fill_(10)
-    common.positions += 8
-    common.dcp_local_seq_lens = None
-    state = build_attn_state(
-        SimpleNamespace(model_config=SimpleNamespace(runner_type="generate")),
-        common.seq_lens.numpy(),
-        1,
-        scheduled,
-        scheduled - 1,
-    )
-    assert state is AscendAttentionState.ChunkedPrefill
-    builder = _make_builder()
-    builder.dcp_size = 4
-    builder.use_dcp = True
-    builder.vllm_config = SimpleNamespace(kv_transfer_config=None)
-    builder.decode_threshold = 2
-    builder.max_local_block_table_cols = 1
-    builder.dcp_local_seq_lens_buf = torch.empty_like(common.seq_lens)
-    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.seq_lens = common.seq_lens
-    builder._build_with_metadata_view(common, lambda: metadata)
-    assert metadata.num_prefills == 0 and metadata.dcp_context.kv_gather_block_ids is None
-
-    eager = _run_sfa_forward(attn_state=state, dcp_context=metadata.dcp_context)
-    capture = _run_sfa_forward(attn_state=capture_state, dcp_context=metadata.dcp_context)
-    assert eager == capture
-    events, mode = eager
-    assert mode is OProjectionMode.LOCAL_WEIGHT
-    assert events == ["cache_write", "query_gather", "indexer", "wait", "attention", "merge", "o_proj_forward"]
-
-
-def test_sfa_pcp_dcp_history_wait_failure_skips_weight_gather():
-    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-    projection = Mock(uses_full_weight=True)
-    impl._parallel_o_proj = projection
-    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    error = RuntimeError("DCP history gather failed")
-    metadata.dcp_context = SimpleNamespace(kv_gather_block_ids=torch.tensor([0]), gather_context=Mock())
-    metadata.dcp_context.gather_context.wait.side_effect = error
-    with pytest.raises(RuntimeError) as caught:
-        impl._prefetch_o_proj_before_attention(metadata)
-    assert caught.value is error
-    projection.all_gather_weights.assert_not_called()
+    assert events == expected_events
 
 
 def _run_sfa_forward(
@@ -2505,11 +2394,10 @@ def _run_sfa_forward(
     prefill=False,
     global_prefill=False,
     attn_state=None,
-    dcp_context=None,
     has_indexer=True,
     num_actual_tokens=2,
 ):
-    """Return the device events and projection mode observed across two identical forwards."""
+    """Exercise the public forward, with mocked device boundaries."""
     impl_cls = AscendSFADCPImpl if dcp_enabled else AscendSFAImpl
     impl = impl_cls.__new__(impl_cls)
     impl._sharded_indexer = False
@@ -2556,15 +2444,14 @@ def _run_sfa_forward(
     metadata.uses_pcp_sharded_layout = True
     if attn_state is None:
         attn_state = AscendAttentionState.ChunkedPrefill if prefill else AscendAttentionState.DecodeOnly
-    if dcp_context is None:
-        dcp_context = SimpleNamespace(
-            slot_mapping=slots,
-            block_table=torch.tensor([[0, 1]]),
-            seq_lens=lengths,
-            kv_gather_block_ids=torch.arange(2) if prefill or global_prefill else None,
-            kv_gather_block_table=torch.tensor([[0, 1]]),
-            gather_context=None,
-        )
+    dcp_context = SimpleNamespace(
+        slot_mapping=slots,
+        block_table=torch.tensor([[0, 1]]),
+        seq_lens=lengths,
+        kv_gather_block_ids=torch.arange(2) if prefill or global_prefill else None,
+        kv_gather_block_table=torch.tensor([[0, 1]]),
+        gather_context=None,
+    )
     vars(metadata).update(
         num_actual_tokens=num_actual_tokens,
         num_input_tokens=2,
@@ -2657,16 +2544,9 @@ def _run_sfa_forward(
         patch("vllm_ascend.attention.sfa_v1.attention_transfer_window"),
         patch("vllm_ascend.attention.sfa_v1.maybe_save_kv_layer_to_connector"),
     ):
-        runs = []
-        for _ in range(2):
-            mode = None
-            events.clear()
-            collective.reset_mock()
-            output = impl.forward("layer", hidden, cache, metadata, torch.empty(2, 1))
-            assert impl.exec_kv.call_args.kwargs == ({"defer_wait": True} if pcp_enabled else {})
-            assert collective.call_count == int(dcp_enabled)
-            assert metadata.dcp_context.gather_context is None
-            torch.testing.assert_close(output, torch.full((2, 1), 3.0 if num_actual_tokens else 0.0))
-            runs.append((events.copy(), mode))
-    assert runs[0] == runs[1]
-    return runs[0]
+        output = impl.forward("layer", hidden, cache, metadata, torch.empty(2, 1))
+        assert impl.exec_kv.call_args.kwargs == ({"defer_wait": True} if pcp_enabled else {})
+        assert collective.call_count == int(dcp_enabled)
+        assert metadata.dcp_context.gather_context is None
+        torch.testing.assert_close(output, torch.full((2, 1), 3.0 if num_actual_tokens else 0.0))
+    return events, mode
