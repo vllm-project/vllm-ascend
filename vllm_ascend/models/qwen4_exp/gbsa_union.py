@@ -33,7 +33,9 @@ def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[to
         blocks = torch.cat((blocks, tail), dim=1)
     indices = blocks.contiguous().unsqueeze(0)
     # CANN ignores negative IDs. Read the full prefix even when holes precede valid IDs.
-    counts = torch.full(indices.shape[:2], indices.shape[2], dtype=torch.int32, device=indices.device)
+    counts = getattr(prepared, "sparse_counts", None)
+    if counts is None or prepared.scan_width != indices.shape[2]:
+        counts = torch.full(indices.shape[:2], indices.shape[2], dtype=torch.int32, device="cpu").to(indices.device)
     q_len = prepared.fixed_q_length
     kv_len = prepared.fixed_kv_length
     idx, count, mask = union_sparse_gen(

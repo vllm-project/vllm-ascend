@@ -39,6 +39,8 @@ class QSAUnionPreparedBatch:
     max_query_length: int
     fixed_q_length: int | None
     fixed_kv_length: int | None
+    sparse_counts: torch.Tensor | None = None
+    scan_width: int | None = None
 
 
 @dataclass(frozen=True)
@@ -131,12 +133,13 @@ def prepare_qsa_union_batches(
     visible_lengths: torch.Tensor,
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
+    *,
+    candidate_slots: int | None = None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
     for batch in request_plan.union_batches:
         cu_q_cpu = torch.tensor(batch.query_starts, dtype=torch.int64, device="cpu")
-        cu_q = cu_q_cpu.to(device=visible_lengths.device)
         request_indices = batch.request_indices
         first = request_indices[0]
         if request_indices == tuple(range(first, first + len(request_indices))):
@@ -168,9 +171,27 @@ def prepare_qsa_union_batches(
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
+        sparse_counts = None
+        scan_width = None
+        if candidate_slots is None:
+            cu_q = cu_q_cpu.to(device=visible.device)
+        else:
+            # Share the existing boundaries transfer. Keep both NPU views aligned.
+            scan_width = candidate_slots + int(group_row_map is not None)
+            boundary_words = cu_q_cpu.numel() * 2
+            count_offset = ((boundary_words + 127) // 128) * 128
+            staging = torch.empty(count_offset + visible.numel(), dtype=torch.int32, device="cpu")
+            staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
+            staging[boundary_words:count_offset].zero_()
+            staging[count_offset:].fill_(scan_width)
+            packed = staging.to(device=visible.device)
+            cu_q = packed[:boundary_words].view(torch.int64)
+            sparse_counts = packed[count_offset:].view(1, visible.numel())
         prepared.append(
             QSAUnionPreparedBatch(
                 visible_lengths=visible,
+                sparse_counts=sparse_counts,
+                scan_width=scan_width,
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
