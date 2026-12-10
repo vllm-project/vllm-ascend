@@ -28,6 +28,8 @@ from .attention_metadata import flash_metadata_batch
 from .attention_ops import uses_decode_fusions
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
 from .engram_kernels import (
+    gather_decode_int8_rows,
+    gather_four_decode_int8_rows,
     pack_engram_row_hashes,
     scatter_engram_rows,
     try_gather_decode_engram_rows,
@@ -994,7 +996,10 @@ class FlashModelState(AscendModelState):
             self._graph_decode
             and not input_batch.is_dummy
             and self._decode_optimizations
-            and all(embedding.has_decode_bf16_mapping for embedding in self._engram_embeddings)
+            and (
+                all(embedding.has_decode_bf16_mapping for embedding in self._engram_embeddings)
+                or all(getattr(embedding, "has_decode_int8_mapping", False) for embedding in self._engram_embeddings)
+            )
         )
         if (
             self._graph_decode
@@ -1091,6 +1096,29 @@ class FlashModelState(AscendModelState):
     def _prepare_engram_rows(self, hashes, rows, *, use_uva, packed_hashes=None):
         embeddings = self._engram_embeddings
         if use_uva and rows:
+            if all(getattr(e, "has_decode_int8_mapping", False) for e in embeddings):
+                if (
+                    len(rows) == NUM_LAYERS
+                    and hashes.stride(1) == hashes.shape[2]
+                    and hashes.stride(2) == 1
+                    and rows[0].shape[:2] == hashes.shape[1:]
+                    and all(row.shape == rows[0].shape for row in rows)
+                ):
+                    gather_four_decode_int8_rows(
+                        hashes,
+                        tuple(e._host_weight_ptrs for e in embeddings),
+                        tuple(e._host_scale_ptrs for e in embeddings),
+                        rows,
+                        tuple(e.vocab_end for e in embeddings),
+                    )
+                    logger.info_once("HYV4 Decode uses fused four-layer INT8 Engram UVA lookup")
+                    return
+                for idx, (embedding, out) in enumerate(zip(embeddings, rows, strict=True)):
+                    gather_decode_int8_rows(
+                        hashes[idx], embedding._host_weight_ptrs, embedding._host_scale_ptrs, out, embedding.vocab_end
+                    )
+                logger.info_once("HYV4 Decode uses read-only group-16 INT8 Engram UVA lookup")
+                return
             if (
                 len(embeddings) == NUM_LAYERS
                 and all(

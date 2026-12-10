@@ -185,7 +185,8 @@ def test_private_mapped_table_registration_fallback(shared_embedding, monkeypatc
         (True, False, 2, torch.bfloat16, "uva"),
         (False, True, 1, torch.bfloat16, "ro"),
         (False, True, 2, torch.bfloat16, "ro"),
-        (False, True, 1, torch.int8, "pageable"),
+        (False, True, 1, torch.int8, "ro"),
+        (False, True, 2, torch.int8, "pageable"),
         (False, True, 1, torch.float8_e4m3fn, "pageable"),
     ],
 )
@@ -218,17 +219,20 @@ def test_shared_storage_follows_mapping_requirements(
 
     def mapped_buffer(shape, dtype, device, group, buffer_name, module, *, read_only=False):
         assert group is shared_embedding and device.type == "npu"
-        assert buffer_name == "_host_weight" and module is embedding
+        assert buffer_name in ("_host_weight", "_host_scale") and module is embedding
         calls.append("ro" if read_only else "uva")
         # Use the real V4.1 allocation and ownership code with a CPU pointer table.
         return SharedUvaBuffer(shape, dtype, "cpu", group, buffer_name, module, read_only=read_only)
 
     monkeypatch.setattr(npu, "SharedUvaBuffer", mapped_buffer)
     monkeypatch.setattr(engram, "PageableEngramBuffer", Buffer)
-    embedding = engram.FlashEmbedding([3, 4], 2, None, True, True, map_host_weight=mapped, map_decode_bf16=decode_uva)
-    embedding.load_weight("weight", torch.zeros(7, 2, dtype=dtype))
+    width = 16 if dtype == torch.int8 else 2
+    embedding = engram.FlashEmbedding(
+        [3, 4], width, None, True, True, map_host_weight=mapped, map_decode_bf16=decode_uva
+    )
+    embedding.load_weight("weight", torch.zeros(7, width, dtype=dtype))
     assert calls == [expected]
-    assert embedding.has_decode_bf16_mapping == (expected == "ro")
+    assert embedding.has_decode_bf16_mapping == (expected == "ro" and dtype == torch.bfloat16)
     if expected != "pageable":
         assert flags == [
             npu.DeviceOperator.host_register_flags() | (npu.ACL_HOST_REG_READONLY if expected == "ro" else 0)
@@ -236,6 +240,12 @@ def test_shared_storage_follows_mapping_requirements(
         ptrs = embedding._host_buffers["weight"].ptrs
         assert dict(embedding.named_buffers())["_host_weight_ptrs"] is ptrs
         assert "_host_weight_ptrs" not in embedding.state_dict()
+        if dtype == torch.int8:
+            assert not embedding.has_decode_int8_mapping
+            embedding.load_weight("scale", torch.ones(7, 1))
+            assert embedding.has_decode_int8_mapping
+            assert calls == ["ro", "ro"]
         embedding.close_host_offload()
         assert "_host_weight_ptrs" not in dict(embedding.named_buffers())
         assert not embedding.has_decode_bf16_mapping
+        assert not embedding.has_decode_int8_mapping

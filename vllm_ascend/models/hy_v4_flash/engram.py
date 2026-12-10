@@ -473,7 +473,11 @@ class FlashEmbedding(nn.Module):
                 set_weight_attrs(parameter, {"weight_loader": self._load_shard})
 
     def _allocate_storage(self, shape, dtype, leaf):
-        read_only = self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16
+        int8_lookup = self.tp_size == 1 and self.dim % 16 == 0
+        read_only = self.map_decode_bf16 and (
+            (leaf == "weight" and (dtype == torch.bfloat16 or (int8_lookup and dtype == torch.int8)))
+            or (int8_lookup and leaf == "scale" and dtype == torch.float32 and shape[-1] == self.dim // 16)
+        )
         map_prefill_weight = self.map_host_weight and dtype != torch.int8 and leaf != "scale"
         map_weight = map_prefill_weight or read_only
         if self._shared_group is not None and shape[0]:
@@ -646,6 +650,19 @@ class FlashEmbedding(nn.Module):
         owned = (local_hashes >= self.vocab_start) & (local_hashes < self.vocab_end)
         rows = rows.masked_fill(~owned.unsqueeze(-1).to(rows.device), 0)
         return rows.to(hashes.device)
+
+    @property
+    def has_decode_int8_mapping(self):
+        return (
+            self.map_decode_bf16
+            and self.int8
+            and self.tp_size == 1
+            and self.scale_group == 16
+            and self.head_start == self.vocab_start == 0
+            and hasattr(self, "_host_weight_ptrs")
+            and hasattr(self, "_host_scale_ptrs")
+            and self.embedding.scale.shape[1] * 16 == self.dim
+        )
 
     @property
     def has_decode_bf16_mapping(self):

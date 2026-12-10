@@ -367,6 +367,177 @@ def _decode_engram_rows_kernel(
     )
 
 
+@triton.jit
+def _read_groupwise_int8_row(
+    weight,
+    scale,
+    index,
+    vocab_start,
+    vocab_end,
+    first_column,
+    WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    COLS: tl.constexpr,
+):
+    index = index.to(tl.int64)
+    owned = (index >= vocab_start) & (index < vocab_end)
+    local = tl.where(owned, index - vocab_start, 0)
+    columns = first_column + tl.arange(0, COLS)
+    mask = owned & (columns < WIDTH)
+    code = tl.load(weight + local * WIDTH + columns, mask, other=0).to(tl.float32)
+    groups: tl.constexpr = WIDTH // GROUP_SIZE
+    if COLS % GROUP_SIZE == 0:
+        # Read each contiguous scale once; broadcast its value only after the UVA load.
+        group_tile: tl.constexpr = COLS // GROUP_SIZE
+        group = first_column // GROUP_SIZE + tl.arange(0, group_tile)
+        values = tl.load(scale + local * groups + group, owned & (group < groups), other=0)
+        group_scale = tl.reshape(tl.broadcast_to(values[:, None], (group_tile, GROUP_SIZE)), (COLS,))
+    else:
+        group_scale = tl.load(scale + local * groups + columns // GROUP_SIZE, mask, other=0)
+    return code * group_scale
+
+
+@triton.jit
+def _read_batched_int8_rows(
+    hashes,
+    weight_ptrs,
+    scale_ptrs,
+    output,
+    vocab_start,
+    vocab_end,
+    count,
+    HASH_ROW_STRIDE: tl.constexpr,
+    HASH_HEAD_STRIDE: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    COLS: tl.constexpr,
+    CORES: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # Both UVA buffers are contiguous allocations; their first chunk is the table base.
+    weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.int8))
+    scale = tl.load(scale_ptrs).to(tl.pointer_type(tl.float32))
+    col = tl.arange(0, COLS)
+    valid_col = col < WIDTH
+    tiles = tl.cdiv(count, ROWS)
+    span = tl.cdiv(tiles, CORES)
+    first_tile = tl.program_id(0) * span
+    for tile in range(first_tile, tl.minimum(first_tile + span, tiles)):
+        for lane in tl.static_range(ROWS):
+            row = tile * ROWS + lane
+            token = row // HEADS
+            head = HEAD_START + row % HEADS
+            index = tl.load(hashes + token * HASH_ROW_STRIDE + head * HASH_HEAD_STRIDE, row < count, other=-1).to(
+                tl.int64
+            )
+            index = tl.minimum(tl.maximum(index, vocab_start), vocab_end - 1)
+            values = _read_groupwise_int8_row(weight, scale, index, vocab_start, vocab_end, 0, WIDTH, GROUP_SIZE, COLS)
+            tl.store(output + row * WIDTH + col, values, (row < count) & valid_col)
+
+
+def gather_decode_int8_rows(hashes, weight_ptrs, scale_ptrs, out, vocab_end):
+    tokens, heads, width = out.shape
+    count = tokens * heads
+    if count:
+        cores = min(32, triton.cdiv(count, 4))
+        _read_batched_int8_rows[(cores,)](
+            hashes,
+            weight_ptrs,
+            scale_ptrs,
+            out,
+            0,
+            vocab_end,
+            count,
+            hashes.stride(0),
+            hashes.stride(1),
+            0,
+            heads,
+            width,
+            16,
+            triton.next_power_of_2(width),
+            cores,
+            4,
+        )
+
+
+@triton.jit(do_not_specialize=["count"])
+def _decode_four_int8_rows(
+    hashes,
+    w0,
+    w1,
+    w2,
+    w3,
+    s0,
+    s1,
+    s2,
+    s3,
+    o0,
+    o1,
+    o2,
+    o3,
+    count,
+    stride: tl.constexpr,
+    heads: tl.constexpr,
+    width: tl.constexpr,
+    cols: tl.constexpr,
+    end0: tl.constexpr,
+    end1: tl.constexpr,
+    end2: tl.constexpr,
+    end3: tl.constexpr,
+    cores: tl.constexpr,
+):
+    layer = tl.program_id(1)
+    if layer == 0:
+        weight, scales, output, end = w0, s0, o0, end0
+    elif layer == 1:
+        weight, scales, output, end = w1, s1, o1, end1
+    elif layer == 2:
+        weight, scales, output, end = w2, s2, o2, end2
+    else:
+        weight, scales, output, end = w3, s3, o3, end3
+    _read_batched_int8_rows(
+        hashes + layer * stride,
+        weight,
+        scales,
+        output,
+        0,
+        end,
+        count,
+        heads,
+        1,
+        0,
+        heads,
+        width,
+        16,
+        cols,
+        cores,
+        4,
+    )
+
+
+def gather_four_decode_int8_rows(hashes, weights, scales, outputs, ends):
+    _, tokens, heads = hashes.shape
+    width = outputs[0].shape[-1]
+    count = tokens * heads
+    if count:
+        cores = min(32, triton.cdiv(count, 4))
+        _decode_four_int8_rows[(cores, 4)](
+            hashes,
+            *weights,
+            *scales,
+            *outputs,
+            count,
+            hashes.stride(0),
+            heads,
+            width,
+            triton.next_power_of_2(width),
+            *ends,
+            cores,
+        )
+
+
 def try_gather_decode_engram_rows(hashes, weight_ptrs, vocab_ends, outputs):
     """Gather four complete BF16 tables into the existing Decode graph inputs in one launch."""
     layers = 4
