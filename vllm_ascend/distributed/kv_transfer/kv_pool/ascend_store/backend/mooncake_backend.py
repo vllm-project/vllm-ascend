@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import moo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
+    QOS_WARNING_THRESHOLD,
     Backend,
     BatchResultShapeError,
     parse_qos_from_extra_config,
@@ -151,10 +152,14 @@ _SSD_PREFETCH_KNOB_KEYS = ("ssd_prefetch_cooldown_sec", "ssd_prefetch_dedup_ttl_
 
 
 def _resolve_ssd_prefetch(config: "MooncakeStoreConfig", contribute_memory: bool) -> SsdPrefetchConf:
-    """Decide everything about SSD prefetch in one place; every gate warns and
-    disables instead of failing service startup."""
-    # A node that never prefetches may still run a promotion delegated by a
-    # remote peer, so the knobs go whenever this node contributes SSD.
+    """Resolve prefetch for both requesting clients and local SSD holders.
+
+    A requester needs its own prefetch runtime to find and contact remote SSD
+    holders, even when it contributes no segment or local SSD storage. Every
+    enabled client must use config-dict setup to initialize that runtime.
+    """
+    # Only local SSD holders receive throttle overrides. Requesting clients
+    # without local SSD offload retain Mooncake's per-client defaults.
     knobs: dict[str, object] = {}
     if contribute_memory and config.enable_ssd_offload and _mooncake_supports_exist_prefetch():
         for key in _SSD_PREFETCH_KNOB_KEYS:
@@ -162,13 +167,8 @@ def _resolve_ssd_prefetch(config: "MooncakeStoreConfig", contribute_memory: bool
             if value is not None:
                 knobs[key] = value
 
-    enabled = contribute_memory and getattr(config, "enable_ssd_prefetch", False)
-    if enabled and not config.enable_ssd_offload:
-        logger.warning(
-            "enable_ssd_prefetch is true but SSD offload is disabled; prefetch has no effect without SSD offload."
-        )
-        enabled = False
-    elif enabled and not _mooncake_supports_exist_prefetch():
+    enabled = bool(getattr(config, "enable_ssd_prefetch", False))
+    if enabled and not _mooncake_supports_exist_prefetch():
         logger.warning(
             "enable_ssd_prefetch is true, but the installed Mooncake does not support ExistOptions on "
             "batch_is_exist / is_exist (kvcache-ai/Mooncake#4272; concept from RFC #2213). Upgrade Mooncake "
@@ -256,6 +256,13 @@ def _validate_store_qos() -> None:
             f"(store.comm_resource_config.qos): QoS must be an integer in "
             f"[{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
         )
+    if qos > QOS_WARNING_THRESHOLD:
+        logger.warning(
+            "QoS %d in ASCEND_GLOBAL_RESOURCE_CONFIG (store.comm_resource_config.qos) exceeds %d. "
+            "Verify that the transfer backend and switch are configured for this priority.",
+            qos,
+            QOS_WARNING_THRESHOLD,
+        )
 
 
 def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
@@ -311,7 +318,7 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 
 
 class MooncakeBackend(Backend):
-    layerwise_data_plane = "block_key"
+    layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
 
     @classmethod
@@ -333,35 +340,40 @@ class MooncakeBackend(Backend):
 
         pcp_size = parallel_size("prefill_context_parallel_size")
         dcp_size = parallel_size("decode_context_parallel_size")
-        if pcp_size > 1 and dcp_size > 1:
-            raise ValueError(
-                "Mooncake block-key layerwise supports PCP or DCP, not both; unsupported "
-                f"prefill_context_parallel_size={pcp_size}, decode_context_parallel_size={dcp_size}"
-            )
-        if (pcp_size > 1 or dcp_size > 1) and (getattr(vllm_config, "additional_config", None) or {}).get(
-            "enable_kvpp", False
-        ):
-            raise ValueError("Mooncake layerwise context parallelism does not support enable_kvpp layer-sharded caches")
+        stacked_cp = pcp_size > 1 and dcp_size > 1
+        if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
+            raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
-            num_kv_heads = (
-                1
-                if getattr(model_config, "use_mla", False)
-                else int(getattr(model_config, "get_total_num_kv_heads", lambda: 1)())
-            )
             tp_size = parallel.tensor_parallel_size
-            put_step = tp_size // num_kv_heads if num_kv_heads < tp_size else 1
-            if put_step < dcp_size:
-                raise ValueError(
-                    "Mooncake layerwise DCP requires put_step >= decode_context_parallel_size; got "
-                    f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
-                    f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
+            if stacked_cp:
+                if dcp_size not in (pcp_size, pcp_size * tp_size):
+                    raise ValueError(
+                        f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
+                    )
+                if not getattr(model_config, "use_mla", False):
+                    raise ValueError("Mooncake layerwise PCP + DCP requires a model with use_mla=True.")
+            else:
+                num_kv_heads = (
+                    1
+                    if getattr(model_config, "use_mla", False)
+                    else int(getattr(model_config, "get_total_num_kv_heads", lambda: 1)())
                 )
+                put_step = tp_size // num_kv_heads if num_kv_heads < tp_size else 1
+                if put_step < dcp_size:
+                    raise ValueError(
+                        "Mooncake layerwise DCP requires put_step >= decode_context_parallel_size; got "
+                        f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
+                        f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
+                    )
             if getattr(cache_config, "prefix_match_unit", None) is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
         mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel)
-        namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
+        if stacked_cp:
+            namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
+        else:
+            namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
         pp_size = parallel.pipeline_parallel_size
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
@@ -414,17 +426,14 @@ class MooncakeBackend(Backend):
         self.config = MooncakeStoreConfig.load_from_env()
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
-        _inject_store_qos(extra_config)
-        _validate_store_qos()
-        self.device_id = torch.npu.current_device()
-
         self.store: Any | None = None
+        # Only device regions registered directly with this store. GlobalTE
+        # releases and restores its own registrations in the worker hooks.
+        self._device_regions: dict[int, int] = {}
+        self._released_regions: set[int] = set()
         self.local_seg: str | None = None
-        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
-        # ASCEND_GLOBAL_RESOURCE_CONFIG: dual-protocol / RoCE Store path where the store
-        # operates independently of the global transfer engine; setup goes through store
-        # and buffers are registered via store.register_buffer() instead of global_te.
-        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
+        self._configure_transfer_engine(extra_config)
+        self.device_id = torch.npu.current_device()
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
         self._store_initialized = False
@@ -434,6 +443,23 @@ class MooncakeBackend(Backend):
         if not self._lazy_init:
             self.store = self._setup_store()
             self._store_initialized = True
+
+    def close(self) -> None:
+        """Release the store's engine reference after its transfer threads exit."""
+        with self._store_init_lock:
+            if self.store is not None:
+                result = self.store.close()
+                if result not in (None, 0):
+                    raise RuntimeError(f"Mooncake store close failed: {result}")
+                self.store = None
+                self.local_seg = None
+                self._store_initialized = False
+
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
+        _inject_store_qos(extra_config)
+        _validate_store_qos()
+        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
+        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
 
     def ensure_initialized(self):
         if self._store_initialized:
@@ -492,6 +518,13 @@ class MooncakeBackend(Backend):
                 self.config.metadata_server,
             )
             raise RuntimeError(msg)
+        if self._use_store_independent_te and self._contribute_memory and self.config.preferred_segment:
+            get_hostname = getattr(store, "get_hostname", None)
+            if get_hostname is not None:
+                configured_segment = get_hostname()
+                if configured_segment:
+                    self.local_seg = configured_segment
+                    logger.info("Mooncake preferred segment for store worker: %s", self.local_seg)
         if ssd_kwargs:
             logger.info(
                 "Mooncake SSD offload enabled (Mode A): path=%s",
@@ -548,6 +581,22 @@ class MooncakeBackend(Backend):
         setup_kwargs.update(self._prefetch_conf.knobs)
         if self.config.tenant_id != DEFAULT_TENANT_ID:
             setup_kwargs["tenant_id"] = self.config.tenant_id
+        # Scheduler clients only query the master. rpc_only skips TransferEngine
+        # init, so this process does not AdxlEngine::Initialize on the replica's
+        # first NPU. A shared or store-owned ascend engine stays alive across
+        # worker sleep and exhausts HCCL streams during training.
+        if not self._contribute_memory:
+            self.local_seg = local_hostname
+            return store.setup(
+                local_hostname=self.local_seg,
+                metadata_server=self.config.metadata_server,
+                global_segment_size=0,
+                local_buffer_size=0,
+                protocol="rpc_only",
+                rdma_devices="",
+                master_server_addr=self.config.master_server_address,
+                **setup_kwargs,
+            )
         # ASCEND_ENABLE_USE_FABRIC_MEM: Enable unified memory address direct transmission scheme
         # and only can be used for 800 I/T A3 series.
         # Required supporting hardware versions are as follows:
@@ -610,10 +659,32 @@ class MooncakeBackend(Backend):
                         size,
                         ret,
                     )
+                else:
+                    self._device_regions[ptr] = size
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
+
+    def unregister_kv_caches(self) -> None:
+        for ptr in self._device_regions:
+            if ptr in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.unregister_buffer(ptr)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake unregister_buffer failed for {ptr:#x} with code {ret}")
+            self._released_regions.add(ptr)
+
+    def restore_kv_caches(self) -> None:
+        for ptr, size in self._device_regions.items():
+            if ptr not in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.register_buffer(ptr, size)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
+            self._released_regions.remove(ptr)
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
@@ -622,16 +693,20 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             return [0] * len(keys)
-        assert self.store is not None
-        if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
-            return self.store.batch_is_exist(keys, self._prefetch_conf.options)
-        return self.store.batch_is_exist(keys)
+        with self._store_init_lock:
+            if self.store is None:
+                return [0] * len(keys)
+            if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
+                return self.store.batch_is_exist(keys, self._prefetch_conf.options)
+            return self.store.batch_is_exist(keys)
 
     def remove_all(self) -> None:
         """Delete every object on the Mooncake master. The client stays open."""
         if not self._store_initialized or self.store is None:
             return
-        self.store.remove_all(force=True)
+        removed_count = self.store.remove_all(force=True)
+        if removed_count < 0:
+            raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map committed Mooncake objects to the common readability contract."""

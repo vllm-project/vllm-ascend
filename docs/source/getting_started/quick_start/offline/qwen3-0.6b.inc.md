@@ -1,37 +1,43 @@
 The following Qwen3-0.6B example has been validated using the default model loading configuration.
 
-In the container terminal, create `example.py` with the following code:
+In the Container terminal, create `example.py` with the following code:
 
 <!-- doctest: quickstart-standard-offline -->
+
 ```python
 from vllm import LLM, SamplingParams
 
-prompts = [
-    "Hello, my name is",
-    "The future of AI is",
-]
 
-sampling_params = SamplingParams(
-    temperature=0.0,
-    max_tokens=32,
-)
+def main():
+    prompts = [
+        "Hello, my name is",
+        "The future of AI is",
+    ]
+    sampling_params = SamplingParams(
+        temperature=0.0,
+        max_tokens=32,
+    )
 
-llm = LLM(model="Qwen/Qwen3-0.6B")
-outputs = llm.generate(prompts, sampling_params)
+    llm = LLM(model="Qwen/Qwen3-0.6B")
+    outputs = llm.generate(prompts, sampling_params)
 
-assert len(outputs) == len(prompts)
+    assert len(outputs) == len(prompts)
+    for output in outputs:
+        generated_text = output.outputs[0].text
+        assert generated_text.strip()
+        print(f"Prompt: {output.prompt!r}, Generated text: {generated_text!r}")
 
-for output in outputs:
-    generated_text = output.outputs[0].text
-    assert generated_text.strip()
-    print(f"Prompt: {output.prompt!r}, Generated text: {generated_text!r}")
+
+if __name__ == "__main__":
+    main()
 ```
 
 Run the example:
 
 <!-- doctest: quickstart-standard-offline-run -->
+
 ```bash
-python3 example.py
+VLLM_WORKER_MULTIPROC_METHOD=spawn python3 example.py
 ```
 
 The following output shows that vLLM has successfully detected the Ascend platform:

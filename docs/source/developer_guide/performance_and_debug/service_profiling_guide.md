@@ -29,7 +29,9 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
 ### 0. Installation and Configuration
 
-No additional packages need to be installed; it can be enabled through command-line configuration. Currently, vLLM enables **Python stack** by default, which can significantly inflate the collected performance data. If you do not wish to collect **python stack**, you can disable it using `torch_profiler_with_stack=false`.
+The Ascend PyTorch Profiler is included with `torch_npu`. To find the Python call site of an operator, set `profiler_kwargs.with_stack` to `true` in a single `/start_profile` request. Operator call stacks are off by default because they add collection overhead.
+
+The worker records the model's module hierarchy by default. The `torch_profiler_with_stack` setting in `--profiler-config` controls this through `torch_npu.profiler.with_modules`. To also collect operator call stacks in sessions without an override, keep `torch_profiler_with_stack` enabled and pass `--additional-config '{"torch_npu_profiler_with_stack": true}'` at startup.
 
 ### 1. Preparation for Collection
 
@@ -56,7 +58,15 @@ python3 -m vllm.entrypoints.openai.api_server \
 
 Performance collection is controlled by sending API requests. You can start collection after stabilizing the actual business data and collect profiling for a few seconds before stopping; or you can start collection first, then send business requests, and finally stop.
 
-Send the following request to start the profiling service:
+To collect operator call stacks for one session, including with the startup configuration shown above, send this request.
+
+```bash
+curl -X POST http://localhost:8080/start_profile \
+  -H 'Content-Type: application/json' \
+  -d '{"profiler_kwargs":{"with_stack":true}}'
+```
+
+Use `false` to turn off operator call stacks for one session. To use the startup defaults, omit the request body.
 
 ```bash
 curl -X POST http://localhost:8080/start_profile
@@ -91,7 +101,7 @@ Navigate to the `./vllm_profile` directory and locate the generated `*ascend_pt`
 
 ```python
 from torch_npu.profiler.profiler import analyse
-analyse("./vllm_profile/localhost.localdomain_*_ascend_pt/")
+analyse("./localhost.localdomain_*_ascend_pt/")
 ```
 
 ### 5. View Results
@@ -144,7 +154,7 @@ curl -X POST http://<decoder_ip>:<decoder_port>/stop_profile
 
 ### 0. Build from Source and Upgrade
 
-The `msserviceprofiler` tool is pre-installed with the CANN Toolkit package. Use the following commands to install or upgrade from source.
+The `msserviceprofiler` tool is pre-installed with the CANN Toolkit package. If you need to upgrade it, use the following commands to build and upgrade from source.
 
 ```bash
 git clone https://gitcode.com/Ascend/msserviceprofiler.git
@@ -283,7 +293,7 @@ After you change profiling symbols, restart the vLLM service so the updated conf
 
 ```yaml
 - symbol: vllm.v1.core.kv_cache_manager:KVCacheManager.free
-  handler: ms_service_profiler.patcher.config.custom_handler_example.kvcache_manager_free_example_handler
+  handler: ms_service_profiler.patcher.config.custom_handler_example:kvcache_manager_free_example_handler
   domain: Example
   name: example_custom
 ```

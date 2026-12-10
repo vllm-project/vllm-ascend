@@ -2,6 +2,7 @@
 """Real TCP lifecycle tests with a fake allocation backend; no NPU needed."""
 
 import ast
+import hashlib
 import importlib
 import importlib.util
 import socket
@@ -13,6 +14,8 @@ from pathlib import Path
 
 import pytest
 import torch
+
+from vllm_ascend.ascend_config import SharedEngramConfig
 
 
 @pytest.fixture
@@ -53,6 +56,23 @@ def free_endpoint():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return f"127.0.0.1:{sock.getsockname()[1]}"
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        ("quant_model_weights.safetensors.index.json",),
+        ("model.safetensors.index.json",),
+        ("model.safetensors.index.json", "quant_model_weights.safetensors.index.json"),
+    ],
+)
+def test_legacy_checkpoint_identity_is_unchanged(pool_module, tmp_path, indices):
+    expected = hashlib.sha256()
+    for name in ("config.json", *indices):
+        (tmp_path / name).write_bytes(b"{}")
+        expected.update(name.encode())
+        expected.update(b"{}")
+    assert pool_module.checkpoint_identity(tmp_path) == expected.hexdigest()
 
 
 def lifecycle_decorator():
@@ -276,7 +296,20 @@ def test_owner_cli_uses_shared_backend_and_endpoint(pool_module, monkeypatch):
         sys, "argv", ["shared_engram", "--backend", "a3", "--model", "model", "--endpoint", "owner:29500"]
     )
     cli.main()
-    assert captured == [("owner:29500", "model-a", {"device": "npu:0", "store_url": None, "world_size": 65})]
+    assert captured == [
+        (
+            "owner:29500",
+            "model-a",
+            {
+                "device": "npu:0",
+                "store_url": None,
+                "world_size": 65,
+                "shard_index": 0,
+                "shard_count": 1,
+                "generation": None,
+            },
+        )
+    ]
     monkeypatch.setattr(
         sys, "argv", ["shared_engram", "--backend", "a2", "--model", "model", "--endpoint", "owner:29500"]
     )
@@ -426,6 +459,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         engram_weight_root="unused",
         engram_dp_shared_memory=False,
         layers=[layer, layer],
+        engram_offload_pool=None,
         local_engram_layer_ids=(0, 1),
     )
     config = types.SimpleNamespace(engram_layer_ids=[0, 1], engram_num_embeddings=[32, 32], engram_head_dim=256)
@@ -435,8 +469,10 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         self=model_obj,
         config=config,
         vllm_config=vc,
-        shared_pool_endpoint="pool",
+        shared_pool_endpoint=["pool"],
         shared_pool_identity="model-a",
+        shared_config=types.SimpleNamespace(timeout_seconds=None),
+        offload_config=None,
         cpu_offload=True,
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
@@ -455,7 +491,8 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
     assert owner.closed
 
 
-def test_merged_model_initializes_rotation_and_registers_replay():
+@pytest.mark.parametrize("dp_shared_memory", [False, True])
+def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     model = next(
         n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "DeepseekV41Model"
@@ -477,8 +514,9 @@ def test_merged_model_initializes_rotation_and_registers_replay():
         engram_layout=types.SimpleNamespace(primes=[[[32]]]),
         engram_weight_root="unused",
         engram_root="unused",
-        engram_dp_shared_memory=False,
+        engram_dp_shared_memory=dp_shared_memory,
         layers=[layer],
+        engram_offload_pool=None,
         local_engram_layer_ids=(0,),
         has_engram=True,
         device="cpu",
@@ -491,6 +529,7 @@ def test_merged_model_initializes_rotation_and_registers_replay():
     )
     context: dict[str, object] = {}
     vc = types.SimpleNamespace(
+        additional_config={},
         load_config=types.SimpleNamespace(load_format="real"),
         quant_config=object(),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=64),
@@ -498,10 +537,11 @@ def test_merged_model_initializes_rotation_and_registers_replay():
     )
     rotation = torch.stack([torch.eye(32), -torch.eye(32)])
     replay = object()
+    embedding_options = []
 
     class Embedding:
         def __init__(self, *args, **kwargs):
-            pass
+            embedding_options.append(kwargs)
 
         def bind_checkpoint(self, *args):
             pass
@@ -513,19 +553,23 @@ def test_merged_model_initializes_rotation_and_registers_replay():
         vllm_config=vc,
         shared_pool_endpoint=None,
         shared_pool_identity=None,
+        shared_config=None,
+        offload_config=None,
         cpu_offload=True,
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
         preflight_engram_checkpoint=lambda *args: None,
         engram_storage_dtype=lambda *args: torch.int8,
-        get_current_hardware_profile=lambda: types.SimpleNamespace(supports=lambda _: False),
-        HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8=object()),
+        get_current_hardware_profile=lambda: types.SimpleNamespace(
+            supports=lambda capability: capability == "host_vmm"
+        ),
+        HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8="mxfp8", ENGRAM_LOCAL_HOST_VMM="host_vmm"),
         remote_reader=None,
         get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False),
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
         load_engram_rotation_block=lambda *args: rotation,
-        create_engram_hash_state=lambda *args: "hash",
+        create_engram_hash_state=lambda *args, **kwargs: "hash",
         make_decoder_replay=lambda *args: replay,
         prefix="model",
         rollback_shared_engram=lambda fn: fn(),
@@ -534,6 +578,13 @@ def test_merged_model_initializes_rotation_and_registers_replay():
     torch.testing.assert_close(model_obj.engram_rotation, rotation)
     assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
     assert context == {"model.decoder_replay": replay}
+    assert len(embedding_options) == 1
+    options = embedding_options[0]
+    assert options.get("local_vmm", False) is False
+    assert options["dp_shared_memory"] is dp_shared_memory
+    assert options["offload_pool"] is None
+    assert options["remote_reader"] is None
+    assert options["shared_pool_endpoint"] is None
 
 
 def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, owner):
@@ -572,6 +623,9 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, cleanup_fails):
+    from vllm.config import AttentionConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     module = ast.parse(path.read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41LLMForCausalLM")
@@ -596,8 +650,12 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
 
     ns = dict(
         Base=object,
+        AttentionBackendEnum=AttentionBackendEnum,
         close_engram_on_init_failure=lifecycle_decorator(),
-        get_ascend_config=lambda: types.SimpleNamespace(shared_engram=types.SimpleNamespace(backend="a3")),
+        get_ascend_config=lambda: types.SimpleNamespace(
+            shared_engram=SharedEngramConfig(backend="a3", endpoint=owner.endpoint)
+        ),
+        SharedEngramConfig=SharedEngramConfig,
         normalize_deepseek_v41_config=lambda config: config,
         DeviceOperator=types.SimpleNamespace(get_dsv41_packed_cache_ops=lambda: None),
         maybe_prefix=lambda *args: "model",
@@ -609,7 +667,11 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
     exec(compile(tree, str(path), "exec"), ns)
     ns["Model"].model_cls = staticmethod(lambda **kwargs: inner)
     config = types.SimpleNamespace(vocab_size=1, hidden_size=1)
-    vc = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_config=config), quant_config=None)
+    vc = types.SimpleNamespace(
+        attention_config=AttentionConfig(),
+        model_config=types.SimpleNamespace(hf_config=config),
+        quant_config=None,
+    )
     try:
         with pytest.raises(RuntimeError, match="head failed"):
             ns["Model"](vllm_config=vc)
@@ -817,3 +879,241 @@ def test_invalid_bm_object_rejected_before_mapping(pool_module, owner):
         assert client.runtime is None
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("timeout_seconds", [None, 300])
+def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(
+    pool_module, monkeypatch, timeout_seconds
+):
+    pool = pool_module
+    monkeypatch.setattr(pool, "CHUNK_ROWS", 4)
+    monkeypatch.setattr(pool, "GIB", 4)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        types.SimpleNamespace(device=lambda _: __import__("contextlib").nullcontext(), synchronize=lambda: None),
+        raising=False,
+    )
+    events = []
+    runtime = types.SimpleNamespace()
+    monkeypatch.setattr(pool.MemfabricRuntime, "_lock", threading.RLock(), raising=False)
+    monkeypatch.setattr(pool.MemfabricRuntime, "acquire", lambda *args, **kwargs: runtime)
+
+    class Client:
+        def __init__(self, endpoint, identity, *, device, timeout_seconds):
+            self.timeout_seconds = timeout_seconds
+            i = int(endpoint)
+            rows = 4 if i == 0 else 7
+            self.manifest = {
+                "generation": "g",
+                "memfabric": {"store_url": "url", "world_size": 3},
+                "shard": {"index": i, "count": 2},
+                "packing": "byte-v1",
+                "packed": {
+                    "owner_rank": i,
+                    "rank_bytes": 2 * (4 if i == 0 else 8),
+                    "space_bytes": 16,
+                },
+                "tensors": {
+                    key: {
+                        "total_rows": 11,
+                        "first_row": 4 * i,
+                        "rows": rows,
+                        "width": 1,
+                        "dtype": "int8",
+                        "object_id": 0,
+                        "byte_offset": j * (4 if i == 0 else 8),
+                    }
+                    for j, key in enumerate(("layer1", "layer2"))
+                },
+            }
+            self.buffers, self.runtime = {}, None
+
+        def close(self):
+            events.append("lease released")
+
+    class Buffer:
+        def __init__(self, runtime, object_id, rows, width, dtype, **kwargs):
+            self.rows, self.space_size, self.fail = rows, 16, False
+            events.append("map")
+
+        def device_pointer(self, offset, size, *, owner_rank):
+            return 1000 * (owner_rank + 1) + offset
+
+        def close(self):
+            events.append("unmap")
+            if self.fail:
+                raise RuntimeError("mapping still live")
+
+    monkeypatch.setattr(pool, "SharedPoolClient", Client)
+    monkeypatch.setattr(pool, "MappedHostBuffer", Buffer)
+    first = pool.ShardedPoolClient(["0", "1"], "model", device="cpu", timeout_seconds=timeout_seconds)
+    second = pool.ShardedPoolClient(["0", "1"], "model", device="cpu", timeout_seconds=timeout_seconds)
+    assert [client.timeout_seconds for client in first.clients] == [timeout_seconds] * 2
+    assert first.clients[0] is second.clients[0]
+    view = first.view("layer1", 3, 10, rows=11, width=1, dtype=torch.int8)
+    other = second.view("layer2", 3, 10, rows=11, width=1, dtype=torch.int8)
+    assert view.row_offset == other.row_offset == 3
+    assert view.ptrs.tolist() == [1000, 2000, 2004]
+    assert other.ptrs.tolist() == [1004, 2008, 2012]
+    assert events == ["map"] and runtime._packed_refs == 2
+    first.close()
+    assert runtime._packed_refs == 1 and events == ["map"]
+    second._packed_mapping.fail = True
+    with pytest.raises(RuntimeError, match="mapping still live"):
+        second.close()
+    assert runtime._packed_refs == 1 and events[-1] == "unmap" and events.count("lease released") == 0
+    second._packed_mapping.fail = False
+    second.close()
+    assert runtime._packed_refs == 0 and events.count("lease released") == 2
+    with pytest.raises(RuntimeError, match="client is closed"):
+        second.view("layer2", 3, 10, rows=11, width=1, dtype=torch.int8)
+    assert runtime._packed_refs == 0
+
+
+def test_sharded_client_rejects_wrong_group_and_releases_leases(pool_module, monkeypatch):
+    pool = pool_module
+    closed = []
+
+    class Client:
+        def __init__(self, endpoint, identity, *, device, timeout_seconds):
+            i = int(endpoint)
+            self.manifest = {"generation": str(i), "memfabric": {}, "shard": {"index": i, "count": 2}}
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(pool, "SharedPoolClient", Client)
+    with pytest.raises(ValueError, match="different MemFabric groups"):
+        pool.ShardedPoolClient(["0", "1"], "model", device="cpu")
+    assert len(closed) == 2
+
+
+def test_sharded_client_keeps_other_leases_if_common_mapping_cannot_close(pool_module):
+    events = []
+
+    def fail():
+        events.append("mapping failed")
+        raise RuntimeError("mapping still live")
+
+    client = object.__new__(pool_module.ShardedPoolClient)
+    client.views = []
+    client.closed = False
+    client._closing = False
+    client._packed_mapping = None
+    client.clients = [types.SimpleNamespace(close=fail), types.SimpleNamespace(close=lambda: events.append("released"))]
+    with pytest.raises(RuntimeError, match="mapping still live"):
+        client.close()
+    assert events == ["mapping failed"]
+
+
+def test_sharded_owners_use_common_object_id_and_release_real_leases(pool_module, monkeypatch):
+    pool = pool_module
+    monkeypatch.setattr(pool, "CHUNK_ROWS", 4)
+    ranks = iter([0, 1])
+    monkeypatch.setattr(
+        pool.MemfabricRuntime,
+        "acquire",
+        lambda *args, **kwargs: types.SimpleNamespace(rank=next(ranks), close=lambda: None),
+    )
+    owners = [
+        pool.SharedPoolOwner(
+            free_endpoint(),
+            "model",
+            device="npu:0",
+            store_url="tcp://127.0.0.1:12345",
+            world_size=3,
+            shard_index=i,
+            shard_count=2,
+            generation="group",
+        )
+        for i in range(2)
+    ]
+    try:
+        for i, owner in enumerate(owners):
+            owner.add_packed([("codes", 11, 256, torch.int8)])
+            owner.ready()
+            layout, rank_bytes, space_bytes = pool.packed_layout([("codes", 11, 256, torch.int8)], i, 2)
+            assert owner.manifest["tensors"]["codes"] == dict(layout["codes"], object_id=0)
+            assert owner.manifest["packed"] == dict(owner_rank=i, rank_bytes=rank_bytes, space_bytes=space_bytes)
+        client = pool.ShardedPoolClient([owner.endpoint for owner in owners], "model", device="npu:0")
+        assert [owner.manifest["tensors"]["codes"]["object_id"] for owner in owners] == [0, 0]
+        assert [owner.manifest["packed"]["owner_rank"] for owner in owners] == [0, 1]
+        assert all(
+            "owner_rank" not in meta and "rank_bytes" not in meta and "space_bytes" not in meta
+            for owner in owners
+            for meta in owner.manifest["tensors"].values()
+        )
+        with pytest.raises(TimeoutError):
+            owners[1].close()
+        client.close()
+    finally:
+        for owner in reversed(owners):
+            owner.close(timeout=2)
+
+
+def test_packed_tensor_chunks_never_cross_gib_slabs(pool_module, monkeypatch):
+    pool = pool_module
+    monkeypatch.setattr(pool.MemfabricRuntime, "acquire", lambda *args, **kwargs: types.SimpleNamespace(rank=0))
+    owner = pool.SharedPoolOwner(
+        free_endpoint(),
+        "model",
+        device="npu:0",
+        store_url="tcp://127.0.0.1:12345",
+        world_size=3,
+        shard_index=1,
+        shard_count=2,
+        generation="group",
+    )
+    specs = [
+        ("codes1", pool.CHUNK_ROWS + 17, 256, torch.int8),
+        ("scales1", pool.CHUNK_ROWS + 17, 8, torch.float32),
+        ("codes2", 3 * pool.CHUNK_ROWS + 3, 256, torch.int8),
+        ("scales2", 3 * pool.CHUNK_ROWS + 3, 8, torch.float32),
+    ]
+    try:
+        owner.add_packed(specs)
+        for meta in owner.manifest["tensors"].values():
+            assert meta["byte_offset"] % pool.GIB == 0
+            row_bytes = meta["width"] * (1 if meta["dtype"] == "int8" else 4)
+            for row in range(0, meta["rows"], pool.CHUNK_ROWS):
+                start = meta["byte_offset"] + row * row_bytes
+                end = start + min(pool.CHUNK_ROWS, meta["rows"] - row) * row_bytes - 1
+                assert start // pool.GIB == end // pool.GIB
+    finally:
+        owner.runtime = None
+        owner.close(timeout=2)
+
+
+def test_sharded_pool_rejects_fewer_than_two_endpoints(pool_module):
+    for endpoints in ([], ["owner:1"]):
+        with pytest.raises(ValueError, match="at least two owners"):
+            pool_module.ShardedPoolClient(endpoints, "model", device="cpu")
+
+
+def test_partial_lease_close_releases_remaining_owners(pool_module, monkeypatch):
+    events = []
+    pending = [True]
+
+    def release(key):
+        if pending[0]:
+            pending[0] = False
+            raise RuntimeError("lease acknowledgement lost")
+        events.append(key)
+
+    client = object.__new__(pool_module.ShardedPoolClient)
+    client.closed = False
+    client._closing = False
+    client.views = []
+    client._packed_mapping = None
+    client.clients = []
+    client._shared_keys = ["owner-a", "owner-b"]
+    monkeypatch.setattr(pool_module, "_release_shared_client", release)
+    with pytest.raises(RuntimeError, match="acknowledgement lost"):
+        client.close()
+    # A lost acknowledgement must not skip the remaining owner leases.
+    assert events == ["owner-b"]
+    with pytest.raises(RuntimeError, match="closed or closing"):
+        client.view("key", 0, 1, rows=1, width=1, dtype=torch.int8)
+    client.close()
+    assert client.closed

@@ -18,9 +18,8 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
-from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, init_device_properties_triton
+from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
 
-RECOVERSSM_COMMIT_HEAD_TILE = 2
 # Conservative UB budgets in BV x BK FP32 matrix equivalents. Boundary recovery
 # includes final/boundary accumulators and merge temporaries; these estimates
 # are not compiler-reported live-buffer counts.
@@ -71,35 +70,6 @@ def _kda_gate(
 
 
 @triton.jit
-def _kda_recurrent_step(
-    state,
-    k,
-    v,
-    raw_g,
-    raw_beta,
-    dt_bias,
-    A,
-    lower_bound,
-    USE_LOWER_BOUND: tl.constexpr,
-):
-    normalized_k = _kda_l2_normalize(k)
-    gate = _kda_gate(
-        raw_g,
-        dt_bias,
-        A,
-        lower_bound,
-        USE_LOWER_BOUND,
-    )
-
-    tl.static_assert(gate.dtype == tl.float32)
-    state *= tl.exp(gate)[None, :]
-    correction = v - tl.sum(state * normalized_k[None, :], axis=1)
-    tl.static_assert(raw_beta.dtype == tl.float32)
-    correction *= tl.sigmoid(raw_beta)
-    return state + correction[:, None] * normalized_k[None, :], correction
-
-
-@triton.jit
 def _kda_recoverssm_verify_kernel(
     q_ptr,
     k_ptr,
@@ -141,6 +111,9 @@ def _kda_recoverssm_verify_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    decay_cache_ptr,
+    normalized_key_cache_ptr,
+    SPEC_QUERY_LEN: tl.constexpr = 0,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
@@ -257,15 +230,13 @@ def _kda_recoverssm_verify_kernel(
             mask=mask_v,
         )
         if pid_v == 0:
+            record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
+            tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
+            tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
             kg_ptr = kg_cache_ptr + pid_b * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
             tl.store(
                 kg_ptr + offs_k * stride_kg_dim,
                 k,
-                mask=mask_k,
-            )
-            tl.store(
-                kg_ptr + (K + offs_k) * stride_kg_dim,
-                raw_g,
                 mask=mask_k,
             )
     if query_len > 0:
@@ -323,15 +294,13 @@ def _kda_recoverssm_verify_kernel(
             mask=mask_v,
         )
         if pid_v == 0:
+            record = (pid_b * tl.num_programs(1) + pid_h) * SPEC_QUERY_LEN + token_offset
+            tl.store(decay_cache_ptr + record * K + offs_k, decay, mask=mask_k)
+            tl.store(normalized_key_cache_ptr + record * K + offs_k, normalized_k, mask=mask_k)
             kg_ptr = kg_cache_ptr + pid_b * stride_kg_block + pid_h * stride_kg_head + token_offset * stride_kg_pos
             tl.store(
                 kg_ptr + offs_k * stride_kg_dim,
                 k,
-                mask=mask_k,
-            )
-            tl.store(
-                kg_ptr + (K + offs_k) * stride_kg_dim,
-                raw_g,
                 mask=mask_k,
             )
 
@@ -339,7 +308,6 @@ def _kda_recoverssm_verify_kernel(
 @triton.jit
 def _accumulate_kda_commit_step(
     correction_cache_ptr,
-    kg_cache_ptr,
     token_offset,
     offs_k,
     offs_v,
@@ -347,24 +315,19 @@ def _accumulate_kda_commit_step(
     mask_v,
     stride_correction_cache_pos,
     stride_correction_cache_dim,
-    stride_kg_cache_pos,
-    stride_kg_cache_dim,
-    A,
-    dt_bias,
-    lower_bound,
     boundary_recovery_len,
     final_decay,
     final_correction,
     boundary_decay,
     boundary_correction,
     K: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
+    decay_ptr,
+    normalized_key_ptr,
 ):
     correction_ptr = correction_cache_ptr + token_offset * stride_correction_cache_pos
-    kg_ptr = kg_cache_ptr + token_offset * stride_kg_cache_pos
-    k = tl.load(
-        kg_ptr + offs_k * stride_kg_cache_dim,
+    normalized_k = tl.load(
+        normalized_key_ptr + token_offset * K + offs_k,
         mask=mask_k,
         other=0.0 if mask_k is not None else None,
     ).to(tl.float32)
@@ -373,21 +336,11 @@ def _accumulate_kda_commit_step(
         mask=mask_v,
         other=0.0 if mask_v is not None else None,
     ).to(tl.float32)
-    raw_g = tl.load(
-        kg_ptr + (K + offs_k) * stride_kg_cache_dim,
+    decay = tl.load(
+        decay_ptr + token_offset * K + offs_k,
         mask=mask_k,
         other=0.0 if mask_k is not None else None,
     ).to(tl.float32)
-    normalized_k = _kda_l2_normalize(k)
-    gate = _kda_gate(
-        raw_g,
-        dt_bias,
-        A,
-        lower_bound,
-        USE_LOWER_BOUND,
-    )
-    tl.static_assert(gate.dtype == tl.float32)
-    decay = tl.exp(gate)
     weighted_k = normalized_k * final_decay
     final_correction = tl.fma(correction[:, None], weighted_k[None, :], final_correction)
     final_decay *= decay
@@ -403,7 +356,7 @@ def _accumulate_kda_commit_step(
     return final_decay, final_correction, boundary_decay, boundary_correction
 
 
-@triton.jit(do_not_specialize=["num_layers"])
+@triton.jit(do_not_specialize=["num_layers", "batch"])
 def _commit_kda_state_kernel(
     state_ref_ptr,
     state_base_addrs_ptr,
@@ -411,17 +364,11 @@ def _commit_kda_state_kernel(
     correction_cache_ref_ptr,
     correction_cache_base_addrs_ptr,
     correction_cache_block_strides_ptr,
-    kg_cache_ref_ptr,
-    kg_cache_base_addrs_ptr,
-    kg_cache_block_strides_ptr,
-    A_log_ptr,
-    dt_bias_ptr,
     state_indices_ptr,
     commit_lens_ptr,
     final_state_indices_ptr,
     boundary_state_indices_ptr,
     boundary_recovery_lens_ptr,
-    lower_bound,
     null_block_id,
     stride_state_head,
     stride_state_v,
@@ -429,14 +376,6 @@ def _commit_kda_state_kernel(
     stride_correction_cache_head,
     stride_correction_cache_pos,
     stride_correction_cache_dim,
-    stride_kg_cache_head,
-    stride_kg_cache_pos,
-    stride_kg_cache_dim,
-    stride_A_layer,
-    stride_A_head,
-    stride_dt_bias_layer,
-    stride_dt_bias_head,
-    stride_dt_bias_dim,
     stride_state_indices,
     num_layers,
     K: tl.constexpr,
@@ -444,351 +383,154 @@ def _commit_kda_state_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     NUM_HEADS: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
-    UNROLL_COMMIT: tl.constexpr,
+    decay_base_addrs_ptr,
+    normalized_key_base_addrs_ptr,
+    batch=None,
 ):
-    # Explicit one-dimensional indexing gives the same request-major order
-    # across Ascend Triton backends with different 3-D grid flattening orders.
-    pid = tl.program_id(0)
+    program = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
-    pid_v = pid % value_tiles
-    pid_lh = pid // value_tiles
-    layer_head_tiles = num_layers * NUM_HEADS
-    pid_b = pid_lh // layer_head_tiles
-    pid_lh %= layer_head_tiles
-    # Walk accepted records backwards, composing decay-weighted rank-one
-    # updates before combining them with the unchanged initial checkpoint.
-    pid_l = pid_lh // NUM_HEADS
-    pid_h = pid_lh % NUM_HEADS
-
-    commit_len = tl.load(commit_lens_ptr + pid_b)
-    if commit_len == 0:
-        return
-    source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
-    if source_state_idx <= null_block_id:
-        return
-    final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
-    boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
-    boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
-
-    if final_state_idx <= null_block_id:
-        return
-
-    state_base_addr = tl.load(state_base_addrs_ptr + pid_l)
-    state_block_stride = tl.load(state_block_strides_ptr + pid_l)
-    state_ptr = state_base_addr.to(tl.pointer_type(state_ref_ptr.dtype.element_ty))
-    source_state_ptr = state_ptr + source_state_idx * state_block_stride + pid_h * stride_state_head
-
-    correction_cache_base_addr = tl.load(correction_cache_base_addrs_ptr + pid_l)
-    correction_cache_block_stride = tl.load(correction_cache_block_strides_ptr + pid_l)
-    correction_cache_ptr = correction_cache_base_addr.to(tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty))
-    correction_cache_ptr += pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
-    kg_cache_base_addr = tl.load(kg_cache_base_addrs_ptr + pid_l)
-    kg_cache_block_stride = tl.load(kg_cache_block_strides_ptr + pid_l)
-    kg_cache_ptr = kg_cache_base_addr.to(tl.pointer_type(kg_cache_ref_ptr.dtype.element_ty))
-    kg_cache_ptr += pid_b * kg_cache_block_stride + pid_h * stride_kg_cache_head
-
-    offs_k = tl.arange(0, BK)
-    offs_v = pid_v * BV + tl.arange(0, BV)
-    mask_k = None if K == BK else offs_k < K
-    mask_v = None if V % BV == 0 else offs_v < V
-    if K == BK and V % BV == 0:
-        mask_state = None
-    elif K == BK:
-        mask_state = tl.broadcast_to((offs_v < V)[:, None], (BV, BK))
-    elif V % BV == 0:
-        mask_state = tl.broadcast_to((offs_k < K)[None, :], (BV, BK))
+    tiles_per_request = num_layers * NUM_HEADS * value_tiles
+    if batch is None:
+        step = 1
+        count = 1
     else:
-        mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
-    state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
-    a_log = tl.load(A_log_ptr + pid_l * stride_A_layer + pid_h * stride_A_head).to(tl.float32)
-    tl.static_assert(a_log.dtype == tl.float32)
-    A = tl.exp(a_log)
+        step = tl.num_programs(0)
+        count = tl.cdiv(batch * tiles_per_request - program, step)
+    for offset in range(count):
+        # Spread each request's layers, heads and value tiles over the vector cores.
+        pid = program + offset * step
+        pid_v = pid % value_tiles
+        pid_lh = pid // value_tiles
+        request_layer = pid_lh // NUM_HEADS
+        pid_b = request_layer // num_layers
+        pid_l = request_layer % num_layers
+        pid_h = pid_lh % NUM_HEADS
 
-    dt_bias = tl.load(
-        dt_bias_ptr + pid_l * stride_dt_bias_layer + pid_h * stride_dt_bias_head + offs_k * stride_dt_bias_dim,
-        mask=mask_k,
-        other=0.0 if mask_k is not None else None,
-    ).to(tl.float32)
-    final_decay = tl.full([BK], 1.0, tl.float32)
-    final_correction = tl.zeros([BV, BK], tl.float32)
-    boundary_decay = tl.full([BK], 1.0, tl.float32)
-    boundary_correction = tl.zeros([BV, BK], tl.float32)
-
-    # A3 runtime iteration bounds UB use; A5 retains its faster static expansion.
-    if UNROLL_COMMIT:
-        for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
-            if reverse_offset < commit_len:
-                final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
-                    correction_cache_ptr,
-                    kg_cache_ptr,
-                    commit_len - reverse_offset - 1,
-                    offs_k,
-                    offs_v,
-                    mask_k,
-                    mask_v,
-                    stride_correction_cache_pos,
-                    stride_correction_cache_dim,
-                    stride_kg_cache_pos,
-                    stride_kg_cache_dim,
-                    A,
-                    dt_bias,
-                    lower_bound,
-                    boundary_recovery_len,
-                    final_decay,
-                    final_correction,
-                    boundary_decay,
-                    boundary_correction,
-                    K,
-                    USE_LOWER_BOUND,
-                    ALIGN_MODE,
-                )
-    else:
-        for reverse_offset in range(tl.minimum(commit_len, SPEC_QUERY_LEN)):
-            if reverse_offset < commit_len:
-                final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
-                    correction_cache_ptr,
-                    kg_cache_ptr,
-                    commit_len - reverse_offset - 1,
-                    offs_k,
-                    offs_v,
-                    mask_k,
-                    mask_v,
-                    stride_correction_cache_pos,
-                    stride_correction_cache_dim,
-                    stride_kg_cache_pos,
-                    stride_kg_cache_dim,
-                    A,
-                    dt_bias,
-                    lower_bound,
-                    boundary_recovery_len,
-                    final_decay,
-                    final_correction,
-                    boundary_decay,
-                    boundary_correction,
-                    K,
-                    USE_LOWER_BOUND,
-                    ALIGN_MODE,
-                )
-    initial_state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
-    state = initial_state * final_decay[None, :] + final_correction
-    if ALIGN_MODE:
-        boundary_ptrs = (
-            state_ptr
-            + boundary_state_idx * state_block_stride
-            + pid_h * stride_state_head
-            + offs_v[:, None] * stride_state_v
-            + offs_k[None, :] * stride_state_k
-        )
-        boundary_state = initial_state * boundary_decay[None, :] + boundary_correction
-        tl.store(
-            boundary_ptrs,
-            boundary_state,
-            mask=(boundary_state_idx > null_block_id)
-            if mask_state is None
-            else mask_state & (boundary_state_idx > null_block_id),
-        )
-
-    final_ptrs = (
-        state_ptr
-        + final_state_idx * state_block_stride
-        + pid_h * stride_state_head
-        + offs_v[:, None] * stride_state_v
-        + offs_k[None, :] * stride_state_k
-    )
-    tl.store(final_ptrs, state, mask=mask_state)
-
-
-@triton.jit
-def _kda_l2_normalize_heads(vector):
-    norm_square = tl.sum(vector * vector, axis=1)
-    inverse = _kda_inverse_norm(norm_square)
-    return vector * inverse[:, None]
-
-
-@triton.jit(do_not_specialize=["num_layers"])
-def _commit_kda_state_grouped_kernel(
-    state_ref_ptr,
-    state_base_addrs_ptr,
-    state_block_strides_ptr,
-    correction_cache_ref_ptr,
-    correction_cache_base_addrs_ptr,
-    correction_cache_block_strides_ptr,
-    kg_cache_ref_ptr,
-    kg_cache_base_addrs_ptr,
-    kg_cache_block_strides_ptr,
-    A_log_ptr,
-    dt_bias_ptr,
-    state_indices_ptr,
-    commit_lens_ptr,
-    final_state_indices_ptr,
-    boundary_state_indices_ptr,
-    boundary_recovery_lens_ptr,
-    lower_bound,
-    null_block_id,
-    stride_state_head,
-    stride_state_v,
-    stride_state_k,
-    stride_correction_cache_head,
-    stride_correction_cache_pos,
-    stride_correction_cache_dim,
-    stride_kg_cache_head,
-    stride_kg_cache_pos,
-    stride_kg_cache_dim,
-    stride_A_layer,
-    stride_A_head,
-    stride_dt_bias_layer,
-    stride_dt_bias_head,
-    stride_dt_bias_dim,
-    stride_state_indices,
-    num_layers,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    NUM_HEADS: tl.constexpr,
-    USE_LOWER_BOUND: tl.constexpr,
-    ALIGN_MODE: tl.constexpr,
-    SPEC_QUERY_LEN: tl.constexpr,
-    BH: tl.constexpr = 2,
-):
-    # Commit two independent heads per program.
-    tl.static_assert(K == 128)
-    tl.static_assert(V == 128)
-    tl.static_assert(BK == 128)
-    tl.static_assert(BV <= 64)
-    pid = tl.program_id(0)
-    value_tiles = tl.cdiv(V, BV)
-    pid_v = pid % value_tiles
-    pid_lh = pid // value_tiles
-    layer_head_tiles = num_layers * (NUM_HEADS // BH)
-    pid_b = pid_lh // layer_head_tiles
-    pid_lh %= layer_head_tiles
-    tl.static_assert(NUM_HEADS % BH == 0)
-    pid_l = pid_lh // (NUM_HEADS // BH)
-    pid_h = pid_lh % (NUM_HEADS // BH) * BH + tl.arange(0, BH)
-    commit_len = tl.load(commit_lens_ptr + pid_b)
-    if commit_len == 0:
-        return
-    source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
-    if source_state_idx <= null_block_id:
-        return
-    final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
-    if final_state_idx <= null_block_id:
-        return
-    if ALIGN_MODE:
-        boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
+        commit_len = tl.load(commit_lens_ptr + pid_b)
+        source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
+        final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
         boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
-    state_base_addr = tl.load(state_base_addrs_ptr + pid_l)
-    state_block_stride = tl.load(state_block_strides_ptr + pid_l)
-    state_ptr = state_base_addr.to(tl.pointer_type(state_ref_ptr.dtype.element_ty))
-    source_state_ptr = state_ptr + source_state_idx * state_block_stride + pid_h * stride_state_head
-    correction_cache_base_addr = tl.load(correction_cache_base_addrs_ptr + pid_l)
-    correction_cache_block_stride = tl.load(correction_cache_block_strides_ptr + pid_l)
-    correction_cache_ptr = correction_cache_base_addr.to(tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty))
-    correction_cache_ptr += pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
-    kg_cache_base_addr = tl.load(kg_cache_base_addrs_ptr + pid_l)
-    kg_cache_block_stride = tl.load(kg_cache_block_strides_ptr + pid_l)
-    kg_cache_ptr = kg_cache_base_addr.to(tl.pointer_type(kg_cache_ref_ptr.dtype.element_ty))
-    kg_cache_ptr += pid_b * kg_cache_block_stride + pid_h * stride_kg_cache_head
-    offs_k = tl.arange(0, BK)
-    offs_v = pid_v * BV + tl.arange(0, BV)
-    mask_k = None if K == BK else offs_k < K
-    mask_v = None if V % BV == 0 else offs_v < V
-    if K == BK and V % BV == 0:
-        mask_state = None
-    elif K == BK:
-        mask_state = tl.broadcast_to((offs_v < V)[:, None], (BV, BK))
-    elif V % BV == 0:
-        mask_state = tl.broadcast_to((offs_k < K)[None, :], (BV, BK))
-    else:
-        mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
-    if mask_state is not None:
-        mask_state = tl.broadcast_to(mask_state[None, :, :], (BH, BV, BK))
-    if mask_k is not None:
-        mask_k = tl.broadcast_to(mask_k[None, :], (BH, BK))
-    if mask_v is not None:
-        mask_v = tl.broadcast_to(mask_v[None, :], (BH, BV))
-    state_ptrs = (
-        source_state_ptr[:, None, None]
-        + offs_v[None, :, None] * stride_state_v
-        + offs_k[None, None, :] * stride_state_k
-    )
-    a_log = tl.load(A_log_ptr + pid_l * stride_A_layer + pid_h * stride_A_head).to(tl.float32)
-    tl.static_assert(a_log.dtype == tl.float32)
-    A = tl.exp(a_log)
-    dt_bias = tl.load(
-        dt_bias_ptr
-        + pid_l * stride_dt_bias_layer
-        + pid_h[:, None] * stride_dt_bias_head
-        + offs_k[None, :] * stride_dt_bias_dim,
-        mask=mask_k,
-        other=0.0 if mask_k is not None else None,
-    ).to(tl.float32)
-    final_decay = tl.full([BH, BK], 1.0, tl.float32)
-    final_correction = tl.zeros([BH, BV, BK], tl.float32)
-    if ALIGN_MODE:
-        boundary_decay = tl.full([BH, BK], 1.0, tl.float32)
-        boundary_correction = tl.zeros([BH, BV, BK], tl.float32)
-    for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
-        if reverse_offset < commit_len:
-            token_offset = commit_len - reverse_offset - 1
-            correction_ptr = correction_cache_ptr + token_offset * stride_correction_cache_pos
-            kg_ptr = kg_cache_ptr + token_offset * stride_kg_cache_pos
-            k = tl.load(
-                kg_ptr[:, None] + offs_k[None, :] * stride_kg_cache_dim,
-                mask=mask_k,
-                other=0.0 if mask_k is not None else None,
-            ).to(tl.float32)
-            correction = tl.load(
-                correction_ptr[:, None] + offs_v[None, :] * stride_correction_cache_dim,
-                mask=mask_v,
-                other=0.0 if mask_v is not None else None,
-            ).to(tl.float32)
-            raw_g = tl.load(
-                kg_ptr[:, None] + (K + offs_k[None, :]) * stride_kg_cache_dim,
-                mask=mask_k,
-                other=0.0 if mask_k is not None else None,
-            ).to(tl.float32)
-            normalized_k = _kda_l2_normalize_heads(k)
-            gate = _kda_gate(raw_g, dt_bias, A[:, None], lower_bound, USE_LOWER_BOUND)
-            tl.static_assert(gate.dtype == tl.float32)
-            decay = tl.exp(gate)
-            weighted_k = normalized_k * final_decay
-            final_correction = tl.fma(correction[:, :, None], weighted_k[:, None, :], final_correction)
-            final_decay *= decay
-            if ALIGN_MODE:
-                before_boundary = token_offset < boundary_recovery_len
-                boundary_k = normalized_k * boundary_decay
-                boundary_correction = tl.where(
-                    before_boundary,
-                    tl.fma(correction[:, :, None], boundary_k[:, None, :], boundary_correction),
-                    boundary_correction,
-                )
-                boundary_decay *= tl.where(before_boundary, decay, 1.0)
-    initial_state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(tl.float32)
-    state = initial_state * final_decay[:, None, :] + final_correction
-    if ALIGN_MODE:
-        if boundary_state_idx > null_block_id:
-            boundary_ptrs = (
-                state_ptr
-                + boundary_state_idx * state_block_stride
-                + pid_h[:, None, None] * stride_state_head
-                + offs_v[None, :, None] * stride_state_v
-                + offs_k[None, None, :] * stride_state_k
+        boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
+        if (commit_len > 0) & (source_state_idx > null_block_id) & (final_state_idx > null_block_id):
+            state_base_addr = tl.load(state_base_addrs_ptr + pid_l)
+            state_block_stride = tl.load(state_block_strides_ptr + pid_l)
+            state_ptr = state_base_addr.to(tl.pointer_type(state_ref_ptr.dtype.element_ty))
+            source_state_ptr = state_ptr + source_state_idx * state_block_stride + pid_h * stride_state_head
+
+            correction_cache_base_addr = tl.load(correction_cache_base_addrs_ptr + pid_l)
+            correction_cache_block_stride = tl.load(correction_cache_block_strides_ptr + pid_l)
+            correction_cache_ptr = correction_cache_base_addr.to(
+                tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty)
             )
-            boundary_state = initial_state * boundary_decay[:, None, :] + boundary_correction
-            tl.store(boundary_ptrs, boundary_state, mask=mask_state)
-    final_ptrs = (
-        state_ptr
-        + final_state_idx * state_block_stride
-        + pid_h[:, None, None] * stride_state_head
-        + offs_v[None, :, None] * stride_state_v
-        + offs_k[None, None, :] * stride_state_k
-    )
-    tl.store(final_ptrs, state, mask=mask_state)
+            correction_cache_ptr += pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
+
+            offs_k = tl.arange(0, BK)
+            offs_v = pid_v * BV + tl.arange(0, BV)
+            mask_k = None if K == BK else offs_k < K
+            mask_v = None if V % BV == 0 else offs_v < V
+            if K == BK and V % BV == 0:
+                mask_state = None
+            elif K == BK:
+                mask_state = tl.broadcast_to((offs_v < V)[:, None], (BV, BK))
+            elif V % BV == 0:
+                mask_state = tl.broadcast_to((offs_k < K)[None, :], (BV, BK))
+            else:
+                mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
+            state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
+            decay_base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
+            decay_ptr = decay_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            final_decay = tl.full([BK], 1.0, tl.float32)
+            final_correction = tl.zeros([BV, BK], tl.float32)
+            boundary_decay = tl.full([BK], 1.0, tl.float32)
+            boundary_correction = tl.zeros([BV, BK], tl.float32)
+
+            key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
+            normalized_key_ptr = key_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            if batch is not None and not ALIGN_MODE:
+                for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
+                    if reverse_offset < commit_len:
+                        final_decay, final_correction, boundary_decay, boundary_correction = (
+                            _accumulate_kda_commit_step(
+                                correction_cache_ptr,
+                                commit_len - reverse_offset - 1,
+                                offs_k,
+                                offs_v,
+                                mask_k,
+                                mask_v,
+                                stride_correction_cache_pos,
+                                stride_correction_cache_dim,
+                                boundary_recovery_len,
+                                final_decay,
+                                final_correction,
+                                boundary_decay,
+                                boundary_correction,
+                                K,
+                                ALIGN_MODE,
+                                decay_ptr,
+                                normalized_key_ptr,
+                            )
+                        )
+            else:
+                for reverse_offset in range(commit_len):
+                    final_decay, final_correction, boundary_decay, boundary_correction = _accumulate_kda_commit_step(
+                        correction_cache_ptr,
+                        commit_len - reverse_offset - 1,
+                        offs_k,
+                        offs_v,
+                        mask_k,
+                        mask_v,
+                        stride_correction_cache_pos,
+                        stride_correction_cache_dim,
+                        boundary_recovery_len,
+                        final_decay,
+                        final_correction,
+                        boundary_decay,
+                        boundary_correction,
+                        K,
+                        ALIGN_MODE,
+                        decay_ptr,
+                        normalized_key_ptr,
+                    )
+            initial_state = tl.load(state_ptrs, mask=mask_state, other=0.0 if mask_state is not None else None).to(
+                tl.float32
+            )
+            state = initial_state * final_decay[None, :] + final_correction
+            if ALIGN_MODE:
+                boundary_ptrs = (
+                    state_ptr
+                    + boundary_state_idx * state_block_stride
+                    + pid_h * stride_state_head
+                    + offs_v[:, None] * stride_state_v
+                    + offs_k[None, :] * stride_state_k
+                )
+                boundary_state = initial_state * boundary_decay[None, :] + boundary_correction
+                tl.store(
+                    boundary_ptrs,
+                    boundary_state,
+                    mask=(boundary_state_idx > null_block_id)
+                    if mask_state is None
+                    else mask_state & (boundary_state_idx > null_block_id),
+                )
+
+            final_ptrs = (
+                state_ptr
+                + final_state_idx * state_block_stride
+                + pid_h * stride_state_head
+                + offs_v[:, None] * stride_state_v
+                + offs_k[None, :] * stride_state_k
+            )
+            tl.store(final_ptrs, state, mask=mask_state)
+
+
+def allocate_kda_decay_cache(key_gate: torch.Tensor) -> torch.Tensor:
+    return torch.empty((*key_gate.shape[:-1], key_gate.size(-1) // 2), device=key_gate.device, dtype=torch.bfloat16)
+
+
+def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    decay = allocate_kda_decay_cache(key_gate)
+    return decay, torch.empty_like(decay)
 
 
 def kda_recoverssm_verify(
@@ -806,7 +548,10 @@ def kda_recoverssm_verify(
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     spec_query_len: int,
+    *,
     out: torch.Tensor | None = None,
+    decay_cache: torch.Tensor,
+    normalized_key_cache: torch.Tensor,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
@@ -846,6 +591,14 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM correction buffer must use float32")
     if kg_cache.dtype != k.dtype:
         raise ValueError("KDA RecoverSSM key/gate buffer must match activation dtype")
+    # Both kernels index the record buffers as dense [R, H, Q, K] and commit
+    # reads them as BF16, so a same-shape strided view must be rejected here.
+    expected_record_shape = (record_capacity, num_heads, spec_query_len, key_dim)
+    for name, record_cache in (("decay", decay_cache), ("normalized key", normalized_key_cache)):
+        if record_cache.shape != expected_record_shape or record_cache.dtype != torch.bfloat16:
+            raise ValueError(f"KDA RecoverSSM {name} buffer needs bfloat16 shape {expected_record_shape}")
+        if not record_cache.is_contiguous():
+            raise ValueError(f"KDA RecoverSSM {name} buffer must be contiguous")
     if A_log.shape != (num_heads,) or dt_bias.numel() != num_heads * key_dim:
         raise ValueError("KDA RecoverSSM gate parameters are incompatible")
     if not A_log.is_contiguous() or not dt_bias.is_contiguous():
@@ -873,6 +626,8 @@ def kda_recoverssm_verify(
             checkpoint_state,
             correction_cache,
             kg_cache,
+            decay_cache,
+            normalized_key_cache,
             query_start_loc,
             state_indices,
             out,
@@ -934,6 +689,9 @@ def kda_recoverssm_verify(
         BK=block_k,
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
+        SPEC_QUERY_LEN=spec_query_len,
+        decay_cache_ptr=decay_cache,
+        normalized_key_cache_ptr=normalized_key_cache,
         num_warps=4,
         num_stages=2,
     )
@@ -954,18 +712,17 @@ class KDARecoverSSMCommitContext:
     correction_caches: tuple[torch.Tensor, ...]
     correction_cache_base_addrs: torch.Tensor
     correction_cache_block_strides: torch.Tensor
+    decay_caches: tuple[torch.Tensor, ...]
+    decay_base_addrs: torch.Tensor
+    normalized_key_caches: tuple[torch.Tensor, ...]
+    normalized_key_base_addrs: torch.Tensor
     kg_caches: tuple[torch.Tensor, ...]
-    kg_cache_base_addrs: torch.Tensor
-    kg_cache_block_strides: torch.Tensor
     commit_lens: torch.Tensor
     state_commit_lens: torch.Tensor
     boundary_commit_lens: torch.Tensor
     final_state_indices: torch.Tensor
     boundary_state_indices: torch.Tensor
     boundary_recovery_lens: torch.Tensor
-    A_log: torch.Tensor
-    dt_bias: torch.Tensor
-    lower_bound: float | None
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
@@ -977,11 +734,12 @@ class KDARecoverSSMCommitContext:
         for index, (layer, caches) in enumerate(zip(layers, self.cache_bindings)):
             if len(layer.kv_cache) != len(caches) or any(a is not b for a, b in zip(layer.kv_cache, caches)):
                 return False
-            records = getattr(layer, "recoverssm_records", None)
+            records = layer.recoverssm_records
             if (
-                records is None
-                or records.correction is not self.correction_caches[index]
+                records.correction is not self.correction_caches[index]
                 or records.key_gate is not self.kg_caches[index]
+                or records.decay_cache is not self.decay_caches[index]
+                or records.normalized_key_cache is not self.normalized_key_caches[index]
             ):
                 return False
         return True
@@ -1007,8 +765,6 @@ class KDARecoverSSMCommitContext:
             raise ValueError("KDA RecoverSSM commit requires at least one layer")
         if any(len(layer.kv_cache) != 2 for layer in layers):
             raise ValueError("KDA RecoverSSM requires convolution and checkpoint caches")
-        if any(getattr(layer, "recoverssm_records", None) is None for layer in layers):
-            raise ValueError("KDA RecoverSSM layers require request-indexed verify records")
         init_device_properties_triton()
 
         conv_states = [layer.kv_cache[0] for layer in layers]
@@ -1017,11 +773,6 @@ class KDARecoverSSMCommitContext:
         checkpoints = [layer.kv_cache[1] for layer in layers]
         correction_caches = [layer.recoverssm_records.correction for layer in layers]
         kg_caches = [layer.recoverssm_records.key_gate for layer in layers]
-        A_log = [layer.A_log.reshape(-1) for layer in layers]
-        dt_bias = [layer.dt_bias.view(layer.local_num_heads, layer.head_dim) for layer in layers]
-        lower_bounds = {layer.gate_lower_bound for layer in layers}
-        if len(lower_bounds) != 1:
-            raise ValueError("KDA RecoverSSM layers need matching gate bounds")
 
         state_ref = checkpoints[0]
         if state_ref.ndim != 4:
@@ -1063,10 +814,6 @@ class KDARecoverSSMCommitContext:
                 or kg_cache.stride()[1:] != kg_ref.stride()[1:]
             ):
                 raise ValueError(f"KDA RecoverSSM key/gate buffers need shape {expected_kg_shape}")
-        if any(param.shape != (num_heads,) for param in A_log):
-            raise ValueError("KDA RecoverSSM A_log shape is incompatible")
-        if any(param.shape != (num_heads, key_dim) for param in dt_bias):
-            raise ValueError("KDA RecoverSSM dt_bias shape is incompatible")
 
         conv_ref = conv_states[0]
         if conv_ref.ndim != 3:
@@ -1100,7 +847,29 @@ class KDARecoverSSMCommitContext:
                 device=device,
             )
 
+        decay_caches = tuple(layer.recoverssm_records.decay_cache for layer in layers)
+        normalized_key_caches = tuple(layer.recoverssm_records.normalized_key_cache for layer in layers)
+        # Commit keeps the base addresses captured here and indexes the buffers
+        # as dense BF16 [R, H, Q, K], so validate them before the capture.
+        expected_record_shape = (record_capacity, num_heads, spec_query_len, key_dim)
+        for record_cache in (*decay_caches, *normalized_key_caches):
+            if (
+                record_cache.shape != expected_record_shape
+                or record_cache.dtype != torch.bfloat16
+                or record_cache.device != state_ref.device
+                or not record_cache.is_contiguous()
+            ):
+                raise ValueError(
+                    f"KDA RecoverSSM record buffers need contiguous bfloat16 shape {expected_record_shape}"
+                )
+        decay_base_addrs = _base_addrs(decay_caches)
+        normalized_key_base_addrs = _base_addrs(normalized_key_caches)
+
         return cls(
+            decay_caches=decay_caches,
+            decay_base_addrs=decay_base_addrs,
+            normalized_key_caches=normalized_key_caches,
+            normalized_key_base_addrs=normalized_key_base_addrs,
             conv_states=tuple(conv_states),
             conv_state_base_addrs=_base_addrs(conv_states),
             conv_state_block_strides=_block_strides(conv_states),
@@ -1122,17 +891,12 @@ class KDARecoverSSMCommitContext:
             correction_cache_base_addrs=_base_addrs(correction_caches),
             correction_cache_block_strides=_block_strides(correction_caches),
             kg_caches=tuple(kg_caches),
-            kg_cache_base_addrs=_base_addrs(kg_caches),
-            kg_cache_block_strides=_block_strides(kg_caches),
             commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             state_commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             boundary_commit_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             final_state_indices=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             boundary_state_indices=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
             boundary_recovery_lens=torch.empty(max_num_reqs, dtype=torch.int32, device=device),
-            A_log=torch.stack(tuple(A_log)).contiguous(),
-            dt_bias=torch.stack(tuple(dt_bias)).contiguous(),
-            lower_bound=lower_bounds.pop(),
             spec_query_len=spec_query_len,
             conv_dim_stride=(
                 conv_ref.stride(1) if all(state.stride(1) == conv_ref.stride(1) for state in conv_states) else None
@@ -1229,29 +993,12 @@ class KDARecoverSSMCommitContext:
         # Most aligned decode steps do not cross a cache-block boundary. Recover
         # them without boundary matrices; only crossing requests use the full path.
         # Both kernels select requests on-device, without synchronizing graph replay.
-        grouped_commit = (
-            is_a5 and state_ref.dtype == torch.float32 and key_dim == value_dim == 128 and num_heads in (32, 64)
-        )
-        value_tile = RECOVERSSM_VALUE_TILE
-        if grouped_commit:
-            head_groups = num_heads // RECOVERSSM_COMMIT_HEAD_TILE
-            commit_kernel = _commit_kda_state_grouped_kernel
-            commit_options = {}
-        else:
-            if is_a5:
-                value_tile *= 2
-            # Runtime iteration keeps accumulator/merge matrices independent of window length.
-            bytes_per_row = RECOVERSSM_COMMIT_UB_MATRICES * block_k * matrix_element_size
-            # Reserve FP32 vector/temporary workspace in addition to matrices.
-            max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
-            value_tile = min(value_tile, 1 << (max_rows.bit_length() - 1))
-            head_groups = num_heads
-            commit_kernel = _commit_kda_state_kernel
-            commit_options = {"UNROLL_COMMIT": is_a5}
+        value_tile = RECOVERSSM_VALUE_TILE * 2 if is_a5 else RECOVERSSM_VALUE_TILE
+        bytes_per_row = RECOVERSSM_COMMIT_UB_MATRICES * block_k * matrix_element_size
+        max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
+        value_tile = min(value_tile, 1 << (max_rows.bit_length() - 1))
         block_v = min(triton.next_power_of_2(value_dim), value_tile)
-        # Explicit flat indexing keeps request rows outermost on both 3.2/3.6
-        # backends, balancing mixed boundary requests without a new static flag.
-        grid = (triton.cdiv(value_dim, block_v) * num_layers * head_groups * batch,)
+        grid = (triton.cdiv(value_dim, block_v) * num_layers * num_heads * batch,)
         commit_prefix_args = (
             state_ref,
             self.state_base_addrs,
@@ -1259,18 +1006,12 @@ class KDARecoverSSMCommitContext:
             correction_ref,
             self.correction_cache_base_addrs,
             self.correction_cache_block_strides,
-            self.kg_caches[0],
-            self.kg_cache_base_addrs,
-            self.kg_cache_block_strides,
-            self.A_log,
-            self.dt_bias,
             state_indices,
         )
         commit_suffix_args = (
             self.final_state_indices,
             self.boundary_state_indices,
             self.boundary_recovery_lens,
-            self.lower_bound or 0.0,
             NULL_BLOCK_ID,
             state_ref.stride(1),
             state_ref.stride(2),
@@ -1278,14 +1019,6 @@ class KDARecoverSSMCommitContext:
             correction_ref.stride(1),
             correction_ref.stride(2),
             correction_ref.stride(3),
-            self.kg_caches[0].stride(1),
-            self.kg_caches[0].stride(2),
-            self.kg_caches[0].stride(3),
-            self.A_log.stride(0),
-            self.A_log.stride(1),
-            self.dt_bias.stride(0),
-            self.dt_bias.stride(1),
-            self.dt_bias.stride(2),
             state_indices.stride(0),
             num_layers,
         )
@@ -1295,36 +1028,49 @@ class KDARecoverSSMCommitContext:
             BK=block_k,
             BV=block_v,
             NUM_HEADS=num_heads,
-            USE_LOWER_BOUND=self.lower_bound is not None,
+            decay_base_addrs_ptr=self.decay_base_addrs,
+            normalized_key_base_addrs_ptr=self.normalized_key_base_addrs,
             SPEC_QUERY_LEN=self.spec_query_len,
             num_warps=4,
             num_stages=2,
         )
-        commit_kernel[grid](
+        ordinary_options = {}
+        ordinary_meta = commit_meta
+        if is_a5:
+            grid = (get_vectorcore_num(),)
+            ordinary_options = {"batch": batch}
+            ordinary_meta = {**commit_meta, "num_stages": 1}
+        _commit_kda_state_kernel[grid](
             *commit_prefix_args,
             self.state_commit_lens if align_mode else self.commit_lens,
             *commit_suffix_args,
-            **commit_meta,
+            **ordinary_meta,
             ALIGN_MODE=False,
-            **commit_options,
+            **ordinary_options,
         )
         if align_mode:
             # Boundary snapshots need six matrices per head.
             bytes_per_row = RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES * block_k * matrix_element_size
-            if grouped_commit:
-                bytes_per_row *= RECOVERSSM_COMMIT_HEAD_TILE
             max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
             boundary_tile = min(RECOVERSSM_VALUE_TILE, 1 << (max_rows.bit_length() - 1))
             boundary_block_v = min(triton.next_power_of_2(value_dim), boundary_tile)
             boundary_meta = {**commit_meta, "BV": boundary_block_v}
-            commit_kernel[(triton.cdiv(value_dim, boundary_block_v) * num_layers * head_groups * batch,)](
+            boundary_grid = (
+                grid if is_a5 else (triton.cdiv(value_dim, boundary_block_v) * num_layers * num_heads * batch,)
+            )
+            _commit_kda_state_kernel[boundary_grid](
                 *commit_prefix_args,
                 self.boundary_commit_lens,
                 *commit_suffix_args,
                 **boundary_meta,
                 ALIGN_MODE=True,
-                **commit_options,
+                **ordinary_options,
             )
 
 
-__all__ = ["KDARecoverSSMCommitContext", "kda_recoverssm_verify"]
+__all__ = [
+    "KDARecoverSSMCommitContext",
+    "allocate_kda_decay_cache",
+    "allocate_kda_verify_caches",
+    "kda_recoverssm_verify",
+]

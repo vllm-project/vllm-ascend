@@ -54,12 +54,15 @@ ge::graphStatus Tiling4QsaUnionInputs(gert::TilingContext* context)
                 OP_LOGE(context, "QsaUnionInputs supports power-of-two topk up to 512"),
                 return ge::GRAPH_FAILED);
     const uint32_t width = UNION_SIZE * topk;
+    const uint32_t output_width = UNION_SIZE * (input_groups + 1);
 
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint64_t ub_size = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub_size);
-    const bool is_a3 = platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND910_93;
-    const uint32_t sort_tmp_bytes = is_a3 ? width * sizeof(int32_t) * 3 :
+    const auto soc_version = platform.GetSocVersion();
+    const bool uses_aicore_220 = soc_version == platform_ascendc::SocVersion::ASCEND910B ||
+                                soc_version == platform_ascendc::SocVersion::ASCEND910_93;
+    const uint32_t sort_tmp_bytes = uses_aicore_220 ? width * sizeof(int32_t) * 3 :
         AscendC::GetSortTmpSize(platform, width, sizeof(int32_t));
     const uint32_t prepare_vector_bytes =
         AlignUp32(input_groups * sizeof(int32_t));
@@ -70,7 +73,7 @@ ge::graphStatus Tiling4QsaUnionInputs(gert::TilingContext* context)
         static_cast<uint64_t>(width) * sizeof(int32_t) * 2 +
         sort_tmp_bytes + AlignUp32(input_groups * sizeof(int32_t)) +
         prepare_vector_bytes * 4 + prepare_mask_bytes * 2 +
-        (is_a3 ? width * sizeof(float) * 2 : 0) +
+        (uses_aicore_220 ? width * sizeof(float) * 2 : 0) +
         OUTPUT_TILE * (1 + BLOCK_Y) * sizeof(int32_t) +
         32 * sizeof(int32_t) + 512 * sizeof(int32_t) + RESERVED_UB_BYTES;
     OP_CHECK_IF(required_ub > ub_size,
@@ -91,6 +94,7 @@ ge::graphStatus Tiling4QsaUnionInputs(gert::TilingContext* context)
     tiling.set_input_groups(input_groups);
     tiling.set_topk(topk);
     tiling.set_width(width);
+    tiling.set_output_width(output_width);
     tiling.set_compact_row_stride(compact_columns);
     tiling.set_sort_tmp_bytes(sort_tmp_bytes);
     tiling.set_groups_per_core(groups_per_core);
@@ -107,7 +111,7 @@ ge::graphStatus Tiling4QsaUnionInputs(gert::TilingContext* context)
     context->SetTilingKey(0);
     // One 32-byte slot per group prevents multi-core false sharing while
     // publishing the compact union counts.
-    context->GetWorkspaceSizes(1)[0] = is_a3 ? 0 :
+    context->GetWorkspaceSizes(1)[0] = uses_aicore_220 ? 0 :
         static_cast<size_t>(platform.GetLibApiWorkSpaceSize()) +
         static_cast<size_t>(groups) * 8 * sizeof(int32_t);
     return ge::GRAPH_SUCCESS;

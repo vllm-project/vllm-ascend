@@ -15,7 +15,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import Buff
 # QoS range supported by the pooled KV store backends. A larger value
 # means a higher transfer priority.
 QOS_VALUE_MIN = 0
-QOS_VALUE_MAX = 4
+QOS_VALUE_MAX = 7
+QOS_WARNING_THRESHOLD = 4
 
 
 def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | None:
@@ -35,6 +36,30 @@ def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | No
             f"QoS must be an integer in [{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
         )
     return qos
+
+
+def query_block_hits(backend: Backend, keys_by_block: list[list[str]], max_transfer_blocks: int = 0) -> list[bool]:
+    """Query a cache group's physical keys in batches, then require every shard of each block."""
+    all_keys = [key for block_keys in keys_by_block for key in block_keys]
+    if not all_keys:
+        return []
+
+    keys_per_block = max(len(block_keys) for block_keys in keys_by_block)
+    batch_size = max_transfer_blocks * keys_per_block if max_transfer_blocks > 0 else len(all_keys)
+    readable: list[bool] = []
+    for start in range(0, len(all_keys), batch_size):
+        batch = all_keys[start : start + batch_size]
+        batch_readable = backend.batch_is_readable(batch)
+        if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
+            raise RuntimeError("Layerwise readability probe returned invalid results")
+        readable.extend(batch_readable)
+
+    block_hits = []
+    offset = 0
+    for block_keys in keys_by_block:
+        block_hits.append(all(readable[offset : offset + len(block_keys)]))
+        offset += len(block_keys)
+    return block_hits
 
 
 class BatchResultShapeError(RuntimeError):
@@ -130,6 +155,14 @@ class Backend(ABC):
         """Register typed ranges; Host buffers require checked registration."""
         pass
 
+    def unregister_kv_caches(self) -> None:
+        """Release backend-owned KV registrations before the device memory is unmapped."""
+        return None
+
+    def restore_kv_caches(self) -> None:
+        """Restore backend-owned KV registrations after the device memory is remapped."""
+        return None
+
     @abstractmethod
     def exists(self, keys: list[str]) -> list[int]:
         pass
@@ -145,7 +178,7 @@ class Backend(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not support batch_is_readable")
 
-    def batch_get_key_info(self, keys: list[str], *, for_load: bool = False):
+    def batch_get_key_info(self, keys: list[str]):
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
 
     def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:
