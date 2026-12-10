@@ -395,44 +395,25 @@ def test_validate_target_dcp_config_accepts_supported_configs(use_mla, pcp_size,
 
 
 @pytest.mark.parametrize(
-    "tp,pcp,dcp,valid",
-    [
-        (2, 1, 2, True),
-        (4, 1, 2, True),
-        (4, 1, 4, True),
-        (8, 1, 8, True),
-        (2, 1, 4, False),
-        (8, 1, 3, False),
-        (2, 2, 2, True),
-        (2, 2, 4, True),
-        (2, 2, 3, False),
-        (2, 4, 2, False),
-    ],
+    "pp,eager,speculation,valid",
+    [(1, True, False, True), (2, True, False, False), (1, False, False, False), (1, True, True, False)],
 )
-def test_validate_target_dcp_config_v41_producer(tp, pcp, dcp, valid, monkeypatch):
+def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", enforce_eager=True),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp,
-            decode_context_parallel_size=dcp,
-            pipeline_parallel_size=1,
-            prefill_context_parallel_size=pcp,
-            cp_kv_cache_interleave_size=128,
-        ),
-        cache_config=SimpleNamespace(block_size=128),
+        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", enforce_eager=eager),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2, pipeline_parallel_size=pp),
         kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
         attention_config=SimpleNamespace(backend=None),
-        speculative_config=None,
+        speculative_config=SimpleNamespace() if speculation else None,
     )
-    if not valid:
-        expected = "requires DCP to divide TP" if pcp == 1 else "requires DCP equal to PCP"
-        with pytest.raises(ValueError, match=expected):
-            _validate_target_dcp_config(config)
-    else:
+    if valid:
         _validate_target_dcp_config(config)
+    else:
+        with pytest.raises(ValueError, match="Producer DCP requires"):
+            _validate_target_dcp_config(config)
 
 
 def test_producer_dcp_dispatch_uses_registered_target_adapter(monkeypatch):
@@ -468,39 +449,41 @@ def test_producer_dcp_dispatch_uses_registered_target_adapter(monkeypatch):
     adapter.assert_called_once()
 
 
-@pytest.mark.parametrize("packed,stripe,error", [(False, 128, "A5 packed"), (True, 64, "one full cache block")])
-def test_v41_producer_dcp_rejects_incompatible_cache(monkeypatch, packed, stripe, error):
+def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
-    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: packed)
-    config = SimpleNamespace(
-        attention_config=SimpleNamespace(backend=None),
-        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=stripe),
-        cache_config=SimpleNamespace(block_size=128),
-    )
-    with pytest.raises(ValueError, match=error):
-        cache_config.validate_producer_dcp_cache_layout(config)
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
+    with pytest.raises(ValueError, match="A5 packed"):
+        cache_config.validate_producer_dcp_cache_layout(SimpleNamespace())
 
 
 @pytest.mark.parametrize("interleave,valid", [(None, True), (1, False), (64, False), (128, True)])
-def test_v41_dcp_interleave_default_and_explicit(monkeypatch, interleave, valid):
+def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interleave, valid):
     from vllm_ascend.models.deepseek_v41 import cache_config
     from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
+    from vllm_ascend.utils import refresh_block_size
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
-    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=128, interleave=interleave)
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", interleave=interleave)
     config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer")
+    config.model_config.hf_config.model_type = "deepseek_v41"
     config.attention_config.backend = None
-    if not valid:
-        with pytest.raises(ValueError, match="one full cache block"):
-            cache_config.validate_producer_dcp_cache_layout(config)
-        return
+    config.scheduler_config.enable_chunked_prefill = True
+    config.speculative_config = None
+    assert config.cache_config.block_size == 64
     cache_config.validate_producer_dcp_cache_layout(config)
+    refresh_block_size(config)
+    assert config.cache_config.block_size == 128
+    if not valid:
+        with pytest.raises(ValueError, match="match the KV cache block size"):
+            _validate_initial_dcp_kv_interleave(config)
+        return
+    _validate_initial_dcp_kv_interleave(config)
     layout = SimpleNamespace(block_size=128, prefix_cacheable=True)
     groups = [SimpleNamespace(kv_cache_spec=layout)] if vllm_version_is("0.34.0") else [layout]
     adjust_dcp_kv_cache_interleave_size(config, groups)
     assert config.parallel_config.cp_kv_cache_interleave_size == 128
-    cache_config.validate_producer_dcp_cache_layout(config)
+    _validate_initial_dcp_kv_interleave(config)
 
 
 def test_v41_producer_dcp_rejects_explicit_flashmla(monkeypatch):

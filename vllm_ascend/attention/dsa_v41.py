@@ -1240,12 +1240,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         return self.build_req_metadata(common, num_actual_reqs, **kwargs)
 
     def build_req_metadata(
-        self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
+        self,
+        common,
+        num_actual_reqs: int,
+        *,
+        build_query: bool = True,
+        update_cache: bool = True,
+        build_dcp_read_layout: bool = True,
+        **kwargs,
     ) -> AscendDSAV41Metadata:
         """Preserve the generic non-PCP and legacy CP metadata contract."""
-        req = self._new_req_metadata(
-            common, num_actual_reqs, build_dcp_read_layout=kwargs.get("build_dcp_read_layout", True)
-        )
+        req = self._new_req_metadata(common, num_actual_reqs, build_dcp_read_layout=build_dcp_read_layout)
         self._prepare_cache_lengths(common, req, **kwargs)
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)
@@ -1608,11 +1613,16 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
     """
 
     def build_req_metadata(
-        self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
+        self,
+        common,
+        num_actual_reqs: int,
+        *,
+        build_query: bool = True,
+        update_cache: bool = True,
+        build_dcp_read_layout: bool = True,
+        **kwargs,
     ) -> AscendDSAV41Metadata:
-        req = self._new_req_metadata(
-            common, num_actual_reqs, build_dcp_read_layout=kwargs.get("build_dcp_read_layout", True)
-        )
+        req = self._new_req_metadata(common, num_actual_reqs, build_dcp_read_layout=build_dcp_read_layout)
         self._prepare_cache_lengths(common, req, **kwargs)
         if self._build_query_metadata and build_query:
             self._build_attention_query(common, req, **kwargs)
@@ -1834,11 +1844,16 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     """Indexer: QLI queries and compressed index-cache writes, without SMLA."""
 
     def build_req_metadata(
-        self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
+        self,
+        common,
+        num_actual_reqs: int,
+        *,
+        build_query: bool = True,
+        update_cache: bool = True,
+        build_dcp_read_layout: bool = True,
+        **kwargs,
     ) -> AscendDSAV41Metadata:
-        req = self._new_req_metadata(
-            common, num_actual_reqs, build_dcp_read_layout=kwargs.get("build_dcp_read_layout", True)
-        )
+        req = self._new_req_metadata(common, num_actual_reqs, build_dcp_read_layout=build_dcp_read_layout)
         self._prepare_cache_lengths(common, req, **kwargs)
         if self._build_query_metadata and build_query:
             self._build_indexer_query(common, req, **kwargs)

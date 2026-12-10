@@ -2607,16 +2607,8 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 def _validate_producer_dcp_config(vllm_config: VllmConfig, model_config: ModelConfig) -> None:
     parallel = vllm_config.parallel_config
     transfer = getattr(vllm_config, "kv_transfer_config", None)
-    tp = parallel.tensor_parallel_size
-    pcp = parallel.prefill_context_parallel_size
-    dcp = parallel.decode_context_parallel_size
-    if pcp == 1 and tp % dcp:
-        raise ValueError("Producer with PCP=1 requires DCP to divide TP.")
-    if pcp > 1 and dcp not in (pcp, pcp * tp):
-        raise ValueError("Producer with PCP>1 requires DCP equal to PCP or PCP*TP.")
     if not (
-        dcp > 1
-        and parallel.pipeline_parallel_size == 1
+        parallel.pipeline_parallel_size == 1
         and transfer is not None
         and transfer.is_kv_producer
         and not transfer.is_kv_consumer

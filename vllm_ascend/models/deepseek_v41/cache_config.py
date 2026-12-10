@@ -57,15 +57,6 @@ def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
     if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
         raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
 
-    interleave = config.parallel_config.cp_kv_cache_interleave_size
-    if interleave != config.cache_config.block_size:
-        from vllm_ascend.platform import allows_dcp_kv_interleave_auto_resolution
-
-        if interleave == 1 and allows_dcp_kv_interleave_auto_resolution(config):
-            # Global cache planning selects the block size before worker initialization.
-            return
-        raise ValueError("V4.1 producer DCP requires one full cache block per stripe.")
-
 
 def make_swa_cache_spec(
     *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
