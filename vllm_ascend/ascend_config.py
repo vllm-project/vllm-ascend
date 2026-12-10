@@ -688,7 +688,12 @@ class TreeSpecConfig:
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
-        if spec is None or not spec.use_dflash() or draft is None or "DFlash2DraftModel" not in draft.architectures:
+        if (
+            spec is None
+            or spec.method != "dflash"
+            or draft is None
+            or "DFlash2DraftModel" not in (draft.architectures or ())
+        ):
             raise ValueError("MegaTree requires a DFlash2 draft model")
         import torch
 

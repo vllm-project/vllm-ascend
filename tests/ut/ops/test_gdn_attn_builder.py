@@ -54,6 +54,53 @@ from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
 from vllm_ascend.utils import vllm_version_is
 
 
+def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch):
+    builder = AscendGDNHostMetadataBuilder.__new__(AscendGDNHostMetadataBuilder)
+    cache_fields = {"mamba_cache_mode": "none"} if vllm_version_is("0.34.0") else {"enable_prefix_caching": False}
+    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(**cache_fields))
+    builder.kv_cache_spec = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
+    builder.num_speculative_blocks = 2
+    builder.spec_tree_slots = 3
+    builder.spec_conv_width = 2
+    builder._using_full_tree_inputs = True
+    builder._full_tree_request_id = "request"
+    monkeypatch.setattr(builder, "_finalize_metadata", lambda metadata: metadata)
+    pages = torch.tensor([[7, 11, 19]], dtype=torch.int32)
+    tree = SimpleNamespace(
+        request_id="request",
+        rows=1,
+        slots=3,
+        conv_width=2,
+        conv_window_rows=torch.tensor([[0, 0], [0, 1], [0, 2]], dtype=torch.int32),
+        conv_prefix_src=torch.tensor([0], dtype=torch.int32),
+        _written_graph_inputs=set(),
+        page_batch=None,
+        bind_init_state_indices=lambda table: table[:, [0, 0, 1]],
+    )
+    accepted = torch.tensor([2], dtype=torch.int32)
+    builder.num_accepted_tokens = torch.zeros_like(accepted)
+    spec = SimpleNamespace(
+        conv_window_rows=torch.zeros_like(tree.conv_window_rows),
+        conv_prefix_src=torch.zeros_like(tree.conv_prefix_src),
+        spec_causal_conv1d=SimpleNamespace(cache_indices=None),
+        init_state_indices=torch.zeros_like(pages),
+    )
+    builder._full_tree_metadata = SimpleNamespace(
+        num_accepted_tokens=builder.num_accepted_tokens,
+        spec_state_indices_tensor=torch.zeros_like(pages),
+        spec_decode_metadata=spec,
+    )
+
+    metadata = builder.try_refresh_tree_group(pages, torch.tensor([32], dtype=torch.int32), tree, accepted)
+
+    assert metadata is builder._full_tree_metadata
+    torch.testing.assert_close(metadata.spec_state_indices_tensor, pages)
+    torch.testing.assert_close(spec.init_state_indices, torch.tensor([[7, 7, 11]], dtype=torch.int32))
+    torch.testing.assert_close(metadata.num_accepted_tokens, accepted)
+    torch.testing.assert_close(spec.conv_window_rows, tree.conv_window_rows)
+    assert spec.spec_causal_conv1d.cache_indices is metadata.spec_state_indices_tensor
+
+
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("pcp_size,pcp_rank", [(1, 0), (2, 0), (2, 1)])
 @pytest.mark.parametrize("has_initial", [[False], [True], [False, False], [True, False, True]])

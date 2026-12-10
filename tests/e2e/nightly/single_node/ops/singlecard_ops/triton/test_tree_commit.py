@@ -12,8 +12,8 @@ from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 
-@pytest.mark.parametrize("budget", [3, 16, 32, 128])
-def test_accepted_path_moves_match_snapshot_reference(budget):
+@pytest.mark.parametrize(("budget", "kernel_block_size"), [(3, 8), (16, 8), (32, 4), (128, 8)])
+def test_accepted_path_moves_match_snapshot_reference(budget, kernel_block_size):
     device = "npu"
     slots, prefix, block_size, draft_depth = budget + 1, 7, 8, 15
     # Logical positions 8 and 9 are destinations. Node 2 is initially at
@@ -24,7 +24,7 @@ def test_accepted_path_moves_match_snapshot_reference(budget):
     block_ids = list(range(page_count, 0, -1))
     head_dim = 128
     rows = torch.arange((page_count + 1) * block_size, dtype=torch.float32)
-    key_snapshot = rows[:, None].expand(-1, head_dim).reshape(page_count + 1, block_size, 1, head_dim)
+    key_snapshot = rows[:, None].expand(-1, head_dim).reshape(-1, kernel_block_size, 1, head_dim)
     value_snapshot = -key_snapshot
     keys, values = key_snapshot.contiguous().npu(), value_snapshot.contiguous().npu()
     query_snapshot = torch.arange(slots, dtype=torch.float32)[:, None].repeat(1, head_dim)
@@ -41,6 +41,7 @@ def test_accepted_path_moves_match_snapshot_reference(budget):
     runner = SimpleNamespace(
         num_speculative_steps=draft_depth,
         max_model_len=page_count * block_size,
+        kernel_block_sizes=[kernel_block_size],
         compilation_config=SimpleNamespace(
             static_forward_context={"attention": SimpleNamespace(kv_cache=(keys, values))},
         ),
@@ -51,7 +52,7 @@ def test_accepted_path_moves_match_snapshot_reference(budget):
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[SimpleNamespace(layer_names=["attention"], kv_cache_spec=SimpleNamespace())],
         ),
-        block_tables=SimpleNamespace(block_tables=[SimpleNamespace(gpu=block_table)], kernel_block_sizes=[block_size]),
+        block_tables=SimpleNamespace(block_tables=[SimpleNamespace(gpu=block_table)], block_sizes=[block_size]),
         cudagraph_manager=SimpleNamespace(hidden_states=query_rows, aux_hidden_states=[]),
     )
     batch = SimpleNamespace(
@@ -76,7 +77,7 @@ def test_accepted_path_moves_match_snapshot_reference(budget):
 
     def physical_slot(position):
         page, offset = divmod(position, block_size)
-        return block_ids[page], offset
+        return divmod(block_ids[page] * block_size + offset, kernel_block_size)
 
     expected_keys, expected_values = key_snapshot.clone(), value_snapshot.clone()
     expected_queries, expected_positions = query_snapshot.clone(), positions_snapshot.clone()

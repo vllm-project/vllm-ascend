@@ -49,10 +49,24 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     _selector_walk_kernel_ascend,
 )
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
+from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
 
 def _loader_config(**fields):
     return make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
+
+
+@pytest.mark.parametrize("block_size_kwargs", [{}, {"kernel_block_sizes": [128]}])
+def test_tree_speculator_passes_kernel_block_sizes_to_parent(block_size_kwargs):
+    speculator = AscendDFlash2TreeSpeculator.__new__(AscendDFlash2TreeSpeculator)
+    target_args = tuple(object() for _ in range(5))
+    with patch.object(AscendDFlashSpeculator, "set_attn", autospec=True) as set_attn:
+        speculator.set_attn(*target_args, **block_size_kwargs)
+
+    set_attn.assert_called_once_with(
+        speculator, *target_args, kernel_block_sizes=block_size_kwargs.get("kernel_block_sizes")
+    )
+    assert speculator.supports_decode_metadata_update is False
 
 
 @pytest.mark.parametrize(

@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
-from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 if TYPE_CHECKING:
@@ -152,6 +153,7 @@ class TreeCommitCoordinator:
             kv["bt_bases"],
             kv["bt_strides"],
             kv["bt_block_size"],
+            kv["bt_kernel_block_size"],
             kv["bt_width"],
             q_bases,
             q_strides,
@@ -193,7 +195,7 @@ def _group_is_linear_token_cache(group) -> bool:
     """Only ordinary token caches participate in slot relocation."""
     if any("state_cache" in name for name in group.layer_names):
         return False
-    spec = group.kv_cache_spec
+    spec = get_group_layout(group)
     if isinstance(spec, (CircularBufferSpec, MambaSpec)) or getattr(spec, "cache_role", None):
         return False
     inner = getattr(spec, "kv_cache_specs", None)
@@ -234,16 +236,19 @@ def _build_kv_tables(runner):
     """
     ctx = runner.compilation_config.static_forward_context
     draft_names = set(runner.speculator.draft_attn_layer_names)
-    groups = []  # (block table gpu tensor, block size)
+    groups = []  # (block table gpu tensor, manager block size, kernel block size)
     layers = []  # (cache tensor, group slot)
     seen = set()
     for group_id, group in enumerate(runner.kv_cache_config.kv_cache_groups):
         if not _group_is_linear_token_cache(group):
             continue
         block_table = runner.block_tables.block_tables[group_id].gpu
-        block_size = runner.block_tables.kernel_block_sizes[group_id]
+        block_size = runner.block_tables.block_sizes[group_id]
+        kernel_block_size = runner.kernel_block_sizes[group_id]
+        if block_size % kernel_block_size:
+            raise RuntimeError("Target KV manager block size must be a multiple of the kernel block size")
         slot = len(groups)
-        groups.append((block_table, block_size))
+        groups.append((block_table, block_size, kernel_block_size))
         for layer_name in group.layer_names:
             if layer_name in draft_names:
                 continue
@@ -261,7 +266,7 @@ def _build_kv_tables(runner):
                 if key in seen:
                     continue
                 seen.add(key)
-                if tensor.shape[1] != block_size:
+                if tensor.shape[1] != kernel_block_size:
                     raise RuntimeError("Target KV page size differs from block-table metadata")
                 if tensor.stride(1) != math.prod(tensor.shape[2:]):
                     raise RuntimeError("Target KV cache rows are not contiguous")
@@ -282,10 +287,11 @@ def _build_kv_tables(runner):
         "widths": torch.tensor([math.prod(t.shape[2:]) for t, _ in layers], dtype=torch.int32, device=device),
         "capacity": torch.tensor([t.shape[0] for t, _ in layers], dtype=torch.int32, device=device),
         "group": torch.tensor([slot for _, slot in layers], dtype=torch.int32, device=device),
-        "bt_bases": _int64([bt.data_ptr() for bt, _ in groups], device),
-        "bt_strides": _int64([bt.stride(0) for bt, _ in groups], device),
-        "bt_block_size": torch.tensor([bs for _, bs in groups], dtype=torch.int32, device=device),
-        "bt_width": torch.tensor([bt.shape[1] for bt, _ in groups], dtype=torch.int32, device=device),
+        "bt_bases": _int64([bt.data_ptr() for bt, _, _ in groups], device),
+        "bt_strides": _int64([bt.stride(0) for bt, _, _ in groups], device),
+        "bt_block_size": torch.tensor([bs for _, bs, _ in groups], dtype=torch.int32, device=device),
+        "bt_kernel_block_size": torch.tensor([bs for _, _, bs in groups], dtype=torch.int32, device=device),
+        "bt_width": torch.tensor([bt.shape[1] for bt, _, _ in groups], dtype=torch.int32, device=device),
         "layers": len(layers),
         "max_row": width,
         "dtype": dtype,

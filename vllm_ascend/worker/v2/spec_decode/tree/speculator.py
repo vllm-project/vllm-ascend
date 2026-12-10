@@ -130,6 +130,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
+        kernel_block_sizes: list[int] | None = None,
     ) -> None:
         super().set_attn(
             model_state,
@@ -137,6 +138,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             block_tables,
             target_input_buffers,
             target_attn_groups,
+            kernel_block_sizes=kernel_block_sizes,
         )
         self.supports_decode_metadata_update = False
 

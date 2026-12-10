@@ -18,7 +18,7 @@ MegaTree uses Triton to select draft nodes, verify each node on its own ancestor
 | Construction | Candidate token IDs, sorted FP32 edge scores and corresponding candidate slots, plus a budget-sized `TreeLayout`. | Fills `TreeLayout` in place. Its token, parent, depth and link tables hold integer indices, and visibility is boolean. |
 | Convolution | Activations `[tokens, channels]`, weights `[channels, width]`, a paged state, and integer window, prefix and page indices. | Returns the convolved activations and updates the running history and per-node cache columns in place. |
 | Verification | BF16 q/k/v and beta, optional FP32 gate, dense state pages, and integer row counts and page indices. | Returns BF16 per-node activations and updates the selected state pages in place. |
-| Commit | Accepted node IDs, request-slot mapping, pre-commit token counts, physical block tables, and mutable KV, query and history buffers. | Compacts accepted KV and graph-backed query rows in place and updates positions and accepted-path history. |
+| Commit | Accepted node IDs, request-slot mapping, pre-commit token counts, manager block tables, kernel block sizes, and mutable KV, query and history buffers. | Compacts accepted KV and graph-backed query rows in place and updates positions and accepted-path history. Manager block IDs are translated to kernel pages when the two block sizes differ. |
 
 ## Constraints
 

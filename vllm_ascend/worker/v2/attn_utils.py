@@ -77,6 +77,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
+    LegacyMambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
@@ -115,7 +116,7 @@ from vllm_ascend.worker.utils import (
     get_single_raw_mla_backing,
     make_page_strided_cache_view,
 )
-from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import widen_mamba_spec_for_tree
+from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import tree_state_slot_count, widen_mamba_spec_for_tree
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup
@@ -124,7 +125,7 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
@@ -184,7 +185,24 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
         if isinstance(spec, MambaSpec):
-            spec = widen_mamba_spec_for_tree(spec, vllm_config)
+            tree_slots = tree_state_slot_count(vllm_config)
+            if tree_slots is not None:
+                tree_blocks = tree_slots - 1
+                if vllm_version_is("0.34.0"):
+                    assert isinstance(spec, LegacyMambaSpec)
+                    if spec.num_speculative_blocks < tree_blocks:
+                        spec = replace(spec, num_speculative_blocks=tree_blocks)
+                else:
+                    layer_config = configs[layer_name]
+                    manager = layer_config.manager_config
+                    params = manager.params
+                    assert isinstance(params, MambaManager.Params)
+                    if params.num_speculative_blocks < tree_blocks:
+                        configs[layer_name] = replace(
+                            layer_config,
+                            manager_config=manager.replace_params(num_speculative_blocks=tree_blocks),
+                        )
+                spec = widen_mamba_spec_for_tree(spec, vllm_config, tree_slots)
 
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.

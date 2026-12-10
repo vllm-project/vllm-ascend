@@ -1348,7 +1348,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         accepted_tokens: torch.Tensor | None,
         num_actual_reqs: int | None,
     ) -> tuple | None:
-        """Identify a pure MRV2 decode layout using host metadata only."""
+        """Identify a pure MRV2 linear decode layout using host metadata only."""
+        # A shape match does not imply a tree match. The linear cache does
+        # not refresh parent-state pages or convolution history for each step.
+        if self.spec_tree_slots is not None:
+            return None
         if not (self.supports_update_block_table and self.use_full_cuda_graph and self.use_spec_decode):
             return None
         if draft_tokens is None or accepted_tokens is None or draft_tokens.device.type != "cpu":
@@ -2558,11 +2562,10 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         # All shape-only fields are still valid in the builder's capture
         # buffers. Refresh every data-dependent field from this group's pages.
         spec = metadata.spec_decode_metadata
-        table = mamba_get_block_table_tensor(
+        table = self._get_mamba_block_table(
             block_table,
             seq_lens,
-            self.kv_cache_spec,
-            self.vllm_config.cache_config.mamba_cache_mode,
+            get_mamba_cache_mode(self.vllm_config.cache_config),
         )
         pool = id(self.num_accepted_tokens)
         if not self._using_full_tree_inputs or pool not in tree._written_graph_inputs:
