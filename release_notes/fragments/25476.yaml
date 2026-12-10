@@ -1,0 +1,8 @@
+pr: 25476
+entries:
+  - category: feature
+    text: >-
+      Users can now enable Mooncake Store SSD offload for encoder-only
+      ECMooncakeConnector producers with cross_encoder_cache=true,
+      mooncake_protocol="ascend", and ec_buffer_device="npu". This opt-in
+      feature requires a vLLM build with the matching Store-loading APIs.
