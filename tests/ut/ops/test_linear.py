@@ -463,14 +463,7 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
 
 
 class TestAscendReplicatedLinear(BaseLinearTest):
-    def test_init_disable_tp(self):
-        linear = AscendReplicatedLinear(
-            input_size=16,
-            output_size=8,
-        )
-        self.assertTrue(isinstance(linear.quant_method, AscendUnquantizedLinearMethod))
-
-    def test_init_without_disable_tp(self):
+    def test_init(self):
         linear = AscendReplicatedLinear(
             input_size=16,
             output_size=8,
@@ -743,6 +736,90 @@ class TestAscendDCPGroupColumnParallelLinear(unittest.TestCase):
                 expected_local *= scales[local_slice].flatten()
                 torch.testing.assert_close(local_result, expected_local)
                 matmul.assert_called_once()
+
+
+class TestPrequantizedInput(unittest.TestCase):
+    def setUp(self):
+        self.activation = (torch.ones(2, 4, dtype=torch.int8), torch.ones(2, 1))
+
+    def test_unrelated_tuples_follow_upstream_dispatch(self):
+        x, scale = self.activation
+        for cls, activation in (
+            (linear.AscendMergedColumnParallelLinear, (x,)),
+            (linear.AscendColumnParallelLinear, (None, scale)),
+            (linear.AscendRowParallelLinear, (x, None)),
+        ):
+            layer = cls.__new__(cls)
+            torch.nn.Module.__init__(layer)
+            layer.custom_op = None
+            with self.subTest(layer=cls.__name__), patch.object(cls.__base__, "forward") as forward:
+                self.assertIs(layer.forward(activation), forward.return_value)
+                forward.assert_called_once_with(activation)
+
+    def _check_forward(self, cls, activation, *, size=2, rank=0, communicate=True, skip=False, return_bias=True):
+        layer = SimpleNamespace(
+            custom_op=None,
+            quant_method=mock.Mock(),
+            bias=torch.ones(4),
+            tp_size=size,
+            skip_bias_add=skip,
+            return_bias=return_bias,
+        )
+        if cls is linear.AscendRowParallelLinear:
+            layer.tp_rank = rank
+            layer.input_is_parallel = True
+            layer.reduce_results = communicate
+            collective = "tensor_model_parallel_all_reduce"
+        else:
+            layer.gather_output = communicate
+            collective = "tensor_model_parallel_all_gather"
+        with patch.object(linear_op, collective) as collect:
+            result = cls.forward(layer, activation)
+        layer.quant_method.apply.assert_called_once_with(layer, activation, bias=None if skip or rank else layer.bias)
+        output = layer.quant_method.apply.return_value
+        if communicate and size > 1:
+            collect.assert_called_once_with(output)
+            output = collect.return_value
+        else:
+            collect.assert_not_called()
+        if return_bias:
+            result, bias = result
+            self.assertIs(bias, layer.bias if skip else None)
+        self.assertIs(result, output)
+
+    def test_column_contract(self):
+        self._check_forward(linear.AscendMergedColumnParallelLinear, self.activation, skip=True)
+        self._check_forward(linear.AscendColumnParallelLinear, self.activation, size=1)
+        self._check_forward(linear.AscendColumnParallelLinear, self.activation, communicate=False, return_bias=False)
+
+    def test_row_contract(self):
+        row = linear.AscendRowParallelLinear
+        prepared = linear.PreparedLinearInput(*self.activation, torch.bfloat16)
+        self._check_forward(row, self.activation)
+        self._check_forward(row, prepared, rank=1, return_bias=False)
+        self._check_forward(row, self.activation, communicate=False, skip=True)
+        self._check_forward(row, prepared, size=1, return_bias=False)
+
+    def test_reject_unsharded_scales(self):
+        layer = SimpleNamespace(custom_op=None, input_is_parallel=False, tp_size=2)
+        with self.assertRaisesRegex(ValueError, "sharded"):
+            linear.AscendRowParallelLinear.forward(layer, self.activation)
+
+    def test_tensor_uses_upstream_flatten(self):
+        from vllm.model_executor.layers import linear as upstream_linear
+
+        if not hasattr(upstream_linear, "apply_flattened"):
+            self.skipTest("This vLLM version predates apply_flattened")
+        layer = linear.AscendMergedColumnParallelLinear.__new__(linear.AscendMergedColumnParallelLinear)
+        torch.nn.Module.__init__(layer)
+        layer.custom_op = None
+        layer.bias = None
+        layer.skip_bias_add = layer.return_bias = layer.gather_output = False
+        layer.quant_method = mock.Mock()
+        layer.quant_method.apply.side_effect = lambda _, x, bias: x
+        x = torch.randn(2, 3, 4)
+        torch.testing.assert_close(layer.forward(x), x)
+        self.assertEqual(layer.quant_method.apply.call_args.args[1].shape, (6, 4))
 
 
 if __name__ == "__main__":

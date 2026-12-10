@@ -294,7 +294,7 @@ POOL_PROMPT_TOKENS = int(os.environ.get("DSV41_POOL_PROMPT_TOKENS", 16388))
 POOL_MAX_NUM_BATCHED_TOKENS = int(os.environ.get("DSV41_POOL_MAX_NUM_BATCHED_TOKENS", 16384))
 # DeepSeek-V4.1-Flash.md:1684.  V4.1 keeps the block size its cache was built
 # with; the platform hook deliberately does not override it
-# (tests/ut/test_platform.py:2197-2223).
+# (tests/ut/platform/test_platform.py:2197-2223).
 POOL_BLOCK_SIZE = int(os.environ.get("DSV41_POOL_BLOCK_SIZE", 128))
 # max_model_len has to cover the whole prompt plus its generated tail.  Derived
 # rather than written as a bare number: one full prefill chunk (the 16K-class

@@ -14,6 +14,6 @@ caches on newer PyTorch releases. Ordinary AOT caching and ACL Graph modes
 remain available; no configuration change is required. Existing Mega AOT
 cache entries are bypassed, so the first startup after upgrading may recompile.
 
-**Note:** Some environment variables are being migrated to `--additional-config` options. These environment variables are still supported during the migration period, and it is recommended to use `--additional-config` for new deployments. See [Additional Configuration](additional_config.md) for details.
+**Note:** Some environment variables have been migrated to `--additional-config` options and removed from the runtime. Use `--additional-config` for new deployments. See [Additional Configuration](additional_config.md) for details.
 
 {{ include_code('vllm_ascend/envs.py', start_after='begin-env-vars-definition', end_before='end-env-vars-definition') }}

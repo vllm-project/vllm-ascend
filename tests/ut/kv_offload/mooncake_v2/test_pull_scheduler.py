@@ -1676,13 +1676,14 @@ def test_heartbeat_logs_batch_outcomes_outside_state_lock(monkeypatch) -> None:
 
     logger = MagicMock()
     logger.debug.side_effect = record
-    logger.error.side_effect = record
+    logger.warning.side_effect = record
     monkeypatch.setattr(pull_scheduler, "logger", logger)
     thread._handle_heartbeat(("extend", "unchanged", "expired", "missing"))
 
     assert messages == [
         "MooncakeHeartbeat event=process engine_id=engine-p received=4 extended=1 unchanged=1 expired=1 unknown=1",
         "Force freed expired Mooncake request expired after KV lease expired; "
+        "coordinator retries may also leave KV from an earlier attempt pending cleanup until lease expiry; "
         "MooncakeHeartbeat event=lease_finish engine_id=engine-p request_id=expired "
         "reason=expired expired_by_s=0.000 action=queued_for_release",
     ]
@@ -1690,7 +1691,8 @@ def test_heartbeat_logs_batch_outcomes_outside_state_lock(monkeypatch) -> None:
     assert thread.delayed_free_requests == {"unchanged": 40.0}
     assert thread.get_and_clear_finished_requests() == {"expired"}
     assert len(messages) == 2  # Reaping must not log the same expiry twice.
-    logger.warning.assert_not_called()  # An unknown heartbeat is not an error.
+    logger.warning.assert_called_once()  # Only expiry warns; an unknown heartbeat does not.
+    logger.error.assert_not_called()
     thread._handle_heartbeat(())
     assert messages[-1].endswith("received=0 extended=0 unchanged=0 expired=0 unknown=0")
 
@@ -1725,12 +1727,19 @@ def test_lease_finish_logs_once_outside_state_lock(monkeypatch, finish, renewed)
 
     ends = [message for message in messages if "event=lease_finish" in message]
     reason = "reason=done" if finish == "done" else "reason=expired expired_by_s=0.500"
-    prefix = "" if finish == "done" else "Force freed expired Mooncake request request after KV lease expired; "
+    prefix = (
+        ""
+        if finish == "done"
+        else "Force freed expired Mooncake request request after KV lease expired; "
+        "coordinator retries may also leave KV from an earlier attempt pending cleanup until lease expiry; "
+    )
     assert ends == [
         f"{prefix}MooncakeHeartbeat event=lease_finish engine_id=engine-p "
         f"request_id=request {reason} action=queued_for_release"
     ]
-    assert logger.error.call_count == (0 if finish == "done" else 1)
+    logger.error.assert_not_called()
+    # The duplicate DONE warns in every case; expiry adds one warning.
+    assert logger.warning.call_count == (1 if finish == "done" else 2)
 
 
 def test_heartbeat_logs_only_successfully_sent_batches(monkeypatch) -> None:

@@ -528,6 +528,7 @@ def test_layerwise_store_does_not_receive_sibling_hit_length():
     scheduler = SimpleNamespace(
         kv_cache_group_ids=[0],
         _unfinished_requests={},
+        _newly_allocated_req_ids=set(),
         load_specs={request.request_id: load_spec},
     )
     update = BaseKVPoolScheduler.update_state_after_alloc

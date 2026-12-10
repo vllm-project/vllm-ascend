@@ -3,6 +3,7 @@
 """DeepGEMM MegaMHC for the DeepSeek V4.1 shifted-mix contract."""
 
 import torch
+from vllm.utils.math_utils import round_up
 
 from vllm_ascend.third_party.deepgemm import load_deepgemm
 
@@ -89,6 +90,54 @@ def mega_mhc_into(
 @mega_mhc.register_fake
 def _fake_mega_mhc(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations):
     return _new_outputs(residual, x, post, comb, pre)
+
+
+@torch.library.custom_op("vllm_ascend::dsv41_deepgemm_mhc_qkv", mutates_args=())
+def mega_mhc_qkv(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    projection: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    gamma: torch.Tensor,
+    norm_eps: float,
+    hc_eps: float,
+    iterations: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    activation, gemm_scale = _new_qkv_inputs(x)
+    outputs = mega_mhc_into(
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        projection,
+        scale,
+        base,
+        gamma,
+        norm_eps,
+        hc_eps,
+        iterations,
+        out_fp8=activation,
+        out_gemm_scale=gemm_scale,
+    )
+    return (*outputs, activation, gemm_scale)
+
+
+@mega_mhc_qkv.register_fake
+def _fake_mega_mhc_qkv(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations):
+    return (*_new_outputs(residual, x, post, comb, pre), *_new_qkv_inputs(x))
+
+
+def _new_qkv_inputs(x):
+    rows, hidden = x.shape
+    activation = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+    # Align the scale column stride while keeping the actual GEMM row count.
+    gemm_scale = torch.empty_strided((rows, hidden // 64), (1, round_up(rows, 32)), dtype=torch.int16, device=x.device)
+    return activation, gemm_scale
 
 
 def _new_outputs(residual, x, post, comb, pre):
