@@ -19,4 +19,4 @@ from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_tra
 )
 @pytest.mark.parametrize(("case", "packed"), pytest_model_cases("npu_ipc", model_cases=KIMI_CASES))
 def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool):
-    run_npu_ipc_weight_transfer_transaction(case, packed)
+    run_npu_ipc_weight_transfer_transaction(case, packed, distinct_updates=True)

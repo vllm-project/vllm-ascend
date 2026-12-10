@@ -307,12 +307,25 @@ GLM51_CASE = WeightUpdateModelCase(
 GLM_CASES = (GLM51_CASE,)
 
 
+_KIMI_LINEAR_ATTN_CONFIG = {
+    "full_attn_layers": [4],
+    "kda_layers": [1, 2, 3],
+    "head_dim": 128,
+    "num_heads": 96,
+    "short_conv_kernel_size": 4,
+    "use_full_rank_gate": True,
+    "gate_lower_bound": -5.0,
+}
+
+
 KIMI_K3_CASE = WeightUpdateModelCase(
     id="kimi-k3-kda-mla-moe",
     model="moonshotai/Kimi-K3",
     hf_overrides={
         "architectures": ["KimiLinearForCausalLM"],
         "quantization_config": None,
+        # The text-only state shape helper reads the outer config.
+        "linear_attn_config": _KIMI_LINEAR_ATTN_CONFIG,
         "text_config": {
             "num_hidden_layers": 4,
             "num_experts": 8,
@@ -321,15 +334,7 @@ KIMI_K3_CASE = WeightUpdateModelCase(
             "quantization_config": None,
             # Exercise a residual-block boundary in the four-layer text tower.
             "attn_res_block_size": 2,
-            "linear_attn_config": {
-                "full_attn_layers": [4],
-                "kda_layers": [1, 2, 3],
-                "head_dim": 128,
-                "num_heads": 96,
-                "short_conv_kernel_size": 4,
-                "use_full_rank_gate": True,
-                "gate_lower_bound": -5.0,
-            },
+            "linear_attn_config": _KIMI_LINEAR_ATTN_CONFIG,
         },
     },
     meta_config_attribute="text_config",
