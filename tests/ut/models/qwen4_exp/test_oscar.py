@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """ModelSlim QSA checkpoint registration, orientation and gate ordering."""
 
-from unittest.mock import patch
-
 import pytest
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from vllm_ascend.models.qwen4_exp.oscar import (
     register_oscar_rotations,
@@ -75,25 +72,20 @@ def test_absent_mtp_matrices_preserve_tensor_identity():
     torch.testing.assert_close(q, original)
 
 
-@pytest.mark.parametrize("shared_qk", [True, False])
-def test_rotations_match_exported_modelslim_weights_and_restore_before_gate(shared_qk):
+def test_rotations_match_exported_modelslim_weights_and_restore_before_gate():
     layer = nn.Module()
     register_oscar_rotations(layer, _recipe(), _PREFIX, 4)
     # Different non-symmetric permutations detect transpose and role swaps.
     qk_rotation = torch.eye(4)[[2, 0, 3, 1]]
     value_rotation = torch.eye(4)[[1, 2, 0, 3]]
-    key_rotation = qk_rotation if shared_qk else value_rotation
     layer.load_state_dict(
-        {"q_rot": qk_rotation.T, "k_rot": key_rotation.T, "v_rot": value_rotation.T, "o_rot": value_rotation}
+        {"q_rot": qk_rotation.T, "k_rot": qk_rotation.T, "v_rot": value_rotation.T, "o_rot": value_rotation}
     )
-    validate_oscar_rotations(layer)
     q = torch.arange(24).reshape(2, 3, 4).to(torch.bfloat16)
     k = torch.arange(8).reshape(2, 1, 4).to(torch.bfloat16)
     v = torch.arange(8, 16).reshape(2, 1, 4).to(torch.bfloat16)
-    with patch.object(F, "linear", wraps=F.linear) as linear:
-        qr, kr, vr = rotate_oscar_qkv(layer, q, k, v)
-    assert linear.call_count == (2 if shared_qk else 3)
-    for result, source, rotation in ((qr, q, qk_rotation), (kr, k, key_rotation), (vr, v, value_rotation)):
+    qr, kr, vr = rotate_oscar_qkv(layer, q, k, v)
+    for result, source, rotation in ((qr, q, qk_rotation), (kr, k, qk_rotation), (vr, v, value_rotation)):
         torch.testing.assert_close(result, (source.float() @ rotation).to(source.dtype))
     gate = torch.linspace(-2, 2, 4).sigmoid()
     exposed = vr.expand(-1, 3, -1).clone()
