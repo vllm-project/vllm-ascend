@@ -18,7 +18,7 @@ except ImportError:
 sys.modules.setdefault("npugraph_ex", nge)
 
 from vllm_ascend.compilation.passes.act_quant_fusion_pass import (  # noqa: E402, I001
-    QuantMatmulDequantSwigluQuantPattern,
+    QuantMatmulSwigluQuantPattern,
 )
 
 
@@ -58,7 +58,7 @@ def _op_targets(graph: torch.fx.Graph) -> set:
     return {node.target for node in graph.nodes if node.op == "call_function"}
 
 
-def _compile_and_capture(tokens: int, pattern: QuantMatmulDequantSwigluQuantPattern) -> list[set]:
+def _compile_and_capture(tokens: int, pattern: QuantMatmulSwigluQuantPattern) -> list[set]:
     inputs = _make_inputs(tokens)
     captured: list[set] = []
     original_optimize = nge.npu_fx_compiler._optimize_fx
@@ -90,7 +90,7 @@ def test_activation_quant_fusion_is_decode_only() -> None:
     torch.npu.set_device(0)
     torch.npu.config.allow_internal_format = True
     config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
-    pattern = QuantMatmulDequantSwigluQuantPattern(config)
+    pattern = QuantMatmulSwigluQuantPattern(config)
     pattern.register(PatternMatcherPass())
 
     decode_graphs = _compile_and_capture(128, pattern)

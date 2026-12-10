@@ -1883,10 +1883,10 @@ def _setup_compile_backend(
 def _add_activation_quant_decode_split(vllm_config: VllmConfig) -> None:
     """Give the activation-quant pass a decode-only compile range.
 
-    The fused QMM/dequant/SwiGLU/quant path is profitable for small decode
-    batches and is intentionally not selected for prefill-sized graphs. The
-    upstream compilation range defaults to the full scheduler budget, so add
-    the existing compile-range split without introducing another user switch.
+    The fused SwiGLU/dynamic-quant path is profitable for small decode batches
+    and is intentionally not selected for prefill-sized graphs. The upstream
+    compilation range defaults to the full scheduler budget, so add the
+    existing compile-range split without introducing another user switch.
     """
 
     if not vllm_config.model_config:

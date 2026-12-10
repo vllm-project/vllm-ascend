@@ -31,7 +31,7 @@ def pass_module():
 def test_fuses_dense_w8a8_decode_chain(pass_module):
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
-    pattern = pass_module.QuantMatmulDequantSwigluQuantPattern(config)
+    pattern = pass_module.QuantMatmulSwigluQuantPattern(config)
     matcher = pm.PatternMatcherPass()
 
     def forward(quantized_x, weight, weight_scale, activation_scale):
@@ -87,7 +87,7 @@ def test_fuses_dense_w8a8_decode_chain(pass_module):
 
 def test_registers_pattern_and_only_applies_to_decode_range(pass_module):
     with patch.object(
-        pass_module.QuantMatmulDequantSwigluQuantPattern,
+        pass_module.QuantMatmulSwigluQuantPattern,
         "register",
         autospec=True,
     ) as register:

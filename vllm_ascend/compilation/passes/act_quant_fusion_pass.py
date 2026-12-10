@@ -55,7 +55,7 @@ def _activation_quant_extra_check(match) -> bool:
     return False
 
 
-class QuantMatmulDequantSwigluQuantPattern(BasePattern):
+class QuantMatmulSwigluQuantPattern(BasePattern):
     """Match INT8 quantized matmul followed by SwiGLU and dynamic quant."""
 
     def get_inputs(self):
@@ -134,7 +134,7 @@ class ActivationQuantFusionPass(VllmInductorPass):
             )
             return
 
-        QuantMatmulDequantSwigluQuantPattern(vllm_config).register(self.pattern_match_passes)
+        QuantMatmulSwigluQuantPattern(vllm_config).register(self.pattern_match_passes)
 
     def __call__(self, graph: torch.fx.Graph):
         self.begin()
