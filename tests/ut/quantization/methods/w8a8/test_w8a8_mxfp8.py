@@ -658,15 +658,15 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
     def test_per_expert_nz_weights_casts_each_npu_expert(self):
         npu_expert = Mock()
         npu_expert.device.type = "npu"
-        npu_expert.clone.return_value = npu_expert
         cpu_expert = torch.zeros(4, 8, dtype=torch.float8_e4m3fn)
         batched = Mock()
         batched.unbind.return_value = [npu_expert, cpu_expert]
         cast_spec = Mock()
+        cast_spec.cast.return_value = npu_expert
         with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.mxfp8_nz", return_value=cast_spec):
             weight_list = _per_expert_nz_weights(batched)
         batched.unbind.assert_called_once_with(dim=0)
-        cast_spec.cast_.assert_called_once_with(npu_expert)
+        cast_spec.cast.assert_called_once_with(npu_expert)
         self.assertIs(weight_list[0], npu_expert)
         torch.testing.assert_close(weight_list[1], cpu_expert)
 

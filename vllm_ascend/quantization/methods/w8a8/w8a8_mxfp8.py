@@ -64,17 +64,20 @@ _MIN_AVG_ROWS_PER_EXPERT = 513
 
 
 def _per_expert_nz_weights(weight: torch.Tensor) -> list[torch.Tensor]:
-    """Split a batched MoE weight into per-expert clones tiled as FRACTAL_NZ.
+    """Split a batched MoE weight into per-expert weights tiled as FRACTAL_NZ.
 
     The MegaMoe and batched paths disagree on whether they transpose (n, k) to
     (k, n) first, but both hand the kernel per-expert FRACTAL_NZ weights, so
-    they share this clone-and-cast loop.
+    they share this cast loop. The cast runs out of place on the unbind view,
+    so no ND copy is needed; CPU tensors are cloned because no NZ cast applies
+    to them.
     """
     weight_list = []
     for expert in weight.unbind(dim=0):
-        expert = expert.clone()
         if expert.device.type == "npu":
-            mxfp8_nz().cast_(expert)
+            expert = mxfp8_nz().cast(expert)
+        else:
+            expert = expert.clone()
         weight_list.append(expert)
     return weight_list
 
