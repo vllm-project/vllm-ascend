@@ -200,6 +200,7 @@ def _categorical_sample_kernel(
             mask=valid_block_mask,
             other=float("-inf"),
         ).to(tl.float32)
+        block_max = tl.where(block_max != block_max, float("-inf"), block_max)
         global_max = tl.max(
             tl.where(valid_block_mask, block_max, float("-inf")),
             axis=0,
