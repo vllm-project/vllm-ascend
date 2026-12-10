@@ -1184,7 +1184,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
         q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
-        q_result = None
+        q_result: tuple[torch.Tensor, torch.Tensor | None, torch.Size | None] | None = None
         if q_stream is not None:
             q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
                 hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
@@ -1214,7 +1214,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                         weights = kw[:, self.head_dim :]
                         need_weights = False
                     assert self.wq_b is not None
-                    q_result = self._forward_q(hidden_states, q_c, cos, sin)
+                    q_li, q_li_scale, q_li_shape_ori, weights = self._forward_q(hidden_states, q_c, cos, sin, weights)
+                    q_result = q_li, q_li_scale, q_li_shape_ori
             finally:
                 k_li, k_li_scale, slot_mapping = cache_inputs()
         else:
