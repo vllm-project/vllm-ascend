@@ -54,6 +54,7 @@ class AscendHiSparseCacheHandle:
         num_valid_rows: torch.Tensor,
         *,
         prefetch_followers: bool = False,
+        metadata=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Let the fused attention launch refill each layer's Hot cache.
 
@@ -102,9 +103,12 @@ class AscendHiSparseCacheHandle:
                 overlap_plan=plan,
             )
             if prefetch_followers:
-                self._stage_followers(shared_rows, first=True)
-                if len(group.followers) > 1:
-                    group._ascend_pending_follower_rows = shared_rows
+                if ops.urma_group is None or not ops.urma_group.stage_all_followers_urma(
+                    cache, shared_rows, metadata
+                ):
+                    self._stage_followers(shared_rows, first=True)
+                    if len(group.followers) > 1:
+                        group._ascend_pending_follower_rows = shared_rows
         return physical, plan, host
 
     def release_prefetch_tail(self, rows: int, *, after_f1_pack: bool = False) -> None:

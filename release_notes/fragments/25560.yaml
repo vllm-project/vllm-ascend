@@ -1,0 +1,5 @@
+category: features
+summary: >-
+  Add Ascend 950 follower-layer URMA prefetch (`enable_hisparse_urma_prefetch`)
+  for HiSparse FULL decode groups using on-device SIMT descriptor generation and
+  MemFabric multi-channel `sparse_copy`.

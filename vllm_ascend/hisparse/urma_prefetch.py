@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""A5 HiSparse follower prefetch. CPU descriptors use CPU VA for mapped Host KV."""
+
+import ctypes as C
+import mmap
+import weakref
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+
+from vllm_ascend.hisparse import urma_sync
+from vllm_ascend.hisparse.urma_copy import Resources, capture_device
+
+_transports = weakref.WeakSet()
+
+
+class _LayerLayout(C.Structure):
+    _fields_ = [
+        ("host_base", C.c_uint64),
+        ("hot_base", C.c_uint64),
+        ("host_rows", C.c_uint64),
+        ("hot_rows", C.c_uint64),
+        ("hot_stride", C.c_uint64),
+        ("width", C.c_uint32),
+        ("page", C.c_uint32),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _device_builder():
+    path = Path(__file__).resolve().parents[1] / "libhisparse_urma_plan.so"
+    try:
+        lib = C.CDLL(str(path))
+    except OSError as exc:
+        raise RuntimeError(f"HiSparse URMA could not load the Ascend 950 descriptor library at {path}") from exc
+    try:
+        launch = lib.a5_build_urma_descriptors_lanes
+    except AttributeError as exc:
+        raise RuntimeError("Rebuild libhisparse_urma_plan.so with configurable SIMT descriptor lanes") from exc
+    p, u, q = C.c_void_p, C.c_uint32, C.c_uint64
+    launch.argtypes = [p, p, p, p, p, u, u, u, u, q, q, C.POINTER(_LayerLayout)]
+    launch.restype = C.c_int
+    return launch
+
+
+class Workspace:
+    """Keep device descriptor packets alive for one HiSparse index group."""
+
+    def __init__(self, pool, rows, topk, copy_stream):
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Allocate the URMA workspace before graph capture")
+        if pool.device != torch.device("npu", torch.npu.current_device()):
+            raise ValueError("URMA requires the local pool's active NPU context")
+        if rows > 1024:
+            raise ValueError("The HiSparse SIMT descriptor backend supports at most 1024 decode rows")
+        self.pool = pool
+        self.topk = topk
+        self.capacity = rows * topk
+        if pool.transport is None:
+            pool.transport = Resources(pool.device)
+            _transports.add(pool.transport)
+        self.payload = pool.transport
+        _device_builder()
+        with copy_stream:
+            producer = torch.npu.current_stream()
+            self.bank = self.payload.device_bank(producer, self.capacity)
+            self.bank_producer = urma_sync._pointer(producer)
+
+
+def prepare_prefetch(runtime):
+    mapping = runtime.registered_host_pool._hisparse_registration
+    group = runtime.index_group
+    rows, topk = group.shared_topk.swap_host_physical_rows.shape
+    return Workspace(mapping._urma_pool, rows, topk, group.copy_stream)
+
+
+def shutdown():
+    """Drain graph work before closing device descriptor banks."""
+    for device in {transport.device for transport in _transports}:
+        torch.npu.synchronize(device)
+    for transport in list(_transports):
+        transport.close()
+    _transports.clear()
+
+
+def prefetch_followers(runtime, followers, source, destination, counts, copy_stream):
+    """Capture SIMT descriptor build and single-stream URMA sparse_copy for three followers."""
+    from vllm_ascend.hisparse.cache_ops import _cache_layout, _check_tensor
+
+    ws = runtime.cache_ops.urma_prefetch_resources
+    pool = ws.pool
+    if not urma_sync.capturing():
+        raise RuntimeError("URMA follower prefetch requires a tracked FULL graph capture")
+    rows, topk = source.shape
+    if len(followers) != 3 or topk != ws.topk or copy_stream.device != pool.device:
+        raise ValueError("URMA plan differs from the bound three-follower index group")
+    for tensor, shape in ((source, (rows, topk)), (destination, (rows, topk)), (counts, (rows,))):
+        _check_tensor(tensor, "URMA plan", pool.device, (torch.int32,), shape=shape)
+    if rows * topk > ws.capacity:
+        raise ValueError("URMA workspace is too small for this plan")
+    layouts = []
+    bindings = []
+    for follower in followers:
+        host, hot = follower.host_cache, follower.hot.cache
+        mapping = follower.registered_host_pool._hisparse_registration
+        if getattr(mapping, "_urma_pool", None) is not pool or hot.device != pool.device:
+            raise ValueError("URMA followers must share the leader's rank-local pool and NPU")
+        width, page, hot_rows, stride = _cache_layout(host, hot)
+        if width > getattr(pool, "zero_size", mmap.PAGESIZE):
+            raise ValueError("URMA zero row must cover a full packed cache row")
+        mapping.address_of(host)  # Check bounds and lifetime; MemFabric takes original Host VA.
+        layouts.append((host.shape[0], hot_rows, width, page, stride))
+        bindings.append((pool.arena, host.data_ptr(), hot.data_ptr(), pool.zero_address))
+    producer = torch.npu.current_stream()
+    if (producer.stream_id, producer.device) != (copy_stream.stream_id, copy_stream.device):
+        raise RuntimeError("Record device descriptors on the group's producer stream")
+    geometry = (_LayerLayout * 3)(
+        *(
+            _LayerLayout(host, hot, host_rows, hot_rows, stride, width, page)
+            for (_, host, hot, _), (host_rows, hot_rows, width, page, stride) in zip(bindings, layouts, strict=True)
+        )
+    )
+
+    def build(bank, slots):
+        status = _device_builder()(
+            urma_sync._pointer(producer),
+            source.data_ptr(),
+            destination.data_ptr(),
+            counts.data_ptr(),
+            bank.data_ptr(),
+            rows,
+            topk,
+            slots,
+            1,
+            bank.shape[-1],
+            pool.zero_address,
+            geometry,
+        )
+        if status:
+            raise RuntimeError(f"SIMT URMA descriptor build returned ACL error {status}")
+
+    return capture_device(ws, rows, topk, bindings, producer, build)

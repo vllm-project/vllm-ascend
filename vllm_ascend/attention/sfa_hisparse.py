@@ -247,12 +247,23 @@ class AscendHiSparseImpl(AscendSFAImpl):
             row_width = C8_ROW_BYTES
         else:
             row_width = self.kv_lora_rank + self.qk_rope_head_dim
-        self.index_group, self.index_group_index = builder.register_layer(
-            self.has_indexer and not self.skip_topk,
-            self.vllm_config,
-            row_width=row_width,
-            kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
-        )
+        if get_ascend_config().enable_hisparse_urma_prefetch:
+            from vllm_ascend.hisparse.urma_group import register_urma_index_layer
+
+            self.index_group, self.index_group_index = register_urma_index_layer(
+                builder,
+                self.has_indexer and not self.skip_topk,
+                self.vllm_config,
+                row_width=row_width,
+                kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+            )
+        else:
+            self.index_group, self.index_group_index = builder.register_layer(
+                self.has_indexer and not self.skip_topk,
+                self.vllm_config,
+                row_width=row_width,
+                kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+            )
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         if self.index_group_index == 0:
@@ -856,8 +867,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 if leader_only:
                     # The side stream's resolver wait also keeps follower Gather
                     # behind this pack. Leader QSFA can still overlap follower Gather.
-                    query_kwargs["packed_query"] = torch.cat((decode_query, decode_rope), dim=-1)
-                    physical, plan, host = overlap.swap_in(*swap_in_args, prefetch_followers=True)
+                    if cache.runtime.cache_ops.urma_group is None:
+                        query_kwargs["packed_query"] = torch.cat((decode_query, decode_rope), dim=-1)
+                    physical, plan, host = overlap.swap_in(*swap_in_args, prefetch_followers=True, metadata=metadata)
                 else:
                     physical, plan, host = overlap.swap_in(*swap_in_args)
                 outputs.append(
@@ -875,13 +887,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             else:
                 if leader_only and not cache.runtime._swap_staged:
                     raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
-                physical = cache.swap_in(
+                urma_group = cache.runtime.cache_ops.urma_group
+                swap_in = urma_group.select_swap_in(cache, metadata) if urma_group is not None else cache.swap_in
+                physical = swap_in(
                     request_ids,
                     block_table=cache.source_block_table,
                     logical_topk_indices=logical[:num_decode],
                     block_size=metadata.block_size,
                     num_valid_rows=valid_rows,
                 )
+                if urma_group is not None:
+                    from vllm_ascend.hisparse.urma_sync import wait_for_follower
+
+                    wait_for_follower(cache.runtime.cache_ops)
                 attention = self._attention_physical
                 attention_kwargs = {}
                 if leader_only and overlap is not None and overlap.fuse_prefetched_followers:
