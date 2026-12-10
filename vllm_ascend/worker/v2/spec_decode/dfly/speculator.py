@@ -339,7 +339,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         if manager is None or not manager.needs_capture():
             return
 
-        def create_forward_fn(desc, warmup):
+        def create_forward_fn(desc):
             batch = desc.num_tokens // self.num_query_per_req
             # Follow upstream HYV4 DFly: prepare an all-padding query and its
             # attention state OUTSIDE the graph. Only the query model is captured.

@@ -341,16 +341,19 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch, sync_vocab):
         return metadata(*args)
 
     def model(count, attention, mode):
-        assert state["in_graph"] and state["switched"]
-        assert count == 18 and mode == CUDAGraphMode.FULL
+        assert state["switched"]
+        assert state["in_graph"] == (mode == CUDAGraphMode.FULL)
+        assert count == 18 and mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
         assert attention["draft.0"].indices.eq(-1).all()
         assert spec.input_buffers.is_padding[:count].all()
-        calls.append("model")
+        calls.append("model" if mode == CUDAGraphMode.FULL else "warmup")
 
     def capture(manager, factory, *, progress_bar_desc, stream):
         assert state["switched"]
         assert stream == ("vocab-capture-stream" if sync_vocab else None)
-        forward = factory(desc, False)
+        forward = factory(desc)
+        forward(CUDAGraphMode.NONE)
+        forward = factory(desc)
         state["in_graph"] = True
         forward(CUDAGraphMode.FULL)
         state["in_graph"] = False
@@ -369,7 +372,7 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch, sync_vocab):
     manager.needs_capture = lambda: True
     spec.cudagraph_manager = manager
     spec.capture()
-    assert calls == ["prepare", "metadata", "model"]
+    assert calls == ["prepare", "metadata", "warmup", "prepare", "metadata", "model"]
 
 
 @requires_triton_interpreter
