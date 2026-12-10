@@ -1363,7 +1363,7 @@ class NPUModelRunner(GPUModelRunner):
         if pivot_confidence is not None:
             # The PCP partition omits local draft counts. Match the scheduler's
             # global draft list by ID and gather in final local batch order.
-            pivot_confidence.prepare_verification(input_batch, draft_tokens)
+            pivot_confidence.prepare_verification(input_batch, scheduler_output.scheduled_spec_decode_tokens)
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
