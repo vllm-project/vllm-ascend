@@ -477,6 +477,7 @@ def build_attn_metadata(
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[Hashable, Any] = {}
     flashmla_swa_groups: list[SWAGroup] = []
+    packed_slot_groups = [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -640,6 +641,7 @@ def build_attn_metadata(
                     flashmla_swa_groups=flashmla_swa_groups
                     if pcp_context is None and not for_cudagraph_capture
                     else None,
+                    packed_slot_groups=packed_slot_groups,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
@@ -674,6 +676,10 @@ def build_attn_metadata(
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
     # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
+    if packed_slot_groups:
+        from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
+
+        flush_packed_cache_slot_mappings(packed_slot_groups)
     if flashmla_swa_groups:
         from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
 
