@@ -15,8 +15,6 @@ import refresh_ci_gate as rerun  # noqa: E402  (path set in conftest.py)
 import regex as re
 import yaml
 
-import refresh_ci_gate as rerun  # noqa: E402  (path set in conftest.py)
-
 # Any label outside pr_test.yaml's run-enabling allowlist
 # (ci-run, ready-precise, main2main, ready-a5, skip_ci) yields an
 # "E2E (ignored label): <name>" run. The name itself is irrelevant to the
