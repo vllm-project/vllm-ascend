@@ -35,6 +35,12 @@ from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES,
 from vllm_ascend.utils import vllm_version_is
 
 # Bound the temporary D2D packing workspace independently of prefill length.
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.hisparse.ascend_hisparse_cache_handle import AscendHiSparseCacheHandle
+from vllm_ascend.utils import parse_layer_idx
+_POST_PACK_PREFETCH_OWNER_LAYERS = frozenset((2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 46, 50, 54, 58, 66, 70, 74))
+_POST_PACK_PREFETCH_ROWS = 16
+
 _ATTENTION_CHUNK_ROWS = 32
 
 
