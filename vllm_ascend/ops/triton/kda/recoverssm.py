@@ -32,6 +32,13 @@ RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 
+# Native A3 Verify specifications, mirrored by csrc/kda_verify/a3_paged_verify.cpp.
+A3_VERIFY_WINDOW_SIZE = 4
+A3_VERIFY_NUM_HEADS = 6
+A3_VERIFY_HEAD_DIM = 128
+A3_VERIFY_MAX_BATCH = 32
+A3_VERIFY_WINDOW_SHAPE = (A3_VERIFY_WINDOW_SIZE, A3_VERIFY_NUM_HEADS, A3_VERIFY_HEAD_DIM, A3_VERIFY_HEAD_DIM)
+
 
 @triton.jit
 def _kda_inverse_norm(norm_square):
@@ -664,6 +671,15 @@ def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor | N
     return decay, torch.empty_like(decay) if decay is not None else None
 
 
+def _a3_verify_available(device: torch.device, allow_a3_fused: bool) -> bool:
+    return (
+        allow_a3_fused
+        and device.type == "npu"
+        and get_current_hardware_profile().supports(HardwareCapability.KDA_NATIVE_RECOVERSSM_VERIFY)
+        and hasattr(torch.ops._C_ascend, "a3_kda_verify")
+    )
+
+
 def kda_recoverssm_verify(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -767,14 +783,14 @@ def kda_recoverssm_verify(
 
     # ACLGraph replays can change page IDs and row lengths. Use metadata shapes
     # and strides here so selection stays fixed for the life of the captured graph.
-    if (
-        allow_a3_fused
-        and device.type == "npu"
-        and spec_query_len == 4
-        and key_dim == value_dim == 128
-        and num_heads == 6
-        and 1 <= batch <= 32
+    matches_a3_window = (
+        (spec_query_len, num_heads, key_dim, value_dim) == A3_VERIFY_WINDOW_SHAPE
+        and 1 <= batch <= A3_VERIFY_MAX_BATCH
         and total_tokens == batch * spec_query_len
+    )
+    use_a3_verify = (
+        matches_a3_window
+        and _a3_verify_available(device, allow_a3_fused)
         and uses_raw_gate_records
         and lower_bound is not None
         and q.dtype == k.dtype == v.dtype == raw_g.dtype == raw_beta.dtype == out.dtype == torch.bfloat16
@@ -787,9 +803,8 @@ def kda_recoverssm_verify(
             tensor.is_contiguous()
             for tensor in (raw_g, out, checkpoint_state, correction_cache, kg_cache, query_start_loc)
         )
-        and get_current_hardware_profile().supports(HardwareCapability.KDA_NATIVE_RECOVERSSM_VERIFY)
-        and hasattr(torch.ops._C_ascend, "a3_kda_verify")
-    ):
+    )
+    if use_a3_verify:
         torch.ops._C_ascend.a3_kda_verify(
             q,
             k,
