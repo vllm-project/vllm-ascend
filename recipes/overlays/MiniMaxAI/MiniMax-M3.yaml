@@ -250,6 +250,8 @@ guide_sections:
     | A3, 1 P + 2 D nodes, P TP4 / PP4 and D TP4 / DP8 | W8A8 | [A3 W8A8 PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd) |
     | 950DT, 1 P + 1 D node, TP4 / DP2 per role | MXFP8 | [950DT MXFP8 PD (2 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd) |
     | 950DT, 1 P + 2 D nodes, P TP4 / DP2 and D TP4 / DP4 | MXFP8 | [950DT MXFP8 PD (3 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd_3node) |
+    | A3, 1 P + 2 D nodes, KV cache pool | W8A8 | [A3 W8A8 pooled PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd_pool) |
+    | 950DT, 1 P + 1 D node, KV cache pool | MXFP8 | [950DT MXFP8 pooled PD](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd_pool) |
     | A3, 1 P + 2 D nodes, P TP8 / PP2 and D TP8 / DP4 | W8A8 | [A3 W8A8 1M PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_1m_pd) |
 
     In the A3 W8A8 dual-node layout, TP4 uses four NPUs per DP rank, so
@@ -273,21 +275,15 @@ guide_sections:
     the Ascend proxy. The default `ROUTER_PORT` is 8009 for the sub-1M presets
     and 18919 for A3 1M.
 
-    For [PD with a KV cache pool](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#532-prefill-decode-disaggregation-with-kv-cache-pool),
-    use the tutorial's per-rank scripts. Both roles pass `--disable-hybrid-kv-cache-manager`
-    and use `MultiConnector` with `MooncakeConnectorV1` and `AscendStoreConnector`.
-    Set `HCCL_BUFFSIZE` to 1024 on A3 Prefill, 256 on 950DT Prefill and 2048 on
-    either Decode host. Set `lookup_rpc_port` to `37000 + DP_RANK` for Prefill
-    and `37100 + DP_RANK` for Decode.
-
-    The 950DT SuperPod (UB) presets default to one Prefill and one Decode
+    The direct 950DT SuperPod (UB) presets default to one Prefill and one Decode
     node. The three-node preset adds a second Decode node for 24 NPUs in
     total. Each Decode node runs two TP4 ranks in the same DP4 group.
     Start Decode ranks 0–1 on `$DECODE_NODE_1` first. Once the DP coordinator
     starts, launch ranks 2–3 on `$DECODE_NODE_2`. The generated commands
     and proxy use ports 31060 and 31061 on each distinct Decode host.
-    To use the tutorial's 31062 and 31063 on the second host, change its
-    `--port` to 31062 and the last two proxy `--decoder-ports` accordingly.
+    To match the tutorial's port plan, set `--port 31062` on `$DECODE_NODE_2`
+    and replace the proxy's port list with `--decoder-ports 31060 31061 31062 31063`.
+    Keep the first node on 31060 and the second node's DP start rank at 2.
 
     Set up the CANN/Mooncake library paths and host devices as described in
     [the 950DT tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#531-prefill-decode-disaggregation).
@@ -300,6 +296,40 @@ guide_sections:
     [section 5.4.2](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#542-prefill-decode-disaggregation).
     Check the reported KV token capacity on your hardware before serving a 1M
     request.
+
+    #### PD with a KV cache pool
+
+    The two [Section 5.3.2 presets](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#532-prefill-decode-disaggregation-with-kv-cache-pool)
+    combine `MooncakeConnectorV1` and `AscendStoreConnector` in `MultiConnector`.
+    Use the tutorial's [container mounts and role-specific mooncake.json files](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#5321-prerequisites)
+    on every host. Mount `/etc/hccn.conf` and a writable local SSD directory at
+    `/nvme/mooncake_offload`. On 950DT also mount `/etc/hixlep/`, unset
+    `ASCEND_GLOBAL_RESOURCE_CONFIG` and export `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`.
+    Run the generated shell commands from the directory containing `mooncake.json`.
+    For Docker, run from the directory containing the role's JSON file. Add
+    these options before the image name, replacing the SSD source directory
+    with the local mount on each machine. The work directory makes
+    `MOONCAKE_CONFIG_PATH=./mooncake.json` resolve to the mounted file.
+
+    ```bash
+    -v /etc/hccn.conf:/etc/hccn.conf:ro \
+    -v /data/nvme/mooncake_offload:/nvme/mooncake_offload \
+    -v "$PWD/mooncake.json:/pool/mooncake.json:ro" -w /pool
+    ```
+
+    On 950DT also add `-v /etc/hixlep:/etc/hixlep:ro`.
+
+    Use the same Master address and tenant on all nodes. The tutorial allocates
+    15 GB per worker on A3 and 64 GB on 950DT. Check available memory first.
+    Start [Mooncake Master with SSD offload](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#5324-start-the-services)
+    on port 50088, then Decode, Prefill and finally the proxy on 8009.
+    The A3 pool preset enables `VLLM_SERVER_DEV_MODE` as in the tutorial.
+    Restrict access to trusted hosts and disable development mode in production.
+
+    With native multi-port DP the ranks share a lookup base (37000 for Prefill,
+    37100 for Decode). [AscendStoreConnector in v0.34.0rc1](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py#L40-L58)
+    appends each DP index to the IPC path. The tutorial's per-rank launcher
+    also adds the rank to the base.
 
     [Tutorial revision used for these settings](https://github.com/vllm-project/vllm-ascend/blob/6edbf1ee86716be3d514065711130e7aa7dfcd47/docs/source/tutorials/models/MiniMax-M3.md)
 hardware_overrides:
@@ -535,7 +565,7 @@ presets:
       pd_connector: mooncake_ascend
       kv_offload: 'off'
       features: {reasoning: true, tool_calling: false}
-    args:
+    args: &ascend_a3_pd_args
       - --speculative-config
       - *ascend_a3_dspark
       - --disable-hybrid-kv-cache-manager
@@ -545,7 +575,7 @@ presets:
       - minimax-m3
       - --seed
       - '1024'
-    remove_args:
+    remove_args: &ascend_a3_pd_remove
       - --api-server-count
       - --long-prefill-token-threshold
     roles:
@@ -553,7 +583,7 @@ presets:
         nodes: 1
         parallelism: tp
         pp: 4
-        args:
+        args: &ascend_a3_prefill_args
           - --port
           - '31050'
           - --enforce-eager
@@ -562,7 +592,7 @@ presets:
           - --data-parallel-size
           - '1'
         remove_args: [--compilation-config]
-        env:
+        env: &ascend_a3_prefill_env
           HCCL_IF_IP: $PREFILL_NODE_1
           HCCL_BUFFSIZE: '1024'
           VLLM_PP_LAYER_PARTITION: '16,15,15,14'
@@ -576,14 +606,14 @@ presets:
         nodes: 2
         parallelism: dep
         tp: 4
-        args:
+        args: &ascend_a3_decode_args
           - --port
           - '31260'
           - --data-parallel-rpc-port
           - '31422'
           - --max-num-seqs
           - '128'
-        env:
+        env: &ascend_a3_decode_env
           HCCL_IF_IP: $DECODE_NODE_1
           HCCL_BUFFSIZE: '2048'
           HCCL_OP_EXPANSION_MODE: AIV
@@ -624,7 +654,7 @@ presets:
         nodes: 1
         parallelism: dep
         tp: 4
-        args:
+        args: &ascend_a5_prefill_args
           - --port
           - '31050'
           - --data-parallel-rpc-port
@@ -635,11 +665,11 @@ presets:
           - --max-num-batched-tokens
           - '32768'
         remove_args: [--compilation-config]
-        env:
+        env: &ascend_a5_prefill_env
           HCCL_IF_IP: $PREFILL_NODE_1
           HCCL_BUFFSIZE: '256'
         json_args:
-          --additional-config:
+          --additional-config: &ascend_a5_prefill_config
             ascend_compilation_config: {fuse_qknorm_rope: true, fuse_norm_quant: true}
           --kv-transfer-config:
             kv_connector: MooncakeConnectorV1
@@ -691,6 +721,158 @@ presets:
         remove_args: *ascend_a5_decode_remove
         env: *ascend_a5_decode_env
         json_args: *ascend_a5_decode_json
+  # The renderer merges json_args into the default PD connector. Clear its
+  # port and topology at the top level and put them on the transfer child.
+  ascend_w8a8_pd_pool:
+    label: A3 W8A8 PD with KV cache pool (3 nodes)
+    description: Start Mooncake Master and prepare mooncake.json and the SSD mounts per Section 5.3.2 before launching Decode and Prefill.
+    source: &ascend_pool_source
+      label: MiniMax-M3 tutorial 5.3.2
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#532-prefill-decode-disaggregation-with-kv-cache-pool
+    hardware: ascend_910c
+    strategy: pd_cluster
+    router_port: 8009
+    variants: [ascend_w8a8]
+    select: *ascend_pd_select
+    args: *ascend_a3_pd_args
+    remove_args: *ascend_a3_pd_remove
+    env:
+      VLLM_SERVER_DEV_MODE: '1'
+      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+      MOONCAKE_CONFIG_PATH: ./mooncake.json
+      PYTHONHASHSEED: '0'
+      MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824'
+      MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '10737418240'
+      MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '10737418240'
+      MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: lru
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: tp
+        pp: 4
+        args: *ascend_a3_prefill_args
+        env: *ascend_a3_prefill_env
+        remove_args: [--compilation-config]
+        json_args:
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_port: null
+            kv_role: kv_producer
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV1
+                  kv_buffer_device: npu
+                  kv_role: kv_producer
+                  kv_port: '36000'
+                  kv_connector_extra_config: &ascend_a3_pool_topology
+                    use_ascend_direct: true
+                    prefill: {dp_size: 1, tp_size: 4, pp_size: 4, pp_layer_partition: '16,15,15,14'}
+                    decode: {dp_size: 8, tp_size: 4, pp_size: 1}
+                - &ascend_pool_producer
+                  kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config: {backend: mooncake, lookup_rpc_port: 37000}
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 4
+        args: *ascend_a3_decode_args
+        env: *ascend_a3_decode_env
+        json_args:
+          --additional-config: {enable_fused_mc2: 0}
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_port: null
+            kv_role: kv_consumer
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV1
+                  kv_buffer_device: npu
+                  kv_role: kv_consumer
+                  kv_port: '36100'
+                  kv_connector_extra_config: *ascend_a3_pool_topology
+                - &ascend_pool_consumer
+                  kv_connector: AscendStoreConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config: {backend: mooncake, lookup_rpc_port: 37100}
+  ascend_mxfp8_pd_pool:
+    label: 950DT MXFP8 PD with KV cache pool (2 nodes)
+    description: Prepare Mooncake Master, mooncake.json, SSD storage and /etc/hixlep/ per Section 5.3.2 before launching Decode and Prefill.
+    source: *ascend_pool_source
+    hardware: ascend_950dt_8x
+    strategy: pd_cluster
+    router_port: 8009
+    variants: [ascend_mxfp8]
+    select: *ascend_pd_select
+    args: *ascend_a5_pd_args
+    remove_args: *ascend_a5_pd_remove
+    env:
+      ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
+      ASCEND_LOCAL_COMM_RES_PATH: /etc/hixlep/
+      HCCL_OP_EXPANSION_MODE: AIV
+      MOONCAKE_CONFIG_PATH: ./mooncake.json
+      PYTHONHASHSEED: '0'
+      MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824'
+      MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '10737418240'
+      MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '10737418240'
+      MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: lru
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: dep
+        tp: 4
+        args: *ascend_a5_prefill_args
+        env: *ascend_a5_prefill_env
+        remove_args: [--compilation-config, --seed]
+        json_args:
+          --additional-config: *ascend_a5_prefill_config
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_port: null
+            kv_role: kv_producer
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV1
+                  kv_buffer_device: npu
+                  kv_role: kv_producer
+                  kv_port: '30000'
+                  kv_connector_extra_config: &ascend_a5_pool_topology
+                    use_ascend_direct: true
+                    ascend_local_comm_res_path: /etc/hixlep
+                    prefill: {dp_size: 2, tp_size: 4, pp_size: 1}
+                    decode: {dp_size: 2, tp_size: 4, pp_size: 1}
+                - *ascend_pool_producer
+      decode:
+        nodes: 1
+        parallelism: dep
+        tp: 4
+        args: *ascend_a5_decode_args
+        env: *ascend_a5_decode_env
+        remove_args: [--enable-chunked-prefill, --enable-prefix-caching]
+        json_args:
+          --additional-config:
+            ascend_compilation_config: {fuse_qknorm_rope: null}
+            enable_flashcomm1: null
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_port: null
+            kv_role: kv_consumer
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV1
+                  kv_buffer_device: npu
+                  kv_role: kv_consumer
+                  kv_port: '26900'
+                  kv_connector_extra_config: *ascend_a5_pool_topology
+                - *ascend_pool_consumer
   ascend_w8a8_1m_pd:
     label: A3 W8A8 1M PD (3 nodes)
     source:
