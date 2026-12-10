@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton.kda import recoverssm
 
 
@@ -126,6 +128,64 @@ def test_verify_accepts_raw_beta_and_request_records(monkeypatch):
     assert out.shape == q.shape
     assert len(kernel.calls) == 1
     assert kernel.calls[0][1][4] is beta
+
+
+@pytest.mark.parametrize(
+    "device_type,batch,heads,tokens_per_request,registered,allow_native,expected_native",
+    [
+        pytest.param(AscendDeviceType.A3, 1, 6, 4, True, True, True, id="eligible-min-batch"),
+        pytest.param(AscendDeviceType.A3, 32, 6, 4, True, True, True, id="eligible-max-batch"),
+        pytest.param(AscendDeviceType.A2, 10, 6, 4, True, True, False, id="unsupported-hardware"),
+        pytest.param(AscendDeviceType.A3, 10, 6, 4, False, True, False, id="operator-unavailable"),
+        pytest.param(AscendDeviceType.A3, 9, 6, 4, True, True, True, id="eligible-small-batch"),
+        pytest.param(AscendDeviceType.A3, 33, 6, 4, True, True, False, id="large-batch"),
+        pytest.param(AscendDeviceType.A3, 10, 8, 4, True, True, False, id="unsupported-heads"),
+        pytest.param(AscendDeviceType.A3, 1, 6, 3, True, True, False, id="partial-window"),
+        pytest.param(AscendDeviceType.A3, 10, 6, 4, True, False, False, id="triton-only-caller"),
+    ],
+)
+def test_a3_verify_dispatch(
+    monkeypatch, device_type, batch, heads, tokens_per_request, registered, allow_native, expected_native
+):
+    device = SimpleNamespace(type="npu")
+
+    def tensor(*shape, dtype=torch.bfloat16):
+        meta = torch.empty(shape, dtype=dtype, device="meta")
+        return Mock(wraps=meta, device=device, dtype=meta.dtype, shape=meta.shape, ndim=meta.ndim)
+
+    native = Mock()
+    namespace = SimpleNamespace(a3_kda_verify=native) if registered else SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "_C_ascend", namespace)
+    monkeypatch.setattr(recoverssm, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    triton_kernel = RecordingKernel()
+    monkeypatch.setattr(recoverssm, "_kda_recoverssm_verify_kernel", triton_kernel)
+
+    head_dim, window = 128, 4
+    tokens = batch * tokens_per_request
+    q = tensor(1, tokens, heads, head_dim)
+    out = tensor(1, tokens, heads, head_dim)
+    result = recoverssm.kda_recoverssm_verify(
+        q,
+        q,
+        q,
+        q,
+        tensor(1, tokens, heads),
+        tensor(heads, dtype=torch.float32),
+        tensor(heads, head_dim, dtype=torch.float32),
+        -5.0,
+        tensor(batch + 1, heads, head_dim, head_dim, dtype=torch.float32),
+        tensor(batch, heads, window, head_dim, dtype=torch.float32),
+        tensor(batch, heads, window, 2 * head_dim),
+        tensor(batch + 1, dtype=torch.int32),
+        tensor(batch, dtype=torch.int32),
+        window,
+        out,
+        allow_a3_fused=allow_native,
+    )
+
+    assert result is out
+    assert native.call_count == int(expected_native)
+    assert len(triton_kernel.calls) == int(not expected_native)
 
 
 def test_commit_launches_for_request_records(monkeypatch):

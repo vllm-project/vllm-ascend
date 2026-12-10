@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
@@ -30,6 +31,13 @@ RECOVERSSM_COMMIT_UB_HEADROOM_ROWS = 2
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
+
+# Native A3 Verify specifications, mirrored by csrc/kda_verify/a3_paged_verify.cpp.
+A3_VERIFY_WINDOW_SIZE = 4
+A3_VERIFY_NUM_HEADS = 6
+A3_VERIFY_HEAD_DIM = 128
+A3_VERIFY_MAX_BATCH = 32
+A3_VERIFY_WINDOW_SHAPE = (A3_VERIFY_WINDOW_SIZE, A3_VERIFY_NUM_HEADS, A3_VERIFY_HEAD_DIM, A3_VERIFY_HEAD_DIM)
 
 
 @triton.jit
@@ -663,6 +671,15 @@ def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor | N
     return decay, torch.empty_like(decay) if decay is not None else None
 
 
+def _a3_verify_available(device: torch.device, allow_a3_fused: bool) -> bool:
+    return (
+        allow_a3_fused
+        and device.type == "npu"
+        and get_current_hardware_profile().supports(HardwareCapability.KDA_NATIVE_RECOVERSSM_VERIFY)
+        and hasattr(torch.ops._C_ascend, "a3_kda_verify")
+    )
+
+
 def kda_recoverssm_verify(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -683,8 +700,12 @@ def kda_recoverssm_verify(
     normalized_key_cache: torch.Tensor | None = None,
     *,
     store_raw_gate: bool = True,
+    allow_a3_fused: bool = False,
 ) -> torch.Tensor:
-    """Verify a KDA speculative window without modifying its checkpoint."""
+    """Verify a KDA speculative window without modifying its checkpoint.
+
+    Callers supporting the A3 raw-record contract can allow native dispatch.
+    """
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
@@ -756,6 +777,50 @@ def kda_recoverssm_verify(
     ):
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
     if total_tokens == 0:
+        return out
+
+    uses_raw_gate_records = store_raw_gate and decay_cache is None and normalized_key_cache is None
+
+    # ACLGraph replays can change page IDs and row lengths. Use metadata shapes
+    # and strides here so selection stays fixed for the life of the captured graph.
+    matches_a3_window = (
+        (spec_query_len, num_heads, key_dim, value_dim) == A3_VERIFY_WINDOW_SHAPE
+        and 1 <= batch <= A3_VERIFY_MAX_BATCH
+        and total_tokens == batch * spec_query_len
+    )
+    use_a3_verify = (
+        matches_a3_window
+        and _a3_verify_available(device, allow_a3_fused)
+        and uses_raw_gate_records
+        and lower_bound is not None
+        and q.dtype == k.dtype == v.dtype == raw_g.dtype == raw_beta.dtype == out.dtype == torch.bfloat16
+        and checkpoint_state.dtype == A_log.dtype == dt_bias.dtype == torch.float32
+        and query_start_loc.dtype == state_indices.dtype == torch.int32
+        and query_start_loc.ndim == state_indices.ndim == 1
+        and q.stride(1) == k.stride(1) == v.stride(1)
+        and min(q.stride(1), raw_beta.stride(1), state_indices.stride(0)) > 0
+        and all(
+            tensor.is_contiguous()
+            for tensor in (raw_g, out, checkpoint_state, correction_cache, kg_cache, query_start_loc)
+        )
+    )
+    if use_a3_verify:
+        torch.ops._C_ascend.a3_kda_verify(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            dt_bias,
+            checkpoint_state,
+            query_start_loc,
+            state_indices,
+            lower_bound,
+            out,
+            correction_cache,
+            kg_cache,
+        )
         return out
 
     block_k = triton.next_power_of_2(key_dim)

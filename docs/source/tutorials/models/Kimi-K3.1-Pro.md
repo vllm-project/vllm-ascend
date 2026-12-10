@@ -420,6 +420,23 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         --speculative-config '{"method":"dspark","model":"<YOUR_DRAFT_MODEL_PATH>","num_speculative_tokens":3,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16","enforce_eager":false}'
         ```
 
+        **Native RecoverSSM Verify on A3**
+
+        Decode workers automatically select the native kernel when the A3 build provides
+        it and Verify has four-token capacity per request, 1 to 32 request
+        rows, six local heads of width 128, BF16 activations, and an FP32 checkpoint
+        with supported layouts. Other batches use the existing Triton Verify path.
+
+        Include a Decode graph capture size of 64 tokens and exercise a batch with 16
+        requests in Verify (four tokens per request). If setting `cudagraph_capture_sizes`
+        explicitly, include the other capture sizes needed by your workload. Confirm
+        `PagedRawVerify` or `A3KDAVerify` in the Decode trace using the
+        [service profiling guide](../../developer_guide/performance_and_debug/service_profiling_guide.md).
+        For a performance A/B test, compare against a Triton-only reference build with
+        the same Prefill and DSpark settings and disable profiling for both measurements.
+        Compare generated tokens, DSpark acceptance, output-token throughput, and
+        inter-token latency.
+
 === "950DT Products"
 
     On 950DT Products, the Prefill instance uses DP1 / PP4 / PCP8 / DCP8 / TP1 with layer partition `24,24,24,21`. The Decode instance uses DP4 / TP8 / DCP8. Only P0 exposes a Prefill API; P1–P3 use `--headless`, and all four Decode nodes expose APIs.
