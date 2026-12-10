@@ -20,7 +20,10 @@ def parallel_groups(monkeypatch):
     monkeypatch.setattr(
         model_kda,
         "get_ascend_config",
-        lambda: SimpleNamespace(finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=1)),
+        lambda: SimpleNamespace(
+            finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=1),
+            use_tilelang_kda_prefill=False,
+        ),
     )
     # Exercise inherited vLLM loaders without Ascend's OOT class replacement.
     for name in ("ColumnParallelLinear", "RowParallelLinear"):
@@ -150,7 +153,8 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         model_kda,
         "get_ascend_config",
         lambda: SimpleNamespace(
-            finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=input_proj_tp_size)
+            finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=input_proj_tp_size),
+            use_tilelang_kda_prefill=False,
         ),
     )
     config = SimpleNamespace(

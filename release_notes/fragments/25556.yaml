@@ -1,0 +1,6 @@
+pr: 25556
+entries:
+  - category: performance
+    text: Added a unified TileLang chunk64 KDA prefill backend for GLM-5.3-Flash on Ascend A5, enabled via `--additional-config '{"use_tilelang_kda_prefill": true}'`, improving prefill TTFT across aligned, unaligned, and variable-length multi-request batches.
+    model: GLM-5.3-Flash
+    hardware: [A5]

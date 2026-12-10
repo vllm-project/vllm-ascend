@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import runpy
+from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -338,4 +339,110 @@ def test_prefill_chunk_offsets_exclude_ordinary_decode(monkeypatch):
     assert metadata.non_spec_decode_metadata is None and metadata.spec_decode_metadata is None
     args, kwargs = prepare_chunk.call_args
     assert args[0] is builder and args[1].tolist() == [0, 4, 10] and args[2] == starts.device
-    assert kwargs == {"build_device_metadata": False}
+    assert kwargs == {"build_device_metadata": False, "kda_prefill_offsets": metadata.prefill_query_start_loc}
+
+
+@pytest.mark.parametrize(
+    ("enabled", "offsets", "tilelang_expected"),
+    [
+        (True, [0, 1, 8193, 16385], True),
+        (True, [0, 1, 8192, 16385], True),
+        (True, [0, 1, 8193, 8193], True),
+        (False, [0, 1, 8193, 16385], False),
+    ],
+)
+def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, enabled, offsets, tilelang_expected):
+    monkeypatch.setattr(KimiK3KDAMetadataBuilder, "__init__", Mock(return_value=None))
+    layer = SimpleNamespace(use_tilelang_kda_prefill=enabled, local_num_heads=8, head_dim=128)
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"layer": layer}))
+    builder = AscendKDARecoverSSMMetadataBuilder(None, ["layer"], config, torch.device("cpu"))
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_spec_decodes=0,
+        num_decodes=1,
+        num_prefills=2,
+        num_decode_tokens=1,
+        non_spec_query_start_loc=starts,
+        non_spec_state_indices_tensor=torch.tensor([4, 5, 6], dtype=torch.int32),
+        has_initial_state=torch.tensor([True, False, True]),
+    )
+    common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=starts)
+
+    builder._build_conv_metadata(common, metadata, None)
+
+    chunk = metadata.non_spec_prefill_metadata.chunk
+    expected_starts = starts[1:] - 1
+    assert chunk.cu_seqlens_host == tuple(expected_starts.tolist())
+    assert metadata.prefill_state_indices.tolist() == [5, 6]
+    assert metadata.prefill_has_initial_state.tolist() == [False, True]
+    if not tilelang_expected:
+        assert not chunk.tilelang_prefill_shapes
+        assert chunk.tilelang_cu_tokens is None
+        return
+    assert chunk.tilelang_prefill_shapes == {(8, 128)}
+    if chunk.keep_meta is None:
+        assert chunk.tilelang_cu_tokens is metadata.prefill_query_start_loc
+        torch.testing.assert_close(chunk.tilelang_cu_tokens, expected_starts)
+        assert len(chunk.chunk_indices_chunk64_host) == 2 * (256 + int(offsets[2] == 8192))
+    else:
+        assert chunk.tilelang_cu_tokens.tolist() == [0, 8192]
+        assert chunk.chunk_indices_chunk64_host[-2:] == (0, 127)
+
+
+def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
+    builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
+    builder._kda_prefill_shapes = frozenset({(8, 128)})
+    starts = torch.tensor([0, 8192, 16384], dtype=torch.int32)
+    states = torch.arange(2, dtype=torch.int32)
+
+    def build():
+        current = starts.clone()
+        metadata = SimpleNamespace(
+            num_spec_decodes=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            non_spec_query_start_loc=current,
+            non_spec_state_indices_tensor=states,
+            has_initial_state=states.bool(),
+        )
+        common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=current)
+        chunk = builder._build_prefill_chunk_metadata(common, metadata, None)
+        assert chunk.tilelang_cu_tokens is current
+        assert chunk.chunk_indices_chunk32_host is None
+        return chunk
+
+    first = build()
+    second = build()
+    assert first.chunk_indices_chunk64_host is second.chunk_indices_chunk64_host
+    assert first.tilelang_cu_tokens is not second.tilelang_cu_tokens
+    starts[1] += 64
+    changed = build()
+    assert first.chunk_indices_chunk64_host[256:258] == (1, 0)
+    assert changed.chunk_indices_chunk64_host[256:258] == (0, 128)
+
+
+@pytest.mark.parametrize(
+    ("lengths", "num_chunks", "last_chunk"),
+    [((896,), 14, (0, 13)), ((28673,), 449, (0, 448)), ((65, 127), 4, (1, 1))],
+)
+def test_recoverssm_reuses_current_offsets_for_partial_chunks(monkeypatch, lengths, num_chunks, last_chunk):
+    monkeypatch.setattr(KimiK3KDAMetadataBuilder, "__init__", Mock(return_value=None))
+    layer = SimpleNamespace(use_tilelang_kda_prefill=True, local_num_heads=8, head_dim=128)
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"layer": layer}))
+    builder = AscendKDARecoverSSMMetadataBuilder(None, ["layer"], config, torch.device("cpu"))
+    starts = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
+    current = starts.clone()
+    metadata = SimpleNamespace(
+        num_spec_decodes=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        non_spec_query_start_loc=current,
+        non_spec_state_indices_tensor=torch.arange(len(lengths), dtype=torch.int32),
+        has_initial_state=torch.ones(len(lengths), dtype=torch.bool),
+    )
+    chunk = builder._build_prefill_chunk_metadata(
+        SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=current), metadata, None
+    )
+    assert chunk.tilelang_cu_tokens is current
+    assert len(chunk.chunk_indices_chunk64_host) == 2 * num_chunks
+    assert chunk.chunk_indices_chunk64_host[-2:] == last_chunk

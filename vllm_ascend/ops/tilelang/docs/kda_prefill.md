@@ -1,0 +1,89 @@
+# GLM-5.3-Flash chunk64 KDA prefill on Ascend A5
+
+This backend extends the prefill path of GLM-5.3-Flash with the KDA equations
+and state layout used by
+[flash-linear-attention-npu](https://github.com/flashserve/flash-linear-attention-npu).
+[vLLM Ascend PR #22370](https://github.com/vllm-project/vllm-ascend/pull/22370)
+covers the related decode work. Enable prefill with
+`--additional-config '{"use_tilelang_kda_prefill": true}'` and keep
+`kernel_config.enable_jit_warmup` enabled.
+
+## Interface and dispatch
+
+The GLM layer calls `models/glm5next/ops/kda.py::chunk_kda` after causal convolution
+and any PCP gather. The inputs include BF16 Q, K, V, gate and beta in
+`[1, tokens, local_heads, head_dim]` layout (beta omits `head_dim`), head-wise
+A log and bias, CPU sequence bounds, and an FP32 recurrent state pool indexed
+by request. Each head has dimension 128. The state stores value by key.
+
+The shared policy in `kda_prefill_policy.py` admits batches with 2, 4, 8, 16,
+32 or 64 local heads and positive request lengths. It uses the sequence bounds
+after any PCP gather and compaction of empty sequences. The GDN metadata
+builder supplies cumulative token offsets on device and the host chunk indices
+used by CANN. All admitted batches use precompiled `npu_chunk_kda_fwd_prepare`.
+Single requests use the fixed-length interface. Multi-request batches supply
+host sequence boundaries and chunk indices, including for ragged requests.
+For pure prefill, the GLM layer packs Q, K and V together so CANN can consume
+contiguous views. The wrapper also accepts strided inputs and makes them
+contiguous for CANN. On a warmup miss, the model uses native CANN chunk64 with
+FP32 sigmoid beta and gathers and scatters the selected state pages.
+
+## Kernels
+
+`main_direct` consumes the six CANN operands in chunk order. W, U, KG, QG and
+the FP32 log gate G have shape `[1, heads, tokens, 128]`. AQK has shape
+`[1, heads, tokens, 64]`. Each job uses the sequence's token offsets to
+compute its chunks and reads the log gate from each chunk's last live row.
+Full chunks load directly from global memory. For a partial final chunk, the
+two AIV subcores stage W, KG, QG and AQK in UB and zero the remaining rows
+before moving them into L1. The AIVs also zero the unused rows of U and
+write back only live output rows.
+
+Work is assigned by request, head and value tile. Both AIVs own disjoint
+halves of the value tile, with FP32 accumulation and state and BF16
+intermediate operands. The kernel reads and updates selected pages at the
+cache's actual page stride. It can write directly to a compatible
+caller-provided output buffer.
+
+When `requests * local_heads` reaches the device's Cube core count, recurrence uses a 128-wide value tile so
+each request and head uses one Cube job. This avoids repeating the W, KG, QG
+and AQK reads across value tiles. Below that threshold, the default tile is
+32 for up to 8 heads, 64 for 16 heads, and 128 for 32 or 64 heads. If the
+128-wide launcher is unavailable, dispatch tries the default tile.
+
+## Startup and testing
+
+The worker registers keys through `JitWarmupRegistry` after the recurrent
+cache strides are known. One wrapper per device owns the compiled launchers.
+The `AscendTileLangJitKernel` wrapper compiles explicit PrimFuncs at startup.
+Their tensor signatures carry the dynamic dimensions, so registration needs
+no placeholder tensors. Serving calls a compiled handle only after a key
+lookup succeeds. A miss falls through to CANN without entering TileLang JIT.
+The recurrence key contains local head count, value tiling and the FP32
+page stride for direct state. For up to 16 local heads, warmup compiles the
+default tile and the 128-wide tile concurrently. At 32 or 64 local heads,
+warmup compiles only the 128-wide tile. Token counts, request counts and
+tensor addresses are runtime values.
+
+Run the CPU policy, dispatch, and registry tests and the A5 operator
+integration test in the corresponding environment. The dispatch tests cover
+single and ragged multi-request batches, host chunk indices, input layouts,
+and the operand handoff from CANN prepare.
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
+  tests/ut/ops/test_tilelang_kda_prefill.py \
+  tests/ut/model_executor/warmup/test_kernel_warmup.py \
+  tests/ut/ops/test_gdn_attn_builder.py \
+  tests/ut/models/test_glm5next_kda_dispatch.py \
+  tests/ut/models/test_glm5next_kda_contracts.py \
+  tests/ut/models/test_glm5next_recoverssm_metadata.py
+pytest -q tests/e2e/pull_request/one_card/test_tilelang_a5.py -k kda_prefill
+```
+
+The A5 test compares the actual model operator boundary with the native
+AscendC reference. It checks exact equality for the BF16 output, FP32 state,
+the first decode output and state, and untouched rows and pages. It exercises
+H8, H16 and H32 on a non-default stream with aligned and unaligned single
+requests, ragged batches, two batches of eight 3,072-token requests using
+wide recurrence tiles, and a recurrence warmup miss.

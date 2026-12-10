@@ -128,3 +128,91 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         torch.testing.assert_close(state[1], saved[1])
     else:
         assert (state[1] == 17).all()
+
+
+@pytest.mark.parametrize("route", ["direct", "unwarmed", "native"])
+@pytest.mark.parametrize("compact", [False, True])
+def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact):
+    tokens, heads, dim = 129, 8, 128
+    q = torch.ones(1, tokens, heads, dim, dtype=torch.bfloat16)
+    raw_beta = torch.zeros(q.shape[:-1], dtype=torch.bfloat16)
+    state = torch.full((3, heads, dim, dim), 3, dtype=torch.float32)
+    offsets = (0, 64, tokens)
+    slots = torch.tensor([2, 1, 0] if compact else [2, 0], dtype=torch.int32)
+    has_state = torch.tensor([True, True, False] if compact else [True, False])
+    metadata = SimpleNamespace(
+        keep_meta=torch.tensor([True, False, True]) if compact else None,
+        cu_seqlens_host=(0, 64, 64, tokens) if compact else offsets,
+        cu_seqlens_kern=offsets if compact else None,
+        chunk_indices_chunk64_host=(0, 0, 1, 0, 1, 1),
+        tilelang_prefill_shapes=frozenset({(heads, dim)}) if route != "native" else frozenset(),
+        tilelang_cu_tokens=torch.tensor(offsets, dtype=torch.int32),
+    )
+    output_buffer = torch.empty_like(q)
+
+    def launch(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cache,
+        indices,
+        initial,
+        a_log,
+        bias,
+        bound,
+        output,
+        *,
+        cu_seqlens_host,
+        chunk_indices_host,
+        cu_tokens,
+    ):
+        assert cache is state and output is output_buffer
+        assert beta is raw_beta
+        torch.testing.assert_close(indices, torch.tensor([2, 0], dtype=torch.int32))
+        torch.testing.assert_close(initial, torch.tensor([True, False]))
+        assert cu_seqlens_host is offsets
+        assert chunk_indices_host is metadata.chunk_indices_chunk64_host
+        assert cu_tokens is metadata.tilelang_cu_tokens
+        if route == "unwarmed":
+            return None
+        cache.index_fill_(0, indices.long(), 7)
+        output.copy_(v)
+        return output
+
+    def compute(q, k, v, g, beta, initial, cu, chunk_ids, *args, **kwargs):
+        assert cu is offsets and chunk_ids is metadata.chunk_indices_chunk64_host
+        assert kwargs == {"lower_bound": -5.0, "use_qk_l2norm_in_kernel": True}
+        torch.testing.assert_close(initial[:, 0, 0, 0], torch.tensor([3.0, 0.0]))
+        torch.testing.assert_close(beta, torch.full_like(raw_beta, 0.5, dtype=torch.float32))
+        return v, torch.full_like(initial, 7)
+
+    tilelang = MagicMock(side_effect=launch)
+    native = MagicMock(side_effect=compute)
+    gather = MagicMock(wraps=kda.gather_initial_states)
+    scatter = MagicMock(wraps=kda.scatter_states)
+    monkeypatch.setattr(kda, "run_chunk_kda", native)
+    monkeypatch.setattr(kda, "gather_initial_states", gather)
+    monkeypatch.setattr(kda, "scatter_states", scatter)
+    out = kda.chunk_kda(
+        q,
+        q,
+        q,
+        q,
+        raw_beta,
+        state,
+        slots,
+        has_state,
+        metadata,
+        torch.zeros(heads),
+        torch.zeros(heads * dim),
+        -5.0,
+        tilelang_prefill=tilelang,
+        output_buffer=output_buffer,
+    )
+    assert tilelang.call_count == int(route != "native")
+    assert native.call_count == gather.call_count == scatter.call_count == int(route != "direct")
+    assert out is (output_buffer if route == "direct" else q)
+    torch.testing.assert_close(out, q)
+    torch.testing.assert_close(state[:, 0, 0, 0], torch.tensor([7.0, 3.0, 7.0]))

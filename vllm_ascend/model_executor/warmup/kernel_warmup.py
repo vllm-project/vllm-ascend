@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang import supports_tilelang
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.worker import NPUWorker
@@ -171,7 +171,7 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
-def _prune_unlaunchable_registrations(registry) -> int:
+def _prune_unlaunchable_registrations(registry, *, tilelang_supported: bool) -> int:
     """Drop registrations whose kernels cannot compile on NPU.
 
     The upstream base RejectionSampler registers CUDA-only kernels during
@@ -185,7 +185,7 @@ def _prune_unlaunchable_registrations(registry) -> int:
 
         supported_types += (AscendTritonJitKernel,)
 
-    if HAS_TILELANG:
+    if tilelang_supported:
         from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
         supported_types += (AscendTileLangJitKernel,)
@@ -207,6 +207,14 @@ def kernel_warmup(worker: NPUWorker) -> None:
     start = time.perf_counter()
     registry = worker.model_runner.jit_warmup_registry
 
+    tilelang_supported = supports_tilelang()
+    if tilelang_supported:
+        with registry.activate():
+            for layer in worker.vllm_config.compilation_config.static_forward_context.values():
+                register = getattr(layer, "register_tilelang_kda_prefill_warmup", None)
+                if callable(register):
+                    register(worker.vllm_config.model_config.dtype)
+
     dspark_registered = 0
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
@@ -220,7 +228,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
-    pruned = _prune_unlaunchable_registrations(registry)
+    pruned = _prune_unlaunchable_registrations(registry, tilelang_supported=tilelang_supported)
     if dspark_registered or pruned:
         logger.info(
             "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
@@ -229,12 +237,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
         )
 
     if len(registry) == 0:
-        logger.warning(
-            "JIT kernel warmup found no registered kernels; JIT kernels "
-            "will compile lazily at runtime. If this run should use Ascend "
-            "JIT kernels, check that the model runner held a registry "
-            "window open during construction."
-        )
+        logger.info("JIT kernel warmup registry has no entries.")
         return
 
     try:

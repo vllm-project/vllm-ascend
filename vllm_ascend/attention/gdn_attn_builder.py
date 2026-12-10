@@ -15,6 +15,7 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -35,6 +36,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.tilelang.kda_prefill_policy import use_tilelang_kda_direct_state
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -52,6 +54,20 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 # Accepted-token counts are one-based. The zero-length query segment makes
 # graph-padding rows no-ops, while 1 keeps their count valid for GDN kernels.
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
+
+
+def _collect_tilelang_kda_prefill_shapes(
+    context: dict[str, object], layer_names: list[str]
+) -> frozenset[tuple[int, int]]:
+    shapes = set()
+    for name in layer_names:
+        layer = context.get(name)
+        if getattr(layer, "use_tilelang_kda_prefill", False):
+            heads = getattr(layer, "local_num_heads", None)
+            dim = getattr(layer, "head_dim", None)
+            if heads is not None and dim is not None:
+                shapes.add((heads, dim))
+    return frozenset(shapes)
 
 
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
@@ -145,6 +161,8 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+    tilelang_cu_tokens: torch.Tensor | None = None
+    tilelang_prefill_shapes: frozenset[tuple[int, int]] = frozenset()
 
 
 @dataclass
@@ -293,13 +311,28 @@ def _compact_empty_segments(cu_seqlens_host, initial_state, device=None):
     return cu_kern, st_kern, keep
 
 
+@lru_cache(maxsize=16)
+def _kda_host_chunk_indices(offsets: tuple[int, ...]) -> tuple[int, ...]:
+    # PCP cache groups often build the same chunk schedule in a single step.
+    if len(offsets) < 2:
+        return ()
+    starts = torch.tensor(offsets, dtype=torch.int64, device="cpu")
+    return tuple(prepare_chunk_indices(starts, _GDN_CHUNK_SIZE).reshape(-1).tolist())
+
+
 def _build_non_spec_chunked_prefill_metadata(
     builder,
     cu_seqlens_cpu: torch.Tensor,
     device: torch.device,
     build_device_metadata: bool = True,
+    kda_prefill_offsets: torch.Tensor | None = None,
 ) -> GDNChunkedPrefillMetadata:
-    chunk_indices_chunk64 = prepare_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
+    cu_seqlens_host = tuple(cu_seqlens_cpu.reshape(-1).tolist())
+    if kda_prefill_offsets is not None and not build_device_metadata:
+        chunk_indices_chunk64_host = _kda_host_chunk_indices(cu_seqlens_host)
+    else:
+        chunk_indices_chunk64 = prepare_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
+        chunk_indices_chunk64_host = tuple(chunk_indices_chunk64.reshape(-1).tolist())
     head_sharded_pcp = isinstance(builder, AscendGDNPCPMetadataBuilder)
     if build_device_metadata:
         parallel = builder.vllm_config.parallel_config
@@ -329,19 +362,19 @@ def _build_non_spec_chunked_prefill_metadata(
         )
         block_indices_cumsum = prepare_chunk_indices(cu_seqlens_cpu, cumsum_chunk_size)
 
-    cu_seqlens_host = tuple(cu_seqlens_cpu.to(torch.int64).reshape(-1).tolist())
     # Pre-compute compact cu_seqlens for AscendC kernels so each layer
     # can reuse them instead of calling _compact_empty_segments again.
-    cu_seqlens_kern, _, keep_meta = _compact_empty_segments(cu_seqlens_host, None, device=device)
-    if keep_meta is None:
-        cu_seqlens_kern = None
-    else:
-        cu_seqlens_kern = tuple(cu_seqlens_kern)
+    cu_seqlens_kern = keep_meta = None
+    if any(end <= begin for begin, end in zip(cu_seqlens_host, cu_seqlens_host[1:])):
+        compact, _, keep_meta = _compact_empty_segments(cu_seqlens_host, None, device=device)
+        cu_seqlens_kern = tuple(compact)
 
     # Use the same index builder as chunk64, with the compacted sequence IDs
     # passed to the A5 kernel. Every GDN layer reuses this metadata instance.
     chunk_indices_chunk32_host = None
-    if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
+    if kda_prefill_offsets is None and get_current_hardware_profile().supports(
+        HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+    ):
         chunk_cu_seqlens_cpu = cu_seqlens_cpu if cu_seqlens_kern is None else cu_seqlens_cpu.new_tensor(cu_seqlens_kern)
         if chunk_cu_seqlens_cpu.numel() > 1:
             chunk_indices_chunk32 = prepare_chunk_indices(chunk_cu_seqlens_cpu, _GDN_CHUNK32_SIZE)
@@ -369,9 +402,29 @@ def _build_non_spec_chunked_prefill_metadata(
             "block_indices_cumsum": None,
         }
 
+    tilelang_cu_tokens = None
+    tilelang_prefill_shapes = frozenset()
+    tilelang_offsets = cu_seqlens_host if cu_seqlens_kern is None else cu_seqlens_kern
+    if len(tilelang_offsets) > 1 and (shapes := getattr(builder, "_kda_prefill_shapes", ())):
+        tokens = tilelang_offsets[-1]
+        tilelang_prefill_shapes = frozenset(
+            (heads, dim) for heads, dim in shapes if use_tilelang_kda_direct_state(tokens, heads, dim, tilelang_offsets)
+        )
+        if tilelang_prefill_shapes:
+            if kda_prefill_offsets is not None and keep_meta is None:
+                tilelang_cu_tokens = kda_prefill_offsets.to(
+                    device=device, dtype=torch.int32, non_blocking=True
+                ).contiguous()
+            else:
+                tilelang_cu_tokens = torch.tensor(tilelang_offsets, dtype=torch.int32).to(
+                    device=device, non_blocking=True
+                )
+
     return GDNChunkedPrefillMetadata(
+        tilelang_cu_tokens=tilelang_cu_tokens,
+        tilelang_prefill_shapes=tilelang_prefill_shapes,
         cu_seqlens_host=cu_seqlens_host,
-        chunk_indices_chunk64_host=tuple(chunk_indices_chunk64.to(torch.int64).reshape(-1).tolist()),
+        chunk_indices_chunk64_host=chunk_indices_chunk64_host,
         chunk_indices_chunk32_host=chunk_indices_chunk32_host,
         **device_chunk_metadata,
         cu_seqlens_kern=cu_seqlens_kern,
@@ -438,6 +491,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
+        self._kda_prefill_shapes = _collect_tilelang_kda_prefill_shapes(context, layer_names)
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
             and all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)

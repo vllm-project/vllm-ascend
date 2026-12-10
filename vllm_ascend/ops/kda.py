@@ -10,7 +10,7 @@ import torch
 # https://github.com/flashserve/flash-linear-attention-npu
 from fla_npu.ops.ascendc import chunk_kda_fwd, recurrent_kda
 
-KDA_CHUNK_SIZE = 64
+from vllm_ascend.ops.tilelang.kda_prefill_policy import KDA_CHUNK_SIZE as KDA_CHUNK_SIZE
 
 
 def run_recurrent_kda(
@@ -64,15 +64,16 @@ def run_chunk_kda(
     raw_gate: torch.Tensor,
     beta: torch.Tensor,
     initial_state: torch.Tensor,
-    cu_seqlens: Sequence[int],
-    chunk_indices: Sequence[int],
+    cu_seqlens: Sequence[int] | None,
+    chunk_indices: Sequence[int] | None,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
     *,
     lower_bound: float | None,
     use_qk_l2norm_in_kernel: bool = False,
+    beta_is_preprocessed: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Consume preprocessed beta and return output plus the final VK state."""
+    """Return chunked KDA output and the final VK state."""
     # FLA's import-time capability queries can create an unwanted NPU context
     # during operator discovery, before the worker selects its device.
     # TODO: Restore the top-level import once supported vLLM FLA or Triton
@@ -108,5 +109,6 @@ def run_chunk_kda(
         disable_recompute=False,
         return_intermediate_states=False,
         state_v_first=True,
+        **({} if beta_is_preprocessed else {"use_beta_sigmoid_in_kernel": True}),
     )
     return output, final_state
