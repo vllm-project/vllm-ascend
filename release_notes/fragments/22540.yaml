@@ -2,6 +2,8 @@ pr: 22540
 entries:
   - category: feature
     text: >-
-      Added HY4 Flash FP8 eager text inference on Ascend 950DT with tensor and
-      expert parallelism. Long-context text inference requires
-      --no-enable-prefix-caching.
+      Added HY4 Flash FP8 text inference on Ascend 950DT with tensor and expert
+      parallelism. Use --enforce-eager, --kv-cache-dtype bfloat16, and
+      --engram-config '{"cpu_offload":true}' with DP, PCP, DCP, and PP at 1
+      and --speculative-config unset. Set --limit-mm-per-prompt '{"image":0,"video":0}'
+      for the multimodal architecture and --no-enable-prefix-caching for long contexts.

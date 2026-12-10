@@ -18,7 +18,9 @@ This document covers environment and model preparation, single-node deployment, 
 
 Refer to the [Supported Models](../../user_guide/support_matrix/supported_models.md) page for the support matrix and the [Feature Guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
-The deployment scripts use native FP8 weights, BF16 computation, FP8 KV cache, expert parallelism, and Model Runner V2. The Decode service enables five-token DFly speculative decoding. All serving examples enable asynchronous scheduling. The single-node and Prefill examples enable prefix caching; PD Decode disables it.
+For a source installation, use the eager text example in [Section 5.1](#51-single-node-deployment). It uses BF16 compute and KV cache with CPU-offloaded Engram tables. Keep DP, PCP, DCP, and PP at 1, leave speculative decoding and KV transfer unset, and set the image and video limits to zero. Disable prefix caching for long contexts.
+
+The HY4 Flash container image examples use native FP8 weights, BF16 computation, FP8 KV cache, expert parallelism, and Model Runner V2. They enable asynchronous scheduling. The Decode service enables five-token DFly speculative decoding. The single-node and Prefill examples enable prefix caching, while PD Decode disables it.
 
 ## 3 Prerequisites
 
@@ -92,7 +94,7 @@ docker run \
     bash
 ```
 
-Run the serving commands in Section 5 inside the container. For the remaining environment requirements, refer to [Installation](../../getting_started/installation.md).
+Run the container image examples in Section 5 inside the container. For a source installation and the remaining environment requirements, refer to [Installation](../../getting_started/installation.md).
 
 ## 5 Online Service Deployment
 
@@ -100,7 +102,37 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
 
 ### 5.1 Single-Node Deployment
 
-=== "950DT products"
+=== "Source installation on 950DT"
+
+    This example serves the FP8 checkpoint on four NPUs with TP4 and expert parallelism. Use a source installation with the Ascend custom operators built.
+
+    ```bash
+    export MODEL_PATH="/models/Hy4-Flash-FP8"
+    export VLLM_MLA_DISABLE=1 VLLM_USE_RUST_FRONTEND=0
+
+    vllm serve "$MODEL_PATH" \
+        --host 127.0.0.1 \
+        --port 8000 \
+        --served-model-name hy4-flash \
+        --tensor-parallel-size 4 \
+        --enable-expert-parallel \
+        --dtype bfloat16 \
+        --load-format safetensors \
+        --max-model-len 33096 \
+        --max-num-seqs 8 \
+        --max-num-batched-tokens 2048 \
+        --enforce-eager \
+        --no-enable-prefix-caching \
+        --kv-cache-dtype bfloat16 \
+        --kv-cache-memory-bytes 38654705664 \
+        --engram-config '{"cpu_offload":true}' \
+        --additional-config '{"fp8_mode":"native"}' \
+        --limit-mm-per-prompt '{"image":0,"video":0}'
+    ```
+
+    For a short-context dense example, set `--max-model-len 512` and `--kv-cache-memory-bytes 4294967296`.
+
+=== "HY4 Flash container image on 950DT"
 
     Use eight NPUs for TP8 with expert parallelism:
 
@@ -150,6 +182,8 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
     ```
 
 ### 5.2 PD Disaggregation (1P1D)
+
+Use the HY4 Flash container image from [Section 4.1](#41-docker-image-installation) for this deployment.
 
 === "950DT products"
 
@@ -412,7 +446,7 @@ Example response excerpt (reasoning text and unrelated fields omitted):
 
 ### 6.2 Single Image
 
-Use the single-node visual service from [Section 5.1](#51-single-node-deployment):
+Use the single-node visual service in the **HY4 Flash container image on 950DT** tab of [Section 5.1](#51-single-node-deployment).
 
 ```bash
 export IMAGE_PATH=/path/to/image.png
