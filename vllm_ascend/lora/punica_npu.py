@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
@@ -20,6 +21,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     Multi-LoRA, and to provide the interface for the pytorch punica ops.
     """
 
+    _use_custom_lora_ops: bool = True
+
     def __init__(self, max_num_batched_tokens: int, max_batches: int, device: torch.device | str, **kwargs):
         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
         refresh_all_lora_classes()
@@ -29,17 +32,31 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
-            self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
-            from vllm.lora.ops.torch_ops import (
-                bgmv_expand,
-                bgmv_expand_slice,
-                bgmv_shrink,
-                sgmv_expand,
-                sgmv_expand_slice,
-                sgmv_shrink,
+        self._use_custom_lora_ops = get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) and (
+            self.lora_config is None or self.lora_config.max_lora_rank < 128
+        )
+        self.bgmv_expand: Callable[..., Any]
+        self.bgmv_expand_slice: Callable[..., Any]
+        self.bgmv_shrink: Callable[..., Any]
+        self.sgmv_expand: Callable[..., Any]
+        self.sgmv_expand_slice: Callable[..., Any]
+        self.sgmv_shrink: Callable[..., Any]
+        if not self._use_custom_lora_ops:
+            from vllm_ascend.lora.lora_ops import (
+                bgmv_expand_slice_torch,
+                bgmv_expand_torch,
+                bgmv_shrink_torch,
+                sgmv_expand_slice_torch,
+                sgmv_expand_torch,
+                sgmv_shrink_torch,
             )
+
+            self.bgmv_expand = bgmv_expand_torch
+            self.bgmv_expand_slice = bgmv_expand_slice_torch
+            self.bgmv_shrink = bgmv_shrink_torch
+            self.sgmv_expand = sgmv_expand_torch
+            self.sgmv_expand_slice = sgmv_expand_slice_torch
+            self.sgmv_shrink = sgmv_shrink_torch
         else:
             from vllm_ascend.lora.lora_ops import (
                 bgmv_expand,
@@ -49,12 +66,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 sgmv_expand_slice,
                 sgmv_shrink,
             )
-        self.bgmv_expand = bgmv_expand
-        self.bgmv_expand_slice = bgmv_expand_slice
-        self.bgmv_shrink = bgmv_shrink
-        self.sgmv_expand = sgmv_expand
-        self.sgmv_expand_slice = sgmv_expand_slice
-        self.sgmv_shrink = sgmv_shrink
+
+            self.bgmv_expand = bgmv_expand
+            self.bgmv_expand_slice = bgmv_expand_slice
+            self.bgmv_shrink = bgmv_shrink
+            self.sgmv_expand = sgmv_expand
+            self.sgmv_expand_slice = sgmv_expand_slice
+            self.sgmv_shrink = sgmv_shrink
         single_lora_slot = (
             self.lora_config is not None
             and self.lora_config.max_loras == 1
@@ -217,9 +235,19 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             return False
 
     def _use_sgmv(self) -> bool:
-        if not self.is_prefill:
+        if not self.is_prefill or not self._use_custom_lora_ops:
             return False
         return not (self.ascend_device_type == AscendDeviceType._310P and self._in_graph_mode())
+
+    def _can_use_custom_expand(self, y: torch.Tensor, x: torch.Tensor, y_offset: int, y_slice_size: int) -> bool:
+        rank = x.shape[-1]
+        if y_slice_size < rank:
+            return False
+        if y.dtype in (torch.float16, torch.bfloat16):
+            # AscendC bgmv_expand/sgmv_expand only supports ranks {8, 16, 32, 64}
+            # and 32-byte (16-element) aligned output stride/offset/slice_size.
+            return rank in (8, 16, 32, 64) and y_offset % 16 == 0 and y_slice_size % 16 == 0 and y.shape[-1] % 16 == 0
+        return y.device.type == "cpu"
 
     def _apply_expand(
         self,
@@ -235,6 +263,21 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         computation, which is suitable for the
         GEMM of lora'b.
         """
+        if self._use_custom_lora_ops and not self._can_use_custom_expand(y, x, y_offset, y_slice_size):
+            if self._use_sgmv() and self.no_lora:
+                return
+            from vllm_ascend.lora.lora_ops import bgmv_expand_slice_torch
+
+            bgmv_expand_slice_torch(
+                x,
+                w_t_all,
+                y,
+                self._get_token_lora_indices(x),
+                y_offset,
+                y_slice_size,
+                add_inputs=add_inputs,
+            )
+            return
 
         expand_slice_fun: Callable = self._expand_slice_prefill if self._use_sgmv() else self._expand_slice_decode
         expand_slice_fun(y, x, w_t_all, y_offset, y_slice_size, add_inputs)
@@ -620,7 +663,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
 
-        if y.size(1) < r:
+        if self._use_custom_lora_ops and y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).
             # The sequence-classification LoRA head (#53555) can have
             # num_labels < rank, so use the matmul fallback.

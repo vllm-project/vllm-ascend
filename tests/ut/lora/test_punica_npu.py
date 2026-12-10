@@ -62,6 +62,7 @@ def _make_wrapper(
     ("device_type", "max_lora_rank", "expect_torch_ops"),
     [
         (AscendDeviceType._310P, 8, False),
+        (AscendDeviceType.A5, 16, True),
         (AscendDeviceType.A2, 128, True),
         (AscendDeviceType.A2, 16, False),
     ],
@@ -90,11 +91,11 @@ def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_t
         )
     refresh.assert_called_once()
     if expect_torch_ops:
-        from vllm.lora.ops.torch_ops import bgmv_shrink
-
-        assert wrapper.bgmv_shrink is bgmv_shrink
+        assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink_torch
+        assert wrapper._use_custom_lora_ops is False
     else:
         assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink
+        assert wrapper._use_custom_lora_ops is True
 
 
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
@@ -476,3 +477,73 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+def test_use_sgmv_returns_false_without_custom_lora_ops() -> None:
+    wrapper = _make_wrapper(is_prefill=True, device_type=AscendDeviceType.A5)
+    wrapper._use_custom_lora_ops = False
+    assert wrapper._use_sgmv() is False
+
+
+def test_add_lora_logits_without_custom_ops_uses_bgmv_when_out_smaller_than_rank() -> None:
+    wrapper = _make_wrapper()
+    wrapper._use_custom_lora_ops = False
+    y = torch.zeros(2, 2)
+    x = torch.ones(2, 4)
+    a = torch.ones(3, 4, 4)
+    b = torch.ones(3, 2, 4)
+    wrapper.add_lora_logits(y, x, a, b, 0.5)
+    assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], torch.tensor([1, 0]))
+    wrapper.bgmv_expand.assert_called_once()
+
+
+def test_apply_expand_keeps_custom_ops_for_aligned_bf16_slices_on_a3() -> None:
+    wrapper = _make_wrapper(is_prefill=False, no_lora=False, device_type=AscendDeviceType.A3)
+    wrapper._use_custom_lora_ops = True
+    y = torch.zeros(2, 336, dtype=torch.bfloat16)
+    x = torch.ones(2, 16, dtype=torch.float32)
+    w = torch.ones(2, 1, 320, 16, dtype=torch.bfloat16)
+    # 336 % 16 == 0, offset=0 % 16 == 0, size=320 % 16 == 0, 320 >= 16 -> custom path
+    wrapper._apply_expand(y, x, w, y_offset=0, y_slice_size=320, add_inputs=True)
+    wrapper.bgmv_expand_slice.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("rank", "total_dim", "offset", "slice_size"),
+    [
+        (16, 336, 320, 4),  # slice_size < rank & non-16-aligned size
+        (8, 336, 324, 12),  # slice_size >= rank, non-16-aligned offset & size
+        (16, 1, 0, 1),  # shared_expert_gate [1] < rank
+    ],
+)
+def test_apply_expand_falls_back_to_torch_for_small_or_unaligned_bf16_slices(
+    rank: int, total_dim: int, offset: int, slice_size: int
+) -> None:
+    wrapper = _make_wrapper(is_prefill=False, no_lora=False, device_type=AscendDeviceType.A3)
+    wrapper._use_custom_lora_ops = True
+    wrapper._token_lora_indices = torch.tensor([0, -1])
+    y = torch.full((2, total_dim), 3.0, dtype=torch.bfloat16)
+    x = torch.full((2, rank), 2.0, dtype=torch.float32)
+    w = torch.full((2, 1, slice_size, rank), 0.5, dtype=torch.bfloat16)
+
+    wrapper._apply_expand(y, x, w, y_offset=offset, y_slice_size=slice_size, add_inputs=True)
+    wrapper.bgmv_expand_slice.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+    expected_row0 = 3.0 + 2.0 * 0.5 * rank
+    torch.testing.assert_close(
+        y[0, offset : offset + slice_size], torch.full((slice_size,), expected_row0, dtype=torch.bfloat16)
+    )
+    torch.testing.assert_close(y[1], torch.full((total_dim,), 3.0, dtype=torch.bfloat16))
+
+
+def test_apply_expand_fallback_skips_when_prefill_no_lora() -> None:
+    wrapper = _make_wrapper(is_prefill=True, no_lora=True, device_type=AscendDeviceType.A3)
+    wrapper._use_custom_lora_ops = True
+    wrapper._token_lora_indices = torch.tensor([0, 0])
+    y = torch.ones(2, 1, dtype=torch.bfloat16)
+    x = torch.ones(2, 16, dtype=torch.float32)
+    w = torch.ones(2, 1, 1, 16, dtype=torch.bfloat16)
+
+    wrapper._apply_expand(y, x, w, y_offset=0, y_slice_size=1, add_inputs=True)
+    wrapper.sgmv_expand_slice.assert_not_called()
+    torch.testing.assert_close(y, torch.ones(2, 1, dtype=torch.bfloat16))
