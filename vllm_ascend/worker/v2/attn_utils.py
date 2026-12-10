@@ -635,6 +635,7 @@ def build_attn_metadata(
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
                     skip_ring_state_update=skip_ring_state_update,
+                    reuse_decode_views=full_graph_mode and not for_cudagraph_capture and pcp_context is None,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
                     flashmla_swa_groups=flashmla_swa_groups

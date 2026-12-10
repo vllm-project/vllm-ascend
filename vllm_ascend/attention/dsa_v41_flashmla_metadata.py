@@ -10,6 +10,7 @@ from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41MetadataBuilder,
     AscendDSAV41StateMetadataBuilder,
     AscendDSAV41SWAMetadataBuilder,
+    DecodeReplayPrefixViews,
     DeepseekV41AttentionBackend,
     DeepseekV41CacheBackend,
     DeepseekV41CacheLayer,
@@ -64,12 +65,21 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
             # Replay reads the same addresses while the builder refreshes the rows each step.
             if not hasattr(self, "_flashmla_swa_rows"):
                 self._flashmla_swa_rows: dict[int, tuple[torch.Tensor, ...]] = {}
+                self._flashmla_swa_replay_views = DecodeReplayPrefixViews()
                 self._flashmla_write_slots = req.positions.new_empty(self._max_tokens, dtype=torch.int32)
             if width not in self._flashmla_swa_rows:
                 self._flashmla_swa_rows[width] = allocate_swa_rows(req.positions, width, self._max_tokens)
-            rows = tuple(t[: req.num_input_tokens] for t in self._flashmla_swa_rows[width])
-            write_slots = self._flashmla_write_slots[: req.num_input_tokens]
-            if swa_groups is not None and can_batch(req, self):
+            buffers = self._flashmla_swa_rows[width]
+            batch_swa = swa_groups is not None and can_batch(req, self)
+            if full_graph and batch_swa:
+                views = self._flashmla_swa_replay_views.get(
+                    (*buffers, self._flashmla_write_slots), req.num_input_tokens
+                )
+                rows, write_slots = views[:-1], views[-1]
+            else:
+                rows = tuple(t[: req.num_input_tokens] for t in buffers)
+                write_slots = self._flashmla_write_slots[: req.num_input_tokens]
+            if batch_swa:
                 swa_groups.append((self, req, rows, write_slots))
             else:
                 build_swa_rows(

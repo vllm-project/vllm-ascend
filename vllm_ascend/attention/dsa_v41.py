@@ -901,6 +901,26 @@ class AscendDSAV41Impl:
         return output
 
 
+class DecodeReplayPrefixViews:
+    """Keep the latest prefix views of a builder's persistent buffers."""
+
+    def __init__(self):
+        self._size = None
+        self._buffers = ()
+        self._views = ()
+
+    def get(self, buffers: tuple[torch.Tensor, ...], size: int) -> tuple[torch.Tensor, ...]:
+        if (
+            size != self._size
+            or len(buffers) != len(self._buffers)
+            or any(current is not previous for current, previous in zip(buffers, self._buffers))
+        ):
+            self._size = size
+            self._buffers = buffers
+            self._views = tuple(buffer[:size] for buffer in buffers)
+        return self._views
+
+
 class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]):
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec) -> int | None:
@@ -972,6 +992,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
         self._slot_mapping_2d = torch.full((max_tokens, 2), -1, dtype=torch.int32, device=device)
         self._flat_slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
+        self._packed_slot_replay_views = DecodeReplayPrefixViews()
         self._seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._max_tokens = max_tokens
         self._dspark_swa_indices = None
@@ -1278,8 +1299,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         torch.where(valid, physical.remainder(req.storage_block_size), -1)
                     )
                     self._flat_slot_mapping[: req.num_input_tokens].copy_(torch.where(valid, active_slots, -1))
-                    prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
-                    prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
+                    if kwargs.get("reuse_decode_views", False) and req.causal and req.num_prefills == 0:
+                        prepared_slots, prepared_flat_slots = self._packed_slot_replay_views.get(
+                            (self._slot_mapping_2d, self._flat_slot_mapping), req.num_input_tokens
+                        )
+                    else:
+                        prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
+                        prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
                 self.common_v41_metadata[slot_key] = prepared_slots
                 self.common_v41_metadata[flat_slot_key] = prepared_flat_slots
             req.slot_mapping = prepared_slots

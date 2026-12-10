@@ -598,3 +598,23 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
     manager.get_simultaneous(((3, 64), torch.int32), ((budget_rows, 1), q.dtype))
     call()
     assert descriptors() == [swa_gather, long_gather]
+
+
+@pytest.mark.parametrize("lengths", [(0, 0, 1), (4, 4, 8), (8, 8, 4)])
+def test_decode_replay_prefix_views_follow_size_and_storage(lengths):
+    cache = dsa_v41.DecodeReplayPrefixViews()
+    first = torch.arange(16, dtype=torch.int32).view(8, 2)
+    second = first.clone()
+    before, again, after = lengths
+
+    views = cache.get((first,), before)
+    assert cache.get((first,), again) is views
+    first.fill_(7)
+    torch.testing.assert_close(views[0], first[:before])
+
+    resized = cache.get((first,), after)
+    torch.testing.assert_close(resized[0], first[:after])
+    assert resized[0].stride() == first.stride()
+    rebound = cache.get((second,), after)
+    assert rebound[0].data_ptr() == second.data_ptr()
+    torch.testing.assert_close(rebound[0], second[:after])
