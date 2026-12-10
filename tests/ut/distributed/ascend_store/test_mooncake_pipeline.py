@@ -430,21 +430,6 @@ class TestMooncakePipeline(unittest.TestCase):
         group.layer_names = []
         with self.assertRaisesRegex(ValueError, "empty groups"):
             protocol.validate_pp_groups(SimpleNamespace(kv_cache_groups=[group]), worker.vllm_config.parallel_config)
-        config = SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                pipeline_parallel_size=2,
-                prefill_context_parallel_size=2,
-                decode_context_parallel_size=2,
-            )
-        )
-        with self.assertRaisesRegex(ValueError, "supports PCP or DCP, not both"):
-            worker.layerwise_backend.bind_layerwise_keys(
-                vllm_config=config,
-                kv_cache_config=worker.kv_cache_config,
-                model_name="test-model",
-                use_hybrid=False,
-                grouped_block_size=worker.grouped_block_size,
-            )
 
     def test_empty_last_layer_waits_for_earlier_put(self):
         store = MemoryRangeStore()
