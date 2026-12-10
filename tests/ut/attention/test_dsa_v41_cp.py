@@ -188,6 +188,51 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
                 assert predecessor == -1
 
 
+@pytest.mark.parametrize(
+    "dcp,segments",
+    [
+        (1, [[(0, 2)], [(2, 4), (4, 6)]]),
+        (2, [[(0, 2), (5, 6)], [(2, 4), (4, 5)]]),
+        (2, [[(0, 3), (8, 9)], [(3, 6), (6, 8)]]),
+    ],
+)
+def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
+    length = max(end for rank in segments for _, end in rank)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=length,
+        num_scheduled_tokens=np.array([length]),
+        query_start_loc_np=np.array([0, length]),
+        is_prefilling_np=np.array([True]),
+    )
+    metadata, sent = [], []
+    for rank, chunks in enumerate(segments):
+        rows = torch.tensor([row for start, end in chunks for row in range(start, end)], dtype=torch.long)
+        plan = dsa_v41_cp.build_v41_pcp_c2_metadata(
+            batch,
+            2,
+            rank,
+            torch.device("cpu"),
+            decode_sharded=True,
+            dcp_world_size=dcp,
+            min_send_rows=0,
+            num_local_reqs=len(chunks),
+            num_ring_rows=0,
+            buffers=None,
+            buffer_capacity=0,
+        )
+        payload = torch.full_like(plan.send_token_indices, -1)
+        payload[plan.send_valid_mask] = rows[plan.send_token_indices[plan.send_valid_mask]]
+        sent.append(payload)
+        metadata.append(plan)
+
+    gathered = torch.cat(sent)
+    for plan, chunks in zip(metadata, segments):
+        assert gathered[plan.ring_source_row_indices].tolist() == list(range(length))
+        predecessors = [int(gathered[i]) if i >= 0 else -1 for i in plan.prev_token_row_indices]
+        assert predecessors == [start - 1 for start, _ in chunks]
+
+
 @pytest.mark.parametrize("world", [2, 4, 8])
 @pytest.mark.parametrize("query_len", [1, 4])
 def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len):
@@ -873,9 +918,31 @@ class TestPCPMetadata:
             assert swa_builder._a5_smla_metadata.data_ptr() == address
             assert torch.count_nonzero(swa_builder._global_builder._a5_smla_metadata) == 0
 
-    def test_rejects_unsupported_context(self, builders):
-        with pytest.raises(NotImplementedError, match="DCP=1"):
-            builders(dcp=2)
+    @pytest.mark.parametrize("rank", [0, 1])
+    @pytest.mark.parametrize("dcp", [2, 4])
+    def test_dcp_gathers_global_pages_for_local_fragments(self, builders, rank, dcp, monkeypatch):
+        build_layout = Mock(wraps=dsa_v41.DCPReadLayout.build)
+        monkeypatch.setattr(dsa_v41.DCPReadLayout, "build", build_layout)
+        owners = builders(rank=rank, dcp=dcp)
+        batch = _batch(2, rank, "prefill")
+        rows = (0, 0, 1, 1)
+        batch.context = replace(batch.context, local_to_global_req_indices=rows)
+        planes = _build_planes(owners, batch)
+        sharded = [plane for plane in planes.values() if getattr(plane, "dcp_read_layout", None) is not None]
+        assert sharded
+        assert build_layout.call_count == len(sharded)
+        for plane in sharded:
+            layout = plane.dcp_read_layout
+            global_layout = plane.global_metadata.dcp_read_layout
+            assert layout.local_page_ids is global_layout.local_page_ids
+            torch.testing.assert_close(layout.block_table, global_layout.block_table[list(rows)])
+
+    def test_dcp_without_pcp_keeps_its_read_layout(self, builders):
+        common = _batch(2, 0, "decode").local
+        common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
+        for kind, builder in builders(world=1, dcp=2).items():
+            metadata = builder._global_builder.build(0, common)
+            assert (metadata.dcp_read_layout is not None) == (kind in {"long_kv", "index_k"})
 
     def test_builds_ordinary_metadata_without_pcp_context(self, builders):
         # A replicated draft decode builds through PCP builders without a

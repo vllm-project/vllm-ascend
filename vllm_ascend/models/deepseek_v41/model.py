@@ -1025,6 +1025,9 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         if use_flashmla:
             self.flashmla_prefill_workspace = prefill_workspace
             impl_class.configure_output_projection(self.dsa_attn.dsa_attn.impl, vllm_config)
+        else:
+            # The nested DSA impl supplies projections only in V4.1 DCP prefill.
+            self.dsa_attn.dsa_attn.projection_only_in_dcp_prefill = True
         self.v41_impl = impl_class(
             prefix=prefix,
             role=role,
