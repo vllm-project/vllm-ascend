@@ -40,6 +40,8 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD r
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 Select the image for your target hardware.
@@ -2827,3 +2829,7 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 ## 10 FAQ
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

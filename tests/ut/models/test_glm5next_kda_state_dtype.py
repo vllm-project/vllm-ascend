@@ -25,6 +25,7 @@ def make_layer_and_config(ssm_dtype, conv_dtype="auto"):
         cache_config=cache_config,
         speculative_config=SimpleNamespace(num_speculative_tokens=5),
         num_speculative_tokens=5,
+        num_spec_tokens_for_verification=5,
     )
     layer = Glm5NextLinearAttention.__new__(Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
