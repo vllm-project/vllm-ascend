@@ -272,7 +272,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _lookup_layerwise_with_coordinator(
         self,
-        request: Request,
+        request: "Request",
         token_len: int,
         num_computed_tokens: int = 0,
     ) -> int:
