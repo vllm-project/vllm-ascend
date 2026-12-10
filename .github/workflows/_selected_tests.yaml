@@ -698,7 +698,6 @@ jobs:
             fi
 
             cp -r vllm_ascend/. "${COVERAGE_PKG_DIR}/covstub/vllm_ascend/"
-            cp -r csrc "${COVERAGE_PKG_DIR}/covstub/csrc"
             cp tests/coverage_settingInfo.xml "${COVERAGE_PKG_DIR}/settingInfo.xml"
             echo "${TASK_NAME}" > coverage_version.txt
 
