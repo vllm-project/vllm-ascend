@@ -23,7 +23,12 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
             )
         )
         with patch.object(patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs):
-            result = patch_kv_cache_owner_map._get_kv_cache_configs(vllm_config, [], [], [])
+            result = patch_kv_cache_owner_map._get_kv_cache_configs(
+                vllm_config=vllm_config,
+                kv_cache_specs=[],
+                available_memory=[],
+                global_kv_cache_groups=[],
+            )
         self.assertIs(result, configs)
         self.assertEqual(result[0].pp_group_owner_stages, {0: (1,)})
         self.assertEqual(result[1].pp_group_owner_stages, {0: (1,)})
@@ -84,6 +89,11 @@ class TestKVCacheOwnerMap(unittest.TestCase):
             decode_context_parallel_size=2,
         )
         self.assertEqual(collect_group_owner_stages(configs, parallel), {0: (0, 1), 1: (1,)})
+
+    def test_rejects_partial_stage_cycle(self):
+        configs = [_config([["a"]]) for _ in range(6)]
+        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=2, prefill_context_parallel_size=1)
+        self.assertEqual(collect_group_owner_stages(configs, parallel), {})
 
     def test_rejects_incomplete_worker_list(self):
         configs = [_config([["a"]]) for _ in range(2)]
