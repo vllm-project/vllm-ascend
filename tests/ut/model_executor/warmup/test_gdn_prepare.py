@@ -311,24 +311,23 @@ def test_builder_registers_packed_prepare_for_opted_in_layer():
     shared_register.assert_not_called()
 
 
-@pytest.mark.parametrize("max_tokens,expected", [(31, [1]), (32, [1, 32])])
-def test_packed_prepare_warmup_uses_runtime_kernels(monkeypatch, max_tokens, expected):
+@pytest.mark.parametrize("max_tokens", [31, 32, 3584])
+def test_packed_prepare_warmup_uses_runtime_kernel(monkeypatch, max_tokens):
     owner = packed_ops.PackedGdnPrepareKernel()
-    single, tiled = Mock(), Mock()
-    monkeypatch.setattr(owner, "kernel", single)
-    monkeypatch.setattr(packed_ops, "_fused_gdn_projection_prepare_rows_kernel", tiled)
+    kernel = Mock()
+    monkeypatch.setattr(owner, "kernel", kernel)
+    monkeypatch.setattr(packed_ops, "init_device_properties_triton", Mock())
+    monkeypatch.setattr(packed_ops, "get_vectorcore_num", lambda: 48)
     keys = owner.get_warmup_keys(
         ops.GdnPrepareWarmupDescriptor(5120, 24, 128, torch.bfloat16, torch.float32, max_tokens)
     )
-    assert [key.tokens for key in keys] == expected
+    assert len(keys) == 1
     with patch.object(torch, "empty", side_effect=AssertionError("warmup must not allocate payloads")):
         for key in keys:
             owner.compile(key)
-    single.warmup.assert_called_once()
-    assert single.warmup.call_args.kwargs["grid"] == (1, 5)
-    assert tiled.warmup.call_count == int(max_tokens >= 32)
-    if max_tokens >= 32:
-        assert tiled.warmup.call_args.args[6:] == (32, 8192, 48, 5120, 24, 3072, 8, 1024)
+    kernel.warmup.assert_called_once()
+    assert kernel.warmup.call_args.kwargs["grid"] == (5,)
+    assert kernel.warmup.call_args.args[6:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
 
 
 @pytest.mark.parametrize("tp,pcp,model_type", [(1, 2, "qwen4_exp"), (2, 4, "qwen4_exp_text")])
