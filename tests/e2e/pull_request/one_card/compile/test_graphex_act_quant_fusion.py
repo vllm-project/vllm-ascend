@@ -36,7 +36,7 @@ def _make_inputs(tokens: int) -> list[torch.Tensor]:
     activation_scale = activation_scale.reshape(tokens)
     weight = torch.randint(-127, 128, (K, N), dtype=torch.int8, device="npu")
     weight = torch_npu.npu_format_cast(weight, 29)
-    weight_scale = torch.rand((N,), dtype=torch.float32, device="npu") * 0.02
+    weight_scale = torch.rand((N,), dtype=torch.bfloat16, device="npu") * 0.02
     return [quantized_x, weight, weight_scale, activation_scale]
 
 

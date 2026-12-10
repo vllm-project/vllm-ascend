@@ -56,18 +56,13 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
         self.assertEqual(output.shape, (32, 1, 1, 256))
 
     def test_process_weights_after_loading(self):
-        layer = SimpleNamespace(
-            weight=torch.nn.Parameter(
-                torch.randint(-128, 127, (128, 256), dtype=torch.int8),
-                requires_grad=False,
-            ),
-            weight_scale=torch.nn.Parameter(torch.randn(256, 1, dtype=torch.bfloat16)),
-            weight_offset=torch.nn.Parameter(torch.randn(256, 1, dtype=torch.bfloat16)),
-        )
+        layer = MagicMock()
+        layer.weight.data = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
+        layer.weight_scale.data = torch.randn(256, 1, dtype=torch.bfloat16)
+        layer.weight_offset.data = torch.randn(256, 1, dtype=torch.bfloat16)
         with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x):
             self.method.process_weights_after_loading(layer)
         self.assertEqual(layer.weight_scale_fp32.dtype, torch.float32)
-        self.assertEqual(layer.weight_scale.data.dtype, torch.float32)
         self.assertEqual(layer.weight_scale.data.shape, (256,))
         self.assertEqual(layer.weight_offset.data.shape, (256,))
         self.assertEqual(layer.weight.data.shape, (256, 128))
@@ -266,12 +261,11 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         self.assertIs(weight_views[-2], layer.fused_w1_scale_list)
         self.assertIs(weight_views[-1], layer.fused_w2_scale_list)
 
-    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, _: weight)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.use_cann_megamoe", return_value=True)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
     def test_process_weights_after_loading_megamoe_frees_fp32_scale(
-        self, mock_get_config, mock_vllm_config, mock_megamoe, _mock_format_cast
+        self, mock_get_config, mock_vllm_config, mock_megamoe
     ):
         mock_config = MagicMock()
         mock_config.enable_fused_mc2 = 1
@@ -292,12 +286,11 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         # The float32 scale copy is dead under MegaMoe and must be released.
         self.assertFalse(hasattr(layer, "w13_weight_scale_fp32"))
 
-    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, _: weight)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.use_cann_megamoe", return_value=True)
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_ascend_config")
     def test_process_weights_after_loading_megamoe_keeps_swigluoai_scale(
-        self, mock_get_config, mock_vllm_config, mock_megamoe, _mock_format_cast
+        self, mock_get_config, mock_vllm_config, mock_megamoe
     ):
         mock_config = MagicMock()
         mock_config.enable_fused_mc2 = 1

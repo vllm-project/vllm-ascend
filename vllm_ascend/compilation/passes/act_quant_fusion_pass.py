@@ -61,7 +61,7 @@ class QuantMatmulDequantSwigluQuantPattern(BasePattern):
     def get_inputs(self):
         quantized_x = torch.empty((2, 128), dtype=torch.int8, device="npu")
         weight = torch.empty((128, 512), dtype=torch.int8, device="npu")
-        weight_scale = torch.empty((512,), dtype=torch.float32, device="npu")
+        weight_scale = torch.empty((512,), dtype=torch.bfloat16, device="npu")
         activation_scale = torch.empty((2,), dtype=torch.float32, device="npu")
         return [quantized_x, weight, weight_scale, activation_scale]
 

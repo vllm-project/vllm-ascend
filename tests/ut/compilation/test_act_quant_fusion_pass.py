@@ -51,7 +51,7 @@ def test_fuses_dense_w8a8_decode_chain(pass_module):
         inputs = [
             torch.empty((2, 128), dtype=torch.int8),
             torch.empty((128, 512), dtype=torch.int8),
-            torch.empty((512,), dtype=torch.float32),
+            torch.empty((512,), dtype=torch.bfloat16),
             torch.empty((2,), dtype=torch.float32),
         ]
         with (
