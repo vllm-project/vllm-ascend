@@ -15,18 +15,19 @@ import torch
 from torch import nn
 from vllm.config.compilation import CUDAGraphMode
 from vllm.lora.layers.base import BaseLayerWithLoRA
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
-from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.worker.gpu.attn_utils import AttentionCGSupportInfo
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionMetadataBuilder
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
-from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.models.deepseek_v4 import dspark as dsv4
 from vllm_ascend.models.deepseek_v41 import dspark as dsv41
 from vllm_ascend.models.glm5_dspark import Glm5DSparkForCausalLM
@@ -256,75 +257,82 @@ def test_empty_builders_and_triton_clamp(monkeypatch):
 def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, prefill_only: bool | None):
     is_main = not vllm_version_is("0.34.0")
     expect_draft = 0 if (is_main and prefill_only is True) else 1
-    bldr = type(
-        "_Bldr",
-        (),
-        {
-            "requires_block_table_width": False,
-            "__init__": lambda s, _k, ln, _v, _d: setattr(s, "ln", ln),
-            "build": lambda s, *_a, **_w: f"meta:{','.join(s.ln)}",
-        },
-    )
-    bk = type("_Bk", (), {"get_builder_cls": classmethod(_fn(bldr)), "get_impl_cls": classmethod(_fn(object))})
-    spec = NS(block_size=16, uses_slot_mapping=True, dcp_sharded=False, block_table_token_alignment=1)
-    spec.max_num_blocks_per_req, spec.copy_with_new_block_size = _fn(4), lambda _bs: spec
-    gkw = {"kv_cache_spec": spec, "block_size": 16, "uses_slot_mapping": True, "dcp_sharded": False}
-    gkw |= {"sliding_window_reach": 0, "block_table_width": _fn(4)}
-    kv_g = [NS(layer_names=[n], **gkw) for n in ("draft.0", "target.0")]
-    captured: list[set[str] | tuple[str, ...]] = []
 
-    def _init_backend(kv_cfg, vllm_cfg, dev, active_layer_names=None, draft_layer_names=None, **kw):
-        assert draft_layer_names == {"draft.0"} and (is_main or not kw)
-        no_meta = kw.get("no_attn_metadata_layer_names", ())
-        captured.append(no_meta)
-        groups = []
-        for idx, gs in enumerate(kv_cfg.kv_cache_groups):
-            g = AttentionGroup(bk, list(gs.layer_names), gs.kv_cache_spec, idx)
-            nb = 0 if set(g.layer_names).issubset(no_meta) else 1
-            g.create_metadata_builders(vllm_config=vllm_cfg, device=dev, num_metadata_builders=nb)
-            groups.append([g])
-        return groups, AttentionCGSupportInfo(), [16, 16]
+    class Builder(AttentionMetadataBuilder):
+        def __init__(self, *args):
+            super().__init__(*args)
+
+        def build(self, common_prefix_len, common_attn_metadata, **_kwargs):
+            return common_attn_metadata.block_table_tensor.item(), common_attn_metadata.slot_mapping.item()
+
+    class Backend(AttentionBackend):
+        get_builder_cls = staticmethod(_fn(Builder))
+        get_impl_cls = staticmethod(_fn(object))
+
+    names = ("draft.0", "target.0")
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16)
+    if is_main:
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)}) for name in names]
+    else:
+        groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name in names]
 
     sc = NS() if prefill_only is None else NS(prefill_context_kv_only=prefill_only)
     sp = _new(df_spec.AscendDFlashSpeculator, draft_attn_layer_names={"draft.0"}, speculative_config=sc)
     cg = (AttentionCGSupport.ALWAYS, None)
     r = MagicMock(is_encoder_decoder=False, max_model_len=64, speculator=sp, device=_CPU, vocab_size=16, max_num_reqs=2)
-    r.parallel_config, r.vllm_config = NS(cp_kv_cache_interleave_size=1), MagicMock(speculative_config=sc)
+    r.parallel_config = NS(cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1)
     r.jit_warmup_registry = NS(activate=nullcontext)
     r.model_state = NS(get_additional_cg_support=_fn(cg), num_new_sampled_tokens_per_step=1)
     r.max_num_tokens, r.dcp_size, r.dcp_rank, r.pcp_manager, r.batch_sharder = 8, 1, 0, None, None
     r.cache_config = NS(kv_sharing_fast_prefill=False, use_replayssm=False)
-
-    def _set_attn(*args, **kw):
-        assert (
-            (not kw and len(args) == 6)
-            if not is_main
-            else (kw.get("kernel_block_sizes", args[6] if len(args) > 6 else None) is r.kernel_block_sizes)
+    r.vllm_config = MagicMock(speculative_config=sc, cache_config=r.cache_config, parallel_config=r.parallel_config)
+    r.vllm_config.compilation_config.static_forward_context = {
+        name: MagicMock(
+            spec=AttentionLayerBase, get_attn_backend=_fn(Backend), num_heads=1, kv_sharing_target_layer_name=None
         )
-        raise StopIteration
+        for name in names
+    }
 
     up = patch_model_runner.upstream
-    monkeypatch.setattr(up, "init_attn_backend", _init_backend)
+    init_backend = MagicMock(wraps=up.init_attn_backend)
+    monkeypatch.setattr(up, "init_attn_backend", init_backend)
     monkeypatch.setattr(up, "maybe_create_adaptive_verification_manager", _fn())
     up_mocks = ["BlockTables", "maybe_build_ubatch_runner", "initialize_mamba_ssu_backend"]
     up_mocks += ["is_breakable_cudagraph_enabled", "ModelCudaGraphManager", "check_attention_cp_compatibility"]
     for n in up_mocks:
         monkeypatch.setattr(up, n, MagicMock())
-    monkeypatch.setattr(up.DraftModelSpeculator, "set_attn", _set_attn)
-    monkeypatch.setattr(DFlashSpeculator, "set_attn", _set_attn)
+    set_attn = MagicMock(side_effect=StopIteration)
+    monkeypatch.setattr(sp, "set_attn", set_attn)
     with pytest.raises(StopIteration):
-        patch_model_runner.initialize_kv_cache(r, NS(kv_cache_groups=kv_g))
+        patch_model_runner.initialize_kv_cache(
+            r, KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+        )
 
     assert [len(g[0].metadata_builders) for g in r.attn_groups] == [expect_draft, 1]
-    assert captured == [{"draft.0"} if expect_draft == 0 else ()]
+    expected_kwargs = {"draft_layer_names": {"draft.0"}}
+    if not expect_draft:
+        expected_kwargs["no_attn_metadata_layer_names"] = {"draft.0"}
+    assert init_backend.call_args.kwargs == expected_kwargs
+    set_attn.assert_called_once_with(
+        r.model_state,
+        r.kv_cache_config,
+        r.block_tables,
+        r.input_buffers,
+        r.attn_groups,
+        **({"kernel_block_sizes": r.kernel_block_sizes} if is_main else {}),
+    )
     assert model_runner.NPUModelRunner._has_target_flashmla_attention(r) is False
-    built_ids, z11 = [], _z(1, 1)
-    extra = {"block_tables": (z11, z11), "slot_mappings": _z(2, 1), "kv_cache_config": r.kv_cache_config}
-    extra["common_metadata_callback"] = lambda g, _: built_ids.append(g)
+    extra = {
+        "block_tables": (_t([[10]]), _t([[20]])),
+        "slot_mappings": _t([[3], [7]]),
+        "kv_cache_config": r.kv_cache_config,
+    }
     with patch("vllm_ascend.worker.v2.attn_utils.uses_turboquant_groups", return_value=False):
         meta = attn_utils.build_attn_metadata(**_attn_kw(r.attn_groups, **extra))
-    exp = {"target.0": "meta:target.0", "draft.0": "meta:draft.0"} if expect_draft else {"target.0": "meta:target.0"}
-    assert built_ids == ([0, 1] if expect_draft else [1]) and meta == exp
+    assert meta == ({"draft.0": (10, 3), "target.0": (20, 7)} if expect_draft else {"target.0": (20, 7)})
 
 
 @pytest.mark.parametrize(

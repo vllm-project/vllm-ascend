@@ -14,6 +14,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadata
@@ -179,11 +180,12 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
     draft_groups = [
         [],
         [
-            SimpleNamespace(
-                backend=draft_backend,
-                get_metadata_builder=lambda _, enabled=enabled: SimpleNamespace(
-                    flashmla_state=object() if enabled else None
-                ),
+            AttentionGroup(
+                draft_backend,
+                ["draft"],
+                MagicMock(),
+                1,
+                metadata_builders=[SimpleNamespace(flashmla_state=object() if enabled else None)],
             )
             for enabled in flashmla_choices
         ],

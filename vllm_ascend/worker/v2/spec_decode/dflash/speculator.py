@@ -26,7 +26,11 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
+from vllm_ascend.worker.v2.attn_utils import (
+    build_attn_metadata_factory,
+    build_attn_metadata_wrapper,
+    groups_with_metadata_builders,
+)
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
@@ -39,8 +43,8 @@ def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, 
         builders = [
             group.get_metadata_builder(0)
             for groups in attn_groups
-            for group in groups
-            if issubclass(group.backend, AscendMLABackend) and getattr(group, "metadata_builders", True)
+            for group in groups_with_metadata_builders(groups)
+            if issubclass(group.backend, AscendMLABackend)
         ]
         use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
         use_flashmla = all(
@@ -310,8 +314,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         self._windowed_flashmla_builders = tuple(
             group.get_metadata_builder(0).flashmla_state
             for groups in self.attn_groups
-            for group in groups
-            if getattr(group, "metadata_builders", True) and not windowed_flashmla_layers.isdisjoint(group.layer_names)
+            for group in groups_with_metadata_builders(groups)
+            if not windowed_flashmla_layers.isdisjoint(group.layer_names)
         )
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
