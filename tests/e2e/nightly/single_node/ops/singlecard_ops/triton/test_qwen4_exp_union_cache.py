@@ -145,9 +145,7 @@ def test_shared_prefix_union_matches_distinct_page_reference():
         torch.testing.assert_close(restored.cpu(), expected, rtol=0, atol=0)
 
     query = torch.randn(rows, 12, dim, dtype=torch.bfloat16).npu()
-    reference_plan = prepare_qsa_union_batches(
-        plan, lengths, reference_table, candidate_slots=candidate_slots
-    )
+    reference_plan = prepare_qsa_union_batches(plan, lengths, reference_table, candidate_slots=candidate_slots)
     expected_output = dispatch_qsa_attention(
         query,
         reference[0].npu(),

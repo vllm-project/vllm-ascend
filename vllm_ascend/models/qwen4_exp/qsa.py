@@ -520,7 +520,7 @@ def _compact_qsa_width(layer) -> int:
 
 
 def _compact_qsa_indices(layer, num_tokens: int) -> torch.Tensor:
-    return layer.topk_indices_buffer[:num_tokens, :_compact_qsa_width(layer)]
+    return layer.topk_indices_buffer[:num_tokens, : _compact_qsa_width(layer)]
 
 
 def _prepare_step_union_layout(
