@@ -596,6 +596,11 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
+        # TODO: remove once the step3p7 performance regression caused by the
+        # torch upgrade is fixed. Force the cube implementation for fp32/ND
+        # matmul; KEEP_DTYPE keeps fp32 precision (no hf32 downcast).
+        torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
+
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
             torch.npu.current_stream()
