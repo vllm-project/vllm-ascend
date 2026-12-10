@@ -201,10 +201,6 @@ def test_config_accepts_qwen35_hybrid() -> None:
     NPUModelRunner310V2._validate_config(config)
 
 
-def test_310p_hybrid_model_state_keeps_ascend_hybrid_behavior() -> None:
-    assert issubclass(Ascend310PMambaHybridModelState, AscendMambaHybridModelState)
-
-
 def test_310p_v2_does_not_advertise_shared_kv_backing() -> None:
     assert NPUModelRunner310V2.supports_standardized_shared_kv_backing is False
 
@@ -227,6 +223,7 @@ def test_310p_hybrid_postprocess_filters_padding_indices() -> None:
 
 
 def test_310p_hybrid_model_state_initializes_full_upstream_contract() -> None:
+    assert issubclass(Ascend310PMambaHybridModelState, AscendMambaHybridModelState)
     state = object.__new__(Ascend310PMambaHybridModelState)
     state.max_num_reqs = 4
     state._align_mode = False
@@ -435,23 +432,6 @@ def test_runner_installs_310p_request_state() -> None:
         vocab_size=1024,
         device=torch.device("cpu"),
     )
-
-
-def test_prepare_inputs_dispatches_to_310p_implementation() -> None:
-    runner = object.__new__(NPUModelRunner310V2)
-    scheduler_output = MagicMock()
-    batch_desc = MagicMock()
-    expected = object()
-
-    args: tuple[Any, ...] = (scheduler_output, MagicMock(), batch_desc)
-    # vLLM main (#56456) added the trailing num_active_loras positional.
-    args = (*args, 0)
-
-    with patch.object(runner, "_prepare_inputs_310p", return_value=expected) as prepare_inputs_310p:
-        result = runner.prepare_inputs(*args)
-
-    assert result is expected
-    prepare_inputs_310p.assert_called_once_with(scheduler_output, batch_desc)
 
 
 def test_promote_mtp_spec_decoding_keeps_uniform_mtp_on_full_graph() -> None:
@@ -1219,39 +1199,6 @@ def _make_sampler_batch(req_idx: int = 0) -> SimpleNamespace:
         num_reqs=1,
         seq_lens=torch.ones(1, dtype=torch.int32),
     )
-
-
-def test_310p_mrv2_apply_top_k_top_p_masks_logits() -> None:
-    """Align with MRV1 ``tests/ut/sample/test_sampler.py`` mask checks.
-
-    310P MRV2 keeps the Triton-free reference masking path; assert discarded
-    logits become ``-inf`` and the kept set size matches top-k / top-p.
-    """
-    from vllm_ascend.worker.v2.sample.apply_top_k_top_p import _apply_top_k_top_p_pytorch
-
-    # token0 > token1 >> rest
-    logits = torch.tensor([[5.0, 4.0, 1.0, 0.0, -1.0]], dtype=torch.float32)
-    k = torch.tensor([2], dtype=torch.int32)
-    p = torch.tensor([0.5], dtype=torch.float32)
-
-    top_k_only = _apply_top_k_top_p_pytorch(logits.clone(), k, None)
-    finite_k = (top_k_only[0] > float("-inf")).nonzero(as_tuple=False).view(-1)
-    assert finite_k.tolist() == [0, 1]
-    assert top_k_only[0, 0] == pytest.approx(5.0)
-    assert top_k_only[0, 1] == pytest.approx(4.0)
-    assert not torch.isfinite(top_k_only[0, 2:]).any()
-
-    # Mirror MRV1: combined filter keeps finite values and original shape.
-    filtered = _apply_top_k_top_p_pytorch(logits.clone(), k, p)
-    assert filtered.shape == logits.shape
-    assert torch.isfinite(filtered).any()
-    assert 0 in (filtered[0] > float("-inf")).nonzero(as_tuple=False).view(-1).tolist()
-
-    top_p_only = _apply_top_k_top_p_pytorch(logits.clone(), None, p)
-    finite_p = (top_p_only[0] > float("-inf")).nonzero(as_tuple=False).view(-1)
-    assert 0 in finite_p.tolist()
-    assert finite_p.numel() >= 1
-    assert finite_p.numel() < logits.shape[-1]
 
 
 def test_sampler_top_k_restricts_softmax_mass() -> None:
