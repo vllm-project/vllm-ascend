@@ -372,6 +372,12 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Measured decode token caps where small-M UB-resident Triton MoE kernels
+    # beat native CANN ops on this hardware family (0 disables the fast path).
+    # A5 beats aclnn init_routing up to M=16 and unpermute up to M=8; A2 beats
+    # aclnn init_routing up to M=8, while aclnn unpermute stays faster on A2.
+    small_m_moe_init_routing_max_tokens: int = 0
+    small_m_moe_unpermute_max_tokens: int = 0
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -455,6 +461,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
+            small_m_moe_init_routing_max_tokens=8,
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
             default_worker_cls=_DEFAULT_WORKER_CLS,
@@ -547,6 +554,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # once CANN supports Step5 and the integration is validated.
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.STEP5}),
             qwen4exp_hc_gate_mix_row_block_min_rows=1024,
+            small_m_moe_init_routing_max_tokens=16,
+            small_m_moe_unpermute_max_tokens=8,
             dcp_head_scatter_mode=DCP_HEAD_SCATTER_MULTI_ROW,
             requires_2d_nz_linear_input=True,
             minimax_m3_gbsa_bf16_softmax_precision=1,

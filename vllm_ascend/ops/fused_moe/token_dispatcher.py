@@ -50,6 +50,12 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     TMoECombineMetadata,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
+from vllm_ascend.ops.triton.moe_small_m_routing import (
+    can_use_small_m_moe_init_routing,
+    can_use_small_m_moe_token_unpermute,
+    small_m_moe_init_routing,
+    small_m_moe_token_unpermute,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_across_dp_group
@@ -442,19 +448,37 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
-        sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+        if can_use_small_m_moe_init_routing(
             hidden_states,
             topk_ids,
-            scale=dynamic_scale,
-            active_num=num_tokens * self.top_k,
-            expert_num=global_num_experts,
-            expert_tokens_num_type=1,
-            expert_tokens_num_flag=True,
-            active_expert_range=[first_expert_idx, last_expert_idx],
+            expert_map=expert_map,
+            global_redundant_expert_num=global_redundant_expert_num,
+            num_experts=self.num_experts,
+            num_local_experts=self.num_experts_local,
             quant_mode=quant_mode,
-            act_quant_type=act_quant_type,
-        )
-        expert_tokens = expert_tokens.to(torch.int64)
+            dynamic_scale=dynamic_scale,
+            has_lora_active=has_lora(self.lora_context),
+        ):
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = small_m_moe_init_routing(
+                hidden_states,
+                topk_ids,
+                num_experts=global_num_experts,
+                quant_mode=quant_mode,
+            )
+        else:
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
+                hidden_states,
+                topk_ids,
+                scale=dynamic_scale,
+                active_num=num_tokens * self.top_k,
+                expert_num=global_num_experts,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[first_expert_idx, last_expert_idx],
+                quant_mode=quant_mode,
+                act_quant_type=act_quant_type,
+            )
+            expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 
         return MoETokenDispatchOutput(
@@ -470,11 +494,27 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
-            permuted_tokens=hidden_states,
-            sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
-        )
+        probs = combine_metadata.topk_weights.to(hidden_states.dtype)
+        if can_use_small_m_moe_token_unpermute(
+            hidden_states,
+            combine_metadata.expanded_row_idx,
+            probs,
+            num_experts=self.num_experts,
+            num_local_experts=self.num_experts_local,
+            has_lora_active=has_lora(self.lora_context),
+            bias=bias,
+        ):
+            final_hidden_states = small_m_moe_token_unpermute(
+                hidden_states,
+                combine_metadata.expanded_row_idx,
+                probs,
+            )
+        else:
+            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=hidden_states,
+                sorted_indices=combine_metadata.expanded_row_idx,
+                probs=probs,
+            )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
 
