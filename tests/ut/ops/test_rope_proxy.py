@@ -27,6 +27,7 @@ def test_context_only_prefill_allocates_only_target_rope_buffers(monkeypatch):
             use_eagle=lambda: True,
             uses_target_hidden_states=True,
             num_speculative_tokens=3,
+            speculator_config=SimpleNamespace(num_scheduled_spec_tokens=0),
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         num_scheduled_spec_tokens=0,
@@ -45,7 +46,7 @@ def test_context_only_prefill_allocates_only_target_rope_buffers(monkeypatch):
         torch.testing.assert_close(proxy["prefill"], table)
 
     # A later drafter with the same RoPE config needs its own per-step buffers.
-    cfg.num_scheduled_spec_tokens = 3
+    cfg.speculative_config.speculator_config.num_scheduled_spec_tokens = 3
     register("decode")
     draft = state.spec_runtime_buffer[config_key]["default"]
     assert len(draft[0]) == len(draft[1]) == 3

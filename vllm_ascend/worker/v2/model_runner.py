@@ -720,14 +720,7 @@ class NPUModelRunner(GPUModelRunner):
         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
         # The speculator owns separate builders and graph buffers for these
         # layers. Building them with target lengths submits unused schedules.
-        # Draft groups created via no_attn_metadata_layer_names have no metadata builders.
-        if draft_layer_names and any(
-            group.layer_names
-            and all(name in draft_layer_names for name in group.layer_names)
-            and getattr(group, "metadata_builders", True)
-            for groups in self.attn_groups
-            for group in groups
-        ):
+        if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
         self.use_fia = any(
             (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)

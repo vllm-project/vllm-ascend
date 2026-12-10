@@ -845,9 +845,11 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.slot_mapping_shape = (
             (max_num_batched_tokens, 2) if kv_plan.requires_block_offset_slots else (max_num_batched_tokens,)
         )
+        spec = self.speculative_config
+        # Draft graphs can still run when the target skips verification.
         spec_token_num = (
-            get_num_scheduled_spec_tokens(vllm_config, self.speculative_config.num_speculative_tokens or 0)
-            if self.speculative_config is not None
+            get_num_scheduled_spec_tokens(getattr(spec, "speculator_config", None), spec.num_speculative_tokens or 0)
+            if spec is not None
             else 0
         )
         if spec_token_num:

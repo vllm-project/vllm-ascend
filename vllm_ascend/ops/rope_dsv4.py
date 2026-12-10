@@ -307,7 +307,7 @@ class ComplexExpRotaryEmbedding(nn.Module):
 
         spec = vllm_config.speculative_config if vllm_config is not None else None
         num_draft_steps = (
-            get_num_scheduled_spec_tokens(vllm_config, spec.num_speculative_tokens or 0)
+            get_num_scheduled_spec_tokens(getattr(spec, "speculator_config", None), spec.num_speculative_tokens or 0)
             if spec is not None and speculator_uses_target_hidden_states(spec)
             else 0
         )

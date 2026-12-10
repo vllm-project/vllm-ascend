@@ -32,14 +32,10 @@ from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSampl
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
 
-def detect_draft_attn_architecture(
-    attn_groups: Any, *, inspect_mla_builders: bool = True
-) -> tuple[str | None, bool, bool]:
+def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
     backend = _get_graph_update_backend(attn_groups)
     if issubclass(backend, AscendMLABackend):
-        if not inspect_mla_builders:
-            return "MLA", False, False
         builders = [
             group.get_metadata_builder(0)
             for groups in attn_groups
@@ -312,20 +308,15 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
-        # vLLM main skips draft metadata builders on context-KV-only prefill.
-        inspect_mla_builders = vllm_version_is("0.34.0") or not self.context_kv_only
-        self._windowed_flashmla_builders = ()
-        if inspect_mla_builders:
-            self._windowed_flashmla_builders = tuple(
-                group.get_metadata_builder(0).flashmla_state
-                for groups in self.attn_groups
-                for group in groups
-                if getattr(group, "metadata_builders", True)
-                and not windowed_flashmla_layers.isdisjoint(group.layer_names)
-            )
+        self._windowed_flashmla_builders = tuple(
+            group.get_metadata_builder(0).flashmla_state
+            for groups in self.attn_groups
+            for group in groups
+            if getattr(group, "metadata_builders", True) and not windowed_flashmla_layers.isdisjoint(group.layer_names)
+        )
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-            self.attn_groups, inspect_mla_builders=inspect_mla_builders
+            self.attn_groups
         )
 
     def propose(

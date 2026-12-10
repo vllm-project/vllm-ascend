@@ -292,17 +292,18 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
 
 
-@pytest.mark.parametrize("configured_tokens", [5, 16])
-def test_context_only_prefill_uses_plain_dsa_buffers(configured_tokens):
+@pytest.mark.parametrize(("configured_tokens", "draft_steps"), [(5, 0), (16, 0), (5, 5)])
+def test_prefill_dsa_buffers_follow_drafter_when_target_skips_verification(configured_tokens, draft_steps):
     config = _make_vllm_config(num_speculative_tokens=configured_tokens)
     config.num_scheduled_spec_tokens = 0
+    config.speculative_config.speculator_config = SimpleNamespace(num_scheduled_spec_tokens=draft_steps)
     with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=_mock_dsa_kv_plan()):
         builder = AscendDSAMetadataBuilder(
             _make_kv_cache_spec(1), ["model.layers.0.self_attn.attn"], config, torch.device("cpu")
         )
-    assert builder.decode_threshold == builder.reorder_batch_threshold == 1
-    assert builder.spec_slot_mapping is None
-    assert builder.dspark_swa_indices_buffer is None
+    assert builder.decode_threshold == builder.reorder_batch_threshold == 1 + draft_steps
+    assert len(builder.spec_slot_mapping or []) == draft_steps
+    assert (builder.dspark_swa_indices_buffer is not None) == bool(draft_steps)
     assert builder.slot_mapping.shape[0] == config.scheduler_config.max_num_batched_tokens
     assert builder.sas_metadata_buffer.numel() == builder.sas_metadata_buffer_size
 
