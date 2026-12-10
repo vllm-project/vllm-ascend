@@ -15,9 +15,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector import (
     ECMooncakeConnector,
 )
 
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
-    AscendECMooncakeScheduler,
-)
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import (
     AscendECMooncakeWorker,
 )

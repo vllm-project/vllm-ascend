@@ -31,7 +31,6 @@ from vllm.utils.network_utils import get_ip
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import AscendProducerMemoryPool
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client import AscendMooncakeEmbeddingStoreClient
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import AscendMooncakeTransfer
-from vllm_ascend.utils import vllm_version_is
 
 
 def use_store_independent_te() -> bool:
@@ -73,6 +72,8 @@ def _setup_store_engine(
     """Attach an EC engine or let Store create an engine with no local buffer."""
     setup_kwargs: dict[str, Any] = {}
     local_buffer_size = 0
+    if config.mode == "embedded" and config.enable_offload:
+        setup_kwargs["enable_ssd_offload"] = True
     if transfer_engine is not None:
         setup_kwargs["engine"] = transfer_engine.get_engine()
         local_hostname = f"{local_hostname}:{transfer_engine.get_rpc_port()}"
@@ -99,13 +100,13 @@ def create_ascend_mooncake_embedding_store_client(
     staging_pool: AscendProducerMemoryPool,
     registration_transfer: AscendMooncakeTransfer,
     read_buffer_bytes: int = 128 * 1024**2,  # 128 MiB
+    *,
+    preferred_segment: str | None = None,
 ) -> AscendMooncakeEmbeddingStoreClient:
     """Create an embedding Store using the selected Ascend engine topology."""
     config = MooncakeStoreConfig.load_from_config()
     if config.protocol != "ascend":
         raise ValueError("Ascend cross_encoder_cache requires Mooncake Store protocol='ascend'")
-    if config.enable_offload:
-        raise ValueError("cross_encoder_cache supports a RAM Store; disable enable_offload")
 
     try:
         from mooncake.store import (  # type: ignore
@@ -116,10 +117,7 @@ def create_ascend_mooncake_embedding_store_client(
     except ImportError as error:
         raise ImportError("Install mooncake with Store support to enable cross_encoder_cache.") from error
 
-    if vllm_version_is("0.34.0"):
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import rdma_utils
-    else:
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
 
     store = MooncakeDistributedStore()
     local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
@@ -150,6 +148,9 @@ def create_ascend_mooncake_embedding_store_client(
 
     replicate_config = ReplicateConfig()
     replicate_config.data_type = ObjectDataType.TENSOR
+    segment = rdma_utils.get_configured_preferred_segment({"preferred_segment": preferred_segment})
+    if segment is not None:
+        replicate_config.preferred_segment = segment
     logger.info(
         "Initialized embedding Mooncake store with %s mode=%s global_segment_size=%d local_buffer_size=%d",
         engine_topology,
@@ -232,6 +233,13 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
         self.reap()
         self._step_candidates = identifiers
 
+    def _save(self, pool_key: str, save: _StoreSave) -> None:
+        """Select the output device before waiting in a publisher thread."""
+        tensor = save.tensor
+        if tensor is not None and tensor.device.type == "npu":
+            torch.npu.set_device(tensor.device)
+        super()._save(pool_key, save)
+
     def _admit(self, identifier: str, tensor: torch.Tensor) -> bool:
         """Reserve item and shared-storage budgets for a contiguous output."""
         if not tensor.is_contiguous():
@@ -262,7 +270,7 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
             self._pending_bytes += budget_bytes
         return True
 
-    def prepare_saves(self, identifiers: list[str]) -> dict[str, PreparedStoreSave]:
+    def claim_saves(self, identifiers: list[str]) -> dict[str, PreparedStoreSave]:
         """Claim admitted outputs for shared staging without waiting for Store I/O."""
         prepared = {}
         with self._pending_lock:

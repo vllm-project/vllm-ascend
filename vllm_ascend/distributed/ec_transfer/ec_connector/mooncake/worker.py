@@ -19,6 +19,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
     _RESERVATION_TTL_SECONDS,
     MooncakeECConfig,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeWorkerMetadata
 from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
     ProducerPushManager,
     ProducerPushRecord,
@@ -35,9 +36,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
     _RESERVATION_REFRESH_SECONDS,
     ECMooncakeWorker,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    make_embedding_key,
-)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
     EmbeddingStoreOperationError,
 )
@@ -45,11 +44,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_ip
 
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import (
-    AscendECMooncakeConnectorMetadata,
-    AscendECMooncakeWorkerMetadata,
-    AsyncStoreGetExecutor,
-)
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AsyncStoreGetExecutor
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
     AscendConsumerMemoryPool,
     AscendContiguousAllocator,
@@ -152,12 +147,10 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
     def __init__(self, vllm_config: VllmConfig) -> None:
         """Install Ascend pools, transport, and GET executors around upstream control."""
         config = _resolve_ascend_config(vllm_config)
-        self._async_store_get = AsyncStoreGetExecutor(
-            enabled=config.cross_encoder_cache,
-            device=config.buffer_device,
-        )
         ensure_mooncake_available()
         device_index = torch.npu.current_device()
+        self._device_index = device_index
+        self._async_store_get = AsyncStoreGetExecutor(enabled=config.cross_encoder_cache, device=config.buffer_device)
 
         # Upstream constructs only lazy, unprepared device objects. Its ready
         # dispatcher waits on _push_ready; no producer work is published until
@@ -183,13 +176,14 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             allocator=AscendContiguousAllocator(config.pool_size),
         )
         self._producer_pushes = AscendProducerPushManager(self._push_ready.set)
-        # Direct GET sends must not queue behind producers waiting for the slab.
-        self._get_executor = ThreadPoolExecutor(
-            max_workers=_TRANSFER_WORKERS,
-            thread_name_prefix="ec-mooncake-get",
-        )
+        self._get_executor = ThreadPoolExecutor(max_workers=_TRANSFER_WORKERS, thread_name_prefix="ec-mooncake-get-p2p")
         self._use_store_independent_te = False
         self._control_thread = threading.local()
+
+    def _dispatch_pushes(self) -> None:
+        """Select the NPU before the dispatcher polls source-ready events."""
+        torch.npu.set_device(self._device_index)
+        super()._dispatch_pushes()
 
     def start_save_caches(
         self,
@@ -197,25 +191,28 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         encoder_cache: dict[str, torch.Tensor] | None = None,
         **kwargs: Any,
     ) -> None:
-        """Route cache preparation through asynchronous GETs or the upstream path."""
+        """Use core admission, GET progress and copy-completion publication."""
         if self.is_producer:
             self._producer_memory.check_healthy()
         store = self._output_store
-        if store is None:
+        if store is None or not isinstance(encoder_cache, dict):
             super().start_save_caches(metadata, encoder_cache, **kwargs)
             return
-        if self._async_store_get.enabled and isinstance(encoder_cache, dict):
-            self._start_save_caches_with_async_store_get(
-                store,
-                metadata,
-                encoder_cache,
-                **kwargs,
-            )
-            return
-        # Upstream reserves destinations before resolve_inputs starts GET.
-        callback = self._get_payload_callback(store.namespace, metadata.store_candidates)
-        with store.store_client.get_payload_callback(callback):
-            super().start_save_caches(metadata, encoder_cache, **kwargs)
+        # The parent prepares reservations and save candidates; pool GET is
+        # dispatched only here, never through the core CPU receive worker.
+        step_metadata = replace(metadata, store_candidates={})
+        super().start_save_caches(step_metadata, encoder_cache, **kwargs)
+        store.prepare_saves(metadata.store_candidates)
+        identifiers = [spec.identifier for spec in metadata.store_loads.values()]
+        self._async_store_get.dispatch(
+            store,
+            metadata.store_loads,
+            on_payloads=self._get_payload_callback(store.namespace, identifiers),
+            lookup_hints=metadata.store_lookup_hints,
+        )
+        self._store_read_results, self._store_copy_done = self._async_store_get.poll(
+            encoder_cache, self._bind_push_source
+        )
 
     def _get_payload_callback(
         self,
@@ -239,65 +236,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             partial(self._push_batch, loaded_payloads=loaded),
         )
         return [future] if future is not None else []
-
-    def _bind_deferred_store_hits(
-        self,
-        metadata: AscendECMooncakeConnectorMetadata,
-        encoder_cache: dict[str, torch.Tensor],
-        consumed: set[str],
-    ) -> None:
-        """Reconnect Store hits to PushSpecs emitted in an earlier step."""
-        current_push_hashes = {spec.mm_hash for spec in metadata.pushes}
-        for identifier in consumed - current_push_hashes:
-            tensor = encoder_cache.get(identifier)
-            if tensor is not None:
-                self._bind_push_source(tensor, identifier)
-
-    def _start_save_caches_with_async_store_get(
-        self,
-        store: AscendDeferredStoreBackend,
-        metadata: AscendECMooncakeConnectorMetadata,
-        encoder_cache: dict[str, torch.Tensor],
-        **kwargs: Any,
-    ) -> None:
-        """Consume completed async GETs and synchronously resolve bypasses."""
-        consumed = self._async_store_get.consume(metadata, encoder_cache)
-
-        # Suppress this invocation's Store lookup without changing the backend
-        # reference used by concurrent P2P/PUT tasks. Empty candidates return
-        # before Store I/O, preserving early reservations and cache binding.
-        step_metadata = replace(metadata)
-        step_metadata.store_candidates = {}
-        super().start_save_caches(step_metadata, encoder_cache, **kwargs)
-
-        # Reservations still start early and overlap Store I/O. Reconnect hits
-        # whose one-shot PushSpecs were emitted in an earlier scheduler step.
-        self._bind_deferred_store_hits(metadata, encoder_cache, consumed)
-
-        unresolved = {
-            identifier: spec
-            for identifier, spec in metadata.store_candidates.items()
-            if identifier not in consumed and identifier not in encoder_cache
-        }
-        loaded: set[str] = set()
-        if unresolved:
-            callback = self._get_payload_callback(store.namespace, unresolved)
-            # The callback scope takes the GET I/O lock. Empty fallback work
-            # must not make the model thread wait for a background Store GET.
-            with store.store_client.get_payload_callback(callback):
-                loaded = store.resolve_inputs(
-                    unresolved,
-                    encoder_cache,
-                    self._buffer_device,
-                )
-        for identifier in loaded:
-            self._bind_push_source(encoder_cache[identifier], identifier)
-        store.set_step_candidates(set(metadata.store_candidates))
-        self._async_store_get.dispatch(
-            store,
-            metadata.store_get_requests,
-            on_payloads=self._get_payload_callback(store.namespace, metadata.store_get_requests),
-        )
 
     def _retain_native_owners(self) -> None:
         """Keep worker resources alive when native completion is uncertain."""
@@ -338,7 +276,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         )
 
         producer_memory = cast(AscendProducerMemoryPool, self._producer_memory)
-        namespace, max_items, max_bytes, read_bytes = self._store_config
+        namespace, max_items, max_bytes, read_bytes, segment = self._store_config
         ensure_mooncake_store_imported()
         use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         use_independent_store = use_store_independent_te()
@@ -355,6 +293,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             producer_memory,
             registration_transfer,
             read_buffer_bytes=read_bytes,
+            preferred_segment=segment,
         )
         try:
             if not use_fabric_mem and not use_independent_store:
@@ -373,6 +312,13 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         except BaseException:
             store_client.close()
             raise
+
+    def reset(self) -> None:
+        """Drain downstream GETs before the existing paused reset cleanup."""
+        self._async_store_get.reset()
+        super().reset()
+        self._store_read_results = {}
+        self._store_copy_done = set()
 
     def close(self) -> None:
         """Drain GET, P2P, and Store work before closing their dependencies."""
@@ -393,16 +339,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 self._io_executor,
                 self._cancel_orphaned_reservation,
             )
-        # Async GETs may still submit direct P2P readers. Keep their send,
-        # reservation and fanout dependencies alive until every GET settles.
-        async_store_get = getattr(self, "_async_store_get", None)
-        async_error: BaseException | None = None
-        if async_store_get is not None:
-            try:
-                async_store_get.close()
-            except BaseException as error:
-                # Still join possible native readers before propagating fatal.
-                async_error = error
+        get_error: BaseException | None = None
+        try:
+            self._async_store_get.close()
+        except BaseException as error:
+            get_error = error
         self._control_executor.shutdown(wait=True)
         get_executor = getattr(self, "_get_executor", None)
         if get_executor is not None:
@@ -419,8 +360,12 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         if self._output_store is not None:
             # No producer task can choose or submit a Store path after this
             # point. Drain Store before releasing its arena or shared engine.
-            self._output_store.shutdown()
-            self._output_store = None
+            try:
+                self._output_store.shutdown()
+                self._output_store = None
+            except BaseException as error:
+                if get_error is None:
+                    get_error = error
         drained = True
         if self._control_server is not None:
             drained = self._reservations.wait_for_writers(self._shutdown_drain_timeout_s)
@@ -428,8 +373,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         if not drained:
             logger.error("Timed out waiting for Mooncake EC writers; keeping the consumer receive pool registered")
         self._retain_native_owners()
-        if async_error is not None:
-            raise async_error
+        if get_error is not None:
+            raise get_error
 
     def _reserve_push_destination(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Set the control-thread NPU device before reserving receive memory."""
@@ -705,7 +650,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         deferred_store = cast(AscendDeferredStoreBackend, self._output_store)
         prepared: dict[str, PreparedStoreSave] = {}
         try:
-            prepared.update(deferred_store.prepare_saves(list(dict.fromkeys(push.spec.mm_hash for push in pushes))))
+            prepared.update(deferred_store.claim_saves(list(dict.fromkeys(push.spec.mm_hash for push in pushes))))
             # The wave planner deduplicates by the active topology's identity.
             sources = [*ordered_pushes, *(push for push in pushes if push.spec.mm_hash in prepared)]
             self._push_source_waves(sources, ready, prepared)
@@ -794,7 +739,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         self._bind_push_source(tensor, mm_hash)
         self._output_store.save_output(mm_hash, tensor)
 
-    def build_connector_worker_meta(self) -> AscendECMooncakeWorkerMetadata | None:
+    def build_connector_worker_meta(self) -> ECMooncakeWorkerMetadata | None:
         """Attach asynchronous GET outcomes to upstream worker metadata."""
         if self.is_producer:
             self._producer_memory.check_healthy()
@@ -804,4 +749,4 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._producer_memory.check_healthy()
         if base is None:
             return None
-        return self._async_store_get.extend_worker_metadata(base)
+        return base

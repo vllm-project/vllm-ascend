@@ -49,3 +49,15 @@ def test_connector_constructs_only_the_requested_ascend_role(role, factory_name,
     factory.assert_called_once_with(config)
     assert getattr(connector, active) is expected
     assert getattr(connector, inactive) is None
+
+
+def test_real_factory_resolves_ascend_worker_with_core_store_scheduler():
+    from vllm.config import ECTransferConfig
+
+    from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
+
+    with patch.object(ECConnectorFactory, "_registry", dict(ECConnectorFactory._registry)):
+        ec_transfer_module._replace_mooncake_connector()
+        config = ECTransferConfig(ec_connector="ECMooncakeConnector", ec_role="ec_producer")
+        assert ECConnectorFactory.get_connector_class(config) is AscendECMooncakeConnector
+        assert connector_module.AscendECMooncakeScheduler is AscendECMooncakeScheduler

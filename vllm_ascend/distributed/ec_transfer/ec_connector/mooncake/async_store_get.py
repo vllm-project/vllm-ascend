@@ -1,33 +1,23 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Worker-side execution and wire metadata for asynchronous Store GET."""
+"""Downstream pool GET execution with the core group's completion identifiers."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
-    ECMooncakeConnectorMetadata,
-    ECMooncakeWorkerMetadata,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    TensorSpec,
-    make_embedding_key,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
-    EmbeddingStoreOperationError,
-)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec, make_embedding_key
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import StoreLoadSpec
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreOperationError
 from vllm.logger import logger
 
 if TYPE_CHECKING:
-    from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
-        AscendDeferredStoreBackend,
-    )
+    from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendDeferredStoreBackend
     from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client import (
         AscendMooncakeEmbeddingStoreClient,
     )
@@ -35,80 +25,24 @@ if TYPE_CHECKING:
 _GetPayloadCallback = Callable[[dict[str, torch.Tensor]], list[Future[None]]]
 
 
-@dataclass
-class AscendECMooncakeConnectorMetadata(ECMooncakeConnectorMetadata):
-    """Async Store GET work and terminal results consumed by this model step."""
-
-    store_get_requests: dict[str, TensorSpec] = field(default_factory=dict)
-    store_get_consume: set[str] = field(default_factory=set)
-    store_get_recompute: set[str] = field(default_factory=set)
-    store_get_discard: set[str] = field(default_factory=set)
-
-
-@dataclass
-class AscendECMooncakeWorkerMetadata(ECMooncakeWorkerMetadata):
-    """Completed asynchronous Store GET outcomes returned to the scheduler."""
-
-    store_get_hits: set[str] = field(default_factory=set)
-    store_get_misses: set[str] = field(default_factory=set)
-    store_get_failures: set[str] = field(default_factory=set)
-
-    def aggregate(
-        self,
-        other: ECMooncakeWorkerMetadata,
-    ) -> AscendECMooncakeWorkerMetadata:
-        """Publish an outcome only when every aggregated worker is terminal."""
-        assert isinstance(other, AscendECMooncakeWorkerMetadata)
-        base = super().aggregate(other)
-        completed = (self.store_get_hits | self.store_get_misses | self.store_get_failures) & (
-            other.store_get_hits | other.store_get_misses | other.store_get_failures
-        )
-        failures = (self.store_get_failures | other.store_get_failures) & completed
-        return AscendECMooncakeWorkerMetadata(
-            **vars(base),
-            store_get_hits=self.store_get_hits & other.store_get_hits & completed,
-            store_get_misses=((self.store_get_misses | other.store_get_misses) & completed) - failures,
-            store_get_failures=failures,
-        )
-
-
 @dataclass(frozen=True)
 class _StoreGetResult:
-    """Hold terminal tensors and confirmed failures for one GET job."""
-
     tensors: dict[str, torch.Tensor | None]
     failures: set[str]
 
 
-@dataclass(frozen=True)
-class _PendingStoreGet:
-    """Track identifiers owned by a queued or running GET job."""
-
-    identifiers: set[str]
-    future: Future[_StoreGetResult]
-
-
 class AsyncStoreGetExecutor:
-    """Execute admitted Store GETs off the model thread and own their results."""
+    """Read through the existing NPU pool and direct-P2P callback on one FIFO worker."""
 
     def __init__(self, *, enabled: bool, device: str) -> None:
-        """Initialize the single GET executor and model-thread result bookkeeping."""
         self.enabled = enabled
         self._device = device
         self._executor = (
-            ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix="ec-mooncake-store-get",
-            )
-            if enabled
-            else None
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="ec-mooncake-store-get") if enabled else None
         )
-        self._pending: list[_PendingStoreGet] = []
-        self._ready: dict[str, torch.Tensor | None] = {}
-        self._hits: set[str] = set()
-        self._misses: set[str] = set()
-        self._failures: set[str] = set()
+        self._pending: dict[str, tuple[StoreLoadSpec, Future[_StoreGetResult]]] = {}
         self._store_client: AscendMooncakeEmbeddingStoreClient | None = None
+        self._closed = False
 
     def _load_batch(
         self,
@@ -116,23 +50,26 @@ class AsyncStoreGetExecutor:
         expected: dict[str, TensorSpec],
         *,
         on_payloads: _GetPayloadCallback | None = None,
+        lookup_hints: Mapping[str, bool] | None = None,
     ) -> _StoreGetResult:
         """Check existence and load hits with a callback scoped to this job."""
         identifiers = {make_embedding_key(store.namespace, identifier): identifier for identifier in expected}
         client = store.store_client
         try:
-            exists = client.batch_exists(list(identifiers))
+            hints = {} if lookup_hints is None else lookup_hints
+            unknown = [key for key, identifier in identifiers.items() if identifier not in hints]
+            fresh = dict(zip(unknown, client.batch_exists(unknown), strict=True))
+            exists = [
+                hints[identifier] if identifier in hints else fresh[key] for key, identifier in identifiers.items()
+            ]
             hits = {
                 pool_key: expected[identifier]
                 for (pool_key, identifier), hit in zip(identifiers.items(), exists, strict=True)
                 if hit
             }
-            # Each submitted job carries its own immutable key mapping. The
-            # existing I/O lock scopes the callback through the complete GET;
-            # foreground fallback cannot replace it while native I/O runs.
-            callback_scope = (
-                client.get_payload_callback(on_payloads) if hits and on_payloads is not None else nullcontext()
-            )
+            # Each background job carries its own callback while waiting for
+            # pool space; a foreground operation cannot replace that callback.
+            callback_scope = client.pool_get_scope(on_payloads) if hits and on_payloads is not None else nullcontext()
             with callback_scope:
                 loaded = client.load_tensors_ready(hits, self._device)
         except (EmbeddingStoreOperationError, OSError):
@@ -148,86 +85,72 @@ class AsyncStoreGetExecutor:
     def dispatch(
         self,
         store: AscendDeferredStoreBackend,
-        expected: dict[str, TensorSpec],
+        loads: Mapping[str, StoreLoadSpec],
         *,
         on_payloads: _GetPayloadCallback | None = None,
+        lookup_hints: Mapping[str, bool] | None = None,
     ) -> None:
-        """Submit a snapshot of admitted objects to the background GET worker."""
-        if not expected:
+        """Submit each unique admitted image in input order, retaining its load ID."""
+        if not loads:
             return
-        if self._executor is None:
-            raise RuntimeError("Asynchronous Store GET work received while the feature is disabled")
+        if self._closed or self._executor is None:
+            raise RuntimeError("Store GET executor is closed or disabled")
         self._store_client = store.store_client
-        future = self._executor.submit(self._load_batch, store, dict(expected), on_payloads=on_payloads)
-        self._pending.append(_PendingStoreGet(set(expected), future))
+        for load_id, spec in loads.items():
+            if load_id in self._pending:
+                if self._pending[load_id][0] != spec:
+                    raise ValueError("Conflicting Store load ID")
+                continue
+            future = self._executor.submit(
+                self._load_batch,
+                store,
+                {spec.identifier: spec.output},
+                on_payloads=on_payloads,
+                lookup_hints={spec.identifier: lookup_hints[spec.identifier]}
+                if lookup_hints and spec.identifier in lookup_hints
+                else None,
+            )
+            self._pending[load_id] = spec, future
 
-    def poll(self) -> None:
-        # A direct P2P reader can fail after the GET Future has completed. Its
-        # completion callback poisons the client; surface that fatal state on
-        # the model thread even when no further Store GET is dispatched.
-        """Collect completed GETs and surface fatal Store or reader failures."""
+    def poll(
+        self,
+        encoder_cache: dict[str, torch.Tensor] | None = None,
+        on_loaded: Callable[[torch.Tensor, str], None] | None = None,
+    ) -> tuple[dict[str, bool], set[str]]:
+        """Publish only fully copied targets, and report each terminal load once."""
         if self._store_client is not None:
             self._store_client._check_healthy()
-        pending = []
-        for batch in self._pending:
-            if not batch.future.done():
-                pending.append(batch)
+        rejected: dict[str, bool] = {}
+        copied: set[str] = set()
+        for load_id, (spec, future) in tuple(self._pending.items()):
+            if not future.done():
+                break
+            result = future.result()
+            tensor = result.tensors.get(spec.identifier)
+            if tensor is None:
+                rejected[load_id] = False
+            elif encoder_cache is None:
                 continue
-            # Safe operation failures are explicit. Unexpected failures,
-            # including uncertain native completion, remain fatal.
-            result = batch.future.result()
-            for identifier in batch.identifiers:
-                if identifier in result.failures:
-                    self._failures.add(identifier)
-                    self._ready[identifier] = None
-                    continue
-                tensor = result.tensors.get(identifier)
-                self._ready[identifier] = tensor
-                (self._misses if tensor is None else self._hits).add(identifier)
-        self._pending = pending
+            else:
+                encoder_cache[spec.identifier] = tensor
+                if on_loaded is not None:
+                    on_loaded(tensor, spec.identifier)
+                copied.add(load_id)
+            del self._pending[load_id]
+        return rejected, copied
 
-    def consume(
-        self,
-        metadata: AscendECMooncakeConnectorMetadata,
-        encoder_cache: dict[str, torch.Tensor],
-    ) -> set[str]:
-        """Move terminal hits into the model cache and return handled keys."""
-        self.poll()
-        for identifier in metadata.store_get_discard:
-            self._ready.pop(identifier, None)
-        consumed = set(metadata.store_get_consume)
-        for identifier in consumed:
-            if identifier not in self._ready:
-                raise RuntimeError(f"Asynchronous Store GET result is unavailable for {identifier}")
-            tensor = self._ready.pop(identifier)
-            if tensor is not None and identifier not in metadata.store_get_recompute:
-                encoder_cache[identifier] = tensor
-        for identifier in consumed | metadata.store_get_discard:
-            self._hits.discard(identifier)
-            self._misses.discard(identifier)
-            self._failures.discard(identifier)
-        return consumed
-
-    def extend_worker_metadata(
-        self,
-        base: ECMooncakeWorkerMetadata,
-    ) -> AscendECMooncakeWorkerMetadata:
-        """Retain terminal outcomes until scheduler consume/discard acknowledgement."""
-        self.poll()
-        return AscendECMooncakeWorkerMetadata(
-            **vars(base),
-            store_get_hits=set(self._hits),
-            store_get_misses=set(self._misses),
-            store_get_failures=set(self._failures),
-        )
+    def reset(self) -> None:
+        """Drain jobs at the caller's paused, fully drained reset boundary."""
+        for _, future in self._pending.values():
+            future.result()
+        self._pending.clear()
+        if self._store_client is not None:
+            self._store_client._check_healthy()
 
     def close(self) -> None:
-        """Drain queued and running GETs before dropping unconsumed results."""
+        """Join every GET before P2P, copy tracking or the shared pool is retired."""
+        self._closed = True
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=False)
             self._executor = None
-            self.poll()
-        self._ready.clear()
-        self._hits.clear()
-        self._misses.clear()
-        self._failures.clear()
+        self.reset()

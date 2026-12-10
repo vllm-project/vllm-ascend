@@ -1,5 +1,5 @@
 import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -42,7 +42,7 @@ def test_transfer_lazily_reuses_process_ascend_engine(selectors):
         assert any(owner is tensor for owner in transfer._retained_owners)
         assert dict(os.environ) == environment
 
-    set_device.assert_called_once_with(3)
+    assert set_device.call_args_list == [call(3)] * 3
     get_transfer_engine.assert_called_once_with(
         "producer-host",
         device_name=None,
