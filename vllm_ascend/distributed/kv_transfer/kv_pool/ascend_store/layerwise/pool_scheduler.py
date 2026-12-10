@@ -2,7 +2,6 @@ from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import local
-from time import perf_counter_ns, time_ns
 from typing import Any
 from uuid import uuid4
 
@@ -196,17 +195,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
             self._lookup_local.client = client
             self._lookup_clients.append(client)
-        started = perf_counter_ns()
         hit_tokens = self._get_layerwise_hit_tokens(
             request, self._max_pool_prefix_tokens(request.prompt_len), num_computed_tokens, track_request=False
-        )
-        finished = perf_counter_ns()
-        logger.info(
-            "FRC_PHASE async_lookup wall_ns=%d duration_ns=%d local_tokens=%d req=%s",
-            time_ns(),
-            finished - started,
-            num_computed_tokens,
-            request.request_id,
         )
         return StoreLookupResult(hit_tokens)
 
