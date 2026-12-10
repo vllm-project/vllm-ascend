@@ -52,7 +52,8 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
-    # FA3 consumes contiguous K and V component planes within each layer's byte slice.
+    # FA3 reads block-strided pages, but ScatterPaKvCache requires contiguous
+    # cache destinations when the backend updates K and V.
     uses_contiguous_cache_components: ClassVar[bool] = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
