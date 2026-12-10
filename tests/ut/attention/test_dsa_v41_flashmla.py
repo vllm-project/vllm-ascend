@@ -618,3 +618,16 @@ def test_decode_replay_prefix_views_follow_size_and_storage(lengths):
     rebound = cache.get((second,), after)
     assert rebound[0].data_ptr() == second.data_ptr()
     torch.testing.assert_close(rebound[0], second[:after])
+
+
+def test_decode_group_slots_follow_source_and_group():
+    builder = SimpleNamespace(_decode_group_slots=None)
+    get_slots = dsa_v41.AscendDSAV41MetadataBuilder.get_decode_group_slots
+    source = torch.arange(16, dtype=torch.int32).view(2, 8)
+    first = get_slots(builder, source, 0)
+    assert get_slots(builder, source, 0) is first
+    source[0].fill_(7)
+    torch.testing.assert_close(first, source[0])
+    assert get_slots(builder, source, 1).data_ptr() == source[1].data_ptr()
+    other = source.clone()
+    assert get_slots(builder, other, 1).data_ptr() == other[1].data_ptr()

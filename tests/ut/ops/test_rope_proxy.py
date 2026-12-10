@@ -43,6 +43,25 @@ def test_full_rope_lookup_resolves_exact_layer_config(monkeypatch):
         get_full_cos_and_sin_dsa_for_layer("missing")
 
 
+def test_rope_runtime_views_reuse_alternating_row_counts(monkeypatch):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    table = torch.arange(32, dtype=torch.float32).view(8, 1, 1, 4)
+    state.full_rope_cache["base"] = (table, -table)
+    state.registry_summary["base"] = {"default"}
+    state.layer_info["layer"] = ("base", ["default"])
+    state.runtime_buffer["base"] = {"default": (torch.empty_like(table), torch.empty_like(table))}
+
+    first, _ = get_cos_and_sin_dsa(torch.tensor([1, 2]), use_cache=True)
+    second, _ = get_cos_and_sin_dsa(torch.tensor([0, 1, 2, 3]), use_cache=True)
+    repeat, sine = get_cos_and_sin_dsa(torch.tensor([4, 5]), use_cache=True)
+
+    assert first["layer"] is repeat["layer"]
+    assert second["layer"].shape[0] == 4
+    torch.testing.assert_close(repeat["layer"], table[4:6])
+    torch.testing.assert_close(sine["layer"], -table[4:6])
+
+
 def test_plain_rope_disables_yarn_explicitly():
     dim = 8
     base = 10000

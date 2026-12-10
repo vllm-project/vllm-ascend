@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -323,6 +324,20 @@ def _request_counts(common: Any, num_reqs: int):
         or is_prefilling.device.type != "cpu"
     ):
         return 0, 0, 0, 0
+    if (
+        is_prefilling.dtype == torch.bool
+        and query_start_loc_cpu.device.type == "cpu"
+        and query_start_loc_cpu.dtype in (torch.int32, torch.int64)
+    ):
+        num_flags = min(num_reqs, is_prefilling.numel(), query_start_loc_cpu.numel() - 1)
+        if num_flags <= 0:
+            return 0, 0, 0, 0
+        flags = is_prefilling.numpy()[:num_flags]
+        lengths = np.diff(query_start_loc_cpu.numpy()[: num_flags + 1])
+        num_prefills = int(np.count_nonzero(flags))
+        prefill_tokens = int(lengths.sum(where=flags, dtype=np.int64))
+        return num_flags - num_prefills, int(lengths.sum(dtype=np.int64)) - prefill_tokens, num_prefills, prefill_tokens
+
     flags = is_prefilling[:num_reqs].bool()
     num_flags = min(flags.numel(), query_start_loc_cpu.numel() - 1)
     flags = flags[:num_flags]
@@ -904,10 +919,10 @@ class AscendDSAV41Impl:
 class DecodeReplayPrefixViews:
     """Keep the latest prefix views of a builder's persistent buffers."""
 
-    def __init__(self):
-        self._size = None
-        self._buffers = ()
-        self._views = ()
+    def __init__(self) -> None:
+        self._size: int | None = None
+        self._buffers: tuple[torch.Tensor, ...] = ()
+        self._views: tuple[torch.Tensor, ...] = ()
 
     def get(self, buffers: tuple[torch.Tensor, ...], size: int) -> tuple[torch.Tensor, ...]:
         if (
@@ -917,7 +932,7 @@ class DecodeReplayPrefixViews:
         ):
             self._size = size
             self._buffers = buffers
-            self._views = tuple(buffer[:size] for buffer in buffers)
+            self._views = tuple(buffer if buffer.shape[0] == size else buffer[:size] for buffer in buffers)
         return self._views
 
 
@@ -993,6 +1008,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._slot_mapping_2d = torch.full((max_tokens, 2), -1, dtype=torch.int32, device=device)
         self._flat_slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
         self._packed_slot_replay_views = DecodeReplayPrefixViews()
+        self._decode_group_slots: tuple[torch.Tensor, int, torch.Tensor] | None = None
+        self._state_slot_replay_views = DecodeReplayPrefixViews()
+        self._batch_seq_len_replay_views = DecodeReplayPrefixViews()
+        self._compressed_len_replay_views = DecodeReplayPrefixViews()
+        self._c2_token_replay_views = DecodeReplayPrefixViews()
+        self._c2_ring_replay_views = DecodeReplayPrefixViews()
+        self._window_replay_views = DecodeReplayPrefixViews()
+        self._empty_slot_mapping = self._slot_mapping_2d[:0]
         self._seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._max_tokens = max_tokens
         self._dspark_swa_indices = None
@@ -1125,7 +1148,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         return buffer
 
     def _build_batch_metadata(self, common, num_reqs, num_actual_reqs, num_input_tokens):
-        self._seq_lens[:num_reqs].copy_(common.seq_lens[:num_reqs])
+        (seq_lens,) = self._batch_seq_len_replay_views.get((self._seq_lens,), num_reqs)
+        source_lens = common.seq_lens
+        seq_lens.copy_(source_lens if source_lens.shape[0] == num_reqs else source_lens[:num_reqs])
         if num_actual_reqs < num_reqs:
             self._seq_lens[num_actual_reqs:num_reqs].zero_()
         seq_lens_cpu = getattr(common, "seq_lens_cpu", None)
@@ -1133,14 +1158,22 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             seq_lens_cpu = getattr(common, "_seq_lens_cpu", None)
         max_seq_len = int(getattr(common, "max_seq_len", 0))
         if seq_lens_cpu is not None:
-            max_seq_len = int(seq_lens_cpu[:num_actual_reqs].max().item()) if num_actual_reqs else 0
+            if not num_actual_reqs:
+                max_seq_len = 0
+            elif seq_lens_cpu.device.type == "cpu" and seq_lens_cpu.dtype in (torch.int32, torch.int64):
+                max_seq_len = int(seq_lens_cpu.numpy()[:num_actual_reqs].max())
+            else:
+                max_seq_len = int(seq_lens_cpu[:num_actual_reqs].max().item())
         positions = common.positions
         if positions is not None:
-            positions = positions[:num_input_tokens].long()
+            positions = (positions if positions.shape[0] == num_input_tokens else positions[:num_input_tokens]).long()
+        query_start_loc = common.query_start_loc
+        if query_start_loc.shape[0] != num_reqs + 1:
+            query_start_loc = query_start_loc[: num_reqs + 1]
         return dict(
-            query_start_loc=common.query_start_loc[: num_reqs + 1],
+            query_start_loc=query_start_loc,
             query_start_loc_cpu=getattr(common, "query_start_loc_cpu", None),
-            seq_lens=self._seq_lens[:num_reqs],
+            seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu,
             positions=positions,
             max_cache_seq_len=max_seq_len,
@@ -1159,10 +1192,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         values = dict(self.common_v41_batch_metadata["batch"])
         values.update(self._request_counts_metadata)
         values["cache_seq_lens"] = values["seq_lens"]
+        block_table = common.block_table_tensor
+        if block_table.shape[0] != num_reqs:
+            block_table = block_table[:num_reqs]
 
         return AscendDSAV41Metadata(
-            block_table=common.block_table_tensor[:num_reqs],
-            slot_mapping=(self._slot_mapping[:num_tokens] if is_state else self._slot_mapping_2d[:0]),
+            block_table=block_table,
+            slot_mapping=(
+                self._state_slot_replay_views.get((self._slot_mapping,), num_tokens)[0]
+                if is_state
+                else self._empty_slot_mapping
+            ),
             flat_slot_mapping=None,
             compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
             storage_block_size=self.kv_cache_spec.num_states,
@@ -1240,13 +1280,19 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
         return req
 
+    def get_decode_group_slots(self, slot_mappings: torch.Tensor, group_index: int) -> torch.Tensor:
+        cached = self._decode_group_slots
+        if cached is None or cached[0] is not slot_mappings or cached[1] != group_index:
+            cached = (slot_mappings, group_index, slot_mappings[group_index])
+            self._decode_group_slots = cached
+        return cached[2]
+
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
         compressed = req.cache_kind in {"long_kv", "index_k"}
         if req.is_compressor_state:
             # State writes use ring ownership metadata; this buffer stays PAD.
-            req.slot_mapping = self._slot_mapping[: req.num_input_tokens]
             req.flat_slot_mapping = None
         else:
             # Scope ``shared`` to one framework KV cache group in the model
@@ -1258,7 +1304,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             prepared_slots = self.common_v41_metadata.get(slot_key)
             prepared_flat_slots = self.common_v41_metadata.get(flat_slot_key)
             if prepared_slots is None or prepared_flat_slots is None:
-                active_slots = common.slot_mapping[: req.num_input_tokens]
+                active_slots = common.slot_mapping
+                if active_slots.shape[0] != req.num_input_tokens:
+                    active_slots = active_slots[: req.num_input_tokens]
+                if kwargs.get("reuse_decode_views", False) and req.causal and req.num_prefills == 0:
+                    prepared_slots, prepared_flat_slots = self._packed_slot_replay_views.get(
+                        (self._slot_mapping_2d, self._flat_slot_mapping), req.num_input_tokens
+                    )
+                else:
+                    prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
+                    prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
                 if self._uses_a5_packed_cache and active_slots.device.type == "npu":
                     assert self._device_backend is not None
                     prepared_slots, prepared_flat_slots = self._device_backend.build_packed_cache_slot_mapping(
@@ -1271,8 +1326,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         req.storage_block_size,
                         req.compress_ratio if compressed else 1,
                         skip_update=kwargs.get("skip_ring_state_update", False),
-                        coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
-                        flat_output=self._flat_slot_mapping[: req.num_input_tokens],
+                        coordinates_output=prepared_slots,
+                        flat_output=prepared_flat_slots,
                     )
                 else:
                     if compressed and req.compress_ratio != 1:
@@ -1288,24 +1343,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                             if req.positions is not None:
                                 valid &= req.positions.remainder(2) == 1
                     physical = active_slots.clamp_min(0)
-                    self._slot_mapping_2d[: req.num_input_tokens, 0].copy_(
+                    prepared_slots[:, 0].copy_(
                         torch.where(
                             valid,
                             torch.div(physical, req.storage_block_size, rounding_mode="floor"),
                             -1,
                         )
                     )
-                    self._slot_mapping_2d[: req.num_input_tokens, 1].copy_(
-                        torch.where(valid, physical.remainder(req.storage_block_size), -1)
-                    )
-                    self._flat_slot_mapping[: req.num_input_tokens].copy_(torch.where(valid, active_slots, -1))
-                    if kwargs.get("reuse_decode_views", False) and req.causal and req.num_prefills == 0:
-                        prepared_slots, prepared_flat_slots = self._packed_slot_replay_views.get(
-                            (self._slot_mapping_2d, self._flat_slot_mapping), req.num_input_tokens
-                        )
-                    else:
-                        prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
-                        prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
+                    prepared_slots[:, 1].copy_(torch.where(valid, physical.remainder(req.storage_block_size), -1))
+                    prepared_flat_slots.copy_(torch.where(valid, active_slots, -1))
                 self.common_v41_metadata[slot_key] = prepared_slots
                 self.common_v41_metadata[flat_slot_key] = prepared_flat_slots
             req.slot_mapping = prepared_slots
@@ -1320,11 +1366,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         if compressed and req.compress_ratio == 2:
             compressed_lengths = self.common_v41_batch_metadata.get("lengths:c2")
             if compressed_lengths is None:
-                torch.div(
-                    req.seq_lens, req.compress_ratio, rounding_mode="floor", out=self._cache_seq_lens[: req.num_reqs]
+                lengths, residual = self._compressed_len_replay_views.get(
+                    (self._cache_seq_lens, self._cmp_residual), req.num_reqs
                 )
-                torch.remainder(req.seq_lens, req.compress_ratio, out=self._cmp_residual[: req.num_reqs])
-                compressed_lengths = (self._cache_seq_lens[: req.num_reqs], self._cmp_residual[: req.num_reqs])
+                torch.div(req.seq_lens, req.compress_ratio, rounding_mode="floor", out=lengths)
+                torch.remainder(req.seq_lens, req.compress_ratio, out=residual)
+                compressed_lengths = (lengths, residual)
                 self.common_v41_batch_metadata["lengths:c2"] = compressed_lengths
             req.cache_seq_lens, req.cmp_residual = compressed_lengths
         # Capture the indexer path even when a dummy C2 decode has no
@@ -1442,13 +1489,19 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             cached_window = self.common_v41_batch_metadata.get(cache_key) if replay_visible_lens is None else None
             if cached_window is None:
                 assert self._device_backend is not None
+                indices, lengths = self._window_replay_views.get(
+                    (self._a5_causal_swa_indices, self._a5_causal_swa_lengths), req.num_input_tokens
+                )
+                positions = req.positions
+                if positions.shape[0] != req.num_input_tokens:
+                    positions = positions[: req.num_input_tokens]
                 # A5 reads the first N sparse indices, so a replay floor changes both tensors.
                 cached_window = self._device_backend.build_window_indices(
-                    req.positions[: req.num_input_tokens],
+                    positions,
                     window_size,
                     visible_lengths=replay_visible_lens,
-                    indices_output=self._a5_causal_swa_indices[: req.num_input_tokens],
-                    lengths_output=self._a5_causal_swa_lengths[: req.num_input_tokens],
+                    indices_output=indices,
+                    lengths_output=lengths,
                 )
                 if replay_visible_lens is None:
                     self.common_v41_batch_metadata[cache_key] = cached_window
@@ -1489,15 +1542,24 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
             and req.cache_kind == "compressor_state"
             and req.positions is not None
         ):
-            ring_meta = self._c2_ring_metadata[: 5 * req.num_reqs].view(5, req.num_reqs)
+            (ring_buffer,) = self._c2_ring_replay_views.get((self._c2_ring_metadata,), 5 * req.num_reqs)
+            ring_meta = ring_buffer.view(5, req.num_reqs)
             input_positions = req.positions
             if self._supports_device_ops:
                 assert self._c2_full_source_rope is not None, (
                     "Enable device metadata before building compressor metadata"
                 )
                 full_source_cos, full_source_sin = self._c2_full_source_rope
+                complete_mask, source_positions, source_cos, source_sin = self._c2_token_replay_views.get(
+                    (self._c2_complete_mask, self._c2_source_positions, self._c2_source_cos, self._c2_source_sin),
+                    req.num_input_tokens,
+                )
             else:
                 full_source_cos = full_source_sin = None
+                complete_mask, source_positions = self._c2_token_replay_views.get(
+                    (self._c2_complete_mask, self._c2_source_positions), req.num_input_tokens
+                )
+                source_cos = source_sin = None
             skip_ring_update = bool(kwargs.get("skip_ring_state_update", False))
 
             def build_c2_metadata() -> None:
@@ -1515,10 +1577,10 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                         req.num_actual_tokens,
                         skip_update=skip_ring_update,
                         ring_metadata_output=ring_meta,
-                        complete_mask_output=self._c2_complete_mask[: req.num_input_tokens],
-                        source_positions_output=self._c2_source_positions[: req.num_input_tokens],
-                        cos_output=self._c2_source_cos[: req.num_input_tokens],
-                        sin_output=self._c2_source_sin[: req.num_input_tokens],
+                        complete_mask_output=complete_mask,
+                        source_positions_output=source_positions,
+                        cos_output=source_cos,
+                        sin_output=source_sin,
                     )
                     return
                 starts = common.query_start_loc[: req.num_reqs].int()
@@ -1539,8 +1601,8 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 complete = (input_positions.remainder(2) == 1) & valid
                 if skip_ring_update:
                     complete = torch.zeros_like(complete)
-                self._c2_complete_mask[: req.num_input_tokens].copy_(complete)
-                self._c2_source_positions[: req.num_input_tokens].copy_(
+                complete_mask.copy_(complete)
+                source_positions.copy_(
                     torch.where(
                         complete,
                         input_positions - 1,
@@ -1548,27 +1610,23 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                     )
                 )
                 if full_source_cos is not None and full_source_sin is not None:
-                    gather_idx = (
-                        self._c2_source_positions[: req.num_input_tokens]
-                        .reshape(-1, 1, 1, 1)
-                        .expand(
-                            req.num_input_tokens,
-                            1,
-                            1,
-                            full_source_cos.shape[-1],
-                        )
+                    gather_idx = source_positions.reshape(-1, 1, 1, 1).expand(
+                        req.num_input_tokens,
+                        1,
+                        1,
+                        full_source_cos.shape[-1],
                     )
                     torch.gather(
                         full_source_cos,
                         0,
                         gather_idx,
-                        out=self._c2_source_cos[: req.num_input_tokens],
+                        out=source_cos,
                     )
                     torch.gather(
                         full_source_sin,
                         0,
                         gather_idx,
-                        out=self._c2_source_sin[: req.num_input_tokens],
+                        out=source_sin,
                     )
 
             self._publish_task(
@@ -1578,12 +1636,11 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 DeviceMetadataStage.COMPRESSOR,
                 build_c2_metadata,
             )
-            req.c2_complete_mask = self._c2_complete_mask[: req.num_input_tokens]
+            req.c2_complete_mask = complete_mask
             req.c2_ring_metadata = ring_meta
-            req.c2_source_positions = self._c2_source_positions[: req.num_input_tokens]
-            if self._supports_device_ops:
-                req.c2_source_cos = self._c2_source_cos[: req.num_input_tokens]
-                req.c2_source_sin = self._c2_source_sin[: req.num_input_tokens]
+            req.c2_source_positions = source_positions
+            req.c2_source_cos = source_cos
+            req.c2_source_sin = source_sin
             req.c2_metadata_group_id = None if self._device_metadata_in_graph else id(self._c2_complete_mask)
 
 

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Build the physical KV metadata used by the native V4.1 FlashMLA backend."""
 
+from math import prod
+
 import torch
 
 from vllm_ascend.attention.dsa_v41 import (
@@ -44,7 +46,7 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
 
         req.flashmla_long_topk = int(_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
         indices = req.ori_sparse_indices
-        width = indices.flatten(1).shape[1]
+        width = prod(indices.shape[1:])
         tensors = (
             req.block_table,
             req.query_start_loc,
@@ -80,6 +82,7 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
                 rows = tuple(t[: req.num_input_tokens] for t in buffers)
                 write_slots = self._flashmla_write_slots[: req.num_input_tokens]
             if batch_swa:
+                assert swa_groups is not None
                 swa_groups.append((self, req, rows, write_slots))
             else:
                 build_swa_rows(
@@ -137,7 +140,8 @@ class FlashMLALongMetadataBuilder(_FlashMLAQueryMetadata, AscendDSAV41AttentionM
         if owners is None:
             if not hasattr(self, "_flashmla_row_owner"):
                 self._flashmla_row_owner = starts.new_empty(self._max_tokens, dtype=torch.int32)
-            owners = self._flashmla_row_owner[: req.num_input_tokens]
+                self._flashmla_row_owner_views = DecodeReplayPrefixViews()
+            (owners,) = self._flashmla_row_owner_views.get((self._flashmla_row_owner,), req.num_input_tokens)
             build_row_owner(starts, owners)
             self.common_v41_batch_metadata[key] = owners
         req.flashmla_row_owner = owners
