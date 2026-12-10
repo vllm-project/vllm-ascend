@@ -24,6 +24,7 @@ import json
 import math
 import os
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,7 +40,7 @@ from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
@@ -1291,16 +1292,22 @@ def has_rope(vllm_config: VllmConfig):
     return _HAS_ROPE
 
 
+_SUPER_KERNEL_SCOPE_ACTIVE: ContextVar[bool] = ContextVar("super_kernel_scope_active", default=False)
+
+
 @contextmanager
-def super_kernel_scope(scope: str, enabled: bool):
-    if not enabled:
+def super_kernel_scope(scope: str | None, enabled: bool):
+    # Only emit exclusions inside a named SuperKernel capture scope.
+    if not enabled or (scope is None and not _SUPER_KERNEL_SCOPE_ACTIVE.get()):
         yield
         return
 
     torch.npu.super_kernel_scope_begin(scope)
+    token = _SUPER_KERNEL_SCOPE_ACTIVE.set(scope is not None)
     try:
         yield
     finally:
+        _SUPER_KERNEL_SCOPE_ACTIVE.reset(token)
         torch.npu.super_kernel_scope_end(scope)
 
 
@@ -1497,22 +1504,18 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
 
     Skipping means each rank may have a different number of tokens, so MC2 needs
-    a non-zero global_bs and must NOT receive mc2_mask. CANN MegaMoe requires
-    uniform token counts across ranks, so its FUSED_MC2 path cannot skip.
+    a non-zero global_bs and must NOT receive mc2_mask.
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
+    FT-enabled MoE consumers also retain coordination across recovery batches.
 
     Recomputed per call (no memoization): potential_max_tokens is a set/get global
     computed once in init, and select_moe_comm_method is just config lookups, so
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
     ascend_config = get_ascend_config()
-    # 1. When mc2_comm_alg == "hierarchy", dispatch/combine op don't support dynamic bs;
-    # 2. When use mega_moe, op don't support dynamic global_bs;
-    # we need to do allreduce and pad token across dp every step.
-    # TODO(zzzzwwjj): remove it when op can support dynamic bs.
-    if ascend_config.get_mc2_comm_alg() == "hierarchy" or is_mega_moe_supported():
+    if ascend_config.get_mc2_comm_alg() == "hierarchy":
         return False
 
     # For dense models, since we don't actually need dp communication, we simply skip it.
@@ -1534,14 +1537,21 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     if not is_kv_consumer:
         return False
 
-    from vllm_ascend.ascend_forward_context import select_moe_comm_method, use_cann_megamoe
-    from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
-
-    if use_cann_megamoe(vllm_config):
+    # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
+    # Keep their graph and communication choices coordinated for every FT policy.
+    if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         return False
 
+    from vllm_ascend.ascend_forward_context import select_draft_moe_comm_routes, select_moe_comm_method
+    from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
+
+    mc2_methods = {MoECommType.MC2, MoECommType.FUSED_MC2}
+
     def needs_mc2(n: int) -> bool:
-        return select_moe_comm_method(n, vllm_config) in {MoECommType.MC2, MoECommType.FUSED_MC2}
+        if is_draft_model:
+            default_route, layer_routes = select_draft_moe_comm_routes(n, vllm_config)
+            return all(route in mc2_methods for route in (layer_routes.values() if layer_routes else (default_route,)))
+        return select_moe_comm_method(n, vllm_config) in mc2_methods
 
     scheduler_config = vllm_config.scheduler_config
     # potential_max_tokens is read from the set/get global (computed once in init).
@@ -1562,10 +1572,6 @@ def has_layer_idx(model_instance: torch.nn.Module) -> bool:
     return hasattr(model_instance, "model") and hasattr(model_instance.model, "start_layer")
 
 
-# C8_MXFP (FP8 KV + E8M0 scales) on Ascend A5 uses 512-token kernel blocks for
-# the QFA path (the QFA D=256 requirement doc allows block sizes 512/1024).
-A5_C8_MXFP_KV_CACHE_BLOCK_SIZE = 512
-
 # Enabled with ``--kv-cache-dtype mxfp8``, like the other Ascend C8 KV cache
 # flavors. The ModelSlim checkpoint recipe (fa_v.scale weights) is loaded when
 # present; it is not the switch.
@@ -1577,6 +1583,25 @@ def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     # a missing cache_config means the mxfp8 KV cache dtype is not enabled.
     cache_config = getattr(vllm_config, "cache_config", None)
     return cache_config is not None and cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+
+def is_qfa_int8_kv_quant(vllm_config: VllmConfig | None) -> bool:
+    """Weight-driven: the ModelSlim config detects QK_INT8_DYNAMIC_V_INT8.
+
+    Combines the ``--kv-cache-dtype int8`` switch (checked from the
+    parameter, not the global config context) with the checkpoint's
+    per-layer quant_type declaration.
+    """
+    if vllm_config is None:
+        return False
+    # Tolerate partially constructed configs (e.g. SimpleNamespace in
+    # upstream tests): a missing cache_config or cache_dtype means the
+    # QFA INT8 scheme is not enabled.
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "cache_dtype", None) != "int8":
+        return False
+    quant_config = getattr(vllm_config, "quant_config", None)
+    return bool(getattr(quant_config, "enable_qfa_int8_quant", False))
 
 
 # HIF8 C8 for sparse-attention MLA models (e.g. GLM-5.3-Flash): both the latent
@@ -1618,14 +1643,9 @@ def refresh_block_size(vllm_config):
     if cache_config.block_size is None:
         cache_config.block_size = 128
 
-    # Hybrid page padding is handled by the upstream cache planner. C8 only
-    # constrains the scheduler block to contain whole 512-token kernel blocks.
     if is_c8_mxfp_kv_quant(vllm_config):
-        kernel_size = A5_C8_MXFP_KV_CACHE_BLOCK_SIZE
-        if cache_config.block_size % kernel_size:
-            if getattr(cache_config, "user_specified_block_size", False):
-                raise ValueError(f"C8_MXFP requires --block-size to be a multiple of {kernel_size}.")
-            cache_config.block_size = kernel_size
+        # Preserve explicit sizes across the generic 128-token override below.
+        # The loaded backends resolve the page size before cache planning.
         return
 
     if not scheduler_config or not model_config:

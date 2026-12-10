@@ -67,18 +67,21 @@ def ascend_config(**kwargs):
 def selection(monkeypatch):
     kinds = Enum("MoECommType", "ALLGATHER MC2 ALLTOALL FUSED_MC2")
     policies = Enum("MoECommPolicy", "CAPACITY_AND_EXPERT_DENSITY FUSED_OR_CAPACITY CAPACITY_AND_WORLD_SIZE ALLGATHER")
-    quant_types = Enum("QuantType", "NONE MXFP8")
+    quant_types = Enum("QuantType", "NONE MXFP8 W2A8 W4A8MXFP")
     profile = SimpleNamespace(moe_comm_policy=policies.CAPACITY_AND_WORLD_SIZE, supports=lambda _: False)
     namespace = {
         "VllmConfig": object,
         "FusedMoEConfig": object,
         "MoECommMethod": object,
+        "DeepGemmPackedWeights": object,
         "MoECommType": kinds,
         "MoECommPolicy": policies,
         "HardwareCapability": Enum("HardwareCapability", "MOE_DISPATCH_SHARED_EXPERT_ARGS"),
         "QuantType": quant_types,
         "A5_SUPPORT_MEGA_MOE_QUANT_TYPES": (quant_types.MXFP8,),
         "is_mega_moe_supported": lambda: True,
+        "is_deepgemm_mega_moe_requested": lambda *_args: False,
+        "_MC2_TOKENS_PER_RANK_LIMIT": 512,
         "get_current_hardware_profile": lambda: profile,
         "is_moe_model": lambda _: True,
         "get_mc2_tokens_capacity": lambda: 512,
@@ -94,6 +97,7 @@ def selection(monkeypatch):
         {
             "is_w2a8_ep_enabled",
             "w2a8_mc2_enabled",
+            "get_standard_mc2_capacity",
             "select_moe_comm_method",
             "_select_capacity_and_expert_density_moe_comm_method",
             "_select_fused_or_capacity_moe_comm_method",
@@ -134,7 +138,7 @@ def test_w2a8_mc2_selects_and_registers_the_staged_communicator(selection, tp_si
     )
     ep_size = tp_size * dp_size
     moe = SimpleNamespace(ep_size=ep_size, num_experts=256, num_local_experts=256 // ep_size)
-    selection["setup_moe_comm_method"](moe)
+    selection["setup_moe_comm_method"](moe, selection["QuantType"].W2A8)
     select = selection["select_moe_comm_method"]
     lookup = selection["get_moe_comm_method"]
     assert lookup(select(12, cfg), moe) is selection["MC2CommImpl"].return_value
@@ -163,7 +167,7 @@ def test_unsupported_hardware_never_initializes_or_selects_mc2(selection, tp_siz
         selection,
     )
     moe = SimpleNamespace(ep_size=4, num_experts=256, num_local_experts=64)
-    selection["setup_moe_comm_method"](moe)
+    selection["setup_moe_comm_method"](moe, selection["QuantType"].W2A8)
     selection["MC2CommImpl"].assert_not_called()
     assert cfg.parallel_config.enable_expert_parallel
     for tokens in (0, 1, 2, 64, 8192):
@@ -190,7 +194,7 @@ def test_pcp_keeps_all_ranks_on_allgather_without_mc2_initialization(selection, 
         selection,
     )
     moe = SimpleNamespace(ep_size=pcp_size, num_experts=256, num_local_experts=256 // pcp_size)
-    selection["setup_moe_comm_method"](moe)
+    selection["setup_moe_comm_method"](moe, selection["QuantType"].W2A8)
     assert selection["is_w2a8_ep_enabled"](cfg)
     assert not selection["w2a8_mc2_enabled"](cfg)
     for tokens in (None, 0, 1, 2, 16, 17, 2048, 8192):
@@ -359,9 +363,12 @@ def test_w2a8_ep_comm_setup_does_not_construct_unsupported_backends(selection, w
         selection,
     )
     moe = SimpleNamespace(ep_size=world * dp, num_experts=256, num_local_experts=256 // (world * dp))
-    selection["setup_moe_comm_method"](moe)
+    selection["setup_moe_comm_method"](moe, selection["QuantType"].W2A8)
     selection["AllGatherCommImpl"].assert_called_once_with(moe)
-    assert list(selection["_MoECommMethods"]) == [(selection["MoECommType"].ALLGATHER, (256, 256 // (world * dp)))]
+    assert list(selection["_MoECommMethods"]) == [
+        (selection["MoECommType"].ALLGATHER, (256, 256 // (world * dp), 0)),
+        (selection["MoECommType"].ALLGATHER, (0, 0, 0)),
+    ]
     assert selection["get_moe_comm_method"](selection["MoECommType"].ALLGATHER, moe) is (
         selection["AllGatherCommImpl"].return_value
     )
@@ -396,8 +403,8 @@ def test_w2a8_ep_comm_setup_keeps_distinct_expert_banks(selection):
     )
     target = SimpleNamespace(ep_size=2, num_experts=256, num_local_experts=128)
     draft = SimpleNamespace(ep_size=2, num_experts=128, num_local_experts=64)
-    selection["setup_moe_comm_method"](target)
-    selection["setup_moe_comm_method"](draft)
+    selection["setup_moe_comm_method"](target, selection["QuantType"].W2A8)
+    selection["setup_moe_comm_method"](draft, selection["QuantType"].W2A8)
     kind = selection["MoECommType"].ALLGATHER
     assert selection["get_moe_comm_method"](kind, target) is first
     assert selection["get_moe_comm_method"](kind, draft) is second

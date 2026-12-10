@@ -34,10 +34,25 @@ def methods_from_source(relative, class_name, names, scope, base="object"):
 
 def modelslim_config(metadata):
     scope = {"logger": Mock(), "is_w2a8_quant": load_is_w2a8_quant()}
+    relative = "vllm_ascend/quantization/configs/modelslim_config.py"
+    source = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
+    constants = {"_QFA_INT8_LAYER_QUANT_TYPE", "_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX"}
+    for node in source.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name) and target.id in constants:
+                scope[target.id] = ast.literal_eval(node.value)
     cls = methods_from_source(
-        "vllm_ascend/quantization/configs/modelslim_config.py",
+        relative,
         "AscendModelSlimConfig",
-        {"_apply_extra_quant_adaptations", "apply_vllm_mapper"},
+        {
+            "quant_description",
+            "_scan_qfa_int8_quant",
+            "_update_quant_description",
+            "enable_qfa_int8_quant",
+            "_apply_extra_quant_adaptations",
+            "apply_vllm_mapper",
+        },
         scope,
     )
     config = cls()
@@ -65,6 +80,24 @@ def test_modelslim_aliases_preserve_raw_experts_and_global_format():
     before = config.quant_description.copy()
     config.apply_vllm_mapper(mapper)
     assert config.quant_description == before
+
+
+def test_modelslim_derived_qfa_state_tracks_aliases_mapping_and_assignment():
+    metadata = description()
+    metadata["layers.0.attn.quant_type"] = "QK_INT8_DYNAMIC_V_INT8"
+    config = modelslim_config(metadata)
+    assert config.enable_qfa_int8_quant
+    assert config.quant_description["model.layers.0.self_attn.quant_type"] == "QK_INT8_DYNAMIC_V_INT8"
+
+    mapper = NS(apply_dict=lambda data: {key: value for key, value in data.items() if not key.endswith(".quant_type")})
+    config.apply_vllm_mapper(mapper)
+    assert not config.enable_qfa_int8_quant
+    assert config.quant_description["model_quant_type"] == "W2A8"
+
+    config._update_quant_description({"model.layers.1.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8"})
+    assert config.enable_qfa_int8_quant
+    config.quant_description = description()
+    assert not config.enable_qfa_int8_quant
 
 
 def test_metadata_layer_specs_survive_framework_mapper(modules):

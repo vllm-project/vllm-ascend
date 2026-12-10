@@ -314,8 +314,8 @@ def test_complete_checkpoint_uses_upstream_distinct_profile_routes():
     assert all(row.unique().numel() == 8 for row in ids)
 
 
-@pytest.mark.parametrize("w2a8", [False, True])
-def test_w2a8_comm_setup_keeps_shape_owned_v030_cache(w2a8):
+@pytest.mark.parametrize("backend", ["baseline", "w2a8", "deepgemm"])
+def test_w2a8_comm_setup_keeps_shape_owned_cache_and_model_snapshots(backend):
     class CommType(Enum):
         ALLGATHER = auto()
         ALLTOALL = auto()
@@ -327,11 +327,16 @@ def test_w2a8_comm_setup_keeps_shape_owned_v030_cache(w2a8):
         "AlltoAllCommImpl": Mock(side_effect=lambda _: object()),
         "MC2CommImpl": Mock(side_effect=lambda _: object()),
         "FusedMC2CommImpl": Mock(side_effect=lambda _: object()),
+        "DeepGemmFusedMC2CommImpl": Mock(side_effect=lambda _: object()),
     }
     scope = {
         "MoECommType": CommType,
         "_MoECommMethods": {},
-        "is_w2a8_ep_enabled": lambda _: w2a8,
+        "QuantType": QuantType,
+        "HardwareCapability": NS(DEEPGEMM_MEGA_MOE=object()),
+        "is_deepgemm_mega_moe_requested": lambda: True,
+        "get_current_hardware_profile": lambda: NS(supports=lambda _: True),
+        "deepgemm_device_supported": lambda _: True,
         "w2a8_mc2_enabled": lambda _: False,
         "get_current_vllm_config": lambda: NS(
             additional_config={}, parallel_config=NS(prefill_context_parallel_size=1)
@@ -341,17 +346,39 @@ def test_w2a8_comm_setup_keeps_shape_owned_v030_cache(w2a8):
     source = "vllm_ascend/ops/fused_moe/moe_comm_method.py"
     for name in ("_moe_config_key", "get_moe_comm_method", "setup_moe_comm_method"):
         load_function(source, name, scope)
-    configs = [NS(ep_size=2, num_experts=experts, num_local_experts=experts // 2) for experts in (128, 256)]
+    configs = [
+        NS(ep_size=2, num_experts=experts, num_local_experts=experts // 2, ep_group=object()) for experts in (128, 256)
+    ]
+    quant_type = QuantType.W2A8 if backend == "w2a8" else QuantType.W4A8MXFP
+    packed_weights = object() if backend == "deepgemm" else None
     for config in configs:
-        scope["setup_moe_comm_method"](config)
+        scope["setup_moe_comm_method"](config, quant_type, packed_weights=packed_weights)
     methods = [scope["get_moe_comm_method"](CommType.ALLGATHER, config) for config in configs]
     assert methods[0] is not None and methods[1] is not None and methods[0] is not methods[1]
-    assert len(scope["_MoECommMethods"]) == (2 if w2a8 else 8)
-    if w2a8:
-        for name in ("AlltoAllCommImpl", "MC2CommImpl", "FusedMC2CommImpl"):
+    assert len(scope["_MoECommMethods"]) == (3 if backend == "w2a8" else 12)
+    assert scope["get_moe_comm_method"](CommType.ALLGATHER) is methods[-1]
+    if backend == "w2a8":
+        for name in ("AlltoAllCommImpl", "MC2CommImpl", "FusedMC2CommImpl", "DeepGemmFusedMC2CommImpl"):
             constructors[name].assert_not_called()
     else:
-        assert all(constructor.call_count == 2 for constructor in constructors.values())
+        selected = "DeepGemmFusedMC2CommImpl" if backend == "deepgemm" else "FusedMC2CommImpl"
+        for name in ("AllGatherCommImpl", "AlltoAllCommImpl", "MC2CommImpl", selected):
+            assert constructors[name].call_count == 2
+        unselected = "FusedMC2CommImpl" if backend == "deepgemm" else "DeepGemmFusedMC2CommImpl"
+        constructors[unselected].assert_not_called()
+    assert all(config.deepgemm_mega_moe == (backend == "deepgemm") for config in configs)
+
+    # Existing shape entries and the model snapshot must not keep a stale
+    # fused/all-to-all route when this shape is registered as W2A8.
+    config = configs[-1]
+    scope["setup_moe_comm_method"](config, QuantType.W2A8)
+    for kind in (CommType.ALLTOALL, CommType.MC2, CommType.FUSED_MC2):
+        assert scope["get_moe_comm_method"](kind, config) is None
+        assert scope["get_moe_comm_method"](kind) is None
+    scope["w2a8_mc2_enabled"] = lambda _: True
+    scope["setup_moe_comm_method"](config, QuantType.W2A8)
+    assert scope["get_moe_comm_method"](CommType.MC2, config) is not None
+    assert scope["get_moe_comm_method"](CommType.MC2) is scope["get_moe_comm_method"](CommType.MC2, config)
 
 
 def token_dispatch_input(fused):

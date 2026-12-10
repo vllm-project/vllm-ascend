@@ -350,6 +350,8 @@ def prepare_activation(hidden, *, source_rows=None, route_flags=None, route_meta
     output = torch.empty((rows, width), device=hidden.device, dtype=torch.float8_e4m3fn)
     scales = torch.empty((rows, width // MX_GROUP), device=hidden.device, dtype=torch.uint8)
     flags = torch.empty((rows,), device=hidden.device, dtype=torch.int32)
+    if rows == 0:
+        return output.view(torch.uint8), scales, flags
     if rows >= PERSISTENT_MIN_ROWS and source_rows is None:
         _launch_tiled_prepare(
             hidden,
@@ -444,6 +446,8 @@ def prepare_routed_quantized(hidden, scales, route_flags, route_metadata, *, ini
         data_out = torch.empty((rows, width), dtype=torch.uint8, device=hidden.device)
         scales_out = torch.empty((rows, width // MX_GROUP), dtype=torch.uint8, device=hidden.device)
     flags = None if in_place else torch.empty((rows,), dtype=torch.int32, device=hidden.device)
+    if rows == 0:
+        return data_out, scales_out, flags
     if rows >= PERSISTENT_MIN_ROWS or (in_place and (width // MX_GROUP) % 32):
         # In-place scale repair must not race a neighbouring row's read/write
         # in the same 32-byte line. Aligned row partitions also cover small M.
@@ -770,6 +774,8 @@ def _clear_output_padding_kernel(output_ptr, metadata_ptr, ROWS, WIDTH: tl.const
 
 
 def clear_output_padding(output, route_metadata):
+    if output.numel() == 0:
+        return
     block = FINISH_BOUNDARY_TILE_ELEMENTS
     rows, width = output.shape
     grid, _ = _contiguous_finish_layout(rows, width, block)

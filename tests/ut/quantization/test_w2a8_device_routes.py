@@ -15,6 +15,46 @@ import torch
 from tests.support.w2a8_runtime_doubles import tagged
 
 
+@pytest.mark.parametrize("width", [64, 4096])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_empty_activation_wrappers_return_without_device_launch(width, in_place):
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/activation/w2a8.py"
+    names = {"prepare_activation", "prepare_routed_quantized", "clear_output_padding"}
+    functions = [
+        node
+        for node in ast.parse(source.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("An empty activation must not initialize device properties or launch a kernel.")
+
+    scope = {
+        "torch": torch,
+        "MX_GROUP": 32,
+        "PERSISTENT_MIN_ROWS": 128,
+        "FINISH_BOUNDARY_TILE_ELEMENTS": 2048,
+        "_launch_tiled_prepare": unexpected_launch,
+        "_contiguous_finish_layout": unexpected_launch,
+    }
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), scope)
+    hidden = torch.empty((0, width), dtype=torch.bfloat16)
+    data, scales, flags = scope["prepare_activation"](hidden)
+    assert data.shape == (0, width) and data.dtype == torch.uint8
+    assert scales.shape == (0, width // 32) and flags.shape == (0,)
+    output, output_scales, output_flags = scope["prepare_routed_quantized"](
+        data.view(torch.float8_e4m3fn),
+        scales,
+        torch.ones(1, dtype=torch.int32),
+        torch.tensor([0, 1]),
+        initialize_padding=not in_place,
+        in_place=in_place,
+    )
+    assert output.shape == data.shape and output_scales.shape == scales.shape
+    assert (output_flags is None) if in_place else output_flags.shape == (0,)
+    assert scope["clear_output_padding"](hidden, torch.tensor([0, 1])) is None
+
+
 def route_kernel_source():
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/activation/w2a8_routes.py"
     module = ast.parse(source.read_text(encoding="utf-8"))

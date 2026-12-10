@@ -68,7 +68,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             },
         )
         self.clamped_activation_cls = type("AscendSiluAndMulWithClamp", (self.native_clamped_activation_cls,), {})
-        self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
+        self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {"input_quant_key": lambda self: None})
         self.ds_scheme_cls = type("AscendW8A8MXFP8DSDynamicLinearMethod", (self.scheme_cls,), {})
         scheme_module = ModuleType("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8")
         setattr(scheme_module, self.scheme_cls.__name__, self.scheme_cls)
@@ -108,6 +108,8 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "get_current_vllm_config": lambda: SimpleNamespace(),
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
+            "as_quantized_activation": lambda x, key: None,
+            "kMxfp8Dynamic": object(),
         }
         self.load_ast(source, [paths, *constants, *methods])
         self.paths = self.namespace["SharedExpertMLPPath"]

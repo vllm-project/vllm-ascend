@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend Kimi K3 delta attention with TP x PCP head-sharded state."""
 
-from functools import wraps
 from os import getenv
 
 import torch
@@ -394,15 +393,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 requires_grad=False,
             ),
         )
-        original_process_weights = self.conv1d.quant_method.process_weights_after_loading
-
-        @wraps(original_process_weights)
-        def process_weights_and_pack(*args, **kwargs):
-            result = original_process_weights(*args, **kwargs)
-            self._pack_conv_weights()
-            return result
-
-        self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
 
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
@@ -465,6 +455,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # A_log checkpoints may use [1, 1, H, 1] or [H].
         loaded_weight = loaded_weight.reshape(-1)
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * param.numel(), param.numel()))
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
+        # Rebuild the derived conv weight after reload since checkpoints omit it.
+        # Some vLLM versions call this hook without a dtype.
+        self._pack_conv_weights()
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_recoverssm:

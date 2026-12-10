@@ -60,6 +60,34 @@ After quantization completes, the output directory will contain the quantized mo
 
 For more examples, refer to the [official examples](https://gitcode.com/Ascend/msmodelslim/tree/master/example).
 
+#### Experimental W2A8 Inference
+
+The W2A8 ModelSlim path targets DeepSeek-V4-Flash on Ascend 950. It supports
+mixed codebook-quantized W2 and MXFP4 expert weights with dynamic MXFP8
+activations. Select this path with
+`--quantization ascend` and a compatible `quant_model_description.json`.
+
+This path requires a matching, separately installed FlashInfer Ascend operator
+package providing `mixed_quant_group_matmul_activation_quant_down`. That package
+is not bundled with vLLM Ascend, and a public compatible release is not yet
+available. Ordinary upstream FlashInfer installations do not satisfy this
+requirement. Operator registration and schema are checked at startup.
+
+Checkpoints must use the expected packed indices, codebooks, and scale layouts.
+In particular, W2 `out_dim_scale` uses uint64 storage containing positive finite
+FP32 bit patterns in the lower 32 bits, with the upper 32 bits and the FP32 low
+13 bits cleared. A `W2A8` label alone does not establish compatibility;
+incompatible fields are rejected instead of silently reinterpreted.
+
+Use BF16 model activations and complete-expert linear placement with EP sizes
+1, 2, 4, or 8. Eager execution and
+`FULL_DECODE_ONLY` graphs are supported execution paths; decode graphs require
+`enable_static_kernel=false` under `ascend_compilation_config`. PCP2/4 is limited
+to eager prefill with TP1/DP1. Combined TP+DP, shared-expert DP, DCP, EPLB,
+speculative decoding, LoRA, pipeline parallelism, weight offload, and sleep mode
+are not supported. Hardware accuracy, graph replay, and performance validation remain
+required before treating this experimental integration as production ready.
+
 ### 2. LLM-Compressor
 
 [LLM-Compressor](https://github.com/vllm-project/llm-compressor) is a unified compressed model library for faster vLLM inference.

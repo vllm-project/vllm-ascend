@@ -99,6 +99,24 @@ def test_hash_fallback_reads_token_table_and_masks_dummy_token_id():
     torch.testing.assert_close(weights, scores / scores.sum(-1, keepdim=True) * 1.75, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("fused_fallback", [False, True])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_sqrtsoftplus_preserves_general_grouped_routing(fused_fallback, with_bias):
+    owner = router("sqrtsoftplus", fused=fused_fallback)
+    owner.use_grouped_topk = True
+    owner.num_expert_group = 2
+    owner.topk_group = 1
+    owner.is_fused_supported = lambda _: False
+    logits = torch.tensor([[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]])
+    if with_bias:
+        owner.e_score_correction_bias = torch.tensor([4.0, 4.0, 0.0, 0.0])
+    weights, ids = owner._compute_routing(logits, logits, torch.int32)
+    expected_ids = torch.tensor([[0, 1], [0, 1]] if with_bias else [[2, 3], [0, 1]])
+    torch.testing.assert_close(ids.long().sort(dim=-1).values, expected_ids)
+    scores = F.softplus(logits).sqrt().gather(1, ids.long())
+    torch.testing.assert_close(weights, scores / scores.sum(-1, keepdim=True) * owner.routed_scaling_factor)
+
+
 @pytest.mark.parametrize("renormalize", [False, True])
 def test_fused_sqrtsoftplus_normalizes_then_scales_once(monkeypatch, renormalize):
     owner = router("sqrtsoftplus", fused=True, renormalize=renormalize)
