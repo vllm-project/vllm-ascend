@@ -2,16 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """NPU comparisons against upstream PLE, including state writeback."""
 
+from dataclasses import fields, replace
 from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch_npu  # noqa: F401
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.common.ops.ple import ple_conv as upstream_ple_conv
-from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.models.qwen4_exp import ple as ple_adapter
 from vllm_ascend.models.qwen4_exp.ple import _ple_conv_ascend, patch_upstream_ple_short_conv
@@ -62,6 +64,40 @@ def test_model_dispatch_uses_ascend_kernels(monkeypatch):
     assert calls == ["ascend_prefill", "decode", "spec"]
 
 
+def _common_metadata(query_lens, seq_lens, block_table, is_prefilling):
+    query_start_loc = torch.tensor([0, *accumulate(query_lens)], dtype=torch.int32)
+    seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int32)
+    return CommonAttentionMetadata(
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        seq_lens=seq_lens_cpu,
+        seq_lens_cpu_upper_bound=seq_lens_cpu,
+        num_reqs=len(query_lens),
+        num_actual_tokens=sum(query_lens),
+        max_query_len=max(query_lens),
+        max_seq_len=max(seq_lens),
+        block_table_tensor=torch.tensor(block_table, dtype=torch.int32),
+        slot_mapping=torch.full((sum(query_lens),), -1, dtype=torch.int64),
+        is_prefilling=torch.tensor(is_prefilling),
+    )
+
+
+def _metadata_to_npu(metadata):
+    # Build and verify the real metadata on CPU, then exercise the NPU dispatch.
+    updates = {}
+    for field in fields(metadata):
+        value = getattr(metadata, field.name)
+        if isinstance(value, torch.Tensor) and not field.name.endswith("_cpu"):
+            updates[field.name] = value.to("npu")
+    if metadata.checkpoint is not None:
+        updates["checkpoint"] = replace(
+            metadata.checkpoint,
+            checkpoint_offsets=metadata.checkpoint.checkpoint_offsets.to("npu"),
+            state_indices=metadata.checkpoint.state_indices.to("npu"),
+        )
+    return replace(metadata, **updates)
+
+
 def test_internal_checkpoint_matches_prefill_resume(monkeypatch):
     from vllm import forward_context
     from vllm.model_executor.layers.mamba import mamba_utils
@@ -75,76 +111,115 @@ def test_internal_checkpoint_matches_prefill_resume(monkeypatch):
     layer.conv_state_len = 9
     layer.num_spec_tokens = 3
     channels = 8192  # Qwen4-35B-A3B: four residual streams of width 2048.
-    boundary, prefill_len = 64, 70
+    layer.hc_hidden_size = channels
+    layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    layer.cache_config = SimpleNamespace(
+        enable_prefix_caching=True,
+        mamba_cache_mode="align",
+        mamba_cache_dtype="auto",
+        mamba_block_size=128,
+        mamba_page_size_padded=None,
+        prefix_match_unit=64,
+        hash_block_size=64,
+        cache_hit_alignment_tokens=64,
+        use_replayssm=False,
+        replayssm_buffer_len=0,
+    )
+    config = SimpleNamespace(
+        cache_config=layer.cache_config,
+        model_config=layer.model_config,
+        compilation_config=SimpleNamespace(
+            static_forward_context={layer.prefix: layer},
+            cudagraph_mode=CUDAGraphMode.NONE,
+            max_cudagraph_capture_size=None,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_seqs=3),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=layer.num_spec_tokens,
+            max_num_new_slots_for_drafting=0,
+            use_eagle_block_drop=lambda: False,
+        ),
+        num_speculative_tokens=layer.num_spec_tokens,
+        num_spec_tokens_for_verification=layer.num_spec_tokens,
+        num_hash_lookahead_tokens=0,
+        use_flashinfer_replayssm=False,
+    )
+    monkeypatch.setattr(
+        ple_adapter, "get_ascend_config", lambda: SimpleNamespace(gdn_internal_prefill_checkpoints=True)
+    )
+    monkeypatch.setattr(ple_adapter, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: False)
+    monkeypatch.setattr(ple_adapter, "wait_for_kv_layer_from_connector", lambda _prefix: None)
+
+    boundary, prefill_len = 192, 199
     prefill_start = 5  # One regular decode token and four speculative tokens.
+    checkpoint_slot, active_slot = 4, 2
+    spec = layer.get_kv_cache_spec(config)
+    legacy_checkpoint_spec = "num_prefill_checkpoint_blocks" in MambaSpec.__dataclass_fields__
+    table = [
+        [1, 0, 0, 0, 0],
+        [3, 0, 0, 0, 0],
+        [checkpoint_slot if legacy_checkpoint_spec else NULL_BLOCK_ID, active_slot, 0, 0, 0],
+    ]
+    common = _common_metadata([1, 4, prefill_len], [65, 68, prefill_len], table, [False, False, True])
+    if not legacy_checkpoint_spec:
+        # Main receives detached pages from the scheduler; the release builder
+        # selects its checkpoint page directly from the untrimmed block table.
+        common.mamba_prefill_checkpoints = {2: (boundary, checkpoint_slot)}
+    builder_cls = layer.get_attn_backend().get_builder_cls()
+    builder = builder_cls(spec, [layer.prefix], config, torch.device("cpu"))
+    metadata = builder.build(
+        0,
+        common,
+        num_accepted_tokens=torch.ones(3, dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([-1, 3, -1], dtype=torch.int32),
+    )
+    assert metadata.checkpoint is not None
+    assert metadata.checkpoint.checkpoint_offsets.tolist() == [0, boundary]
+    assert metadata.checkpoint.state_indices.tolist() == [NULL_BLOCK_ID, checkpoint_slot]
+    assert metadata.non_spec_token_indx.tolist() == [0, *range(prefill_start, prefill_start + prefill_len)]
+    assert metadata.state_indices_tensor.tolist() == [1, active_slot]
+
     inputs = torch.randn(prefill_start + prefill_len, channels, device="npu", dtype=torch.bfloat16)
     residual = torch.zeros_like(inputs)
     weights = torch.randn(channels, 4, device="npu", dtype=inputs.dtype)
     layer.conv1d = SimpleNamespace(weight=weights.unsqueeze(1))
     # Real cache pages may include trailing capacity and padded page strides.
-    backing = torch.zeros(5, 14 * channels + 16, device="npu", dtype=inputs.dtype)
-    state = backing[:, : 14 * channels].view(5, 14, channels)
+    backing = torch.zeros(6, 14 * channels + 16, device="npu", dtype=inputs.dtype)
+    state = backing[:, : 14 * channels].view(6, 14, channels)
     layer.kv_cache = (state,)
-    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: False)
-    monkeypatch.setattr(ple_adapter, "wait_for_kv_layer_from_connector", lambda _prefix: None)
-
-    def int_tensor(values):
-        return torch.tensor(values, device="npu", dtype=torch.int32)
-
-    metadata = PleShortConvAttentionMetadata(
-        num_prefills=1,
-        num_prefill_tokens=prefill_len,
-        num_decodes=1,
-        num_decode_tokens=1,
-        num_reqs=3,
-        num_actual_tokens=inputs.shape[0],
-        has_initial_states_p=torch.tensor([False], device="npu"),
-        has_initial_states_d=torch.tensor([True], device="npu"),
-        query_start_loc_p=int_tensor([0, prefill_len]),
-        state_indices_tensor_p=int_tensor([2]),
-        state_indices_tensor_d=int_tensor([1]),
-        query_start_loc_d=int_tensor([0, 1]),
-        num_accepted_tokens=int_tensor([1]),
-        seq_lens=int_tensor([1, 4, prefill_len]),
-        state_indices_tensor=int_tensor([1, 2]),
-        num_spec_decodes=1,
-        num_spec_decode_tokens=4,
-        spec_query_len=4,
-        spec_sequence_masks=torch.tensor([False, True, False], device="npu"),
-        spec_state_indices_tensor=int_tensor([3]),
-        spec_query_start_loc=int_tensor([0, 4]),
-        spec_token_indx=int_tensor([1, 2, 3, 4]),
-        non_spec_query_start_loc=int_tensor([0, 1, 1 + prefill_len]),
-        non_spec_token_indx=int_tensor([0, *range(prefill_start, inputs.shape[0])]),
-        checkpoint=MambaPrefillCheckpointMetadata(int_tensor([0, boundary]), int_tensor([NULL_BLOCK_ID, 4])),
-    )
-    monkeypatch.setattr(
-        forward_context, "get_forward_context", lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata})
-    )
+    layer_metadata = {layer.prefix: _metadata_to_npu(metadata)}
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: SimpleNamespace(attn_metadata=layer_metadata))
     layer._short_conv(inputs, residual, None)
 
     checkpoint_end = prefill_start + boundary
     conv_state = state[:, -12:, :]
-    torch.testing.assert_close(conv_state[4, :9], inputs[checkpoint_end - 9 : checkpoint_end], atol=0, rtol=0)
-    assert torch.count_nonzero(conv_state[4, 9:]).item() == 0
+    history = inputs[checkpoint_end - layer.conv_state_len : checkpoint_end]
+    torch.testing.assert_close(conv_state[checkpoint_slot, : layer.conv_state_len], history, atol=0, rtol=0)
+    assert torch.count_nonzero(conv_state[checkpoint_slot, layer.conv_state_len :]).item() == 0
     assert torch.count_nonzero(state[NULL_BLOCK_ID]).item() == 0
 
     tail = inputs[checkpoint_end:]
     resumed = torch.zeros_like(tail)
-    _ple_conv_ascend(
-        tail,
-        resumed,
-        conv_state,
-        weights,
-        int_tensor([4]),
-        None,
-        mode="prefill",
-        dilation=layer.short_conv_dilation,
-        query_start_loc=int_tensor([0, tail.shape[0]]),
-        has_initial_states=torch.tensor([True], device="npu"),
-    )
+    # Model the worker handing the cached prefix state to a writable slot.
+    resumed_slot = 5
+    state[resumed_slot].copy_(state[checkpoint_slot])
+    hit = _common_metadata([tail.shape[0]], [prefill_len], [[NULL_BLOCK_ID, resumed_slot, 0, 0, 0]], [True])
+    hit_metadata = builder.build(0, hit)
+    assert hit_metadata.checkpoint is None
+    assert hit_metadata.has_initial_states_p.tolist() == [True]
+    assert hit_metadata.state_indices_tensor.tolist() == [resumed_slot]
+    layer_metadata[layer.prefix] = _metadata_to_npu(hit_metadata)
+    layer._short_conv(tail, resumed, None)
     torch.testing.assert_close(resumed, residual[checkpoint_end:], atol=0, rtol=0)
-    torch.testing.assert_close(conv_state[4, :9], conv_state[2, :9], atol=0, rtol=0)
+    torch.testing.assert_close(conv_state[checkpoint_slot, : layer.conv_state_len], history, atol=0, rtol=0)
+    torch.testing.assert_close(
+        conv_state[resumed_slot, : layer.conv_state_len],
+        conv_state[active_slot, : layer.conv_state_len],
+        atol=0,
+        rtol=0,
+    )
 
 
 def test_decode_batch_sizes():
