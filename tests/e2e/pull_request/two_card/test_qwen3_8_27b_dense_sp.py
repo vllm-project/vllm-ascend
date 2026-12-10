@@ -32,15 +32,17 @@ PROMPTS = [
 ]
 
 # Long prompts whose prefill batch exceeds the dense-SP fusion threshold
-# (_DENSE_SP_FUSED_MIN_TOKENS = 8192): each prompt alone tokenizes to
-# ~12k tokens (10 tokens per repetition with the Qwen tokenizer), so a
-# single-prompt prefill already crosses the threshold and the fused
+# (_DENSE_SP_FUSED_MIN_TOKENS = 8192): each prompt alone tokenizes above
+# 8192 tokens (10 tokens per sentence repetition with the Qwen tokenizer),
+# so a single-prompt prefill already crosses the threshold and the fused
 # matmul-collective kernels (AllGather+Matmul / Matmul+ReduceScatter)
 # take the fused path instead of the unfused fallback covered by the
-# short-prompt cases.
+# short-prompt cases. Narrative text avoids an immediate EOS after the
+# prefill, so the 3-token generation the logprob comparison expects
+# actually completes.
 FUSED_PROMPTS = [
     "The quick brown fox jumps over the lazy dog. " * 1200,
-    "A long prefill prompt to trigger the fused matmul-collective kernels. " * 750,
+    "In a distant kingdom surrounded by mountains, there lived a young blacksmith who dreamed of forging a sword so sharp it could cut through stone and so bright it shone like the morning sun. " * 260,
 ]
 
 RUNNER_KWARGS = {
