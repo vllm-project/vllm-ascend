@@ -625,14 +625,14 @@ def test_prepare_dflash_inputs_partition_boundaries(num_reqs, context_len):
     _run_case(case)
 
 
-@pytest.mark.parametrize("context_len,rejected", [(9, 4), (8192, 0), (8192, 5)])
+@pytest.mark.parametrize("context_len,rejected", [(9, 4), (9, 9), (8192, 0), (8192, 5)])
 def test_prepare_draft_ring_writes_have_no_collisions(context_len, rejected):
     capacity, queries = 2304, 6
     case = {
         "req_lens": [context_len, 9],
         "position_starts": [131072, 2300],
         "idx_mapping": [0, 1],
-        "num_rejected": [rejected, 0],
+        "num_rejected": [min(rejected, context_len - 1), 0],
         "max_num_reqs": 4,
         "max_num_tokens": context_len + 16,
         "max_model_len": 262144,
@@ -642,6 +642,10 @@ def test_prepare_draft_ring_writes_have_no_collisions(context_len, rejected):
         "parallel_drafting_token_id": 151669,
     }
     data = _build_inputs(case, "npu")
+    # Exercise the defensive fully rejected path beyond upstream's usual
+    # guarantee that each scheduled request retains at least one context row.
+    case["num_rejected"][0] = rejected
+    data.num_rejected[0] = rejected
     data.block_table = torch.tensor([[2], [5], [0], [0]], dtype=torch.int32, device="npu")
     prepare_dflash_inputs_triton(*_impl_args(data, case), circular_buffer=True)
     context_slots = data.outputs.context_slot_mapping.cpu().tolist()

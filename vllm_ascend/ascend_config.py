@@ -2318,10 +2318,11 @@ def resolve_draft_ring_cache(vllm_config: VllmConfig) -> bool:
         return False
     spec = vllm_config.speculative_config
     parallel = vllm_config.parallel_config
+    model_type = getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None)
     if (
         spec is None
         or spec.method != "dspark"
-        or vllm_config.model_config.hf_config.model_type != "kimi_k31"
+        or model_type != "kimi_k31"
         or vllm_config.cache_config.enable_prefix_caching
         or vllm_config.kv_transfer_config is not None
         or parallel.pipeline_parallel_size != 1

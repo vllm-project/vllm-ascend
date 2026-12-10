@@ -35,6 +35,7 @@ class TestDraftRingCache(TestCase):
         )
         self.assertTrue(resolve_draft_ring_cache(config))
         for obj, key, value in (
+            (config, "model_config", None),
             (config.speculative_config, "method", "dflash"),
             (config.cache_config, "enable_prefix_caching", True),
             (config, "kv_transfer_config", object()),

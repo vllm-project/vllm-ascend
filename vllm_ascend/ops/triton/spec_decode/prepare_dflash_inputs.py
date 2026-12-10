@@ -162,7 +162,7 @@ def _prepare_dflash_inputs_kernel(
         # A long prefill can span the ring many times. Only the newest suffix
         # may write: parallel stores to the same modulo slot would otherwise
         # race, including against the proposal written after context KV.
-        last_ctx_pos = tl.load(target_positions_ptr + valid_ctx_end - 1, mask=num_valid_ctx > 0, other=0)
+        last_ctx_pos = tl.load(target_positions_ptr + tl.maximum(0, valid_ctx_end - 1), mask=num_valid_ctx > 0, other=0)
         oldest_retained_pos = last_ctx_pos + 1 + num_query_per_req - block_size
         ctx_valid_mask &= ctx_pos >= oldest_retained_pos
     # Text-only: scalar positions are linear KV indices; multimodal/M-RoPE is unsupported.
