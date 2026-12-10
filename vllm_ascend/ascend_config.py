@@ -2307,7 +2307,28 @@ def clear_ascend_config():
 
 
 def get_ascend_config():
+    """Return the process-wide ``AscendConfig`` published by ``init_ascend_config``.
+
+    A process that builds Ascend components directly, without going through the
+    platform or worker entry points (unit tests, for example), never calls
+    ``init_ascend_config``. The config is then derived from the ``VllmConfig``
+    active in the current context, which is what those entry points would have
+    done. Without an active ``VllmConfig`` there is nothing to derive from, so
+    the call still fails loudly.
+    """
     global _ASCEND_CONFIG
-    if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
+    if _ASCEND_CONFIG is None:
+        from vllm.config import get_current_vllm_config
+
+        try:
+            vllm_config = get_current_vllm_config()
+        except (AssertionError, ValueError):
+            # AssertionError on current vLLM releases, ValueError on older ones.
+            raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.") from None
+        logger.warning(
+            "Ascend config is not initialized. Deriving it from the VllmConfig active in the current context."
+        )
+        return init_ascend_config(vllm_config)
+    if not _is_ascend_config_initialized(_ASCEND_CONFIG):
         raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.")
     return _ASCEND_CONFIG

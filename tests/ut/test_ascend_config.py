@@ -26,7 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from vllm.config import DeviceConfig, KVTransferConfig
+from vllm.config import DeviceConfig, KVTransferConfig, set_current_vllm_config
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 
@@ -1148,6 +1148,59 @@ class TestAscendConfig(TestBase):
         second_ascend_config = init_ascend_config(second_vllm_config)
         self.assertIsNot(first_ascend_config, second_ascend_config)
         self.assertTrue(second_ascend_config.ascend_compilation_config.enable_npugraph_ex)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.ascend_config.logger")
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_get_ascend_config_derives_from_active_vllm_config(self, mock_fix_incompatible_config, mock_logger):
+        # Components built outside the platform and worker entry points (upstream
+        # unit tests, for example) never call init_ascend_config. The first read
+        # then derives the config from the VllmConfig active in the context.
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {
+            "scheduler_config": {
+                "enable_balance_scheduling": True,
+                "recompute_scheduler_enable": True,
+                "short_request_first_config": {"enabled": True, "threshold": 512},
+            }
+        }
+
+        with set_current_vllm_config(test_vllm_config):
+            ascend_config = get_ascend_config()
+
+        self.assertIsInstance(ascend_config, AscendConfig)
+        self.assertTrue(ascend_config.scheduler_config.short_request_first_config.enabled)
+        self.assertEqual(ascend_config.scheduler_config.short_request_first_config.threshold, 512)
+        self.assertIn("not initialized", str(mock_logger.warning.call_args.args[0]))
+        # The derived config goes through init_ascend_config, so later reads reuse it.
+        self.assertIs(get_ascend_config(), ascend_config)
+        self.assertIs(init_ascend_config(test_vllm_config), ascend_config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_get_ascend_config_without_active_vllm_config_raises(self, mock_fix_incompatible_config):
+        # Without an active VllmConfig there is nothing to derive from, so the
+        # uninitialized state still fails loudly instead of falling back to defaults.
+        with self.assertRaisesRegex(RuntimeError, "Ascend config is not initialized"):
+            get_ascend_config()
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_get_ascend_config_keeps_explicitly_initialized_config(self, mock_fix_incompatible_config):
+        explicit_config = init_ascend_config(VllmConfig())
+
+        with set_current_vllm_config(VllmConfig()):
+            self.assertIs(get_ascend_config(), explicit_config)
+
+    @_clean_up_ascend_config
+    def test_get_ascend_config_rejects_partially_initialized_singleton(self):
+        # A singleton polluted by a partially built instance is not replaced by a
+        # derived config either.
+        with (
+            patch("vllm_ascend.ascend_config._ASCEND_CONFIG", object()),
+            self.assertRaisesRegex(RuntimeError, "Ascend config is not initialized"),
+        ):
+            get_ascend_config()
 
 
 class TestShortRequestFirstConfig(TestBase):
