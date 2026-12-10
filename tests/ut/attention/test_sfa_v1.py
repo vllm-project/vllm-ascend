@@ -1066,10 +1066,12 @@ def test_sfa_q_projection_across_packed_token_limit():
     fused_token_counts = []
 
     def mock_fused_bmm(query, weight, *, perm_x1, perm_x2, perm_y):
+        # Emulate the fused op on CPU by applying its input and output permutations.
         fused_token_counts.append(query.shape[0])
         result = torch.bmm(query.permute(perm_x1).float(), weight.permute(perm_x2).float())
         return result.permute(perm_y).to(query.dtype)
 
+    # Keep the same two tokens at the front and pad the batch to the former torch.bmm cutoff.
     request = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
     packed_input = torch.zeros(65536, 8, dtype=request.dtype)
     packed_input[:2] = request
