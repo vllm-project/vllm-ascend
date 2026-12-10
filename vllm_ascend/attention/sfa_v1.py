@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypeVar
 
@@ -2068,11 +2067,11 @@ class AscendSFAImpl(MLAAttentionImpl):
     def _before_indexer(self, attn_metadata: M) -> None:
         """Order parallel attention communication before indexer cache gathers."""
 
-    def _attention_window(self, attn_metadata: M) -> AbstractContextManager[None]:
-        return attention_transfer_window()
+    def _prefetch_o_proj_before_attention(self, attn_metadata: M) -> None:
+        """Hook for layouts that defer the prefetch until after the indexer."""
 
     def _prefetch_o_proj_in_preprocess(self) -> None:
-        """Prefetch PCP output weights after the cache-input collectives."""
+        """Prefetch PCP output weights during preprocessing."""
         if self._parallel_o_proj is not None:
             self._parallel_o_proj.all_gather_weights()
 
@@ -2215,6 +2214,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
         return indexer_metadata
 
+    @staticmethod
+    def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
+        # A short prefill shard can look like decode locally.
+        return attn_metadata.pcp_has_global_prefill or attn_metadata.attn_state not in {
+            AscendAttentionState.DecodeOnly,
+            AscendAttentionState.SpecDecoding,
+        }
+
     def forward(
         self,
         layer_name,
@@ -2226,16 +2233,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert output is not None, "Output tensor must be provided."
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        # A short prefill shard can look like decode locally. Preserve the
-        # global prefill decision so every PCP rank selects the same mode.
-        has_prefill = attn_metadata is not None and (
-            attn_metadata.pcp_has_global_prefill
-            or attn_metadata.attn_state
-            not in {
-                AscendAttentionState.DecodeOnly,
-                AscendAttentionState.SpecDecoding,
-            }
-        )
+        has_prefill = attn_metadata is not None and self._has_pcp_prefill_for_o_proj(attn_metadata)
         needs_global_metadata = attn_metadata is not None and (has_prefill or self.is_pcp_decode_sharded)
         with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
@@ -2457,7 +2455,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Keep the attention boundary for every SFA layer. Some GLM-5.2 layers
         # reuse cached top-k indices and have no indexer, so the indexer's
         # forward cannot provide the save event or fallback load gate for them.
-        with self._attention_window(attn_metadata):
+        with attention_transfer_window():
+            self._prefetch_o_proj_before_attention(attn_metadata)
             if has_local_query:
                 attn_output = self._execute_sparse_flash_attention_process(
                     ql_nope,

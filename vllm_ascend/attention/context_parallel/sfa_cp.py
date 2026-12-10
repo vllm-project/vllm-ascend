@@ -1,5 +1,4 @@
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -48,7 +47,6 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
 )
-from vllm_ascend.weight_switch import ParallelOProjection
 
 
 @dataclass(slots=True)
@@ -607,31 +605,27 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if attn_metadata.dcp_context.kv_gather_block_ids is not None:
             self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
 
-    def _prefetch_o_proj_in_preprocess(self) -> None:
-        """DCP defers PCP weight gathers to the attention window."""
+    @staticmethod
+    def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
+        # The query route merges the same rows on all PCP ranks, including draft verification.
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        context = attn_metadata.dcp_context
+        return context is not None and context.kv_gather_block_ids is not None
 
-    def _attention_window(self, attn_metadata: M) -> AbstractContextManager[None]:
+    def _prefetch_o_proj_in_preprocess(self) -> None:
+        """DCP defers the prefill weight gather until after the indexer."""
+
+    def _prefetch_o_proj_before_attention(self, attn_metadata: M) -> None:
         projection = self._parallel_o_proj
         if projection is None or not projection.uses_full_weight:
-            return super()._attention_window(attn_metadata)
-        return self._full_weight_attention_window(attn_metadata, projection)
-
-    @contextmanager
-    def _full_weight_attention_window(self, attn_metadata: M, projection: ParallelOProjection) -> Iterator[None]:
+            return
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         context = attn_metadata.dcp_context
         assert context is not None
-        gather_history = context.kv_gather_block_ids is not None
-        with super()._attention_window(attn_metadata):
-            if gather_history:
-                # Shared-index layers can still have an outstanding main KV gather.
-                if context.gather_context is not None:
-                    context.gather_context.wait()
-                projection.all_gather_weights()
-            yield
-        if not gather_history:
-            # Draft verification gathers Q and merges the DCP output inside attention.
-            projection.all_gather_weights()
+        # Shared-index layers can still have an outstanding main KV gather.
+        if context.gather_context is not None:
+            context.gather_context.wait()
+        projection.all_gather_weights()
 
     def _before_indexer(self, attn_metadata: M) -> None:
         # Order the main gather before the indexer's PCP cache writes or sharded top-k.
