@@ -3,6 +3,7 @@ entries:
   - category: performance
     text: >-
       Qwen4Exp GDN inference on Ascend can prepare projections and normalize
-      outputs with fewer intermediate copies. Supported PCP paths combine
-      token-row ordering with normalization and use a joint TP/PCP reduction
-      to distribute output tokens without a separate decoder TP scatter.
+      outputs with fewer intermediate copies. On Ascend A3, supported PCP
+      paths combine token-row ordering with normalization and use a joint
+      TP/PCP reduction to distribute output tokens without a separate decoder
+      TP scatter.

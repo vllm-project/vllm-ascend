@@ -29,6 +29,8 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -139,8 +141,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 raise ValueError("Qwen4Exp GDN key and value heads must be divisible by TP * PCP")
             # Every PP stage uses the full layer list and creates groups before
             # constructing its own layers, including stages with no GDN.
-            if upstream_model.is_hc_sequence_parallel_enabled(vllm_config) and (
-                "linear_attention" in text_config.layer_types
+            if (
+                get_ascend_device_type() == AscendDeviceType.A3
+                and upstream_model.is_hc_sequence_parallel_enabled(vllm_config)
+                and "linear_attention" in text_config.layer_types
             ):
                 head_parallel_group = create_head_parallel_group()
         # PCP has separate cache and graph paths. Keep its scratch buffers private.

@@ -8,10 +8,12 @@ import pytest
 import torch
 
 from vllm_ascend.attention import gdn
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp import model
 from vllm_ascend.ops import head_parallel
 
 
+@pytest.mark.parametrize("device_type", list(AscendDeviceType))
 @pytest.mark.parametrize(
     ("tp", "pcp", "hc_sp", "moe_sp", "has_gdn", "local_gdn", "build_group"),
     [
@@ -25,8 +27,9 @@ from vllm_ascend.ops import head_parallel
     ],
 )
 def test_head_parallel_group_uses_global_model_config(
-    tp, pcp, hc_sp, moe_sp, has_gdn, local_gdn, build_group, monkeypatch
+    tp, pcp, hc_sp, moe_sp, has_gdn, local_gdn, build_group, device_type, monkeypatch
 ):
+    build_group = build_group and device_type == AscendDeviceType.A3
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp,
@@ -55,6 +58,7 @@ def test_head_parallel_group_uses_global_model_config(
         self.layers = [stage_layer]
         self.start_layer, self.end_layer = 0, 1
 
+    monkeypatch.setattr(model, "get_ascend_device_type", lambda: device_type)
     monkeypatch.setattr(head_parallel, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
     monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: SimpleNamespace(world_size=pcp))
     monkeypatch.setattr(head_parallel, "get_world_group", lambda: SimpleNamespace(local_rank=0, backend="hccl"))
