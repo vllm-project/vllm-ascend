@@ -1,0 +1,5 @@
+pr: 25538
+entries:
+  - category: performance
+    hardware: [A3]
+    text: Kimi and GLM5Next speculative decoding on Ascend A3 now reuse KDA verification records during state commit, reducing repeated computation when RecoverSSM is enabled.
