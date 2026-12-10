@@ -767,7 +767,9 @@
 #   `worker/patch_attn_utils.py` installs it onto
 #   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
 #   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly.
+#   directly. Known unpackers and opted-in layers use their own hooks.
+#   Other layers use a registered `kv_cache_adapter` or receive the views
+#   by direct assignment.
 #
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

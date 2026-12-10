@@ -72,14 +72,11 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_mask,
     set_mc2_tokens_capacity,
 )
-from vllm_ascend.attention.attention_c8_mxfp import (
-    AscendC8MXFPAttentionBackendImpl,
-    fill_mxfp_v_scale_cache,
-)
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -160,8 +157,7 @@ from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
-    C8KVBlockZeroer,
-    C8VScaleCacheEntry,
+    MXFPVScaleBlockZeroer,
     communicator_switch,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
@@ -207,7 +203,6 @@ class NPUModelRunner(GPUModelRunner):
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
-        self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -535,20 +530,18 @@ class NPUModelRunner(GPUModelRunner):
             offload_manager.get_topk_cache_components() if offload_manager is not None else set()
         )
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
-        self.kv_block_zeroer = AscendV2KVBlockZeroer(
+        layers = self.compilation_config.static_forward_context
+        num_blocks = self.kv_cache_config.num_blocks
+        zeroer = AscendV2KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in all_groups for g in groups),
             kernel_block_sizes=self.kernel_block_sizes,
-            static_forward_context=self.compilation_config.static_forward_context,
-            num_blocks=self.kv_cache_config.num_blocks,
+            static_forward_context=layers,
+            num_blocks=num_blocks,
             excluded_cache_components=excluded_cache_components,
         )
-        # Only scales stored in shared pages can be overwritten by Mamba.
-        entries = [entry for entry in getattr(self, "_c8_mxfp_v_scale_caches", ()) if entry.refill_on_reuse]
-        if entries:
-            self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
-                self.kv_block_zeroer, entries, fill_mxfp_v_scale_cache
-            )
+        scale_pages = MXFPScalePages(layers.values(), num_blocks)
+        self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
 
     def _initialize_kv_cache_upstream(
         self,
@@ -727,79 +720,9 @@ class NPUModelRunner(GPUModelRunner):
         )
         self.model_state.kvpp_runtime = self.kvpp
 
-        self._fill_c8_mxfp_v_scale_caches()
         if self.vllm_config.attention_config.hisparse_config is not None:
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
-
-    def _fill_c8_mxfp_v_scale_caches(self) -> None:
-        """Initialize C8 V scales and retain views for page reassignment."""
-        self._c8_mxfp_v_scale_caches = []
-        num_blocks = self.kv_cache_config.num_blocks
-        if num_blocks <= 0:
-            return
-        for layer in self.compilation_config.static_forward_context.values():
-            # KV-sharing consumers alias their owner's pages. Only the owner
-            # supplies the calibration used to restore those pages.
-            if getattr(layer, "kv_sharing_target_layer_name", None):
-                continue
-            refresh_scale = None
-            shared_pages = isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
-            if shared_pages:
-                scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
-            else:
-                getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
-                entry = getter(layer) if getter is not None else None
-                if entry is None:
-                    continue
-                scale, value_scale_cache, refresh_scale = entry
-            # MRV2 can assign layer.kv_cache directly, bypassing the layer's bind hook.
-            fill_mxfp_v_scale_cache(scale, value_scale_cache)
-            assert value_scale_cache.shape[0] % num_blocks == 0
-            kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-            # Keep a host copy so kv_cache wake-up does not read weights-pool
-            # memory that may still be unmapped or discarded (level-2 sleep).
-            self._c8_mxfp_v_scale_caches.append(
-                C8VScaleCacheEntry(
-                    value_scale=scale,
-                    value_scale_cache=value_scale_cache,
-                    kernel_blocks_per_page=kernel_blocks_per_page,
-                    value_scale_cpu=scale.detach().to(device="cpu", copy=True),
-                    refresh_scale=refresh_scale,
-                    refill_on_reuse=shared_pages,
-                )
-            )
-
-    def restore_c8_mxfp_scale_weights(self) -> None:
-        # Seed discarded parameters before a partial update. This lets the layer
-        # distinguish an omitted scale from a valid, even entirely zero, calibration.
-        for entry in self._c8_mxfp_v_scale_caches:
-            if entry.refresh_scale is not None:
-                entry.value_scale.copy_(entry.value_scale_cpu)
-
-    def refresh_c8_mxfp_v_scale_cpu_copies(self, *, kv_resident: bool = False) -> None:
-        """Refresh host copies and resident dedicated scale banks after weight reload/update."""
-        for entry in self._c8_mxfp_v_scale_caches:
-            refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
-            if torch.equal(refreshed, entry.value_scale_cpu):
-                continue
-            if entry.refresh_scale is not None:
-                # Direct updates bypass post-load normalization. Snapshot the
-                # normalized bytes used by both the reciprocal and the cache.
-                entry.refresh_scale(kv_resident)
-                refreshed.copy_(entry.value_scale)
-            elif not bool((refreshed != 0).all()):
-                # Dense scales may still be discarded after a partial update.
-                continue
-            entry.value_scale_cpu = refreshed
-
-    def restore_c8_mxfp_v_scale_caches(self) -> None:
-        """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""
-        for entry in self._c8_mxfp_v_scale_caches:
-            fill_mxfp_v_scale_cache(
-                entry.value_scale_cpu.to(device=entry.value_scale_cache.device),
-                entry.value_scale_cache,
-            )
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -824,15 +747,6 @@ class NPUModelRunner(GPUModelRunner):
             torch.npu.synchronize()
             breakable_cudagraph.BreakableCUDAGraphWrapper.clear_all_graphs()
             CUDAGraphWrapper.clear_all_graphs()
-        # Drop C8 packet views before the parent collects tensors and
-        # empties the allocator cache.
-        entries = getattr(self, "_c8_mxfp_v_scale_caches", None)
-        if entries is not None:
-            entries.clear()
-        zeroer = getattr(self, "kv_block_zeroer", None)
-        if isinstance(zeroer, C8KVBlockZeroer):
-            zeroer.entries.clear()
-            self.kv_block_zeroer = zeroer.delegate
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()

@@ -84,6 +84,7 @@ from vllm.v1.worker.workspace import init_workspace_manager
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
@@ -466,8 +467,14 @@ class NPUWorker(GPUWorker):
             if drain is not None:
                 drain()
 
+    def _forward_context_layers(self) -> Iterator[Any]:
+        config = getattr(self.model_runner, "compilation_config", None)
+        if config is not None:
+            yield from config.static_forward_context.values()
+
     def wake_up(self, tags: list[str] | None = None) -> None:
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+        from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
@@ -475,11 +482,17 @@ class NPUWorker(GPUWorker):
         if wake_weights:
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
-        if wake_weights and isinstance(self.model_runner, NPUModelRunner):
-            self.model_runner.restore_c8_mxfp_scale_weights()
-        if tags is None or "kv_cache" in tags:
-            if isinstance(self.model_runner, NPUModelRunner):
-                self.model_runner.restore_c8_mxfp_v_scale_caches()
+        wake_kv = tags is None or "kv_cache" in tags
+        clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
+        if clear_null_block and not wake_weights:
+            zeroer = self.model_runner.kv_block_zeroer
+            if isinstance(zeroer, MXFPVScaleBlockZeroer):
+                # A KV-only wake can leave weights unmapped. Clear block 0 before
+                # restoring all scales from the CPU snapshot, without a live refill.
+                zeroer.delegate.zero_block_ids([0])
+                clear_null_block = False
+        restore_mxfp_v_scales(self._forward_context_layers(), tags)
+        if wake_kv:
             self._kv_cache_suspended = False
             # Reverse the sleep/discard unregister order (and match future
             # super().wake_up() in RFC #22572 P6): restore KV connector caches
@@ -487,7 +500,7 @@ class NPUWorker(GPUWorker):
             if has_kv_transfer_group():
                 get_kv_transfer_group().restore_kv_caches()
             global_te.reregister_buffer()
-            if isinstance(self.model_runner, NPUModelRunner):
+            if clear_null_block:
                 self.model_runner._zero_null_block()
 
         # Restore only what a sleep tore down: a discard releases the KV pool
@@ -496,7 +509,7 @@ class NPUWorker(GPUWorker):
             self.sleep_wakeup_manager.wakeup(tags)
             # A weights-only wake restores HCCL but leaves graph recapture to
             # the KV-cache wake, so the restore is complete only then.
-            if tags is None or "kv_cache" in tags:
+            if wake_kv:
                 self._extra_cleanup_pending = False
         self.synchronize_device()
 
@@ -530,8 +543,7 @@ class NPUWorker(GPUWorker):
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
-        self._refresh_recurrent_gate_biases()
-        self._refresh_c8_mxfp_v_scale_cpu_copies()
+        self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -557,10 +569,6 @@ class NPUWorker(GPUWorker):
             weight_transfer_engine.shutdown()
 
         if model_runner := getattr(self, "model_runner", None):
-            from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector
-
-            if isinstance(getattr(model_runner, "kv_connector", None), C8VScaleKVConnector):
-                model_runner.kv_connector = model_runner.kv_connector.release_cache_views()
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
@@ -1697,16 +1705,13 @@ class NPUWorker(GPUWorker):
 
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
-    def _refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
-        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
-        if isinstance(self.model_runner, NPUModelRunner):
-            self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=not self._kv_cache_suspended)
+    def _refresh_after_weight_update(self) -> None:
+        self._refresh_recurrent_gate_biases()
+        refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
-        self._refresh_recurrent_gate_biases()
-        self._refresh_c8_mxfp_v_scale_cpu_copies()
+        self._refresh_after_weight_update()
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)
