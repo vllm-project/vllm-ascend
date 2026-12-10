@@ -214,6 +214,14 @@ def infer_group_block_sizes(
     for group in kv_cache_groups:
         spec = get_group_layout(group)
         if isinstance(spec, UniformTypeKVCacheSpecs):
+            if not spec.kv_cache_specs:
+                # Pipeline stages keep every global cache group but own the
+                # layers of only some of them (pool_worker._collect_group_pp_ranks
+                # relies on that). A group without local layers has no spec to
+                # read, so keep the engine block size to preserve the group
+                # index alignment; the value is never used for local transfer.
+                block_sizes.append(cache_block_size * dcp_size)
+                continue
             spec = next(iter(spec.kv_cache_specs.values()))
         # Mamba is head-sharded, not token-sharded. Older vLLM specs do not
         # declare dcp_sharded; preserve their attention behavior explicitly.

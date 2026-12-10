@@ -858,7 +858,7 @@ jobs:
           pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --curated a5 \
-            --runner-label-override linux-aarch64-a5-4
+            --runner-label-override linux-aarch64-a5-8
 
       - name: Set no-tests output for A5 when not requested or source paths unchanged
         id: noop-a5
@@ -1024,6 +1024,11 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha }}
       base_ref: ${{ github.base_ref }}
       test_groups: ${{ needs.select-tests.outputs.test_groups_a5 }}
+      # The curated A5 suite is split into three a5-8 groups, and a pool-watch
+      # case holds its pod for a cold DP load plus two A/B legs (~2 hours). The
+      # reusable workflow's 120-minute default would cancel such a group, so
+      # keep the 240-minute budget.
+      timeout-minutes: 240
 
   upload-pr-context:
     # Post-coverage-comment context bridge. The workflow_run-triggered
