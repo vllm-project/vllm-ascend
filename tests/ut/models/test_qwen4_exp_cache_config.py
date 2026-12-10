@@ -1290,6 +1290,7 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, manager_bloc
     groups, config = _qsa_page_test_config(manager_block_size, kv_transfer_config=transfer)
     config.parallel_config.prefill_context_parallel_size = 2
     config.parallel_config.decode_context_parallel_size = 2
+    config.attention_config.sparse_mla_prefill_workspace_factor = 5
     config.parallel_config.cp_kv_cache_interleave_size = 512
     _, (main_group, compressed_group), _, caches = _allocate_qsa_composite_cache(
         monkeypatch, groups, config, qsa.AscendPCPQSACompressedKeyCache
