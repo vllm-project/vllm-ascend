@@ -80,11 +80,13 @@ class AscendQwen4ExpPLELayer(Qwen4ExpPLELayer):
             return None
         grid = get_mamba_prefill_checkpoint_grid(vllm_config)
         # Every positive offset must cover a full window of this step's inputs.
-        return grid if grid >= self.conv_state_len else None
+        if grid is None or grid < self.conv_state_len:
+            return None
+        return grid
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        # vLLM v0.34 stores the checkpoint policy on MambaSpec. Main uses
-        # get_kv_cache_checkpoint_alignment via MambaBase.get_kv_cache_config.
+        # vLLM v0.34 stores the checkpoint policy on MambaSpec. Main resolves
+        # the model-wide policy in MambaBase.get_kv_cache_config.
         spec = super().get_kv_cache_spec(vllm_config)
         if not isinstance(spec, MambaSpec) or "num_prefill_checkpoint_blocks" not in MambaSpec.__dataclass_fields__:
             return spec
