@@ -23,6 +23,7 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import logger
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
@@ -57,9 +58,9 @@ def _fault_tp_host_pages(view, nbytes: int, rank: int, tp_size: int) -> None:
 
 
 class A2SharedHostRegion:
-    """2 MiB memfd Host pool on A2 with per-NPU AIV DVA, local DMA VA, and leader RDMA alias."""
+    """2 MiB memfd Host pool with per-NPU AIV DVA, local DMA VA, and optional leader RDMA alias."""
 
-    def __init__(self, size: int, *, group=None) -> None:
+    def __init__(self, size: int, *, group=None, transport_alias: bool = True) -> None:
         from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
         leader = group is None or group.rank_in_group == 0
@@ -109,7 +110,7 @@ class A2SharedHostRegion:
                 dva = ctypes.c_void_p()
                 if (status := acl.aclrtHostGetDevicePointer(compute_addr, ctypes.byref(dva), 0)) or not dva.value:
                     raise RuntimeError(f"aclrtHostGetDevicePointer returned {status}, DVA={dva.value}")
-                view = mmap.mmap(fd, pool_size, access=mmap.ACCESS_WRITE) if leader else compute
+                view = mmap.mmap(fd, pool_size, access=mmap.ACCESS_WRITE) if (leader and transport_alias) else compute
                 owner = torch.frombuffer(view, dtype=torch.int8)
                 mapping = MappedHostTensor(owner, memfabric_device_ptr=dva.value)
             except Exception as exc:
@@ -432,11 +433,23 @@ class AscendHiSparseOffloadManager:
         if size <= 0:
             raise ValueError("HiSparse Source must be nonempty")
         group = get_tp_group() if shared else None
-        region = (
-            A2SharedHostRegion(size, group=group)
-            if get_ascend_device_type() == AscendDeviceType.A2
-            else MemFabricSharedHostRegion([size], group=group)
-        )
+        device_type = get_ascend_device_type()
+        if device_type == AscendDeviceType.A2:
+            region = A2SharedHostRegion(size, group=group)
+        elif os.getenv("VLLM_ASCEND_HISPARSE_MEMFD_HOST_POOL") == "1":
+            region = A2SharedHostRegion(size, group=group, transport_alias=False)
+        else:
+            try:
+                region = MemFabricSharedHostRegion([size], group=group)
+            except (ImportError, RuntimeError) as exc:
+                if device_type != AscendDeviceType.A3:
+                    raise
+                logger.warning(
+                    "MemFabric shared HiSparse Host pool unavailable on A3 (%s); "
+                    "falling back to 2 MiB memfd via aclrtHostRegisterV2.",
+                    exc,
+                )
+                region = A2SharedHostRegion(size, group=group, transport_alias=False)
         self.shared_region = region if group is not None else None
         self.is_host_writer = group is None or group.rank_in_group == 0
         self.source = region.base_tensor[:size]
