@@ -43,24 +43,25 @@ def _swiglu_quant_single_pass_kernel(
     inv_dmax: tl.constexpr = 1.0 / DTYPE_MAX
 
     for row_idx in range(pid, total_rows, NUM_CORES):
-        row_base = row_idx * TOTAL_COLS
-        x1 = tl.load(x_ptr + row_base + c_offs, mask=c_mask, other=0.0).to(tl.float32)
-        x2 = tl.load(x_ptr + row_base + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        row_idx_i64 = row_idx.to(tl.int64)
+        row_x_ptr = x_ptr + row_idx_i64 * TOTAL_COLS
+        x1 = tl.load(row_x_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        x2 = tl.load(row_x_ptr + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
         if HAS_LIMIT:
             x1 = tl.minimum(x1, swiglu_limit)
             x2 = tl.clamp(x2, -swiglu_limit, swiglu_limit)
         out = x1 * tl.sigmoid(x1) * x2
 
-        o_base = row_idx * HALF_COLS
+        row_out_ptr = out_ptr + row_idx_i64 * HALF_COLS
         if SCALE:
             abs_max = tl.max(tl.abs(out), axis=0)
             scale = abs_max * inv_dmax
-            tl.store(scale_ptr + row_idx, scale.to(scale_ptr.dtype.element_ty))
+            tl.store(scale_ptr + row_idx_i64, scale.to(scale_ptr.dtype.element_ty))
             safe_inv = tl.where(scale > 0.0, 1.0 / scale, 0.0)
             q = (out * safe_inv).to(x_ptr.dtype.element_ty).cast(tl.int8, overflow_mode="saturate")
-            tl.store(out_ptr + o_base + c_offs, q.to(out_ptr.dtype.element_ty), mask=c_mask)
+            tl.store(row_out_ptr + c_offs, q.to(out_ptr.dtype.element_ty), mask=c_mask)
         else:
-            tl.store(out_ptr + o_base + c_offs, out.to(out_ptr.dtype.element_ty), mask=c_mask)
+            tl.store(row_out_ptr + c_offs, out.to(out_ptr.dtype.element_ty), mask=c_mask)
 
 
 @triton.jit(do_not_specialize=["swiglu_limit"])
@@ -96,15 +97,16 @@ def _swiglu_quant_tiled_kernel(
     inv_dmax: tl.constexpr = 1.0 / DTYPE_MAX
 
     for row_idx in range(pid, total_rows, NUM_CORES):
-        row_base = row_idx * TOTAL_COLS
-        o_base = row_idx * HALF_COLS
+        row_idx_i64 = row_idx.to(tl.int64)
+        row_x_ptr = x_ptr + row_idx_i64 * TOTAL_COLS
+        row_out_ptr = out_ptr + row_idx_i64 * HALF_COLS
         if SCALE:
             abs_max = 0.0
             for c_start in range(0, HALF_COLS, BLOCK_C):
                 c_offs = c_start + base_offs
                 c_mask = c_offs < HALF_COLS
-                x1 = tl.load(x_ptr + row_base + c_offs, mask=c_mask, other=0.0).to(tl.float32)
-                x2 = tl.load(x_ptr + row_base + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                x1 = tl.load(row_x_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                x2 = tl.load(row_x_ptr + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
                 if HAS_LIMIT:
                     x1 = tl.minimum(x1, swiglu_limit)
                     x2 = tl.clamp(x2, -swiglu_limit, swiglu_limit)
@@ -112,30 +114,30 @@ def _swiglu_quant_tiled_kernel(
                 tile_max = tl.max(tl.abs(out), axis=0)
                 abs_max = tl.maximum(abs_max, tile_max)
             scale = abs_max * inv_dmax
-            tl.store(scale_ptr + row_idx, scale.to(scale_ptr.dtype.element_ty))
+            tl.store(scale_ptr + row_idx_i64, scale.to(scale_ptr.dtype.element_ty))
             safe_inv = tl.where(scale > 0.0, 1.0 / scale, 0.0)
             for c_start in range(0, HALF_COLS, BLOCK_C):
                 c_offs = c_start + base_offs
                 c_mask = c_offs < HALF_COLS
-                x1 = tl.load(x_ptr + row_base + c_offs, mask=c_mask, other=0.0).to(tl.float32)
-                x2 = tl.load(x_ptr + row_base + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                x1 = tl.load(row_x_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                x2 = tl.load(row_x_ptr + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
                 if HAS_LIMIT:
                     x1 = tl.minimum(x1, swiglu_limit)
                     x2 = tl.clamp(x2, -swiglu_limit, swiglu_limit)
                 out = x1 * tl.sigmoid(x1) * x2
                 q = (out * safe_inv).to(x_ptr.dtype.element_ty).cast(tl.int8, overflow_mode="saturate")
-                tl.store(out_ptr + o_base + c_offs, q.to(out_ptr.dtype.element_ty), mask=c_mask)
+                tl.store(row_out_ptr + c_offs, q.to(out_ptr.dtype.element_ty), mask=c_mask)
         else:
             for c_start in range(0, HALF_COLS, BLOCK_C):
                 c_offs = c_start + base_offs
                 c_mask = c_offs < HALF_COLS
-                x1 = tl.load(x_ptr + row_base + c_offs, mask=c_mask, other=0.0).to(tl.float32)
-                x2 = tl.load(x_ptr + row_base + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                x1 = tl.load(row_x_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                x2 = tl.load(row_x_ptr + HALF_COLS + c_offs, mask=c_mask, other=0.0).to(tl.float32)
                 if HAS_LIMIT:
                     x1 = tl.minimum(x1, swiglu_limit)
                     x2 = tl.clamp(x2, -swiglu_limit, swiglu_limit)
                 out = x1 * tl.sigmoid(x1) * x2
-                tl.store(out_ptr + o_base + c_offs, out.to(out_ptr.dtype.element_ty), mask=c_mask)
+                tl.store(row_out_ptr + c_offs, out.to(out_ptr.dtype.element_ty), mask=c_mask)
 
 
 def swiglu_quant(x, group_list, group_list_type, need_quant=True, swiglu_limit: float = 0.0):
