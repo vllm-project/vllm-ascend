@@ -29,6 +29,7 @@ from vllm_ascend.ops.triton.qwen4_exp.c8 import (  # noqa: E402
     store_qsa_c8_kv_rows,
     store_qsa_c8_rows,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
 
@@ -52,6 +53,10 @@ def test_c8_store_rounding_strides_and_invalid_slots():
     v_scale = torch.rand(1, 256, device="npu") * 0.1 + 0.01
     k_rows = torch.randn(6, 1, 256, dtype=torch.bfloat16, device="npu")
     v_rows = torch.randn(6, 1, 256, dtype=torch.bfloat16, device="npu") * 100
+    # Include exact halfway and near-halfway values on row 0 to verify round-to-nearest-even parity.
+    k_rows[0, 0, :6] = torch.tensor([127.0, -127.0, 0.5, 1.5, 2.5, 3.5], dtype=torch.bfloat16, device="npu")
+    v_scale[0, :4] = 1.0
+    v_rows[0, 0, :4] = torch.tensor([0.5, 1.5, 2.5, -3.5], dtype=torch.bfloat16, device="npu")
     slots = torch.tensor([0, 127, 128, 511, -1, 512], dtype=torch.int64, device="npu")
     store_qsa_c8_kv_rows(k_cache, v_cache, k_scales, slots, k_rows, v_rows, v_scale)
     ref_k_codes, ref_k_scales = quantize_qsa_rows(k_rows)
@@ -66,14 +71,55 @@ def test_c8_store_rounding_strides_and_invalid_slots():
     idx_raw = torch.full((4, 2, 32, 1, 132), 19, dtype=torch.int8, device="npu")
     idx_cache = idx_raw[:, 1]
     idx_rows = torch.randn(4, 1, 128, dtype=torch.bfloat16, device="npu")
+    idx_rows[0, 0, :6] = torch.tensor([127.0, -127.0, 0.5, 1.5, 2.5, 3.5], dtype=torch.bfloat16, device="npu")
     idx_slots = torch.tensor([0, 31, 32, -1], dtype=torch.int64, device="npu")
-    store_qsa_c8_rows(idx_cache, idx_slots, idx_rows, indexer=True)
+    store_qsa_c8_rows(idx_cache, idx_slots, idx_rows)
     idx_codes, idx_scales = qsa_int8_c8_indexer_cache_views(idx_cache)
     ref_idx_codes, ref_idx_scales = quantize_qsa_rows(idx_rows)
     for row, slot in enumerate((0, 31, 32)):
         page, off = divmod(slot, 32)
         torch.testing.assert_close(idx_codes[page, off].cpu(), ref_idx_codes[row].cpu(), rtol=0, atol=0)
         torch.testing.assert_close(idx_scales[page, off].cpu(), ref_idx_scales[row].half().cpu())
+
+    # Verify fused _compress_qsa_groups_kernel (FUSE_C8_STORE=True) matches unfused store_qsa_c8_rows.
+    fused_cache = torch.zeros((1, 32, 1, 132), dtype=torch.int8, device="npu")
+    unfused_cache = torch.zeros_like(fused_cache)
+    raw_k = torch.repeat_interleave(idx_rows[:1], 4, dim=0)
+    raw_pos = torch.zeros((4, 1, 3), dtype=torch.int64, device="npu")
+    ring_k = torch.zeros((1, 768, 1, 128), dtype=torch.bfloat16, device="npu")
+    ring_pos = torch.zeros((1, 768, 1, 3), dtype=torch.int64, device="npu")
+    norm_w = torch.ones(128, dtype=torch.bfloat16, device="npu")
+    rotary = torch.cat((torch.ones(8, 32), torch.zeros(8, 32)), dim=-1).to(dtype=torch.bfloat16, device="npu")
+    btable = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    t2req = torch.zeros(4, dtype=torch.int32, device="npu")
+    cu_q = torch.tensor([0, 4], dtype=torch.int32, device="npu")
+    lpos = torch.arange(4, dtype=torch.int32, device="npu")
+    cslots = torch.tensor([-1, -1, -1, 0], dtype=torch.int64, device="npu")
+    unfused_res = qsa_compress_groups_with_ratio(raw_k, raw_pos, ring_k, btable, t2req, cu_q, lpos, cslots, 4, ring_pos)
+    assert unfused_res is not None
+    pooled, _ = unfused_res
+    normed = (pooled.float() * torch.rsqrt(pooled.float().pow(2).mean(-1, keepdim=True) + 1e-6)).bfloat16()
+    store_qsa_c8_rows(unfused_cache, cslots, normed)
+    qsa_compress_groups_with_ratio(
+        raw_k,
+        raw_pos,
+        ring_k,
+        btable,
+        t2req,
+        cu_q,
+        lpos,
+        cslots,
+        4,
+        ring_pos,
+        norm_weight=norm_w,
+        rotary_cache=rotary,
+        compressed_cache=fused_cache,
+        norm_eps=1e-6,
+    )
+    f_codes, f_scales = qsa_int8_c8_indexer_cache_views(fused_cache)
+    u_codes, u_scales = qsa_int8_c8_indexer_cache_views(unfused_cache)
+    torch.testing.assert_close(f_codes[0, 0].cpu(), u_codes[0, 0].cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(f_scales[0, 0].cpu(), u_scales[0, 0].cpu(), rtol=0, atol=0)
 
 
 def _dense_reference(query, key_cache, value_cache, key_scales, table, lengths, v_scale):
@@ -178,7 +224,6 @@ def test_c8_qli_query_and_selection():
         cache,
         torch.arange(128, dtype=torch.int64, device="npu"),
         torch.randn(128, 1, 128, dtype=torch.bfloat16, device="npu"),
-        indexer=True,
     )
     attn_metadata = SimpleNamespace(
         num_actual_tokens=2,

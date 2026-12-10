@@ -279,62 +279,46 @@ def _store_c8_rows(
     slots,
     codes,
     scales,
-    static_scale,
     row_stride,
-    head_stride,
     dim_stride,
     code_page_stride,
     code_token_stride,
-    code_head_stride,
     scale_page_stride,
     scale_token_stride,
-    scale_head_stride,
     num_rows,
-    CAPACITY: tl.constexpr,
+    capacity,
     PAGE: tl.constexpr,
-    HEADS: tl.constexpr,
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
     EVEN_DIM: tl.constexpr,
     QUANT_MAX: tl.constexpr,
     SCALE_MIN: tl.constexpr,
-    STATIC_V: tl.constexpr,
 ):
     dim = tl.arange(0, BLOCK)
-    total = num_rows * HEADS
-    for idx in range(tl.program_id(0), total, tl.num_programs(0)):
-        head = idx % HEADS
-        row = idx // HEADS
+    for row in range(tl.program_id(0), num_rows, tl.num_programs(0)):
         slot = tl.load(slots + row).to(tl.int64)
-        if (slot >= 0) & (slot < CAPACITY):
+        if (slot >= 0) & (slot < capacity):
             page = slot // PAGE
             token = slot % PAGE
-            src_base = row.to(tl.int64) * row_stride + head * head_stride
-            dst_base = page * code_page_stride + token * code_token_stride + head * code_head_stride
+            src_base = tl.cast(row, tl.int64) * row_stride
+            dst_base = page * code_page_stride + token * code_token_stride
             if EVEN_DIM:
                 values = tl.load(rows + src_base + dim * dim_stride).to(tl.float32)
-                if STATIC_V:
-                    scale = tl.load(static_scale + head * DIM + dim)
-                else:
-                    scale = tl.maximum(tl.max(tl.abs(values), 0) / QUANT_MAX, SCALE_MIN)
-                quantized = tl.extra.cann.libdevice.nearbyint(values / scale)
-                quantized = tl.minimum(tl.maximum(quantized, -128 if STATIC_V else -QUANT_MAX), QUANT_MAX).to(tl.int8)
+                scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), 0), QUANT_MAX), SCALE_MIN)
+                quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values, scale))
+                quantized = tl.minimum(tl.maximum(quantized, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(codes + dst_base + dim, quantized)
             else:
                 dmask = dim < DIM
                 values = tl.load(rows + src_base + dim * dim_stride, dmask, other=0).to(tl.float32)
-                if STATIC_V:
-                    scale = tl.load(static_scale + head * DIM + dim, dmask, other=1)
-                else:
-                    scale = tl.maximum(tl.max(tl.abs(values), 0) / QUANT_MAX, SCALE_MIN)
-                quantized = tl.extra.cann.libdevice.nearbyint(values / scale)
-                quantized = tl.minimum(tl.maximum(quantized, -128 if STATIC_V else -QUANT_MAX), QUANT_MAX).to(tl.int8)
+                scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), 0), QUANT_MAX), SCALE_MIN)
+                quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values, scale))
+                quantized = tl.minimum(tl.maximum(quantized, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(codes + dst_base + dim, quantized, dmask)
-            if not STATIC_V:
-                tl.store(
-                    scales + page * scale_page_stride + token * scale_token_stride + head * scale_head_stride,
-                    scale,
-                )
+            tl.store(
+                scales + page * scale_page_stride + token * scale_token_stride,
+                scale.to(tl.float16),
+            )
 
 
 @triton.jit
@@ -362,7 +346,7 @@ def _store_c8_kv_rows(
     ks_token_stride,
     ks_head_stride,
     num_rows,
-    CAPACITY: tl.constexpr,
+    capacity,
     PAGE: tl.constexpr,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
@@ -380,7 +364,7 @@ def _store_c8_kv_rows(
         head = idx % HEADS
         row = idx // HEADS
         slot = tl.load(slots + row).to(tl.int64)
-        if (slot >= 0) & (slot < CAPACITY):
+        if (slot >= 0) & (slot < capacity):
             page = slot // PAGE
             token = slot % PAGE
             k_src = row.to(tl.int64) * k_row_stride + head * k_head_stride
@@ -389,8 +373,8 @@ def _store_c8_kv_rows(
             vc_dst = page * vc_page_stride + token * vc_token_stride + head * vc_head_stride
             if EVEN_DIM:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride).to(tl.float32)
-                k_sc = tl.maximum(tl.max(tl.abs(k_val), 0) / QUANT_MAX, SCALE_MIN)
-                k_q = tl.extra.cann.libdevice.nearbyint(k_val / k_sc)
+                k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
+                k_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(k_val, k_sc))
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(key_codes + kc_dst + dim, k_q)
                 tl.store(
@@ -399,13 +383,13 @@ def _store_c8_kv_rows(
                 )
                 v_val = tl.load(values + v_src + dim * v_dim_stride).to(tl.float32)
                 vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim)
-                v_q = tl.extra.cann.libdevice.nearbyint(v_val / vs_row)
-                v_q = tl.minimum(tl.maximum(v_q, -128), QUANT_MAX).to(tl.int8)
+                v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
+                v_q = tl.minimum(tl.maximum(v_q, -128.0), QUANT_MAX).to(tl.int8)
                 tl.store(value_codes + vc_dst + dim, v_q)
             else:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride, dmask, other=0).to(tl.float32)
-                k_sc = tl.maximum(tl.max(tl.abs(k_val), 0) / QUANT_MAX, SCALE_MIN)
-                k_q = tl.extra.cann.libdevice.nearbyint(k_val / k_sc)
+                k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
+                k_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(k_val, k_sc))
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(key_codes + kc_dst + dim, k_q, dmask)
                 tl.store(
@@ -414,8 +398,8 @@ def _store_c8_kv_rows(
                 )
                 v_val = tl.load(values + v_src + dim * v_dim_stride, dmask, other=0).to(tl.float32)
                 vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim, dmask, other=1)
-                v_q = tl.extra.cann.libdevice.nearbyint(v_val / vs_row)
-                v_q = tl.minimum(tl.maximum(v_q, -128), QUANT_MAX).to(tl.int8)
+                v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
+                v_q = tl.minimum(tl.maximum(v_q, -128.0), QUANT_MAX).to(tl.int8)
                 tl.store(value_codes + vc_dst + dim, v_q, dmask)
 
 
@@ -475,76 +459,57 @@ def store_qsa_c8_kv_rows(
         *value_cache.stride()[:3],
         *scales_view.stride(),
         updates,
-        CAPACITY=key_cache.shape[0] * key_cache.shape[1],
+        key_cache.shape[0] * key_cache.shape[1],
         PAGE=key_cache.shape[1],
         HEADS=key_cache.shape[2],
         DIM=dim,
         BLOCK=block,
         EVEN_DIM=dim == block,
-        QUANT_MAX=INT8_C8_QUANT_MAX,
+        QUANT_MAX=float(INT8_C8_QUANT_MAX),
         SCALE_MIN=INT8_C8_SCALE_MIN,
         num_warps=4,
     )
 
 
 def store_qsa_c8_rows(
-    cache: torch.Tensor,
+    compressed_cache: torch.Tensor,
     slots: torch.Tensor,
     rows: torch.Tensor,
-    *,
-    indexer: bool = False,
-    v_scale: torch.Tensor | None = None,
-    key_scales: torch.Tensor | None = None,
 ) -> None:
-    """Quantize normalized/rotated rows directly into a scheduler-owned page."""
-    if indexer:
-        codes, scales = qsa_int8_c8_indexer_cache_views(cache)
-    elif v_scale is None:
-        assert key_scales is not None
-        if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
-            key_scales = key_scales.squeeze(-1)
-        codes, scales = cache, key_scales.transpose(1, 2)
-    else:
-        codes, scales = cache, None
+    """Quantize normalized/rotated indexer rows directly into a `[P, states, 1, 132]` INT8 page."""
+    codes, scales = qsa_int8_c8_indexer_cache_views(compressed_cache)
+    if rows.ndim != 3 or rows.shape[1] != 1 or rows.shape[2] != codes.shape[-1]:
+        raise ValueError("QSA INT8 C8 indexer store requires [tokens, 1, dim] rows matching cache width")
     slots = slots.reshape(-1)
     updates = min(slots.shape[0], rows.shape[0])
     if not updates:
         return
-    if cache.device.type != "npu" or not HAS_TRITON:
-        if v_scale is not None:
-            _scatter_cpu_rows(codes, None, slots[:updates], quantize_qsa_values(rows[:updates], v_scale), None)
-        else:
-            q_codes, q_sc = quantize_qsa_rows(rows[:updates])
-            _scatter_cpu_rows(
-                codes,
-                scales,
-                slots[:updates],
-                q_codes,
-                q_sc.to(scales.dtype) if scales is not None else None,
-            )
+    if compressed_cache.device.type != "npu" or not HAS_TRITON:
+        q_codes, q_sc = quantize_qsa_rows(rows[:updates])
+        _scatter_cpu_rows(codes, scales, slots[:updates], q_codes, q_sc.to(scales.dtype))
         return
     dim = codes.shape[-1]
     block = triton.next_power_of_2(dim)
-    cores = min(updates * rows.shape[1], get_vectorcore_num())
+    cores = min(updates, get_vectorcore_num())
     _store_c8_rows[(cores,)](
         rows,
         slots,
         codes,
-        scales if scales is not None else codes,
-        scales if v_scale is None else v_scale,
-        *rows.stride(),
-        *codes.stride()[:3],
-        *(scales.stride() if scales is not None else codes.stride()[:3]),
+        scales,
+        rows.stride(0),
+        rows.stride(2),
+        codes.stride(0),
+        codes.stride(1),
+        scales.stride(0),
+        scales.stride(1),
         updates,
-        CAPACITY=codes.shape[0] * codes.shape[1],
+        codes.shape[0] * codes.shape[1],
         PAGE=codes.shape[1],
-        HEADS=codes.shape[2],
         DIM=dim,
         BLOCK=block,
         EVEN_DIM=dim == block,
-        QUANT_MAX=INT8_C8_QUANT_MAX,
+        QUANT_MAX=float(INT8_C8_QUANT_MAX),
         SCALE_MIN=INT8_C8_SCALE_MIN,
-        STATIC_V=v_scale is not None,
         num_warps=4,
     )
 

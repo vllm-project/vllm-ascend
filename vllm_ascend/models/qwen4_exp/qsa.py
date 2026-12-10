@@ -521,7 +521,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 _store_qsa_cache_rows(keys, compressed_metadata.slot_mapping, key_rows)
                 _store_qsa_cache_rows(scales.unsqueeze(-1), compressed_metadata.slot_mapping, scale_rows)
             elif int8_quantized:
-                store_qsa_c8_rows(compressed_cache, compressed_metadata.slot_mapping, normalized, indexer=True)
+                store_qsa_c8_rows(compressed_cache, compressed_metadata.slot_mapping, normalized)
             else:
                 _store_qsa_cache_rows(compressed_cache, compressed_metadata.slot_mapping, normalized)
         # Keep ring writes after the fused launch: other rows can still read

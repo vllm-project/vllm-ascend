@@ -324,13 +324,13 @@ def _compress_qsa_groups_kernel(
         )
         if FUSE_C8_STORE:
             values_f32 = values.to(tl.float32)
-            scale = tl.maximum(tl.max(tl.abs(values_f32), 0) / C8_QMAX, C8_SMIN)
-            quantized = tl.extra.cann.libdevice.nearbyint(values_f32 / scale)
+            scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values_f32), 0), C8_QMAX), C8_SMIN)
+            quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values_f32, scale))
             quantized = tl.minimum(tl.maximum(quantized, -C8_QMAX), C8_QMAX).to(tl.int8)
             tl.store(destination, quantized, mask=valid_slot & (dims < HEAD_DIM))
             tl.store(
                 compressed_scales_ptr + page * COMPRESSED_SCALE_STRIDE_BLOCK + token * COMPRESSED_SCALE_STRIDE_TOKEN,
-                scale,
+                scale.to(tl.float16),
                 mask=valid_slot,
             )
         else:

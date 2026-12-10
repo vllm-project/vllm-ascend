@@ -4,6 +4,7 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
@@ -42,6 +43,11 @@ def _pick_col_block(dim: int) -> int:
         if dim >= block and dim % block == 0:
             return block
     return min(triton.next_power_of_2(dim), 256)
+
+
+def _use_vectorized_sparse_mark() -> bool:
+    """Use the vectorized sparse page marker only on A2/A3; keep A5 on Triton `_mark_pages`."""
+    return not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8)
 
 
 @triton.jit
@@ -191,6 +197,7 @@ def _scatter_current(
     vh,
     kc,
     vc,
+    max_dest,
     HEADS: tl.constexpr,
     HND: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -200,9 +207,13 @@ def _scatter_current(
     head = tl.program_id(0) % HEADS
     row = tl.program_id(0).to(tl.int64) // HEADS
     slot = tl.load(destinations + row).to(tl.int64)
-    dest = (slot // PAGE_SIZE * HEADS + head) * PAGE_SIZE + slot % PAGE_SIZE if HND else slot * HEADS + head
+    valid_slot = (slot >= 0) & (slot < max_dest)
+    safe_slot = tl.where(valid_slot, slot, 0)
+    dest = (
+        (safe_slot // PAGE_SIZE * HEADS + head) * PAGE_SIZE + safe_slot % PAGE_SIZE if HND else safe_slot * HEADS + head
+    )
     col = tl.arange(0, WIDTH)
-    mask = (slot >= 0) & (col < DIM)
+    mask = valid_slot & (col < DIM)
     tl.store(out_k + dest * DIM + col, tl.load(k + row * kr + head * kh + col * kc, mask, other=0), mask)
     tl.store(out_v + dest * DIM + col, tl.load(v + row * vr + head * vh + col * vc, mask, other=0), mask)
 
@@ -269,48 +280,6 @@ def _restore_int8_pages(
                         vs_row = tl.load(vs + head * DIM + cols, mask=cmask, other=0.0)[None, :]
                         vc = tl.load(v + v_tile_base + offs_2d, mask=mask_2d, other=0).to(tl.float32)
                         tl.store(out_v + dest_base + offs_2d, (vc * vs_row).to(tl.bfloat16), mask=mask_2d)
-
-
-@triton.jit
-def _scatter_int8_current_rows(
-    destinations,
-    k,
-    v,
-    out_k,
-    out_v,
-    kr,
-    vr,
-    kh,
-    vh,
-    num_rows,
-    max_dest,
-    HEADS: tl.constexpr,
-    DIM: tl.constexpr,
-    COL_BLOCK: tl.constexpr,
-    EVEN_DIM: tl.constexpr,
-):
-    col_tiles: tl.constexpr = (DIM + COL_BLOCK - 1) // COL_BLOCK
-    col_arange = tl.arange(0, COL_BLOCK)
-    row_stride: tl.constexpr = HEADS * DIM
-    total = num_rows * HEADS
-
-    for idx in range(tl.program_id(0), total, tl.num_programs(0)):
-        head = idx % HEADS
-        row = idx // HEADS
-        dest = tl.load(destinations + row)
-        if (dest >= 0) & (dest < max_dest):
-            d_base = dest.to(tl.int64) * row_stride + head * DIM
-            rk_base = row.to(tl.int64) * kr + head * kh
-            rv_base = row.to(tl.int64) * vr + head * vh
-            for ct in range(col_tiles):
-                cols = ct * COL_BLOCK + col_arange
-                if EVEN_DIM:
-                    tl.store(out_k + d_base + cols, tl.load(k + rk_base + cols))
-                    tl.store(out_v + d_base + cols, tl.load(v + rv_base + cols))
-                else:
-                    cmask = cols < DIM
-                    tl.store(out_k + d_base + cols, tl.load(k + rk_base + cols, mask=cmask, other=0), mask=cmask)
-                    tl.store(out_v + d_base + cols, tl.load(v + rv_base + cols, mask=cmask, other=0), mask=cmask)
 
 
 def _mark_pages_vectorized(
@@ -424,7 +393,7 @@ def prepare_union_pages(
     else:
         used = torch.zeros(num_pages, dtype=torch.int32, device=table.device)
         if indices.shape[0] > 0 and table.shape[0] > 0 and table.shape[1] > 0 and groups > 0:
-            if indices.shape[0] * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD:
+            if indices.shape[0] * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD and _use_vectorized_sparse_mark():
                 _mark_pages_vectorized(
                     indices,
                     positions.contiguous(),
@@ -543,6 +512,7 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
                 current_v.stride(1),
                 current_k.stride(-1),
                 current_v.stride(-1),
+                n * GBSA_PAGE_SIZE,
                 HEADS=heads,
                 HND=layout == "PA_BNBD",
                 PAGE_SIZE=GBSA_PAGE_SIZE,
@@ -599,10 +569,6 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
         k_scales = k_scales.contiguous()
     if v_scale.stride(-1) != 1 or v_scale.stride(0) != dim:
         v_scale = v_scale.contiguous()
-    if current_k.numel() and current_k.stride(-1) != 1:
-        current_k = current_k.contiguous()
-    if current_v.numel() and current_v.stride(-1) != 1:
-        current_v = current_v.contiguous()
 
     out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
     rows = min(_RESTORE_INT8_ROWS, page_size)
@@ -636,9 +602,7 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             USE_RESTORE_INDICES=restore_indices is not None,
         )
     if fresh_rows:
-        col_block = _pick_col_block(dim)
-        even_dim = dim % col_block == 0
-        _scatter_int8_current_rows[(min(fresh_rows * heads, cores),)](
+        _scatter_current[(fresh_rows * heads,)](
             destinations,
             current_k,
             current_v,
@@ -646,13 +610,15 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             out_v,
             current_k.stride(0),
             current_v.stride(0),
-            current_k.stride(1) if current_k.ndim >= 2 else 0,
-            current_v.stride(1) if current_v.ndim >= 2 else 0,
-            fresh_rows,
+            current_k.stride(1),
+            current_v.stride(1),
+            current_k.stride(-1),
+            current_v.stride(-1),
             num_pages * page_size,
             HEADS=heads,
+            HND=False,
+            PAGE_SIZE=page_size,
             DIM=dim,
-            COL_BLOCK=col_block,
-            EVEN_DIM=even_dim,
+            WIDTH=triton.next_power_of_2(dim),
         )
     return out_k, out_v

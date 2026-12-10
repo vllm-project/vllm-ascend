@@ -42,8 +42,24 @@ per-token TND QLI fallback.
 | `keys`, `values` | Input | BF16 `[N, H, D]` each | Normalized/rotated K and projected V |
 | `v_scale` | Input | FP32 `[H, D]` | Static per-channel V scale |
 
-`store_qsa_c8_rows` also writes strided `[P, 32, 1, 132]` indexer pages when
-`indexer=True` (when not already fused into `qsa_compress_groups_with_ratio`).
+`store_qsa_c8_rows(compressed_cache, slots, rows)` writes strided
+`[P, 32, 1, 132]` indexer pages when not already fused into
+`qsa_compress_groups_with_ratio`.
+
+## JIT specialization and compilation counts
+
+Slot capacity (`num_pages * page_size`) and batch token counts are passed as
+runtime scalars, so `tl.constexpr` parameters depend only on static model
+geometry:
+
+| Kernel | `tl.constexpr` specialization axes | Compilations (cold start + all serving batch sizes) |
+| --- | --- | --- |
+| `_quantize_c8_query` | `DIM`, `BLOCK_ROWS`, `QUANT_MAX`, `SCALE_MIN` | `1` (`DIM=256, BLOCK_ROWS=16`) |
+| `_quantize_and_pad_qli_query` | `HEADS`, `DIM`, `PADDED_HEADS`, `HEAD_BLOCK`, `HEAD_WEIGHT`, `QUANT_MAX`, `SCALE_MIN` | `1` per TP geometry (e.g. `HEADS=4, PADDED_HEADS=4, DIM=128`) |
+| `_store_c8_kv_rows` | `PAGE`, `HEADS`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `1` (`PAGE=128, HEADS=1, DIM=256`) |
+| `_store_c8_rows` | `PAGE`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `0` when fused into `_compress_qsa_groups_kernel`, `1` (`PAGE=32, DIM=128`) otherwise |
+| `_restore_int8_pages` (`union_cache.py`) | `HEADS`, `DIM`, `COL_BLOCK`, `EVEN_DIM`, `PAGE_SIZE`, `ROWS`, `USE_RESTORE_INDICES` | `<= 2` (`USE_RESTORE_INDICES` in `{False, True}` on prefill producer; `0` on decode) |
+| `_prepare_qli_metadata_inputs_kernel` | `TABLE_BLOCK`, `COMPRESS_RATIO` | `0` on A3 (`mask_mode=3`); `1` on A2 (`TABLE_BLOCK = next_pow2(max_pages)`) |
 
 ## Constraints
 
@@ -53,8 +69,8 @@ per-token TND QLI fallback.
   supporting GBSA `quant_mode=7` (`INT8_QK_DYNAMIC_V_STATIC`) and
   `quant_lightning_indexer` / `quant_lightning_indexer_metadata` `quant_mode=2`
   (`num_heads_q` in `[1, 64]`).
-- Both `quantize_qsa_query` and `prepare_qli_query` use `tl.div_rn` and
-  `nearbyint` in FP32 so halfway values match PyTorch round-to-nearest-even.
+- All query, KV, and fused/unfused indexer quantization kernels use `tl.div_rn`
+  and `nearbyint` in FP32 so halfway values match PyTorch round-to-nearest-even.
 - Valid destination slots within one cache-store launch must be distinct;
   negative or out-of-range graph-padding slots leave cache memory untouched.
 - Graph capture and replay are supported for fixed tensor shapes and strides.

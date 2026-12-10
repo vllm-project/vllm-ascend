@@ -19,6 +19,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     quantize_qsa_values,
     uses_qsa_int8_c8_quantization,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8 import store_qsa_c8_kv_rows, store_qsa_c8_rows
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 
@@ -70,6 +71,28 @@ def test_dynamic_and_static_v_quantization_and_indexer_views():
     torch.testing.assert_close(idx_codes[2], expected_codes)
     torch.testing.assert_close(idx_scales[2], expected_scales)
     assert (raw[:, 0] == 42).all()
+
+    # Verify halfway and near-halfway tie-to-even parity for KV and indexer stores.
+    k_ties = torch.zeros((2, 1, 128), dtype=torch.bfloat16)
+    k_ties[0, 0, :6] = torch.tensor([127.0, -127.0, 0.5, 1.5, 2.5, 3.5], dtype=torch.bfloat16)
+    k_ties[1, 0, :6] = torch.tensor([254.0, 1.0, 3.0, 5.0, 0.9961, 1.0078], dtype=torch.bfloat16)
+    v_ties = torch.zeros_like(k_ties)
+    v_ties[0, 0, :4] = torch.tensor([0.5, 1.5, 2.5, -3.5], dtype=torch.bfloat16)
+    v_sc = torch.ones((1, 128), dtype=torch.float32)
+    kc_page = torch.zeros((1, 128, 1, 128), dtype=torch.int8)
+    vc_page = torch.zeros_like(kc_page)
+    ks_page = torch.zeros((1, 1, 128, 1), dtype=torch.float32)
+    store_qsa_c8_kv_rows(kc_page, vc_page, ks_page, torch.tensor([0, 1]), k_ties, v_ties, v_sc)
+    ref_kc, ref_ks = quantize_qsa_rows(k_ties)
+    torch.testing.assert_close(kc_page[0, :2], ref_kc, rtol=0, atol=0)
+    torch.testing.assert_close(ks_page[0, :, :2, 0], ref_ks.T)
+    torch.testing.assert_close(vc_page[0, :2], quantize_qsa_values(v_ties, v_sc), rtol=0, atol=0)
+
+    idx_page = torch.zeros((1, 32, 1, 132), dtype=torch.int8)
+    store_qsa_c8_rows(idx_page, torch.tensor([0, 1]), k_ties)
+    stored_idx_codes, stored_idx_scales = qsa_int8_c8_indexer_cache_views(idx_page)
+    torch.testing.assert_close(stored_idx_codes[0, :2], ref_kc, rtol=0, atol=0)
+    torch.testing.assert_close(stored_idx_scales[0, :2, 0], ref_ks[:, 0].half())
 
 
 def test_int8_c8_spec_and_hybrid_block_alignment(monkeypatch):
