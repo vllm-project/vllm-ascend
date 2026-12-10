@@ -30,6 +30,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.logger import logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
@@ -160,7 +161,8 @@ class AscendModelState(DefaultModelState):
         self._offload_live_req_ids: Collection[str] = ()
         self._offload_draft_attn_groups: list[list[AttentionGroup]] = []
         self._offload_draft_layer_names: set[str] = set()
-        sparse_cfg = get_ascend_config().sparse_kv_offload_config
+        ascend_config = get_ascend_config()
+        sparse_cfg = ascend_config.sparse_kv_offload_config
         if sparse_cfg.enabled:
             self._offload_request_identity = RequestIdentityRegistry(
                 on_wrap=lambda: reset_sparse_kv_offload_request_owners(self.vllm_config)
@@ -194,6 +196,33 @@ class AscendModelState(DefaultModelState):
                 )
                 self._offload_request_states = CopySfaRequestStates()
         self._initialize_decoder_replay()
+        if ascend_config.expert_pool_config.enabled:
+            from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
+
+            parallel = vllm_config.parallel_config
+            spec = vllm_config.speculative_config
+            if (
+                self.num_new_sampled_tokens_per_step != 1
+                or getattr(spec, "prefill_context_kv_only", False)
+                or parallel.prefill_context_parallel_size > 1
+                or parallel.decode_context_parallel_size > 1
+                or parallel.enable_dbo
+                or ascend_config.expert_offload_config.enabled
+                or ascend_config.enable_force_eplb
+            ):
+                logger.info("Expert pooling is inactive for this verification or expert-placement configuration")
+            else:
+                pool = CenterExpertPool(
+                    ascend_config.expert_pool_config,
+                    device,
+                    self.max_num_tokens,
+                    vllm_config.num_speculative_tokens + self.num_new_sampled_tokens_per_step,
+                    parallel.tensor_parallel_size,
+                )
+                count = pool.bind(model)
+                if count:
+                    self.center_expert_pool = pool
+                logger.info("Expert pooling attached to %d compatible target routers", count)
 
     def _initialize_decoder_replay(self) -> None:
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
@@ -521,6 +550,12 @@ class AscendModelState(DefaultModelState):
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
+        pool = self.center_expert_pool
+        if pool is not None:
+            if self.kvpp_is_dummy_run or input_batch.is_dummy:
+                pool.clear()
+            else:
+                pool.prepare(input_batch)
         return model_inputs
 
     def prepare_engram_inputs(self, input_batch, req_states) -> dict[str, Any]:
@@ -578,8 +613,6 @@ class AscendModelState(DefaultModelState):
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
         if for_capture:
             expert_offload.prepare_capture(self.model, input_batch)
-            if self.center_expert_pool is not None:
-                self.center_expert_pool.prepare(input_batch, for_capture=True)
         # vLLM #50945 adds this contract; Ascend still disables DBO.
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
         # Legacy callers (and pre-D2H unit fixtures) build this state via
