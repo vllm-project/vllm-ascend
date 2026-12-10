@@ -24,7 +24,7 @@ def _make_impl(impl_cls=AscendAttentionBackendImpl):
     impl.head_size = 4
     impl.scale = 0.5
     impl.attn_type = AttentionType.DECODER
-    impl.use_bnsd_kv_cache = False
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBNHC"))
     impl.key_cache = None
     impl.value_cache = None
     impl.sliding_window = None
@@ -95,7 +95,7 @@ def test_non_pa_params_preserve_current_kv_inputs(contiguous, cross_attention):
 )
 def test_pa_params_preserve_cache_storage_and_stride(use_bnsd, state):
     impl = _make_impl()
-    impl.use_bnsd_kv_cache = use_bnsd
+    impl.vllm_config.cache_config.kv_cache_layout = "LBHNC" if use_bnsd else "LBNHC"
     shape = (2, 2, 1, 3, 4) if use_bnsd else (2, 2, 3, 1, 4)
     backing = torch.arange(48, dtype=torch.float32).view(shape)
     impl.key_cache, impl.value_cache = backing[:, 0], backing[:, 1]

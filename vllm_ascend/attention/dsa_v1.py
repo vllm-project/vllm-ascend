@@ -326,8 +326,9 @@ class AscendDSABackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # DSA kernels consume per-layer BNHC data and scale views.
-        return (KVCacheLayout.LBNHC,)
+        # Single-head DSA caches (num_kv_heads == 1) are byte-identical in
+        # LBNHC and LBHNC; keep LBNHC first as the default physical order.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
