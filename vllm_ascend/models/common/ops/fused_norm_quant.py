@@ -3,6 +3,7 @@ from functools import lru_cache
 from types import MappingProxyType
 
 import torch
+import torch_npu
 from vllm import envs
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import LinearBase
@@ -159,3 +160,44 @@ def get_ascend_input_quant_key(
     scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
     key = getattr(scheme, "input_quant_key", None)
     return key() if callable(key) else key
+
+
+@lru_cache(maxsize=1)
+def _norm_mx_quant_enabled() -> bool:
+    profile = get_current_hardware_profile()
+    return (
+        profile.supports(HardwareCapability.GRAPH_NORM_QUANT_FUSION)
+        and profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+        and get_ascend_config().ascend_compilation_config.fuse_norm_quant
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
+def maybe_fused_rms_norm_quant(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    linear: LinearBase | None,
+) -> QuantizedActivation | torch.Tensor:
+    if (
+        get_ascend_input_quant_key(linear) == kMxfp8Dynamic
+        and epsilon in (1e-5, 1e-6)
+        and getattr(linear, "custom_op", None) is None
+        and _norm_mx_quant_enabled()
+        and getattr((scheme := linear.quant_method.quant_method), "group_size", None) == 32
+    ):
+        quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+            hidden_states,
+            weight,
+            epsilon=epsilon,
+            dst_type=torch.float8_e4m3fn,
+            scale_alg=scheme.dynamic_mx_quant_scale_alg,
+        )
+        return QuantizedActivation(
+            data=quantized,
+            scale=scale,
+            orig_dtype=hidden_states.dtype,
+            orig_shape=hidden_states.shape,
+            quant_key=kMxfp8Dynamic,
+        )
+    return torch_npu.npu_rms_norm(hidden_states, weight, epsilon=epsilon)[0]
