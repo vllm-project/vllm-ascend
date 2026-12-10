@@ -10,7 +10,6 @@ from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 
 from vllm_ascend.utils import speculator_uses_target_hidden_states
-from vllm_ascend.worker.spec_decode_utils import get_num_scheduled_spec_tokens
 
 
 class RopeGlobalState:
@@ -305,9 +304,9 @@ class ComplexExpRotaryEmbedding(nn.Module):
                 ).float()
             self.register_buffer("flashmla_rope_table", tables[config_key], persistent=False)
 
-        spec = vllm_config.speculative_config if vllm_config is not None else None
+        spec = vllm_config.speculative_config
         num_draft_steps = (
-            get_num_scheduled_spec_tokens(getattr(spec, "speculator_config", None), spec.num_speculative_tokens or 0)
+            spec.speculator_config.num_scheduled_spec_tokens
             if spec is not None and speculator_uses_target_hidden_states(spec)
             else 0
         )

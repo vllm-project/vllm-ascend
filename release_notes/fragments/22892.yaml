@@ -5,8 +5,8 @@ entries:
       Added Ascend Model Runner V2 support for
       `speculative_config.prefill_context_kv_only` (disabled by default) on
       DFlash-family speculative decoding in P/D disaggregation. The option
-      requires a vLLM `main` build at commit `e3dc02e56c` or later; the vLLM
-      v0.34.0 release lacks this option. Prefill
+      uses vLLM main's scheduled draft-token counts (tested against
+      `5799338f25e5`). Prefill
       workers configured with `--kv-transfer-config` (`kv_producer` or
       `kv_both`) can skip draft ACLGraph capture and redundant per-step
       length syncs, and free draft-only weights on models implementing

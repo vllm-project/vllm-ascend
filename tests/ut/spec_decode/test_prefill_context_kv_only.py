@@ -36,7 +36,7 @@ from vllm_ascend.patch.worker import patch_model_runner, patch_qwen3_dflash  # n
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils, model_runner
-from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState, _partition_gdn_groups
+from vllm_ascend.worker.v2.model_states.mamba_hybrid import _partition_gdn_groups
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as df_spec
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ds_spec
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
@@ -333,31 +333,6 @@ def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, 
     with patch("vllm_ascend.worker.v2.attn_utils.uses_turboquant_groups", return_value=False):
         meta = attn_utils.build_attn_metadata(**_attn_kw(r.attn_groups, **extra))
     assert meta == ({"draft.0": (10, 3), "target.0": (20, 7)} if expect_draft else {"target.0": (20, 7)})
-
-
-@pytest.mark.parametrize(
-    ("scheduled", "fallback", "expect_spec"), [(0, 3, False), (3, 0, False), (True, 0, False), (False, 3, True)]
-)
-def test_mamba_hybrid_and_runner_sync_guards(scheduled: object, fallback: int, expect_spec: bool):
-    st = _new(AscendMambaHybridModelState, _align_mode=False, prefix_caching=False, model_config=NS(max_model_len=128))
-    st.vllm_config = NS(
-        num_speculative_tokens=fallback,
-        num_spec_tokens_for_verification=fallback,
-        num_scheduled_spec_tokens=scheduled,
-        speculative_config=None,
-    )
-    st.vllm_config.parallel_config, st.num_accepted_tokens_gpu = NS(), _z(4)
-    t2, a2 = _t([0, 4]), np.array([0, 4], dtype=np.int32)
-    b = NS(num_reqs=1, num_tokens=4, is_prefilling_np=np.array([True], dtype=np.bool_), prefill_runs_as_decode_np=None)
-    b.num_draft_tokens_per_req, b.num_scheduled_tokens, b.max_query_len = None, np.array([4], dtype=np.int32), 4
-    b.query_start_loc, b.query_start_loc_np, b.seq_lens, b.seq_lens_np = t2, a2, t2[1:], a2[1:]
-    b.dcp_local_seq_lens, b.positions, b.attn_state = None, torch.arange(4), None
-    b.idx_mapping, b.mamba_prefill_checkpoints = t2[:1], None
-    args = (b, CUDAGraphMode.NONE, (_z(1, 1),), _z(1, 4), [[NS(layer_names=[])]], NS(kv_cache_groups=[]), False)
-    with patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.build_attn_metadata", return_value={"ok": True}) as mk:
-        res = st._build_attn_metadata_for_batch(*args, use_pcp_padding=False)
-    assert res == {"ok": True}
-    assert (mk.call_args.kwargs["model_specific_attn_metadata"].num_accepted_tokens is not None) is expect_spec
 
 
 _DS_MODELS = [

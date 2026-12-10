@@ -101,12 +101,10 @@ def runner_cls(mamba_state_cls):
         "np": np,
     }
     utils = ast.parse((source.parents[2] / "utils.py").read_text())
-    spec_utils = ast.parse((source.parents[1] / "spec_decode_utils.py").read_text())
-    helpers = [
-        next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-        for tree, name in ((utils, "is_deepseek_v41"), (spec_utils, "get_num_scheduled_spec_tokens"))
-    ]
-    module = ast.fix_missing_locations(ast.Module(body=[*helpers, copy_ctx, cls], type_ignores=[]))
+    predicate = next(
+        node for node in utils.body if isinstance(node, ast.FunctionDef) and node.name == "is_deepseek_v41"
+    )
+    module = ast.fix_missing_locations(ast.Module(body=[predicate, copy_ctx, cls], type_ignores=[]))
     exec(compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace["NPUModelRunner"]
 
@@ -132,12 +130,11 @@ def test_exact_counts_after_rejection_or_chunk(
     runner.use_pp = use_pp
     runner.is_last_pp_rank = False
     runner.model_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
-    runner.num_speculative_steps = steps
     runner.model_config = SimpleNamespace(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
     )
     runner.speculative_config = None
-    runner.__init__(None, None)
+    runner.__init__(SimpleNamespace(num_scheduled_spec_tokens=steps), None)
     assert runner.sync_spec_pp_cpu_counts == (enabled and use_pp and steps > 0)
     runner.speculator = object() if owns_speculator else None
     runner.events = []

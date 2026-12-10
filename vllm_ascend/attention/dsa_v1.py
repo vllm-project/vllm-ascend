@@ -75,7 +75,6 @@ from vllm_ascend.worker.device_metadata import (
     DeviceMetadataTask,
     wait_for_device_metadata,
 )
-from vllm_ascend.worker.spec_decode_utils import get_num_scheduled_spec_tokens
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.triton.dspark_swa_indices import (
@@ -847,11 +846,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         )
         spec = self.speculative_config
         # Draft graphs can still run when the target skips verification.
-        spec_token_num = (
-            get_num_scheduled_spec_tokens(getattr(spec, "speculator_config", None), spec.num_speculative_tokens or 0)
-            if spec is not None
-            else 0
-        )
+        spec_token_num = spec.speculator_config.num_scheduled_spec_tokens if spec is not None else 0
         if spec_token_num:
             self.spec_slot_mapping = [
                 torch.zeros(self.slot_mapping_shape, dtype=torch.int32, device=self.device)

@@ -228,7 +228,12 @@ def _make_vllm_config(num_speculative_tokens: int | None = None) -> SimpleNamesp
             max_num_seqs=4,
         ),
         speculative_config=(
-            None if num_speculative_tokens is None else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+            None
+            if num_speculative_tokens is None
+            else SimpleNamespace(
+                num_speculative_tokens=num_speculative_tokens,
+                speculator_config=SimpleNamespace(num_scheduled_spec_tokens=num_speculative_tokens),
+            )
         ),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
         parallel_config=SimpleNamespace(tensor_parallel_size=2),
@@ -296,7 +301,7 @@ def test_sas_metadata_buffers_match_selected_operator(
 def test_prefill_dsa_buffers_follow_drafter_when_target_skips_verification(configured_tokens, draft_steps):
     config = _make_vllm_config(num_speculative_tokens=configured_tokens)
     config.num_scheduled_spec_tokens = 0
-    config.speculative_config.speculator_config = SimpleNamespace(num_scheduled_spec_tokens=draft_steps)
+    config.speculative_config.speculator_config.num_scheduled_spec_tokens = draft_steps
     with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=_mock_dsa_kv_plan()):
         builder = AscendDSAMetadataBuilder(
             _make_kv_cache_spec(1), ["model.layers.0.self_attn.attn"], config, torch.device("cpu")

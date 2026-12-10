@@ -136,7 +136,6 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.spec_decode_utils import get_num_scheduled_spec_tokens
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -261,7 +260,7 @@ class NPUModelRunner(GPUModelRunner):
         # use device lengths instead of exact CPU lengths.
         self.sync_spec_pp_cpu_counts = (
             self.use_pp
-            and get_num_scheduled_spec_tokens(vllm_config, self.num_speculative_steps) > 0
+            and vllm_config.num_scheduled_spec_tokens > 0
             and self.model_config.architecture
             in (
                 "KimiLinearForCausalLM",
