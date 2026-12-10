@@ -293,7 +293,7 @@ guide_sections:
     Check the reported KV token capacity on your hardware before serving a 1M
     request.
 
-    [Tutorial revision used for these settings](https://github.com/vllm-project/vllm-ascend/blob/cad15ec6d1850f9085307207f24c7341f5b65253/docs/source/tutorials/models/MiniMax-M3.md)
+    [Tutorial revision used for these settings](https://github.com/vllm-project/vllm-ascend/blob/6edbf1ee86716be3d514065711130e7aa7dfcd47/docs/source/tutorials/models/MiniMax-M3.md)
 hardware_overrides:
   npu:
     extra_args:
