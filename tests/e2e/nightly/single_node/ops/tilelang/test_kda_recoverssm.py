@@ -190,7 +190,7 @@ def test_warmed_multilayer_graph_replay(window, heads, worker_workspace, monkeyp
     registry.warmup()
     owner = cases[0].owner
     assert owner.kernel is cases[1].owner.kernel
-    key = kda_verify.VerifyCompileKey(3, True, window, heads * HEAD_DIM, True, False)
+    key = kda_verify.VerifyCompileKey(3, True, window, heads * HEAD_DIM, True)
     assert key in owner.kernel._compiled_cache
     executor = Mock(wraps=owner.kernel.executor)
     unexpected = Mock(side_effect=AssertionError("Capture must reuse startup executors"))
