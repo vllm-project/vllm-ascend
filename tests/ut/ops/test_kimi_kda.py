@@ -1145,3 +1145,75 @@ def test_kda_forward_preserves_core_override():
     torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
     torch.testing.assert_close(owner_gate, gate[:2])
     assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output
+
+
+@pytest.mark.parametrize("tp", [8, 16])
+@pytest.mark.parametrize("valid", [0, 1, 2])
+def test_gate_at_output_keeps_owner_rows_and_clears_padding(monkeypatch, valid, tp):
+    from contextlib import nullcontext
+
+    capacity, heads, dim = 2, 96, 128
+    width = heads * dim // tp
+    group = MagicMock(world_size=tp)
+    layout = common_projection.KDAInputProjectionTPLayout(group, heads, dim)
+    hidden = torch.ones(capacity, 4, dtype=torch.bfloat16)
+    gathered = hidden.repeat(tp, 1)
+    monkeypatch.setattr(layout, "prepare_input", lambda _: (hidden, capacity))
+    monkeypatch.setattr(projection_module, "get_mrv2_in_profile_run", lambda: True)
+    group.all_gather.return_value = gathered
+    monkeypatch.setattr(projection_module, "npu_stream_switch", lambda _: nullcontext())
+    monkeypatch.setattr(projection_module, "_kda_bfg_stream", MagicMock())
+    monkeypatch.setattr(torch.npu, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(projection_module, "get_current_hardware_profile", lambda: MagicMock(supports=lambda _: True))
+    save = MagicMock()
+    monkeypatch.setattr(projection_module, "maybe_save_kv_layer_to_connector", save)
+    head_id = 5
+    core = torch.arange(heads, dtype=hidden.dtype).view(1, 1, heads, 1).expand(1, valid, heads, dim)
+    gates = torch.ones(tp, capacity, width, dtype=hidden.dtype)
+    gates[:, valid:] = float("nan")
+
+    def exchange(tensor):
+        if tensor.ndim == 2:  # QKV and beta projections
+            return tensor
+        expected = hidden.new_zeros(tp, capacity, width)
+        if valid:
+            expected[:, :valid] = core.reshape(valid, tp, width).transpose(0, 1)
+        torch.testing.assert_close(tensor, expected)
+        return tensor[head_id].expand_as(tensor).contiguous()
+
+    monkeypatch.setattr(layout, "all_to_all", exchange)
+    monkeypatch.setattr(layout, "restore_qkv_beta", lambda x, _: (x, x))
+    op = MagicMock(spec=projection_module.OProjRowParallelOp)
+    op.comm_group = group
+    op.input_is_parallel = True
+    op.input_size_per_partition = width
+    op.bias = None
+    op.apply_received_input.side_effect = lambda x, n: (x[:n].clone(), None)
+
+    def forward_core(*args, launch_gate, **kwargs):
+        assert launch_gate is None
+        return core if valid else None
+
+    layer = SimpleNamespace(
+        qkv_layout=layout,
+        gate_layout=layout,
+        num_heads=heads,
+        local_num_heads=heads,
+        head_dim=dim,
+        use_recoverssm=True,
+        num_spec=3,
+        f_a_proj=lambda x: (x,),
+        f_b_proj=lambda x: (x.new_zeros(capacity, heads * dim),),
+        b_proj=lambda x: (x,),
+        _quantize_fused_qkv=lambda x: x,
+        _matmul_fused_qkv=lambda x: x,
+        g_proj=lambda x: (gates.view(-1, width),),
+        o_proj=SimpleNamespace(custom_op=op),
+        _forward_core=forward_core,
+        o_norm=SimpleNamespace(forward_oot=lambda x, g, out: out.copy_(x * g)),
+    )
+    output = AscendKimiK3DeltaAttention._forward_local_tp(layer, hidden)
+    torch.testing.assert_close(output[:valid], core.reshape(valid, tp, width)[:, head_id])
+    assert output[valid:].count_nonzero().item() == 0
+    assert save.call_count == int(valid > 0)
