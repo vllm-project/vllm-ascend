@@ -9,17 +9,18 @@ from typing import Any, NamedTuple
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
-
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     KeyMetadata,
     PoolKey,
     block_hash_to_str,
     get_block_hashes,
 )
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pp_partition import (
     PPTransferAddresses,
     cache_entry_layer_ids,
     layer_pp_rank,
+    replace_head_rank,
     replace_pp_rank,
 )
 
@@ -50,6 +51,7 @@ class ChunkedTokenDatabase:
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
         self.group_physical_layer_indices: dict[int, list[int]] = {}
         self._entry_layer_indices: dict[int, tuple[int, ...]] = {}
+        self.group_head_ranks: dict[int, tuple[int, ...]] = {}
         self.group_cache_families: dict[str, dict[int, str]] = {
             "kv": {},
             "state": {},
@@ -263,9 +265,13 @@ class ChunkedTokenDatabase:
             layout = self._full_block_layouts[kv_cache_group_id]
             addresses = [base + block_id * stride for base, stride in layout.descriptors]
             if layout.layer_ids is not None:
-                addresses = PPTransferAddresses(addresses, layout.layer_ids)
+                addresses = PPTransferAddresses(
+                    addresses, layout.layer_ids, self.group_head_ranks.get(kv_cache_group_id)
+                )
             return addresses, list(layout.sizes), block_id
 
+        if kv_cache_group_id in self.group_head_ranks:
+            raise ValueError("Head-sharded GDN checkpoints require complete state transfers")
         group_addrs, group_block_len, group_block_stride = self._get_group_buffers(kv_cache_group_id, cache_role)
         length = len(group_block_len)
         if length == 0:
@@ -531,11 +537,16 @@ class ChunkedTokenDatabase:
                     owners = layout.layer_ids
                 if owners is None or len(owners) != len(addresses):
                     raise ValueError("Missing PP cache descriptor ownership")
-                stage_entries: dict[int, list[int]] = {}
+                head_ranks = getattr(addresses, "head_ranks", None)
+                stage_entries: dict[tuple[int, int | None], list[int]] = {}
                 for index, layer in enumerate(owners):
-                    stage_entries.setdefault(layer_pp_rank(layer, self.partitions), []).append(index)
-                for rank, indices in sorted(stage_entries.items()):
-                    new_key.append(replace_pp_rank(pool_key, rank))
+                    head_rank = head_ranks[index] if head_ranks is not None else None
+                    stage_entries.setdefault((layer_pp_rank(layer, self.partitions), head_rank), []).append(index)
+                for (rank, head_rank), indices in sorted(stage_entries.items()):
+                    rank_key = replace_pp_rank(pool_key, rank)
+                    if head_rank is not None:
+                        rank_key = replace_head_rank(rank_key, head_rank)
+                    new_key.append(rank_key)
                     new_addr.append([addresses[index] for index in indices])
                     new_size.append([sizes[index] for index in indices])
             return new_key, new_addr, new_size

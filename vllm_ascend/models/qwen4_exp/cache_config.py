@@ -23,7 +23,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -563,7 +562,16 @@ def _merge_qsa_composite_groups(
         [name for name in kv_cache_spec if name in main_names]
         + [name for name in kv_cache_spec if name in compressed_names],
     )
-    return merge_owners(result, raw_names, "raw circular")
+    result = merge_owners(result, raw_names, "raw circular")
+    # Upstream grouping order can differ between independently built P/D
+    # layouts. Pool keys include group IDs, so assign the two QSA lifetimes
+    # fixed positions rather than inheriting their first input occurrence.
+    # Keep all other groups in order: their interleaved state packing is
+    # handled separately below.
+    composite = [group for group in result if set(group.layer_names) & main_names]
+    circular = [group for group in result if set(group.layer_names) & raw_names]
+    remaining = [group for group in result if not set(group.layer_names) & (main_names | raw_names)]
+    return composite + circular + remaining
 
 
 def _merge_mamba_state_groups(

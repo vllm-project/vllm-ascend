@@ -56,11 +56,14 @@ def cache_entry_layer_ids(layers: Sequence[int], offsets: Sequence[int], num_ent
 class PPTransferAddresses(list[int]):
     """List-compatible addresses carrying ownership through partial-block clipping."""
 
-    def __init__(self, addresses: Sequence[int], layer_ids: Sequence[int]):
+    def __init__(self, addresses: Sequence[int], layer_ids: Sequence[int], head_ranks: Sequence[int] | None = None):
         super().__init__(addresses)
         if len(addresses) != len(layer_ids):
             raise ValueError("Every transfer descriptor must have a physical layer owner")
+        if head_ranks is not None and len(head_ranks) != len(addresses):
+            raise ValueError("Every head-sharded descriptor must have a head owner")
         self.layer_ids = tuple(layer_ids)
+        self.head_ranks = tuple(head_ranks) if head_ranks is not None else None
 
 
 def pp_pool_namespace(namespace: str, partitions: Sequence[int] | None) -> str:
@@ -76,4 +79,11 @@ def replace_pp_rank(key: str, rank: int) -> str:
     result, count = re.subn(r"@pp_rank:\d+(?=@|$)", f"@pp_rank:{rank}", key)
     if count != 1:
         raise ValueError("A pool key must contain exactly one PP rank field")
+    return result
+
+
+def replace_head_rank(key: str, rank: int) -> str:
+    result, count = re.subn(r"@head_or_tp_rank:\d+(?=@|$)", f"@head_or_tp_rank:{rank}", key)
+    if count != 1:
+        raise ValueError("A pool key must contain exactly one head rank field")
     return result

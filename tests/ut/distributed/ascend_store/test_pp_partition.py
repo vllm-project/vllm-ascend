@@ -5,12 +5,12 @@
 import re
 
 import pytest
-
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ChunkedTokenDatabase,
     KeyMetadata,
 )
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pp_partition import (
     PPTransferAddresses,
     cache_entry_layer_ids,
@@ -154,3 +154,27 @@ def test_empty_and_singleton_stage_boundaries(parts):
 @pytest.mark.parametrize("layers,size,expected", [(10, 4, (2, 3, 3, 2)), (5, 2, (3, 2))])
 def test_uneven_default_matches_core(layers, size, expected):
     assert resolve_pp_partitions(layers, size) == expected
+
+
+@pytest.mark.parametrize("parts", PLANS)
+def test_gdn_head_and_pp_ownership_survive_full_checkpoint_address_preparation(parts):
+    db = ChunkedTokenDatabase([KeyMetadata("m", 1, 0, 0)], [16], list(parts))
+    db.set_group_buffers(
+        {0: [1000, 2000, 3000, 4000]},
+        {0: [16] * 4},
+        {0: [64] * 4},
+        group_num_layers={0: 2},
+        group_layer_cache_entry_offsets={0: [0, 2, 4]},
+        group_physical_layer_indices={0: [0, 47]},
+    )
+    db.group_head_ranks = {0: (2, 3, 2, 3)}
+    addresses, sizes, _ = db.prepare_value(0, 16, [2])
+    key = "m@head_or_tp_rank:1@pp_rank:0@group:0@cache_role:kv@hash"
+    keys, destination, lengths = db.decode_adaptor_prefill_pp([key], [addresses], [sizes])
+    assert len(keys) == 4
+    assert destination == [[1128], [2128], [3128], [4128]]
+    assert lengths == [[16]] * 4
+    assert [int(re.search(r"@head_or_tp_rank:(\d+)", k)[1]) for k in keys] == [2, 3, 2, 3]
+    assert [int(re.search(r"@pp_rank:(\d+)", k)[1]) for k in keys] == [0, 0, len(parts) - 1, len(parts) - 1]
+    with pytest.raises(ValueError, match="complete state"):
+        db.prepare_value(0, 8, [2])

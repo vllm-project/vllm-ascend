@@ -26,7 +26,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
-
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
@@ -90,6 +89,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.distributed.utils import (
+    get_decode_context_model_parallel_rank,
+    get_decode_context_model_parallel_world_size,
+)
+from vllm_ascend.utils import vllm_version_is
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pp_partition import (
     layer_pp_rank,
     pp_pool_namespace,
@@ -98,11 +103,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pp_partition impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
-)
-from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -416,6 +416,27 @@ class BaseKVPoolWorker(ABC):
             group_sharding=self._hisparse_pcp_group_sharding(),
         )
         pool_key_namespace = pp_pool_namespace(pool_key_namespace, pool_partitions)
+        # Qwen4 GDN state is head-sharded across TP*PCP. The blockwise
+        # wire descriptors must agree when the consumer has fewer head shards.
+        peer_pcp = int(
+            extra_config.get("prefill_pcp_size" if self.kv_role == "kv_consumer" else "decode_pcp_size", self.pcp_size)
+        )
+        from .head_shard_transfer import resolve_gdn_wire_heads
+
+        peer_tp = int(
+            extra_config.get("prefill_tp_size" if self.kv_role == "kv_consumer" else "decode_tp_size", self.tp_size)
+        )
+        self._gdn_wire_heads = resolve_gdn_wire_heads(
+            getattr(self.hf_config, "model_type", None),
+            self.kv_role,
+            self.tp_size,
+            self.pcp_size,
+            peer_tp,
+            peer_pcp,
+            self.use_layerwise,
+        )
+        if self._gdn_wire_heads:
+            pool_key_namespace += f"@gdn-head-wire-v1:{self._gdn_wire_heads}"
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
             # the mamba kv_heads is not same with the full attention, can't share the cache data
@@ -698,6 +719,8 @@ class BaseKVPoolWorker(ABC):
             layer_names_by_physical.setdefault(phys, []).append(layer_name)
 
         layer_cache_entry_offsets = [0]
+        group_head_ranks: list[int] = []
+        head_wire = getattr(self, "_gdn_wire_heads", 0) and group_id in self.sharded_mamba_group_ids
         for phys in sorted(layer_names_by_physical):
             if getattr(self, "use_kvpp", False):
                 self.physical_layer_to_group_layers.setdefault(phys, []).append(
@@ -706,6 +729,39 @@ class BaseKVPoolWorker(ABC):
             for layer_name in sorted(layer_names_by_physical[phys]):
                 cache_or_caches = self.kv_caches[layer_name]
                 caches = self._as_cache_tuple(cache_or_caches)
+                if head_wire:
+                    from .head_shard_transfer import plan_gdn_head_shards
+
+                    if len(caches) != 2:
+                        raise ValueError("GDN head transfer requires conv and SSM state only")
+                    local_heads = self.tp_size * self.pcp_size
+                    if self._gdn_wire_heads % local_heads:
+                        raise ValueError("Producer head shards must divide the local GDN state")
+                    shards = self._gdn_wire_heads // local_heads
+                    config = self.hf_config
+                    parts = (
+                        config.linear_num_key_heads * config.linear_key_head_dim // local_heads,
+                        config.linear_num_key_heads * config.linear_key_head_dim // local_heads,
+                        config.linear_num_value_heads * config.linear_value_head_dim // local_heads,
+                    )
+                    plans = plan_gdn_head_shards(
+                        caches[0].shape[1:],
+                        caches[0].stride()[1:],
+                        parts,
+                        caches[1].shape[1:],
+                        caches[1].stride()[1:],
+                        [cache.element_size() for cache in caches],
+                        shards,
+                    )
+                    for shard, plan in enumerate(plans):
+                        for segment in plan:
+                            cache = caches[segment.component]
+                            group_addrs.append(cache.data_ptr() + segment.offset_bytes)
+                            group_block_lens.append(segment.size_bytes)
+                            group_block_strides.append(cache.stride(0) * cache.element_size())
+                            group_cache_entry_segments.append((0, 1))
+                            group_head_ranks.append((self.tp_rank * self.pcp_size + self.pcp_rank) * shards + shard)
+                    continue
                 combined = self._get_combined_cache_transfer_segments(caches, group_id, num_blocks=num_blocks)
                 cache_segments = (
                     [combined]
@@ -740,6 +796,8 @@ class BaseKVPoolWorker(ABC):
         ]
         self.group_cache_entry_segments[group_id] = group_cache_entry_segments
         self.group_num_layers[group_id] = len(layer_names_by_physical)
+        if head_wire:
+            self.group_head_ranks[group_id] = tuple(group_head_ranks)
 
     def _include_registration_range(
         self, regions: dict[int, tuple[int, int]], cache: torch.Tensor, address: int, size: int
@@ -873,6 +931,7 @@ class BaseKVPoolWorker(ABC):
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
         self.group_physical_layer_indices: dict[int, list[int]] = {}
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
+        self.group_head_ranks: dict[int, tuple[int, ...]] = {}
         self.kv_caches = kv_caches
         if self.use_kvpp:
             self.physical_layer_to_group_layers.clear()
@@ -947,6 +1006,8 @@ class BaseKVPoolWorker(ABC):
             group_cache_entry_segments=self.group_cache_entry_segments,
             group_physical_layer_indices=self.group_physical_layer_indices,
         )
+
+        self.token_database.group_head_ranks = self.group_head_ranks
 
         if self.tp_mismatch:
             first_cache = self._as_cache_tuple(next(iter(kv_caches.values())))[0]
@@ -1190,7 +1251,7 @@ class BaseKVPoolWorker(ABC):
         if self.tp_mismatch:
             return self.effective_tp_size
         if kv_cache_group_id in self.sharded_mamba_group_ids:
-            return self.tp_size * self.pcp_size
+            return getattr(self, "_gdn_wire_heads", 0) or self.tp_size * self.pcp_size
         if self.group_uses_align_state[kv_cache_group_id]:
             return self.tp_size
         return min(self.tp_size, self._get_group_num_kv_heads(kv_cache_group_id))
