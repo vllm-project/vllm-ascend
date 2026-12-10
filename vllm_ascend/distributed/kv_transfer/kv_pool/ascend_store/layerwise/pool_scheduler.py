@@ -108,7 +108,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _scheduler_read_keys(self, metadata: AscendConnectorMetadata) -> list[str]:
         public_keys: set[str] = set()
-        seen_hashes_by_group = {group_id: set() for group_id in self.cacheable_group_ids}
+        seen_hashes_by_group: dict[int, set[BlockHash | str]] = {
+            group_id: set() for group_id in self.cacheable_group_ids
+        }
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
