@@ -177,3 +177,29 @@ def test_stats_log_is_emitted_every_five_seconds():
         clock.advance(5.1)
         q.pop_request()
         assert mock_info.call_count == 2
+
+
+def test_classify_uses_prompt_tokens_fn_when_configured():
+    uncached_by_id = {"warm-boundary": 256, "warm-prepend": 64, "cold": 257, "imm": 2048}
+    q = ShortRequestFirstRequestQueue(
+        policy=SchedulingPolicy.FCFS,
+        threshold=256,
+        long_max_wait_ms=0.0,
+        immediate_predicate=lambda req: req.request_id == "imm",
+        prompt_tokens_fn=lambda req: uncached_by_id[req.request_id],
+    )
+
+    q.add_request(make_request("cold", 8192))
+    q.add_request(make_request("warm-boundary", 8192))
+    q.prepend_request(make_request("warm-prepend", 16384))
+    q.add_request(make_request("imm", 8192))
+
+    assert q.num_immediate_requests == 1
+    assert q.num_short_requests == 2
+    assert q.num_long_requests == 1
+    assert [q.pop_request().request_id for _ in range(4)] == [
+        "imm",
+        "warm-prepend",
+        "warm-boundary",
+        "cold",
+    ]
