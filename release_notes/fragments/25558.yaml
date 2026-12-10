@@ -1,0 +1,4 @@
+pr: 25558
+entries:
+  - category: bugfix
+    text: Fixed an unexpected-keyword error when Kimi KDA speculative verification falls back from TileLang to Triton.
