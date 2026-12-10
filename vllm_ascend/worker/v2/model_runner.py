@@ -124,7 +124,6 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
-    is_c8_mxfp_kv_quant,
     is_deepseek_v41,
     is_pd_decode_recompute_scheduler_enabled,
     lmhead_tp_enable,
@@ -536,11 +535,11 @@ class NPUModelRunner(GPUModelRunner):
             cache_dtype=self.cache_config.cache_dtype,
             excluded_cache_components=excluded_cache_components,
         )
-        if is_c8_mxfp_kv_quant(self.vllm_config):
-            # The zeroer skips the static V scales (4th tuple component); the
-            # wrapper restores them on pages reassigned from Mamba.
+        # Only scales stored in shared pages can be overwritten by Mamba.
+        entries = [entry for entry in getattr(self, "_c8_mxfp_v_scale_caches", ()) if entry.refill_on_reuse]
+        if entries:
             self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
-                self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
+                self.kv_block_zeroer, entries, fill_mxfp_v_scale_cache
             )
 
     def _initialize_kv_cache_upstream(
@@ -723,33 +722,59 @@ class NPUModelRunner(GPUModelRunner):
         if num_blocks <= 0:
             return
         for layer in self.compilation_config.static_forward_context.values():
-            if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
-                value_scale_cache = layer.kv_cache[3]
-                assert value_scale_cache.shape[0] % num_blocks == 0
-                kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-                # Keep a host copy so kv_cache wake-up does not read weights-pool
-                # memory that may still be unmapped or discarded (level-2 sleep).
-                self._c8_mxfp_v_scale_caches.append(
-                    C8VScaleCacheEntry(
-                        value_scale=layer.v_cache_scale,
-                        value_scale_cache=value_scale_cache,
-                        kernel_blocks_per_page=kernel_blocks_per_page,
-                        value_scale_cpu=layer.v_cache_scale.detach().to(device="cpu", copy=True),
-                    )
+            # KV-sharing consumers alias their owner's pages. Only the owner
+            # supplies the calibration used to restore those pages.
+            if getattr(layer, "kv_sharing_target_layer_name", None):
+                continue
+            refresh_scale = None
+            shared_pages = isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
+            if shared_pages:
+                scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
+            else:
+                getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
+                entry = getter(layer) if getter is not None else None
+                if entry is None:
+                    continue
+                scale, value_scale_cache, refresh_scale = entry
+            # MRV2 can assign layer.kv_cache directly, bypassing the layer's bind hook.
+            fill_mxfp_v_scale_cache(scale, value_scale_cache)
+            assert value_scale_cache.shape[0] % num_blocks == 0
+            kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
+            # Keep a host copy so kv_cache wake-up does not read weights-pool
+            # memory that may still be unmapped or discarded (level-2 sleep).
+            self._c8_mxfp_v_scale_caches.append(
+                C8VScaleCacheEntry(
+                    value_scale=scale,
+                    value_scale_cache=value_scale_cache,
+                    kernel_blocks_per_page=kernel_blocks_per_page,
+                    value_scale_cpu=scale.detach().to(device="cpu", copy=True),
+                    refresh_scale=refresh_scale,
+                    refill_on_reuse=shared_pages,
                 )
-                fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+            )
 
-    def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
-        """Refresh host CPU copies of static V scales after weight reload/update.
+    def restore_c8_mxfp_scale_weights(self) -> None:
+        # Seed discarded parameters before a partial update. This lets the layer
+        # distinguish an omitted scale from a valid, even entirely zero, calibration.
+        for entry in self._c8_mxfp_v_scale_caches:
+            if entry.refresh_scale is not None:
+                entry.value_scale.copy_(entry.value_scale_cpu)
 
-        Skip overwriting a snapshot if the live parameter contains zeros (e.g. a
-        level-2 discarded page untouched by a partial update or a checkpoint
-        without v_cache_scale); sanitized E8M0 scales never contain 0.
-        """
+    def refresh_c8_mxfp_v_scale_cpu_copies(self, *, kv_resident: bool = False) -> None:
+        """Refresh host copies and resident dedicated scale banks after weight reload/update."""
         for entry in self._c8_mxfp_v_scale_caches:
             refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
-            if bool((refreshed != 0).all()):
-                entry.value_scale_cpu = refreshed
+            if torch.equal(refreshed, entry.value_scale_cpu):
+                continue
+            if entry.refresh_scale is not None:
+                # Direct updates bypass post-load normalization. Snapshot the
+                # normalized bytes used by both the reciprocal and the cache.
+                entry.refresh_scale(kv_resident)
+                refreshed.copy_(entry.value_scale)
+            elif not bool((refreshed != 0).all()):
+                # Dense scales may still be discarded after a partial update.
+                continue
+            entry.value_scale_cpu = refreshed
 
     def restore_c8_mxfp_v_scale_caches(self) -> None:
         """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""
