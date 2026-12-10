@@ -1184,9 +1184,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     if batch_sparse:
         logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
     batched_selected = None
-    # Tile every request count, including a partial final tile. Selection
-    # metadata must describe each tile's own query window and page tables.
-    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops:
+    # Keep paged selection within request counts with validated model accuracy.
+    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
         from .indexpool_ops import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")

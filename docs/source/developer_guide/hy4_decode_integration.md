@@ -118,8 +118,10 @@ The CANN Decode paths target TP1/DP4, PCP1 and DFly 5 with six verification
 slots. Sparse attention uses 32 local heads and 2,048 candidates.
 Sliding attention uses 64 local heads and a 512-token window. The paged
 IndexPool path uses 64-token cache blocks, 16 heads, a pooling ratio of 4,
-and a history budget of 511. An eligible per-rank batch is processed in
-tiles of up to eight requests, including a partial final tile.
+and a history budget of 511. Paged IndexPool selection uses per-rank batches
+of two, four or eight requests. Other batch sizes use per-request IndexPool
+selection. Compact C8 attention processes larger batches in tiles of up to
+eight requests, including a partial final tile.
 
 IndexPool pages are derived from the packed KV cache. Decode refreshes them
 when a request acquires pages through prefix caching or KV transfer and

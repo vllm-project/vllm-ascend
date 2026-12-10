@@ -232,9 +232,9 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     assert max(observed) <= 8
 
 
-@pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 32, 64, 128])
+@pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 64, 128])
 @pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
-def test_sparse_verification_tiles_indexpool_for_every_request_count(monkeypatch, batch, quantized, ratio, budget):
+def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
     from vllm_ascend.models.hy_v4_flash import indexpool_ops
 
     queries = 6
@@ -322,8 +322,11 @@ def test_sparse_verification_tiles_indexpool_for_every_request_count(monkeypatch
         update_tiles.append(page_table.shape[0])
         updated_requests.extend(page_table.flatten().tolist())
 
-    def update_one(*args):
-        pytest.fail("Paged IndexPool should update one tile at a time")
+    def update_one(layer, cache, page_table, block_size, seq_len, num_queries, position_ndim):
+        assert (block_size, num_queries, position_ndim) == (64, queries, 2)
+        request = page_table.item()
+        assert seq_len == meta.decode_seq_lens[request]
+        updated_requests.append(request)
 
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
@@ -338,9 +341,15 @@ def test_sparse_verification_tiles_indexpool_for_every_request_count(monkeypatch
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
-    assert request_tiles == [min(8, batch - first) for first in range(0, batch, 8)]
-    assert update_tiles == request_tiles
-    assert not single_requests
+    if batch in (2, 4, 8):
+        assert request_tiles == [batch]
+        assert update_tiles == [batch]
+        assert not single_requests
+    else:
+        assert not request_tiles
+        assert not update_tiles
+        assert single_requests == list(range(batch))
+    assert updated_requests == list(range(batch))
     assert torch.equal(out, rows)
 
 
