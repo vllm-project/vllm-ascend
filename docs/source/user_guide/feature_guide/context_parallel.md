@@ -11,7 +11,7 @@ For a general introduction to these two strategies, see the upstream [vLLM Conte
 
 !!! warning "GQA DCP Support Removed"
 
-    Decode Context Parallelism (DCP) for GQA models has been removed. GQA draft models maintain native TP sharding under target DCP. DCP for MLA and SFA models remains fully supported. See [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305).
+    Decode Context Parallel (DCP) for GQA models has been removed. GQA draft models maintain native TP sharding under target DCP. DCP for MLA and SFA models remains fully supported. See [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305).
 
 ## Supported Scenarios
 
@@ -57,6 +57,7 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 
 - ✅ **Full compatibility**: Combining the feature with DCP is supported.
 - 🟠 **Partial compatibility**: Combining the feature with DCP is supported with the stated limitations.
+- ❌ **Not supported**: Combining the feature with DCP is not supported on the listed device and attention backend.
 
 ## Usage { #usage }
 
@@ -84,7 +85,7 @@ assigned to one PCP rank in round-robin order, including during speculative
 target verification. When `--decode-context-parallel-size` is greater than 1,
 decode requests remain replicated across PCP ranks.
 
-When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP×PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
+When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP × PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
 
 With PCP enabled, O-projection weight sharding is on by default for SFA-PCP O-projection and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set `enable_pcp_o_proj_weight_sharding` to `false` to disable it. Other attention backends do not use this option. O-projection sharding is incompatible with fine-grained TP for the same modules.
 
@@ -192,7 +193,7 @@ These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disagg
         --kv-transfer-config '{...}'
     ```
 
-- **Manual.** Set `--cp-kv-cache-interleave-size` to the final KV cache block size. For Kimi K3.1 with FP8 KV cache and Mooncake pull, a smaller value also works if it divides the KV cache block size and is a positive multiple of the kernel block size.
+- **Manual.** Set `--cp-kv-cache-interleave-size` to the final KV cache block size. For Kimi-K3.1-Pro with FP8 KV cache and Mooncake pull, a smaller value also works if it divides the KV cache block size and is a positive multiple of the kernel block size.
 
 - Mooncake block-key layerwise KV pooling supports standalone DCP when the producer and consumer use the same DCP size. PCP and DCP cannot be enabled together for layerwise pooling, and cache groups whose block size is not scaled by DCP (sliding-window, recurrent/align-state, circular-buffer, ...) are not supported with DCP. The smallest cache-group block size must divide every other group block size, and `--prefix-match-unit` must be unset with DCP. GQA/MQA models do not support DCP. Hybrid DCP support is experimental. See [Mooncake Layerwise KV Cache Pooling](mooncake_layerwise_adaptation_and_optimization.md#decode-context-parallelism-dcp).
 

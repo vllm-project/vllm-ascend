@@ -67,6 +67,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
+        HardwareCapability.QFA_INT8_PAGED_ATTENTION,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
@@ -85,6 +86,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
+        HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
@@ -110,6 +112,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
             HardwareCapability.CANN_MEGAMOE,
             HardwareCapability.CANN_MEGAMOE_MXFP,
+            HardwareCapability.DEEPGEMM_MEGA_MOE,
             HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
             HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,

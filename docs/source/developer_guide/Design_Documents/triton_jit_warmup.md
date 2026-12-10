@@ -1,6 +1,6 @@
 # Triton JIT warmup on Ascend
 
-This guide describes how to register and precompile Triton kernels during vLLM-Ascend startup. Use it with the upstream [JIT Kernel Warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/) and the [vLLM revision verified by the target branch](https://github.com/vllm-project/vllm-ascend/blob/main/.github/vllm-main-verified.commit).
+This guide describes how to register and precompile Triton kernels during vLLM-Ascend startup. Use this guide with the upstream [JIT Kernel Warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/) and the [vLLM revision verified by the target branch](https://github.com/vllm-project/vllm-ascend/blob/main/.github/vllm-main-verified.commit).
 
 ## Integration mechanism
 
@@ -18,7 +18,7 @@ Register an `AscendTritonJitKernel` instance inside the runner's active window. 
 
 1. **Initialize and register.** The runner activates its `jit_warmup_registry` while constructing selected components. Their `register_warmup(...)` calls record the wrapper and configuration; registration itself does not compile kernels.
 2. **Run configured dummy inputs.** The [worker](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/worker/worker.py) runs the configured model dummy inputs. These executions can already trigger Triton compilation.
-3. **Complete registration.** The worker calls [kernel_warmup(worker)](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/model_executor/warmup/kernel_warmup.py). It adds registrations that need final runtime metadata and removes wrappers that cannot compile through the Ascend base.
+3. **Complete registration.** The worker calls [kernel_warmup.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/model_executor/warmup/kernel_warmup.py). It adds registrations that need final runtime metadata and removes wrappers that cannot compile through the Ascend base.
 4. **Compile required variants.** `registry.warmup()` expands registered configurations through `get_warmup_keys`, deduplicates keys per wrapper and compiles each required variant. For a non-autotuned wrapper, the path is `compile → warmup_inputs → __call__ → launch → kernel.warmup`; it compiles without executing the kernel.
 5. **Warm up prefill and decode.** When `kernel_config.enable_jit_warmup` is enabled and Triton is available, the worker runs synthetic prefill and decode requests before graph capture locks the workspace. These are real forwards with the KV connector disabled, so they take the same kernel paths as serving steps; the worker suppresses EPLB load recording, and `model_runner.kernel_warmup_context()` keeps them out of eager msprobe dumps and suspends the runtime guard. `NPUWorker310` and the compatibility device adaptor skip this step. The model runner also skips it when `finegrained_tp_config.lmhead_tensor_parallel_size > 1`, because the upstream warmup requests prompt logprobs, and when data parallel size is greater than 1 with a fine-grained TP setting that requires captured graphs, because warmup runs eagerly before graph capture.
 6. **Capture and serve.** The worker captures graphs when enabled. Runtime wrapper calls use real tensors and the actual grid; Triton reuses matching cached artifacts. A variant not covered by warmup can still compile on first use.
@@ -71,14 +71,14 @@ Ordinary component registration does not require adding the operator to a centra
 
 ## Example: Q-RMS
 
-The existing [Q-RMS implementation](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/rms_norm.py) shows the complete wrapper and runtime call:
+The existing [rms_norm.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/rms_norm.py) shows the complete wrapper and runtime call:
 
 1. `TritonQRmsKernel.CompileKey` contains `dim`, `block_m` and `dtype`.
 2. `get_warmup_keys` enumerates reachable power-of-two `block_m` values up to the UB-derived bound.
 3. `warmup_inputs` supplies tensor metadata and all launcher arguments, including `num_vectorcore`.
 4. `triton_q_rms` calculates the runtime tile, allocates the output and calls `_TRITON_Q_RMS_KERNEL`.
 
-[AscendDSAMetadataBuilder](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/dsa_v1.py) registers that instance during construction:
+[dsa_v1.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/dsa_v1.py) registers that instance during construction:
 
 ```python
 from vllm_ascend.ops.triton.rms_norm import _TRITON_Q_RMS_KERNEL

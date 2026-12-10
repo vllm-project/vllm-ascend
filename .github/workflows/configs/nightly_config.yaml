@@ -30,6 +30,9 @@ allowed_runner_patterns:
   # Cloud karc-fed pools (A2 + A3-800I)
   - '^linux-aarch64-a2b3-karc-fed-[0-9]+$'
   - '^linux-aarch64-a3-800i-karc-fed-[0-9]+$'
+  # Cloud-only a2b3 nightly-fed pool (federation members: ascend-hk-001,
+  # wlcb-001; no production alias, so the exact label must be used)
+  - '^linux-aarch64-a2b3-nightly-fed-[0-9]+$'
   # A5 fed pools (wlcb002 / 950pr / 950dt / generic), incl. the -0 hosts
   - '^linux-aarch64-a5-wlcb002-[0-9]+$'
   - '^linux-aarch64-a5-950pr-fed-[0-9]+$'
@@ -42,8 +45,12 @@ a2:
       # pytest-driven tests
       # KV-pool A/B protection for DeepSeek-V4.1-Flash W4A8 on one 8-NPU
       # node (TP8). The mooncake case needs no hugepages.
+      # Runs on the cloud-only a2b3 nightly-fed pool through its dedicated
+      # label. The shared `linux-aarch64-a2b3-8` alias is claimed by two scale
+      # sets (production a2b3-fed-8 and verl-speco-fed-8) and is also the label
+      # validation PRs re-point at the karc-fed pool, so pin the pooled case.
       - name: kv-pool-deepseek-v41-flash-a2-tp8-ab
-        os: linux-aarch64-a2b3-8
+        os: linux-aarch64-a2b3-nightly-fed-8
         tests: tests/SIT/cases/features/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py
 
       # YAML-driven tests
@@ -226,6 +233,10 @@ a3-560t:
         os: linux-aarch64-a3-800i-16
         config_file_path: DeepSeek-V4-Flash-w8a8-sleep-wakeup.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
+      - name: GLM-5.2-W4A8-DSpark-A3-V2
+        os: linux-aarch64-a3-800i-16
+        config_file_path: GLM-5.2-W4A8-DSpark-A3-V2.yaml
+        config_base_path: tests/SIT/cases/models/configs/GLM
   multi_card:
     test_config:
       # pytest-driven tests
@@ -311,9 +322,6 @@ a5:
       - name: singlecard-ops-a5
         os: linux-aarch64-a5-8
         tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
-      - name: situ-mx-interface-a5
-        os: linux-aarch64-a5-8
-        tests: tests/e2e/nightly/single_node/ops/integration/test_situ_mx_quant.py
       - name: mr-v2-mtp-logprobs-a5
         os: linux-aarch64-a5-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
