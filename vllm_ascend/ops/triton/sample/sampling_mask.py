@@ -5,9 +5,8 @@
 from __future__ import annotations
 
 import torch
-from vllm.logger import logger
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.output import SamplingMaskTensors
+from vllm.v1.worker.gpu.sample.output import MAX_COMPACT_SUPPORT, SamplingMaskTensors
 
 _BLOCK_SIZE = 4096
 _BITS_PER_BYTE = 8
@@ -20,10 +19,13 @@ def _pack_sampling_mask_kernel_ascend(
     logits_col_stride,
     cu_num_logits_ptr,
     num_sampled_tokens_ptr,
+    token_ids_ptr,
+    token_ids_row_stride,
     packed_mask_ptr,
     packed_mask_row_stride,
     counts_ptr,
     vocab_size,
+    max_num_kept,
     ROWS_PER_REQUEST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -45,6 +47,16 @@ def _pack_sampling_mask_kernel_ascend(
         )
         keep = (logits > -float("inf")) & (logits < float("inf"))
         keep_i32 = keep.to(tl.int32)
+        # Compact the finite-logit ids of this block to their running
+        # position, same algorithm as upstream's kernel. Rows wider than
+        # max_num_kept stay exact: tolists() decodes them from the packed
+        # mask below.
+        pos = count + tl.cumsum(keep_i32, axis=0) - keep_i32
+        tl.store(
+            token_ids_ptr + output_row * token_ids_row_stride + pos,
+            offsets.to(tl.int32),
+            mask=keep & (pos < max_num_kept),
+        )
         # Triton-Ascend reduces an i1 tensor as a boolean. Cast before the sum
         # so counts contains the number of finite logits, not the tile count.
         count += tl.sum(keep_i32)
@@ -69,11 +81,10 @@ def sampling_mask_from_logits_npu(
     max_num_kept: int,
     rows_per_request: int = 1,
 ) -> SamplingMaskTensors:
-    """Pack committed supports into fixed request-major output slots.
+    """Pack compact token IDs and exact bitmasks into request-major slots.
 
     The caller supplies valid device-side row offsets and sampled counts,
     with each count bounded by rows_per_request and its logits span.
-    Compact IDs remain zero-width to use upstream's exact packed-mask fallback.
     """
     # Registered as a class-mount kernel override. KernelOverride is not a
     # descriptor, so unlike the retired classmethod() mount no implicit `cls`
@@ -83,7 +94,9 @@ def sampling_mask_from_logits_npu(
         logits = logits.contiguous()
 
     vocab_size = logits.shape[1]
+    max_num_kept = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
     num_output_rows = num_reqs * rows_per_request
+    token_ids = torch.empty((num_output_rows, max_num_kept), dtype=torch.int32, device=logits.device)
     packed_width = triton.cdiv(vocab_size, _BITS_PER_BYTE)
     packed_mask = torch.empty(
         (num_output_rows, packed_width),
@@ -98,21 +111,15 @@ def sampling_mask_from_logits_npu(
             logits.stride(1),
             cu_num_logits,
             num_sampled_tokens,
+            token_ids,
+            token_ids.stride(0),
             packed_mask,
             packed_mask.stride(0),
             counts,
             vocab_size,
+            max_num_kept,
             ROWS_PER_REQUEST=rows_per_request,
             BLOCK_SIZE=_BLOCK_SIZE,
         )
 
-    # Keep compact token IDs zero-width so upstream tolists() decodes the exact
-    # packed mask for every non-empty row. This avoids the cumsum-based dynamic
-    # scatter that hangs on Triton-Ascend 3.2.2, but may increase CPU decoding work.
-    logger.warning_once(
-        "Compact sampling-mask token IDs are temporarily unsupported on Ascend; "
-        "falling back to exact packed-mask decoding, which may increase CPU work.",
-        scope="process",
-    )
-    token_ids = torch.empty((num_output_rows, 0), dtype=torch.int32, device=logits.device)
     return SamplingMaskTensors(token_ids, packed_mask, counts, vocab_size, rows_per_request)
