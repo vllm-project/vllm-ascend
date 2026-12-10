@@ -662,7 +662,7 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         assert op._pack_keypool_indices.call_args.args[0].shape[0] == query_rows
         if quantized:
             select = op._pool_key_indexer.call_args.args[0]
-            assert select.func == op._pool_key_indexer_fp8
+            assert select.func == op._pool_key_indexer_quantized
             assert select.keywords["k_descale"].data_ptr() == scale_cache.data_ptr()
         else:
             assert op._pool_key_indexer.call_args.args[0] is op._cann_pool_key_indexer
@@ -834,6 +834,103 @@ def test_pcp_hidden_prefetch_leaves_non_pcp_layout_unchanged(monkeypatch):
     gather.assert_not_called()
 
 
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.int8])
+def test_dcp_quantized_pool_scores_follow_candidate_ids_and_mtp_visibility(dtype):
+    # Logical pools 0..3 span physical pages 2 and 0. Leave padding on
+    # each physical page so flattening the underlying storage is incorrect.
+    cache = torch.zeros(3, 3, 1, 2)
+    cache[2, :2, 0] = torch.tensor([[1, 2], [3, -1]])
+    cache[0, :2, 0] = torch.tensor([[-1, 2], [-2, -2]])
+    cache = cache.to(dtype)[:, :2]
+    k_descale = torch.ones(3, 3, 1)
+    k_descale[2, :2, 0] = torch.tensor([2.0, 0.5])
+    k_descale[0, :2, 0] = torch.tensor([0.25, 1.5])
+    k_descale = k_descale[:, :2]
+    query = torch.tensor([[[2, -1], [-1, 2]], [[-1, 1], [2, 1]], [[1, 1], [1, -1]]]).to(dtype)
+    weights = torch.tensor([[1, -2], [-1, 2], [1, 1]], dtype=torch.bfloat16)
+    q_descale = torch.tensor([[0.5, 2.0], [0.5, 1.5], [1.0, 1.0]])
+    # The second MTP row sees one more completed pool. An empty row may
+    # still receive a real-looking ID from CANN's nonempty-history adapter.
+    table = torch.tensor([[2, 0], [2, 0], [1, 0]], dtype=torch.int32)
+    lengths = torch.tensor([3, 4, 0], dtype=torch.int32)
+    indices = torch.tensor([[2, 0, 1, 3, -1, 999], [3, 2, 0, 1, -1, 999], [0, 1, 2, 3, -1, 999]], dtype=torch.int32)
+
+    scores = backend_module._score_quantized_pool_candidates(
+        query, cache, weights, indices, table, q_descale, k_descale, lengths
+    )
+
+    invalid = -torch.inf
+    expected = torch.tensor(
+        [[-5.0, -24.0, 1.75, invalid, invalid, invalid], [0.0, -0.375, 23.0, 7.5, invalid, invalid], [invalid] * 6],
+        dtype=torch.float32,
+    )
+    torch.testing.assert_close(scores, expected, rtol=0, atol=0)
+
+
+def test_dcp_quantized_pool_scores_across_key_tile_boundary():
+    # With 512 candidates of width 128, the 65th row starts a new 16 MiB FP32 tile.
+    rows, candidates, dim = 65, 512, 128
+    query = torch.ones(rows, 1, dim, dtype=torch.int8)
+    cache = torch.ones(2, candidates, 1, dim, dtype=torch.int8)
+    cache[1].fill_(2)
+    weights = torch.ones(rows, 1)
+    q_scale = torch.arange(1, rows + 1, dtype=torch.float32)[:, None]
+    k_scale = torch.arange(1, candidates + 1, dtype=torch.float32).expand(2, -1).unsqueeze(-1)
+    indices = torch.arange(candidates - 1, -1, -1, dtype=torch.int32).expand(rows, -1)
+    pages = torch.arange(rows, dtype=torch.int32)[:, None] % 2
+    lengths = torch.full((rows,), candidates, dtype=torch.int32)
+    lengths[-1] = candidates - 1
+
+    scores = backend_module._score_quantized_pool_candidates(
+        query, cache, weights, indices, pages, q_scale, k_scale, lengths
+    )
+
+    # Dot products equal dim or 2*dim depending on the physical page.
+    expected = dim * (pages + 1) * q_scale * (indices + 1)
+    expected[-1, 0] = -torch.inf
+    torch.testing.assert_close(scores, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dcp_local_pools", [False, True])
+def test_quantized_kpool_selection_uses_candidate_scores_only_for_dcp(monkeypatch, dcp_local_pools):
+    backend = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
+    nn.Module.__init__(backend)
+    query = torch.ones(2, 1, 2, dtype=torch.bfloat16)
+    quantized = query.to(torch.int8)
+    cache = torch.ones(1, 2, 1, 2, dtype=torch.int8)
+    weights = torch.ones(2, 1, dtype=torch.float16)
+    q_scale = torch.ones(2, 1)
+    k_scale = torch.ones(1, 2, 1)
+    indices = torch.tensor([[1], [0]], dtype=torch.int32)
+    backend._symmetric_int8 = MagicMock(return_value=(quantized, q_scale))
+    backend._cann_pool_key_indexer = MagicMock(return_value=(indices, None))
+    expected_scores = torch.tensor([[7.0], [-3.0]])
+    rescore = MagicMock(return_value=expected_scores)
+    monkeypatch.setattr(backend_module, "_score_quantized_pool_candidates", rescore)
+    table = torch.zeros((2 if dcp_local_pools else 1, 1), dtype=torch.int32)
+    lengths = torch.tensor([1, 2] if dcp_local_pools else [2], dtype=torch.int32)
+    selected, scores = backend._pool_key_indexer_quantized(
+        query,
+        cache,
+        weights,
+        torch.zeros_like(lengths),
+        k_descale=k_scale,
+        block_table=table,
+        actual_seq_q=torch.tensor([1, 2] if dcp_local_pools else [2]),
+        actual_seq_k=lengths,
+        pool_size=1 if dcp_local_pools else 4,
+        return_value=dcp_local_pools,
+    )
+    assert selected is indices
+    assert not backend._cann_pool_key_indexer.call_args.kwargs.get("return_value", False)
+    if dcp_local_pools:
+        rescore.assert_called_once_with(quantized, cache, weights, indices, table, q_scale, k_scale, lengths)
+        assert scores is expected_scores
+    else:
+        rescore.assert_not_called()
+        assert scores is None
+
+
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("tokens", [0, 3])
 def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized, tokens):
@@ -880,7 +977,7 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
         torch.ops, "cann_ops_transformer", SimpleNamespace(key_pool=MagicMock(), pool_key_indexer=native)
     )
     backend._init_cann_ops()
-    select = partial(backend._pool_key_indexer_fp8, k_descale=k_descale) if quantized else native
+    select = partial(backend._pool_key_indexer_quantized, k_descale=k_descale) if quantized else native
 
     with pytest.MonkeyPatch.context() as sync_guard:
         sync_guard.setattr(torch.Tensor, "item", MagicMock(side_effect=AssertionError("unexpected synchronization")))

@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransfe
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -326,6 +327,88 @@ def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
     assert pairs == {0: [(0, 0)], 1: [(1, 0)]}
     assert rank_groups == {0: {(0, 0): [[0]]}, 1: {(1, 0): [[0]]}}
     assert thread._get_layer_remote_tp_rank_groups.call_count == 1
+
+
+@pytest.mark.parametrize(("pcp_size", "tp_size"), [(4, 1), (2, 2)], ids=["B-pull-off", "D-pull-off"])
+def test_pull_sharded_indexer_from_two_pipeline_stages(pcp_size, tp_size):
+    # One TP1/DCP1 decode replica consumes KPool layers on both sides of the
+    # producer's 24/21 pipeline split. Both producer stages use DCP4.
+    names = [f"model.layers.{i}.self_attn.indexer" for i in (19, 27)]
+    thread = make_thread(
+        layer_names=names,
+        kv_cache_specs=[
+            AscendIndexerKPoolSpec(
+                block_size=32,
+                num_kv_heads=1,
+                head_size=8,
+                dtype=torch.float16,
+                model_version="glm5_next",
+                tokens_per_state=4,
+                indexes_kv_by_block_stride=True,
+            )
+        ],
+        group_indices=[0, 0],
+        spec_indices=[0, 0],
+        kv_caches_base_addr=[[10_000], [20_000]],
+        block_strides=[[128], [128]],
+        block_lens=[[128], [128]],
+        block_shapes=[[(1, 16, 4)], [(1, 16, 4)]],
+        layer_block_sizes=[32, 32],
+        block_size_scales=[[2], [2]],
+    )
+    stages = {}
+    for stage, layer_name in enumerate(names):
+        stages[stage] = replace(
+            make_pp_metadata(
+                layer_names=[layer_name],
+                layer_block_sizes=[32],
+                block_size_scales=[[2]],
+                pcp_tp_base_addrs={
+                    pcp: {tp: [[100_000 * (stage + 1) + 10_000 * pcp + 1_000 * tp]] for tp in range(tp_size)}
+                    for pcp in range(pcp_size)
+                },
+            ),
+            indexer_replication_sizes=[1],
+        )
+    topology = replace(
+        make_metadata_groups(pcp_size=pcp_size, tp_size=tp_size), pp_size=2, dcp_size=4, metadata_by_pp_rank=stages
+    )
+    groups, pairs = thread._build_remote_transfer_layout(topology)
+    assert pairs == {0: [(0, 0)], 1: [(1, 0)]}
+
+    local_pages = [4, 6, 8, 10, 12, 14, 16, 18]
+    remote_pages = [21, 25]
+    request = replace(
+        make_req_meta(local=(local_pages,), remote=(remote_pages,)),
+        local_num_prompt_tokens=256,
+        remote_num_prompt_tokens=256,
+        num_external_tokens=256,
+    )
+    mappings = {}
+    for stage, remote in stages.items():
+        buckets, _ = thread._build_transfer_block_buckets(
+            remote, pairs[stage], groups[stage], pcp_size, 4, {"req": request}, mappings
+        )
+        assert set(buckets) == {(pcp, tp) for pcp in range(pcp_size) for tp in range(tp_size)}
+        for (pcp, tp), entries in buckets.items():
+            # vLLM assigns DCP ranks in physical-rank order within a PP stage.
+            shard = pcp * tp_size + tp
+            positions = range(shard, 16, 4)  # 256 tokens in 16-token kernel blocks.
+            local_ids = [2 * local_pages[i // 2] + i % 2 for i in positions]
+            remote_ids = [2 * page + offset for page in remote_pages for offset in (0, 1)]
+            assert entries == {0: {(stage, 0): [("req", local_ids, remote_ids)]}}
+
+            src, dst, lengths = [], [], []
+            thread._append_spec_transfer_addresses(
+                0, pcp, tp, pcp_size, tp_size, 4, entries[0], remote, src, dst, lengths
+            )
+            local_base = 10_000 * (stage + 1)
+            remote_base = 100_000 * (stage + 1) + 10_000 * pcp + 1_000 * tp
+            assert _flatten_chunks(src, dst, lengths) == (
+                [local_base + 128 * i for i in local_ids],
+                [remote_base + 128 * i for i in remote_ids],
+                [128] * len(local_ids),
+            )
 
 
 def test_build_remote_layout_filters_kv_parallel_owners_and_keeps_mtp_replicas() -> None:
