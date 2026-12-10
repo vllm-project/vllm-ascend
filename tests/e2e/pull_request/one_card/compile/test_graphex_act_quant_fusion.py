@@ -74,7 +74,7 @@ def _compile_and_capture(tokens: int, pattern: QuantMatmulDequantSwigluQuantPatt
             _chain,
             backend="npugraph_ex",
             fullgraph=True,
-            dynamic=False,
+            dynamic=True,
         )
         with torch.no_grad():
             compiled(*inputs)
