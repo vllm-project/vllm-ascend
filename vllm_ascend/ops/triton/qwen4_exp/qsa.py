@@ -401,12 +401,16 @@ def pack_qsa_group_indices_npu(
 def expand_qsa_decode_indices(compact: torch.Tensor, out: torch.Tensor, compress_ratio: int) -> None:
     """Write expanded LI-v2 groups and their original tail into the resolver buffer."""
     residual_tokens = compress_ratio - 1
+    groups = compact.shape[1] - residual_tokens
+    expected_shape = (compact.shape[0], groups * compress_ratio + residual_tokens)
+    if out.shape != expected_shape:
+        raise ValueError(f"QSA decode expansion output shape must be {expected_shape}, got {tuple(out.shape)}")
     _expand_qsa_decode_indices_kernel[(compact.shape[0],)](
         compact,
         out,
         compact.stride(0),
         out.stride(0),
-        GROUPS=compact.shape[1] - residual_tokens,
+        GROUPS=groups,
         COMPRESS_RATIO=compress_ratio,
         RESIDUAL_TOKENS=residual_tokens,
         BLOCK=triton.next_power_of_2(out.shape[1]),

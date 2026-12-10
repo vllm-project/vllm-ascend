@@ -10,6 +10,7 @@ from vllm_ascend.models.qwen4_exp import hisparse, qsa
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
+from vllm_ascend.ops.triton.qwen4_exp import qsa as qsa_ops
 
 
 @pytest.mark.parametrize(
@@ -19,6 +20,7 @@ from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwe
         {"max_query_len": 2},
         {"num_actual_tokens": 3},
         {"is_prefilling": torch.tensor([True, False])},
+        {"is_prefilling": None},
         {"query_start_loc": torch.tensor([0, 1, 2])},
     ],
 )
@@ -39,6 +41,16 @@ def test_triton_indexer_metadata_only_used_for_scoped_single_token_decode(monkey
     with qsa.qsa_metadata_build_scope(full_graph=False, use_triton_indexer=True):
         assert qsa.qsa_indexer.build_qsa_metadata(common) == ("torch" if overrides else "triton")
     assert qsa.qsa_indexer.build_qsa_metadata(common) == "torch"
+
+
+@pytest.mark.parametrize("out_shape", [(2, 2050), (1, 2051)])
+def test_expand_decode_indices_rejects_mismatched_output(monkeypatch, out_shape):
+    monkeypatch.setattr(qsa_ops, "_expand_qsa_decode_indices_kernel", None)
+    compact = torch.empty((2, 515), dtype=torch.int32)
+    out = torch.empty(out_shape, dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="output shape"):
+        qsa_ops.expand_qsa_decode_indices(compact, out, GBSA_COMPRESS_RATIO)
 
 
 def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeypatch):

@@ -1087,7 +1087,8 @@ def _build_qsa_indexer_metadata(common: CommonAttentionMetadata, *buffers, **kwa
         and common.max_query_len == 1
         and 0 < common.num_actual_tokens == common.num_reqs
         and common.query_start_loc.device.type == "npu"
-        and not cast(torch.Tensor, common.is_prefilling).any()
+        and common.is_prefilling is not None
+        and not common.is_prefilling.any()
     ):
         # Core disables CUDA PDL on Ascend. One launch fills positions, slots
         # and compression work for this indexer cache group.
