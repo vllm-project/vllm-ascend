@@ -32,6 +32,8 @@
 /.claude/ @MrZ20
 /AGENTS.md @MrZ20
 /CLAUDE.md @MrZ20
+/GEMINI.md @MrZ20
+/.github/copilot-instructions.md @MrZ20
 
 # AI review
 /.github/agent-review/ @wangxiyuan
