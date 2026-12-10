@@ -86,6 +86,25 @@ def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
 
 
+def _requires_per_route_post_gemm2(vllm_config: VllmConfig, is_draft_model: bool) -> bool:
+    model_config = getattr(vllm_config, "model_config", None)
+    if is_draft_model:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        model_config = getattr(speculative_config, "draft_model_config", None) or model_config
+    if getattr(model_config, "hf_config", None) is None:
+        return False
+
+    required = getattr(model_config, "_ascend_requires_per_route_post_gemm2", None)
+    if required is None:
+        from vllm.model_executor.model_loader.utils import get_model_cls
+
+        # Resolve the declaration for each model once, including when weight
+        # preparation needs it before the first forward.
+        required = getattr(get_model_cls(model_config), "requires_per_route_post_gemm2", False)
+        model_config._ascend_requires_per_route_post_gemm2 = required
+    return required
+
+
 @contextmanager
 def mrv2_draft_routing_context(draft_vllm_config: VllmConfig):
     """Give the platform hook the draft config before upstream builds the forward context."""
@@ -107,7 +126,7 @@ def draft_megamoe_requires_mxfp() -> bool:
     )
 
 
-def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
+def use_cann_megamoe(vllm_config: VllmConfig, *, is_draft_model: bool = False) -> bool:
     if not is_mega_moe_supported():
         return False
     profile = get_current_hardware_profile()
@@ -117,6 +136,7 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
         # Loaders can pass the target config while loading draft experts.
         # Use the draft predicate as the target predicate caches its answer.
         vllm_config = draft_config
+        is_draft_model = False
         model_is_moe = is_drafter_moe_model
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
@@ -126,6 +146,7 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
         and vllm_config.parallel_config.enable_expert_parallel
         and 1 < get_ep_group().world_size <= 64
         and getattr(vllm_config, "lora_config", None) is None
+        and not _requires_per_route_post_gemm2(vllm_config, is_draft_model)
     )
 
 
@@ -196,7 +217,7 @@ def set_ascend_forward_context(
             model_comm_methods[moe_comm_type] if model_comm_methods is not None else get_moe_comm_method(moe_comm_type)
         )
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
-        forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
+        forward_context.use_mega_moe = use_cann_megamoe(vllm_config, is_draft_model=is_draft_model)
         forward_context.draft_moe_quant_type = draft_moe_quant_type
 
         tp_world_size = get_tensor_model_parallel_world_size()
@@ -373,7 +394,7 @@ def _select_capacity_and_expert_density_moe_comm_method(
     # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
     # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
     # dispatch_ffn_combine path.
-    if use_cann_megamoe(vllm_config):
+    if use_cann_megamoe(vllm_config, is_draft_model=is_draft_model):
         return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
         return MoECommType.FUSED_MC2
@@ -398,7 +419,7 @@ def _select_fused_or_capacity_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if use_cann_megamoe(vllm_config):
+    if use_cann_megamoe(vllm_config, is_draft_model=is_draft_model):
         return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
         return MoECommType.FUSED_MC2
@@ -496,7 +517,8 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
-    elif moe_comm_policy is MoECommPolicy.ALLGATHER:
+    elif moe_comm_policy is MoECommPolicy.ALLGATHER or _requires_per_route_post_gemm2(vllm_config, is_draft_model):
+        # Staged all-gather keeps each routed output available before combine.
         moe_comm_type = MoECommType.ALLGATHER
     else:
         moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](

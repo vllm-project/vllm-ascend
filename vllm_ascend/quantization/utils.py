@@ -58,7 +58,7 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
 
     ``scale_alg=0`` derives a shared exponent directly from the block's
     maximum absolute value. ``scale_alg=1`` (``CEIL``) rounds the E8M0 scale
-    exponent up to avoid quantization overflow for FP8 (required by MiniMax M3
+    exponent up to avoid quantization overflow for FP8 (required by MiniMax M3 and Ergo
     checkpoints); when ``dst_type`` is packed MXFP4, ``CEIL`` maps to
     ``FP4_CEIL=2``.
     """
@@ -84,9 +84,9 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None, dst_type=None) -> int:
             architectures = (architectures,)
         hf_text_config = getattr(model_config, "hf_text_config", None)
         model_type = getattr(hf_text_config, "model_type", None)
-        if (
-            any(isinstance(arch, str) and arch.startswith("MiniMaxM3") for arch in architectures)
-            or model_type == "minimax_m3"
+        if any(isinstance(arch, str) and arch.startswith("MiniMaxM3") for arch in architectures) or model_type in (
+            "minimax_m3",
+            "ergo",
         ):
             scale_alg = DynamicMXQuantScaleAlg.CEIL
         else:
