@@ -9,6 +9,7 @@ Injection tensors in this class are final weights, unlike upstream logits.
 
 import torch
 from vllm.logger import logger
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
@@ -24,6 +25,15 @@ class AscendTextGatedResidual(GatedResidual):
         self.register_buffer("_textgr_down", None, persistent=False)
         self.register_buffer("_textgr_up", None, persistent=False)
         self.register_buffer("_textgr_gate", None, persistent=False)
+        pad_size = getattr(self, "pad_size", 0)
+        if self.use_combine and pad_size:
+            down = self.input_mix_weight_down_block_inject
+            if getattr(down, "shard_ids", ()) == (0, 1, 2):
+                # vLLM v0.34.0 appends pad_size to output_sizes, turning shard_ids (0, 1) into (0, 1, 2).
+                down.shard_ids = (0, 1)
+                set_weight_attrs(down.weight, {"weight_loader_numel": down.weight[:-pad_size].numel()})
+                if not down.weight.is_meta:
+                    down.weight.data[-pad_size:].zero_()
 
     def prepare_textgr_weights(self) -> None:
         """Prepare immutable inference views after normal checkpoint loading."""
