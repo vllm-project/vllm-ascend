@@ -38,6 +38,7 @@ from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
@@ -965,7 +966,7 @@ class NPUModelRunner(GPUModelRunner):
         if not copies:
             return super().update_requests(scheduler_output)
         caches = getattr(self, "kv_caches_by_layer", None)
-        if not caches or getattr(self, "replayssm_block_copy_tensors", ()):
+        if not caches or getattr(self, "replayssm_block_copy_tensors", False):
             return super().update_requests(scheduler_output)
 
         sources = {copy.src_block_id for copy in copies}
@@ -996,7 +997,7 @@ class NPUModelRunner(GPUModelRunner):
         if len(group_by_dst) != len(destinations):
             return super().update_requests(scheduler_output)
 
-        grouped = {}
+        grouped: dict[int, list[KVCacheBlockCopy]] = {}
         for copy in copies:
             group_id = group_by_dst[copy.dst_block_id]
             grouped.setdefault(group_id, []).append(copy)
