@@ -1,9 +1,9 @@
 # AI review POC operator allowlist (RFC #21451)
 #
-# One GitHub username per line. People listed here may apply the
-# `ai-review` label to ANY pull request to start an agent review; anyone
-# else applying the label results in a single notice comment and the label
-# is removed.
+# List one GitHub username per line. Listed operators can apply the
+# `ai-review` label and run `/ai-review-restart` or `/ai-review-clean`.
+# Once enabled, listed operators and the PR author can both request
+# reviews with `/ai-review` and waive findings with `/ai-review-waive`.
 #
 # To join the POC as an operator: ask in RFC #21451 or ping a maintainer.
 # To shrink/roll back the POC: remove lines here — no code change needed.
@@ -17,3 +17,4 @@ lcfenglinwan
 wangxiyuan
 zhangxinyuehfad
 MrZ20
+liqian79

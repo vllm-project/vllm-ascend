@@ -18,7 +18,7 @@ def _stub_ascend_config(monkeypatch):
         SimpleNamespace(
             finegrained_tp_config=_ascend_config_module.FinegrainedTPConfig(),
             ascend_compilation_config=object(),
-            eplb_config=object(),
+            eplb_config=_ascend_config_module.EplbConfig(),
             ascend_warmup_config=SimpleNamespace(enable_early_kernel_warmup=False, enable_early_nz_warmup=False),
         ),
     )

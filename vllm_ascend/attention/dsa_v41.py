@@ -8,6 +8,7 @@ before running the compressor, indexer and sparse-attention operators without
 moving cache or scheduler knowledge back into the model.
 """
 
+from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -27,16 +28,23 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend, build_dspark_swa_indices, dsv4_dsa_overlap_stream
+from vllm_ascend.attention.dsa_v1 import (
+    AscendDSABackend,
+    build_dspark_swa_indices,
+    dsv4_dsa_overlap_stream,
+    get_dspark_num_query_per_req,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import (
+    AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     get_kv_cache_compression_ratio,
@@ -68,17 +76,25 @@ def dsa_v41_forward(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    activation: torch.Tensor | None = None,
+    gemm_scale: torch.Tensor | None = None,
 ) -> None:
     """Execute V4.1 attention behind an explicit graph side-effect boundary."""
     forward_context = get_forward_context()
     attn = forward_context.no_compile_layers[layer_name]
-    attn.v41_impl.forward(attn, None, hidden_states, output)
+    if activation is None:
+        attn.v41_impl.forward(attn, None, hidden_states, output)
+    else:
+        assert gemm_scale is not None
+        attn.v41_impl.forward(attn, None, hidden_states, output, packed_input=(activation, gemm_scale))
 
 
 def dsa_v41_forward_fake(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    activation: torch.Tensor | None = None,
+    gemm_scale: torch.Tensor | None = None,
 ) -> None:
     return None
 
@@ -436,11 +452,21 @@ class AscendDSAV41Impl:
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
-    def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
+    def _preprocess(
+        self,
+        attn,
+        hidden_states,
+        local_metadata,
+        global_metadata,
+        *,
+        start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
+    ):
         """Prepare rank-local queries and replicated caches.
 
         All projections use the same local hidden states and RoPE. Global
         metadata addresses the gathered caches; without PCP both views coincide.
+        The optional SWA callback starts the cache write on the KV producer
+        stream and returns a function that finishes it on the main stream.
         """
         hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
         cos, sin = (
@@ -448,8 +474,11 @@ class AscendDSAV41Impl:
             if hidden_states.shape[0]
             else (None, None)
         )
+        finish_swa_cache_write = None
         if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+            q, qr, finish_swa_cache_write = self._multistream_qkv(
+                attn, hidden_states, cos, sin, local_metadata.swa, start_swa_cache_write=start_swa_cache_write
+            )
         else:
             if hidden_states.shape[0]:
                 qr = attn.q_norm(attn.wq_a(hidden_states))
@@ -463,8 +492,13 @@ class AscendDSAV41Impl:
             else:
                 q = qr = None
                 kv = hidden_states.new_empty((0, attn.head_dim))
-            # Empty PCP ranks still participate in the replicated-cache gather.
-            self._write_swa_cache(attn, local_metadata.swa, kv)
+            # Empty PCP ranks still participate in the same replicated-cache gather.
+            if start_swa_cache_write is None:
+                self._write_swa_cache(attn, local_metadata.swa, kv)
+            else:
+                finish_swa_cache_write = start_swa_cache_write(kv)
+        if finish_swa_cache_write is not None:
+            finish_swa_cache_write()
         prepared_indexer = None
         if q is not None:
             self._apply_rotary(attn, q, cos, sin)
@@ -547,13 +581,22 @@ class AscendDSAV41Impl:
         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
-    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
+    def _multistream_qkv(
+        self,
+        attn,
+        hidden_states,
+        cos,
+        sin,
+        swa_metadata,
+        *,
+        start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
+    ):
         """Overlap Q Vector work with KV Cube work, then reverse their roles.
 
         Reuse V1's stream and projection wrappers. V4.1 keeps floating-point
         qr for its indexer and has no post-Wq_b Q RMSNorm. Stage events serialize
         the Cube matmuls; the final join makes SWA writes visible to attention.
-        PCP gathers KV through its cache-write override on the current stream.
+        PCP prefill can launch the SWA collective on the KV producer stream.
         """
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
@@ -590,21 +633,24 @@ class AscendDSAV41Impl:
         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
         # A5 prefill/mixed cache publication follows the stream join below.
         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
+        finish_swa_cache_write = None
         part3_start = main_stream.record_event()
         main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
             kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
             self._apply_rotary(attn, kv, cos, sin)
-            if not write_cache_on_main:
+            if start_swa_cache_write is not None:
+                finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+            elif not write_cache_on_main:
                 self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
-        if write_cache_on_main:
+        if write_cache_on_main and start_swa_cache_write is None:
             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
-        return q, qr
+        return q, qr, finish_swa_cache_write
 
     def _compress_and_write_caches(
         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None
@@ -808,7 +854,12 @@ class AscendDSAV41Impl:
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
         if output is None:
-            output = torch.empty_like(hidden_states)
+            shard_size = getattr(attn, "output_token_shard_size", 1)
+            if shard_size > 1:
+                num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
+                output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
+            else:
+                output = torch.empty_like(hidden_states)
         forward_context = get_forward_context()
         if forward_context.attn_metadata is None:
             projector = attn.dsa_attn.dsa_attn.impl
@@ -878,9 +929,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         max_tokens = getattr(vllm_config.scheduler_config, "max_num_batched_tokens", 4096)
         max_reqs = getattr(vllm_config.scheduler_config, "max_num_seqs", 256)
-        self.common_v41_metadata: dict[str, Any] = {}
-        self.common_v41_batch_metadata: dict[str, Any] = {}
-        self.common_v41_smla_metadata: dict[str, Any] = {}
+        self.common_v41_metadata: dict[Hashable, Any] = {}
+        self.common_v41_batch_metadata: dict[Hashable, Any] = {}
+        self.common_v41_smla_metadata: dict[Hashable, Any] = {}
         self._request_counts_metadata: dict[str, int] = {}
         self._supports_device_ops = getattr(device, "type", "cpu") != "cpu"
         # Allocate both decode and prefill owners before graph capture.
@@ -906,6 +957,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
+        spec = getattr(vllm_config, "speculative_config", None)
+        self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
         if self._cache_kind == "swa":
             # Replay padding and query masking must use the same fixed window.
             spec_window = int(kv_cache_spec.sliding_window)
@@ -1029,7 +1082,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
 
     def _publish_task(
         self,
-        shared: dict[str, Any],
+        shared: dict[Hashable, Any],
         key: str,
         buffer: torch.Tensor,
         stage: DeviceMetadataStage,
@@ -1301,6 +1354,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 req.seq_lens,
                 req.num_actual_tokens,
                 use_logical_indices=True,
+                num_query_per_req=self._dspark_num_query_per_req,
             )
             # Full draft graphs retain these addresses from capture. Rebuild
             # the values in persistent buffers rather than returning temporary
@@ -1906,6 +1960,12 @@ class DeepseekV41CacheBackend(AttentionBackend):
         """Expose NHD data/scale pages, including packed A5 byte widths."""
         return AscendDSABackend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size)
 
+    @staticmethod
+    def wrap_kv_cache_views(
+        components: list[torch.Tensor],
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        return components[0] if len(components) == 1 else tuple(components)
+
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
     metadata_role = ""
@@ -1956,6 +2016,33 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_spec(self, vllm_config):
         return self.spec
+
+    def get_kv_cache_config(self, vllm_config):
+        """Translate the existing V4.1 spec to the manager-config API."""
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            CircularBufferManager,
+            FullAttentionManager,
+            SlidingWindowManager,
+        )
+
+        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+
+        spec = self.get_kv_cache_spec(vllm_config)
+        if isinstance(spec, CircularBufferSpec):
+            manager = (
+                AscendCircularBufferManager if isinstance(spec, AscendCircularBufferSpec) else CircularBufferManager
+            )
+            return manager.layer_config(spec)
+        if isinstance(spec, AscendSlidingWindowMLASpec):
+            return SlidingWindowManager.layer_config(
+                spec,
+                sliding_window=spec.sliding_window,
+                extra_retained_tokens=spec.extra_retained_tokens,
+                bounded_replay=spec.bounded_replay,
+            )
+        if isinstance(spec, AscendMLAAttentionSpec):
+            return FullAttentionManager.layer_config(spec)
+        raise TypeError(f"Unsupported V4.1 cache spec: {type(spec).__name__}")
 
     def get_attn_backend(self):
         spec = self.spec

@@ -1,0 +1,4 @@
+pr: 23822
+entries:
+  - category: bugfix
+    text: Mooncake KV pool resets now report failure when Mooncake cannot clear the cache.

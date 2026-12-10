@@ -31,68 +31,43 @@ def fake_npu(monkeypatch):
     return events
 
 
-def test_early_load_gate_does_not_record_save_event(fake_npu):
-    load_gate, save_gate = attention_fence.reset_attention_gates()
-    save_event = Mock()
-    save_gate.event = save_event
-    save_gate.on_start = Mock()
+def test_load_gate_records_once(fake_npu):
+    load_gate = attention_fence.reset_attention_load_gate()
 
-    attention_fence.record_attention_prefetch_start()
+    attention_fence.record_attention_load_kv()
+    attention_fence.record_attention_load_kv()
 
     assert load_gate.wait(timeout=0)
     assert len(fake_npu) == 1
     fake_npu[0].record.assert_called_once_with("compute")
-    save_event.record.assert_not_called()
-    save_gate.on_start.assert_not_called()
-
-    attention_fence.record_attention_compute_start()
-    attention_fence.record_attention_compute_start()
-    save_event.record.assert_called_once_with("compute")
-    save_gate.on_start.assert_called_once_with()
-    assert len(fake_npu) == 1
 
 
-def test_attention_window_records_both_gates_and_finishes_on_error(fake_npu):
-    load_gate, save_gate = attention_fence.reset_attention_gates()
-    save_gate.event = Mock()
-    on_start = Mock()
-    save_gate.on_start = on_start
-    save_gate.on_finish = Mock()
+def test_attention_window_releases_load_on_exception(fake_npu):
+    load_gate = attention_fence.reset_attention_load_gate()
 
     with pytest.raises(RuntimeError, match="attention failed"), attention_fence.attention_transfer_window():
         raise RuntimeError("attention failed")
 
     assert load_gate.wait(timeout=0)
-    save_gate.event.record.assert_called_once_with("compute")
-    save_gate.on_start.assert_called_once_with()
-    save_gate.on_finish.assert_called_once_with()
-
-
-def test_cancel_releases_load_without_starting_save(fake_npu):
-    load_gate, save_gate = attention_fence.reset_attention_gates()
-    save_gate.event = Mock()
-    on_start = Mock()
-    save_gate.on_start = on_start
-
-    save_gate.cancel()
-    load_gate.cancel()
-    attention_fence.record_attention_compute_start()
-
-    assert load_gate.wait(timeout=0)
-    on_start.assert_not_called()
     assert len(fake_npu) == 1
 
 
-def test_recurrent_layer_leaves_save_event_for_post_compute_hook(fake_npu):
-    load_gate, save_gate = attention_fence.reset_attention_gates()
-    save_gate.on_finish = Mock()
-
-    attention_fence.record_attention_prefetch_start()
-    attention_fence.record_attention_compute_start()
+def test_cancel_releases_load(fake_npu):
+    load_gate = attention_fence.reset_attention_load_gate()
+    load_gate.cancel()
 
     assert load_gate.wait(timeout=0)
-    assert save_gate.event is None
-    assert not save_gate._recorded
+    assert len(fake_npu) == 1
+
+
+def test_reset_keeps_previous_prefetch_gate(fake_npu):
+    previous_gate = attention_fence.reset_attention_load_gate()
+    current_gate = attention_fence.reset_attention_load_gate()
+
+    previous_gate.record()
+
+    assert previous_gate.wait(timeout=0)
+    assert not current_gate.wait(timeout=0)
 
 
 @pytest.mark.parametrize("route", ["unrelated", "direct", "multi_connector"])
@@ -118,7 +93,7 @@ def test_connector_wait_opens_only_ascend_store_prefetch_gate(route):
         "get_kv_transfer_group": lambda: connector,
         "get_forward_context": lambda: SimpleNamespace(attn_metadata={}, no_compile_layers={}),
         "_kv_layer_transfer_connectors": lambda *_args: (connector,),
-        "record_attention_prefetch_start": record_prefetch,
+        "record_attention_load_kv": record_prefetch,
     }
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), scope)
 

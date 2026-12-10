@@ -102,6 +102,16 @@ def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe)
         output_transform.assert_not_called()
 
 
+def test_kimi_routed_overlap_uses_the_quantization_scheme_hook():
+    activation = torch.empty(3, 8, dtype=torch.bfloat16)
+    prepared = object()
+    scheme = SimpleNamespace(prepare_input_for_overlap=MagicMock(return_value=prepared))
+    projection = SimpleNamespace(quant_method=SimpleNamespace(quant_method=scheme))
+
+    assert kimi_k3.AscendKimiK3RoutedLinear.prepare_moe_overlap_input(projection, activation) is prepared
+    scheme.prepare_input_for_overlap.assert_called_once_with(projection, activation)
+
+
 @pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
 @pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("nz_layout", [False, True])
@@ -986,12 +996,12 @@ def test_kimi_lm_initializes_specialized_decode(monkeypatch):
 
 
 def test_kimi_lm_uses_ascend_hybrid_model_state():
-    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+    from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
 
     model = kimi_k3.AscendKimiLinearForCausalLM.__new__(kimi_k3.AscendKimiLinearForCausalLM)
 
     # Upstream points at the ROCm state, whose attention metadata is invalid on NPU.
-    assert model.get_model_state_cls() is AscendMambaHybridModelState
+    assert model.get_model_state_cls() is AscendKimiModelState
 
 
 def test_kimi_model_forwards_specialized_decode_step(monkeypatch):

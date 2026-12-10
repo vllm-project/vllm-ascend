@@ -1,0 +1,216 @@
+# Source: https://github.com/vllm-project/vllm/blob/8f01832a3f38c69a6466e414c355348ae66f0d8f/recipes/models/stepfun-ai/Step-5-Preview.yaml
+# Extracted with vllm-project/recipes@f1c5fcbdace396e8a6851c5e33d651681f9c31d8.
+meta:
+  date_updated: 2026-12-03
+  default_variant:
+    ascend_950dt_8x: ascend_w8a8_mxfp8
+  hardware:
+    # validated by the vLLM Ascend tutorial on 950DT products (96 GB x 8)
+    ascend_950dt_8x: verified
+strategy_hardware:
+  # The tutorial validates one topology: two 950DT nodes in one DP4 x TP4 x EP16
+  # group. Every other strategy is opted out on NPU.
+  single_node_tp:
+    npu: unsupported
+  single_node_tep:
+    npu: unsupported
+  single_node_dep:
+    npu: unsupported
+  multi_node_tp:
+    npu: unsupported
+  multi_node_tep:
+    npu: unsupported
+  multi_node_dep:
+    npu: unsupported
+  pd_cluster:
+    npu: unsupported
+  multi_node_tp_dp:
+    npu: unsupported
+    ascend_950dt_8x: supported
+features:
+  spec_decoding:
+    # Native MTP with three draft tokens, as the Ascend commands pass it.
+    hardware_overrides:
+      npu:
+        args:
+          - '--speculative-config'
+          - '{"num_speculative_tokens":3,"method":"mtp"}'
+hardware_overrides:
+  npu:
+    extra_args:
+      - '--trust-remote-code'
+variants:
+  ascend_w8a8_mxfp8:
+    model_id: Eco-Tech/Step-5-Preview-w8a8-mxfp8
+    label: W8A8 MXFP8 (Ascend 950DT)
+    precision: mxfp8
+    # 273 safetensors shards total 658.89 GB on ModelScope, x 1.2 headroom.
+    vram_minimum_gb: 791
+    description: >-
+      Ascend-adapted W8A8-MXFP8 checkpoint of Step-5-Preview (~604B total, 27B
+      active), validated only on Atlas 950DT products with eight 96 GB NPUs per
+      node. The Hugging Face checkpoints use a different quantization format
+      and are not interchangeable with this one.
+    supported_hardware:
+      - ascend_950dt_8x
+    hub: modelscope
+    extra_args:
+      - '--host'
+      - '0.0.0.0'
+      - '--port'
+      - '7778'
+      - '--served-model-name'
+      - step
+      - '--max-num-seqs'
+      - '256'
+      - '--enable-expert-parallel'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--allowed-local-media-path'
+      - /
+      - '--prefix-cache-retention-interval'
+      - '2048'
+      - '--additional-config'
+      - '{"enable_flashcomm1":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true}'
+    extra_env:
+      VLLM_USE_FASTOKENS: '1'
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: CCU_MS
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    install:
+      pip: false
+      docker:
+        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+    hardware_overrides:
+      ascend_950dt_8x:
+        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+        docker_shm_size: 60g
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+presets:
+  ascend_950dt_w8a8_mxfp8_colocated:
+    label: 950DT co-located (DP4 x TP4, 2 nodes)
+    hardware: ascend_950dt_8x
+    strategy: multi_node_tp_dp
+    variants: [ascend_w8a8_mxfp8]
+    workload: 1M context, MTP, tool calling, image input
+    default: true
+    description: >-
+      Two 950DT nodes in one data-parallel group: two TP4 ranks per node, DP4
+      across both nodes and expert parallelism over all 16 NPUs (EP16). Node 0
+      serves the API and node 1 joins headless at DP rank 2.
+    source:
+      label: vLLM Ascend Step-5-Preview tutorial, multi-node co-located deployment
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Step-5-Preview.html
+      key: step-5-preview-950dt-colocated
+      revision: '2026-11-28'
+    image:
+      vllm: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+    select:
+      nodes: 2
+    data_parallel_lb: internal
+    args:
+      - '--tensor-parallel-size'
+      - '4'
+      - '--data-parallel-size-local'
+      - '2'
+      - '--data-parallel-rpc-port'
+      - '13389'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+    env:
+      HCCL_IF_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+    runbook: |
+      ## Topology
+
+      Two Atlas 950DT nodes with eight NPUs (96 GB) each, one `vllm serve` per
+      node. Each node runs two TP4 data-parallel ranks, so the group is DP4 x
+      TP4, and `--enable-expert-parallel` spreads the experts over all 16 NPUs
+      (EP16). Node 0 serves the HTTP API on port 7778; node 1 joins headless
+      with `--data-parallel-start-rank 2`.
+
+      ## Environment
+
+      Set `HEAD_IP` to node 0's address, `NODE_IP` to the current node's own
+      communication IP and `IFACE_NAME` to the NIC that owns it. Unset the
+      proxy variables (`http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy`
+      and their upper-case forms) before launching; the recipe cannot express
+      an unset.
+
+      ## Startup
+
+      Start node 0 first and node 1 right after it. The first weight load takes
+      about ten minutes; the service is ready when node 0 logs
+      `Application startup complete`.
+hardware_notes:
+  ascend_950dt_8x:
+    title: Atlas 950DT runs the W8A8-MXFP8 checkpoint on two nodes
+    body: >-
+      Validated in the vLLM Ascend tutorial on Atlas 950DT products (8 NPUs,
+      96 GB HBM each) with quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+      and the ModelScope checkpoint Eco-Tech/Step-5-Preview-w8a8-mxfp8. Pick the
+      W8A8 MXFP8 (Ascend 950DT) variant and the co-located preset; the Hugging
+      Face FP8 and NVFP4 checkpoints are not validated on Ascend. The Docker
+      command starts the container with 60g of shared memory and --network host.
+    link:
+      label: Ascend 950DT deployment
+      href: '#ascend-950dt-deployment'
+notes:
+  - title: Use the Ascend checkpoint on 950DT
+    when:
+      hardware: [ascend_950dt_8x]
+      variants: [default]
+    body: >-
+      Only Eco-Tech/Step-5-Preview-w8a8-mxfp8 (W8A8 MXFP8, Ascend 950DT variant)
+      is validated on Ascend. The Hugging Face FP8 and NVFP4 checkpoints use a
+      different quantization format and are not interchangeable with it.
+guide_sections:
+  ascend: |
+    ### Ascend 950DT deployment
+
+    Step-5-Preview is validated on Atlas 950DT products only (8 x 96 GB NPUs
+    per node), with vLLM Ascend v0.34.0rc1 or later. The Ascend commands load
+    the W8A8-MXFP8 checkpoint
+    [`Eco-Tech/Step-5-Preview-w8a8-mxfp8`](https://www.modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8)
+    from ModelScope (273 shards, 659 GB). The Hugging Face checkpoints use a
+    different quantization format and are not interchangeable; select the
+    **W8A8 MXFP8 (Ascend 950DT)** variant. The recipe pins
+    `quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5` and starts the
+    container with `--network host` and 60g of shared memory.
+
+    | Scenario | Nodes | Layout | Where |
+    | --- | --- | --- | --- |
+    | Co-located, 1M context | 2 | DP4 x TP4 x EP16 | Preset `ascend_950dt_w8a8_mxfp8_colocated` |
+    | PD separation (2P4D) | 6 | prefill DP1 x TP4 x PP4, decode DP8 x TP4 | [Tutorial, section 5.2](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Step-5-Preview.html#52-multi-node-pd-separation-deployment-2p4d) |
+    | PD separation with KV cache pool | 6 | 2P4D plus `AscendStoreConnector` | [Tutorial, section 5.3](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Step-5-Preview.html#53-pd-separation-with-kv-cache-pool) |
+
+    **Placeholders in the generated commands.**
+
+    - `$HEAD_IP` - node 0's address. Every node passes it as
+      `--data-parallel-address`.
+    - `$NODE_IP` - the current node's own communication IP, used for
+      `HCCL_IF_IP`. Set a different value on each node.
+    - `$IFACE_NAME` - the network interface that owns `$NODE_IP`.
+
+    Unset the proxy variables (`http_proxy`, `https_proxy`, `ftp_proxy`,
+    `all_proxy` and their upper-case forms) before launching.
+
+    **Startup order.** Start node 0 first and node 1 right after it, so the
+    data-parallel rendezvous does not time out. The first weight load takes
+    about ten minutes; the service is ready when node 0 logs
+    `Application startup complete`. Requests use `"model": "step"`, the
+    recipe's `--served-model-name`.
+
+    **Features.** The validated command enables native MTP with three
+    speculative tokens, the `step5` tool-call and reasoning parsers, FlashComm1,
+    shared-expert data parallelism and shared-expert overlap.
+
+    **Not covered by the recipe.** The tutorial's PD separation (section 5.2)
+    and KV cache pool (section 5.3) layouts have no preset here: the prefill
+    role is one TP4 x PP4 engine, and this recipe's PD pools are limited to
+    data-parallel roles. Follow the tutorial's per-role scripts for those two
+    scenarios. The tutorial itself is pinned at
+    [vllm-ascend](https://github.com/vllm-project/vllm-ascend/blob/61d6ef601b71c404476dc0c24bf0a37a92ac9fa4/docs/source/tutorials/models/Step-5-Preview.md).

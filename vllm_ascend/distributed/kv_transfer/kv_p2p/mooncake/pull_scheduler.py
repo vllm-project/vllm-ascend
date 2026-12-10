@@ -165,7 +165,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
             logger.exception("Mooncake scheduler sending thread failed on %s", path)
 
     def _run_busy_loop(self, sock: Any) -> None:
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while not self.stop_event.is_set():
             if logger.isEnabledFor(logging.DEBUG):
                 self._report_delayed_free_status()
@@ -501,7 +501,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self,
         metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata],
     ) -> None:
-        if not self.kv_transfer_config.is_kv_producer or not metadata or self._sending_thread is not None:
+        if not self.kv_transfer_config.is_kv_producer or not metadata:
+            return
+        if self._sending_thread is not None:
+            self._sending_thread.update_metadata(metadata)
             return
 
         ready_event = threading.Event()

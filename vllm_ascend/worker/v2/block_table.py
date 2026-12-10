@@ -29,9 +29,6 @@ from vllm_ascend.ops.triton.block_table.compute_slot_mappings import (
 class AscendBlockTables(BlockTables):
     """Block table for Ascend NPUs."""
 
-    # Main vLLM follows #57169: public block tables stay at manager-block
-    # granularity and kernel-block mapping belongs to AttentionGroup.
-
     block_sizes_tensor: torch.Tensor
 
     def __init__(
@@ -46,12 +43,8 @@ class AscendBlockTables(BlockTables):
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
+        sliding_window_reach: list[int] | None = None,
     ):
-        # vLLM #57169 keeps public block tables at KV-cache-manager
-        # granularity. Kernel-specific expansion is handled by AttentionGroup.
-        super_kwargs: dict[str, list[bool]] = {}
-        if dcp_sharded is not None:
-            super_kwargs["dcp_sharded"] = dcp_sharded
         super().__init__(
             block_sizes,
             max_num_reqs,
@@ -62,7 +55,8 @@ class AscendBlockTables(BlockTables):
             cp_rank=cp_rank,
             cp_interleave=cp_interleave,
             slot_mapping_enabled=slot_mapping_enabled,
-            **super_kwargs,
+            dcp_sharded=dcp_sharded,
+            sliding_window_reach=sliding_window_reach,
         )
         self._triton_block_size = 1024
         if block_sizes:
@@ -79,16 +73,6 @@ class AscendBlockTables(BlockTables):
             dtype=torch.int32,
             device=self.device,
         )
-
-    def append_block_ids(
-        self,
-        req_index: int,
-        new_block_ids: tuple[list[int], ...],
-        overwrite: bool,
-    ) -> None:
-        # Keep public block IDs at KV-cache-manager granularity. The
-        # AttentionGroup owns the kernel-granularity mapping.
-        return super().append_block_ids(req_index, new_block_ids, overwrite)
 
     def compute_slot_mappings(
         self,
