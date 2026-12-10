@@ -28,7 +28,7 @@ def test_valid_split_restores_only_original_rows(validate_layout, rows, tp):
     padding = (-rows) % tp
     shard_rows = (rows + padding) // tp
     for routed_rows in {rows, rows + padding}:
-        restored = []
+        restored: list[int | None] = []
         for rank in range(tp):
             validate_layout(rows, padding, tp, rank, shard_rows, routed_rows)
             # Simulate the kernel's tail mask and the final gather/unpad.
