@@ -157,6 +157,8 @@ def selection(monkeypatch, profiles):
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
             "_is_supported_flash_attn_draft",
+            "_resolve_ascend_model_cls",
+            "_declared_draft_attn_backends",
         },
         namespace,
     )

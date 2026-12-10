@@ -15,7 +15,7 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from typing_extensions import Self
@@ -26,6 +26,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -204,6 +205,10 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
     """Qwen3.8-Flash-Next text model using Ascend platform operators."""
 
     pp_intermediate_tensors_are_full_tokens = True
+    # Draft-only attention backends compatible with Qwen4 while the target
+    # retains its QSA/SWA backend.
+    supported_draft_attn_backends: ClassVar[frozenset[str]] = frozenset({"fa3", "cann_flash_attn"})
+    draft_fa3_hardware_model: ClassVar[FlashAttentionNpu3Model] = FlashAttentionNpu3Model.QWEN
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         shared_ple_config(vllm_config)
@@ -254,6 +259,10 @@ class AscendQwen4ExpForConditionalGeneration(
     """Qwen3.8-Flash-Next multimodal model using Ascend operators."""
 
     pp_intermediate_tensors_are_full_tokens = True
+    # Draft-only attention backends compatible with Qwen4 while the target
+    # retains its QSA/SWA backend.
+    supported_draft_attn_backends: ClassVar[frozenset[str]] = frozenset({"fa3", "cann_flash_attn"})
+    draft_fa3_hardware_model: ClassVar[FlashAttentionNpu3Model] = FlashAttentionNpu3Model.QWEN
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         shared_ple_config(vllm_config)

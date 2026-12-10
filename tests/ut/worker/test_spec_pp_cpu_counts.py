@@ -399,3 +399,15 @@ def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
     assert runner.input_buffers.seq_lens_cpu.tolist() == [24]
 
     backend.full_cls_name.assert_not_called()
+
+
+@pytest.mark.parametrize("model_can_skip", [False, True, None])
+def test_fa3_draft_respects_explicit_model_state_sync_policy(fa3_runner, model_can_skip):
+    runner = fa3_runner
+    runner.model_config.architecture = "Qwen4MoeForConditionalGeneration"
+    if model_can_skip is not None:
+        runner.model_state.can_skip_spec_cpu_length_sync = Mock(return_value=model_can_skip)
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._skip_fa3_cpu_length_sync is True
+    expected = True if model_can_skip is None else model_can_skip
+    assert runner._can_skip_spec_cpu_length_sync() is expected
