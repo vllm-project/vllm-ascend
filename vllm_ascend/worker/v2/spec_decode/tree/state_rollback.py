@@ -41,6 +41,11 @@ import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.torch_utils import get_dtype_size
 
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from vllm.model_executor.layers.mamba.mamba_utils import ConvComponentSpec
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import MambaSpec
@@ -65,7 +70,7 @@ def tree_state_slot_count(vllm_config) -> int | None:
     shape = TreeShape.from_config(vllm_config)
     if shape is None:
         return None
-    if getattr(getattr(vllm_config, "cache_config", None), "mamba_cache_mode", None) == "align":
+    if get_mamba_cache_mode(vllm_config.cache_config) == "align":
         # The align pre-copy kernel migrates the running state page and shifts
         # its short-conv window by ``num_accepted_tokens - 1``. A draft tree
         # cannot express that: the cursor is a node id and a node's window is
@@ -75,8 +80,7 @@ def tree_state_slot_count(vllm_config) -> int | None:
         raise NotImplementedError(
             "tree_spec_config is not supported with mamba_cache_mode='align' "
             "yet; the align pre-copy shift of the short-conv state has no "
-            "draft-tree equivalent. Disable mamba_cache_mode='align' or "
-            "omit tree_spec_config."
+            "draft-tree equivalent. Disable prefix caching or omit tree_spec_config."
         )
     return shape.target_verification_width
 
@@ -145,15 +149,10 @@ def _align_tree_mamba_page_size(page_size: int, spec: "MambaSpec", vllm_config: 
     return math.ceil(page_size / alignment_bytes) * alignment_bytes
 
 
-def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig") -> "MambaSpec":
-    """Reserve recurrent state pages and convolution columns for tree verification."""
-    slots = tree_state_slot_count(vllm_config)
-    if slots is None:
-        return spec
+def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig", slots: int) -> "MambaSpec":
+    """Widen the convolution state layout for tree verification."""
     validate_tree_state_slots(slots, spec.mamba_type)
     num_spec = vllm_config.speculative_config.num_speculative_tokens
-    if slots > spec.num_speculative_blocks + 1:
-        spec = replace(spec, num_speculative_blocks=slots - 1)
     conv_shape = tuple(spec.shapes[0])
     width = tree_conv_width(spec.mamba_type, conv_shape, num_spec)
     extra_columns = slots - num_spec
@@ -163,6 +162,17 @@ def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig") -> "
     expected_columns = width - 1 + slots
     conv_shape = (conv_dim, expected_columns) if is_conv_state_dim_first() else (expected_columns, conv_dim)
     expanded = replace(spec, shapes=(conv_shape, *spec.shapes[1:]), page_size_padded=None)
+    if not vllm_version_is("0.34.0"):
+        # Native vLLM sizes the page from its named components instead of shapes.
+        expanded = replace(
+            expanded,
+            component_specs=tuple(
+                (name, replace(component, state_len=expected_columns))
+                if isinstance(component, ConvComponentSpec)
+                else (name, component)
+                for name, component in expanded.component_specs
+            ),
+        )
     # New conv columns can occupy padding already reserved for shared attention
     # pages. Charge only the bytes beyond that floor, then align the block stride.
     page_size = max(spec.page_size_bytes, expanded.page_size_bytes)

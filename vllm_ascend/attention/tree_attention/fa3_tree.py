@@ -131,6 +131,9 @@ class AscendTreeDraftFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBui
                 scheduler_metadata[spec] = tiling
         metadata = AscendTreeDraftFA3AttentionMetadata(
             num_actual_tokens=common.num_actual_tokens,
+            num_input_tokens=num_input_tokens,
+            # MegaTree uses the dense, non-PCP draft cache path.
+            num_decode_tokens=0,
             query_start_loc=query_start_loc,
             seq_lens=seq_lens,
             block_tables=block_tables,

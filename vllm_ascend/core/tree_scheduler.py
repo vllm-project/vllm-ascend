@@ -5,7 +5,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
 from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
@@ -26,7 +26,7 @@ class TreeScheduler(Scheduler):
         self._spec_decode_step_blocks = sum(
             cdiv(step_tokens, manager.block_size)
             for manager in self.kv_cache_manager.coordinator.single_type_managers
-            if not isinstance(manager.kv_cache_spec, MambaSpec)
+            if not isinstance(manager, MambaManager)
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
@@ -46,9 +46,27 @@ class TreeScheduler(Scheduler):
         spec_decoding_stats: SpecDecodingStats | None,
         num_draft_tokens: int,
         num_accepted_tokens: int,
-        num_invalid_spec_tokens: dict[str, int] | None,
-        request_id: str,
+        num_invalid_spec_tokens: dict[str, int] | None = None,
+        request_id: str = "",
+        *,
+        num_verified_tokens: int | None = None,
     ) -> SpecDecodingStats | None:
+        if num_verified_tokens is not None:
+            # The upstream arrays are indexed by draft depth. Keep the full
+            # tree counts in the scalar metrics.
+            draft_positions = min(num_draft_tokens, self.num_spec_tokens)
+            verified_positions = min(num_verified_tokens, self.num_spec_tokens)
+            stats = super().make_spec_decoding_stats(
+                spec_decoding_stats,
+                num_draft_tokens=draft_positions,
+                num_accepted_tokens=num_accepted_tokens,
+                num_verified_tokens=verified_positions,
+            )
+            if stats is not None:
+                stats.num_draft_tokens += num_draft_tokens - draft_positions
+                stats.num_verified_tokens += num_verified_tokens - verified_positions
+            return stats
+
         if not self.log_stats or not num_draft_tokens:
             return None
         if spec_decoding_stats is None:
