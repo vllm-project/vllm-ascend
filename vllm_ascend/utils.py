@@ -1205,7 +1205,12 @@ def is_moe_model(vllm_config: VllmConfig):
     """Checks if the model is a MoE model by config"""
     global _IS_MOE_MODEL
     if _IS_MOE_MODEL is None:
-        model_configs = vllm_config.model_config.hf_text_config.to_dict()
+        model_config = vllm_config.model_config
+        if model_config is None:
+            # Upstream unit tests may run under a VllmConfig without model
+            # metadata. Do not cache the answer, a real config can follow.
+            return False
+        model_configs = model_config.hf_text_config.to_dict()
         _IS_MOE_MODEL = _is_contain_expert(model_configs)
     return _IS_MOE_MODEL
 

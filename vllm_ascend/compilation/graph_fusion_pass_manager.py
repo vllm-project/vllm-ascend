@@ -56,19 +56,29 @@ class GraphFusionPassManager:
         # raw additional_config dict (where e.g. "false" is truthy).
         self.ascend_compilation_config = get_ascend_config().ascend_compilation_config
         profile = get_current_hardware_profile()
-        if self.ascend_compilation_config.fuse_norm_quant and profile.supports(
-            HardwareCapability.GRAPH_NORM_QUANT_FUSION
+        # The pattern passes below key on the model dtype or on HF config fields.
+        # Upstream unit tests compile toy graphs with a VllmConfig that carries no
+        # model_config, where none of these fusions can apply.
+        has_model_config = config.model_config is not None
+        if (
+            has_model_config
+            and self.ascend_compilation_config.fuse_norm_quant
+            and profile.supports(HardwareCapability.GRAPH_NORM_QUANT_FUSION)
         ):
             from .passes.norm_quant_fusion_pass import AddRMSNormQuantFusionPass
 
             self.passes.append(AddRMSNormQuantFusionPass(config))
 
-        if self.ascend_compilation_config.fuse_qknorm_rope:
+        if has_model_config and self.ascend_compilation_config.fuse_qknorm_rope:
             from .passes.qknorm_rope_fusion_pass import QKNormRopeFusionPass
 
             self.passes.append(QKNormRopeFusionPass(config))
 
-        if self.ascend_compilation_config.fuse_muls_add and profile.supports(HardwareCapability.GRAPH_MULS_ADD_FUSION):
+        if (
+            has_model_config
+            and self.ascend_compilation_config.fuse_muls_add
+            and profile.supports(HardwareCapability.GRAPH_MULS_ADD_FUSION)
+        ):
             from .passes.muls_add_pass import MulsAddFusionPass
 
             self.passes.append(MulsAddFusionPass(config))

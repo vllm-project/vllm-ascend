@@ -33,6 +33,28 @@ class TestGraphFusionPassManagerConfig(TestBase):
         self.assertEqual(manager.passes, [])
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_configure_without_model_config_skips_model_dependent_passes(self, mock_platform):
+        # Upstream unit tests compile toy graphs under a VllmConfig that carries
+        # no model metadata. The passes that key on it cannot apply there.
+        vllm_config = VllmConfig()
+        self.assertIsNone(vllm_config.model_config)
+        init_ascend_config(vllm_config)
+
+        profile = MagicMock()
+        profile.supports.return_value = True
+        with (
+            patch(
+                "vllm_ascend.compilation.graph_fusion_pass_manager.get_current_hardware_profile",
+                return_value=profile,
+            ),
+            patch("vllm_ascend.compilation.graph_fusion_pass_manager.enable_sp", return_value=False),
+        ):
+            manager = GraphFusionPassManager()
+            manager.configure(vllm_config)
+
+        self.assertEqual(manager.passes, [])
+
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_fuse_gemm_comms_registers_pattern_matcher_pass(self, mock_platform):
         vllm_config = VllmConfig()
         vllm_config.model_config = MagicMock(dtype=torch.bfloat16)

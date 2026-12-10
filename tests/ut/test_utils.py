@@ -286,6 +286,15 @@ class TestUtils(TestBase):
         with mock.patch("vllm_ascend.ascend_config.get_ascend_config", return_value=ascend_config):
             self.assertTrue(utils.enable_pcp_o_proj_weight_sharding())
 
+    def test_is_moe_model_without_model_config_is_not_cached(self):
+        # Upstream unit tests run under a VllmConfig that carries no model
+        # metadata. The answer must not be cached: a real config can follow.
+        from vllm.config import VllmConfig
+
+        with mock.patch.object(utils, "_IS_MOE_MODEL", None):
+            self.assertFalse(utils.is_moe_model(VllmConfig()))
+            self.assertIsNone(utils._IS_MOE_MODEL)
+
     def test_vllm_version_is(self):
         with mock.patch.dict(os.environ, {"VLLM_VERSION": "1.0.0"}):
             with mock.patch("vllm.__version__", "1.0.0"):
