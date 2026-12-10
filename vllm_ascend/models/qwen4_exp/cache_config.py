@@ -375,9 +375,21 @@ def build_qwen4_kv_cache_layout(
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
     for group_id, group in enumerate(kv_cache_groups):
+        is_draft = getattr(group, "is_eagle_group", False)
+        manager_config = getattr(group, "manager_config", None)
+        is_dflash_window = False
+        if manager_config is not None:
+            # Native groups retain the draft allocation policy, rather than
+            # the legacy group-level EAGLE flag.
+            from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+            is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
         for layer_name, spec in get_group_layer_layouts(group).items():
             owner_group_ids[layer_name] = group_id
-            role = _classify_spec(layer_name, spec, getattr(group, "is_eagle_group", False))
+            if is_dflash_window and type(spec) is AttentionSpec:
+                role = HIDDEN
+            else:
+                role = _classify_spec(layer_name, spec, is_draft or is_dflash_window)
             if role is None:
                 unknown.append((layer_name, spec))
             else:

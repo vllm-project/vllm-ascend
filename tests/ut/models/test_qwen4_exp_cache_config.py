@@ -225,6 +225,28 @@ def test_dflash2_sliding_window_layers_use_private_cache_storage() -> None:
         build_qwen4_kv_cache_layout(target_groups, num_blocks=3)
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Requires native vLLM cache groups")
+def test_native_sliding_window_group_uses_draft_manager_policy() -> None:
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    layer = "model.layers.48.self_attn.attn"
+    attention = AttentionSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    draft = DFlashSlidingWindowManager.layer_config(attention, sliding_window=1024)
+    draft_group = KVCacheGroup.from_layers({layer: draft})
+    layout = build_qwen4_kv_cache_layout(_groups() + [draft_group], num_blocks=3)
+    assert layout is not None
+    assert layout.owner(layer).role == HIDDEN
+
+    target = SlidingWindowManager.layer_config(attention, sliding_window=1024)
+    target_group = KVCacheGroup.from_layers({layer: target})
+    with pytest.raises(ValueError, match="unsupported"):
+        build_qwen4_kv_cache_layout(_groups() + [target_group], num_blocks=3)
+
+
 def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded() -> None:
     num_blocks = 3
     layout = build_qwen4_kv_cache_layout(
