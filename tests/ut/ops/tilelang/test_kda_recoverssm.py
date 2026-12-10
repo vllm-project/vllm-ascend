@@ -3,7 +3,7 @@
 """CPU contracts that do not require compiling the Verify operator."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
@@ -39,7 +39,6 @@ def case(monkeypatch):
         out=torch.empty_like(v),
         decay_cache=torch.empty(shape, dtype=q.dtype),
         normalized_key_cache=torch.empty(shape, dtype=q.dtype),
-        store_raw_gate=False,
     )
     setattr(values["correction_cache"], verify.VERIFY_OWNER_ATTRIBUTE, owner)
     yield owner, values
@@ -52,7 +51,7 @@ def test_mixed_projection_strided_beta_uses_fallback(case, monkeypatch):
     values["raw_beta"] = bfg[..., : owner.heads]
     assert not values["raw_beta"].is_contiguous()
     monkeypatch.setattr(verify.VerifyKernel, "executor", Mock(side_effect=AssertionError("Must not launch")))
-    fallback = Mock(return_value=values["out"])
+    fallback = create_autospec(verify._fallback_verify, return_value=values["out"])
     monkeypatch.setattr(verify, "_fallback_verify", fallback)
     assert verify.kda_recoverssm_verify(**values) is values["out"]
     fallback.assert_called_once()
