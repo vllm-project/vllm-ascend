@@ -305,7 +305,7 @@ Text requests do not require `--limit-mm-per-prompt`, but omitting this flag doe
 
 Deploying the BF16 model on Ascend A2 servers requires at least two nodes. Multi-node deployment on A3 servers without prefill–decode disaggregation is not recommended. Update `WEIGHT_PATH`, `DSPARK_WEIGHT_PATH`, and `LOG_PATH` as described in Section 3.1.
 
-Both examples use a 1024 MiB HCCL buffer as a starting point for expert parallelism and non-hybrid KV cache allocation for the 133,000-token context. See [Section 9.2.2](#922-workload-specific-tuning) for buffer tuning.
+Both examples set `HCCL_BUFFSIZE=1024` to use a 1024 MB buffer for expert-parallel communication. They pass `--disable-hybrid-kv-cache-manager` to use non-hybrid KV cache allocation for the 133,000-token context. See [Section 9.2.2](#922-workload-specific-tuning) for buffer tuning.
 
 Before running either node's deployment command, define the following variables in its container shell. Use the same `NODE0_IP` and `NODE1_IP` values on both nodes, set to their reachable communication IPs. Set `NETWORK_INTERFACE` to the current node's communication NIC name (for example, `eth0`); HCCL and Gloo use it directly. The commands below derive `local_ip` and `node0_ip` from these variables.
 
