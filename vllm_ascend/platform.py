@@ -40,6 +40,7 @@ from vllm_ascend.ascend_config import (
     is_draft_config_context,
     validate_expert_placement_path,
 )
+from vllm_ascend.compilation.constants import ACTIVATION_QUANT_DECODE_MAX_TOKENS
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -117,7 +118,6 @@ _V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_pla
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
-_ACTIVATION_QUANT_DECODE_MAX_TOKENS = 128
 
 
 def _split_visible_devices(value: str) -> list[str]:
@@ -1902,11 +1902,11 @@ def _add_activation_quant_decode_split(vllm_config: VllmConfig) -> None:
         return
 
     max_tokens = getattr(vllm_config.scheduler_config, "max_num_batched_tokens", None)
-    if not isinstance(max_tokens, int) or max_tokens <= _ACTIVATION_QUANT_DECODE_MAX_TOKENS:
+    if not isinstance(max_tokens, int) or max_tokens <= ACTIVATION_QUANT_DECODE_MAX_TOKENS:
         return
 
     endpoints = list(getattr(compilation_config, "compile_ranges_endpoints", None) or [])
-    endpoints.extend((_ACTIVATION_QUANT_DECODE_MAX_TOKENS, max_tokens))
+    endpoints.extend((ACTIVATION_QUANT_DECODE_MAX_TOKENS, max_tokens))
     compilation_config.compile_ranges_endpoints = sorted(set(endpoints))
 
 

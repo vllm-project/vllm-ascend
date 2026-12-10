@@ -1,6 +1,6 @@
 pr: 25219
 entries:
   - category: performance
-    text: For BF16 Ascend W8A8 Dynamic dense models with `fuse_act_quant` enabled, decode now replaces the BF16 quantized matmul -> SwiGLU -> dynamic-quant chain with one INT32 matmul and a fused dequant/SwiGLU/quant kernel, avoiding the gate/up intermediate materialization while prefill keeps the original path. On A3 with Qwen3-8B at TP1, 10 concurrency, and 1024/128 tokens, output throughput improved from 620.36 to 649.94 tok/s (+4.77%) and median TPOT from 13.65 to 13.03 ms (-4.54%).
+    text: For Qwen3 dense W8A8 Dynamic models running in BF16 with `pass_config.fuse_act_quant` enabled, compile-time decode graphs of at most 128 tokens now replace the BF16 quantized matmul -> SwiGLU -> dynamic-quant chain with an INT32 matmul followed by one fused dequant/SwiGLU/quant kernel, avoiding the gate/up intermediate materialization. Prefill and larger compile ranges keep the original path. On A3 with Qwen3-8B at TP1, 10 concurrency, and 1024/128 tokens, output throughput improved from 620.36 to 649.94 tok/s (+4.77%) and median TPOT from 13.65 to 13.03 ms (-4.54%).
     model: qwen3-8b
     hardware: [A3]

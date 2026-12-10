@@ -28,14 +28,6 @@ def pass_module():
             del sys.modules["npugraph_ex"]
 
 
-def test_registers_pattern_once(pass_module):
-    config = MagicMock()
-    config.model_config.dtype = torch.bfloat16
-    with patch.object(pass_module.QuantMatmulDequantSwigluQuantPattern, "register", autospec=True) as register:
-        pass_module.ActivationQuantFusionPass(config)
-    register.assert_called_once()
-
-
 def test_fuses_dense_w8a8_decode_chain(pass_module):
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
@@ -77,10 +69,15 @@ def test_fuses_dense_w8a8_decode_chain(pass_module):
     assert torch.ops.npu.npu_dynamic_quant.default not in targets
 
 
-def test_only_applies_to_decode_range(pass_module):
-    with patch.object(pass_module.QuantMatmulDequantSwigluQuantPattern, "register"):
+def test_registers_pattern_and_only_applies_to_decode_range(pass_module):
+    with patch.object(
+        pass_module.QuantMatmulDequantSwigluQuantPattern,
+        "register",
+        autospec=True,
+    ) as register:
         pass_ = pass_module.ActivationQuantFusionPass(MagicMock(model_config=MagicMock(dtype=torch.bfloat16)))
 
+    register.assert_called_once()
     assert pass_.is_applicable_for_range(Range(1, 128))
     assert not pass_.is_applicable_for_range(Range(1, 129))
 

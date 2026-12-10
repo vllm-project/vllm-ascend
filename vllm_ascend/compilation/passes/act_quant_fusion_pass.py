@@ -10,17 +10,16 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import Range
 from vllm.logger import logger
 
+from vllm_ascend.compilation.constants import ACTIVATION_QUANT_DECODE_MAX_TOKENS
 from vllm_ascend.compilation.passes.base_pattern import BasePattern
 from vllm_ascend.compilation.passes.utils.npugraph_ex_utils_check import extra_stream_scope_check
-
-DECODE_FUSION_MAX_TOKENS = 128
 
 
 def _shape_within_decode_budget(shape) -> bool:
     if not shape:
         return False
     token_count = math.prod(int(dim) for dim in shape[:-1])
-    return token_count <= DECODE_FUSION_MAX_TOKENS
+    return token_count <= ACTIVATION_QUANT_DECODE_MAX_TOKENS
 
 
 def _activation_quant_extra_check(match) -> bool:
@@ -132,4 +131,4 @@ class ActivationQuantFusionPass(VllmInductorPass):
     def is_applicable_for_range(self, compile_range: Range) -> bool:
         # The fused form is faster only for small decode batches. Larger
         # compilations keep the original three-op path.
-        return compile_range.end <= DECODE_FUSION_MAX_TOKENS
+        return compile_range.end <= ACTIVATION_QUANT_DECODE_MAX_TOKENS
