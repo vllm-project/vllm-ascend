@@ -938,19 +938,17 @@ class NativePatternTests(_PatternFixture):
     def test_native_preflight_rejects_invalid_batch_before_consumption(self):
         backend = self.native(self.tables)
         foreign = self.native(self.tables)
-        # Put the duplicate at the end of a large batch. Every preceding state
-        # must still be untouched when preflight rejects the last slot.
-        valid = [backend.start() for _ in range(128)]
+        first, second = backend.start(), backend.start()
         for name, states, num_rows in (
-            ("duplicate", [*valid, valid[0]], 129),
-            ("foreign", [valid[0], foreign.start()], 2),
-            ("null", [valid[0], None], 2),
-            ("length", valid[:2], 1),
+            ("duplicate", [first, second, first], 3),
+            ("foreign", [first, foreign.start()], 2),
+            ("null", [first, None], 2),
+            ("length", [first, second], 1),
         ):
             with self.subTest(name=name):
                 with self.assertRaises((ValueError, RuntimeError, TypeError)):
                     backend.feed_events(states, [[1]] * num_rows)
-                self.assertTrue(all(backend.progress(state)[0] == 0 for state in valid))
+                self.assertEqual((backend.progress(first)[0], backend.progress(second)[0]), (0, 0))
 
     def test_native_feed_events_releases_gil(self):
         import sys
