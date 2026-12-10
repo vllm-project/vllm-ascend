@@ -51,9 +51,7 @@ def test_accepted_path_moves_match_snapshot_reference(budget):
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[SimpleNamespace(layer_names=["attention"], kv_cache_spec=SimpleNamespace())],
         ),
-        block_tables=SimpleNamespace(
-            block_tables=[SimpleNamespace(gpu=block_table)], kernel_block_sizes=[block_size]
-        ),
+        block_tables=SimpleNamespace(block_tables=[SimpleNamespace(gpu=block_table)], kernel_block_sizes=[block_size]),
         cudagraph_manager=SimpleNamespace(hidden_states=query_rows, aux_hidden_states=[]),
     )
     batch = SimpleNamespace(

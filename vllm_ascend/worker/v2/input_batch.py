@@ -18,7 +18,7 @@
 #
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import numpy as np
 import torch
@@ -30,6 +30,11 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import vllm_version_is
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance, TreeLayout
+
 
 class _MambaPrefillCheckpointFields(TypedDict, total=False):
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None
@@ -40,11 +45,6 @@ def mamba_prefill_checkpoint_fields(
 ) -> _MambaPrefillCheckpointFields:
     checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
     return {"mamba_prefill_checkpoints": checkpoints}
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-
-    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance, TreeLayout
 
 
 class AscendInputBuffers(InputBuffers):
