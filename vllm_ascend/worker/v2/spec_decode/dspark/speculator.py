@@ -265,7 +265,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
             self.attn_backends = attn_backends
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-                self.attn_groups, inspect_mla_builders=not self.context_kv_only
+                self.attn_groups
             )
             install_ascend_dflash_input_preparation()
 

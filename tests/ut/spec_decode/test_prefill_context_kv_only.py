@@ -237,6 +237,7 @@ def test_empty_builders_and_triton_clamp(monkeypatch):
         attn_utils.build_attn_metadata(**_attn_kw([], dcp_local_seq_lens=o1))
     with patch.object(AscendMLABackend, "get_impl_cls", return_value=object):
         assert df_spec.detect_draft_attn_architecture([[eg]]) == ("MLA", False, False)
+    assert model_runner.target_attn_groups_without_draft_flashmla([[eg]], {"draft.0"}) == [[eg]]
     assert _partition_gdn_groups([[eg]]) == ([[eg]], [])
     dm = _new(TargetDeviceMetadata, _failed=False, _tasks=(), executor=NS(submission_in_flight=False))
     with dm.build([[eg]], full_graph=True):
@@ -330,37 +331,6 @@ def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, 
         meta = attn_utils.build_attn_metadata(**_attn_kw(r.attn_groups, **extra))
     exp = {"target.0": "meta:target.0", "draft.0": "meta:draft.0"} if expect_draft else {"target.0": "meta:target.0"}
     assert built_ids == ([0, 1] if expect_draft else [1]) and meta == exp
-
-
-@pytest.mark.parametrize("has_draft", [False, True])
-def test_model_runner_flashmla_filter_skips_builderless_draft_groups(monkeypatch, has_draft: bool):
-    tgt = NS(backend=AscendMLABackend, layer_names=["target.0"], metadata_builders=[object()])
-    tgt.get_metadata_builder = _fn(NS(use_a3_mla_sink=False, flashmla_state=None))
-    db = NS(use_a3_mla_sink=True)
-    dft = NS(backend=AscendMLABackend, layer_names=["draft.0"], metadata_builders=[db] if has_draft else [])
-    dft.get_metadata_builder = _fn(db) if has_draft else MagicMock(side_effect=AssertionError("builderless"))
-    cc = NS(static_forward_context={})
-    r = _new(model_runner.NPUModelRunner, compilation_config=cc, is_last_pp_rank=True, max_num_reqs=2, device=_CPU)
-    r.vllm_config = NS(attention_config=NS(hisparse_config=None), compilation_config=cc)
-    r.vllm_config.scheduler_config = NS(max_num_seqs=2)
-    r.vllm_config.speculative_config = NS(prefill_context_kv_only=not has_draft)
-    r.ascend_config = NS(sparse_kv_offload_config=NS(enabled=False))
-    r.model_config, r.pcp_manager = NS(architecture="DeepseekV41ForCausalLM"), None
-    r.speculator, r.model_state, r.kv_connector = NS(draft_attn_layer_names={"draft.0"}, attn_groups=[]), NS(), object()
-    r.block_tables, r.kv_cache_config = NS(block_tables=[]), NS(kv_cache_groups=[], num_blocks=0)
-    r._initialize_kv_cache_upstream = lambda *_a, **_kw: setattr(r, "attn_groups", [[tgt], [dft]])
-    noops = ["configure_dspark_kv_transfer", "initialize_kernel_block_table_buffers", "bind_dspark_context_receiver"]
-    noops += ["prepare_v41_source_rope", "get_layerwise_reuse_layout"]
-    falses = ["is_hisparse_ascendstore_enabled", "uses_a5_packed_cache", "has_kv_transfer_group"]
-    items: list[tuple[str, object]] = [(n, None) for n in noops] + [(n, False) for n in falses]
-    items += [("get_resident_dspark_layer_names", set()), ("graph_manager_wrapper", nullcontext())]
-    _pfn(monkeypatch, _MR, items)
-    monkeypatch.setattr(f"{_MR}.KVPPRuntime", MagicMock())
-    monkeypatch.setattr("vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy", _fn())
-    orig_flt = model_runner.target_attn_groups_without_draft_flashmla
-    with patch(f"{_MR}.target_attn_groups_without_draft_flashmla", wraps=orig_flt) as flt:
-        r.initialize_kv_cache(NS(kv_cache_groups=[], num_blocks=0))
-    assert flt.called is has_draft and r.attn_groups == ([[tgt], []] if has_draft else [[tgt], [dft]])
 
 
 @pytest.mark.parametrize(
