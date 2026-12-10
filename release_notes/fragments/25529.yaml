@@ -1,4 +1,4 @@
-pr: TBD
+pr: 25529
 entries:
   - category: performance
     text: Qwen4-35B-A3B on Ascend 950 can opt into an online-quantized FP8 draft lm_head (draft_lm_head_quantization="fp8") backed by DeepGEMM by setting VLLM_ASCEND_FP8_DEEP_GEMM=1. High-concurrency decode improves (C16 +7%) while single-stream and cold-prefix decode regress (C1 -11%), so the option stays off by default.
