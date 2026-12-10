@@ -92,6 +92,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
     is_qsa_hisparse_enabled,
+    preserve_qsa_pd_indexer_pages,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -198,6 +199,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if groups is None:
                 groups = super().get_kv_cache_groups(vllm_config, configs)
+                groups = preserve_qsa_pd_indexer_pages(vllm_config, groups, configs)
             return _apply_hisparse_ascendstore_admission(vllm_config, groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
