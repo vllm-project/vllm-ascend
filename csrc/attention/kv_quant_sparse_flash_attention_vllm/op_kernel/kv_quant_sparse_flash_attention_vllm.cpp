@@ -14,6 +14,7 @@
  */
 
 #include "kernel_operator.h"
+#include "kv_quant_sparse_flash_attention_vllm_tiling_data.h"
 #include "kv_quant_sparse_flash_attention_vllm_template_tiling_key.h"
 #if (__CCE_AICORE__ == 310)
 #include "arch35/kv_quant_sparse_flash_attention_vllm_kernel_mla.h"
@@ -127,6 +128,7 @@ kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key,
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 
     TPipe tPipe;
+    REGISTER_TILING_DEFAULT(KvQuantSparseFlashAttentionVllmTilingDataMla);
     __gm__ uint8_t *user = GetUserWorkspace(workspace);
 #if (__CCE_AICORE__ == 310)
     DispatchKernelDtype310<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, IS_SPLIT_G>(
