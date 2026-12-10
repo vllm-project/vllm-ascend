@@ -664,6 +664,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
             global_metadata.swa.num_prefills
             and self.multistream_dsv4_dsa_overlap
             and getattr(attn, "packed_cache_ops", None) is None
+            and get_pcp_replay_broadcast() is None
         ):
 
             def start_write(kv: torch.Tensor) -> Callable[[], None]:
