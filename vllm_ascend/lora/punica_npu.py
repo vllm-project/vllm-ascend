@@ -26,6 +26,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._max_num_batched_tokens = max_num_batched_tokens
         self._lora_shrink_buffers: dict[tuple[int, int], torch.Tensor] = {}
         self._lora_triton_workspaces: dict[int, torch.Tensor] = {}
+        # add_lora_logits maps the prompt-logit rows that fall outside the
+        # per-request sampler mapping; one reusable buffer keeps that path free
+        # of per-step allocations.
+        self._logits_indices_buffer = torch.full(
+            (max_num_batched_tokens,),
+            -1,
+            dtype=torch.long,
+            device=device,
+        )
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
@@ -623,13 +632,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # per token instead, and reading past that region returns the
         # torch.empty leftovers -> bgmv faults. Those extra rows are prompt
         # tokens, so take them from the per-token mapping; anything it does not
-        # cover stays -1 (skipped by the kernels).
+        # cover is reset to -1 (skipped by the kernels) in the reusable buffer.
         if x.size(0) <= (self.indices_len[1] or 0):
             indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
         else:
-            indices = torch.full((x.size(0),), -1, dtype=torch.long, device=self._sampler_indices.device)
+            indices = self._logits_indices_buffer[: x.size(0)]
             token_len = min(x.size(0), self.indices_len[0] or 0)
             indices[:token_len].copy_(self._token_lora_indices[:token_len])
+            indices[token_len:].fill_(-1)
 
         if y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).
