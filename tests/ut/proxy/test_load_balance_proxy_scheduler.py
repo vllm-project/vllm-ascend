@@ -75,3 +75,28 @@ def test_failed_reassignment_releases_previous_decoder_once(monkeypatch, failure
     decoder_state = scheduler.decoders[decoder["key"]]
     assert decoder_state.active_tokens == 0.0
     assert scheduler.request_num == 0
+
+
+def test_prefill_score_prefers_forwarded_token_count():
+    """A base64 image inflates the body without inflating the token count."""
+    body_bytes = 232 * 1024
+    assert proxy.calculate_prefill_score(body_bytes, prompt_tokens=8000) == pytest.approx(
+        proxy.calculate_prefill_score(32 * 1024, prompt_tokens=8000)
+    )
+    assert proxy.calculate_prefill_score(body_bytes, prompt_tokens=8000) < proxy.calculate_prefill_score(body_bytes)
+
+
+def test_prefill_score_adds_attention_term_for_long_prompts():
+    linear_128k = 131072 * 0.0345 + 120.0745
+    assert proxy.calculate_prefill_score(0, prompt_tokens=131072) > linear_128k * 1.2
+    linear_1k = 1024 * 0.0345 + 120.0745
+    assert proxy.calculate_prefill_score(0, prompt_tokens=1024) == pytest.approx(linear_1k, rel=0.01)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("8000", 8000), ("0", None), ("-3", None), ("abc", None), (None, None)],
+)
+def test_prompt_tokens_header_parsing(raw, expected):
+    headers = {} if raw is None else {"X-Prompt-Tokens": raw}
+    assert proxy.prompt_tokens_from_headers(headers) == expected

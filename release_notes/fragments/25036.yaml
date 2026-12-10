@@ -1,0 +1,8 @@
+pr: 25036
+entries:
+  - category: feature
+    text: >-
+      The PD proxy can score prefill load from the optional `X-Prompt-Tokens`
+      header instead of the request body size, and adds a quadratic attention
+      term for long prompts. Clients that do not send the header keep the
+      previous byte-based estimate.
