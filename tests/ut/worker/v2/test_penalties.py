@@ -21,8 +21,8 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from vllm_ascend.worker.v2.sample import penalties
-from vllm_ascend.worker.v2.sample.penalties import VOCAB_BLOCK_SIZE, apply_penalties
+from vllm_ascend.ops.triton.sample import penalties
+from vllm_ascend.ops.triton.sample.penalties import VOCAB_BLOCK_SIZE, apply_penalties
 
 # Positional arguments the launcher passes, after the pointer/stride block.
 _VOCAB_SIZE_ARG = -3
