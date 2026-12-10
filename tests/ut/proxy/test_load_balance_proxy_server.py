@@ -121,16 +121,21 @@ def _wait_health(url: str, timeout: int = 30) -> bool:
 
 
 def _kill_port(port: int) -> None:
-    """Kill any process listening on *port* (uses netstat; lsof may not exist)."""
+    """Kill any process listening on *port*.
+
+    The CI image ships no ``netstat``/``lsof``/``ss``, so resolve the owning
+    pid through psutil. A proxy left behind by an aborted run otherwise keeps
+    the fixed port bound across attempts and every later fixture fails to bind.
+    """
     try:
-        out = subprocess.check_output(["netstat", "-tlnp"], stderr=subprocess.DEVNULL, text=True)
-        for line in out.splitlines():
-            if f":{port} " in line and "LISTEN" in line:
-                pid = line.split()[-1].split("/")[0]
+        connections = psutil.net_connections(kind="tcp")
+    except (psutil.Error, OSError):
+        return
+    for conn in connections:
+        if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:
+            if conn.pid:
                 with contextlib.suppress(Exception):
-                    os.kill(int(pid), signal.SIGKILL)
-    except Exception:
-        pass
+                    os.kill(conn.pid, signal.SIGKILL)
 
 
 def _post(
@@ -1154,7 +1159,10 @@ def test_worker_connections_restart_and_shutdown(tmp_path, shared_listener):
         "    if sys.argv[3] == 'shared': proxy.supports_worker_listeners = lambda host: False\n"
         "    proxy.run_worker_listeners('probe:create_app', host='127.0.0.1', port=int(sys.argv[1]), workers=4)\n"
     )
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(PROXY_SCRIPT.parent), os.environ.get("PYTHONPATH", "")]))
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(tmp_path), str(PROXY_SCRIPT.parent), os.environ.get("PYTHONPATH", "")]),
+    )
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
         port = available.getsockname()[1]

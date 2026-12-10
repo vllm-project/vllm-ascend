@@ -139,7 +139,9 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state._suspended = False
         state.parallel_config = SimpleNamespace(
             enable_elastic_ep=False,
-            eplb_config=SimpleNamespace(log_balancedness_interval=1),
+            # main's EplbConfig gained ``rebalance``; keep the mock matching
+            # the upstream contract on both lanes (release ignores the field).
+            eplb_config=SimpleNamespace(log_balancedness_interval=1, rebalance=True),
         )
         state.device = torch.device("cpu")
         state.model_states = {}
@@ -149,7 +151,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state.expert_load_window_step = 0
         state.expert_load_window_size = 2
         state.should_record_tensor = None
-        state._should_record_value = None
+        state._should_record_value = None  # type: ignore[assignment]
         state._has_fresh_recorded_load = False
         return state
 

@@ -43,8 +43,12 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
         seen.append(("output", context.attn_metadata))
         return hidden * 3, None
 
-    layer.projection_tp = SimpleNamespace(project=project)
-    layer._forward_core, layer.o_norm, layer.o_proj = core, norm, output_projection
+    layer.projection_tp = SimpleNamespace(project=project)  # type: ignore[assignment]
+    layer._forward_core, layer.o_norm, layer.o_proj = (  # type: ignore[method-assign]
+        core,
+        norm,
+        output_projection,
+    )
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     name = "glm5next_kda_forward_with_output" if needs_output_buffer else "glm5next_kda_forward"
     library = torch.library.Library("vllm", "IMPL", "CPU")
@@ -70,7 +74,7 @@ def test_projection_tp_all_empty_skips_core_and_output(monkeypatch, needs_output
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "empty_projection_tp"
-    layer.projection_tp = SimpleNamespace(project=lambda owner, hidden: None)
+    layer.projection_tp = SimpleNamespace(project=lambda owner, hidden: None)  # type: ignore[assignment]
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={}))
     hidden = torch.empty(0, 4)
     output = torch.empty_like(hidden) if needs_output_buffer else None
@@ -82,7 +86,7 @@ def test_projection_tp_all_empty_skips_core_and_output(monkeypatch, needs_output
 
 
 def test_glm_kda_backend_declares_pcp_support() -> None:
-    backend = model_kda.Glm5NextLinearAttention.get_attn_backend(None)
+    backend = model_kda.Glm5NextLinearAttention.get_attn_backend(None)  # type: ignore[arg-type]
 
     assert backend.supports_pcp()
     assert not model_kda.AscendGDNHostMetadataBackend.supports_pcp()
@@ -128,7 +132,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         projected[:, 0] = x[:, 0]
         return projected, None
 
-    layer.in_proj_qkvbfg_a = project
+    layer.in_proj_qkvbfg_a = project  # type: ignore[assignment]
     layer.f_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     # The gated norm runs directly inside the unified custom op.
@@ -158,7 +162,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         core_attn_out[0, :, 0, 0] = qkv_proj_states[:, 0]
         core_attn_out[0, :, 0, 1].zero_()
 
-    layer._forward_core = run_kda
+    layer._forward_core = run_kda  # type: ignore[method-assign]
     mixed = is_prefilling == [False, True]
     gathered_rows = [0, 1, 2, 5, 0, 1, 3, 4] if mixed else [0, 1, 6, -1, 2, 3, 4, 5]
     restore = [0, 1, 2, 6, 7, 3] if mixed else [0, 1, 4, 5, 6, 7, 2]
@@ -224,7 +228,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     layer.pcp_size, layer.pcp_rank = 2, rank
     layer.projection_tp = None
     layer.local_projection_size, layer.local_num_heads, layer.head_dim = 2, 1, 2
-    layer.in_proj_qkvbfg_a = lambda x: (torch.nn.functional.pad(x, (0, 9)), None)
+    layer.in_proj_qkvbfg_a = lambda x: (torch.nn.functional.pad(x, (0, 9)), None)  # type: ignore[assignment]
     layer.f_b_proj = layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     layer.o_norm = lambda output, gate: output
     layer.o_proj = lambda x: (x, None)
@@ -242,7 +246,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
             state[req] = state.get(req, 0) + qkv_proj_states[row, 0].item()
             core_attn_out[0, row, 0, 0] = state[req]
 
-    layer._forward_core = recurrent
+    layer._forward_core = recurrent  # type: ignore[method-assign]
     steps = [
         (["a", "b", "c"], [10, 20, 30], [0, 2, 1, 0], [0, 2, 1], [10, 20, 30]),
         (["b", "c"], [1, 2], [0, 1], [0, 1], [21, 32]),
@@ -320,7 +324,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     state_shape = (8, 384, 6) if dim_first else (8, 6, 384)
     layer.kv_cache = (torch.zeros(state_shape, dtype=torch.bfloat16), torch.zeros(8, 1, 128, 128))
     layer.recoverssm_records = (
-        SimpleNamespace(
+        SimpleNamespace(  # type: ignore[assignment]
             correction=torch.zeros(1, 1, 2, 128),
             key_gate=torch.zeros(1, 1, 2, 256, dtype=torch.bfloat16),
             decay_cache=None,
@@ -501,7 +505,8 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     monkeypatch.setattr(model_kda, "recurrent_kda", recurrent)
 
     def verify(q, k, v, gate, beta, a_log, bias, bound, state, correction, kg, starts, indices, capacity, **kwargs):
-        assert correction is layer.recoverssm_records.correction and kg is layer.recoverssm_records.key_gate
+        assert correction is layer.recoverssm_records.correction  # type: ignore[union-attr]
+        assert kg is layer.recoverssm_records.key_gate  # type: ignore[union-attr]
         assert capacity == 2 and a_log.shape == (1,)
         torch.testing.assert_close(indices, metadata.spec_state_indices_tensor[:, 0])
         assert state is layer.kv_cache[1]

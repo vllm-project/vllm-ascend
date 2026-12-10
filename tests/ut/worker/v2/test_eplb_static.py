@@ -93,6 +93,9 @@ def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLB
         num_ubatches=1,
         eplb_config=SimpleNamespace(
             policy="stair",
+            # main's EplbConfig gained ``rebalance``; keep the mock matching
+            # the upstream contract on both lanes (release ignores the field).
+            rebalance=True,
             log_balancedness=log_balancedness,
             log_balancedness_interval=2,
             step_interval=10,

@@ -295,8 +295,8 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
         if failure == "replay":
             raise RuntimeError("replay")
 
-    manager._updatable_graph_replay = replay
-    manager._graph_relay = replay
+    manager._updatable_graph_replay = replay  # type: ignore[method-assign]
+    manager._graph_relay = replay  # type: ignore[method-assign]
     assert not is_forward_context_available()
     desc = SimpleNamespace(num_tokens=8, cg_mode=CUDAGraphMode.FULL)
     if failure is None:
@@ -314,6 +314,8 @@ def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
 
     manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
     manager.update_stream = Mock()
+    # __init__ always sets this optional recovery-tracking set; the bare
+    # object must carry it too or run_fullgraph's guard raises.
     manager.recovery_replayed_graphs = None
     prepare_engram = Mock()
     manager.model_runner = SimpleNamespace(
@@ -328,7 +330,7 @@ def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
     monkeypatch.setattr(graph_mod, "_get_graph_update_backend", lambda *args: object())
     monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: True)
     monkeypatch.setattr(graph_mod, "set_forward_context", Mock(side_effect=AssertionError("unexpected context")))
-    manager._updatable_graph_replay = Mock()
+    manager._updatable_graph_replay = Mock()  # type: ignore[method-assign]
     manager.run_fullgraph(SimpleNamespace(num_tokens=32, cg_mode=CUDAGraphMode.FULL))
     prepare_engram.assert_not_called()
     manager._updatable_graph_replay.assert_called_once()
