@@ -75,6 +75,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
+| `pivot_config`                     | dict | `{}`    | Opt-in PIVOT query-group indexing for BF16 sparse attention on Ascend 910B and 910C. See <a href="#pivot_config">pivot_config</a>. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
@@ -367,6 +368,23 @@ Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use
 | `posterior_threshold`   | float | `0.95`  | Upper bound for the entropy-adjusted acceptance threshold. Must be in (0, 1]. The effective threshold is `min(exp(-entropy * posterior_alpha), posterior_threshold)`. |
 | `posterior_alpha`       | float | `0.4`   | Scaling factor for entropy in the threshold computation. Must be >= 0. Higher values make the threshold more sensitive to entropy — high-entropy tokens become much easier to accept, improving performance but reducing precision. |
 
+<span id="pivot_config"></span>**pivot_config**
+
+PIVOT replaces the native per-query indexer pass with one shared candidate screen over a group of consecutive queries, either reusing the shared Top-2048 directly or re-scoring a 4,096-candidate set per query. It applies to BF16 sparse attention on Ascend 910B and 910C and leaves every other batch on the native indexer.
+
+> **Note**: PIVOT trades a bounded amount of selection precision for fewer indexer passes. Reuse emits one Top-2048 row per group, and Refine re-ranks the shared candidates per query, so the selected keys can differ from the native indexer and downstream accuracy must be validated for the target weights. Quantized attention, PCP-sharded batches and other layouts that need native per-query indices keep the fallback, so enabling the feature does not guarantee it runs on every batch.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enabled`          | bool | `False` | Whether to enable PIVOT for eligible batches. |
+| `mode`             | str  | `"refine"` | Use `"reuse"` for one shared Top-2048 per group, `"refine"` for per-query reranking of the 4,096 shared candidates, or `"mtp_weighted_reuse"` for Reuse with a confidence-weighted decode query. |
+| `enable_decode`    | bool | `True`  | Whether PIVOT applies to eligible grouped decode batches. |
+| `prefill_group_size` | int | `0`   | Number of consecutive queries per prefill group. `0` disables grouped prefill. Refine supports groups of 2 to 16 and Reuse supports groups of 1 to 16. |
+
+For example, pass `--additional-config '{"pivot_config": {"enabled": true, "mode": "refine", "prefill_group_size": 4}}'`.
+
+`mtp_weighted_reuse` requires DSpark with a trained, enabled confidence head. In each matching full-width verification group, the anchor has weight 1 and each draft query has its predicted acceptance probability as weight. Reuse takes the normalized weighted mean. PCP replicates the confidence from the draft-token source, and PP relays it from the last stage. Prefill and decode steps without matching confidence use ordinary Reuse. Layouts that require the native indexer, including PCP-sharded batches, keep that fallback.
+
 **scheduler_config.short_request_first_config**
 
 ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous scheduling on prefill and PD-mixed paths. It can be combined with profiling-chunk scheduling, but it does not support batch-job-aware or PD-disaggregated D-node scheduling. See [ShortRequestFirst Prefill Scheduling](../feature_guide/short_request_first.md) for usage, behavior, and tuning guidance.
@@ -471,6 +489,11 @@ An example of additional configuration is as follows:
         "enable_entropy_verify": True,
         "posterior_threshold": 0.95,
         "posterior_alpha": 0.4,
+    },
+    "pivot_config": {
+        "enabled": True,
+        "mode": "refine",
+        "prefill_group_size": 4,
     },
     "refresh": False
 }

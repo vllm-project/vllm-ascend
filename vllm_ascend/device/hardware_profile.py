@@ -65,6 +65,8 @@ class HardwareCapability(Enum):
     BGMV_SGMV_META_REGISTRATION = auto()
     # SK scatter kernel for paged cache writes (A2/A3/A5 ABI).
     SCATTER_ND_CACHE_STORE = auto()
+    # PIVOT Coarse and Refine are packaged for BF16 indexing on A2 and A3.
+    PIVOT_BF16_INDEXER = auto()
     # Extend SK cache writes to non-overlapping row-strided destinations.
     # A5 is excluded until arch35 handles their storage bounds correctly.
     SCATTER_ND_STRIDED_CACHE_STORE = auto()
@@ -412,6 +414,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
         HardwareCapability.NPUGRAPH_EX,
         HardwareCapability.PAGED_ATTENTION,
+        HardwareCapability.PIVOT_BF16_INDEXER,
         HardwareCapability.RUNTIME_CUSTOM_OPS,
         HardwareCapability.SFA_NOPE_PROLOG_V3,
         HardwareCapability.SCATTER_ND_CACHE_STORE,

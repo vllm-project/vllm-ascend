@@ -229,6 +229,10 @@ a3-560t:
         os: linux-aarch64-a3-800i-16
         config_file_path: GLM-5.2-W4A8C8-SFA-DCP.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
+      - name: glm-5.2-w4a8c8-mtp-pivot-refine
+        os: linux-aarch64-a3-800i-16
+        config_file_path: GLM-5.2-W4A8-MTP-PIVOT-A3.yaml
+        config_base_path: tests/SIT/cases/models/configs/GLM
       - name: DeepSeek-V4-Flash-w8a8-sleep-wakeup
         os: linux-aarch64-a3-800i-16
         config_file_path: DeepSeek-V4-Flash-w8a8-sleep-wakeup.yaml
