@@ -6,14 +6,12 @@ import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import (
-    KVCacheGroupSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-)
+from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.base import TestBase
+from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -44,13 +42,15 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         ),
         patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
         patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
-        patch("vllm_ascend.worker.worker.set_random_seed"),
+        patch("vllm_ascend.worker.worker.set_random_seed", side_effect=lambda seed: events.append(("seed", seed))),
+        patch("vllm_ascend.worker.worker.freeze_gc_heap", side_effect=lambda: events.append(("freeze_gc",))),
     ):
         profile.return_value.supports.return_value = False
         NPUWorker.compile_or_warm_up_model(worker)
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
     if not enforce_eager:
         expected.append(("capture",))
+    expected.extend([("seed", 0), ("freeze_gc",)])
     assert events == expected
 
 
@@ -73,11 +73,13 @@ def test_triton_warmup_failure_prevents_capture():
             "vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup",
             side_effect=RuntimeError("KDA compilation failed"),
         ),
+        patch("vllm_ascend.worker.worker.freeze_gc_heap") as freeze_gc_heap,
         pytest.raises(RuntimeError, match="KDA compilation failed"),
     ):
         NPUWorker.compile_or_warm_up_model(worker)
     assert worker.model_runner._dummy_run.call_args_list == [call(4), call(2)]
     worker.model_runner.capture_model.assert_not_called()
+    freeze_gc_heap.assert_not_called()
 
 
 class TestNPUWorkerV2(TestBase):
@@ -136,6 +138,7 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config = MagicMock()
         worker.vllm_config.model_config.enable_sleep_mode = False
         worker.vllm_config.weight_transfer_config = None
+        worker.worker_sentinel = None
         return worker
 
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
@@ -445,9 +448,9 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     worker.start_draft_weight_update()
                     worker.update_weights({})
                     worker.finish_weight_update()
-                # Upstream layerwise FINISH retains the session for finalization;
-                # START/UPDATE errors restore the default receiver immediately.
-                if operation == "finish_weight_update":
+                # The release keeps a failed layerwise FINISH active. Main
+                # ends the session on every failed FINISH so a full retry can start.
+                if operation == "finish_weight_update" and vllm_version_is("0.34.0"):
                     engine.reset_weight_update_target.assert_not_called()
                     assert worker._weight_update_active
                 else:
@@ -526,6 +529,7 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
             "linear_attn": mamba_spec,
         }
     )
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
     for use_sparse in (False, True):
         worker.model_runner = SimpleNamespace(
             supports_standardized_shared_kv_backing=True,

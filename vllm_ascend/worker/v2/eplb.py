@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.eplb.policy import DefaultEplbPolicy
 from vllm.logger import logger
 from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
@@ -31,6 +34,7 @@ from vllm_ascend.distributed.eplb.placement import (
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
+from vllm_ascend.utils import vllm_version_is
 
 
 def is_eplb_load_collection_phase_matched(
@@ -53,6 +57,11 @@ def _unwrap_moe(model: nn.Module) -> nn.Module:
 class AscendEPLBController(EPLBController):
     """Construct Ascend state and apply phase-filtered or static EPLB placement."""
 
+    # Initialized by the upstream constructor; mypy cannot see it because
+    # the parent module is skipped, and both prepare_forward and suppress()
+    # read it.
+    suppressed: bool
+
     def __init__(
         self,
         parallel_config: Any,
@@ -66,19 +75,17 @@ class AscendEPLBController(EPLBController):
         self.mode = ascend_eplb_config.mode
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
-        if parallel_config.enable_eplb and self.mode != "static":
+        self.eplb_policy = None
+        if self.mode == "static":
+            _clear_auto_selected(parallel_config.eplb_config)
+        elif parallel_config.enable_eplb:
             stair_config = resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
-        else:
-            if self.mode == "static":
-                _clear_auto_selected(parallel_config.eplb_config)
-            stair_config = ascend_eplb_config.stair_config
-        self.eplb_policy = (
-            None if self.mode == "static" else create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
-        )
+            self.eplb_policy = create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
         self._load_collection_phase_matched = True
         self._snapshot: dict[str, Any] | None = None
         self._spec_config: Any | None = None
         self._draft_bound = False
+        self._idle_dummy_recording = False
 
     def prepare_load(self) -> None:
         self.state = None
@@ -184,7 +191,9 @@ class AscendEPLBController(EPLBController):
             model_name = None
         if rows:
             if getattr(self.parallel_config.eplb_config, "log_balancedness", False) and self.state is None:
-                self.state = AscendEplbState(self.parallel_config, self.device)
+                # Main eagerly constructs a policy. Static logging only records load.
+                policy = None if vllm_version_is("0.34.0") else DefaultEplbPolicy()
+                self.state = AscendEplbState(self.parallel_config, self.device, policy)
             apply_static_rows_to_model(
                 moe_model,
                 rows,
@@ -258,6 +267,63 @@ class AscendEPLBController(EPLBController):
             state._should_collect_local_load = should_record
             if should_record and not supports_allgather:
                 state._has_fresh_recorded_load = True
+
+    @contextmanager
+    def idle_dummy_recording(self) -> Iterator[None]:
+        """Keep expert-load recording alive across an idle DP dummy forward.
+
+        The lockstep dummy forward an idle DP rank runs still dispatches the
+        tokens the other ranks sent, and the MoE operator counts them against
+        the local experts. Upstream wraps that forward in ``suppress()``
+        because the skip-EPLB branch must not step, but its gate clearing
+        would drop exactly the load the rearrangement needs from the idle
+        replicas. Marking the window lets ``suppress`` keep the record gate
+        untouched while still holding off stepping.
+        """
+        was_recording = self._idle_dummy_recording
+        self._idle_dummy_recording = True
+        try:
+            yield
+        finally:
+            self._idle_dummy_recording = was_recording
+
+    @contextmanager
+    def suppress(self) -> Iterator[None]:
+        """Mirror the upstream suppression onto the host-side record gate.
+
+        Upstream clears ``should_record_tensor`` for the suppressed forwards
+        and restores it afterwards. Dummy forwards never pass through
+        ``prepare_forward``, so ``step`` reads the host mirror instead of the
+        device tensor to decide whether an idle DP rank's dummy counts were
+        actually recorded; keeping the mirror in lockstep avoids a device
+        read on the stepping hot path. An idle dummy forward opts out via
+        ``idle_dummy_recording`` and keeps both gates, since its counts are
+        the load it really executed.
+        """
+        state = self.state
+        if state is None:
+            # No record gate to mirror; upstream still holds off stepping.
+            with super().suppress():
+                yield
+            return
+        if self._idle_dummy_recording:
+            # Hold off stepping without touching the gates: the forward
+            # records with the gate left by the last step, and step() reads
+            # the same value on the host mirror.
+            was_suppressed = self.suppressed
+            self.suppressed = True
+            try:
+                yield
+            finally:
+                self.suppressed = was_suppressed
+            return
+        was_recording = state._should_record_value
+        state._should_record_value = False
+        try:
+            with super().suppress():
+                yield
+        finally:
+            state._should_record_value = was_recording
 
     # The two supported upstream revisions intentionally expose different signatures.
     def setup_from_mapping(

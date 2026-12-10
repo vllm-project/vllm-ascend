@@ -1,0 +1,8 @@
+pr: 21643
+entries:
+  - category: feature
+    text: >-
+      Added Ascend support for ECTieringConnector to reuse multimodal encoder
+      outputs through CPU memory and an optional filesystem cache. Use a paired
+      vLLM version that provides ECTieringConnector and configure secondary_tiers
+      to enable filesystem caching and compatible cache reuse across service restarts.

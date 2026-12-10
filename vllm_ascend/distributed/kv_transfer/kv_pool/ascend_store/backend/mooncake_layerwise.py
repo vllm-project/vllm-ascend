@@ -11,9 +11,10 @@ from copy import copy
 from typing import Any
 
 from vllm.config.utils import hash_config
-from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
 
@@ -47,9 +48,10 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     model = vllm_config.model_config
     partitions = []
     previous_end = 0
+    stage_stride = parallel.tensor_parallel_size * parallel.prefill_context_parallel_size
     for stage in range(parallel.pipeline_parallel_size):
         stage_config = copy(parallel)
-        stage_config.rank = stage * parallel.tensor_parallel_size
+        stage_config.rank = stage * stage_stride
         start, end = model.get_layers_start_end_indices(stage_config)
         if start != previous_end or end <= start:
             raise ValueError("Mooncake PP requires contiguous, nonempty model layer partitions")
@@ -114,7 +116,7 @@ def validate_dcp_groups(kv_cache_config: Any) -> None:
         return None
     group_block_sizes: list[int] = []
     for group in groups:
-        spec = group.kv_cache_spec
+        spec = get_group_layout(group)
         specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
         for sub_spec in specs:
             if isinstance(sub_spec, SlidingWindowSpec):
@@ -154,7 +156,7 @@ def group_block_size_signature(group) -> tuple[int, ...]:
     shape to the set of block sizes it contains rather than reading a single
     representative (which depends on dict order).
     """
-    spec = group.kv_cache_spec
+    spec = get_group_layout(group)
     specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
     return tuple(sorted({int(sub.block_size) for sub in specs}))
 

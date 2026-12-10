@@ -52,6 +52,8 @@ CHECK_IMPORTS = {
         allowed_files={
             # Profiling indexes run in minimal CPU jobs without third-party dependencies.
             "tools/profiling/artifacts.py",
+            # Maintainers run the contributor collector with stock Python, Git and gh.
+            "tools/collect_contributors.py",
             # Cache key preparation and native build wrappers must work before
             # third-party Python build dependencies are installed.
             "csrc/scripts/build_cache.py",
@@ -60,6 +62,9 @@ CHECK_IMPORTS = {
             "tests/e2e/doctests/scripts/doctest_helper.py",
             # Daily Issue updates run in a standalone, standard-library-only CPU job.
             ".github/workflows/scripts/update_daily_issue.py",
+            # Nightly/weekly matrix resolution runs in minimal CPU jobs that
+            # install only PyYAML, before project dependencies (incl. regex).
+            ".github/workflows/scripts/resolve_nightly_tests.py",
             # Artifact naming also runs in minimal CPU jobs without regex installed.
             "tools/profiling/__init__.py",
         },

@@ -1,0 +1,9 @@
+pr: 23968
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a crash that stopped the server when MTP speculative decoding ran with
+      data parallelism greater than one and one DP rank had no requests while another
+      rank was still decoding (MRV2 full-decode graphs). The affected instance no
+      longer exits with "RuntimeError: The expanded size of the tensor" and the API
+      server stays up.

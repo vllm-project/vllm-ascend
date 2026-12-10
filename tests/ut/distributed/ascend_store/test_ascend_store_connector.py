@@ -26,7 +26,8 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
+from vllm.v1.kv_cache_interface import MambaSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     AscendStoreKVEvents,
@@ -194,6 +195,15 @@ class TestLookupKeyServer(unittest.TestCase):
                 socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = response
                 self.assertEqual(client.lookup(48, [b"hash"], [0, 1]), result)
+                # Feed the actual client-generated multipart frame back through the server.
+                self.assertEqual(client.lookup(48, [b"hash"], [0, 1], draft_suffixes=[17]), result)
+                frames = socket.send_multipart.call_args.args[0]
+                socket.recv_multipart.side_effect = [frames, ZMQError("receive failed")]
+                thread.call_args.kwargs["target"]()
+                worker.lookup_scheduler.assert_called_with(
+                    48, [b"hash".hex()], [0, 1], use_layerwise=False, hbm_hit_tokens=0, draft_suffixes=[17]
+                )
+                socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = [b"\x00"]
                 with self.assertRaises(ValidationError):
                     client.lookup(48, [b"hash"])
@@ -268,6 +278,17 @@ class TestLookupKeyServer(unittest.TestCase):
 
 
 class TestAscendStoreConnector(unittest.TestCase):
+    def test_sleep_wake_reaches_worker_store(self):
+        connector = AscendStoreConnector.__new__(AscendStoreConnector)
+        connector.connector_worker = MagicMock()
+        store = connector.connector_worker.m_store
+
+        connector.unregister_kv_caches()
+        store.unregister_kv_caches.assert_called_once_with()
+        store.restore_kv_caches.assert_not_called()
+        connector.restore_kv_caches()
+        store.restore_kv_caches.assert_called_once_with()
+
     def test_hybrid_failures_use_request_results(self):
         for layerwise in (False, True):
             with self.subTest(layerwise=layerwise):

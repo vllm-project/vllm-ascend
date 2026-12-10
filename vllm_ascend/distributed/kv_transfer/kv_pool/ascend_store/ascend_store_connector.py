@@ -63,10 +63,16 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+
 
 def create_kv_pool_scheduler(
     vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None
 ) -> BaseKVPoolScheduler:
+    if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
+        # Shared objects have ordinary block ownership even when their copies
+        # are submitted per layer. Do not enable shared-HBM offload scheduling.
+        return KVPoolScheduler(vllm_config, False, kv_cache_config)
     scheduler_class = LayerwiseKVPoolScheduler if use_layerwise else KVPoolScheduler
     return scheduler_class(vllm_config, use_layerwise, kv_cache_config)
 
@@ -76,6 +82,8 @@ def create_kv_pool_worker(
     use_layerwise: bool,
     kv_cache_config: KVCacheConfig | None = None,
 ) -> BaseKVPoolWorker:
+    if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
+        return KVPoolWorker(vllm_config, False, kv_cache_config)
     worker_class = LayerwiseKVPoolWorker if use_layerwise else KVPoolWorker
     return worker_class(
         vllm_config,
@@ -156,12 +164,15 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
+    shared_pool_enabled = False
+
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        # AscendStore's external coordinator retains the trailing EAGLE-block
-        # drop and prompt-token replay boundaries. It does not propagate the
-        # core lookahead length through its store/lookup masks.
-        return False
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        return extra_config.get("backend", "mooncake").lower() in {
+            "memcache",
+            "mooncake",
+        } and not extra_config.get("use_layerwise", False)
 
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
@@ -179,9 +190,21 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("consumer_is_to_put has been replaced by save_decode_cache")
         if "consumer_is_to_load" in extra_config:
             raise ValueError("consumer_is_to_load has been replaced by enable_lookup")
-        self.use_layerwise = extra_config.get("use_layerwise", False)
+        self.shared_pool_enabled = "store_tp_size" in extra_config
+        if self.shared_pool_enabled:
+            # Import only for the opt-in format; legacy paths do not acquire a
+            # dependency on the new upstream StoreLayout API.
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
+                shared_pool_uses_layerwise,
+                validate_shared_pool,
+            )
+
+            validate_shared_pool(vllm_config, kv_cache_config, worker=role != KVConnectorRole.SCHEDULER)
+            self.use_layerwise = shared_pool_uses_layerwise(vllm_config)
+        else:
+            self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
-        self.supports_attention_prefetch_gate = bool(self.use_layerwise)
+        self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
@@ -211,7 +234,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.backend_class = get_backend_class(self.backend_name) if self.use_layerwise else None
         self.layerwise_data_plane = self.backend_class.layerwise_data_plane if self.backend_class is not None else None
         self.use_block_key_layerwise = self.use_layerwise and self.layerwise_data_plane == "block_key"
-        self.supports_composite_kv_loads = self.use_layerwise and has_shared_kv_sources(vllm_config)
+        self.supports_composite_kv_loads = (
+            self.use_layerwise and not self.shared_pool_enabled and has_shared_kv_sources(vllm_config)
+        )
         self.supports_composite_kv_saves = self.supports_composite_kv_loads
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
 
@@ -246,7 +271,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_cache_config,
             )
             assert self.connector_worker is not None
-            if not self.use_layerwise and vllm_config.parallel_config.rank == 0:
+            if (not self.use_layerwise or self.shared_pool_enabled) and vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(self.connector_worker, vllm_config)
 
     def configure_dspark_prefix_cache(self, vllm_config: VllmConfig) -> bool:
@@ -305,6 +330,14 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     # Scheduler Side Methods
     ############################################################
+
+    def get_loaded_kv_cache_group_ids(self, request):
+        if self.shared_pool_enabled:
+            assert self.connector_scheduler is not None
+            groups = self.connector_scheduler.shared_groups
+            assert groups is not None
+            return tuple(groups["prefix_groups"])
+        return super().get_loaded_kv_cache_group_ids(request)
 
     def set_xfer_handshake_metadata_pp_aware(
         self,
@@ -406,6 +439,14 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
+    def unregister_kv_caches(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.m_store.unregister_kv_caches()
+
+    def restore_kv_caches(self) -> None:
+        assert self.connector_worker is not None
+        self.connector_worker.m_store.restore_kv_caches()
+
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
         """Fence the previous save before this step can reuse KV blocks.
 
@@ -415,8 +456,17 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.wait_for_previous_save()
 
+    def _get_shared_transfer(self) -> "SharedPoolTransfer":
+        assert self.connector_worker is not None
+        transfer = self.connector_worker.shared_pool
+        assert transfer is not None
+        return transfer
+
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
+        if self.shared_pool_enabled:
+            self._get_shared_transfer().prepare_step(connector_metadata)
+            return
         if self.use_layerwise:
             assert self.connector_worker is not None
             # Layerwise hooks need this step's tasks before target forward.
@@ -451,32 +501,31 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if not self.use_layerwise:
             return
         assert self.connector_worker is not None
+        if self.shared_pool_enabled:
+            self._get_shared_transfer().load_layer(layer_name, execution=False)
+            return
         cast(LayerwiseKVPoolWorker, self.connector_worker).wait_for_layer_load_ready(layer_name)
 
     def finish_forward(self) -> None:
-        if self.use_layerwise and self.has_connector_metadata():
+        if self.use_layerwise and not self.shared_pool_enabled and self.has_connector_metadata():
             assert self.connector_worker is not None
             cast(LayerwiseKVPoolWorker, self.connector_worker).load_dflash_draft_kv()
-
-    @staticmethod
-    def _is_deferred_draft_layer(worker: LayerwiseKVPoolWorker, layer_name: str) -> bool:
-        draft_names = getattr(worker, "dflash_draft_layer_names", ())
-        if layer_name in draft_names:
-            return True
-        # DeepSeek V4 hooks can use the attention name for a registered SWA cache.
-        return layer_name.endswith(".self_attn.attn") and layer_name.removesuffix(".attn") + ".swa_cache" in draft_names
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self.use_layerwise:
             return
         assert self.connector_worker is not None
+        if self.shared_pool_enabled:
+            self._get_shared_transfer().load_layer(layer_name)
+            if self._mamba_state is not None:
+                self._mamba_state.do_mamba_copy_for_layer(layer_name)
+            return
         worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
-        # Draft loads run in finish_forward(), after target forward.
-        if self._is_deferred_draft_layer(worker, layer_name):
+        layer = worker._extract_physical_layer_index(layer_name)
+        if layer in getattr(worker, "dflash_draft_layer_indices", ()):
             return
         # PLE and attention can share one physical layer. Load its groups once,
         # then let each cache owner copy its own recurrent state before use.
-        layer = worker._extract_physical_layer_index(layer_name)
         if self._loaded_layer != layer:
             worker.wait_for_layer_load()
             self._loaded_layer = layer
@@ -516,9 +565,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # A load-only consumer does not publish KV.
             return
         assert self.connector_worker is not None
+        if self.shared_pool_enabled:
+            self._get_shared_transfer().save_layer(layer_name)
+            return
         worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
-        # Draft saves run in wait_for_save(), after the speculator writes KV.
-        if not self._is_deferred_draft_layer(worker, layer_name):
+        layer = worker._extract_physical_layer_index(layer_name)
+        if layer not in getattr(worker, "dflash_draft_layer_indices", ()):
             worker.save_kv_layer(self._get_connector_metadata())
 
     def has_pending_bulk_save(self) -> bool:
@@ -530,6 +582,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def wait_for_save(self):
+        if self.shared_pool_enabled:
+            self._get_shared_transfer().finish_step()
+            return
         if not self.can_put:
             # A load-only consumer has no store thread to wait for.
             return
