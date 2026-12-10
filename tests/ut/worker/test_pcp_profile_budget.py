@@ -33,6 +33,8 @@ def make_runner(tokens=16384, pcp=16, requests=64, query=4, method="mtp", dcp=1)
     )
     runner.vllm_config.speculative_config = runner.speculative_config
     runner.speculator = None  # Non-last PP stages have no local drafter.
+    # Set by GPUModelRunner.__init__; _dummy_run labels its dummy scheduler output with it.
+    runner.num_speculative_steps = query - 1
     return runner
 
 

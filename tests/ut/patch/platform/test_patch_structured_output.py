@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib.util
 from types import SimpleNamespace
 
 import pytest
@@ -84,6 +85,11 @@ def make_request(backend: str):
 
 
 def validate_structured_outputs(params, config):
+    if vllm_version_is("0.34.0") and importlib.util.find_spec("lmformatenforcer") is None:
+        # vLLM 0.34.0 imports lm-format-enforcer unconditionally here; it is a
+        # vLLM test-only dependency that this image does not install, so the
+        # backend selection cannot run. Other structured-output tests still do.
+        pytest.skip("lm-format-enforcer test dependency is not installed")
     params._validate_structured_outputs(MODEL_CONFIG, config, tokenizer=object())
 
 
