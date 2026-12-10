@@ -247,6 +247,9 @@ PD_PREFILL_ARGS = [
     "--max-num-seqs",
     "16",
     "--no-disable-hybrid-kv-cache-manager",
+    # A (pool) leg keeps the local prefix cache off; the B leg swaps this for
+    # --enable-prefix-caching so it serves the shared prefix from local cache.
+    "--no-enable-prefix-caching",
     "--model-loader-extra-config",
     '{"enable_multithread_load": true, "num_threads": 128}',
     "--speculative-config",
@@ -334,14 +337,17 @@ PD_DECODE_ARGS = [
 
 def _store_connector(backend: str, role: str, *, use_layerwise: bool) -> dict[str, Any]:
     """AscendStore connector; only the backend name and lookup RPC port differ."""
+    extra: dict[str, Any] = {
+        "backend": backend,
+        "lookup_rpc_port": "1" if backend == "mooncake" else "0",
+        "use_layerwise": use_layerwise,
+    }
+    if role == "kv_consumer":
+        extra["enable_lookup"] = False
     return {
         "kv_connector": "AscendStoreConnector",
         "kv_role": role,
-        "kv_connector_extra_config": {
-            "backend": backend,
-            "lookup_rpc_port": "1" if backend == "mooncake" else "0",
-            "use_layerwise": use_layerwise,
-        },
+        "kv_connector_extra_config": extra,
     }
 
 
@@ -357,7 +363,7 @@ def _transfer_config(backend: str, role: str, kv_port: str, *, store_layerwise: 
         {
             "kv_connector": "MultiConnector",
             "kv_role": role,
-            "kv_port": kv_port,
+            "engine_id": "0" if role == "kv_producer" else "1",
             "kv_connector_extra_config": {
                 "connectors": [
                     handoff,
@@ -485,12 +491,16 @@ def _run_pd_case(backend: str, case_name: str) -> None:
         lcm_block_size=PD_LCM_BLOCK_SIZE,
         control_port=PD_CONTROL_PORTS[backend],
         block_size=DSV4_BLOCK_SIZE,
+        # DSpark drops the trailing shared block(s), so gate the hit floor.
+        hit_lower_bound=True,
         # DSpark cold/hit generation is not bit-identical across legs.
         check_output=False,
         token_identity=False,
         perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
         perf_shared_tokens=PD_PERF_SHARED_TOKENS,
         perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
+        # Trim the highest and lowest per-wave throughput before averaging.
+        trim_perf_waves=True,
         # Diagnostic order: start the no-pool control leg first so an engine
         # that cannot come up without the pool is isolated from pool failures.
         pool_first=False,
