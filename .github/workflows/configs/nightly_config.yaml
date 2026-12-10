@@ -323,7 +323,7 @@ a5:
         os: linux-aarch64-a5-wlcb002-8
         tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
       - name: mr-v2-mtp-logprobs-a5
-        os: linux-aarch64-a5-wlcb002-8
+        os: linux-aarch64-a5-wlcb002-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
       - name: glm-5.2-w4a4c8-dspark-gqa-a5-v2
         os: linux-aarch64-a5-wlcb002-8
