@@ -18,11 +18,9 @@ from cachetools import LRUCache
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
@@ -42,7 +40,6 @@ from .helpers import (
     make_circular_spec,
     make_full_spec,
     make_kpool_tail_spec,
-    make_kv_cache_tensor,
     make_mamba_spec,
     make_metadata_groups,
     make_pp_metadata,
@@ -673,45 +670,21 @@ def test_qsa_compressed_pull_mapping_accepts_prefill_only_pcp(
     assert request_ids == {(0, 0): {"request"}}
 
 
-@pytest.mark.parametrize("decode_kernel_page", [512, 128])
-def test_qsa_hisparse_pull_uses_published_indexer_page_sizes(decode_kernel_page):
-    name = "model.layers.0.self_attn.indexer.compressed_key_cache"
-
-    def register_indexer(manager_page, kernel_page):
-        spec = MLAAttentionSpec(
-            block_size=manager_page, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4
-        )
-        cache = torch.empty((2 * (manager_page // kernel_page), kernel_page // 4, 1, 128), dtype=spec.dtype)
-        worker = base_worker.MooncakeBaseConnectorWorker.__new__(base_worker.MooncakeBaseConnectorWorker)
-        worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
-        worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-        worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 4
-        worker.engine_id, worker.te_rpc_port = "engine", 9000
-        worker.block_size, worker.side_channel_host, worker.handshake_port = manager_page, "127.0.0.1", 5000
-        worker._register_transfer_buffers = MagicMock()
-        worker.kv_cache_config = KVCacheConfig(
-            num_blocks=2,
-            kv_cache_tensors=[
-                make_kv_cache_tensor(
-                    size=cache.nbytes, layers=[name], layer_stride=cache.nbytes, block_stride=cache[0].nbytes
-                )
-            ],
-            kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
-        )
-        worker.register_kv_caches({name: cache})
-        return worker.xfer_handshake_metadata, spec
-
-    prefill, _ = register_indexer(1024, 512)
-    decode, spec = register_indexer(512, decode_kernel_page)
-    workers = dict.fromkeys(range(4), prefill)
-    handshake = MooncakeMetadataThread("127.0.0.1", 5000, "engine", workers, 4, 1, 1, 1, False, threading.Event())
-    metadata = msgspec.msgpack.decode(handshake.encoded_metadata, type=MooncakeTransferMetadataGroups)
-    remote = metadata.metadata_by_pp_rank[0]
+@pytest.mark.parametrize("decode_kernel_page", [512, 128], ids=["matching-pages", "mismatched-pages"])
+def test_qsa_hisparse_pull_compares_indexer_kernel_pages(decode_kernel_page):
+    # P has two kernel pages per manager page. D can pull them only at the
+    # same kernel page size, even though its manager page is smaller.
+    remote = make_pp_metadata(
+        layer_names=["model.layers.0.self_attn.indexer.compressed_key_cache"],
+        layer_block_sizes=[1024],
+        block_size_scales=[[2]],
+    )
+    spec = MLAAttentionSpec(block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
     thread = make_thread(
         tp_size=4,
         kv_cache_specs=[spec],
-        layer_block_sizes=decode.layer_block_sizes,
-        block_size_scales=decode.block_size_scales,
+        layer_block_sizes=[spec.block_size],
+        block_size_scales=[[spec.block_size // decode_kernel_page]],
     )
     req = replace(
         make_req_meta(local=([0, 1],), remote=([1],)),
@@ -719,12 +692,20 @@ def test_qsa_hisparse_pull_uses_published_indexer_page_sizes(decode_kernel_page)
         remote_num_prompt_tokens=513,
         num_external_tokens=512,
     )
-    args = (remote, [(0, 0)], {(0, 0): [[0]]}, 1, 1, {"request": req}, {})
+    transfer = dict(
+        remote_metadata=remote,
+        layer_pairs=[(0, 0)],
+        tp_rank_groups_by_layer={(0, 0): [[0]]},
+        remote_pcp_size=1,
+        remote_dcp_size=1,
+        requests={"request": req},
+        transfer_block_ids_by_spec={},
+    )
     if decode_kernel_page == 128:
         with pytest.raises(ValueError, match="different local and remote kernel block size"):
-            thread._build_transfer_block_buckets(*args)
+            thread._build_transfer_block_buckets(**transfer)
         return
-    buckets, _ = thread._build_transfer_block_buckets(*args)
+    buckets, _ = thread._build_transfer_block_buckets(**transfer)
     assert buckets[(0, 0)][0][(0, 0)] == [("request", [0, 1], [2, 3])]
 
 

@@ -930,23 +930,23 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
 def preserve_qsa_pd_indexer_pages(
     vllm_config: VllmConfig, groups: list[KVCacheGroup], layer_configs: dict[str, KVCacheLayerConfig]
 ) -> list[KVCacheGroup]:
-    """Use one resolved Indexer kernel page per manager block for QSA Pull."""
+    """Keep QSA's original Indexer pages as the Mooncake wire pages."""
     if not is_qsa_hisparse_enabled(vllm_config):
         return groups
-
-    from vllm.v1.kv_cache_interface import KVCacheGroupRole
 
     from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
     if not uses_memfabric_pd(vllm_config.kv_transfer_config):
         return groups
+
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
+
     groups = list(groups)
     for index, group in enumerate(groups):
         if group.role is not KVCacheGroupRole.HISPARSE_INDEXER or not group.layer_names:
             continue
-        # HiSparse can repack multiple Indexer pages into one shared-pool block.
-        # Mooncake cannot describe the holes in the resulting kernel view. Keep
-        # Core's pre-packing specs so the bound view is also the wire-page view.
+        # Packing several Indexer pages into one pool block leaves gaps that
+        # Mooncake cannot express in its transfer metadata.
         specs = {name: layer_configs[name].spec for name in group.layer_names}
         (block_size,) = {spec.block_size for spec in specs.values()}
         groups[index] = replace(group, block_size=block_size, kv_cache_specs=specs)

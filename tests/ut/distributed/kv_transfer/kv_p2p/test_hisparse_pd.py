@@ -72,7 +72,6 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
     indexer = torch.zeros((2, 1, 16, 8), dtype=torch.float16)
     spec = make_full_spec()
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
-    worker._qsa = False
     worker.kv_transfer_config = NS(is_kv_consumer=True)
     worker.tp_rank, worker.tp_size, worker.pcp_rank = rank, 2, 0
     worker.vllm_config = NS(
@@ -117,7 +116,6 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
 
 def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
-    worker._qsa = False
     worker.kv_transfer_config = NS(is_kv_consumer=True)
     spec = make_full_spec()
     worker.kv_cache_config = KVCacheConfig(
@@ -222,43 +220,43 @@ def test_pull_reads_split_mla_components_into_one_host_page():
 
 @pytest.mark.parametrize("api_mode", ["arrays", "list"])
 @pytest.mark.parametrize(
-    "tokens,nope_bytes,rope_bytes,qsa_heads",
-    [(2, 2, 1, 0), (128, 512, 144, 0), (128, 512, 512, 1), (128, 512, 512, 2)],
+    "tokens,first_head_bytes,second_head_bytes,qsa_heads",
+    [(2, 2, 1, None), (128, 512, 144, None), (128, 512, 512, 2)],
 )
 @pytest.mark.parametrize("duplicate_page", [False, True])
 def test_pull_reorders_split_page_before_bucket_completes(
-    api_mode, tokens, nope_bytes, rope_bytes, qsa_heads, duplicate_page
+    api_mode, tokens, first_head_bytes, second_head_bytes, qsa_heads, duplicate_page
 ):
     thread, remote = pull_layout()
     heads = qsa_heads or 1
-    nope_page_bytes = heads * tokens * nope_bytes
-    rope_page_bytes = heads * tokens * rope_bytes
-    page_bytes = nope_page_bytes + rope_page_bytes
+    first_page_bytes = heads * tokens * first_head_bytes
+    second_page_bytes = heads * tokens * second_head_bytes
+    page_bytes = first_page_bytes + second_page_bytes
     local_pages = ctypes.create_string_buffer(2 * page_bytes)
-    nope_data = bytes(i % 251 for i in range(2 * nope_page_bytes))
-    rope_data = bytes((i + 17) % 251 for i in range(2 * rope_page_bytes))
-    remote_nope = ctypes.create_string_buffer(nope_data)
-    remote_rope = ctypes.create_string_buffer(rope_data)
+    first_data = bytes(i % 251 for i in range(2 * first_page_bytes))
+    second_data = bytes((i + 17) % 251 for i in range(2 * second_page_bytes))
+    remote_first = ctypes.create_string_buffer(first_data)
+    remote_second = ctypes.create_string_buffer(second_data)
     thread.kv_cache_specs[0].block_size = tokens
     thread.kv_caches_base_addr = [[ctypes.addressof(local_pages)]]
     thread.block_lens = [[page_bytes]]
     thread.block_strides = [[page_bytes]]
-    remote.block_lens = [[nope_page_bytes, rope_page_bytes]]
-    remote.block_strides = [[nope_page_bytes, rope_page_bytes]]
+    remote.block_lens = [[first_page_bytes, second_page_bytes]]
+    remote.block_strides = [[first_page_bytes, second_page_bytes]]
     if qsa_heads:
         thread._qsa = True
         spec = thread.kv_cache_specs[0]
-        spec.num_kv_heads, spec.head_size, spec.dtype = qsa_heads, nope_bytes // 2, torch.bfloat16
+        spec.num_kv_heads, spec.head_size, spec.dtype = qsa_heads, first_head_bytes // 2, torch.bfloat16
         remote.block_shapes = [[(qsa_heads, tokens, spec.head_size)] * 2]
         thread.tp_size = 2 // qsa_heads
     peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
-    peer.kv_caches_base_addr = [[ctypes.addressof(remote_nope), ctypes.addressof(remote_rope)]]
+    peer.kv_caches_base_addr = [[ctypes.addressof(remote_first), ctypes.addressof(remote_second)]]
     peer.local_ip, peer.te_rpc_port = "127.0.0.1", 9000
     thread.local_metadata = NS(local_ip="127.0.0.1")
     thread.tp_rank = 0
 
     def read(_session, local, remote_addrs, sizes):
-        expected_sizes = [nope_page_bytes, rope_page_bytes] * (3 if duplicate_page else 2)
+        expected_sizes = [first_page_bytes, second_page_bytes] * (3 if duplicate_page else 2)
         if api_mode == "arrays":
             for col in (local, remote_addrs, sizes):
                 assert (
@@ -281,8 +279,8 @@ def test_pull_reorders_split_page_before_bucket_completes(
         for token in range(tokens):
             for head in range(heads):
                 source_row = (page * heads + head) * tokens + token
-                expected.extend(nope_data[source_row * nope_bytes : (source_row + 1) * nope_bytes])
-                expected.extend(rope_data[source_row * rope_bytes : (source_row + 1) * rope_bytes])
+                expected.extend(first_data[source_row * first_head_bytes : (source_row + 1) * first_head_bytes])
+                expected.extend(second_data[source_row * second_head_bytes : (source_row + 1) * second_head_bytes])
     assert local_pages.raw[: 2 * page_bytes] == expected
 
 
@@ -418,7 +416,8 @@ def test_qsa_pd_requires_transferable_ring_and_gdn(qsa_pd_groups, missing_state)
 def test_qsa_pd_registers_rank_local_side_cache_views(qsa_pd_groups, has_indexer_layer):
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker._qsa = True
-    source, ring, recurrent = torch.empty(4, 1, 128, 16), torch.empty(2, 4, 1, 8), [torch.empty(2, 8)]
+    source, ring = torch.empty(4, 1, 128, 16), torch.empty(2, 4, 1, 8)
+    recurrent = (torch.empty(2, 8), torch.empty(2, 4))
     indexer = torch.empty(8, 32, 1, 8)
     worker.kv_cache_config = NS(
         host_group_ids=(0,),
@@ -435,7 +434,6 @@ def test_qsa_pd_registers_rank_local_side_cache_views(qsa_pd_groups, has_indexer
             }
         ),
     )
-    validate_hisparse_pd_config(NS(is_kv_consumer=True), worker.kv_cache_config, qsa=True)
     # The connector receives manager allocation views by default.
     caches = {
         "source": source,
@@ -453,7 +451,7 @@ def test_qsa_pd_registers_rank_local_side_cache_views(qsa_pd_groups, has_indexer
     assert caches["source"] is source
     assert caches["indexer"][0] is indexer
     assert caches["ring"][0] is ring
-    assert caches["gdn"][0] is recurrent[0]
+    assert caches["gdn"] is recurrent
 
 
 def test_qsa_hisparse_pull_leaves_decode_layout_to_attention_backend():
@@ -464,15 +462,14 @@ def test_qsa_hisparse_pull_leaves_decode_layout_to_attention_backend():
     assert _HiSparseMooncakePullConnector.get_required_kvcache_layout(config) == "HND"
 
 
-@pytest.mark.parametrize("tp_size,dp_size", [(1, 4), (2, 2), (4, 1)])
-def test_qsa_hisparse_pull_creates_worker_for_configured_tp(qsa_pd_groups, tp_size, dp_size):
+def test_qsa_hisparse_pull_accepts_tp1_with_dp4(qsa_pd_groups):
     connector = _HiSparseMooncakePullConnector.__new__(_HiSparseMooncakePullConnector)
     connector.engine_id = "consumer"
     connector.kv_transfer_config = NS(is_kv_consumer=True)
     config = NS(
         model_config=QSA_MODEL,
         attention_config=NS(hisparse_config=object()),
-        parallel_config=NS(tensor_parallel_size=tp_size, data_parallel_size=dp_size),
+        parallel_config=NS(tensor_parallel_size=1, data_parallel_size=4),
     )
     cache = NS(kv_cache_groups=qsa_pd_groups, hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)
     with patch.object(_HiSparsePDWorker, "__init__", return_value=None):

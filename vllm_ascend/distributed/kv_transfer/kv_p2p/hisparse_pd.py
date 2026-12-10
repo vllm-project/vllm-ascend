@@ -14,7 +14,6 @@ import numpy.typing as npt
 import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts
@@ -164,6 +163,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         pages_to_reorder: dict[int, tuple[int, int, int, int]] = {}
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
+        # The READ API takes local destinations before remote sources.
         for (local_index, remote_index), entries in host_layers.items():
             self._append_host_layer_reads(
                 spec,
@@ -196,7 +196,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         row_bytes, components = self._host_pull_components(
             spec, local_index, remote_index, remote_bases, remote_metadata
         )
-        heads = spec.num_kv_heads if self._qsa else 1
+        kv_heads = spec.num_kv_heads if self._qsa else 1
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
         page_bytes = spec.block_size * row_bytes
@@ -225,55 +225,36 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 continue
             for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                 local_page = local_base + local_block * local_stride
-                if self._append_host_page_reads(
-                    local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
-                ):
-                    pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2], heads)
+                local_dst = local_page
+                for remote_base, remote_stride, token_bytes, _ in components:
+                    component_bytes = spec.block_size * token_bytes
+                    local_dsts.append(local_dst)
+                    remote_srcs.append(remote_base + remote_block * remote_stride)
+                    lengths.append(component_bytes)
+                    local_dst += component_bytes
+                if len(components) > 1:
+                    pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2], kv_heads)
         if lengths:
             local_chunks.append(as_uint64_transfer_array(local_dsts))
             remote_chunks.append(as_uint64_transfer_array(remote_srcs))
             length_chunks.append(as_uint64_transfer_array(lengths))
 
     @staticmethod
-    def _append_host_page_reads(
-        local_page, remote_block, components, tokens_per_page, row_bytes, local_dsts, remote_srcs, lengths
-    ):
-        remote_pages = [
-            (base + remote_block * stride, token_bytes, row_offset)
-            for base, stride, token_bytes, row_offset in components
-        ]
-        # MemFabric READ accepts local destinations before remote sources.
-        if len(remote_pages) == 1:
-            remote_page, _, _ = remote_pages[0]
-            local_dsts.append(local_page)
-            remote_srcs.append(remote_page)
-            lengths.append(tokens_per_page * row_bytes)
-            return
-        offset = 0
-        for remote_page, token_bytes, _ in remote_pages:
-            component_bytes = tokens_per_page * token_bytes
-            local_dsts.append(local_page + offset)
-            remote_srcs.append(remote_page)
-            lengths.append(component_bytes)
-            offset += component_bytes
-        return True
-
-    @staticmethod
     def _reorder_host_pages(pages: dict[int, tuple[int, int, int, int]]) -> None:
         # Reorder once after the READ has written all components into each page.
         # A retry must refill the page before reordering it again.
         scratch = np.empty(max(tokens * row_bytes for tokens, row_bytes, _, _ in pages.values()), dtype=np.uint8)
-        for local_page, (tokens, row_bytes, first_component_bytes, heads) in pages.items():
+        for local_page, (tokens, row_bytes, first_component_row_bytes, kv_heads) in pages.items():
             page_bytes = tokens * row_bytes
             page = np.frombuffer((ctypes.c_uint8 * page_bytes).from_address(local_page), dtype=np.uint8)
             source = scratch[:page_bytes]
             source[:] = page
             # The two READs leave head-major components. Host rows pack K and V within each head.
-            rows = page.reshape(tokens, heads, -1)
-            split = tokens * first_component_bytes
-            first_head_bytes = first_component_bytes // heads
-            rows[..., :first_head_bytes] = source[:split].reshape(heads, tokens, -1).transpose(1, 0, 2)
-            rows[..., first_head_bytes:] = source[split:].reshape(heads, tokens, -1).transpose(1, 0, 2)
+            rows = page.reshape(tokens, kv_heads, -1)
+            split = tokens * first_component_row_bytes
+            first_head_bytes = first_component_row_bytes // kv_heads
+            rows[..., :first_head_bytes] = source[:split].reshape(kv_heads, tokens, -1).transpose(1, 0, 2)
+            rows[..., first_head_bytes:] = source[split:].reshape(kv_heads, tokens, -1).transpose(1, 0, 2)
 
     def _host_pull_components(
         self, spec, local_index, remote_index, bases, remote_metadata: "MooncakePPTransferMetadata"
@@ -286,14 +267,14 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         if self._qsa:
             tokens = spec.block_size
             shape = (spec.num_kv_heads, tokens, spec.head_size)
-            row_bytes = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
-            sizes = remote_metadata.block_lens[remote_index]
+            row_bytes = spec.num_kv_heads * spec.head_size * spec.dtype.itemsize
+            component_page_bytes = tokens * row_bytes
             strides = remote_metadata.block_strides[remote_index]
             if (
                 len(bases) != 2
                 or list(remote_metadata.block_shapes[remote_index]) != [shape, shape]
-                or list(sizes) != [tokens * row_bytes] * 2
-                or page_bytes != 2 * tokens * row_bytes
+                or list(remote_metadata.block_lens[remote_index]) != [component_page_bytes] * 2
+                or page_bytes != 2 * component_page_bytes
             ):
                 raise ValueError("QSA HiSparse Pull requires matching K and V pages")
             return 2 * row_bytes, [
@@ -701,26 +682,32 @@ class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
 
 
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa: bool = False) -> None:
-    """Validate the ordinary P -> HiSparse D layout before creating the Worker."""
-    if transfer.is_kv_consumer:
-        if kv_cache_config.hisparse_host_num_blocks is None:
-            raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
-        transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if (
-            len(transferable) < 2
-            or not transferable[0].host_resident
-            or transferable[1].role != "hisparse_indexer"
-            or (not qsa and len(transferable) != 2)
-        ):
-            raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
-        if qsa:
-            state_specs = [spec for group in transferable[2:] for spec in get_group_layer_layouts(group).values()]
-            has_ring = any(isinstance(spec, CircularBufferSpec) for spec in state_specs)
-            has_gdn = any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in state_specs)
-            if kv_cache_config.hisparse_shared_host_pool or not (has_ring and has_gdn):
-                raise ValueError("QSA HiSparse Pull requires rank-local Host, raw-key ring and GDN state transfer")
-    elif kv_cache_config.hisparse_host_num_blocks is not None:
-        raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
+    """Validate the producer or consumer cache layout before creating its worker."""
+    if not transfer.is_kv_consumer:
+        if kv_cache_config.hisparse_host_num_blocks is not None:
+            raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
+        return
+
+    if kv_cache_config.hisparse_host_num_blocks is None:
+        raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
+    transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
+    if (
+        len(transferable) < 2
+        or not transferable[0].host_resident
+        or transferable[1].role != "hisparse_indexer"
+        or (not qsa and len(transferable) != 2)
+    ):
+        raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
+    if not qsa:
+        return
+
+    if kv_cache_config.hisparse_shared_host_pool:
+        raise ValueError("QSA HiSparse Pull requires a rank-local Host Source")
+    state_specs = [spec for group in transferable[2:] for spec in get_group_layer_layouts(group).values()]
+    has_ring = any(isinstance(spec, CircularBufferSpec) for spec in state_specs)
+    has_gdn = any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in state_specs)
+    if not (has_ring and has_gdn):
+        raise ValueError("QSA HiSparse Pull requires raw-key ring and GDN state transfer")
 
 
 class _HiSparseMooncakePullConnector(MooncakePullConnector):
