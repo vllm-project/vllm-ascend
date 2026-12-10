@@ -49,6 +49,10 @@ class QSARequestPlan:
     decode_spans: tuple[tuple[int, int], ...]
     prepared_union_batches: tuple[QSAUnionPreparedBatch, ...] = ()
 
+    @property
+    def prefill_query_rows(self) -> int:
+        return sum(batch.query_end - batch.query_start for batch in self.union_batches)
+
     def __getitem__(self, index: int) -> QSARequest:
         return self.requests[index]
 

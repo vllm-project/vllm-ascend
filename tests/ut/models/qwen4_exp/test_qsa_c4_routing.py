@@ -7,9 +7,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import c8_formats, qsa
-from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan
+from vllm_ascend.models.qwen4_exp import c8_formats, qsa, union_layout
+from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan, prepare_qsa_union_batches
 from vllm_ascend.models.qwen4_exp.cache_config import QSAMXFP4Spec
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import compact_current_destinations
 
 
 @pytest.mark.parametrize("prefix", ["model.layers.3.self_attn", "mtp.layers.48.self_attn"])
@@ -147,3 +148,54 @@ def test_mixed_batch_keeps_decode_on_original_packed_pages(monkeypatch):
         current_kv=current,
     )
     torch.testing.assert_close(result[:, 0, 0], torch.tensor([1, 1, 2], dtype=q.dtype))
+
+
+@pytest.mark.parametrize("prefill_rows", [1, 16])
+def test_mixed_c4_union_plans_only_prefill_pages(monkeypatch, prefill_rows):
+    starts = (0, 17, 17 + prefill_rows, 34 + prefill_rows, 34 + 2 * prefill_rows)
+    rows = starts[-1]
+    plan = build_qsa_request_plan(torch.tensor(starts), rows, torch.tensor([False, True, False, True]))
+    table = torch.tensor([[4, 5], [1, 2], [1, 6], [1, 3]], dtype=torch.int32)
+    reqs = torch.repeat_interleave(torch.arange(4), torch.tensor(starts).diff())
+    positions = torch.arange(rows, dtype=torch.int32)
+    lengths = torch.tensor([140, 151, 160, 172], dtype=torch.int32)
+    indices = positions[:, None].expand(-1, 515)
+    # Slot mappings may describe global writes under PCP. Include two rows
+    # outside selected pages and a row written into the shared prefix page.
+    slots = torch.tensor([4 * 128, 1 * 128 + 7, 3 * 128 + 11, 6 * 128])
+    plan = prepare_qsa_union_batches(plan, positions, lengths, table)
+    expected_rows = torch.cat((positions[starts[1] : starts[2]], positions[starts[3] : starts[4]]))
+    pages = torch.tensor([1, 2, 3])
+    page_map = torch.tensor([-1, 0, 1, 2, -1, -1, -1], dtype=torch.int32)
+
+    def prepare(num_pages, slots_arg, indices_arg, pos_arg, lengths_arg, reqs_arg, table_arg, page_limit, **kwargs):
+        assert slots_arg is slots and table_arg is table and page_limit == 0
+        if prefill_rows == 1:
+            # The Decode rows alone exceed the superset threshold.
+            torch.testing.assert_close(pos_arg, expected_rows)
+            torch.testing.assert_close(indices_arg[:, 0], expected_rows)
+            assert reqs_arg.tolist() == [1, 3]
+            assert lengths_arg is lengths
+        else:
+            assert lengths_arg.tolist() == [0, 151, 0, 172]
+        return pages, compact_current_destinations(num_pages, slots_arg, page_map), page_map, None
+
+    monkeypatch.setattr(union_layout, "prepare_union_pages", prepare)
+    layout = union_layout.prepare_union_layout(
+        7,
+        slots,
+        indices,
+        positions,
+        lengths,
+        reqs,
+        table,
+        plan,
+        None,
+        superset_page_budget_ok=True,
+        prefill_only=True,
+    )
+    assert layout.pages.tolist() == [1, 2, 3]
+    assert layout.current_destinations.tolist() == [-1, 7, 2 * 128 + 11, -1]
+    assert layout.request_plan.union_batches == plan.union_batches
+    assert layout.request_plan.decode_spans == plan.decode_spans
+    assert [batch.block_table.tolist() for batch in layout.request_plan.prepared_union_batches] == [[[0, 1]], [[0, 2]]]

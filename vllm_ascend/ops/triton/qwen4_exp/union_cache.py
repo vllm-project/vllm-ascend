@@ -213,11 +213,13 @@ def uses_request_superset_pages(
     request_page_limit: int = 0,
     *,
     superset_page_budget_ok: bool = False,
+    num_query_rows: int | None = None,
 ) -> bool:
     """Return whether union page marking ignores per-layer sparse indices."""
     groups = indices.shape[1] - GBSA_RESIDUAL_TOKENS
+    rows = indices.shape[0] if num_query_rows is None else num_query_rows
     return bool(request_page_limit) or (
-        indices.shape[0] * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD
+        rows * groups >= _SPARSE_MARK_ELEMENT_THRESHOLD
         and (superset_page_budget_ok or 0 < table.shape[0] * table.shape[1] <= _REQUEST_SUPERSET_PAGE_LIMIT)
     )
 

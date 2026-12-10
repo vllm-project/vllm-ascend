@@ -88,8 +88,8 @@ class Qwen4KVCacheLayout:
     slot_backing_size: int
     alignment: int
     num_blocks: int
-    # Layer-specific K/V banks follow the shared slots in the same allocation
-    # (for example, BF16 skipped MTP draft layers alongside C8 target layers).
+    # Layer-specific QSA banks follow the shared slots in the same allocation
+    # (for example, a BF16 MTP draft beside packed target layers).
     private_qsa_regions: dict[str, SlabRegion]
     backing_size: int
 
@@ -133,12 +133,9 @@ class Qwen4KVCacheLayout:
                 slot_offset = -region.offset
         if owner.role in (QSA_RAW, QSA_COMPRESSED):
             assert isinstance(kv_cache_spec, AttentionSpec)
-            # ``tokens_per_state`` is the compressed cache's physical
-            # row ratio on current vLLM. QSA_RAW keeps the logical
-            # 768-token scheduler block; QSA_COMPRESSED stores
-            # block_size/ratio states per page.
+            # The raw ring holds its own request-lifetime capacity. The
+            # compressed cache stores block_size / tokens_per_state rows.
             storage_block_size = kv_cache_spec.block_size if owner.role == QSA_RAW else kv_cache_spec.num_states
-            region = self.region("r4" if owner.role == QSA_RAW else "r5")
             expected_page_bytes = (
                 storage_block_size
                 * kv_cache_spec.num_kv_heads
@@ -466,7 +463,8 @@ def build_qwen4_kv_cache_layout(
     # Independent scheduler groups own disjoint block IDs. QSA uses the
     # whole page; GDN interprets the same bytes as adjacent conv and SSM.
     ssm_offset = conv_bytes
-    if any(isinstance(spec, QSAMXFP4Spec) for spec in shared_specs):
+    has_mxfp4 = any(isinstance(spec, QSAMXFP4Spec) for spec in shared_specs)
+    if has_mxfp4:
         ssm_offset = round_up(conv_bytes, alignment)
         # C4 can pad each kernel page to a packed token-pair boundary. A
         # shared C8 owner still requires a whole K/V pair at each page stride.
@@ -487,27 +485,6 @@ def build_qwen4_kv_cache_layout(
             *(16 * (spec.block_size // 128) for spec in shared_specs),
         )
     state_stride = round_up(max(ssm_offset + max_ssm_bytes, *(k + v for k, v in main_pages)), subpage_alignment)
-    regions = [
-        SlabRegion("r0", 0, state_stride, num_blocks),
-        SlabRegion("r1", 0, conv_bytes, num_blocks, state_stride),
-        SlabRegion("r2", ssm_offset, max_ssm_bytes, num_blocks, state_stride),
-    ]
-    cursor = state_stride * num_blocks
-    for name, page_size in {
-        "r4": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_RAW]),
-        "r5": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_COMPRESSED]),
-    }.items():
-        cursor = round_up(cursor, alignment)
-        regions.append(SlabRegion(name, cursor, page_size, num_blocks))
-        cursor += page_size * num_blocks
-    if mx_specs:
-        scale_page_bytes = max(spec.block_size * spec.num_kv_heads * spec.head_size // 32 for spec in mx_specs)
-        for name in ("qsa_k_scale", "qsa_v_scale"):
-            cursor = round_up(cursor, alignment)
-            regions.append(SlabRegion(name, cursor, scale_page_bytes, num_blocks))
-            cursor += scale_page_bytes * num_blocks
-    slot_backing_size = round_up(cursor, alignment)
-
     # PP can expose QSA owners from only one stage while one state group
     # contains owners aggregated across stages.  State groups have disjoint
     # block IDs and can reuse slots, so only the largest individual group must
@@ -535,18 +512,66 @@ def build_qwen4_kv_cache_layout(
         CacheOwner(layer_name, spec, HIDDEN, slot, owner_group_ids[layer_name])
         for slot, (layer_name, spec) in enumerate(role_members[HIDDEN])
     )
-    backing_size = slot_count * slot_backing_size
-    private_qsa_regions: dict[str, SlabRegion] = {}
+
+    private_qsa_page_bytes: dict[str, int] = {}
     if mx_specs:
         for name, spec in main_specs.items():
             page_bytes = sum(_qsa_main_page_bytes(spec))
             # A compatible shared stride already holds whole K/V page pairs.
             if isinstance(spec, QSAMXSpec) or state_stride % page_bytes == 0:
                 continue
-            offset = round_up(backing_size, alignment)
-            region = SlabRegion(name, offset, page_bytes, num_blocks)
-            private_qsa_regions[name] = region
-            backing_size = region.end
+            private_qsa_page_bytes[name] = page_bytes
+    indexer_page_bytes = {
+        role: max(_real_page_size_bytes(spec) for _, spec in role_members[role]) for role in (QSA_RAW, QSA_COMPRESSED)
+    }
+    if has_mxfp4:
+        # A BF16 draft owns its main K/V separately when the shared stride
+        # cannot hold it. Do not reserve an entire shared slot for its indexer
+        # if no GDN owner needs that slot. The indexer follows in the same
+        # backing allocation, so its address and stride still describe one bank.
+        slot_count = 1 + max(
+            owner.slot
+            for owner in owners
+            if owner.role == GDN or (owner.role == QSA_MAIN and owner.layer_name not in private_qsa_page_bytes)
+        )
+        # Quantized targets may use shorter compressed-key packets than the
+        # skipped BF16 draft. Its wider packet only needs one layer's bank.
+        indexer_page_bytes[QSA_COMPRESSED] = max(
+            _real_page_size_bytes(qsa_by_role[QSA_COMPRESSED][source][1])
+            for source in qsa_sources
+            if isinstance(qsa_by_role[QSA_MAIN][source][1], QSAMXSpec)
+        )
+        for owner in owners:
+            if owner.role in indexer_page_bytes:
+                page_bytes = _real_page_size_bytes(owner.spec)
+                if owner.slot >= slot_count or page_bytes > indexer_page_bytes[owner.role]:
+                    private_qsa_page_bytes[owner.layer_name] = page_bytes
+
+    regions = [
+        SlabRegion("r0", 0, state_stride, num_blocks),
+        SlabRegion("r1", 0, conv_bytes, num_blocks, state_stride),
+        SlabRegion("r2", ssm_offset, max_ssm_bytes, num_blocks, state_stride),
+    ]
+    cursor = state_stride * num_blocks
+    for name, role in (("r4", QSA_RAW), ("r5", QSA_COMPRESSED)):
+        cursor = round_up(cursor, alignment)
+        region = SlabRegion(name, cursor, indexer_page_bytes[role], num_blocks)
+        regions.append(region)
+        cursor = region.end
+    if mx_specs:
+        scale_page_bytes = max(spec.block_size * spec.num_kv_heads * spec.head_size // 32 for spec in mx_specs)
+        for name in ("qsa_k_scale", "qsa_v_scale"):
+            cursor = round_up(cursor, alignment)
+            regions.append(SlabRegion(name, cursor, scale_page_bytes, num_blocks))
+            cursor += scale_page_bytes * num_blocks
+    slot_backing_size = round_up(cursor, alignment)
+    backing_size = slot_count * slot_backing_size
+    private_qsa_regions: dict[str, SlabRegion] = {}
+    for name, page_bytes in private_qsa_page_bytes.items():
+        offset = round_up(backing_size, alignment)
+        region = SlabRegion(name, offset, page_bytes, num_blocks)
+        private_qsa_regions[name] = region
+        backing_size = region.end
     layout = Qwen4KVCacheLayout(
         regions=tuple(regions),
         backing_size=backing_size,

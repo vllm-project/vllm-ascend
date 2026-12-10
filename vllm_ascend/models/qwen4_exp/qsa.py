@@ -56,6 +56,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
+    store_qsa_mxfp4_kv,
     store_qsa_mxfp8_kv,
 )
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
@@ -556,6 +557,7 @@ def _prepare_step_union_layout(
         single_seq_len_bound=getattr(metadata, "qsa_single_seq_len_bound", None),
         active_table_cols=getattr(metadata, "qsa_step_union_active_cols", 0),
         superset_page_budget_ok=getattr(metadata, "qsa_step_union_superset_ok", False),
+        prefill_only=getattr(metadata, "qsa_mixed_c4_union", False),
     )
 
 
@@ -598,7 +600,17 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if kv_format is QSAKVCacheFormat.MXFP4_C4:
             key, key_scale = quantize_qsa_mxfp4(key)
             value = quantize_qsa_mxfp4_value(value, layer.v_cache_scale_reciprocal)
-            _store_qsa_cache_rows(kv_cache[2], slot_mapping, key_scale.view(torch.uint8).flatten(-2), is_hnd=is_hnd)
+            store_qsa_mxfp4_kv(
+                key,
+                value,
+                key_scale.view(torch.uint8).flatten(-2),
+                key_cache,
+                value_cache,
+                kv_cache[2],
+                slot_mapping,
+                is_hnd=is_hnd,
+            )
+            return
         elif kv_format is QSAKVCacheFormat.MXFP8_C8:
             key, key_scale = torch_npu.npu_dynamic_mx_quant(key.contiguous(), dst_type=torch.float8_e4m3fn)
             value = torch_npu.npu_quantize(
@@ -897,7 +909,12 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         indices = _compact_qsa_indices(layer, metadata.num_actual_tokens)
         table = metadata.block_table
         bounded = getattr(metadata, "qsa_step_union_superset_ok", False)
-        if dense is None and not uses_request_superset_pages(indices, table, superset_page_budget_ok=bounded):
+        prefill_rows = None
+        if getattr(metadata, "qsa_mixed_c4_union", False):
+            prefill_rows = metadata.qsa_request_plan.prefill_query_rows
+        if dense is None and not uses_request_superset_pages(
+            indices, table, superset_page_budget_ok=bounded, num_query_rows=prefill_rows
+        ):
             return
         _prepare_step_union_layout(
             metadata, cache[0].shape[0], indices, side.logical_positions, side.seq_lens, side.token_to_req
@@ -955,13 +972,20 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
         is_mx = isinstance(self.kv_cache_spec, QSAMXSpec)
         if any(phases.tolist()) and (not is_mx or self.uses_prefill_union()):
-            metadata.qsa_request_plan = build_qsa_request_plan(
+            plan = build_qsa_request_plan(
                 common_attn_metadata.query_start_loc_cpu,
                 common_attn_metadata.num_actual_tokens,
                 phases,
             )
+            is_c4 = isinstance(self.kv_cache_spec, QSAMXFP4Spec)
+            if is_c4 and not plan.union_batches:
+                return metadata
+            metadata.qsa_request_plan = plan
             if not is_mx:
                 return metadata
+            mixed_c4 = is_c4 and bool(plan.decode_spans)
+            if mixed_c4:
+                metadata.qsa_mixed_c4_union = True
             # For dense prefill, materialize a bounded superset of the selected
             # pages. The indexer and the Union mask still select the exact groups.
             n = common_attn_metadata.num_reqs
@@ -969,16 +993,20 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             if pcp_context is None:
                 metadata.qsa_step_union_layouts = {}
             if n == metadata.block_table.shape[0]:
+                budget_reqs = n
+                if mixed_c4 and lengths_bound is not None and lengths_bound.device.type == "cpu":
+                    prefill_reqs = [request.request_index for request in plan.requests if request.is_prefill]
+                    lengths_bound = lengths_bound[prefill_reqs]
+                    budget_reqs = len(prefill_reqs)
                 active_cols, superset_ok = active_superset_page_bounds(
                     lengths_bound,
-                    n,
+                    budget_reqs,
                     metadata.block_table.shape[1],
                 )
                 if active_cols > 0:
                     metadata.qsa_step_union_active_cols = active_cols
                 if superset_ok:
                     metadata.qsa_step_union_superset_ok = True
-            plan = metadata.qsa_request_plan
             # Only complete prefill suffixes can replace every current row.
             # PCP and mixed batches retain the general restore path.
             if (

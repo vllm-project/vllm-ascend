@@ -16,6 +16,7 @@ from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache,
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import collect_configured_register_regions
 from vllm_ascend.models.qwen4_exp import qsa, union_layout
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
@@ -254,6 +255,65 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
     monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: object())
     with pytest.raises(ValueError, match="layerwise cache reuse"):
         _allocate_mrv2_kv_cache(config, monkeypatch)
+
+
+def test_c4_skipped_draft_uses_dense_indexer_banks_without_an_unused_shared_slot(monkeypatch):
+    groups = _groups()
+    block_size = 1792
+    target_sources = [f"model.layers.{layer}.self_attn" for layer in range(3, 48, 4)]
+    draft_source = "model.mtp.layers.48.self_attn"
+    sources = [*target_sources, draft_source]
+    layer, config = _make_qsa(monkeypatch, cache_dtype="mxfp4")
+    target_main = replace(layer.get_kv_cache_spec(config), block_size=block_size)
+    draft_main = replace(groups[0].kv_cache_spec, block_size=block_size, head_size=256, head_size_v=256)
+    raw = replace(groups[1].kv_cache_spec, head_size=140)
+    draft_indexer = replace(groups[2].kv_cache_spec, block_size=block_size, head_size=128)
+    target_indexer = replace(draft_indexer, head_size=68, dtype=torch.uint8)
+    specs = {f"{source}.attn": target_main for source in target_sources}
+    specs[f"{draft_source}.attn"] = draft_main
+    specs.update({f"{source}.indexer.compressed_key_cache": target_indexer for source in target_sources})
+    specs[f"{draft_source}.indexer.compressed_key_cache"] = draft_indexer
+    composite = UniformTypeKVCacheSpecs.from_specs(specs)
+    assert composite is not None
+    gdn = replace(
+        groups[3].kv_cache_spec,
+        block_size=141312,
+        shapes=((6, 5120), (24, 128, 128)),
+    )
+    gdn_layers = [f"model.layers.{i}.linear_attn" for i in range(48) if i % 4 != 3]
+    groups = [
+        replace(groups[0], layer_names=list(specs), kv_cache_spec=composite),
+        replace(groups[1], layer_names=[f"{source}.indexer.raw_key_cache" for source in sources], kv_cache_spec=raw),
+        *(replace(groups[3], layer_names=gdn_layers[i::3], kv_cache_spec=gdn) for i in range(3)),
+        replace(groups[4], kv_cache_spec=replace(groups[4].kv_cache_spec, shapes=((122880,),))),
+    ]
+
+    # Match a 48-layer, D256, 1792-token pool with one BF16 MTP QSA layer.
+    # Only the compact BF16 banks are added; the target and GDN share 12 slots.
+    per_block = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert per_block == 13_127_104
+    cache = SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
+    plan = get_qwen4_exp_kv_cache_config(SimpleNamespace(cache_config=cache), groups, 2 * per_block)
+    assert plan is not None and plan.num_blocks == 2
+    layout = build_qwen4_kv_cache_layout(groups, plan.num_blocks)
+    assert layout is not None and layout.slot_count == 12
+    assert layout.region("r0").block_stride == 849_408
+    assert layout.region("r5").page_size_bytes == 30_464
+
+    backings = layout.allocate_backing(lambda size: torch.empty(size, dtype=torch.uint8))
+    caches = {
+        name: layout.bind_owner_views(name, backing, 128, 128, layerwise_reuse=False, kv_cache_layout="NHD")
+        for name, backing in backings.items()
+    }
+    target_key, target_scales = caches[f"{target_sources[-1]}.indexer.compressed_key_cache"]
+    draft_key = caches[f"{draft_source}.indexer.compressed_key_cache"]
+    assert target_key.shape == (28, 32, 1, 64) and target_key.is_contiguous()
+    assert target_scales.shape == (28, 32, 1, 2, 2) and target_scales.is_contiguous()
+    assert draft_key.shape == (28, 32, 1, 128) and draft_key.is_contiguous()
+    assert target_scales.data_ptr() + target_scales.numel() <= draft_key.data_ptr()
+    registered = collect_configured_register_regions(plan, caches)
+    assert len(registered.ptrs) == 2
+    assert registered.logical_total_bytes == 2 * per_block
 
 
 @pytest.mark.parametrize("hnd", [False, True])

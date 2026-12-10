@@ -7,7 +7,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, quantize_qsa_mxfp4_value
-from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_cache_rows
+from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_cache_rows, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 
 pytestmark = pytest.mark.skipif(
@@ -19,6 +19,33 @@ def _decode(packed):
     codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
     levels = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
     return levels[(codes & 7).long()] * torch.where(codes < 8, 1, -1)
+
+
+@pytest.mark.parametrize("is_hnd", [False, True])
+@pytest.mark.parametrize(("dim", "channel_stride"), [(192, 1), (256, 1), (192, 2)])
+def test_c4_fused_store_preserves_page_gaps_and_invalid_slots(dim, channel_stride, is_hnd):
+    heads = 2
+    axes = (heads, 128) if is_hnd else (128, heads)
+    widths = (dim // 2, dim // 2, dim // 32)
+    generator = torch.Generator().manual_seed(75)
+    rows = [torch.randint(1, 255, (4, heads, width), generator=generator, dtype=torch.uint8) for width in widths]
+    backings = [
+        torch.zeros((3, pitch, heads, width * channel_stride), dtype=torch.uint8, device="npu")
+        for pitch, width in zip((129, 130, 131), widths)
+    ]
+
+    def cache_view(backing):
+        return backing[1:, :128].view(2, *axes, backing.shape[-1])[..., ::channel_stride]
+
+    caches = [cache_view(backing) for backing in backings]
+    slots = torch.tensor([127, 0, -1, 0, 256, 0, 128, 0], device="npu")[::2]
+    store_qsa_mxfp4_kv(*(row.npu() for row in rows), *caches, slots, is_hnd=is_hnd)
+    for backing, row in zip(backings, rows):
+        expected = torch.zeros(backing.shape, dtype=torch.uint8)
+        expected_cache = cache_view(expected)
+        tokens = expected_cache.transpose(1, 2) if is_hnd else expected_cache
+        tokens[0, 127], tokens[1, 0] = row[0], row[3]
+        torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dim", [192, 256])

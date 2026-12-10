@@ -659,7 +659,7 @@ def quantize_qsa_indexer_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
 
 
 @triton.jit
-def _store_qsa_mxfp8_kv_kernel(
+def _store_qsa_mx_kv_kernel(
     key,
     value,
     scale,
@@ -670,28 +670,115 @@ def _store_qsa_mxfp8_kv_kernel(
     capacity: tl.constexpr,
     K_PAGE: tl.constexpr,
     V_PAGE: tl.constexpr,
+    SCALE_PAGE: tl.constexpr,
     HEADS: tl.constexpr,
     HND: tl.constexpr,
-    PAGE_SIZE: tl.constexpr = GBSA_PAGE_SIZE,
-    HEAD_DIM: tl.constexpr = MXFP8_HEAD_DIM,
-    K_SCALES_PER_HEAD: tl.constexpr = _MXFP8_K_SCALES_PER_HEAD,
+    PAGE_SIZE: tl.constexpr,
+    WIDTH: tl.constexpr,
+    SCALE_WIDTH: tl.constexpr,
+    WIDTH_TILE: tl.constexpr,
+    SCALE_TILE: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = row % HEADS
     slot = tl.load(slots + row // HEADS)
     valid = (slot >= 0) & (slot < capacity)
     slot = tl.minimum(tl.maximum(slot, 0), capacity - 1).to(tl.int64)
-    dims = tl.arange(0, HEAD_DIM)
-    scale_dims = tl.arange(0, K_SCALES_PER_HEAD)
+    dims = tl.arange(0, WIDTH_TILE)
+    scale_dims = tl.arange(0, SCALE_TILE)
+    valid_dims = valid & (dims < WIDTH)
+    valid_scales = valid & (scale_dims < SCALE_WIDTH)
     page = slot // PAGE_SIZE
     token = slot % PAGE_SIZE
     index = head * PAGE_SIZE + token if HND else token * HEADS + head
-    offset = index * HEAD_DIM
-    src = row * HEAD_DIM + dims
-    tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + src, valid, 0), valid)
-    tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + src, valid, 0), valid)
-    scales = tl.load(scale + row * K_SCALES_PER_HEAD + scale_dims, valid, 0)
-    tl.store(scale_cache + (page * PAGE_SIZE * HEADS + index) * K_SCALES_PER_HEAD + scale_dims, scales, valid)
+    offset = index * WIDTH
+    src = row * WIDTH + dims
+    tl.store(key_cache + page * K_PAGE + offset + dims, tl.load(key + src, valid_dims, 0), valid_dims)
+    tl.store(value_cache + page * V_PAGE + offset + dims, tl.load(value + src, valid_dims, 0), valid_dims)
+    scales = tl.load(scale + row * SCALE_WIDTH + scale_dims, valid_scales, 0)
+    tl.store(scale_cache + page * SCALE_PAGE + index * SCALE_WIDTH + scale_dims, scales, valid_scales)
+
+
+def _store_qsa_mx_kv(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    scale_cache: torch.Tensor,
+    slots: torch.Tensor,
+    is_hnd: bool,
+) -> None:
+    slots = slots.reshape(-1).contiguous()
+    updates = min(slots.numel(), key.shape[0])
+    if not updates:
+        return
+    heads, width = key.shape[1:]
+    scale_width = scale.shape[-1]
+    _store_qsa_mx_kv_kernel[(updates * heads,)](
+        key,
+        value,
+        scale,
+        key_cache,
+        value_cache,
+        scale_cache,
+        slots,
+        key_cache.shape[0] * GBSA_PAGE_SIZE,
+        key_cache.stride(0),
+        value_cache.stride(0),
+        scale_cache.stride(0),
+        heads,
+        is_hnd,
+        PAGE_SIZE=GBSA_PAGE_SIZE,
+        WIDTH=width,
+        SCALE_WIDTH=scale_width,
+        WIDTH_TILE=triton.next_power_of_2(width),
+        SCALE_TILE=triton.next_power_of_2(scale_width),
+        num_warps=1,
+    )
+
+
+def store_qsa_mxfp4_kv(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    scale_cache: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    is_hnd: bool,
+) -> None:
+    """Copy already packed FP4 K/V and E8M0 K-scale bytes without changing the quantization."""
+    if key_cache.device.type != "npu" or not HAS_TRITON:
+        raise RuntimeError("QSA MXFP4 cache writes require NPU and Triton")
+    page_axis, head_axis = (2, 1) if is_hnd else (1, 2)
+    rows = (key, value, scale)
+    caches = (key_cache, value_cache, scale_cache)
+    if (
+        key_cache.ndim == 4
+        and all(key_cache.shape)
+        and key_cache.shape[page_axis] == GBSA_PAGE_SIZE
+        and key_cache.shape[-1] in (96, 128)
+        and value_cache.shape == key_cache.shape
+        and scale_cache.shape == (*key_cache.shape[:3], key_cache.shape[-1] * 2 // MXFP8_GROUP_SIZE)
+        and key.ndim == 3
+        and key.shape[1:] == (key_cache.shape[head_axis], key_cache.shape[-1])
+        and value.shape == key.shape
+        and scale.shape == (*key.shape[:2], scale_cache.shape[-1])
+        and all(t.dtype == torch.uint8 and t.device == key_cache.device for t in (*rows, *caches))
+        and slots.device == key_cache.device
+        and all(t.is_contiguous() for t in rows)
+        and all(t[:1].is_contiguous() for t in caches)
+    ):
+        _store_qsa_mx_kv(key, value, scale, key_cache, value_cache, scale_cache, slots, is_hnd)
+        return
+
+    # Other tensor views retain the original fully strided store semantics.
+    slots = slots.reshape(-1).contiguous()
+    qsa_store_cache_rows(scale_cache, slots, scale, is_hnd=is_hnd)
+    qsa_store_cache_rows(key_cache, slots, key, is_hnd=is_hnd)
+    qsa_store_cache_rows(value_cache, slots, value, is_hnd=is_hnd)
 
 
 def store_qsa_mxfp8_kv(
@@ -723,24 +810,16 @@ def store_qsa_mxfp8_kv(
             f"QSA MXFP8 requires D{MXFP8_HEAD_DIM} KV heads, "
             f"packed {GBSA_PAGE_SIZE}-token pages and contiguous K scales"
         )
-    slots = slots.reshape(-1).contiguous()
-    updates = min(slots.numel(), key.shape[0])
-    if updates:
-        _store_qsa_mxfp8_kv_kernel[(updates * heads,)](
-            key.view(torch.uint8),
-            value.view(torch.uint8),
-            scale,
-            key_cache.view(torch.uint8),
-            value_cache.view(torch.uint8),
-            scale_cache,
-            slots,
-            key_cache.shape[0] * GBSA_PAGE_SIZE,
-            key_cache.stride(0),
-            value_cache.stride(0),
-            heads,
-            layout == "PA_BNBD",
-            num_warps=1,
-        )
+    _store_qsa_mx_kv(
+        key.view(torch.uint8),
+        value.view(torch.uint8),
+        scale,
+        key_cache.view(torch.uint8),
+        value_cache.view(torch.uint8),
+        scale_cache,
+        slots,
+        layout == "PA_BNBD",
+    )
 
 
 __all__ = [
@@ -749,5 +828,6 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_store_cache_rows",
     "quantize_qsa_indexer_rows",
+    "store_qsa_mxfp4_kv",
     "store_qsa_mxfp8_kv",
 ]
