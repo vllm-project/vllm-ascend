@@ -232,10 +232,8 @@ class AscendMetadata:
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
     # Per-step scratch for the QFA INT8 backend, the same
-    # step-cache pattern as qfa_metadata_cache; the current layer is
-    # published by forward for the write path's per-layer V scale.
+    # step-cache pattern as qfa_metadata_cache.
     qfa_int8_step_cache: dict = field(default_factory=dict)
-    qfa_int8_current_layer: Any = None
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False

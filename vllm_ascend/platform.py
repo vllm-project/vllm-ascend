@@ -588,6 +588,39 @@ class NPUPlatform(Platform):
             vllm_config.compilation_config.max_cudagraph_capture_size = reduced_cg_cap
             vllm_config.compilation_config.reduced_cg_cap = reduced_cg_cap
 
+    @classmethod
+    def apply_fault_tolerance_comm_settings(cls, parallel_config) -> None:
+        """Apply the HCCL environment overrides fault tolerance requires."""
+        # Model Runner V2 hangs with the task queue under FT; force it off.
+        os.environ["TASK_QUEUE_ENABLE"] = "0"
+        logger.warning(
+            "Fault tolerance with Model Runner V2 does not support the "
+            "task queue (TASK_QUEUE_ENABLE); forcing TASK_QUEUE_ENABLE=0."
+        )
+
+        if parallel_config.tensor_parallel_size > 1:
+            # TP>1 uses collective HCCL; disable async error handling so HCCL
+            # cannot abort the process during fault-tolerance recovery.
+            os.environ["TORCH_HCCL_ASYNC_ERROR_HANDLING"] = "0"
+
+        npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
+        env_timeouts = {
+            name: os.environ[name] for name in ("HCCL_EXEC_TIMEOUT", "HCCL_EVENT_TIMEOUT") if name in os.environ
+        }
+        if env_timeouts:
+            logger.warning(
+                "Fault tolerance: overriding HCCL timeout environment variables "
+                "%s with npu_op_timeout_seconds=%s s "
+                "(HCCL_EXEC_TIMEOUT=%s s, HCCL_EVENT_TIMEOUT=%s s).",
+                env_timeouts,
+                npu_op_timeout_seconds,
+                npu_op_timeout_seconds,
+                npu_op_timeout_seconds + 1,
+            )
+        # Keep the inner HCCL timeout lower than the outer EVENT_WAIT timeout.
+        os.environ["HCCL_EXEC_TIMEOUT"] = str(npu_op_timeout_seconds)
+        os.environ["HCCL_EVENT_TIMEOUT"] = str(npu_op_timeout_seconds + 1)
+
     def num_compute_units(cls, device_id: int = 0) -> int:
         """Return the number of Cube Cores on the NPU device.
         This is the NPU equivalent of CUDA's ``multi_processor_count``
@@ -1321,6 +1354,18 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     # EPLB load. Keep target validation strict and preserve other checks.
     if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
         raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+    # Phase-filtered collection is not supported with data parallelism yet:
+    # owner-counted MoE paths cannot tell which DP rank sent a token, so a
+    # mixed-phase step is dropped and the other phase's windows starve. Force
+    # "all" so data-parallel deployments keep the supported behavior.
+    if load_collection_phase != "all" and vllm_config.parallel_config.data_parallel_size > 1:
+        logger.warning_once(
+            "additional_config.eplb_config.load_collection_phase=%r is not supported with "
+            "data_parallel_size=%d yet; it is forced to 'all'.",
+            load_collection_phase,
+            vllm_config.parallel_config.data_parallel_size,
+        )
+        eplb_config["load_collection_phase"] = "all"
     expert_placement_path = eplb_config.get("expert_placement_path")
     if expert_placement_path is not None:
         eplb_config["expert_placement_path"] = validate_expert_placement_path(
@@ -1760,6 +1805,13 @@ def _setup_compile_backend(
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
 
+    if compilation_config.mode == CompilationMode.VLLM_COMPILE:
+        logger.warning_once(
+            "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
+            "are deprecated and planned for removal in the next vLLM Ascend release. "
+            "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
+        )
+
 
 def _setup_worker_and_scheduler(
     vllm_config: VllmConfig,
@@ -2077,16 +2129,19 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
         )
     if spec.method == "dspark":
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
+        target_config = getattr(target, "hf_config", None)
+        target_architectures = getattr(target_config, "architectures", None) or ()
+        supports_device_lengths = getattr(target_config, "supports_dspark_device_length_flash_attn", False) is True
         return (
             model_tag == "dspark_head"
-            and not supported_target_architectures.isdisjoint(target.hf_config.architectures or ())
+            and (supports_device_lengths or not supported_target_architectures.isdisjoint(target_architectures))
             and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
         )
     return False
 
 
 def _validate_flash_attn_backend(backend_key, selector) -> bool:
-    """Select CANN FlashAttn for A5 GLM DFlash2 and GLM/MiniMax DSpark drafts."""
+    """Select CANN FlashAttn for eligible A5 target/draft pairs."""
     # backend_key is (use_mla, use_sparse, use_compress).
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
         HardwareCapability.DEVICE_LENGTH_FLASH_ATTN

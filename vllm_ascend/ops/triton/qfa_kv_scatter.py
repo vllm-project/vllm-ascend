@@ -111,7 +111,10 @@ def scatter_kv_payload(
 
     ``cache`` is ``(blocks, N, D // 32, block_size, 32)`` with dim0 stride
     equal to the packet pitch (the per-page ``[K | K_descale | V]`` sections
-    interleave, so dim0 stride never equals the shape's inner product);
+    interleave, so dim0 stride never equals the shape's inner product); the
+    last axis must be 32 contiguous bytes with unit stride -- the kernel adds
+    lane offsets directly, so the wrapper validates the lane layout before
+    launching.
     ``slot_index`` is the step-shared ``(block_ids, pos_ids)`` pair derived
     from the slot mapping. Padded rows arrive clamped to slot 0 upstream and
     land in the null block, which the block pool never hands to a request.
@@ -123,10 +126,16 @@ def scatter_kv_payload(
     if num_tokens == 0:
         return
     num_heads, num_frags = cache.shape[1], cache.shape[2]
-    if not (_is_pow2(num_heads) and _is_pow2(num_frags) and _is_pow2(32)):
+    if not (_is_pow2(num_heads) and _is_pow2(num_frags)):
         raise ValueError(
             "scatter_kv_payload requires power-of-two head and fragment counts "
             f"(got heads={num_heads}, frags={num_frags})."
+        )
+    if cache.shape[-1] != 32 or cache.stride(-1) != 1:
+        raise ValueError(
+            "scatter_kv_payload requires the packet view's last axis to be 32 "
+            f"contiguous bytes (got shape[-1]={cache.shape[-1]}, "
+            f"stride[-1]={cache.stride(-1)}): the kernel adds lane offsets directly."
         )
     source = payload.contiguous().view(torch.int8).view(-1)
     num_elements = source.numel()

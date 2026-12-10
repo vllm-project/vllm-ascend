@@ -2149,3 +2149,13 @@ msgstr ""
 
 msgid "| Dataset | Version | Metric | Mode | Score (%) | Deployment |"
 msgstr "| 数据集 | 版本 | 指标 | 模式 | 分数 (%) | 部署 |"
+
+msgid ""
+"**Prefix cache retention.** Try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the Prefill command\n"
+"for cold requests that share a long prefix and have different suffixes.\n"
+"Check HBM usage, since retaining more checkpoints can increase cache use."
+msgstr ""
+"**前缀缓存保留。** 对于共享长前缀、后缀各异的冷态请求，可在Prefill 启动命令中加入 [`--prefix-cache-retention-"
+"interval "
+"None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-"
+"cache-retention-interval)。保留更多检查点可能增加缓存用量，请检查 HBM 用量。"

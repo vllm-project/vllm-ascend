@@ -2,17 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Startup guard coverage for the QFA INT8 backend (review findings)."""
 
+from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
-from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl, qfa_int8_cache_spec
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
-DEVICE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_ascend_device_type"
+PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
+
+
+def _profile(supported: bool):
+    profile = MagicMock()
+    profile.supports.return_value = supported
+    return profile
 
 
 def _impl_with(vllm_config):
@@ -31,13 +37,13 @@ def _config(pcp=1, skip_layers=()):
 
 
 def test_supported_config_passes():
-    with patch(DEVICE_PATCH, return_value=AscendDeviceType.A3):
+    with patch(PROFILE_PATCH, return_value=_profile(True)):
         _impl_with(_config())._validate_supported_config()
 
 
 def test_rejects_prefill_context_parallelism():
     with (
-        patch(DEVICE_PATCH, return_value=AscendDeviceType.A3),
+        patch(PROFILE_PATCH, return_value=_profile(True)),
         pytest.raises(NotImplementedError, match="prefill context parallelism"),
     ):
         _impl_with(_config(pcp=2))._validate_supported_config()
@@ -45,7 +51,7 @@ def test_rejects_prefill_context_parallelism():
 
 def test_rejects_skip_layers():
     with (
-        patch(DEVICE_PATCH, return_value=AscendDeviceType.A3),
+        patch(PROFILE_PATCH, return_value=_profile(True)),
         pytest.raises(NotImplementedError, match="skip-layers"),
     ):
         _impl_with(_config(skip_layers=["model.layers.3.self_attn"]))._validate_supported_config()
@@ -53,10 +59,43 @@ def test_rejects_skip_layers():
 
 def test_rejects_unsupported_device():
     with (
-        patch(DEVICE_PATCH, return_value=AscendDeviceType.A5),
+        patch(PROFILE_PATCH, return_value=_profile(False)),
         pytest.raises(NotImplementedError, match="A2/A3 hardware"),
     ):
         _impl_with(_config())._validate_supported_config()
+
+
+@dataclass
+class _Spec:
+    num_kv_heads: int
+    block_size: int
+    head_size: int
+    dtype: torch.dtype = torch.bfloat16
+    state_content_bytes: int = 0
+
+
+def test_cache_spec_pow2_geometry_passes():
+    spec = qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=256))
+    assert spec.dtype == torch.int8
+    assert spec.state_content_bytes > 0
+
+
+def test_cache_spec_rejects_non_pow2_heads_at_planning():
+    with pytest.raises(ValueError, match="power-of-two"):
+        qfa_int8_cache_spec(_Spec(num_kv_heads=6, block_size=128, head_size=256))
+
+
+def test_cache_spec_rejects_non_pow2_head_size_at_planning():
+    # D192 is six 32-byte fragments: the packet planner used to accept it and
+    # the scatter wrappers rejected it only at the first cache write (review
+    # finding); planning now fails fast.
+    with pytest.raises(ValueError, match="power-of-two"):
+        qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=192))
+
+
+def test_cache_spec_rejects_head_size_not_a_multiple_of_32():
+    with pytest.raises(ValueError, match="multiple-of-32"):
+        qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=130))
 
 
 class _Layer(torch.nn.Module):

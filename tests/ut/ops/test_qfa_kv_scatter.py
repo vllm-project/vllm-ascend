@@ -140,3 +140,33 @@ class TestQfaScatterDispatch(PytestBase):
         with pytest.raises(ValueError, match="power-of-two"):
             scatter_kv_payload(payload, cache, _slot_index(1))
         kernel.__getitem__.assert_not_called()
+
+    def test_non_unit_lane_stride_is_rejected_before_launch(self, monkeypatch):
+        # The kernel adds lane offsets directly, so the view's last axis must
+        # be unit-stride; the wrapper validates the contract (review finding).
+        kernel = MagicMock()
+        monkeypatch.setattr(f"{MODULE}._scatter_kv_payload_kernel", kernel)
+        cache = _payload_cache(HEADS, BLOCKS)
+        strided = torch.as_strided(cache, cache.shape, (*cache.stride()[:-1], 2))
+        payload = torch.ones(1, HEADS, DIM, dtype=torch.int8)
+        with pytest.raises(ValueError, match="contiguous bytes"):
+            scatter_kv_payload(payload, strided, _slot_index(1))
+        kernel.__getitem__.assert_not_called()
+
+    def test_short_lane_axis_is_rejected_before_launch(self, monkeypatch):
+        kernel = MagicMock()
+        monkeypatch.setattr(f"{MODULE}._scatter_kv_payload_kernel", kernel)
+        k_elems = HEADS * BLOCK_SIZE * DIM
+        pitch = 2 * k_elems + 4 * HEADS * BLOCK_SIZE
+        shape = (BLOCKS, HEADS, DIM // 32, BLOCK_SIZE, 16)
+        tail, inner = [], 1
+        for d in reversed(shape[1:]):
+            tail.append(inner)
+            inner *= d
+        tail.reverse()
+        raw = torch.empty(BLOCKS * pitch, dtype=torch.int8)
+        cache = torch.as_strided(raw, shape, (pitch, *tail))
+        payload = torch.ones(1, HEADS, DIM, dtype=torch.int8)
+        with pytest.raises(ValueError, match="contiguous bytes"):
+            scatter_kv_payload(payload, cache, _slot_index(1))
+        kernel.__getitem__.assert_not_called()
