@@ -136,7 +136,13 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         tp_size = vllm_config.parallel_config.tensor_parallel_size
         mc2_tokens_capacity = get_mc2_tokens_capacity() if fused_mc2 else get_standard_mc2_capacity(tp_size)
-        num_tokens_per_tp_rank = get_mc2_rank_tokens_capacity(vllm_config, mc2_tokens_capacity)
+        # Ordinary MC2 keeps its own per-rank operator limit even after the
+        # larger fused/MegaMoe capacity has been frozen for the target/draft.
+        num_tokens_per_tp_rank = (
+            get_mc2_rank_tokens_capacity(vllm_config, mc2_tokens_capacity)
+            if fused_mc2
+            else mc2_tokens_capacity // tp_size
+        )
         # Surface the per-rank capacity for CANN MegaMoe's get_symm_buffer
         # sizing (used by FusedMC2CommImpl._get_cann_symm_buffer). Without
         # this, MegaMoe falls back to hidden_states.shape[0] which jitters
