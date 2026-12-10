@@ -30,7 +30,7 @@ class _Tensor:
         return self._address
 
     def stride(self):
-        strides = []
+        strides: list[int] = []
         stride_so_far = 1
         for dim in reversed(self.shape):
             strides.insert(0, stride_so_far)
