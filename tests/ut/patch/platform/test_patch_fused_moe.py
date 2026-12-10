@@ -55,6 +55,30 @@ def test_factory_adapts_only_the_returned_router():
     assert getattr(untouched_router._apply_eplb_mapping, "__func__", None) is _Router._apply_eplb_mapping
 
 
+def test_fasteep_factory_allocates_slots_without_enabling_router_eplb():
+    router = _Router()
+    runner = SimpleNamespace(router=router)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            worker_extension_cls="vllm_ascend.distributed.fasteep.runtime.FastEEPWorkerExtension"
+        )
+    )
+    ascend_config = SimpleNamespace(fasteep=SimpleNamespace(num_redundant_experts=2))
+
+    with (
+        patch.object(patch_fused_moe, "_original_FusedMoE", return_value=runner) as original_factory,
+        patch.object(patch_fused_moe, "create_ascend_fused_moe_router", return_value=router) as router_factory,
+        patch.object(patch_fused_moe, "get_current_vllm_config_or_none", return_value=config),
+        patch.object(patch_fused_moe, "get_ascend_config", return_value=ascend_config),
+    ):
+        assert patch_fused_moe._ascend_FusedMoE(num_experts=8, top_k=2) is runner
+
+    assert original_factory.call_args.kwargs["num_redundant_experts"] == 2
+    assert original_factory.call_args.kwargs["enable_eplb"] is True
+    assert router_factory.call_args.kwargs["eplb_state"] is None
+    assert router.eplb_state is None
+
+
 def test_adapted_router_uses_ascend_mapping_operation():
     router = _Router()
     patch_fused_moe._adapt_eplb_router(router, enable_eplb=True)

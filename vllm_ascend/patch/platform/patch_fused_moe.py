@@ -36,9 +36,12 @@ from typing import Any
 import torch
 import vllm.model_executor.layers.fused_moe as _fused_moe_pkg
 import vllm.model_executor.layers.fused_moe.layer as _fused_moe_layer
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
+from vllm_ascend.distributed.fasteep.policy import is_fasteep
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
 from vllm_ascend.utils import vllm_version_is
@@ -157,6 +160,16 @@ def _ascend_FusedMoE(
             )
         apply_routed_scale_to_output = routed_scale_mode.scales_output
         scaling_kwargs = {"routed_scale_mode": routed_scale_mode}
+    fasteep = is_fasteep(get_current_vllm_config_or_none())
+    enable_router_eplb = enable_eplb and not fasteep
+    if fasteep:
+        configured_redundancy = get_ascend_config().fasteep.num_redundant_experts
+        if num_redundant_experts not in (0, configured_redundancy):
+            raise ValueError("Conflicting FastEEP and model redundant expert counts.")
+        # The native factory allocates redundant slots only when EPLB is enabled.
+        # FastEEP uses the slots but provides its own routing and migration.
+        enable_eplb = True
+        num_redundant_experts = configured_redundancy
     if router is None:
         router = create_ascend_fused_moe_router(
             top_k=top_k,
@@ -173,7 +186,7 @@ def _ascend_FusedMoE(
             hash_indices_table=hash_indices_table,
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
-            eplb_state=AscendEplbLayerState() if enable_eplb else None,
+            eplb_state=AscendEplbLayerState() if enable_router_eplb else None,
         )
     routed_experts_cls = _adapt_routed_experts_cls(routed_experts_cls)
     routed_experts_args = dict(routed_experts_args) if routed_experts_args is not None else {}
@@ -202,8 +215,8 @@ def _ascend_FusedMoE(
         routed_experts_args=routed_experts_args,
         **kwargs,
     )
-    _adapt_eplb_router(runner.router, enable_eplb)
-    if enable_eplb:
+    _adapt_eplb_router(runner.router, enable_router_eplb)
+    if enable_router_eplb:
         from vllm_ascend.ops.triton.eplb import _EPLB_MAP_KERNEL
 
         # The model runner holds its JIT registry window during construction.

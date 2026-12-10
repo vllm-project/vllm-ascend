@@ -40,6 +40,8 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
+from vllm_ascend.distributed.fasteep.placement import generate_log2phy_map, load_layer_placement
+from vllm_ascend.distributed.fasteep.policy import communication_method, is_fasteep
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -444,6 +446,25 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
         self.return_with_event = False
+        self.fasteep_placement: list[list[int]] | None = None
+        self.register_buffer("fasteep_log2phy", None, persistent=False)
+        if is_fasteep(vllm_config):
+            path = ascend_config.fasteep.expert_map_path
+            if path is None:
+                raise ValueError("FastEEP requires additional_config.fasteep.expert_map_path.")
+            moe = self.moe_config
+            # FastEEP loads one model and has no PP or draft layers; the manifest
+            # indexes MoE layers in model-construction order.
+            layer = getattr(vllm_config, "_ascend_fasteep_moe_layer", 0)
+            placement = load_layer_placement(path, layer, moe.num_logical_experts, moe.ep_size, moe.num_local_experts)
+            vllm_config.__dict__["_ascend_fasteep_moe_layer"] = layer + 1
+            self.fasteep_placement = placement
+            self._static_logical_to_local_slot = {
+                expert: slot for expert, slot in enumerate(placement[moe.ep_rank]) if slot >= 0
+            }
+            rank = moe.ep_rank if communication_method(vllm_config) == "alltoall" else 0
+            self.fasteep_log2phy = generate_log2phy_map(placement, rank).to(moe.device)
+            self.global_redundant_expert_num = moe.num_experts - moe.num_logical_experts
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
         if runner_type is None:
@@ -573,6 +594,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 device=topk_ids.device,
             )
             topk_ids = torch.argsort(random_matrix, dim=1)[:, : topk_ids.size(1)].to(topk_ids.dtype)
+        if (log2phy := getattr(self, "fasteep_log2phy", None)) is not None:
+            topk_ids = log2phy[topk_ids.long()]
 
         return topk_weights, topk_ids
 
