@@ -80,7 +80,7 @@ def chunk_kda(
         raw_beta if use_chunk32 else raw_beta.float().sigmoid(),
         initial_state,
         cu_seqlens,
-        None if use_chunk32 else metadata.chunk_indices_chunk64_host,
+        metadata.chunk_indices_chunk32_host if use_chunk32 else metadata.chunk_indices_chunk64_host,
         a_log,
         dt_bias,
         lower_bound=lower_bound,
