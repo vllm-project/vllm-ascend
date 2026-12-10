@@ -618,7 +618,18 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x = x.view(-1, x.shape[-1])
         r = lora_b_stacked.size(-1)
 
-        indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+        # _sampler_indices holds one entry per request, so it is only valid for
+        # the first indices_len[1] rows. Batched prompt logits hand us one row
+        # per token instead, and reading past that region returns the
+        # torch.empty leftovers -> bgmv faults. Those extra rows are prompt
+        # tokens, so take them from the per-token mapping; anything it does not
+        # cover stays -1 (skipped by the kernels).
+        if x.size(0) <= (self.indices_len[1] or 0):
+            indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+        else:
+            indices = torch.full((x.size(0),), -1, dtype=torch.long, device=self._sampler_indices.device)
+            token_len = min(x.size(0), self.indices_len[0] or 0)
+            indices[:token_len].copy_(self._token_lora_indices[:token_len])
 
         if y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).
