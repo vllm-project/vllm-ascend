@@ -344,3 +344,32 @@ def test_build_profiling_jobs_covers_all_target_gdn_groups_and_align_width(monke
     assert base_state.reserve_extra_graph_memory(None, 4096) == 4096
     assert base_state.capture_extra_graphs(None) == 0
     assert base_state.close_extra_graphs() is None
+
+
+def test_extra_graph_dispatch_handles_non_ascend_model_states_and_mm_encoder_runner():
+    from vllm_ascend.worker.v2.model_states import (
+        capture_model_state_extra_graphs,
+        close_model_state_extra_graphs,
+        reserve_model_state_extra_graph_memory,
+    )
+
+    class _NonAscendState:
+        """Mimics encoder-only / encoder-decoder / diffusion / 310P states without AscendModelState."""
+
+    for runner in (NS(), NS(model_state=None), NS(model_state=_NonAscendState())):
+        worker = NS(model_runner=runner)
+        assert reserve_model_state_extra_graph_memory(worker, 8192) == 8192
+        assert capture_model_state_extra_graphs(runner) == 0
+        assert close_model_state_extra_graphs(runner) is None
+
+
+def test_recoverssm_state_close_clears_step_and_closes_runner():
+    closed = []
+    runner = NS(close=lambda: closed.append("runner"))
+    state = execution.AscendGDNRecoverSSMState(runner)
+    state._step = (object(),)
+
+    state.close()
+
+    assert state._step is None
+    assert closed == ["runner"]

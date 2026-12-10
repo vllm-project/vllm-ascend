@@ -17,6 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig, get_layers_from_vllm_config
@@ -124,3 +126,22 @@ def _resolve_ascend_model_state_cls(
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
     return AscendModelState
+
+
+def reserve_model_state_extra_graph_memory(worker: Any, available_bytes: int) -> int:
+    model_state = getattr(getattr(worker, "model_runner", None), "model_state", None)
+    hook = getattr(model_state, "reserve_extra_graph_memory", None)
+    return hook(worker, available_bytes) if callable(hook) else available_bytes
+
+
+def capture_model_state_extra_graphs(runner: Any) -> int:
+    model_state = getattr(runner, "model_state", None)
+    hook = getattr(model_state, "capture_extra_graphs", None)
+    return hook(runner) if callable(hook) else 0
+
+
+def close_model_state_extra_graphs(runner: Any) -> None:
+    model_state = getattr(runner, "model_state", None)
+    hook = getattr(model_state, "close_extra_graphs", None)
+    if callable(hook):
+        hook()
