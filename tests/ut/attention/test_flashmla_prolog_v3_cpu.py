@@ -22,6 +22,7 @@ def load(path, name, scope, owner=None):
                 if isinstance(target, ast.Name) and target.id in (
                     "PROLOG_V3_SUPPORTED_INPUT_SIZES",
                     "PROLOG_V3_MAX_BLOCK_SIZE",
+                    "KV_RMSNORM_ROPE_CACHE_SUPPORTED_RANKS",
                 ):
                     scope[target.id] = ast.literal_eval(node.value)
     if owner:

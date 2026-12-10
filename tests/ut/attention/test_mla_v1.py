@@ -551,7 +551,7 @@ def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
     def fake_kv_cache(kv, _weight, cos, _sin, slots, *_args, **_kwargs):
         captured["gathered_kv"] = kv
         captured["cache_slots"] = slots
-        return None, None, cos, kv.view(kv.shape[0], -1)[:, :2]
+        return None, None, cos, kv.view(kv.shape[0], -1)[:, :kv_lora_rank]
 
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
     metadata = _make_pcp_metadata(num_actual_tokens=3, num_decode_tokens=1)
@@ -569,11 +569,14 @@ def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
         variance_epsilon=1e-6,
     )
     impl.num_kv_heads = 1
-    impl.kv_lora_rank = 2
+    # The fused RoPE-cache writer is mocked for the ranks it accepts; other
+    # ranks take the unfused writer.
+    kv_lora_rank = 512
+    impl.kv_lora_rank = kv_lora_rank
     impl.qk_rope_head_dim = 1
     impl.fa_quant_layer = False
     impl.support_fp8_attention = False
-    kv = torch.arange(9, dtype=torch.float32).view(3, 3)
+    kv = torch.arange(3 * (kv_lora_rank + 1), dtype=torch.float32).view(3, kv_lora_rank + 1)
     cos = torch.tensor([[1.0], [2.0], [1.0]])
     sin = torch.tensor([[3.0], [4.0], [0.0]])
 
@@ -608,7 +611,7 @@ def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
     assert captured["gathered_kv"].shape[0] == 6
     torch.testing.assert_close(captured["cache_slots"], expected_slots)
     torch.testing.assert_close(k_pe, cos[:2])
-    torch.testing.assert_close(k_nope, kv[:2, :2])
+    torch.testing.assert_close(k_nope, kv[:2, :kv_lora_rank])
 
 
 def test_mla_pcp_nope_prefill_trims_gathered_outputs() -> None:
@@ -1670,12 +1673,25 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             device=self.mock_device,
         )
         mock_get_cos_and_sin_mla.return_value = (torch.tensor([10, 10]), torch.Tensor([10, 10]))
-        metadata = builder.build_for_graph_capture(common_attn_metadata, AscendAttentionState.DecodeOnly)
+        graph_states = (
+            AscendAttentionState.DecodeOnly,
+            AscendAttentionState.ChunkedPrefill,
+            AscendAttentionState.SpecDecoding,
+        )
+        for graph_state in graph_states:
+            metadata = builder.build_for_graph_capture(
+                common_attn_metadata,
+                graph_state,
+            )
 
-        self.assertIsInstance(metadata, AscendMLAMetadata)
-        self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
-        self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
-        self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
+            self.assertIsInstance(metadata, AscendMLAMetadata)
+            self.assertEqual(
+                metadata.num_actual_tokens,
+                base_inputs["num_actual_tokens"],
+            )
+            self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
+            self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
+            self.assertEqual(metadata.attn_state, graph_state)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_for_graph_capture_prefill(self, mock_get_cos_and_sin_mla):
@@ -1708,7 +1724,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         with self.assertRaises(NotImplementedError) as ctx:
             builder.build_for_graph_capture(common_attn_metadata, AscendAttentionState.PrefillNoCache)
         self.assertIn(
-            "Currently we only support building dummy metadata for DecodeOnly and SpecDecoding state",
+            "Currently we only support building dummy metadata for DecodeOnly, ChunkedPrefill and SpecDecoding state",
             str(ctx.exception),
         )
 
@@ -2335,6 +2351,77 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(result.shape[0], batch_size)
         self.assertEqual(result.shape[1], self.impl.num_heads * self.impl.v_head_dim)
 
+    @patch("torch_npu.npu_fused_infer_attention_score")
+    def test_forward_prefill_pads_marked_draft_qk(self, mock_fia):
+        batch_size = 2
+        semantic_qk_dim = 64
+        physical_qk_dim = 128
+        self.impl.qk_nope_head_dim = semantic_qk_dim
+        self.impl.qk_rope_head_dim = 64
+        self.impl.v_head_dim = 128
+        self.impl.prefill_qk_head_dim = physical_qk_dim
+        self.impl.head_padding = 0
+        q_nope = torch.randn(
+            batch_size,
+            self.impl.num_heads,
+            semantic_qk_dim,
+        )
+        q_pe = torch.randn(
+            batch_size,
+            self.impl.num_heads,
+            self.impl.qk_rope_head_dim,
+        )
+        k_nope = torch.randn_like(q_nope)
+        k_pe = torch.randn_like(q_pe)
+        value = torch.randn(
+            batch_size,
+            self.impl.num_heads,
+            self.impl.v_head_dim,
+        )
+        kv_cache = [
+            torch.randn(10, 1, 1, self.impl.kv_lora_rank),
+            torch.randn(10, 1, 1, self.impl.qk_rope_head_dim),
+        ]
+        metadata = MagicMock()
+        metadata.prefill = MagicMock()
+        metadata.prefill.actual_seq_lengths_q = [1, 2]
+        metadata.prefill.attn_mask = MagicMock()
+        metadata.prefill.chunked_context = None
+        fia_output = torch.randn(
+            batch_size,
+            self.impl.num_heads,
+            self.impl.v_head_dim,
+        )
+        mock_fia.return_value = (
+            fia_output,
+            torch.randn(self.impl.num_heads, batch_size),
+        )
+
+        self.impl._forward_prefill(
+            q_nope,
+            q_pe,
+            k_nope,
+            k_pe,
+            value,
+            kv_cache,
+            metadata,
+        )
+
+        fia_q = mock_fia.call_args.args[0]
+        fia_k = mock_fia.call_args.args[1]
+        self.assertEqual(fia_q.shape[-1], physical_qk_dim)
+        self.assertEqual(fia_k.shape[-1], physical_qk_dim)
+        torch.testing.assert_close(
+            fia_q[..., :semantic_qk_dim],
+            q_nope.to(torch.bfloat16),
+        )
+        torch.testing.assert_close(
+            fia_k[..., :semantic_qk_dim],
+            k_nope.to(torch.bfloat16),
+        )
+        self.assertTrue(torch.count_nonzero(fia_q[..., semantic_qk_dim:]) == 0)
+        self.assertTrue(torch.count_nonzero(fia_k[..., semantic_qk_dim:]) == 0)
+
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
     @patch("vllm_ascend.attention.mla_v1.DeviceOperator")
     @patch("torch_npu.npu_fused_infer_attention_score")
@@ -2853,7 +2940,124 @@ class TestAscendMLAImpl(TestBase):
         mock_fia.assert_called_once()
         mock_update.assert_called_once()
 
+        projected_kv = self.impl.kv_b_proj.call_args.args[0]
+        self.assertEqual(projected_kv.shape[-1], latent_kv_dim)
         self.assertEqual(out.shape, prefix_out.shape)
+
+    @patch("vllm_ascend.attention.mla_v1.DeviceOperator")
+    @patch("torch_npu.npu_attention_update")
+    @patch("torch_npu.npu_fused_infer_attention_score")
+    def test_compute_prefill_context_slices_physical_draft_cache_rank(
+        self,
+        mock_fia,
+        mock_update,
+        mock_device_operator,
+    ):
+        num_tokens = 2
+        context_tokens = 4
+        semantic_rank = 256
+        cache_rank = 512
+        physical_qk_dim = 128
+        self.impl.kv_lora_rank = semantic_rank
+        self.impl.kv_cache_lora_rank = cache_rank
+        self.impl.prefill_qk_head_dim = physical_qk_dim
+
+        semantic_q_nope = torch.randn(
+            num_tokens,
+            self.impl.num_heads,
+            self.impl.qk_nope_head_dim,
+        )
+        q_nope = self.impl._pad_prefill_qk(semantic_q_nope)
+        q_pe = torch.randn(
+            num_tokens,
+            self.impl.num_heads,
+            self.impl.qk_rope_head_dim,
+        )
+        cached_kv = torch.randn(
+            context_tokens,
+            self.impl.num_heads,
+            cache_rank,
+        )
+        cached_rope = torch.randn(
+            context_tokens,
+            self.impl.num_heads,
+            self.impl.qk_rope_head_dim,
+        )
+        kv_cache = [
+            torch.randn(1, context_tokens, self.impl.num_heads, cache_rank),
+            torch.randn(
+                1,
+                context_tokens,
+                self.impl.num_heads,
+                self.impl.qk_rope_head_dim,
+            ),
+        ]
+        prefix_out = torch.randn(
+            num_tokens,
+            self.impl.num_heads,
+            self.impl.v_head_dim,
+        )
+        prefix_lse = torch.randn(self.impl.num_heads, num_tokens)
+
+        def load_cache(*args, **kwargs):
+            kwargs["key"].copy_(cached_kv)
+            kwargs["value"].copy_(cached_rope)
+
+        mock_device_operator.kv_cache_load.side_effect = load_cache
+        self.impl.kv_b_proj.return_value = (
+            torch.randn(
+                context_tokens,
+                self.impl.num_heads,
+                self.impl.qk_nope_head_dim + self.impl.v_head_dim,
+            ),
+        )
+        mock_fia.return_value = (
+            torch.randn(
+                num_tokens,
+                self.impl.num_heads,
+                self.impl.v_head_dim,
+            ),
+            torch.randn(self.impl.num_heads, num_tokens),
+        )
+        mock_update.return_value = (
+            torch.randn(
+                num_tokens * self.impl.num_heads,
+                self.impl.v_head_dim,
+            ),
+            None,
+        )
+
+        chunk_ctx = MagicMock()
+        chunk_ctx.seq_tot = [context_tokens]
+        chunk_ctx.chunk_seq_lens_npu = [torch.tensor([context_tokens])]
+        chunk_ctx.starts = [torch.tensor([0])]
+        chunk_ctx.chunk_actual_seq_lengths_kv_list = [[context_tokens]]
+        prefill_meta = MagicMock()
+        prefill_meta.chunked_context = chunk_ctx
+        prefill_meta.actual_seq_lengths_q = [num_tokens]
+        prefill_meta.block_table = torch.zeros((1, 1), dtype=torch.int32)
+        metadata = MagicMock()
+        metadata.prefill = prefill_meta
+
+        self.impl._compute_prefill_context(
+            q_nope,
+            q_pe,
+            kv_cache,
+            self.impl.qk_rope_head_dim,
+            metadata,
+            prefix_out,
+            prefix_lse,
+        )
+
+        projected_kv = self.impl.kv_b_proj.call_args.args[0]
+        self.assertEqual(projected_kv.shape[-1], semantic_rank)
+        torch.testing.assert_close(projected_kv, cached_kv[..., :semantic_rank])
+        fia_query = mock_fia.call_args.args[0]
+        fia_key = mock_fia.call_args.args[1]
+        self.assertEqual(fia_query.shape[-1], physical_qk_dim)
+        self.assertEqual(fia_key.shape[-1], physical_qk_dim)
+        torch.testing.assert_close(fia_query, q_nope)
+        torch.testing.assert_close(fia_query[..., : self.impl.qk_nope_head_dim], semantic_q_nope)
 
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
     @patch("torch_npu.npu_gather_pa_kv_cache")
@@ -3214,6 +3418,7 @@ class TestAscendMLAImpl(TestBase):
     def test_exec_kv_prefill(self, mock_kv_rmsnorm_rope_cache):
         B = 2
         N = self.impl.num_kv_heads
+        self.impl.kv_lora_rank = 512
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
         self.impl.enable_kv_nz = None
@@ -3241,6 +3446,7 @@ class TestAscendMLAImpl(TestBase):
         # if fa_quant_layer is True
         B = 2
         N = self.impl.num_kv_heads
+        self.impl.kv_lora_rank = 512
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
         self.impl.enable_kv_nz = None
@@ -3272,6 +3478,7 @@ class TestAscendMLAImpl(TestBase):
     def test_exec_kv_decode(self, mock_kv_rmsnorm_rope_cache):
         B = 2
         N = self.impl.num_kv_heads
+        self.impl.kv_lora_rank = 512
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
         self.impl.enable_kv_nz = None
@@ -3293,6 +3500,160 @@ class TestAscendMLAImpl(TestBase):
 
         self.assertEqual(k_pe.shape[-1], self.impl.qk_rope_head_dim)
         self.assertEqual(k_nope.shape[-1], self.impl.kv_lora_rank)
+
+    @patch("vllm_ascend.attention.mla_v1.DeviceOperator.reshape_and_cache")
+    @patch("torch_npu.npu_interleave_rope")
+    @patch("torch_npu.npu_rms_norm")
+    @patch("torch_npu.npu_kv_rmsnorm_rope_cache")
+    def test_exec_kv_unfused_for_unsupported_rank(
+        self,
+        mock_kv_rmsnorm_rope_cache,
+        mock_npu_rms_norm,
+        mock_npu_interleave_rope,
+        mock_reshape_and_cache,
+    ):
+        B = 2
+        N = self.impl.num_kv_heads
+        self.impl.kv_lora_rank = 256
+        self.impl.kv_cache_lora_rank = 512
+        self.impl.qk_rope_head_dim = 64
+        self.impl.enable_kv_nz = False
+        self.impl.fa_quant_layer = False
+        D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
+        kv_no_split = torch.randn(B, N, D)
+        k_nope = torch.randn(B, N, 1, self.impl.kv_lora_rank)
+        k_pe = torch.randn(B, N, 1, self.impl.qk_rope_head_dim)
+        mock_npu_rms_norm.return_value = (k_nope, MagicMock())
+        mock_npu_interleave_rope.return_value = k_pe
+        cos = MagicMock()
+        sin = MagicMock()
+        slots = torch.tensor([3, 129], dtype=torch.int64)
+        kv_cache = [MagicMock(), MagicMock()]
+
+        decode_k_pe, decode_k_nope = self.impl.exec_kv_decode(
+            kv_no_split,
+            cos,
+            sin,
+            kv_cache,
+            slots,
+        )
+        prefill_k_pe, prefill_k_nope = self.impl.exec_kv_prefill(
+            kv_no_split,
+            cos,
+            sin,
+            kv_cache,
+            slots,
+        )
+
+        self.assertIs(decode_k_pe, kv_cache[1])
+        self.assertIs(decode_k_nope, kv_cache[0])
+        self.assertIs(prefill_k_pe, k_pe)
+        self.assertIs(prefill_k_nope, k_nope)
+
+        mock_kv_rmsnorm_rope_cache.assert_not_called()
+        self.assertEqual(mock_npu_rms_norm.call_count, 2)
+        self.assertEqual(mock_npu_interleave_rope.call_count, 2)
+        self.assertEqual(mock_reshape_and_cache.call_count, 2)
+        cache_call = mock_reshape_and_cache.call_args
+        cache_key = cache_call.kwargs["key"]
+        self.assertEqual(cache_key.shape, (B, N, 512))
+        torch.testing.assert_close(
+            cache_key[..., : self.impl.kv_lora_rank],
+            k_nope.view(B, N, self.impl.kv_lora_rank),
+        )
+        self.assertTrue(torch.count_nonzero(cache_key[..., self.impl.kv_lora_rank :]) == 0)
+        self.assertEqual(cache_call.kwargs["value"].shape, (B, N, self.impl.qk_rope_head_dim))
+        self.assertEqual(cache_call.kwargs["slot_mapping"].dtype, torch.int32)
+        self.assertIs(cache_call.kwargs["key_cache"], kv_cache[0])
+        self.assertIs(cache_call.kwargs["value_cache"], kv_cache[1])
+
+    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("torch_npu.npu_fused_infer_attention_score_v2")
+    def test_forward_decode_pads_draft_rank_and_slices_output(
+        self,
+        mock_npu_fused_infer_attention_score_v2,
+        mock_get_forward_context,
+    ):
+        num_tokens = 2
+        block_size = 4
+        num_blocks = 3
+        semantic_rank = 256
+        cache_rank = 512
+        self.impl.kv_lora_rank = semantic_rank
+        self.impl.kv_cache_lora_rank = cache_rank
+        self.impl.qk_rope_head_dim = 64
+        self.impl.enable_kv_nz = False
+        self.impl.fa_quant_layer = False
+        self.impl.speculative_config = MagicMock()
+        self.impl._v_up_proj = MagicMock(
+            return_value=torch.randn(
+                num_tokens,
+                self.impl.num_heads,
+                self.impl.v_head_dim,
+            )
+        )
+        q_nope = torch.randn(
+            num_tokens,
+            self.impl.num_heads,
+            semantic_rank,
+        )
+        q_pe = torch.randn(
+            num_tokens,
+            self.impl.num_heads,
+            self.impl.qk_rope_head_dim,
+        )
+        k_nope = torch.randn(
+            num_blocks,
+            self.impl.num_kv_heads,
+            block_size,
+            cache_rank,
+        )
+        k_pe = torch.randn(
+            num_blocks,
+            self.impl.num_kv_heads,
+            block_size,
+            self.impl.qk_rope_head_dim,
+        )
+        metadata = MagicMock()
+        metadata.attn_state = AscendAttentionState.SpecDecoding
+        metadata.decode = MagicMock()
+        metadata.decode.actual_seq_lengths_q = [1, 2]
+        metadata.decode.seq_lens_list = [4, 4]
+        metadata.decode.attn_mask = MagicMock()
+        fia_output = torch.randn(
+            self.impl.num_heads_padded,
+            num_tokens,
+            cache_rank,
+        )
+        mock_npu_fused_infer_attention_score_v2.return_value = (
+            fia_output,
+            None,
+        )
+        # _EXTRA_CTX reads its extras from ``additional_kwargs``; a plain
+        # MagicMock would make every flag truthy and select graph capture.
+        mock_get_forward_context.return_value = MagicMock(
+            capturing=False,
+            additional_kwargs={"capturing": False, "is_draft_model": True},
+        )
+
+        self.impl._forward_decode(
+            DecodeMLAPreprocessResult(q_nope, q_pe, k_nope, k_pe),
+            block_size,
+            metadata,
+        )
+
+        fia_q = mock_npu_fused_infer_attention_score_v2.call_args.args[0]
+        fia_k = mock_npu_fused_infer_attention_score_v2.call_args.args[1]
+        self.assertEqual(fia_q.shape[-1], cache_rank)
+        self.assertEqual(fia_k.shape[-1], cache_rank)
+        torch.testing.assert_close(fia_q[..., :semantic_rank], q_nope)
+        self.assertTrue(torch.count_nonzero(fia_q[..., semantic_rank:]) == 0)
+        projected_input = self.impl._v_up_proj.call_args.args[0]
+        self.assertEqual(projected_input.shape[-1], semantic_rank)
+        torch.testing.assert_close(
+            projected_input,
+            fia_output[..., :semantic_rank],
+        )
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("torch_npu.npu_fused_infer_attention_score_v2")

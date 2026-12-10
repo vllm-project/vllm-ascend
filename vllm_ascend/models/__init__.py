@@ -151,3 +151,10 @@ def register_model():
         "Step5MTP",
         "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
+    # Mistral-Small-4: the Mistral 3 wrapper nests a text model that reuses
+    # the DeepSeek MLA implementation. The wrapper itself is adapted by
+    # vllm_ascend.patch.platform.patch_mistral4_mistral3.
+    ModelRegistry.register_model(
+        "Mistral4ForCausalLM",
+        "vllm_ascend.models.mistral4:Mistral4ForCausalLM",
+    )

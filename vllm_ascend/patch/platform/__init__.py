@@ -29,6 +29,9 @@ from vllm_ascend.utils import vllm_version_is
 if vllm_version_is("0.34.0"):
     import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
+import vllm_ascend.patch.platform.patch_mistral4_config  # noqa
+import vllm_ascend.patch.platform.patch_mistral4_mistral3  # noqa
+
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
 else:

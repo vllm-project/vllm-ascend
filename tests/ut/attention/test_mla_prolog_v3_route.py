@@ -131,6 +131,10 @@ def _construct_impl(pcp_size: int, dcp_size: int) -> AscendMLAImpl:
 
 def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl):
     """Run the actual weight hook with small, already loaded projections."""
+    # The hook only prepares PROLOG weights for latent ranks accepted by the
+    # fused KV writer. These tiny projections stand in for such a rank.
+    supported_ranks = mla_v1.KV_RMSNORM_ROPE_CACHE_SUPPORTED_RANKS
+    monkeypatch.setattr(mla_v1, "KV_RMSNORM_ROPE_CACHE_SUPPORTED_RANKS", (*supported_ranks, 4))
     impl = impl_type.__new__(impl_type)
     impl.__dict__.update(_make_impl().__dict__)
     impl.num_heads = impl.num_heads_padded = 2

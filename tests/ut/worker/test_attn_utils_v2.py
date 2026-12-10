@@ -537,6 +537,36 @@ def test_mrv2_attention_views_interleave_kv_per_physical_page():
     assert torch.count_nonzero(raw_typed[2 * physical_page_elements :]) == 8
 
 
+def test_v2_mla_cache_dims_use_draft_physical_rank(monkeypatch):
+    """Padded Mistral EAGLE drafts publish their physical (padded) latent rank.
+
+    ``vllm_ascend.patch.worker.patch_mistral4`` stores the padded rank on the
+    draft layer's attention implementation, so cache allocation must follow it
+    instead of the semantic ``kv_lora_rank``.
+    """
+    layer_name = "model.layers.36.self_attn.attn"
+    spec = AscendMLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+    )
+    attn_module = MLAAttention.__new__(MLAAttention)
+    torch.nn.Module.__init__(attn_module)
+    attn_module.kv_lora_rank = 256
+    attn_module.qk_rope_head_dim = 64
+    attn_module.impl = SimpleNamespace(kv_cache_lora_rank=512)
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: {layer_name: attn_module})
+
+    assert attn_utils._get_attention_kv_cache_dims(layer_name, spec) == (512, 64)
+
+    # Layers without the padding marker keep using their semantic rank.
+    attn_module.impl = SimpleNamespace()
+    assert attn_utils._get_attention_kv_cache_dims(layer_name, spec) == (256, 64)
+
+
 @pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
 def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatch, connector):
     layer_name = "model.layers.0.self_attn.attn"

@@ -15,6 +15,7 @@
 
 
 import inspect
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -28,6 +29,7 @@ from vllm.model_executor.layers.rotary_embedding import (
 )
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
+from vllm_ascend.ops import rotary_embedding
 from vllm_ascend.ops.rotary_embedding import (
     AscendGemma4RotaryEmbedding,
     AscendMRotaryEmbedding,
@@ -43,6 +45,100 @@ BASE = 10000.0
 DTYPE = torch.bfloat16
 SEQ_LEN = 4
 NUM_HEADS = 2
+
+
+@pytest.fixture()
+def clean_rope_buffers(monkeypatch):
+    for name in ("_cos_mla", "_sin_mla", "_cos", "_sin"):
+        monkeypatch.setattr(rotary_embedding, name, None)
+
+
+def _make_rope_config(
+    *,
+    use_mla: bool,
+    model_type: str,
+    text_model_type: str,
+    max_num_batched_tokens: int = 16,
+):
+    text_config = SimpleNamespace(
+        model_type=text_model_type,
+        qk_rope_head_dim=ROTARY_DIM,
+    )
+    model_config = SimpleNamespace(
+        use_mla=use_mla,
+        hf_config=SimpleNamespace(model_type=model_type),
+        hf_text_config=text_config,
+    )
+    return SimpleNamespace(
+        model_config=model_config,
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=max_num_batched_tokens,
+        ),
+    )
+
+
+def test_nested_mistral4_allocates_mla_rope_buffers(clean_rope_buffers):
+    config = _make_rope_config(
+        use_mla=False,
+        model_type="mistral3",
+        text_model_type="mistral4",
+        max_num_batched_tokens=32,
+    )
+
+    rotary_embedding.set_cos_and_sin(config, 8, 4, DTYPE, "cpu")
+
+    assert rotary_embedding._cos_mla.shape == (32, 1, 1, ROTARY_DIM)
+    assert rotary_embedding._sin_mla.shape == (32, 1, 1, ROTARY_DIM)
+    assert rotary_embedding._cos_mla.dtype == DTYPE
+    assert rotary_embedding._cos is None
+    assert rotary_embedding._sin is None
+
+
+def test_deepseek_mla_rope_buffer_path_is_unchanged(clean_rope_buffers):
+    config = _make_rope_config(
+        use_mla=True,
+        model_type="deepseek_v3",
+        text_model_type="deepseek_v3",
+    )
+
+    rotary_embedding.set_cos_and_sin(config, 8, 1, DTYPE, "cpu")
+
+    assert rotary_embedding._cos_mla.shape == (16, 1, 1, ROTARY_DIM)
+    assert rotary_embedding._sin_mla.shape == (16, 1, 1, ROTARY_DIM)
+
+
+def test_unrelated_multimodal_model_does_not_allocate_mla_buffers(
+    clean_rope_buffers,
+):
+    config = _make_rope_config(
+        use_mla=False,
+        model_type="qwen2_5_vl",
+        text_model_type="qwen2",
+    )
+
+    with patch("vllm_ascend.ops.rotary_embedding.is_vl_model", return_value=True):
+        rotary_embedding.set_cos_and_sin(config, 8, 1, DTYPE, "cpu")
+
+    assert rotary_embedding._cos_mla is None
+    assert rotary_embedding._sin_mla is None
+    assert rotary_embedding._cos is None
+    assert rotary_embedding._sin is None
+
+
+def test_rope_buffer_initialization_is_stable(clean_rope_buffers):
+    config = _make_rope_config(
+        use_mla=False,
+        model_type="mistral3",
+        text_model_type="mistral4",
+    )
+
+    rotary_embedding.set_cos_and_sin(config, 8, 4, DTYPE, "cpu")
+    cos = rotary_embedding._cos_mla
+    sin = rotary_embedding._sin_mla
+    rotary_embedding.set_cos_and_sin(config, 32, 4, DTYPE, "cpu")
+
+    assert rotary_embedding._cos_mla is cos
+    assert rotary_embedding._sin_mla is sin
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

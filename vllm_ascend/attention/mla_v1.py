@@ -101,6 +101,10 @@ from vllm_ascend.utils import (
 
 BUILD_METADATA_STEP_PREFILL = 0
 BUILD_METADATA_STEP_DECODE = 1
+# Latent ranks accepted by ``torch_npu.npu_kv_rmsnorm_rope_cache``. Other ranks
+# (e.g. the 256-rank Mistral 4 latents) are written by the unfused
+# RMSNorm + RoPE + ``reshape_and_cache`` path in ``_exec_kv_unfused``.
+KV_RMSNORM_ROPE_CACHE_SUPPORTED_RANKS = (192, 512)
 
 
 # Exclusive batch * K limit of the fused op with perm_x1=(1, 0, 2).
@@ -1039,14 +1043,19 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         attn_state: AscendAttentionState = AscendAttentionState.DecodeOnly,
     ):
         # TODO: Drop SpecDecoding after legacy V1/310P graph capture callers migrate.
-        if attn_state in {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding}:
+        if attn_state in {
+            AscendAttentionState.DecodeOnly,
+            AscendAttentionState.ChunkedPrefill,
+            AscendAttentionState.SpecDecoding,
+        }:
             attn_metadata = self.build(
                 common_prefix_len=0,
                 common_attn_metadata=common_attn_metadata,
             )
         else:
             raise NotImplementedError(
-                "Currently we only support building dummy metadata for DecodeOnly and SpecDecoding state"
+                "Currently we only support building dummy metadata for "
+                "DecodeOnly, ChunkedPrefill and SpecDecoding state"
             )
 
         attn_metadata.attn_state = attn_state
@@ -1689,6 +1698,33 @@ class AscendMLAImpl(MLAAttentionImpl):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return kv_c_normed, k_pe
 
+    def _pad_prefill_qk(self, tensor: torch.Tensor) -> torch.Tensor:
+        prefill_qk_head_dim = getattr(
+            self,
+            "prefill_qk_head_dim",
+            self.qk_nope_head_dim,
+        )
+        input_head_dim = tensor.size(-1)
+        if input_head_dim < self.qk_nope_head_dim:
+            raise ValueError(
+                "MLA prefill QK input head dimension cannot be smaller than "
+                "its semantic dimension: "
+                f"input={input_head_dim}, "
+                f"semantic={self.qk_nope_head_dim}"
+            )
+        if input_head_dim > prefill_qk_head_dim:
+            raise ValueError(
+                "MLA prefill QK input head dimension cannot be larger than "
+                "its physical dimension: "
+                f"input={input_head_dim}, physical={prefill_qk_head_dim}"
+            )
+        return F.pad(
+            tensor,
+            (0, prefill_qk_head_dim - input_head_dim),
+            "constant",
+            0,
+        )
+
     def _compute_prefill_context(
         self,
         q_nope: torch.Tensor,
@@ -1716,6 +1752,8 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         if iters == 0:
             return prefix_output, prefix_lse
+
+        q_nope = self._pad_prefill_qk(q_nope)
 
         num_tokens = q_nope.size(0)
         D = self.v_head_dim
@@ -1804,12 +1842,26 @@ class AscendMLAImpl(MLAAttentionImpl):
             if kv_c_normed.numel() == 0:
                 continue
             kv_c_normed = kv_c_normed.squeeze()
+            # A Mistral EAGLE draft layer publishes its padded physical rank
+            # on the implementation (see ``_exec_kv_unfused``). Only such a
+            # layer reads a cache that is wider than its semantic latent.
+            if getattr(self, "kv_cache_lora_rank", None) is not None:
+                cache_rank = kv_c_normed.size(-1)
+                if cache_rank < self.kv_lora_rank:
+                    raise ValueError(
+                        "MLA physical KV cache rank cannot be smaller than its "
+                        f"semantic rank: cache={cache_rank}, "
+                        f"semantic={self.kv_lora_rank}"
+                    )
+                if cache_rank > self.kv_lora_rank:
+                    kv_c_normed = kv_c_normed[..., : self.kv_lora_rank]
             if self.fa_quant_layer and self.support_fp8_attention:
                 kv_c_normed = torch.mul(kv_c_normed.to(self.fak_descale_float.dtype), self.fak_descale_float).to(
                     torch.bfloat16
                 )
             kv_nope = self.kv_b_proj(kv_c_normed)[0].view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
             k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+            k_nope = self._pad_prefill_qk(k_nope)
             k_pe = k_pe.expand((*k_nope.shape[:-1], -1))
 
             actual_seq_lengths_kv = prefill_metadata.chunked_context.chunk_actual_seq_lengths_kv_list[i]
@@ -1884,6 +1936,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             k_nope = k_nope.to(torch.bfloat16)
             k_pe = k_pe.to(torch.bfloat16)
             value = value.to(torch.bfloat16)
+
+        q_nope = self._pad_prefill_qk(q_nope)
+        k_nope = self._pad_prefill_qk(k_nope)
 
         attn_output = torch.empty(num_tokens, self.num_heads, self.v_head_dim, dtype=q_nope.dtype, device=q_nope.device)
         attn_lse = torch.empty(self.num_heads, num_tokens, dtype=torch.float32, device=q_nope.device)
@@ -2052,6 +2107,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], *result
             return result
+        if self.kv_lora_rank not in KV_RMSNORM_ROPE_CACHE_SUPPORTED_RANKS:
+            self._exec_kv_unfused(kv_no_split, cos, sin, kv_cache, slots)
+            return kv_cache[1], kv_cache[0]
         cache_mode = "PA_NZ" if self.enable_kv_nz else "PA"
         c_kv_scale = None
         if self.support_fp8_attention and self.fa_quant_layer:
@@ -2128,6 +2186,12 @@ class AscendMLAImpl(MLAAttentionImpl):
 
     def _supports_strided_mla_projection(self) -> bool:
         """Shared projection, dtype and quantization requirements for MLA writers."""
+        if self.kv_lora_rank not in KV_RMSNORM_ROPE_CACHE_SUPPORTED_RANKS:
+            # These latents are always written by ``_exec_kv_unfused``, which
+            # relies on the legacy dense K/V cache layout that the ``.view``
+            # calls in ``_forward_decode`` expect as well. Keep PROLOG_V3 and
+            # the strided MLA cache layouts away from them.
+            return False
         return (
             self.use_mla_rope
             and self.qk_rope_head_dim > 0
@@ -3001,6 +3065,8 @@ class AscendMLAImpl(MLAAttentionImpl):
                 k_pe, k_nope = self._exec_kv_mla_nope(
                     kv_no_split, kv_cache, slots, is_prefill=True, skip_padding_slots=self.use_pcp
                 )
+            elif self.kv_lora_rank not in KV_RMSNORM_ROPE_CACHE_SUPPORTED_RANKS:
+                return self._exec_kv_unfused(kv_no_split, cos, sin, kv_cache, slots)
             else:
                 cache_mode = "PA"
                 c_kv_scale = None
@@ -3025,6 +3091,49 @@ class AscendMLAImpl(MLAAttentionImpl):
             local_start, local_end = pcp_local_range
             k_pe = k_pe[local_start:local_end]
             k_nope = k_nope[local_start:local_end]
+        return k_pe, k_nope
+
+    def _exec_kv_unfused(
+        self,
+        kv_no_split: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: tuple,
+        slots: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.kv_a_layernorm is not None
+        assert not self.enable_kv_nz, "The unfused MLA KV path requires PA cache layout"
+        assert not self.fa_quant_layer, "The unfused MLA KV path requires unquantized KV cache"
+
+        k_nope, k_pe = kv_no_split.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        k_nope, _ = torch_npu.npu_rms_norm(
+            k_nope.contiguous(),
+            self.kv_a_layernorm.weight,
+            epsilon=self.kv_a_layernorm.variance_epsilon,
+        )
+        k_pe = torch_npu.npu_interleave_rope(k_pe.contiguous(), cos, sin)
+        cache_rank = getattr(self, "kv_cache_lora_rank", self.kv_lora_rank)
+        if cache_rank < self.kv_lora_rank:
+            raise ValueError(
+                "MLA physical KV cache rank cannot be smaller than its "
+                f"semantic rank: cache={cache_rank}, semantic={self.kv_lora_rank}"
+            )
+        cache_k_nope = F.pad(
+            k_nope,
+            (0, cache_rank - self.kv_lora_rank),
+            "constant",
+            0,
+        )
+
+        # The cache op uses token-major [T, N, D], while decode attention also
+        # consumes the current-token tensors in [B, N, S, D].
+        DeviceOperator.reshape_and_cache(
+            key=cache_k_nope.view(cache_k_nope.shape[0], self.num_kv_heads, cache_rank),
+            value=k_pe.view(k_pe.shape[0], self.num_kv_heads, self.qk_rope_head_dim),
+            key_cache=kv_cache[0],
+            value_cache=kv_cache[1],
+            slot_mapping=slots.to(torch.int32),
+        )
         return k_pe, k_nope
 
     def rope_single(
@@ -3062,13 +3171,19 @@ class AscendMLAImpl(MLAAttentionImpl):
         # powers of 2 in 2026 Q2. Once supported, all padding operations under
         # `if self.head_padding > 0` in this function can be removed.
         num_tokens = q_nope.size(0)
+        cache_rank = getattr(self, "kv_cache_lora_rank", self.kv_lora_rank)
+        if cache_rank < self.kv_lora_rank:
+            raise ValueError(
+                "MLA physical KV cache rank cannot be smaller than its "
+                f"semantic rank: cache={cache_rank}, semantic={self.kv_lora_rank}"
+            )
         # shape of knope/k_pe for npu graph mode should be:
         # [num_blocks, num_kv_heads, block_size, self.kv_lora_rank/self.qk_rope_head_dim]
         actual_seq_lengths = None
         if self.fa_quant_layer and not self.support_fp8_attention:
             nz_fmt_last_dim = 16
             k_nope = k_nope.view(
-                -1, self.num_kv_heads, self.kv_lora_rank // (nz_fmt_last_dim * 2), block_size, nz_fmt_last_dim * 2
+                -1, self.num_kv_heads, cache_rank // (nz_fmt_last_dim * 2), block_size, nz_fmt_last_dim * 2
             )
             if self.qk_rope_head_dim == 0:
                 k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, 0, block_size, nz_fmt_last_dim)
@@ -3078,9 +3193,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )
         elif self.enable_kv_nz:
             nz_fmt_last_dim = 16
-            k_nope = k_nope.view(
-                -1, self.num_kv_heads, self.kv_lora_rank // nz_fmt_last_dim, block_size, nz_fmt_last_dim
-            )
+            k_nope = k_nope.view(-1, self.num_kv_heads, cache_rank // nz_fmt_last_dim, block_size, nz_fmt_last_dim)
             if self.qk_rope_head_dim == 0:
                 k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, 0, block_size, nz_fmt_last_dim)
             else:
@@ -3088,7 +3201,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                     -1, self.num_kv_heads, self.qk_rope_head_dim // nz_fmt_last_dim, block_size, nz_fmt_last_dim
                 )
         else:
-            k_nope = k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
+            k_nope = k_nope.view(-1, self.num_kv_heads, block_size, cache_rank)
             # mla_nope_skip_kpe_view: empty rope cache cannot view(-1, ..., 0)
             if self.qk_rope_head_dim == 0:
                 k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, block_size, 0)
@@ -3120,7 +3233,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 q_pe = F.pad(q_pe, (0, 0, 0, self.head_padding), "constant", 0)
                 q_nope = F.pad(q_nope, (0, 0, 0, self.head_padding), "constant", 0)
             # Output shape: [num_heads, num_tokens, dim]
-            attn_output_shape = (self.num_heads_padded, num_tokens, self.kv_lora_rank)
+            attn_output_shape = (self.num_heads_padded, num_tokens, cache_rank)
             if not attn_metadata.causal:
                 # K3's DSpark draft block is bidirectional. With FIA this is
                 # sparse_mode=0 and no mask; a default mask here would hide the
@@ -3153,7 +3266,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                     q_nope = F.pad(q_nope, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
                 assert dequant_scale_q_nope is not None
                 dequant_scale_q_nope = dequant_scale_q_nope.view(num_tokens, self.num_heads, 1)
-                attn_output_shape = (num_tokens, self.num_heads_padded, 1, self.kv_lora_rank)
+                attn_output_shape = (num_tokens, self.num_heads_padded, 1, cache_rank)
             else:
                 input_layout = "BSND_NBSD"
                 q_nope = q_nope.view(num_tokens, 1, self.num_heads, -1).contiguous()
@@ -3163,7 +3276,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                     q_nope = F.pad(q_nope, (0, 0, 0, self.head_padding), "constant", 0)
                 assert dequant_scale_q_nope is not None
                 dequant_scale_q_nope = dequant_scale_q_nope.view(num_tokens, 1, self.num_heads)
-                attn_output_shape = (self.num_heads_padded, num_tokens, 1, self.kv_lora_rank)
+                attn_output_shape = (self.num_heads_padded, num_tokens, 1, cache_rank)
         else:
             # The output layout is set to NBSD to eliminate the need for a
             # transpose operation after attention.
@@ -3184,7 +3297,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                     q_pe = F.pad(q_pe, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
                     q_nope = F.pad(q_nope, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
             # Output shape: [num_heads, num_tokens, seq_len, dim]
-            attn_output_shape = (self.num_heads_padded, num_tokens, 1, self.kv_lora_rank)
+            attn_output_shape = (self.num_heads_padded, num_tokens, 1, cache_rank)
             sparse_mode = 0
             attn_mask = None
 
@@ -3207,6 +3320,14 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
             q_pe = _mla_nope_zero_rope(q_nope, rope_dim, zero_rope_cache)
             k_pe = _mla_nope_zero_rope(k_nope, rope_dim, zero_rope_cache)
+
+        if cache_rank > self.kv_lora_rank:
+            q_nope = F.pad(
+                q_nope,
+                (0, cache_rank - self.kv_lora_rank),
+                "constant",
+                0,
+            )
 
         common_kwargs = {
             "num_query_heads": self.num_heads_padded,
@@ -3277,6 +3398,8 @@ class AscendMLAImpl(MLAAttentionImpl):
             return self._v_up_proj_fp8_batch_major(attn_output)
         if self.head_padding > 0:
             attn_output = attn_output[: self.num_heads]
+        if cache_rank > self.kv_lora_rank:
+            attn_output = attn_output[..., : self.kv_lora_rank]
         return self._v_up_proj(attn_output)
 
     def reorg_decode_q(self, decode_q_nope, decode_q_pe):

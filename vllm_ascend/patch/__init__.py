@@ -1477,3 +1477,68 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+#
+# ** 38. File: platform/patch_mistral4_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.config.model.ModelConfig._verify_quantization`,
+#      `vllm_ascend.quantization.utils.maybe_auto_detect_quantization`
+#    Why:
+#       Mistral 4 uses per-tensor FP8 weights, while the current Ascend FP8
+#       path expects DeepSeek-specific block metadata. The exact native format
+#       is unsupported on this backend.
+#    How:
+#       Detect the nested mistral4 text config, intercept upstream FP8
+#       validation, and prevent the Ascend post-config auto-detector from
+#       restoring FP8 before selecting load-time BF16 dequantization (see 40).
+#    Related PR (if no, explain why):
+#       No related PR: vLLM v0.34.0 does not register Mistral 4.
+#    Future Plan:
+#       Remove this patch when Ascend supports the checkpoint's exact FP8
+#       weight, activation-scale, MoE, and graph contracts.
+#
+# ** 39. File: platform/patch_mistral4_mistral3.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.models.mistral3.Mistral3ProcessingInfo.get_hf_processor`
+#   2. `vllm.model_executor.models.mistral3.Mistral3MultiModalProcessor._postprocess_prompt`
+#   3. `vllm.model_executor.models.mistral3.init_vllm_registered_model`
+#    Why:
+#       Upstream vLLM builds the nested text model
+#       from the wrapper architecture and expands image placeholders with the
+#       Tekken tokenizer, whose v15+ control tokens live outside of the BPE
+#       vocabulary.
+#    How:
+#       Resolve the nested text model as `Mistral4ForCausalLM`, which is
+#       registered from `vllm_ascend/models/mistral4.py`, build the HF
+#       processor on the checkpoint's own tokenizer, and restore the raw
+#       image placeholders of Tekken v15+ prompts (e.g. the startup dummy
+#       prompt) before the prompt updates are applied. The multimodal
+#       processor is created in the main process, hence a platform patch.
+#    Related PR (if no, explain why):
+#       No related PR: vLLM v0.34.0 does not register Mistral 4.
+#    Future Plan:
+#       Contribute the Mistral 4 model and the Mistral 3 wrapper adaptations
+#       to vLLM and remove this patch together with 38 and 40.
+#
+# ** 40. File: worker/patch_mistral4.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm_ascend.models.mistral4.Mistral4Model.load_weights`
+#   2. `vllm.model_executor.layers.attention.MLAAttention.get_kv_cache_spec`
+#      (vLLM v0.34.0) or `.get_kv_cache_config` (vLLM main)
+#   3. `vllm.model_executor.models.mistral_large_3_eagle.EagleMistralLarge3ForCausalLM.__init__` / `.load_weights`
+#    Why:
+#       The checkpoint stores FP8 weights with scalar dense scales and
+#       per-expert scales, which must be paired before loading BF16 modules.
+#       Mistral-native EAGLE draft layers have a 256-rank MLA latent that the
+#       fused KV cache operator does not accept.
+#    How:
+#       Strictly pair every FP8 tensor with its inverse scale, dequantize to
+#       BF16, skip activation metadata that is not used by BF16 execution, and
+#       reject incomplete pairs. Pad the Mistral EAGLE draft MLA layers to a
+#       512-rank physical KV cache (the semantic rank stays 256) and expose the
+#       text-embedding helpers of the multimodal protocol on the draft.
+#       DeepSeek EAGLE classes are not patched.
+#    Related PR (if no, explain why):
+#       No related PR: vLLM v0.34.0 does not register Mistral 4.
+#    Future Plan:
+#       Remove this patch together with 38 once native FP8 is supported.
+#
