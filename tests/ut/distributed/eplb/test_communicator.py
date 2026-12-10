@@ -134,6 +134,54 @@ def test_execute_converts_nz_receives_on_device(communicator, monkeypatch, devic
         get_format.assert_not_called()
 
 
+def test_execute_applies_the_cast_of_each_layout_buffer(monkeypatch):
+    """Two layouts in one rearrange receive with their own cast parameters."""
+    spec_a = NzCastSpec(customize_dtype=torch.float8_e4m3fn, input_dtype=torch.bfloat16)
+    spec_b = NzCastSpec(customize_dtype=torch.float8_e4m3fn, input_dtype=torch.float16)
+
+    def destination(shape, stride):
+        tensor = MagicMock()
+        tensor.device.type = "npu"
+        tensor.shape = shape
+        tensor.stride.return_value = stride
+        tensor.dtype = torch.int8
+        return tensor
+
+    layer_a_tensors = [destination((2, 2), (2, 1)), destination((2, 2), (2, 1))]
+    layer_b_tensors = [destination((4, 1), (1, 1)), destination((4, 1), (1, 1))]
+    layer_a = [EplbExpertTensorList(layer_a_tensors, spec_a)]
+    layer_b = [EplbExpertTensorList(layer_b_tensors, spec_b)]
+    monkeypatch.setattr(eplb_communicator, "_allocate_receive_buffer", lambda _views: layer_b)
+    communicator = AscendGlooEplbCommunicator(
+        cpu_group=MagicMock(),
+        expert_buffer=layer_a,
+        all_expert_weights=[layer_a, layer_b],
+    )
+
+    staging_tensor = MagicMock()
+    communicator.add_recv([layer_a_tensors[0]], src_rank=0, expert_id=0)
+    communicator.add_recv([layer_b_tensors[0]], src_rank=0, expert_id=1)
+    monkeypatch.setattr(communicator, "_acquire_staging_buffer", lambda *_args: staging_tensor)
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.eplb.eplb_communicator.P2POp",
+        lambda *_args, **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.eplb.eplb_communicator.batch_isend_irecv",
+        lambda _ops: [],
+    )
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
+    monkeypatch.setattr(torch_npu, "get_npu_format", MagicMock(return_value=ACL_FORMAT_FRACTAL_NZ), raising=False)
+    format_cast = MagicMock()
+    monkeypatch.setattr(torch_npu, "npu_format_cast", format_cast)
+
+    communicator.execute()
+
+    casts = [call.kwargs for call in format_cast.call_args_list]
+    assert spec_a.cast_kwargs() in casts
+    assert spec_b.cast_kwargs() in casts
+
+
 def _staged_recv(monkeypatch, npu_format, cast_spec=None, expert_buffer=None):
     """Drive one receive into a buffer tensor that reports ``npu_format``.
 

@@ -1001,6 +1001,18 @@ def test_receive_buffer_for_layer_falls_back_to_the_shared_buffer():
     assert patch_eplb._receive_buffer_for_layer(ascend_state, 0) is per_layer
 
 
+def test_receive_buffer_for_layer_refuses_an_ascend_communicator_without_layer_buffers():
+    """An Ascend communicator must not silently share one buffer between layouts."""
+    from vllm_ascend.distributed.eplb.eplb_communicator import AscendGlooEplbCommunicator
+
+    communicator = MagicMock(spec=[])
+    communicator.__class__ = AscendGlooEplbCommunicator
+    state = SimpleNamespace(communicator=communicator, expert_buffer=[object()])
+
+    with pytest.raises(RuntimeError, match="must implement expert_buffer_for_layer"):
+        patch_eplb._receive_buffer_for_layer(state, 0)
+
+
 @pytest.mark.parametrize(("layer_idx", "is_last_layer"), [(2, False), (3, True)])
 def test_async_workspace_refreshes_layer_and_clears_target_after_last(monkeypatch, layer_idx, is_last_layer):
     call_order: list[str] = []

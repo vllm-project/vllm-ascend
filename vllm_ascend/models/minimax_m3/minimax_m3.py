@@ -1503,7 +1503,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                         return_success=True,
                     )
                     if success:
-                        mark_loaded(name_mapped)
+                        if name_mapped not in loaded_params:
+                            mark_loaded(name_mapped)
                         # One logical expert can own several local physical
                         # slots with redundant experts: load every one of them.
                         loaded_expert_weight = True

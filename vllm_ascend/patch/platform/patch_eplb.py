@@ -780,6 +780,9 @@ def _receive_buffer_for_layer(model_state, layer_idx: int) -> Sequence[Any]:
                 f"{type(communicator).__name__} must implement expert_buffer_for_layer(): "
                 "the layers of a mixed-quantization model cannot share one receive buffer"
             )
+        # Upstream communicators only rearrange models whose layers share the
+        # layout of the first one, so the shared buffer is the right one there.
+        logger.debug("EPLB communicator %s shares one expert buffer across layers", type(communicator).__name__)
         return model_state.expert_buffer
     return expert_buffer_for_layer(layer_idx)
 

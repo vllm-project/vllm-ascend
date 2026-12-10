@@ -135,8 +135,8 @@ def _group_receive_buffers(
 
     ``all_expert_weights`` is dense over the MoE layers and indexed by the MoE
     layer index, the same index upstream uses for ``expert_weights[layer_idx]``.
-    ``expert_buffer`` describes the first of them, so the layers sharing its
-    expert layout reuse it. A model mixing quantization formats across MoE
+    ``expert_buffer`` must describe the first of them, and the layers sharing
+    that expert layout reuse it. A model mixing quantization formats across MoE
     layers exports views of other shapes, and each further layout gets a buffer
     allocated from its first layer; every further layout thus costs one more
     full set of receive buffers for all local experts.
@@ -209,6 +209,11 @@ class _LayoutReceiveBuffers:
 
     def expert_buffer_for_layer(self, layer_idx: int) -> Sequence[Any]:
         """Return the receive buffer matching the expert layout of ``layer_idx``."""
+        if not 0 <= layer_idx < len(self._expert_buffers_by_layer):
+            raise RuntimeError(
+                f"EPLB has no receive buffer for MoE layer {layer_idx}: "
+                f"{len(self._expert_buffers_by_layer)} layers were registered"
+            )
         return self._expert_buffers_by_layer[layer_idx]
 
 
@@ -770,6 +775,8 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
             self._world_size,
             self._num_local_experts,
         )
+        # A logical expert may appear in several slots of one rank (redundant
+        # experts); keep the last one, they all hold the same weights.
         self._expert_to_src_row = [
             {int(expert_id): slot for slot, expert_id in enumerate(rank_experts) if expert_id != -1}
             for rank_experts in placement
