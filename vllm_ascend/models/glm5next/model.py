@@ -125,7 +125,6 @@ def _maybe_fused_rms_norm_quant(
     if (
         get_ascend_input_quant_key(linear) == kMxfp8Dynamic
         and epsilon in (1e-5, 1e-6)
-        and hidden_states.ndim == 2
         and getattr(linear, "custom_op", None) is None
         and norm_mx_quant_enabled
         and getattr((scheme := linear.quant_method.quant_method), "group_size", None) == 32
