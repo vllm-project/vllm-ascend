@@ -125,7 +125,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     host_pool.allocate.assert_called_once_with(3 * page)
     assert config.kv_cache_tensors is tensors
     assert [tensor.size for tensor in runner.kv_cache_config.kv_cache_tensors] == [3 * page, size]
-    views = register.call_args.args[1]
+    views = register.call_args.args[1 if vllm_version_is("0.34.0") else 2]
     assert views["source"].data_ptr() == host.data_ptr()
     assert views["source"].shape == (3, 1, 128, 128)
     (view,) = views["indexer"]
@@ -288,7 +288,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
             connector.assert_called_once_with(
                 runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
             )
-        assert connector.call_args.args[1] is caches
+        assert connector.call_args.args[1 if vllm_version_is("0.34.0") else 2] is caches
         assert type(caches["attention"]) is tuple
         assert type(caches["mamba"]) is list
         assert caches["attention"][2] is v
