@@ -1,6 +1,19 @@
 # topk_log_softmax
 
-> Source: `vllm_ascend/worker/v2/sample/logprob.py` (`_topk_log_softmax_kernel`, exposed as `compute_token_logprobs`).
+> Source: [sample/topk_log_softmax.py](../sample/topk_log_softmax.py)
+
+## Callable and production use
+
+`compute_token_logprobs(logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor`
+returns one fp32 score per supplied token ID, preserving order and repetitions.
+The caller chooses the IDs. The wrapper casts IDs to int64, allocates the
+output and launches `_topk_log_softmax_kernel` on a one-dimensional grid.
+
+[The v2 sampler](../../../worker/v2/sample/logprob.py) calls this wrapper
+from `compute_topk_scores` in logprob mode. Candidate selection, rank calculation
+and masking of invalid output slots stay in the sampler.
+[The override table](../../../triton_kernel_overrides.py) also binds the wrapper
+to `vllm.v1.worker.gpu.sample.logprob.compute_token_logprobs`.
 
 ## Description
 
