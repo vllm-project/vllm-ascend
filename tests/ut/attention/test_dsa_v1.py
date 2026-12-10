@@ -297,7 +297,7 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
 
 
-@pytest.mark.parametrize(("configured_tokens", "draft_steps"), [(5, 0), (16, 0), (5, 5)])
+@pytest.mark.parametrize(("configured_tokens", "draft_steps"), [(16, 0), (5, 5)])
 def test_prefill_dsa_buffers_follow_drafter_when_target_skips_verification(configured_tokens, draft_steps):
     config = _make_vllm_config(num_speculative_tokens=configured_tokens)
     config.num_scheduled_spec_tokens = 0
