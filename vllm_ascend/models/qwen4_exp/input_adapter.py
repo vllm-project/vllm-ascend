@@ -16,6 +16,8 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
@@ -244,6 +246,11 @@ class Qwen4ExpPreparedInputAdapter:
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
             if main is None or raw is None or compressed is None:
                 continue
+            if getattr(layer.indexer, "hisparse_enabled", False) and get_ascend_device_type() == AscendDeviceType.A3:
+                # Each forward starts empty. Capture records the first remap
+                # so replay recomputes it from the live source table.
+                signature = ("qsa_bf16_remapped_page_tables", _tensor_storage_signature(compressed.block_table))
+                compressed.qsa_bf16_remapped_page_tables = prepared_this_step.setdefault(signature, {})
             self._prepare_lightning(
                 layer,
                 compressed,

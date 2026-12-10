@@ -10,9 +10,9 @@ def _gather_resident_qsa(
     packed,
     compact,
     block_table,
-    state_ids,
-    request_ids,
-    valid_rows,
+    request_state_indices,
+    query_request_indices,
+    query_end,
     keys,
     values,
     mask,
@@ -36,35 +36,37 @@ def _gather_resident_qsa(
     lane = tl.program_id(2) * TILE_ROWS + tl.arange(0, TILE_ROWS)
     dim = tl.arange(0, HEAD_DIM)
     width: tl.constexpr = GROUPS * RATIO + RATIO - 1
-    active = query < tl.load(valid_rows)
-    request = tl.load(request_ids + query, mask=active, other=-1)
+    in_selection = lane < width
+    active = query < tl.load(query_end)
+    request = tl.load(query_request_indices + query, mask=active, other=-1)
     # The connector resets state IDs for outside-batch requests to -1 on replay.
-    state = tl.load(state_ids + request, mask=(request >= 0) & (request < REQUEST_CAPACITY), other=-1)
+    state = tl.load(request_state_indices + request, mask=(request >= 0) & (request < REQUEST_CAPACITY), other=-1)
     is_group = lane < GROUPS * RATIO
     column = tl.where(is_group, lane // RATIO, GROUPS + lane - GROUPS * RATIO)
-    selected = tl.load(compact + query * COMPACT_STRIDE + column, mask=lane < width, other=-1)
+    selected = tl.load(compact + query * COMPACT_STRIDE + column, mask=in_selection, other=-1)
     logical = tl.where(is_group, selected * RATIO + lane % RATIO, selected)
     page_index = logical // PAGE_ROWS
     valid_state = (state >= 0) & (state < STATE_CAPACITY)
     valid_page = (selected >= 0) & (page_index >= 0) & (page_index < PAGE_COLUMNS)
     page = tl.load(block_table + state * TABLE_STRIDE + page_index, mask=valid_state & valid_page, other=0)
     valid = (page > 0) & (page < PAGE_COUNT)
-    src = page.to(tl.int64) * PAGE_STRIDE + logical.to(tl.int64) % PAGE_ROWS * ROW_STRIDE + head * 2 * HEAD_DIM
-    dst = ((query * HEADS + head) * width + lane) * HEAD_DIM
-    key = tl.load(packed + src[:, None] + dim[None, :], mask=valid[:, None], other=0)
-    value = tl.load(packed + src[:, None] + HEAD_DIM + dim[None, :], mask=valid[:, None], other=0)
-    tl.store(keys + dst[:, None] + dim[None, :], key, mask=(lane < width)[:, None])
-    tl.store(values + dst[:, None] + dim[None, :], value, mask=(lane < width)[:, None])
-    tl.store(mask + query * width + lane, ~valid, mask=(head == 0) & (lane < width))
+    row_in_page = logical.to(tl.int64) % PAGE_ROWS
+    src_offset = page.to(tl.int64) * PAGE_STRIDE + row_in_page * ROW_STRIDE + head * 2 * HEAD_DIM
+    dst_offset = ((query.to(tl.int64) * HEADS + head) * width + lane) * HEAD_DIM
+    key = tl.load(packed + src_offset[:, None] + dim[None, :], mask=valid[:, None], other=0)
+    value = tl.load(packed + src_offset[:, None] + HEAD_DIM + dim[None, :], mask=valid[:, None], other=0)
+    tl.store(keys + dst_offset[:, None] + dim[None, :], key, mask=in_selection[:, None])
+    tl.store(values + dst_offset[:, None] + dim[None, :], value, mask=in_selection[:, None])
+    tl.store(mask + query * width + lane, ~valid, mask=(head == 0) & in_selection)
 
 
 def gather_resident_qsa(
     packed: torch.Tensor,
     compact: torch.Tensor,
     block_table: torch.Tensor,
-    state_ids: torch.Tensor,
-    request_ids: torch.Tensor,
-    valid_rows: torch.Tensor,
+    request_state_indices: torch.Tensor,
+    query_request_indices: torch.Tensor,
+    query_end: torch.Tensor,
     head_dim: int,
     ratio: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -81,15 +83,15 @@ def gather_resident_qsa(
         packed,
         compact,
         block_table,
-        state_ids,
-        request_ids,
-        valid_rows,
+        request_state_indices,
+        query_request_indices,
+        query_end,
         keys,
         values,
         mask,
         compact.stride(0),
         block_table.size(0),
-        state_ids.numel(),
+        request_state_indices.numel(),
         block_table.size(1),
         block_table.stride(0),
         packed.size(0),

@@ -15,7 +15,10 @@ from vllm_ascend.models.qwen4_exp.gbsa import (
     qsa_gbsa_attention,
 )
 from vllm_ascend.models.qwen4_exp.hisparse import _attend_npu_kv, _attend_resolved_rows, _expand_decode_indices
-from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2
+from vllm_ascend.models.qwen4_exp.lightning_indexer import (
+    _remap_bf16_indexer_pages,
+    qsa_select_paged_tokens_lightning_v2,
+)
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     expand_qsa_decode_indices,
@@ -516,20 +519,36 @@ def test_qsa_bf16_indexer_remaps_strided_pages_on_replay():
     )
 
     def select(cache, out=None):
-        return qsa_select_paged_tokens_lightning_v2(query, cache, metadata, 2048, GBSA_COMPRESS_RATIO, out)
+        return qsa_select_paged_tokens_lightning_v2(
+            query, cache, metadata, 2048, GBSA_COMPRESS_RATIO, out, hisparse_enabled=True
+        )
+
+    dense_keys, _ = _remap_bf16_indexer_pages(keys, table)
+    assert dense_keys.is_contiguous()
+    assert dense_keys.untyped_storage().data_ptr() == keys.untyped_storage().data_ptr()
 
     expected = select(keys.contiguous())
     result = select(keys)
     torch.testing.assert_close(result.cpu(), expected.cpu(), rtol=0, atol=0)
+    other_keys = -keys.contiguous()
+    # Keep a second strided layer with different data but identical page geometry.
+    other_layer = torch.empty_strided(keys.shape, keys.stride(), dtype=keys.dtype, device=keys.device)
+    other_layer.copy_(other_keys)
+    other_result = torch.empty_like(result)
+    metadata.qsa_bf16_remapped_page_tables = {}
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         select(keys, result)
+        select(other_layer, other_result)
+    assert len(metadata.qsa_bf16_remapped_page_tables) == 1
     table[:2].copy_(table[:2].flip(1))
     keys[4].mul_(-1)
     expected = select(keys.contiguous())
+    other_expected = select(other_keys)
     graph.replay()
     torch.testing.assert_close(result.cpu(), expected.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(other_result.cpu(), other_expected.cpu(), rtol=0, atol=0)
     assert torch.all(result[2].cpu() == -1)
 
 

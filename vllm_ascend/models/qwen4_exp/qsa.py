@@ -205,6 +205,8 @@ def apply_qsa_rope(
 class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     """QSA indexer using NPU-compatible cache, RoPE and top-k operators."""
 
+    hisparse_enabled = False
+
     if TYPE_CHECKING:
         raw_key_cache: QSARawKeyCache
         compressed_key_cache: qsa_indexer.QSACompressedKeyCache
@@ -489,26 +491,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         out: torch.Tensor | None,
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
-        indexer_format = getattr(self, "qsa_indexer_format", None)
-        if indexer_format is None:
-            selected = qsa_select_paged_tokens_lightning_v2(
-                query,
-                keys,
-                metadata,
-                self.token_topk,
-                self.compress_ratio,
-                out,
-            )
-        else:
-            selected = qsa_select_paged_tokens_lightning_v2(
-                query,
-                keys,
-                metadata,
-                self.token_topk,
-                self.compress_ratio,
-                out,
-                indexer_format=indexer_format,
-            )
+        selected = qsa_select_paged_tokens_lightning_v2(
+            query,
+            keys,
+            metadata,
+            self.token_topk,
+            self.compress_ratio,
+            out,
+            indexer_format=getattr(self, "qsa_indexer_format", None),
+            hisparse_enabled=self.hisparse_enabled,
+        )
         if isinstance(keys, tuple) or keys.dtype == torch.uint8:
             logger.info_once("QSA QuantLightningIndexerV2 executed: FP8 E4M3, per-token FP32 scale, mode 1.")
         return selected
@@ -1267,6 +1259,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             from .hisparse import init_qsa_hisparse
 
             init_qsa_hisparse(self, vllm_config)
+            self.indexer.hisparse_enabled = True
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()

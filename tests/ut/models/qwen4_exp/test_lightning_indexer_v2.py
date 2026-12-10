@@ -165,6 +165,58 @@ def test_empty_query_clears_output_without_launch(selector):
     module.prepare_qsa_lightning_v2_inputs.assert_not_called()
 
 
+@pytest.mark.parametrize("hisparse_enabled", [False, True])
+def test_a3_strided_bf16_pages_are_remapped_only_with_hisparse(selector, monkeypatch, hisparse_enabled):
+    module, bindings, _, _ = selector
+    inputs = _inputs()
+    remapped_cache = inputs["compressed_key_cache"].contiguous()
+    cache = SimpleNamespace(
+        dtype=torch.bfloat16,
+        device=SimpleNamespace(type="npu"),
+        is_contiguous=lambda: False,
+    )
+    inputs["compressed_key_cache"] = cache
+    table = inputs["attn_metadata"].block_table
+    remapped_table = table + 1
+    monkeypatch.setattr(module, "get_ascend_device_type", lambda: module.AscendDeviceType.A3)
+    remap = Mock(return_value=(remapped_cache, remapped_table))
+    monkeypatch.setattr(module, "_remap_bf16_indexer_pages", remap)
+
+    options = {"hisparse_enabled": True} if hisparse_enabled else {}
+    module.qsa_select_paged_tokens_lightning_v2(**inputs, **options)
+
+    args, kwargs = bindings.lightning_indexer_v2.call_args
+    if hisparse_enabled:
+        remap.assert_called_once()
+        assert args[1] is remapped_cache
+        assert kwargs["block_table"] is remapped_table
+    else:
+        remap.assert_not_called()
+        assert args[1] is cache
+        assert kwargs["block_table"].data_ptr() == table.data_ptr()
+
+
+def test_bf16_page_remap_reuses_only_matching_layouts_within_a_step(selector):
+    module, _, _, _ = selector
+    cache = torch.empty(4, 192, 1, 128, dtype=torch.bfloat16)[:, :160]
+    other_layer = torch.empty_strided(cache.shape, cache.stride(), dtype=cache.dtype)
+    table = torch.tensor([[0, -1, 2]], dtype=torch.int32)
+    step_tables = {}
+
+    dense, remapped = module._remap_bf16_indexer_pages(cache, table, step_tables)
+    other_dense, reused = module._remap_bf16_indexer_pages(other_layer, table, step_tables)
+    assert reused is remapped
+    assert dense.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
+    assert other_dense.untyped_storage().data_ptr() == other_layer.untyped_storage().data_ptr()
+
+    _, different_layout = module._remap_bf16_indexer_pages(cache[:, :128], table, step_tables)
+    assert different_layout.shape != remapped.shape
+    table[0, 0] = 1
+    _, next_step = module._remap_bf16_indexer_pages(cache, table, {})
+    assert next_step[0, 0] == 6
+    assert remapped[0, 0] == 0
+
+
 def test_further_trimmed_query_regenerates_prepared_schedule(selector):
     module, bindings, _, _ = selector
     inputs = _inputs()
