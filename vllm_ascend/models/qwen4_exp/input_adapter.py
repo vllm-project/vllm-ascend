@@ -146,6 +146,7 @@ class Qwen4ExpPreparedInputAdapter:
         )
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
+        self._small_gbsa_geometry: dict[tuple[int, int, int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
         for layer in self._layers:
             rotary = layer.rotary_emb
             if (
@@ -355,14 +356,22 @@ class Qwen4ExpPreparedInputAdapter:
             main.qsa_gbsa_metadata = prepared
             return
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
-        # Metadata generation consumes the GBSA geometry and counts.  Selected
-        # indices are produced later by LI and passed to the attention operator.
-        sparse_idx = torch.zeros(
-            (num_kv_heads, rows, max_groups),
-            dtype=torch.int32,
-            device=positions.device,
-        )
-        cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+        # Metadata consumes shape and valid counts here; LI supplies the
+        # selected indices later. These two inputs are immutable.
+        geometry_key = (num_kv_heads, rows, max_groups, positions.device)
+        geometry = self._small_gbsa_geometry.get(geometry_key) if full_graph else None
+        if geometry is None:
+            sparse_idx = torch.zeros(
+                (num_kv_heads, rows, max_groups),
+                dtype=torch.int32,
+                device=positions.device,
+            )
+            cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+            # Limit persistent storage to the small decode signatures.
+            if full_graph and rows <= 64 and max_groups <= 512 and num_kv_heads <= 4:
+                self._small_gbsa_geometry[geometry_key] = (sparse_idx, cu_q)
+        else:
+            sparse_idx, cu_q = geometry
         common = dict(
             cu_seqlens_q=cu_q,
             seqused_kv=visible,
