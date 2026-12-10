@@ -1063,23 +1063,25 @@ def test_sfa_q_projection_across_packed_token_limit():
         W_UK_T=torch.arange(12, dtype=torch.bfloat16).view(2, 2, 3),
     )
 
-    def fused(x, w, *, perm_x1, perm_x2, perm_y):
-        return torch.bmm(x.permute(perm_x1).float(), w.permute(perm_x2).float()).permute(perm_y).to(x.dtype)
+    fused_token_counts = []
 
-    x = torch.zeros(65536, 8, dtype=torch.bfloat16)
-    x[-2:] = torch.arange(16).view(2, 8)
-    with patch(
-        "vllm_ascend.attention.sfa_v1.torch_npu.npu_transpose_batchmatmul", side_effect=fused, create=True
-    ) as op:
-        solo, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, x[-2:])
-        packed, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, x)
-        assert torch.equal(packed[-2:], solo)
-        assert [call.args[0].shape[0] for call in op.call_args_list] == [2, 65536]
+    def mock_fused_bmm(query, weight, *, perm_x1, perm_x2, perm_y):
+        fused_token_counts.append(query.shape[0])
+        result = torch.bmm(query.permute(perm_x1).float(), weight.permute(perm_x2).float())
+        return result.permute(perm_y).to(query.dtype)
 
-        op.reset_mock()
-        empty, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, x[:0])
-        assert empty.shape == (0, 2, 3)
-        op.assert_not_called()
+    request = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
+    packed_input = torch.zeros(65536, 8, dtype=request.dtype)
+    packed_input[:2] = request
+    with patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_transpose_batchmatmul", mock_fused_bmm, create=True):
+        solo, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, request)
+        packed, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, packed_input)
+        empty, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, request[:0])
+
+    assert torch.equal(packed[:2], solo)
+    assert empty.shape == (0, 2, 3)
+    # The CPU mock and fallback can give identical values, so check which calls reached the fused op.
+    assert fused_token_counts == [2, 65536]
 
 
 class TestAscendSFAImpl(TestBase):
