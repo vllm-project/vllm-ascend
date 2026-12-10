@@ -1141,6 +1141,17 @@ class NPUWorker(GPUWorker):
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
 
+        if not self.model_runner.is_pooling_model:
+            # Warm up sampler buffers at max batch after capture_model() empty_cache (vllm#62560).
+            max_num_reqs = min(
+                self.scheduler_config.max_num_seqs,
+                self.scheduler_config.max_num_batched_tokens,
+            )
+            _, sample_hidden_states = self.model_runner._dummy_run(num_tokens=max_num_reqs, skip_eplb=True)
+            if get_pp_group().is_last_rank:
+                self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
+            del sample_hidden_states
+
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
         # pre-specified) so that peak_activation_memory etc. are available.
@@ -1550,6 +1561,12 @@ class NPUWorker(GPUWorker):
             self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        if vllm_version_is("0.34.0"):
+            # This release predates WeightReloadValidator in the upstream loader.
+            for module in self.model_runner.get_model().modules():
+                validate = getattr(module, "validate_weight_reload", None)
+                if validate is not None:
+                    validate()
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
