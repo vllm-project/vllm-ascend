@@ -32,9 +32,9 @@ using yType = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, MM_DTYPE_Y>;
     do {                                                                                                           \
         using matmulType = MMImplType<aType<transA>, bType<transB>, cType, cType, cfg>;                            \
         matmulType::MT mm;                                                                                         \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingData, gmmSwigluTensorListBaseParams, gmmSwigluTensorListBaseParams_, tiling);       \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingData, mmTilingData, mmTilingData_, tiling);                     \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingData, gmmSwigluTensorList, gmmSwiglu_, tiling);                           \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingDataVllm, gmmSwigluTensorListBaseParams, gmmSwigluTensorListBaseParams_, tiling);       \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingDataVllm, mmTilingData, mmTilingData_, tiling);                     \
+        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingDataVllm, gmmSwigluTensorList, gmmSwiglu_, tiling);                           \
         if ASCEND_IS_AIC {                                                                                         \
         mm.SetSubBlockIdx(0);                                                                                      \
         mm.Init(&mmTilingData_, &tPipe);                                                                           \

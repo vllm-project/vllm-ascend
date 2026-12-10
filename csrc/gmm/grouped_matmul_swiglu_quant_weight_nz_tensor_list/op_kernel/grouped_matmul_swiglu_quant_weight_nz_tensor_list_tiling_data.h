@@ -40,7 +40,7 @@ struct GMMSwigluTensorList {
     float swigluLimit;
 };
 
-struct GMMSwigluQuantTensorListTilingData {
+struct GMMSwigluQuantTensorListTilingDataVllm {
     GMMSwigluTensorListBaseParams gmmSwigluTensorListBaseParams;
     GMMSwigluTensorList gmmSwigluTensorList;
     TCubeTiling mmTilingData;
