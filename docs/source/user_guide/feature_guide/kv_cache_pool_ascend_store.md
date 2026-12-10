@@ -1606,6 +1606,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
+| `use_scheduler_lookup` | bool | false | No | true / false | Resolve public KV addresses and acquire read leases in the scheduler for supported MemCache layerwise deployments. See [Scheduler-side lookup for MemCache](#scheduler-side-lookup-for-memcache). |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
 | `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
@@ -1613,6 +1614,40 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
 **NOTE:** When using `AscendStoreConnector` together with `MooncakeConnector` (V1) or `MooncakeConnectorV2`, the current TCP port allocations may still overlap ports reserved by other workers or components. This includes V1 worker handshake ports and V2 scheduler control ports. Distinct DP indices do not guarantee disjoint TCP port ranges; check these allocations against worker and component port reservations before deployment. `lookup_rpc_port` only identifies the local IPC endpoint and does not resolve these TCP port conflicts.
+
+### Scheduler-side lookup for MemCache
+
+Set `use_scheduler_lookup: true` in `AscendStoreConnector.kv_connector_extra_config`
+for MemCache layerwise loads. Use a MemCache SDK that supports independent leases
+for metadata-only clients and reads of addresses pinned by the scheduler.
+Each layer submits its GVA reads in one NumPy `batch_copy`. If the step uses a
+scheduler-leased address, the whole call uses `GET_DATA_FOR_LAYER_WISE`, including
+worker-leased addresses. Steps using only worker leases keep the SDK's regular read mode.
+Scheduler lookup requires `distributed_executor_backend` to resolve to `mp`.
+Other executors use worker-side lookup.
+
+Each step acquires one read lease per public key, including keys used by another
+in-flight step. When every rank finishes that step, the scheduler releases one
+lease per key. This requires an SDK that supports repeated pins on the same key.
+
+MemCache 1.5 tracks all pin IDs for a blob against one expiry time. Acquiring a
+new pin extends that deadline. If a step misses its release, repeated reads
+that acquire new pins can keep the blob protected beyond the original five
+minutes. Once the shared deadline passes, the blob is eligible for eviction.
+The scheduler logs the step's connector event ID and key count when it discards an
+expired completion record. Releasing by key at that point could consume a
+newer step's pin.
+
+The scheduler and workers use wall-clock timestamps to diagnose late reads.
+For multi-node deployments, synchronize their host clocks before enabling
+the option. Budget the time spent queuing the step and copying all its KV data
+within the five-minute read lease.
+
+A worker logs a warning if it reaches the estimated lease expiry before
+preparing the step. It still submits the scheduled copies. MemCache copy
+errors follow the existing KV load error handling. If the pool reuses an
+expired address, a direct copy can return stale or unrelated data. Keep
+scheduler-side lookup disabled when the workload cannot meet the lease budget.
 
 ### ASCEND_GLOBAL_RESOURCE_CONFIG
 
