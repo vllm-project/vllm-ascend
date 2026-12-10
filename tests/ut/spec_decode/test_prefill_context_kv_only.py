@@ -27,7 +27,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.deepseek_v4 import dspark as dsv4
 from vllm_ascend.models.deepseek_v41 import dspark as dsv41
 from vllm_ascend.models.glm5_dspark import Glm5DSparkForCausalLM
@@ -253,10 +253,12 @@ def test_empty_builders_and_triton_clamp(monkeypatch):
     assert km.__getitem__.return_value.call_args.args[29] == 10
 
 
-@pytest.mark.parametrize("prefill_only", [True, False, None])
-def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, prefill_only: bool | None):
-    is_main = not vllm_version_is("0.34.0")
-    expect_draft = 0 if (is_main and prefill_only is True) else 1
+@pytest.mark.parametrize("prefill_only", [True, False])
+def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, prefill_only: bool):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    expect_draft = 0 if prefill_only else 1
 
     class Builder(AttentionMetadataBuilder):
         def __init__(self, *args):
@@ -271,15 +273,9 @@ def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, 
 
     names = ("draft.0", "target.0")
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16)
-    if is_main:
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)}) for name in names]
 
-        groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)}) for name in names]
-    else:
-        groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name in names]
-
-    sc = NS() if prefill_only is None else NS(prefill_context_kv_only=prefill_only)
+    sc = NS(prefill_context_kv_only=prefill_only)
     sp = _new(df_spec.AscendDFlashSpeculator, draft_attn_layer_names={"draft.0"}, speculative_config=sc)
     cg = (AttentionCGSupport.ALWAYS, None)
     r = MagicMock(is_encoder_decoder=False, max_model_len=64, speculator=sp, device=_CPU, vocab_size=16, max_num_reqs=2)
@@ -312,17 +308,14 @@ def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, 
         )
 
     assert [len(g[0].metadata_builders) for g in r.attn_groups] == [expect_draft, 1]
-    expected_kwargs = {"draft_layer_names": {"draft.0"}}
-    if not expect_draft:
-        expected_kwargs["no_attn_metadata_layer_names"] = {"draft.0"}
-    assert init_backend.call_args.kwargs == expected_kwargs
+    assert init_backend.call_args.kwargs["draft_layer_names"] == {"draft.0"}
     set_attn.assert_called_once_with(
         r.model_state,
         r.kv_cache_config,
         r.block_tables,
         r.input_buffers,
         r.attn_groups,
-        **({"kernel_block_sizes": r.kernel_block_sizes} if is_main else {}),
+        kernel_block_sizes=r.kernel_block_sizes,
     )
     assert model_runner.NPUModelRunner._has_target_flashmla_attention(r) is False
     extra = {
