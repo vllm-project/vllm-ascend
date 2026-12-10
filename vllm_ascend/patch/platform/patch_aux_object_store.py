@@ -200,8 +200,8 @@ def _patch_generate_route() -> None:
 
     The image does not build the Rust frontend, so the equivalent of upstream
     #73040 is applied to the Python token-in/token-out route: non-streaming
-    responses (and the final streaming chunk) of an engine with a store carry
-    the request's `[key, start, end]` listing as `aux_objects`.
+    responses of an engine with a store carry the request's
+    `[key, start, end]` listing as `aux_objects`.
     """
     try:
         from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
