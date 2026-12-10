@@ -129,6 +129,9 @@ class PoolABCase:
     # Drop the highest and lowest per-wave throughput before averaging; the
     # default keeps the aggregate of the last five waves.
     trim_perf_waves: bool = False
+    # Start the no-pool control leg before the pool leg. The nightly default
+    # keeps the pool leg first; diagnostics invert it to isolate engine startup.
+    pool_first: bool = True
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -696,7 +699,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
 
         run_pool_ab(
             case_name=case.case_name,
-            pool_first=True,
+            pool_first=case.pool_first,
             build_leg=build_leg,
             accuracy=accuracy,
             hit=hit,
