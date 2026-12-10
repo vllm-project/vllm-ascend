@@ -742,6 +742,7 @@ class NPUPlatform(Platform):
 
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
+        cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
         if model_config is None:
             return
