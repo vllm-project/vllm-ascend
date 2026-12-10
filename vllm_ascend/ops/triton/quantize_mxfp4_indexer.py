@@ -238,6 +238,35 @@ def quantize_mxfp4_indexer(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     return data, scale
 
 
+def _check_cache_plane(name: str, cache: torch.Tensor, width: int) -> None:
+    """Validate one A5 index cache plane against the kernels' addressing.
+
+    The kernels compute a row address as ``base + <lane offset>`` and step to the
+    next row/page through the strides they are given, so the innermost axis has
+    to be unit-stride and rows and pages must not overlap. Shape and dtype alone
+    are not enough: a correctly shaped view with a non-unit channel stride would
+    pass a shape-only gate and land on adjacent bytes of the supplied plane.
+    """
+    if cache.ndim != 4 or tuple(cache.shape[2:]) != (1, width):
+        raise ValueError(f"{name} must end in {(1, width)}, got {tuple(cache.shape)}")
+    if cache.dtype != torch.uint8:
+        raise ValueError(f"{name} must be uint8, got {cache.dtype}")
+    if cache.shape[0] <= 0 or cache.shape[1] <= 0:
+        raise ValueError(f"{name} needs at least one page and one row, got {tuple(cache.shape)}")
+    channel_stride = cache.stride(3)
+    row_stride = cache.stride(1)
+    page_stride = cache.stride(0)
+    if channel_stride != 1:
+        raise ValueError(
+            f"{name} must be unit-stride on its innermost axis, got stride {channel_stride}; "
+            "pass a contiguous view of the plane"
+        )
+    if row_stride < width:
+        raise ValueError(f"{name} row stride {row_stride} is smaller than its {width}-byte row")
+    if page_stride < cache.shape[1] * row_stride:
+        raise ValueError(f"{name} page stride {page_stride} does not cover {cache.shape[1]} rows of {row_stride} bytes")
+
+
 def write_mxfp4_indexer_cache(
     x: torch.Tensor,
     slots: torch.Tensor,

@@ -1,0 +1,11 @@
+pr: 24279
+entries:
+  - category: feature
+    text: >-
+      Added `--attention_config.indexer_kv_dtype mxfp4` for DeepSeek V4 on
+      Ascend 950 (A5), which stores the CSA indexer key cache as packed MXFP4
+      (E2M1 rows with E8M0 scales). `auto` still selects FP8 on A5 and INT8 on
+      A2/A3, so existing deployments need no change; enable the option only when
+      the served checkpoint's quantization recipe expects an MXFP4 indexer cache.
+    model: DeepSeek-V4
+    hardware: [A5]

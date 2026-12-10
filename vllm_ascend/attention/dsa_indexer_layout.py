@@ -41,7 +41,7 @@ QUANT_MODE_MXFP4 = 5
 
 @cache
 def _dtype_size(dtype: torch.dtype) -> int:
-    '''Itemsize of a torch dtype without allocating a tensor.'''
+    """Itemsize of a torch dtype without allocating a tensor."""
     return dtype.itemsize
 
 
@@ -58,6 +58,10 @@ class DSAIndexerLayout:
     # Two 4-bit values share one byte, so the query/key operand dtype differs
     # from the byte storage dtype and every consumer needs the packed view.
     mxfp4: bool = False
+    # Metadata ABI of the operator pair that consumes this cache. It is a
+    # property of the operator family (the in-tree one validates exactly 1024
+    # words, the packaged pair declares up to 2048), never of the cache dtype.
+    metadata_abi: str = "in_tree"
 
     @property
     def row_bytes(self) -> int:
@@ -124,27 +128,46 @@ MXFP4_INDEXER_LAYOUT = DSAIndexerLayout(
     data_head_size=INDEX_HEAD_DIM // 2,
     quant_mode=QUANT_MODE_MXFP4,
     mxfp4=True,
+    metadata_abi="packaged",
 )
 
-# Layouts each Ascend family implements today. "auto" resolves to the first
-# entry, so adding a format never changes an existing deployment's default.
-_A5_LAYOUTS = {"fp8": FP8_INDEXER_LAYOUT, "mxfp4": MXFP4_INDEXER_LAYOUT}
+# Layouts the DeepSeek V4 adapter can bind for each device contract it sees.
+# "auto" resolves to the first entry of the resulting mapping, so adding a
+# format never changes an existing deployment's default.
+_COMPRESSED_CACHE_LAYOUTS = {"fp8": FP8_INDEXER_LAYOUT}
+_PACKED_MXFP4_LAYOUT = {"mxfp4": MXFP4_INDEXER_LAYOUT}
 _A3_LAYOUTS = {"int8": INT8_INDEXER_LAYOUT}
 
 
-def resolve_dsa_indexer_layout(vllm_config: VllmConfig, *, supports_a5: bool | None = None) -> DSAIndexerLayout:
+def resolve_dsa_indexer_layout(
+    vllm_config: VllmConfig,
+    *,
+    supports_compressed_cache: bool | None = None,
+    supports_mxfp4: bool | None = None,
+) -> DSAIndexerLayout:
     """Resolve ``indexer_kv_dtype`` against the formats this device implements.
 
-    ``supports_a5`` lets the model layer pass the hardware answer it already
-    computed; ``None`` asks the hardware profile here. Any request the device
-    cannot serve (including ``mxfp4`` on A3) fails at model construction with
-    the supported values, instead of surfacing later as an ACLNN dtype error.
+    The DeepSeek V4 adapter owns the model policy: its indexer cache lives in
+    the compressed-cache flow, and the packed MXFP4 layout additionally needs
+    the generic ``MXFP4_INDEXER`` device contract. Keeping the two flags apart
+    lets another indexer reuse the device check without inheriting V4's cache
+    layout. ``None`` asks the hardware profile here; callers that already
+    resolved the capabilities pass them in.
     """
-    if supports_a5 is None:
+    if supports_compressed_cache is None or supports_mxfp4 is None:
         from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-        supports_a5 = get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
-    layouts = _A5_LAYOUTS if supports_a5 else _A3_LAYOUTS
+        profile = get_current_hardware_profile()
+        if supports_compressed_cache is None:
+            supports_compressed_cache = profile.supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
+        if supports_mxfp4 is None:
+            supports_mxfp4 = profile.supports(HardwareCapability.MXFP4_INDEXER)
+    if not supports_compressed_cache:
+        layouts = dict(_A3_LAYOUTS)
+    else:
+        layouts = dict(_COMPRESSED_CACHE_LAYOUTS)
+        if supports_mxfp4:
+            layouts.update(_PACKED_MXFP4_LAYOUT)
     default_name = next(iter(layouts))
     requested = vllm_config.attention_config.resolve_indexer_kv_dtype(default_name)
     layout = layouts.get(requested)

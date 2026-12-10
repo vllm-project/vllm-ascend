@@ -284,8 +284,8 @@ class TestDSAMetadataBuilders(TestCase):
     def test_mxfp4_indexer_uses_the_packaged_metadata_operator(self):
         builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
         builder.kv_cache_spec = SimpleNamespace(dtype=torch.uint8, scale_dtype=torch.uint8, scale_dim=4, head_size=64)
-        builder.qli_metadata_buffer = torch.zeros(dsa_v1.CANN_QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
-        packaged_op = Mock(return_value=torch.zeros(dsa_v1.CANN_QLI_METADATA_BUFFER_SIZE, dtype=torch.int32))
+        builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_ABI_SIZES["packaged"], dtype=torch.int32)
+        packaged_op = Mock(return_value=torch.zeros(dsa_v1.QLI_METADATA_ABI_SIZES["packaged"], dtype=torch.int32))
 
         with patch.object(
             dsa_v1,
@@ -301,7 +301,10 @@ class TestDSAMetadataBuilders(TestCase):
             )
 
         # The packaged producer/consumer pair must stay together: its metadata
-        # layout (2048 words) differs from the in-tree one (1024).
+        # ABI declares up to 2048 words, while the in-tree operator validates
+        # exactly 1024.
+        self.assertEqual(builder.qli_metadata_abi, "packaged")
+        self.assertEqual(builder.qli_metadata_size, dsa_v1.QLI_METADATA_ABI_SIZES["packaged"])
         self.qli_op.assert_not_called()
         packaged_op.assert_called_once()
         kwargs = packaged_op.call_args.kwargs
@@ -311,6 +314,18 @@ class TestDSAMetadataBuilders(TestCase):
         torch.testing.assert_close(kwargs["seqused_k"], torch.tensor([2], dtype=torch.int32))
         torch.testing.assert_close(kwargs["cmp_residual_k"], torch.tensor([1], dtype=torch.int32))
         self.assertIs(result, builder.qli_metadata_buffer)
+
+    def test_metadata_buffer_size_follows_the_operator_abi_not_the_cache_dtype(self):
+        builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
+        builder.kv_cache_spec = SimpleNamespace(
+            dtype=torch.float8_e4m3fn, scale_dtype=torch.float32, scale_dim=1, head_size=128
+        )
+        builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+
+        # The word count belongs to the bound operator ABI: the in-tree pair
+        # validates 1024 words regardless of which cache dtype it serves.
+        self.assertEqual(builder.qli_metadata_abi, "in_tree")
+        self.assertEqual(builder.qli_metadata_size, dsa_v1.QLI_METADATA_BUFFER_SIZE)
 
     def test_compressed_attention_skips_qli_and_shares_start_positions(self):
         first_builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
