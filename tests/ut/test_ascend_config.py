@@ -2449,6 +2449,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         vc.additional_config = {
             "rejection_sampler_config": {
                 "enable_block_verify": "false",
+                "enable_fused_target_sampling": "true",
                 "posterior_threshold": "0.8",
             }
         }
@@ -2456,6 +2457,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         config = init_ascend_config(vc)
 
         self.assertFalse(config.rejection_sampler_config.enable_block_verify)
+        self.assertTrue(config.rejection_sampler_config.enable_fused_target_sampling)
         self.assertEqual(config.rejection_sampler_config.posterior_threshold, 0.8)
 
     @_clean_up

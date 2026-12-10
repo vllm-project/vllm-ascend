@@ -28,6 +28,17 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_target_sampling.py:
+#   Target: vllm.v1.worker.gpu.spec_decode.rejection_sampler.RejectionSampler._verify.
+#   Why: MRv2 has no hook for a fused Ascend target-logits transform.
+#   How: Opt in with rejection_sampler_config.enable_fused_target_sampling
+#        in --additional-config; fuse temperature
+#        and TopP while retaining native verification, RNG and trace replay.
+#        Verification chunks with FP16 logits or active TopK requests keep
+#        native processing. The switch is checked after configuration init.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/25007
+#   Future plan: Remove when upstream exposes a target-transform hook.
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
