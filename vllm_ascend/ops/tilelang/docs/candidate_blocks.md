@@ -71,7 +71,7 @@ ACL Graph replay. Valid BF16 block maxima and INT32 outputs are checked
 exactly.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_candidate_blocks.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_candidate_blocks.py
 ```
 
 ## Example
