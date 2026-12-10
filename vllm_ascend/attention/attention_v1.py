@@ -76,6 +76,12 @@ _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 
 
+def _uses_hnd_kv_cache(vllm_config: VllmConfig) -> bool:
+    """Resolve whether dense GQA/MHA KV cache uses HND/BNSD ([B, H, N, D]) layout."""
+    layout = vllm_config.cache_config.kv_cache_layout or envs_vllm.VLLM_KV_CACHE_LAYOUT
+    return layout in ("LBHNC", "HND", "BLHNC")
+
+
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
@@ -156,7 +162,7 @@ class AscendAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "",
     ) -> tuple[int, ...]:
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
+        if _uses_hnd_kv_cache(get_current_vllm_config()):
             return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
@@ -625,8 +631,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-        self.kv_cache_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
-        self._use_bnsd_kv_cache: bool | None = None
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -670,14 +674,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     @property
     def use_bnsd_kv_cache(self) -> bool:
-        if self._use_bnsd_kv_cache is not None:
-            return self._use_bnsd_kv_cache
-        layout = self.vllm_config.cache_config.kv_cache_layout
-        return (self.kv_cache_layout if layout is None else layout) in ("LBHNC", "HND", "BLHNC")
-
-    @use_bnsd_kv_cache.setter
-    def use_bnsd_kv_cache(self, value: bool) -> None:
-        self._use_bnsd_kv_cache = bool(value)
+        return _uses_hnd_kv_cache(self.vllm_config)
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
         layer_name = layer.layer_name if layer is not None else self._layer_name

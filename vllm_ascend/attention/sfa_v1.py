@@ -407,7 +407,10 @@ class AscendSFABackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.LBNHC,)
+        # Single-head MLA/SFA caches (num_kv_heads == 1) are byte-identical in
+        # LBNHC and LBHNC; declare both so explicit VLLM_KV_CACHE_LAYOUT=HND
+        # configs and HND-preferring KV connectors resolve cleanly.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
