@@ -314,6 +314,7 @@ def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
 
     manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
     manager.update_stream = Mock()
+    manager.recovery_replayed_graphs = None
     prepare_engram = Mock()
     manager.model_runner = SimpleNamespace(
         dp_size=8,
