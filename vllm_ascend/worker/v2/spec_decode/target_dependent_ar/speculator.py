@@ -45,6 +45,7 @@ from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
@@ -406,6 +407,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.attn_architecture = "SFA"
         elif issubclass(self.attn_backend, AscendQSABackend):
             self.attn_architecture = "QSA"
+        elif self.attn_backend is AscendFlashAttentionBackend:
+            self.attn_architecture = "CANN_FLASH_ATTN"
         elif issubclass(self.attn_backend, AscendAttentionBackend):
             self.attn_architecture = "GQA"
         elif self.attn_backend.full_cls_name() == (
@@ -682,7 +685,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return
 
         # These backends build their own per-step metadata during draft decode.
-        if self.attn_architecture in ("DSA", "SFA", "FA3"):
+        if self.attn_architecture in ("DSA", "SFA", "FA3", "CANN_FLASH_ATTN"):
             return []
 
         # TODO: _build_attn_metadata pulls data (seq_lens, block_table,
@@ -735,7 +738,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return
 
         # These backends have no host-side FIA lengths to patch.
-        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3"):
+        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3", "CANN_FLASH_ATTN"):
             return
 
         attn_meta = next(iter(attn_metadata.values()))

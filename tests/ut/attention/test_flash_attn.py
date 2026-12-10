@@ -26,7 +26,7 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
-def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE):
+def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1):
     layers = {f"draft.{i}": SimpleNamespace(impl=impl) for i, impl in enumerate(impls)}
     first = impls[0]
     kv_spec = FullAttentionSpec(
@@ -38,6 +38,7 @@ def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE):
         config = SimpleNamespace(
             compilation_config=SimpleNamespace(cudagraph_mode=graph_mode),
             scheduler_config=SimpleNamespace(max_num_seqs=4),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
         )
         builder = AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
         builder.use_pcp = False
@@ -310,6 +311,17 @@ def test_flash_attn_selection_is_independent_of_draft_sampling(select_flash_attn
     assert select(dflash2_config, selector)
 
 
+@pytest.mark.parametrize("tag", ["backbone", "eagle_head", "dflash_head", "dspark_head"])
+def test_qwen3_selects_cann_flash_attn_with_pcp(select_flash_attn, dflash2_config, tag):
+    select, _ = select_flash_attn
+    dflash2_config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
+    selector = AttentionSelectorConfig(
+        head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", use_pcp=True
+    )
+    assert select(dflash2_config, selector, tag)
+    assert not select(dflash2_config, selector._replace(use_dcp=True), tag)
+
+
 FA3 = "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
@@ -477,7 +489,7 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
             result = builder.build_for_cudagraph_capture(common)
         else:
             result = builder.build(common_prefix_len=0, common_attn_metadata=common, fast_build=True)
-    assert ops.flash_attn_metadata.call_count == (0 if for_capture else 1)
+    assert ops.flash_attn_metadata.call_count == 1
     assert result.block_tables.shape == (2, 2)
     assert result.slot_mapping.shape == (12,)
     builder.use_pcp, builder.pcp_size = True, 2
@@ -519,7 +531,8 @@ def test_metadata_updates_reuse_preallocated_plan_buffer(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
     metadata.num_actual_tokens = query.shape[0]
-    builder = make_builder(monkeypatch, impl, graph_mode=CUDAGraphMode.FULL)
+    builder = make_builder(monkeypatch, impl, graph_mode=CUDAGraphMode.FULL, pcp_size=2)
+    assert ops.flash_attn_metadata.call_args.kwargs["seqused_kv"].numel() == 9
     assert builder.plan_buffer.numel() == 32
     plan_address = builder.plan_buffer.data_ptr()
     for boundaries, lengths in (
@@ -531,6 +544,8 @@ def test_metadata_updates_reuse_preallocated_plan_buffer(monkeypatch):
         builder.update_draft_decode_metadata(metadata)
         plan, _ = metadata.flash_attn_plan
         assert plan.shape == (16,)
+        assert metadata.flash_attn_plan[1]["cu_seqlens_q"].data_ptr() == builder.cu_seqlens_q.data_ptr()
+        assert metadata.flash_attn_plan[1]["seqused_kv"].data_ptr() == builder.seqused_kv.data_ptr()
         assert plan.data_ptr() == plan_address
         torch.testing.assert_close(plan, torch.full((16,), lengths[0], dtype=torch.int32))
     other_builder = make_builder(monkeypatch, impl, graph_mode=CUDAGraphMode.FULL)

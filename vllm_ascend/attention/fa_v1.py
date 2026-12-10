@@ -18,6 +18,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
+from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes, uses_pcp_sharded_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
@@ -58,7 +59,9 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         if vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs():
             from cann_ops_transformer.ops import flash_attn_metadata
 
-            max_reqs = vllm_config.scheduler_config.max_num_seqs
+            max_reqs = get_cp_max_num_reqs(vllm_config)
+            self.cu_seqlens_q = torch.empty(max_reqs + 1, dtype=torch.int32, device=device)
+            self.seqused_kv = torch.empty(max_reqs, dtype=torch.int32, device=device)
             # Use CANN's Meta implementation to size the buffer before capture.
             plan_meta = flash_attn_metadata(
                 self.num_heads,
@@ -80,6 +83,10 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         # Dummy requests may have repeated or negative query boundaries.
         boundaries = boundaries.clamp(min=0, max=metadata.num_actual_tokens).cummax(dim=0).values
         lengths = metadata.seq_lens_gpu[:num_reqs].int().clamp(min=1)
+        if self.plan_buffer is not None:
+            # Replay also reads these two tensor arguments at their capture addresses.
+            boundaries = self.cu_seqlens_q[: num_reqs + 1].copy_(boundaries)
+            lengths = self.seqused_kv[:num_reqs].copy_(lengths)
         sliding_window = self.sliding_window
         window = sliding_window - 1 if sliding_window is not None else -1
         # Both CANN operators require the same lengths, mask and layout.
@@ -116,8 +123,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
-        # The capture callback prepares plans inside the graph from the live buffers.
-        return self._build_metadata(common_attn_metadata)
+        return self.build(0, common_attn_metadata)
 
     def _build_metadata(self, common_attn_metadata):
         """Build from exact device lengths; CPU mirrors may be stale after rejection."""
