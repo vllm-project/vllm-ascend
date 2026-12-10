@@ -651,6 +651,9 @@ class AscendConfig:
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
+            "enable_hisparse_c8_overlap": false,
+            "enable_hisparse_c8_overlap_leader_only": false,
+            "enable_hisparse_c8_overlap_fused_followers": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
             "ascend_compilation_config": {
@@ -837,6 +840,9 @@ class AscendConfig:
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
     # Still factory-injected: construction depends on vllm_config.
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
+    enable_hisparse_c8_overlap: bool = False
+    enable_hisparse_c8_overlap_leader_only: bool = False
+    enable_hisparse_c8_overlap_fused_followers: bool = False
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
@@ -864,6 +870,12 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.enable_hisparse_c8_overlap_leader_only and not self.enable_hisparse_c8_overlap:
+            raise ValueError("enable_hisparse_c8_overlap_leader_only requires enable_hisparse_c8_overlap")
+        if self.enable_hisparse_c8_overlap_fused_followers and not self.enable_hisparse_c8_overlap_leader_only:
+            raise ValueError(
+                "enable_hisparse_c8_overlap_fused_followers requires enable_hisparse_c8_overlap_leader_only"
+            )
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.

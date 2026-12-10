@@ -18,6 +18,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -248,10 +249,29 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
+        if self.index_group_index == 0:
+            self.index_group._ascend_tail_after_f1_pack = (
+                not self._is_mtp_layer and parse_layer_idx(self.layer_name or "") in _POST_PACK_PREFETCH_OWNER_LAYERS
+            )
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
+        self.ascend_hisparse_cache_handle = None
+        ascend_config = get_ascend_config()
+        if ascend_config.enable_hisparse_c8_overlap:
+            if (
+                not get_current_hardware_profile().supports(HardwareCapability.HISPARSE_C8_OVERLAP)
+                or not self.enable_sparse_sfa_c8
+                or parallel.prefill_context_parallel_size != 1
+                or not 0 < self.topk <= 2048
+            ):
+                raise ValueError("HiSparse C8 overlap requires A5 packed C8, TopK <= 2048 and PCP size 1")
+            self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(
+                self.hisparse_cache,
+                leader_only=ascend_config.enable_hisparse_c8_overlap_leader_only,
+                fuse_prefetched_followers=ascend_config.enable_hisparse_c8_overlap_fused_followers,
+            )
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
@@ -421,6 +441,20 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         finish_hisparse_kv_update(cache, attn_metadata)
 
+    def _tail_after_f1_pack(self, metadata) -> bool:
+        overlap = self.ascend_hisparse_cache_handle
+        return (
+            self.index_group_index == 1
+            and self.num_heads == 8
+            and getattr(self.index_group, "_ascend_tail_after_f1_pack", False)
+            and not metadata.num_prefills
+            and metadata.num_decode_tokens == metadata.num_decodes == _POST_PACK_PREFETCH_ROWS
+            and overlap is not None
+            and overlap.leader_only
+            and overlap.fuse_prefetched_followers
+            and getattr(self.hisparse_cache.runtime.index_group, "_ascend_pending_follower_rows", None) is not None
+        )
+
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
@@ -435,6 +469,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
+        elif self.index_group_index == 1 and attn_metadata is not None:
+            overlap = self.ascend_hisparse_cache_handle
+            if overlap is not None and overlap.leader_only and not self._tail_after_f1_pack(attn_metadata):
+                # The owner layer has finished submitting its attention, MoE
+                # and collectives. Prefetch the tail during this layer's work.
+                overlap.release_prefetch_tail(attn_metadata.num_decode_tokens)
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
@@ -514,7 +554,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
+    def _c8_physical_attention(
+        self,
+        query,
+        query_rope,
+        cache,
+        indices,
+        *,
+        indices_are_mapped=False,
+        lengths=None,
+        overlap_inputs=None,
+        packed_query=None,
+    ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
@@ -546,10 +597,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if indices_are_mapped
             else compact_c8_indices(map_c8_physical_indices(indices, block, stride_rows, capacity))
         )
-        packed_query = torch.cat((query, query_rope), dim=-1)
+        if packed_query is None:
+            packed_query = torch.cat((query, query_rope), dim=-1)
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
+        if overlap_inputs is not None:
+            plan, host = overlap_inputs
+            return torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+                packed_query, view, mapped.unsqueeze(1), host, plan.unsqueeze(1), query_ends, key_length, scale
+            )[0]
         result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
             query=packed_query,
             key=view,
@@ -740,38 +797,105 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if metadata.num_prefills:
             assert metadata.prefill_valid_token_mask is not None
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
-        # Decode's resolver already masks graph padding from this same device
-        # scalar. Keep that validation at the producer of physical indices.
-        self.index_group.set_logical_topk_ready(self.index_group_index)
-        outputs = []
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
+        overlap = self.ascend_hisparse_cache_handle
+        # Mixed eager batches can fuse the single-token decode prefix. The
+        # prefill suffix still uses its own Resident or Host staging path.
+        use_overlap = (
+            overlap is not None
+            and num_decode > 0
+            and 0 < ql_nope.shape[1] <= 64
+            and (
+                not metadata.num_prefills
+                or (
+                    num_decode == metadata.num_decodes
+                    and not metadata.hisparse_for_capture
+                    and not cache.dummy_batch
+                    and not cache.draft_layer
+                    and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+                )
+            )
+        )
+        leader_only = (
+            use_overlap
+            and overlap is not None
+            and overlap.leader_only
+            and not metadata.num_prefills
+            and cache.prefetch_decode_group
+            and bool(cache.runtime.index_group.followers)
+            and not any(member.draft_layer for member in cache.index_group_caches)
+        )
+        # Fused pure decode resolves on the same stream as LI.
+        if not use_overlap or metadata.num_prefills:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
+        outputs = []
         if num_decode:
             assert cache.source_block_table is not None
-            # Keep mixed prefill/decode batches on the NPU residency resolver.
-            # The generic index-group resident shortcut uses the CUDA sparse
-            # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
-                metadata.req_id_per_token[:num_decode],
-                block_table=cache.source_block_table,
-                logical_topk_indices=logical[:num_decode],
-                block_size=metadata.block_size,
-                num_valid_rows=metadata.query_start_loc[-1:],
-            )
+            request_ids = metadata.req_id_per_token[:num_decode]
+            valid_rows = metadata.query_start_loc[-1:]
+            decode_query = ql_nope[:num_decode]
+            decode_rope = q_pe[:num_decode] if q_pe is not None else None
+            physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
-            outputs.append(
-                self._attention_physical(
-                    ql_nope[:num_decode],
-                    q_pe[:num_decode] if q_pe is not None else None,
-                    self.index_group.physical_kv_cache(self.index_group_index),
-                    physical,
-                    indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
-                    lengths=lengths,
+            if use_overlap and (not leader_only or cache.runtime.is_group_leader):
+                assert overlap is not None
+                if metadata.num_prefills:
+                    valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
+                swap_in_args = (request_ids, logical[:num_decode], metadata.block_size, valid_rows)
+                query_kwargs = {}
+                if leader_only:
+                    # The side stream's resolver wait also keeps follower Gather
+                    # behind this pack. Leader QSFA can still overlap follower Gather.
+                    query_kwargs["packed_query"] = torch.cat((decode_query, decode_rope), dim=-1)
+                    physical, plan, host = overlap.swap_in(*swap_in_args, prefetch_followers=True)
+                else:
+                    physical, plan, host = overlap.swap_in(*swap_in_args)
+                outputs.append(
+                    self._c8_physical_attention(
+                        decode_query,
+                        decode_rope,
+                        physical_cache,
+                        physical,
+                        indices_are_mapped=True,
+                        lengths=lengths,
+                        overlap_inputs=(plan, host),
+                        **query_kwargs,
+                    )
                 )
-            )
+            else:
+                if leader_only and not cache.runtime._swap_staged:
+                    raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
+                physical = cache.swap_in(
+                    request_ids,
+                    block_table=cache.source_block_table,
+                    logical_topk_indices=logical[:num_decode],
+                    block_size=metadata.block_size,
+                    num_valid_rows=valid_rows,
+                )
+                attention = self._attention_physical
+                attention_kwargs = {}
+                if leader_only and overlap is not None and overlap.fuse_prefetched_followers:
+                    attention = self._c8_physical_attention
+                    if self._tail_after_f1_pack(metadata):
+                        attention_kwargs["packed_query"] = torch.cat((decode_query, decode_rope), dim=-1)
+                        # The side stream waits for this pack before it issues the uncapped tail Gathers.
+                        overlap.release_prefetch_tail(num_decode, after_f1_pack=True)
+                    attention_kwargs["overlap_inputs"] = overlap.all_hit_inputs(num_decode)
+                outputs.append(
+                    attention(
+                        decode_query,
+                        decode_rope,
+                        physical_cache,
+                        physical,
+                        indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
+                        lengths=lengths,
+                        **attention_kwargs,
+                    )
+                )
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
             query_rope = q_pe[num_decode:] if q_pe is not None else None

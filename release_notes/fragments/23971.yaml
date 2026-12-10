@@ -1,0 +1,5 @@
+pr: 23971
+entries:
+  - category: feature
+    hardware: [A5]
+    text: Added a packed C8 sparse attention overlap operator for Ascend 950 that reads mapped Host KV rows and refills the Hot cache during attention. The operator supports FP8 and INT8 packed KV.
