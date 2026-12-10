@@ -314,7 +314,6 @@ def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
 
     manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
     manager.update_stream = Mock()
-    manager.recovery_replayed_graphs = None
     prepare_engram = Mock()
     manager.model_runner = SimpleNamespace(
         dp_size=8,
@@ -329,6 +328,7 @@ def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
     monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: True)
     monkeypatch.setattr(graph_mod, "set_forward_context", Mock(side_effect=AssertionError("unexpected context")))
     manager._updatable_graph_replay = Mock()
+    manager.recovery_replayed_graphs = None
     manager.run_fullgraph(SimpleNamespace(num_tokens=32, cg_mode=CUDAGraphMode.FULL))
     prepare_engram.assert_not_called()
     manager._updatable_graph_replay.assert_called_once()
