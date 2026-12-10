@@ -61,9 +61,10 @@ def _compressed_interleave(parallel, ratio: int) -> int:
 def _page_budget(config, page: int, ratio: int) -> int:
     parallel = config.parallel_config
     alignment = lcm(_compressed_interleave(parallel, ratio), page)
-    return cdiv(config.model_config.max_model_len, parallel.decode_context_parallel_size * alignment * ratio) * (
-        alignment // page
-    )
+    factor = config.attention_config.sparse_mla_prefill_workspace_factor
+    assert factor is not None
+    tokens = config.model_config.max_model_len * factor
+    return cdiv(tokens, parallel.decode_context_parallel_size * alignment * ratio) * (alignment // page)
 
 
 def _workspace(count, world, unit, page, components, heads, width, dtype, page_budget):
@@ -169,7 +170,7 @@ class QSAGatherBatch:
 
 
 def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> list[QSAGatherBatch]:
-    """Plan collectives in global request order and bound each by one maximum context."""
+    """Pack requests in global order up to the reserved workspace page budget."""
     from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens, split_prefill_chunks
 
     parallel = config.parallel_config

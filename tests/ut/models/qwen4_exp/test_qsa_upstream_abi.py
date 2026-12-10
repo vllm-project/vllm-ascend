@@ -445,6 +445,7 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=128),
         model_config=SimpleNamespace(max_model_len=512),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
         scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=4),
         speculative_config=None,
     )

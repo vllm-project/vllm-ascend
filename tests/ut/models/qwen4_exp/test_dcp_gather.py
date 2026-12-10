@@ -92,9 +92,9 @@ def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, mai
     assert out[:, 0].tolist() == [0, 4][:local_reqs]
 
 
-def _check_gather(rank, interleave, ratio, decode=False):
+def _check_gather(rank, interleave, ratio, factor, decode=False):
     page = 128
-    lengths = torch.tensor([3, 1025, 779], dtype=torch.int32)
+    lengths = torch.tensor([3, 1023, 779], dtype=torch.int32)
     table = torch.arange(1, 16).view(5, 3).T
     if rank:
         table = 16 - table
@@ -120,7 +120,8 @@ def _check_gather(rank, interleave, ratio, decode=False):
         )
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=interleave),
-        model_config=SimpleNamespace(max_model_len=1025),
+        model_config=SimpleNamespace(max_model_len=1024),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=factor),
     )
     # Exercise packed K/V at a nonzero storage offset and separate storage on decode.
     slab = torch.full((17, 2 if ratio == 1 else 1, page, 1, 1), -1)[1:]
@@ -132,9 +133,8 @@ def _check_gather(rank, interleave, ratio, decode=False):
         for component, cache in enumerate(caches):
             cache[table[req, offset // page], offset % page, 0, 0] = component * 10000 + req * 2000 + owned
     plans = qsa_dcp.qsa_gather_batches(common, config, metadata, page, ratio)
-    assert len(plans) > 1
-    assert plans[-1].request_end == len(lengths)
-    if not decode:
+    assert [plan.request_end for plan in plans] == ([2, 3] if factor == 2 else [3])
+    if not decode and len(plans) > 1:
         if rank == 1:
             assert not plans[-1].views
         else:
@@ -172,8 +172,9 @@ def _distributed_worker(rank, init_method):
         ):
             # Cover whole pages and sub-page stripes for both main and compressed KV.
             for interleave, ratio in ((32, 1), (128, 4), (512, 4)):
-                _check_gather(rank, interleave, ratio)
-            _check_gather(rank, 128, 1, decode=True)
+                for factor in (2, 5):
+                    _check_gather(rank, interleave, ratio, factor)
+            _check_gather(rank, 128, 1, 2, decode=True)
     finally:
         dist.destroy_process_group()
 
@@ -208,11 +209,13 @@ def test_set_kv_cache_layout_syncs_draft_interleave_before_qsa_workspace_reserva
     cache_config = CacheConfig(block_size=256)
     target_config = SimpleNamespace(
         cache_config=cache_config,
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
         model_config=SimpleNamespace(max_model_len=2048),
         parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
     )
     draft_config = SimpleNamespace(
         cache_config=cache_config,
+        attention_config=target_config.attention_config,
         model_config=SimpleNamespace(max_model_len=2048),
         parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
     )
@@ -239,6 +242,7 @@ def test_reserve_qsa_gather_workspace_rejects_indivisible_interleave(monkeypatch
     cache_config = CacheConfig(block_size=256)
     config = SimpleNamespace(
         cache_config=cache_config,
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
         model_config=SimpleNamespace(max_model_len=2048),
         parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
     )
