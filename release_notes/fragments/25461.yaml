@@ -1,0 +1,8 @@
+pr: 25461
+entries:
+  - category: feature
+    text: >-
+      Users can opt into a single allocator block per request for Kimi K3.1
+      windowed GQA DSpark draft KV on A5 by setting enable_draft_ring_cache=true
+      in --additional-config. This experimental option defaults to false and
+      requires prefix caching and KV transfer to be disabled and PP=PCP=DCP=1.
