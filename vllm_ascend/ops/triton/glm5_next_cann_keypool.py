@@ -20,7 +20,7 @@ def _write_keypool_caches_kernel(
     pooled,
     pooled_scales,
     writes,
-    state_rows,
+    source_rows,
     state,
     slots,
     tail_rows,
@@ -47,13 +47,16 @@ def _write_keypool_caches_kernel(
         dest = tl.load(writes + input_row).to(tl.int64)
         valid = (dest >= 0) & (dest // PAGE_ROWS < tail_blocks) & (dest % PAGE_ROWS < CAPACITY)
         if SPECULATIVE:
-            k = tl.load(key + row * HEAD_DIM + cols, valid & (cols < HEAD_DIM), other=0)
+            source = row
+            if source_rows is not None:
+                source = tl.load(source_rows + row, valid, other=0).to(tl.int64)
+            k = tl.load(key + source * HEAD_DIM + cols, valid & (cols < HEAD_DIM), other=0)
             g = tl.load(
-                gate + row * HEAD_DIM + cols - HEAD_DIM, valid & (cols >= HEAD_DIM) & (cols < 2 * HEAD_DIM), other=0
+                gate + source * HEAD_DIM + cols - HEAD_DIM, valid & (cols >= HEAD_DIM) & (cols < 2 * HEAD_DIM), other=0
             )
             tail_value = tl.where(cols < HEAD_DIM, k, g)
         else:
-            source = tl.load(state_rows + input_row, valid, other=0).to(tl.int64)
+            source = tl.load(source_rows + input_row, valid, other=0).to(tl.int64)
             tail_value = tl.load(state + source * 2 * HEAD_DIM + cols, valid & (cols < 2 * HEAD_DIM), other=0)
         tl.store(tail + dest * 2 * HEAD_DIM + cols, tail_value, valid & (cols < 2 * HEAD_DIM))
     else:
@@ -76,7 +79,18 @@ def _write_keypool_caches_kernel(
 
 
 def write_keypool_caches(
-    tail, cache, key, gate, pooled, metadata, tail_metadata, state, scale_cache=None, pooled_scales=None
+    tail,
+    cache,
+    key,
+    gate,
+    pooled,
+    metadata,
+    tail_metadata,
+    state,
+    scale_cache=None,
+    pooled_scales=None,
+    *,
+    projected_rows=None,
 ):
     inputs = tail_metadata.cann_inputs
     writes = inputs.write_indices
@@ -100,7 +114,7 @@ def write_keypool_caches(
         pooled,
         pooled_scales,
         writes,
-        inputs.state_indices,
+        projected_rows if key is not None else inputs.state_indices,
         state,
         metadata.pooled_slot_mapping,
         tail_rows,
