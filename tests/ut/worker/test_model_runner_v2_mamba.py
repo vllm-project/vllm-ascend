@@ -618,8 +618,8 @@ def test_pcp_builds_metadata_in_one_device_lifecycle(graph_mode, for_capture, is
         take_device_metadata_tasks=MagicMock(return_value=(task,)),
     )
     groups = [
-        [SimpleNamespace(kv_cache_spec=object(), get_metadata_builder=lambda _: provider)],
-        [SimpleNamespace(kv_cache_spec=_mamba_spec(), get_metadata_builder=lambda _: provider)],
+        [SimpleNamespace(kv_cache_spec=spec, metadata_builders=[provider], get_metadata_builder=lambda _: provider)]
+        for spec in (object(), _mamba_spec())
     ]
     local_batch = SimpleNamespace(is_dummy=is_dummy)
     use_global_mamba = not is_dummy or is_decode_sharded
