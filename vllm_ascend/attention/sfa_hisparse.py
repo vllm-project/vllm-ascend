@@ -26,7 +26,7 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse import avsg_enabled, cache_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
@@ -134,7 +134,7 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     hisparse_for_capture: bool = False
 
 
-class SparseRowMetadataBuilder(AscendSFAMetadataBuilder):
+class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
         metadata.hisparse_for_capture = True
@@ -142,6 +142,9 @@ class SparseRowMetadataBuilder(AscendSFAMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
+        self._stage_resident = not avsg_enabled(vllm_config.attention_config.hisparse_config)
+        if self._stage_resident:
+            _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if self.use_pcp:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
@@ -183,17 +186,7 @@ class SparseRowMetadataBuilder(AscendSFAMetadataBuilder):
                 get_pcp_group().world_size if needs_pcp_kv_gather(metadata, self.is_pcp_decode_sharded) else 1
             )
             prepare_pcp_query_metadata(metadata, self._pcp_request_state_indices, local_states, write_world_size)
-        return metadata
-
-
-class AscendHiSparseMetadataBuilder(SparseRowMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
-        _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
-
-    def _build(self, common_attn_metadata, draft_index=None, pcp_context=None):
-        metadata = super()._build(common_attn_metadata, draft_index, pcp_context)
-        if metadata.num_prefills:
+        if metadata.num_prefills and self._stage_resident:
             # All layers in this metadata batch share the same token extent.
             rows = torch.arange(metadata.num_input_tokens, dtype=torch.int32, device=self.device)
             assert metadata.query_start_loc is not None
@@ -395,16 +388,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             )
         cache = self.hisparse_cache
         destination, mapping, _ = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
-        result = super()._sfa_preprocess_prolog_v3(
+        result = self._prolog_to_pages(hidden_states, destination, cos, sin, mapping, attn_metadata)
+        finish_hisparse_kv_update(cache, attn_metadata)
+        return result
+
+    def _prolog_to_pages(self, hidden_states, destination, cos, sin, mapping, attn_metadata):
+        return super()._sfa_preprocess_prolog_v3(
             hidden_states,
             (destination.unsqueeze(2),),
             cos,
             sin,
-            self._prolog_slot_mapping(mapping, rows),
+            self._prolog_slot_mapping(mapping, hidden_states.shape[0]),
             attn_metadata=attn_metadata,
         )
-        finish_hisparse_kv_update(cache, attn_metadata)
-        return result
 
     def _sync_pcp_kv_cache(self, kv_cache, attn_metadata):
         scratch, _ = self._pcp_prolog_workspace()

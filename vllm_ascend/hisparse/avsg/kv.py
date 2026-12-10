@@ -6,8 +6,6 @@ from vllm_ascend.hisparse.c8 import compact_c8_indices
 
 
 def mapped_source(host_rows, registration, page_size):
-    if host_rows.dtype != torch.int8 or host_rows.ndim != 2 or host_rows.size(-1) <= 0 or not host_rows.is_contiguous():
-        raise ValueError("AVSG PD requires dense packed INT8 KV rows")
     pages = host_rows.view(-1, page_size, host_rows.size(-1))
     # address_of validates the entire CPU view against this rank's registration.
     address = registration.address_of(pages)
@@ -16,9 +14,14 @@ def mapped_source(host_rows, registration, page_size):
 
 
 class AVSGPlanGroup:
-    def __init__(self, hot_table, page_size):
-        self.table = hot_table
-        self.page_size = page_size
+    def __init__(self, layer):
+        self.table = hot_table = layer.hot_block_table
+        self.page_size = page_size = layer.hot.size(1)
+        shape = (layer.max_num_reqs,)
+        self.previous = hot_table.new_full(shape, -1)
+        self.previous_source = hot_table.new_full((*shape, layer.source_block_table.size(1)), -1)
+        self.state = hot_table.new_full(shape, -1)
+        self.epochs = hot_table.new_full(shape, -1)
         self.hot_lengths = hot_table.new_full((hot_table.size(0),), hot_table.size(1) * page_size)
         self.status = hot_table.new_full((hot_table.size(0), 2 * hot_table.size(1) * page_size), -1)
 
@@ -36,18 +39,3 @@ class AVSGPlanGroup:
         # Paged C8 attention expects all valid slots before the -1 padding.
         slots = compact_c8_indices(remapped.flatten(1)).view_as(remapped)
         return slots, mapping, count
-
-
-class ReceivedKV:
-    """One D layer; layers using the same indexer share the plan group."""
-
-    def __init__(self, host_rows, registration, hot, group):
-        self.source = mapped_source(host_rows, registration, group.page_size)
-        if (hot.device != self.source.device or hot.dtype != self.source.dtype
-                or hot.shape[1:] != self.source.shape[1:] or not hot.is_contiguous()):
-            raise ValueError("AVSG hot cache must contain matching dense pages on this rank")
-        self.registration = registration
-        self.hot = hot
-        self.group = group
-        self.empty_src = self.source[:, :, :0]
-        self.empty_dst = hot[:, :, :0]

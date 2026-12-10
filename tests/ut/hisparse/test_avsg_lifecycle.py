@@ -26,14 +26,13 @@ class TestLifecycle(unittest.TestCase):
         from vllm_ascend.attention import sfa_v1
         from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadataBuilder
         from vllm_ascend.hisparse.avsg.attention import AVSGImpl
-        from vllm_ascend.attention.sfa_hisparse import SparseRowMetadataBuilder
         cfg=NS(attention_config=NS(hisparse_config=HiSparseConfig()))
         with patch.object(sfa_v1, "get_current_vllm_config", return_value=cfg):
             self.assertIs(sfa_v1.AscendSFABackend.get_impl_cls(), AscendHiSparseImpl)
             self.assertIs(sfa_v1.AscendSFABackend.get_builder_cls(), AscendHiSparseMetadataBuilder)
             cfg.attention_config.hisparse_config = HiSparseConfig(enable_avsg=True)
             self.assertIs(sfa_v1.AscendSFABackend.get_impl_cls(), AVSGImpl)
-            self.assertIs(sfa_v1.AscendSFABackend.get_builder_cls(), SparseRowMetadataBuilder)
+            self.assertIs(sfa_v1.AscendSFABackend.get_builder_cls(), AscendHiSparseMetadataBuilder)
             self.assertIs(AVSGImpl.forward,sfa_v1.AscendSFAImpl.forward)
 
     def test_native_registration_keeps_the_live_pool_on_duplicate(self):
@@ -107,8 +106,11 @@ class TestLifecycle(unittest.TestCase):
             w.register_kv_caches({})
             hot=weakref.ref(h.hot)
             runtime_ref=weakref.ref(h.runtime)
-            h.binding=NS(hot=h.hot)
-            release.side_effect=lambda *args: self.assertIsNone(h.binding)
+            h.source = h.empty_src = h.hot
+            def assert_views_dropped(*args):
+                self.assertIsNone(h.source)
+                self.assertIsNone(h.empty_src)
+            release.side_effect = assert_views_dropped
             w.shutdown()
             w.shutdown()
             gc.collect()
@@ -117,7 +119,7 @@ class TestLifecycle(unittest.TestCase):
             self.assertEqual(release.call_count,2)
             bind()
             w.register_kv_caches({})
-            self.assertIsNone(h.binding)
+            self.assertIsNone(h.source)
             self.assertEqual(h.runtime.groups,{})
             w.shutdown()
 if __name__=="__main__":

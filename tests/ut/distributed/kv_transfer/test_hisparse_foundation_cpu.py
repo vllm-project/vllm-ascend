@@ -693,8 +693,10 @@ def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
     assert submitted == [True]
 
 
-def test_metadata_builder_registers_representative_warmup(monkeypatch):
+@pytest.mark.parametrize("avsg", [False, True])
+def test_metadata_builder_registers_representative_warmup(monkeypatch, avsg):
     config = make_mock_vllm_config()
+    config.attention_config = NS(hisparse_config=NS(enable_avsg=avsg))
     config.compilation_config.max_cudagraph_capture_size = 0
     registry = make_registry(config)
     # Isolate parent setup while exercising HiSparse's real constructor and registration.
@@ -704,7 +706,7 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch):
     with registry.activate():
         AscendHiSparseMetadataBuilder(NS(block_size=128), ["layer"], config, torch.device("cpu"))
     launcher = sfa_hisparse._TRITON_SCATTER_MIN_REPRESENTATIVES
-    assert registry._registrations[launcher] == [((config,), {})]
+    assert registry._registrations.get(launcher, []) == ([] if avsg else [((config,), {})])
 
 
 @pytest.fixture
@@ -717,7 +719,8 @@ def prefill_mask_builder(monkeypatch):
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
 
-    def build(boundaries, rows, num_decodes=0, draft_index=None):
+    def build(boundaries, rows, num_decodes=0, draft_index=None, *, stage_resident=True):
+        builder._stage_resident = stage_resident
         query = torch.tensor(boundaries, dtype=torch.int32)
         num_reqs = len(boundaries) - 1
         metadata = NS(
@@ -794,6 +797,19 @@ def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_bu
     assert draft.prefill_valid_token_mask.sum() == 4
     assert first.prefill_valid_token_mask.data_ptr() != second.prefill_valid_token_mask.data_ptr()
     assert second.prefill_valid_token_mask.data_ptr() != draft.prefill_valid_token_mask.data_ptr()
+
+
+def test_avsg_prefill_skips_resident_staging_but_keeps_request_rows(prefill_mask_builder, monkeypatch):
+    def unexpected_staging(*args):
+        pytest.fail("AVSG prefill reads the Host pages directly")
+
+    monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", unexpected_staging)
+    first = prefill_mask_builder([0, 1, 5], 8, num_decodes=1, stage_resident=False)
+    again = prefill_mask_builder([0, 4], 8, stage_resident=False)
+    draft = prefill_mask_builder([0, 4], 8, draft_index=0, stage_resident=False)
+    assert first.prefill_valid_token_mask is None
+    assert first.req_id_per_token.data_ptr() == again.req_id_per_token.data_ptr()
+    assert draft.req_id_per_token.data_ptr() != first.req_id_per_token.data_ptr()
 
 
 def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):

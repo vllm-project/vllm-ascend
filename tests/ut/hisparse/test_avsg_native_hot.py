@@ -22,18 +22,54 @@ def test_copy_uses_native_hot_pages_at_layer_offset():
     backing = torch.zeros((5 * page * width,), dtype=torch.uint8)
     table = torch.ones((2, 4), dtype=torch.int32)
     handle = layer(object(), True, table, backing, page, offset)
-    plan = kv.AVSGPlanGroup(table, page)
     host = torch.zeros((8 * page, width), dtype=torch.int8)
-    with patch.object(kv, "mapped_source", return_value=host.view(-1, page, width)):
-        binding = kv.ReceivedKV(host, object(), handle.hot, plan)
+    handle.runtime = runner.DirectRuntime(table.new_zeros(2))
+    handle.host_pool = NS(registered=NS(_hisparse_registration=None))
+    handle.bind_source_cache(host, registered_host_pool=None)
+    with (
+        patch.object(kv, "mapped_source", return_value=host.view(-1, page, width)),
+        patch.object(torch.ops, "load_library"),
+        patch.object(runner, "get_tp_group", return_value=NS(world_size=1, rank_in_group=0)),
+    ):
+        binding = runner.bind(handle)
 
-    assert handle.hot_block_table is plan.table is table
+    assert handle.hot_block_table is binding.group.table is table
     assert binding.source.data_ptr() == host.data_ptr()
     assert binding.empty_dst.shape == (*handle.hot.shape[:2], 0)
     assert binding.empty_src.shape == (*binding.source.shape[:2], 0)
     binding.hot[2, 17].fill_(89)
     assert (backing.view(-1, width)[offset + 2 * page + 17] == 89).all()
     assert backing.count_nonzero() == width
+
+
+def test_rebind_replaces_device_views_and_preserves_shared_plan():
+    page, width = 128, 656
+    table = torch.ones((2, 4), dtype=torch.int32)
+    raw = torch.zeros(5 * page * width, dtype=torch.uint8)
+    handle = layer(object(), True, table, raw, page, 0)
+    handle.runtime = runner.DirectRuntime(table.new_zeros(2))
+    entries = [object(), object()]
+    hosts = [torch.full((4 * page, width), i, dtype=torch.int8) for i in (3, 7)]
+    with (
+        patch.object(torch.ops, "load_library"),
+        patch.object(runner, "get_tp_group", return_value=NS(world_size=1, rank_in_group=0)),
+        patch.object(kv, "mapped_source", side_effect=lambda rows, _, p: rows.view(-1, p, width)),
+    ):
+        handle.host_pool = NS(registered=NS(_hisparse_registration=entries[0]))
+        handle.bind_source_cache(hosts[0], registered_host_pool=None)
+        plan = runner.bind(handle).group
+        new_raw = torch.zeros_like(raw)
+        handle.bind_hot_cache(new_raw, block_table=table, byte_offset=0, block_stride=page * width,
+                              num_blocks=4, block_size=page)
+        assert handle.source is None and handle.registration is None
+        runner.bind(handle)
+        assert handle.group is plan and handle.empty_dst.untyped_storage().data_ptr() == new_raw.data_ptr()
+        handle.host_pool.registered._hisparse_registration = entries[1]
+        handle.bind_source_cache(hosts[1], registered_host_pool=None)
+        runner.bind(handle)
+        assert handle.registration is entries[1] and handle.source.data_ptr() == hosts[1].data_ptr()
+        assert handle.empty_src.untyped_storage().data_ptr() == hosts[1].data_ptr()
+        assert handle.group is plan
 
 
 @pytest.mark.parametrize("mismatch", ["none", "table", "stride", "columns"])

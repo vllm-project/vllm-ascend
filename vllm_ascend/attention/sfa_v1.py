@@ -415,12 +415,7 @@ class AscendSFABackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        config = get_current_vllm_config().attention_config.hisparse_config
-        if config is not None:
-            if avsg_enabled(config):
-                from vllm_ascend.attention.sfa_hisparse import SparseRowMetadataBuilder
-
-                return SparseRowMetadataBuilder
+        if get_current_vllm_config().attention_config.hisparse_config is not None:
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadataBuilder
 
             return AscendHiSparseMetadataBuilder

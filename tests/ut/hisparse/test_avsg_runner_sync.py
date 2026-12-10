@@ -11,39 +11,39 @@ from vllm_ascend.hisparse.avsg import runner
 def test_decode_sync_before_copy_only_for_tp_peers(tp_size, rank):
     hot = torch.empty(2, 4, 4)
     ends = torch.tensor([4])
-    group = NS(table=torch.zeros(1, 1), attention_args=(None, ends), copy_args=(None, None))
-    h = Mock(binding=None, hot=hot, is_group_leader=False, host_pool=NS(registered=NS(_hisparse_registration=None)))
+    group = NS(table=torch.zeros(1, 1), step=(None, ends, None, None))
+    h = Mock(source=None, hot=hot, is_group_leader=False, host_pool=NS(registered=NS(_hisparse_registration=None)))
     h.runtime = NS(groups={id(h.index_group): group})
     impl = Mock(avsg_layer=h)
-    binding = NS(group=group, empty_dst=None, hot=hot, empty_src=None, source=None)
+    group.page_size = hot.size(1)
     events = []
     impl._attention_hot_pages.side_effect = lambda *args: events.append("sfa")
     tp = NS(world_size=tp_size, rank_in_group=rank, device_group=object())
     with (
         patch.object(runner, "get_tp_group", return_value=tp),
-        patch.object(runner, "ReceivedKV", return_value=binding),
+        patch.object(runner.kv, "mapped_source", return_value=hot),
         patch.object(runner.dist, "all_reduce", side_effect=lambda *a, **k: events.append("publish")),
         patch.object(torch.ops.custom, "npu_avsg_copy", create=True, side_effect=lambda *a: events.append("copy")),
     ):
         runner.run(impl, None, None, None, NS(num_prefills=0), ends, None)
     assert events == (["publish"] if tp_size > 1 else []) + ["copy", "sfa"]
-    assert binding.writer == (rank == 0)
-    assert (binding.marker is None) == (tp_size == 1)
+    assert h.writer == (rank == 0)
+    assert (h.marker is None) == (tp_size == 1)
 
 
 def test_layers_share_plan_and_reuse_their_own_binding():
-    group = NS(previous=torch.tensor([5]))
+    group = NS(previous=torch.tensor([5]), page_size=4, table=torch.zeros(2, 1))
     index_group = object()
     runtime = NS(groups={id(index_group): group})
     def layer():
-        return NS(binding=None, hot=torch.zeros(3, 4, 4), index_group=index_group,
+        return NS(source=None, hot=torch.zeros(3, 4, 4), index_group=index_group,
                   is_group_leader=False, runtime=runtime, avsg_host_rows=None,
                   host_pool=NS(registered=NS(_hisparse_registration=None)))
 
     first, second = layer(), layer()
     tp = NS(world_size=1, rank_in_group=0)
     with patch.object(runner, "get_tp_group", return_value=tp), patch.object(
-        runner, "ReceivedKV", side_effect=lambda rows, reg, hot, plan: NS(hot=hot, group=plan)
+        runner.kv, "mapped_source", return_value=torch.zeros(3, 4, 4)
     ) as create:
         original = runner.bind(first)
         other = runner.bind(second)
@@ -99,3 +99,24 @@ def test_host_copy_reports_target_and_draft_writes_after_completion():
         assert trace == ["target written", "draft written", "Host copied", "peers synchronized"]
         assert collect(api).completed_host_copy_dst_ids == (2,)
         assert collect(api) is None
+
+
+def test_owner_epochs_coalesce_only_the_suffix():
+    runtime = runner.DirectRuntime(torch.zeros(16, dtype=torch.int32))
+    previous = ()
+    expected = runtime.row_epochs.clone()
+    for owners in (("a",), ("b",), ("b", "c", "d"), ("d", "c"), ("d", "c"), (), ()):
+        old_epoch = runtime.epoch
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            runner.set_owners(runtime, owners)
+        writes = sum(e.count for e in prof.key_averages() if e.key == "aten::fill_")
+        if owners and owners == previous:
+            assert writes == 0 and runtime.epoch == old_epoch
+        else:
+            assert runtime.epoch == old_epoch + 1
+            assert writes == 1 + sum(a != b for a, b in zip(previous, owners))
+            for i in range(len(expected)):
+                if i >= len(owners) or i >= len(previous) or owners[i] != previous[i]:
+                    expected[i] = runtime.epoch
+        assert torch.equal(runtime.row_epochs, expected)
+        previous = owners

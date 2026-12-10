@@ -63,8 +63,8 @@ class AVSGConnectorWorker(HiSparseConnectorWorker):
                 validate_batch(handle, attn_metadata.get(name))
 
     def reset_hot_state(self) -> None:
-        for _, runtime in self._group_leaders:
-            runtime.avsg_epoch.add_(1)
+        self.runtime.epoch += 1
+        self.runtime.row_epochs.fill_(self.runtime.epoch)
 
     def get_kv_connector_stats(self):
         # Native swap counters do not describe AVSG Plan/Copy.
@@ -78,7 +78,7 @@ class AVSGConnectorWorker(HiSparseConnectorWorker):
 
     def _release_caches(self) -> None:
         for handle in self.cache_handles:
-            handle.binding = None  # Drop device views before unregistering Host memory.
+            handle.drop_device_views()
         super()._release_caches()
         self.runtime = self.request_state_indices = self.shared_host_region = None
         self.host_caches = self.cache_handles = self._group_leaders = ()
