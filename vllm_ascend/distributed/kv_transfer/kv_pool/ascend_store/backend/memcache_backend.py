@@ -13,7 +13,9 @@ from vllm.config import ParallelConfig
 from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats, get_group_physical_specs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
@@ -44,9 +46,16 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
     parallel = vllm_config.parallel_config
     model = vllm_config.model_config
     cache = copy(vllm_config.cache_config)
-    # Core can rewrite CacheConfig.block_size after workers are spawned.
-    # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
+    groups = kv_cache_config.kv_cache_groups
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, groups))
+    # With local APC off, the scheduler may retain max_model_len while the
+    # workers resolve mamba_block_size to the checkpoint span. The group
+    # specs (and every per-group span in block_sizes) describe the stored KV.
+    for group in groups:
+        spec = next(iter(get_group_physical_specs(group)))
+        if isinstance(spec, MambaSpec):
+            cache.mamba_block_size = spec.block_size
+            break
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)
@@ -69,6 +78,8 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
         partitions,
         block_sizes,
     )
+    if parallel.decode_context_parallel_size > 1:
+        identity = (*identity, *get_dcp_pool_storage_formats(kv_cache_config))
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
@@ -249,12 +260,16 @@ class MemcacheBackend(Backend):
         pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
         dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
-
         # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
         # Their GVA payloads start at offset zero: use separate objects instead
         # of the shared-region layout used by standalone TP+DCP. Recurrent
         # states already have separate PCP head-shard keys, not DCP token shards.
         separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
+        # Outside the one-to-one TP1 layout, keep each physical PCP/TP
+        # worker's GVA shard addressable through its own completion key.
+        use_physical_shards = pcp_size > 1 and dcp_size > 1 and not separate_dcp_shards
+        if use_physical_shards:
+            pcp_sharded_group_ids = set(range(num_groups))
         groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         raw_block_sizes = infer_group_block_sizes(1, groups)
         corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
@@ -262,7 +277,7 @@ class MemcacheBackend(Backend):
         ]
         namespace = (
             _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if separate_dcp_shards or corrected_state_spans
+            if separate_dcp_shards or use_physical_shards or corrected_state_spans
             else ""
         )
 

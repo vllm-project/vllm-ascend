@@ -31,7 +31,7 @@ def initialize_gdn_checkpoints(layer) -> None:
     # check keeps the scheduler's split fallback when any layer cannot export.
     config = layer.vllm_config
     if (
-        get_mamba_cache_mode(config.cache_config) != "align"
+        get_mamba_cache_mode(config) != "align"
         or config.parallel_config.prefill_context_parallel_size != 1
         or config.model_config.dtype != torch.bfloat16
         or config.parallel_config.use_ubatching

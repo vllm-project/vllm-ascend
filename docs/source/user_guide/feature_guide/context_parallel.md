@@ -194,6 +194,13 @@ layout so that Decode can locate the producer's KPool shards.
 With Mooncake Push (`use_layerwise=true`), Prefill uses the same layout
 metadata to send each KPool shard to its owner on Decode.
 
+For DRAM prefix reuse on Prefill, combine Mooncake Push and
+`AscendStoreConnector` in a `MultiConnector`. Set the Store backend to
+`memcache` and enable its `use_layerwise` option. Local HBM prefix caching
+can be disabled on both endpoints. Store reuses a prefix up to a common
+cache-page boundary where all required attention shards and the matching KDA
+checkpoint are available. Sharded KPool pages use a distinct cache namespace.
+
 - **Automatic.** Omit `--cp-kv-cache-interleave-size` and the legacy `--dcp-kv-cache-interleave-size`. vLLM Ascend uses the final KV cache block size.
 
     ```shell
