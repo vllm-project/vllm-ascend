@@ -118,6 +118,7 @@ def _make_dspark_builder(*, device_metadata=True):
     builder.model_config.hf_config.sliding_window = 4096
     builder.speculative_config.num_speculative_tokens = 3
     group = MagicMock()
+    group.metadata_builders = [builder]
     group.get_metadata_builder.return_value = builder
     group.kv_cache_group_id = 0
     return group, builder
@@ -134,7 +135,9 @@ def test_dspark_walker_v2_speculator_path_registers_nested_groups(mock_register)
     worker, _ = _make_worker()
     group, _ = _make_dspark_builder()
     nested_group, _ = _make_dspark_builder()
-    worker.model_runner.speculator = SimpleNamespace(attn_groups=[[group], nested_group])
+    worker.model_runner.speculator = SimpleNamespace(
+        attn_groups=[[group, SimpleNamespace(metadata_builders=[])], nested_group]
+    )
     block_table = MagicMock()
     block_table.get_device_tensor.return_value.shape = [0, 1024]
     worker.model_runner.input_batch = SimpleNamespace(block_table=[block_table])

@@ -60,7 +60,9 @@ def _iter_dspark_draft_groups(runner: Any) -> Any:
             else:
                 yield item
 
-    for group in _flatten(groups):
+    from vllm.v1.worker.utils import groups_with_metadata_builders
+
+    for group in groups_with_metadata_builders(_flatten(groups)):
         yield adapter, group
 
 
@@ -88,8 +90,6 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     registered = 0
     with runner.jit_warmup_registry.activate():
         for adapter, attn_group in _iter_dspark_draft_groups(runner):
-            if not getattr(attn_group, "metadata_builders", True):
-                continue
             builder = attn_group.get_metadata_builder()
             if not isinstance(builder, AscendDSAMetadataBuilder):
                 continue
