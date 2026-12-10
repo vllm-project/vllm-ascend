@@ -473,7 +473,6 @@ outside the qualified shape or workspace capacity use the recurrent
 implementation.
 
 Run `test_kda_recoverssm_block_verify_npu.py` in the single-card Triton
-nightly suite for accuracy and `python benchmarks/benchmark_kda_block_verify.py`
-for timing on an Ascend NPU. The chunked recurrence formulation is based on the
+nightly suite for accuracy. The chunked recurrence formulation is based on the
 public GLM RecoverSSM prototype in
 [vLLM #66551](https://github.com/vllm-project/vllm/pull/66551).
