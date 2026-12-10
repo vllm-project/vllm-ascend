@@ -315,6 +315,16 @@ jobs:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
+          # Same reason as the 310P vllm install above: with the PyTorch index in
+          # UV_EXTRA_INDEX_URL uv looks every package up there (226 lookups for
+          # requirements-dev.txt, 129 for the editable install below), and that path
+          # drops packets on the 310P pool. UV_TORCH_BACKEND restricts the PyTorch
+          # index to PyTorch-ecosystem packages and resolves the same wheels, so only
+          # the 310P branch takes it. Every other pool keeps the container-level env.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+            export UV_TORCH_BACKEND=cpu
+          fi
           pip install uc-manager
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
