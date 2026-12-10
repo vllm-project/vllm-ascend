@@ -421,7 +421,7 @@ In both platform examples, one Prefill instance spans nodes P0–P3 and one Deco
         **Native RecoverSSM Verify on A3**
 
         Decode workers automatically select the native kernel when the A3 build provides
-        it and Verify has four-token capacity per request, 10 to 32 request
+        it and Verify has four-token capacity per request, 1 to 32 request
         rows, six local heads of width 128, BF16 activations, and an FP32 checkpoint
         with supported layouts. Other batches use the existing Triton Verify path.
 

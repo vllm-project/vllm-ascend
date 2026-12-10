@@ -197,7 +197,7 @@ def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3, check_
         registered_records = allocate_records()
         invoke = partial(verify, registered_records, allow_a3_fused=True)
         op = torch.ops._C_ascend.a3_kda_verify
-        uses_registered_op = heads == 6 and 10 <= batch <= 32 and sum(lengths) == batch * WINDOW
+        uses_registered_op = heads == 6 and 1 <= batch <= 32 and sum(lengths) == batch * WINDOW
         with patch.object(torch.ops._C_ascend, "a3_kda_verify", wraps=op) as registered:
             verify(baseline)
             registered.assert_not_called()
@@ -244,8 +244,10 @@ def run(launchers, batch, heads, profile="full", *, replays=12, rounds=3, check_
         # graph replay with no active requests.
         mixed_lengths = ([4, 2, 0, 1, 3] * batch)[:batch]
         swapped_pages = list(reversed(page_list))
-        swapped_pages[1] = 0
-        swapped_pages[3] = -1
+        if batch > 1:
+            swapped_pages[1] = 0
+        if batch > 3:
+            swapped_pages[3] = -1
         graph = graphs[-1]
         for replay_lengths, replay_pages in (
             (mixed_lengths, swapped_pages),
