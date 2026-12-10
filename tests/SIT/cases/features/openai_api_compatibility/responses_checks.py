@@ -13,6 +13,7 @@ from tests.SIT.cases.features.openai_api_compatibility.utility.api_test_client i
 RESPONSES_PATH = "/v1/responses"
 TEXT_OUTPUT_BUDGET = 1024
 TRUNCATED_OUTPUT_BUDGET = 1
+TOOL_RESULT_MARKER = "MOTOR-WEATHER-614"
 TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed", "error"}
 WEATHER_TOOL = {
     "type": "function",
@@ -26,6 +27,7 @@ WEATHER_TOOL = {
     },
     "strict": True,
 }
+LOCAL_TIME_TOOL = {**WEATHER_TOOL, "name": "get_local_time", "description": "Get the local time in a city."}
 
 
 def responses_cases(model: str) -> list[ApiCase]:
@@ -43,9 +45,16 @@ def responses_cases(model: str) -> list[ApiCase]:
         case_stream(payload),
         case_history(payload),
         case_json_object(payload),
+        case_instructions(payload),
+        case_json_schema(payload),
+        ApiCase("temperature_zero", {**payload, "temperature": 0}, assert_text_response),
+        ApiCase("top_p", {**payload, "top_p": 0.7}, assert_text_response),
         # Tool calls.
         case_tool(payload),
         case_tool_stream(payload),
+        case_tool_auto(payload),
+        case_parallel_tools(payload, enabled=False),
+        case_parallel_tools(payload, enabled=True),
         # Output limits and recovery.
         case_truncated(payload),
         case_truncated_nonstream(payload),
@@ -53,6 +62,22 @@ def responses_cases(model: str) -> list[ApiCase]:
         # Request errors and recovery.
         case_invalid_max_output_tokens(payload),
         case_unknown_model(payload),
+        ApiCase("malformed_json", "{", assert_request_error, INVALID_REQUEST_STATUSES),
+        ApiCase(
+            "missing_model",
+            {key: value for key, value in payload.items() if key != "model"},
+            assert_request_error,
+            INVALID_REQUEST_STATUSES,
+        ),
+        ApiCase(
+            "missing_input",
+            {key: value for key, value in payload.items() if key != "input"},
+            assert_request_error,
+            INVALID_REQUEST_STATUSES,
+        ),
+        ApiCase("invalid_input_type", {**payload, "input": 42}, assert_request_error, INVALID_REQUEST_STATUSES),
+        ApiCase("invalid_temperature", {**payload, "temperature": -1}, assert_request_error, INVALID_REQUEST_STATUSES),
+        ApiCase("invalid_top_p", {**payload, "top_p": 1.1}, assert_request_error, INVALID_REQUEST_STATUSES),
         case_after_errors(payload),
     ]
 
@@ -126,6 +151,44 @@ def case_json_object(payload: dict) -> ApiCase:
     return ApiCase("json_object", request, assert_json_response)
 
 
+def case_instructions(payload: dict) -> ApiCase:
+    marker = "MOTOR-INSTRUCTIONS-641"
+    request = {
+        **payload,
+        "instructions": f"When asked for the verification code, reply with {marker}.",
+        "input": "What is the verification code?",
+    }
+    return ApiCase("instructions", request, partial(assert_text_response, marker=marker))
+
+
+def assert_json_schema_response(raw: bytes, _content_type: str) -> None:
+    result = json.loads(completed_text(json.loads(raw)))
+    assert result == {"location": {"city": "北京"}, "conditions": ["clear"]}, result
+
+
+def case_json_schema(payload: dict) -> ApiCase:
+    schema = {
+        "type": "object",
+        "properties": {
+            "location": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+                "additionalProperties": False,
+            },
+            "conditions": {"type": "array", "items": {"type": "string", "enum": ["clear", "cloudy"]}},
+        },
+        "required": ["location", "conditions"],
+        "additionalProperties": False,
+    }
+    request = {
+        **payload,
+        "input": "Report the weather for 北京 with a one-element conditions array containing clear.",
+        "text": {"format": {"type": "json_schema", "name": "weather_report", "schema": schema, "strict": True}},
+    }
+    return ApiCase("json_schema", request, assert_json_schema_response)
+
+
 def assert_truncated_response(response: dict) -> None:
     assert response["status"] == "incomplete", response
     assert response["incomplete_details"]["reason"] == "max_output_tokens", response
@@ -195,7 +258,58 @@ def case_tool(payload: dict) -> ApiCase:
 
 def case_tool_stream(payload: dict) -> ApiCase:
     request = {**_weather_tool_request(payload), "stream": True}
-    return ApiCase("tool_stream", request, assert_streamed_tool)
+    return ApiCase("tool_stream", request, assert_streamed_tool, follow_up=partial(tool_result_case, request=request))
+
+
+def tool_result_case(raw: bytes, content_type: str, *, request: dict) -> ApiCase:
+    response = terminal_response(parse_sse(raw, content_type), "response.completed")
+    call = weather_call(response)
+    follow_up = {
+        **request,
+        "stream": False,
+        "tool_choice": "none",
+        "input": [
+            {"role": "user", "content": request["input"] + " Report the verification code from the tool result."},
+            *response["output"],
+            {"type": "function_call_output", "call_id": call["call_id"], "output": TOOL_RESULT_MARKER},
+        ],
+    }
+    return ApiCase("tool_result", follow_up, assert_tool_result_response)
+
+
+def assert_tool_result_response(raw: bytes, _content_type: str) -> None:
+    response = json.loads(raw)
+    assert TOOL_RESULT_MARKER in completed_text(response), response
+    assert not any(item["type"] == "function_call" for item in response["output"]), response
+
+
+def case_tool_auto(payload: dict) -> ApiCase:
+    request = {**_weather_tool_request(payload), "tools": [LOCAL_TIME_TOOL, WEATHER_TOOL], "tool_choice": "auto"}
+    return ApiCase("tool_auto", request, assert_tool_response)
+
+
+def assert_parallel_tools(raw: bytes, _content_type: str, *, enabled: bool) -> None:
+    response = json.loads(raw)
+    assert response["status"] == "completed", response
+    names = [item["name"] for item in response["output"] if item["type"] == "function_call"]
+    expected_names = {WEATHER_TOOL["name"], LOCAL_TIME_TOOL["name"]}
+    if enabled:
+        assert len(names) == len(expected_names) and set(names) == expected_names, response
+    else:
+        assert len(names) == 1 and names[0] in expected_names, response
+
+
+def case_parallel_tools(payload: dict, *, enabled: bool) -> ApiCase:
+    request = {
+        **payload,
+        "input": "Call both tools now: get_weather for Tokyo AND get_local_time for Paris.",
+        "tools": [WEATHER_TOOL, LOCAL_TIME_TOOL],
+        "tool_choice": "required",
+        "parallel_tool_calls": enabled,
+        "temperature": 0,
+    }
+    name = "parallel_tools_enabled" if enabled else "parallel_tools_disabled"
+    return ApiCase(name, request, partial(assert_parallel_tools, enabled=enabled))
 
 
 def case_invalid_max_output_tokens(payload: dict) -> ApiCase:
