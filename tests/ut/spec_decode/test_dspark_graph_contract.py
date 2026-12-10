@@ -388,16 +388,11 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
     )
 
 
-@pytest.mark.parametrize("updates,static,host_calls", [(True, True, 0), (False, True, 1), (True, False, 1)])
-def test_v41_draft_graph_requires_device_updates_and_homogeneous_backend(monkeypatch, updates, static, host_calls):
-    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
-
+@pytest.mark.parametrize("updates,host_calls", [(True, 0), (False, 1)])
+def test_draft_graph_replays_in_place_via_speculator_device_update_flag(monkeypatch, updates, host_calls):
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
-        attn_backends={
-            "draft.0": DeepseekV41CacheBackend,
-            "draft.1": DeepseekV41CacheBackend if static else _BackendA,
-        },
+        attn_backends={"draft.0": _BackendA},
         supports_decode_metadata_update=updates,
         input_batch=SimpleNamespace(seq_lens_cpu_upper_bound=object()),
         build_draft_attn_metadatas=MagicMock(return_value=[{}]),
@@ -408,6 +403,90 @@ def test_v41_draft_graph_requires_device_updates_and_homogeneous_backend(monkeyp
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=5, num_reqs=1)
     assert manager.run_fullgraph(desc) == ("host" if host_calls else "device")
     assert manager.speculator.build_draft_attn_metadatas.call_count == host_calls
+
+
+@pytest.mark.parametrize(
+    ("use_dcp", "pcp_size", "pcp_manager", "mixed_unsupported", "expected_enabled", "expected_updates"),
+    [
+        (False, 1, None, False, True, True),
+        (True, 1, None, False, False, False),
+        (False, 2, None, False, False, False),
+        (False, 1, object(), False, False, False),
+        (False, 1, None, True, True, False),
+    ],
+)
+def test_set_attn_uses_opt_in_draft_metadata_hook_and_all_group_check(
+    monkeypatch, use_dcp, pcp_size, pcp_manager, mixed_unsupported, expected_enabled, expected_updates
+):
+    class _BackendNamed:
+        @staticmethod
+        def get_name():
+            return "CUSTOM_DRAFT_BACKEND"
+
+    class _OptInBuilder:
+        def __init__(self):
+            self.calls: list[dict[str, object]] = []
+            self.supports_draft_decode_metadata_update = False
+
+        def configure_draft_decode_metadata_update(self, *, causal: bool, query_width: int | None, enabled: bool):
+            self.calls.append({"causal": causal, "query_width": query_width, "enabled": enabled})
+            self.supports_draft_decode_metadata_update = enabled and not causal
+
+    class _FakeGroup:
+        def __init__(self, backend, builder):
+            self.backend = backend
+            self.metadata_builders = [] if builder is None else [builder]
+
+        def get_metadata_builder(self, ubatch_id: int = 0):
+            return self.metadata_builders[ubatch_id]
+
+        @property
+        def supports_draft_decode_metadata_update(self) -> bool:
+            return not self.metadata_builders or bool(self.get_metadata_builder().supports_draft_decode_metadata_update)
+
+    opt_in_builder = _OptInBuilder()
+    groups = [[_FakeGroup(_BackendNamed, opt_in_builder), _FakeGroup(_BackendNamed, None)]]
+    if mixed_unsupported:
+        unsupported_builder = SimpleNamespace(supports_draft_decode_metadata_update=False)
+        groups.append([_FakeGroup(_BackendNamed, unsupported_builder)])
+
+    draft_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size))
+
+    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, **_kwargs):
+        self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
+        self.attn_groups = groups
+        self.supports_decode_metadata_update = False
+
+    monkeypatch.setattr(speculator_module, "set_current_vllm_config", lambda _cfg: nullcontext())
+    monkeypatch.setattr(speculator_module, "vllm_version_is", lambda _ver: False)
+    monkeypatch.setattr(speculator_module.DSparkSpeculator, "set_attn", parent_set_attn)
+    monkeypatch.setattr(
+        speculator_module,
+        "get_layers_from_vllm_config",
+        lambda _cfg, _cls, names: {name: SimpleNamespace(get_attn_backend=lambda: _BackendNamed) for name in names},
+    )
+    monkeypatch.setattr(
+        speculator_module,
+        "detect_draft_attn_architecture",
+        lambda *_args, **_kwargs: ("OTHER", False, False),
+    )
+    monkeypatch.setattr(speculator_module, "install_ascend_dflash_input_preparation", lambda: None)
+    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: draft_config))
+
+    speculator = _speculator(
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(block_size=128)),
+        draft_attn_layer_names={"draft.0"},
+        _group_causal={0: False, 1: True},
+        num_query_per_req=6,
+        use_dcp=use_dcp,
+        pcp_manager=pcp_manager,
+        context_kv_only=True,
+    )
+    cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["draft.0"])])
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
+
+    assert opt_in_builder.calls == [{"causal": False, "query_width": 6, "enabled": expected_enabled}]
+    assert speculator.supports_decode_metadata_update is expected_updates
 
 
 def _make_v41_builder(
@@ -451,37 +530,39 @@ def _make_v41_builder(
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "causal", "query_width", "expected"),
+    ("kwargs", "causal", "query_width", "enabled", "expected"),
     [
         # Eligible non-causal SWA builder.
-        ({}, False, 6, True),
+        ({}, False, 6, True, True),
+        # Speculator-level PCP/DCP fallback disables the hook cleanly.
+        ({}, False, 6, False, False),
         # Causal draft layer falls back.
-        ({}, True, 6, False),
+        ({}, True, 6, True, False),
         # A5 packed cache falls back.
-        ({"uses_a5": True}, False, 6, False),
+        ({"uses_a5": True}, False, 6, True, False),
         # PCP > 1 falls back.
-        ({"pcp": 2}, False, 6, False),
+        ({"pcp": 2}, False, 6, True, False),
         # DCP > 1 falls back.
-        ({"dcp": 2}, False, 6, False),
+        ({"dcp": 2}, False, 6, True, False),
         # Multi-KV-head falls back.
-        ({"num_kv_heads": 2}, False, 6, False),
+        ({"num_kv_heads": 2}, False, 6, True, False),
         # Host CPU device falls back.
-        ({"device_type": "cpu"}, False, 6, False),
+        ({"device_type": "cpu"}, False, 6, True, False),
         # Non-SWA cache kind falls back.
-        ({"cache_kind": "long_kv"}, False, 6, False),
+        ({"cache_kind": "long_kv"}, False, 6, True, False),
         # int32 offset overflow (including exact 2**31 boundary) fails closed BEFORE allocation.
-        ({"window_size": 128, "max_tokens": (1 << 23)}, False, 6, False),
-        ({"window_size": 128, "max_tokens": (1 << 23) - 1}, False, 6, True),
+        ({"window_size": 128, "max_tokens": (1 << 23)}, False, 6, True, False),
+        ({"window_size": 128, "max_tokens": (1 << 23) - 1}, False, 6, True, True),
     ],
 )
-def test_v41_bind_draft_swa_gating_and_pre_routing_overflow_fallback(
-    monkeypatch, kwargs, causal, query_width, expected
+def test_v41_configure_draft_decode_metadata_update_gating_and_overflow_fallback(
+    monkeypatch, kwargs, causal, query_width, enabled, expected
 ):
     from vllm_ascend.attention import dsa_v41 as dsa_v41_module
 
     monkeypatch.setattr(dsa_v41_module, "HAS_TRITON", True)
     builder = _make_v41_builder(**kwargs)
-    builder.bind_draft_swa(causal=causal, query_width=query_width)
+    builder.configure_draft_decode_metadata_update(causal=causal, query_width=query_width, enabled=enabled)
     assert builder.supports_draft_decode_metadata_update is expected
     assert builder._dspark_swa_indices is None
 

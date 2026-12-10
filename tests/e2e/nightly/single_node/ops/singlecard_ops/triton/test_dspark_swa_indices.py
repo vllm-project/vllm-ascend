@@ -954,7 +954,7 @@ def test_v41_in_graph_refresh_npu_graph_replay():
     _ROPE_STATE.runtime_buffer[config_key] = {"default": (buf_cos, buf_sin)}
     try:
         builder = AscendDSAV41SWAMetadataBuilder(kv_spec, [layer_name], vllm_config, device)
-        builder.bind_draft_swa(causal=False, query_width=query_width)
+        builder.configure_draft_decode_metadata_update(causal=False, query_width=query_width)
         assert builder.supports_draft_decode_metadata_update is True
 
         # Persistent device input buffers mutated before each replay.
@@ -1003,7 +1003,7 @@ def test_v41_in_graph_refresh_npu_graph_replay():
             builder.update_draft_decode_metadata(req)
 
         ref_builder = AscendDSAV41SWAMetadataBuilder(kv_spec, [layer_name], vllm_config, device)
-        ref_builder.bind_draft_swa(causal=False, query_width=query_width)
+        ref_builder.configure_draft_decode_metadata_update(causal=False, query_width=query_width)
 
         for active_reqs, base_pos, base_slot in [(8, 30, 300), (3, 75, 900), (1, 140, 1500), (6, 210, 2200)]:
             active_tokens = active_reqs * query_width

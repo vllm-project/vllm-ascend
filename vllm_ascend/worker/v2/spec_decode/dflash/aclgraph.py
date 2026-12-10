@@ -15,7 +15,6 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
@@ -108,9 +107,8 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         backends = list(self.speculator.attn_backends.values())
         attn_backend = backends[0]
-        if all(backend is AscendFlashAttentionBackend for backend in backends) or (
-            all(backend is DeepseekV41CacheBackend for backend in backends)
-            and bool(getattr(self.speculator, "supports_decode_metadata_update", False))
+        if all(backend is AscendFlashAttentionBackend for backend in backends) or bool(
+            getattr(self.speculator, "supports_decode_metadata_update", False)
         ):
             # Length preparation and SWA/FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.

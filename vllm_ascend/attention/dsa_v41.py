@@ -1134,8 +1134,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         block_cols = next_power_of_2(width)
         return (max(self._max_tokens, 1) - 1) * width + block_cols < (1 << 31)
 
-    def bind_draft_swa(self, *, causal: bool, query_width: int | None = None) -> None:
+    def configure_draft_decode_metadata_update(
+        self,
+        *,
+        causal: bool,
+        query_width: int | None = None,
+        enabled: bool = True,
+    ) -> None:
         self._draft_swa_query_width = query_width
+        if not enabled:
+            self.supports_draft_decode_metadata_update = False
+            return
         parallel = self.vllm_config.parallel_config
         self.supports_draft_decode_metadata_update = (
             not causal
