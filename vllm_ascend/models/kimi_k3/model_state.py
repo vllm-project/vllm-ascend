@@ -32,11 +32,30 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         if spec.method == "dflash":
             uses_device_lengths = self._dflash2_uses_device_lengths(runner)
         elif spec.method == "dspark":
-            uses_device_lengths = self._a3_dspark_uses_device_lengths(runner)
+            uses_device_lengths = self._gqa_dspark_uses_device_lengths(runner) or self._a3_dspark_uses_device_lengths(
+                runner
+            )
         if uses_device_lengths:
             # Drain a previous profiling copy before the runner stops waiting on its event.
             runner.num_computed_tokens_stream.synchronize()
             self._skip_spec_cpu_length_sync = True
+
+    def _gqa_dspark_uses_device_lengths(self, runner: "NPUModelRunner") -> bool:
+        draft = runner.speculator
+        draft_config = runner.speculative_config.draft_model_config
+        if (
+            draft is None
+            or draft_config is None
+            or "Qwen3DSparkModel" not in (draft_config.architectures or ())
+            or getattr(self, "device_metadata", None) is None
+            or getattr(draft, "use_dcp", True)
+        ):
+            return False
+
+        from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+
+        backends = getattr(draft, "attn_backends", {})
+        return bool(backends) and all(backend is AscendFlashAttentionBackend for backend in backends.values())
 
     @staticmethod
     def _target_uses_device_lengths(
