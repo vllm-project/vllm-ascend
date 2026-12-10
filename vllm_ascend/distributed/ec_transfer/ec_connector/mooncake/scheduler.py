@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Scheduler-side request gating for asynchronous embedding Store GET."""
+"""Scheduler-side admission for Mooncake encoder-cache transfers."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
 )
+from vllm.logger import logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 
+from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import (
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
@@ -33,7 +35,7 @@ class _StoreGetState(Enum):
 
 
 class AscendECMooncakeScheduler(ECMooncakeScheduler):
-    """Defer a request while its asynchronous Store GET runs on the worker."""
+    """Coordinate direct cache loads and asynchronous Store GETs."""
 
     def __init__(self, vllm_config: Any) -> None:
         """Initialize asynchronous GET admission budgets and request waiters."""
@@ -52,6 +54,28 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         self._store_get_to_consume: set[str] = set()
         self._store_get_to_recompute: set[str] = set()
         self._store_get_to_discard: set[str] = set()
+        self._text_prefix_window = 0
+        scheduler_config = vllm_config.scheduler_config
+        kv_config = vllm_config.kv_transfer_config
+        if (
+            self._is_consumer
+            and not self._is_producer
+            and kv_config is not None
+            and kv_config.kv_role == "kv_producer"
+            and scheduler_config.enable_chunked_prefill
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and init_ascend_config(vllm_config).scheduler_config.enable_ec_mooncake_text_prefix_overlap
+        ):
+            # Include positions that a speculative drafter can read past the chunk.
+            lookahead = max(1, getattr(vllm_config, "num_prefill_lookahead_tokens", vllm_config.num_speculative_tokens))
+            self._text_prefix_window = (
+                max(
+                    scheduler_config.max_num_batched_tokens,
+                    getattr(scheduler_config, "max_num_scheduled_tokens", None) or 0,
+                )
+                + lookahead
+            )
+            logger.info("Mooncake EC text-prefix overlap enabled with a %d-token window", self._text_prefix_window)
 
     def _release_store_get(self, identifier: str) -> None:
         """Remove GET bookkeeping and return its admission byte budget."""
@@ -63,7 +87,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         """Admit uncached images and gate requests until their GETs resolve."""
         upstream_ready = super().ensure_cache_available(request, num_computed_tokens)
         if not self._store_get_enabled or not self._is_producer:
-            return upstream_ready
+            return upstream_ready or self._can_prefill_text_prefix(request, num_computed_tokens)
 
         store_ready = True
         for index, feature in enumerate(request.mm_features):
@@ -95,6 +119,19 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             self._store_get_to_dispatch[identifier] = spec
             store_ready = False
         return upstream_ready and store_ready
+
+    def _can_prefill_text_prefix(self, request: Any, num_computed_tokens: int) -> bool:
+        if not self._text_prefix_window or num_computed_tokens >= request.num_prompt_tokens:
+            return False
+        # Upstream has already queued all available loads. A forward can
+        # carry them while computing text as long as no input position needs
+        # an embedding in this window. Crossing an image still requires ACK.
+        end = num_computed_tokens + self._text_prefix_window
+        return all(
+            feature.mm_position.offset >= end
+            or feature.mm_position.offset + feature.mm_position.length <= num_computed_tokens
+            for feature in request.mm_features
+        )
 
     def update_state_after_alloc(self, request: Any, index: int) -> None:
         """Mark terminal results for worker consumption after cache allocation."""
