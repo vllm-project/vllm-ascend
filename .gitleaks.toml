@@ -53,6 +53,12 @@ useDefault = true
 [[allowlists]]
 paths = ["^vllm-empty/"]
 
+# test_case_map.json is one line of covered symbols. generic-api-key treats
+# token/key/secret names, and the following identifier, as a credential.
+[[allowlists]]
+paths = ['^test_case_map\.json$']
+rules = ["generic-api-key"]
+
 # Allow tilingKey generic-api-key false positives in the specified file
 [[allowlists]]
 paths = [
