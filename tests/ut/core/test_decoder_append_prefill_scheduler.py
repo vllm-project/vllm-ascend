@@ -525,7 +525,6 @@ def make_platform_config(*, async_enabled=False, role="kv_consumer", recompute=F
         parallel_config=SimpleNamespace(data_parallel_size=1, nnodes_within_dp=1, worker_cls="test.Worker"),
     )
     policies = SimpleNamespace(
-        enable_balance_scheduling=False,
         recompute_scheduler_enable=recompute,
         decoder_append_prefill_enable=True,
         **{
