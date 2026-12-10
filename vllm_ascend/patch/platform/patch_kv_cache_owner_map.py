@@ -27,7 +27,9 @@ def collect_group_owner_stages(
     on a stage because the model has a global-only layer (for example, a PLE
     state or a draft-only cache), not only because the partition is invalid.
     The scheduler only receives the first worker config, so this ownership must
-    be captured while every worker config is still available.
+    be captured while every worker config is still available. A list may contain
+    repeated complete model worlds (for example, external DP), but a partial
+    PP cycle is rejected rather than wrapped onto the wrong stage.
     """
     pp_size = int(getattr(parallel_config, "pipeline_parallel_size", 1))
     if pp_size <= 1 or not kv_cache_configs:
@@ -35,7 +37,8 @@ def collect_group_owner_stages(
     stage_size = int(getattr(parallel_config, "tensor_parallel_size", 1)) * int(
         getattr(parallel_config, "prefill_context_parallel_size", 1)
     )
-    if stage_size <= 0 or len(kv_cache_configs) < pp_size * stage_size or len(kv_cache_configs) % stage_size:
+    cycle_size = pp_size * stage_size
+    if stage_size <= 0 or len(kv_cache_configs) % cycle_size:
         return {}
     num_groups = len(kv_cache_configs[0].kv_cache_groups)
     if any(len(config.kv_cache_groups) != num_groups for config in kv_cache_configs):
@@ -64,11 +67,19 @@ _PATCHED = False
 
 
 @functools.wraps(_OriginalGetKVCacheConfigs)
-def _get_kv_cache_configs(*args, **kwargs):
-    configs = _OriginalGetKVCacheConfigs(*args, **kwargs)
-    vllm_config = kwargs.get("vllm_config", args[0] if args else None)
-    if vllm_config is not None:
-        attach_group_owner_stages(configs, vllm_config.parallel_config)
+def _get_kv_cache_configs(
+    vllm_config: Any,
+    kv_cache_specs: Any,
+    available_memory: Any,
+    global_kv_cache_groups: Any,
+):
+    configs = _OriginalGetKVCacheConfigs(
+        vllm_config,
+        kv_cache_specs,
+        available_memory,
+        global_kv_cache_groups,
+    )
+    attach_group_owner_stages(configs, vllm_config.parallel_config)
     return configs
 
 
