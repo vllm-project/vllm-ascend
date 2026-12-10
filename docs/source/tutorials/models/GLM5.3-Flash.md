@@ -48,29 +48,6 @@ With native KDA, enabling PCP shards the KDA attention heads and recurrent
 state across the product of tensor parallel size and prefill context parallel
 size. The KDA head count must be divisible by that product.
 
-### Adaptive verification
-
-With Model Runner V2, GLM-5.3-Flash can vary the number of draft tokens
-it verifies per request at each decode step. To enable this with MTP,
-DFlash2 or DSpark, add `"enable_adaptive_verification": true` to
-`--speculative-config`. For the single-node A3 MTP example, use the
-following value for that option.
-
-```json
-{
-  "method": "deepseek_mtp",
-  "num_speculative_tokens": 5,
-  "enforce_eager": false,
-  "enable_adaptive_verification": true
-}
-```
-
-For DFlash2 or DSpark, set `model` to the matching draft checkpoint and
-use `"method": "dflash"` or `"method": "dspark"`, respectively. Use
-`FULL_DECODE_ONLY` on the target, keep PCP and DCP at 1, and omit
-`--use-replayssm`. The PD examples that enable PCP or RecoverSSM are
-incompatible with adaptive verification.
-
 ### INT8 KPool indexer cache on A3
 
 Set `--attention-config.indexer_kv_dtype int8` to quantize the KPool indexer's
