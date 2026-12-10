@@ -540,7 +540,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         num_decode_draft_tokens_cpu = None
         verification_width = (
             self.vllm_config.num_speculative_tokens
-            if vllm_version_is("0.34.0")
+            if vllm_version_is("0.35.0")
             else self.vllm_config.num_spec_tokens_for_verification
         )
         if not for_capture and verification_width > 0:

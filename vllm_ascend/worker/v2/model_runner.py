@@ -358,7 +358,7 @@ class NPUModelRunner(GPUModelRunner):
 
             bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
         verification_width = (
-            self.num_speculative_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
+            self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
         self.decode_query_len = verification_width + bonus_tokens
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.

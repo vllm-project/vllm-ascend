@@ -42,7 +42,7 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
-from vllm_ascend.utils import get_mamba_cache_mode
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
@@ -423,7 +423,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_config = vllm_config.speculative_config
         if spec_config is None or not spec_config.enable_adaptive_verification:
             return None
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             return 1 + spec_config.num_speculative_tokens
         return 1 + vllm_config.num_spec_tokens_for_verification
 
@@ -567,7 +567,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # base token plus N speculative tokens. DSpark's
                 # sample_from_anchor only makes the draft-model forward use N
                 # queries; it must not change target batch reordering.
-                if not vllm_version_is("0.34.0"):
+                if not vllm_version_is("0.35.0"):
                     num_spec = self.vllm_config.num_spec_tokens_for_verification
                 self.reorder_batch_threshold = 1 + num_spec
 

@@ -907,7 +907,7 @@ def test_capture_single_step_only_captures_prefill():
     speculator.decode_cudagraph_manager.capture.assert_not_called()
 
 
-@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.34.0") else [3, 0])
+@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.35.0") else [3, 0])
 def test_capture_multi_step_respects_target_verification(verification_width):
     """A prefill producer can keep a multi-step drafter but verify no drafts."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)

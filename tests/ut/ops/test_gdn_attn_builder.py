@@ -1816,7 +1816,7 @@ def test_gdn_verification_width_on_prefill_only_node():
     config = _make_vllm_config(num_speculative_tokens=3, enable_adaptive_verification=True)
     config.num_spec_tokens_for_verification = 0
     width = AscendGDNAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(config, None)
-    assert width == (4 if vllm_version_is("0.34.0") else 1)
+    assert width == (4 if vllm_version_is("0.35.0") else 1)
 
 
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
