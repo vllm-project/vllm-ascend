@@ -815,12 +815,9 @@ def _select_seq_lens(
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.
         parallel_drafting = speculative_config.speculator_config.parallel_drafting
-        # GLM5Next DSpark's CPU mirror can still include rejected tokens.
-        if parallel_drafting and not (
-            speculative_config.use_dspark()
-            and _is_glm_model(model_config)
-            and model_config.hf_text_config.model_type not in ("glm5_next", "glm5_next_text")
-        ):
+        # PARD / DFlash (and DSpark on other models) keep the NPU seq_lens;
+        # only DSpark on the GLM5.2 family keeps the CPU mirror above.
+        if parallel_drafting and not (speculative_config.use_dspark() and _is_glm_model(model_config)):
             seq_lens = common_attn_metadata.seq_lens
     return seq_lens
 
