@@ -207,7 +207,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
-        self._cow_page_views: dict[int, list[torch.Tensor]] = {}
+        self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
@@ -1056,7 +1056,8 @@ class NPUModelRunner(GPUModelRunner):
         if not copies:
             return super().update_requests(scheduler_output)
         caches = getattr(self, "kv_caches_by_layer", None)
-        if not caches or getattr(self, "replayssm_block_copy_tensors", False):
+        replay_copy_tensors: Any = getattr(self, "replayssm_block_copy_tensors", None)
+        if not caches or (replay_copy_tensors is not None and len(replay_copy_tensors) > 0):
             return super().update_requests(scheduler_output)
 
         sources = {copy.src_block_id for copy in copies}
@@ -1092,14 +1093,19 @@ class NPUModelRunner(GPUModelRunner):
             group_id = group_by_dst[copy.dst_block_id]
             grouped.setdefault(group_id, []).append(copy)
 
+        views_by_group: dict[int, list[torch.Tensor]] = {}
         for group_id in grouped:
-            if group_id in self._cow_page_views:
-                continue
             names = cache_groups[group_id].layer_names
             if not names or any(name not in caches for name in names):
                 return super().update_requests(scheduler_output)
+            tensors = [caches[name] for name in names]
+            pointers = tuple(tensor.data_ptr() for tensor in tensors)
+            cached = self._cow_page_views.get(group_id)
+            if cached is not None and cached[0] == pointers:
+                views_by_group[group_id] = cached[1]
+                continue
             try:
-                views = prepare_kv_cache_copy_pages([caches[name] for name in names], num_blocks)
+                views = prepare_kv_cache_copy_pages(tensors, num_blocks)
             except (AssertionError, RuntimeError):
                 return super().update_requests(scheduler_output)
             # Direct copies require disjoint physical pages.
@@ -1108,7 +1114,8 @@ class NPUModelRunner(GPUModelRunner):
                 for view in views
             ):
                 return super().update_requests(scheduler_output)
-            self._cow_page_views[group_id] = views
+            self._cow_page_views[group_id] = (pointers, views)
+            views_by_group[group_id] = views
 
         scheduler_output.kv_cache_block_copies = None
         try:
@@ -1118,7 +1125,7 @@ class NPUModelRunner(GPUModelRunner):
             scheduler_output.kv_cache_block_copies = copies
         # No destination is a source, so there is no need to stage pages.
         for group_id, group_copies in grouped.items():
-            for pages in self._cow_page_views[group_id]:
+            for pages in views_by_group[group_id]:
                 for copy in group_copies:
                     pages[copy.dst_block_id].copy_(pages[copy.src_block_id])
 

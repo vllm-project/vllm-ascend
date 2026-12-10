@@ -84,3 +84,30 @@ def test_grouped_copy_falls_back(runner, monkeypatch, pairs, tables):
     assert len(seen) == 1 and seen[0] is copies
     assert not runner._cow_page_views
     assert all(a is b for a, b in zip(original, runner.kv_caches_by_layer.values()))
+
+
+def test_grouped_copy_refreshes_views_when_cache_changes(runner, monkeypatch):
+    copies = [KVCacheBlockCopy(0, 2)]
+    output = make_output(copies, new_tables=[([2], [])])
+    monkeypatch.setattr(GPUModelRunner, "update_requests", lambda self, output: None)
+    runner.update_requests(output)
+
+    old = runner.kv_caches_by_layer["gdn"]
+    old[2].fill_(-1)
+    replacement = torch.arange(32, 64).reshape(4, 8)
+    runner.kv_caches_by_layer["gdn"] = replacement
+    runner.update_requests(output)
+
+    assert torch.equal(replacement[2], replacement[0])
+    assert (old[2] == -1).all()
+
+
+def test_grouped_copy_falls_back_with_replay_tensor(runner, monkeypatch):
+    copies = [KVCacheBlockCopy(0, 2)]
+    output = make_output(copies, new_tables=[([2], [])])
+    runner.replayssm_block_copy_tensors = torch.ones(2)
+    seen = []
+    monkeypatch.setattr(GPUModelRunner, "update_requests", lambda self, out: seen.append(out.kv_cache_block_copies))
+    runner.update_requests(output)
+    assert seen == [copies]
+    assert not runner._cow_page_views
