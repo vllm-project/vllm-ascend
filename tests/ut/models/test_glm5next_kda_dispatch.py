@@ -288,7 +288,7 @@ def test_cache_spec_allocates_one_checkpoint_and_compact_records(recover):
         enable_prefix_caching=False,
     )
     layer.cache_config = cache
-    config = SimpleNamespace(cache_config=cache, num_speculative_tokens=5)
+    config = SimpleNamespace(cache_config=cache, num_speculative_tokens=5, num_spec_tokens_for_verification=5)
     if vllm_version_is("0.34.0"):
         spec = layer.get_kv_cache_spec(config)
         assert spec.num_speculative_blocks == (0 if recover else 5)

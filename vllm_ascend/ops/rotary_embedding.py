@@ -276,6 +276,11 @@ def rope_forward_oot(
                         f"Cannot infer the FP8 RoPE head size from query_width={query_width}, key_width={key_width}"
                     )
             rotary_dim = min(rotary_dim, head_size)
+        if out_dtype is None:
+            # Ordinary Triton RoPE rotates its buffers in place. Copy them before calling
+            # the kernel to preserve inputs and honor the custom op's out-of-place schema.
+            query = query.clone(memory_format=torch.contiguous_format)
+            key = key.clone(memory_format=torch.contiguous_format)
         query, key = rope_forward_triton(
             query.view(num_tokens, -1, head_size),
             key.view(num_tokens, -1, head_size),

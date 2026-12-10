@@ -9,7 +9,6 @@ from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
-from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -30,7 +29,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import DyntraLBConfig
-from vllm_ascend.core.scheduler_output import make_cached_request_data
+from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import scheduler_collects_stats, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -214,7 +213,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             )
             request.num_computed_tokens = num_new_local_computed_tokens + ext_tokens
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-            self._inflight_prefills.add(request)
+            self._reserve_parked(request)
             if request in self.waiting:
                 requests_to_move.append(request)
 
@@ -453,6 +452,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
+        running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
         num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
@@ -469,9 +469,10 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
-        defer_prefills = (throttle_prefills and not self.prefill_capacity_bound) and any(
-            not r.is_prefill_chunk for r in self.running
-        )
+        hold = None if vllm_version_is("0.34.0") else self.prefill_hold
+        defer_prefills = (
+            hold.hold if hold is not None else throttle_prefills and not self.prefill_capacity_bound
+        ) and any(not r.is_prefill_chunk for r in self.running)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -530,28 +531,47 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 self.max_model_len - request.num_computed_tokens - self.num_sampled_tokens_per_step,
             )
 
-            # Schedule encoder inputs.
-            encoder_inputs_to_schedule = None
-            external_load_encoder_input: list[int] = []
-            duplicate_encoder_inputs: list[int] = []
-            new_encoder_compute_budget = encoder_compute_budget
-            if request.has_encoder_inputs:
-                (
-                    encoder_inputs_to_schedule,
-                    num_new_tokens,
-                    new_encoder_compute_budget,
-                    external_load_encoder_input,
-                    duplicate_encoder_inputs,
-                ) = self._try_schedule_encoder_inputs(
-                    request,
-                    request.num_computed_tokens,
-                    num_new_tokens,
-                    encoder_compute_budget,
-                    shift_computed_tokens=self.num_prefill_lookahead,
-                )
-
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
+
+            # Schedule encoder inputs.
+            encoder_inputs_to_schedule = None
+            publication_inputs: list[int] | None = [] if self.is_mm_encoder_only else None
+            external_load_encoder_input: list[int] = []
+            duplicate_encoder_inputs: list[int] = []
+            encoder_evictions: list[tuple[str, int]] = []
+            new_encoder_compute_budget = encoder_compute_budget
+            if request.has_encoder_inputs:
+                if vllm_version_is("0.34.0"):
+                    (
+                        encoder_inputs_to_schedule,
+                        num_new_tokens,
+                        new_encoder_compute_budget,
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                    ) = self._try_schedule_encoder_inputs(
+                        request,
+                        request.num_computed_tokens,
+                        num_new_tokens,
+                        encoder_compute_budget,
+                        shift_computed_tokens=self.num_prefill_lookahead,
+                    )
+                else:
+                    (
+                        encoder_inputs_to_schedule,
+                        num_new_tokens,
+                        new_encoder_compute_budget,
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                        encoder_evictions,
+                    ) = self._plan_encoder_inputs(
+                        request,
+                        request.num_computed_tokens,
+                        num_new_tokens,
+                        encoder_compute_budget,
+                        shift_computed_tokens=self.num_prefill_lookahead,
+                        publication_inputs=publication_inputs,
+                    )
 
             # A partial prefill must leave enough known tokens for all draft modules.
             num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
@@ -603,9 +623,26 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
-                        self.running.remove(preempted_req)
+                        # Remove the victim by index so the loop cursor can be
+                        # corrected: ``self.running.remove`` shifts every request
+                        # behind the victim one slot to the left, which would
+                        # leave ``req_index`` pointing one element too far right
+                        # and silently skip the rest of the running queue.
+                        victim_index = self.running.index(preempted_req)
+                        del self.running[victim_index]
+                        if victim_index < req_index:
+                            req_index -= 1
+
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
+                            if (
+                                not vllm_version_is("0.34.0")
+                                and self.ec_connector is not None
+                                and not self.is_encoder_decoder
+                            ):
+                                self.encoder_cache_manager.rollback_pending_loads(
+                                    preempted_req, self.ec_connector.cancel_pending_load
+                                )
                             scheduled_running_reqs.remove(preempted_req)
                             token_budget += num_scheduled_tokens.pop(preempted_req_id)
                             req_to_new_blocks.pop(preempted_req_id)
@@ -620,7 +657,6 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                                 encoder_compute_budget += num_embeds_to_restore
                                 if iteration_details is not None:
                                     num_scheduled_encoder_inputs -= len(preempted_encoder_inputs)
-                            req_index -= 1
                     else:
                         preempted_req = self.running.pop()
 
@@ -673,28 +709,48 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 request.spec_token_ids = []
 
             # Encoder-related.
+            if publication_inputs and self.ec_connector is not None:
+                self.ec_connector.commit_cache_publication(
+                    request,
+                    publication_inputs,
+                    request.num_computed_tokens,
+                    request.num_computed_tokens + num_new_tokens,
+                )
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                 encoder_compute_budget = new_encoder_compute_budget
             if encoder_inputs_to_schedule or external_load_encoder_input:
-                self._allocate_encoder_inputs(
-                    request,
-                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
-                    duplicate_encoder_inputs,
-                )
+                if vllm_version_is("0.34.0"):
+                    self._allocate_encoder_inputs(
+                        request,
+                        (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                    )
+                else:
+                    self._allocate_encoder_inputs(
+                        request,
+                        encoder_inputs_to_schedule or [],
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                        encoder_evictions,
+                    )
+                if self.policy == SchedulingPolicy.PRIORITY and encoder_evictions:
+                    running_encoder_evictions[request.request_id] = encoder_evictions
 
-        # Record the LoRAs in scheduled_running_reqs
+        # Record the LoRAs of all running requests, including those not
+        # scheduled in this step, which can join a later batch.
         scheduled_loras: set[int] = set()
         if self.lora_config:
             scheduled_loras = set(
                 req.lora_request.lora_int_id
-                for req in scheduled_running_reqs
+                for req in self.running
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        stopped_on_kv = bool(preempted_reqs)
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting: deque[Request] = deque()
@@ -876,8 +932,10 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         continue
 
                 encoder_inputs_to_schedule = None
+                publication_inputs = [] if self.is_mm_encoder_only else None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
+                encoder_evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
@@ -929,25 +987,6 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
 
-                    # Schedule encoder inputs.
-                    if request.has_encoder_inputs:
-                        (
-                            encoder_inputs_to_schedule,
-                            num_new_tokens,
-                            new_encoder_compute_budget,
-                            external_load_encoder_input,
-                            duplicate_encoder_inputs,
-                        ) = self._try_schedule_encoder_inputs(
-                            request,
-                            num_computed_tokens,
-                            num_new_tokens,
-                            encoder_compute_budget,
-                            shift_computed_tokens=self.num_prefill_lookahead,
-                        )
-                        if num_new_tokens == 0:
-                            # The request cannot be scheduled.
-                            break
-
                     if self.need_mamba_block_aligned_split:
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
@@ -955,10 +994,68 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                             num_new_local_computed_tokens,
                             num_external_computed_tokens,
                         )
+                        if num_new_tokens == 0:
+                            break
+                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
+                            # A clipped speculative tail can only run as a single decode token.
+                            num_new_tokens = 1
+                            pad_spec_decode = False
+
+                    # Schedule encoder inputs.
+                    if request.has_encoder_inputs:
+                        if vllm_version_is("0.34.0"):
+                            (
+                                encoder_inputs_to_schedule,
+                                num_new_tokens,
+                                new_encoder_compute_budget,
+                                external_load_encoder_input,
+                                duplicate_encoder_inputs,
+                            ) = self._try_schedule_encoder_inputs(
+                                request,
+                                num_computed_tokens,
+                                num_new_tokens,
+                                encoder_compute_budget,
+                                shift_computed_tokens=self.num_prefill_lookahead,
+                            )
+                        else:
+                            (
+                                encoder_inputs_to_schedule,
+                                num_new_tokens,
+                                new_encoder_compute_budget,
+                                external_load_encoder_input,
+                                duplicate_encoder_inputs,
+                                encoder_evictions,
+                            ) = self._plan_encoder_inputs(
+                                request,
+                                num_computed_tokens,
+                                num_new_tokens,
+                                encoder_compute_budget,
+                                shift_computed_tokens=self.num_prefill_lookahead,
+                                publication_inputs=publication_inputs,
+                            )
 
                     num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    if (
+                        request.has_encoder_inputs
+                        and not self.scheduler_config.enable_chunked_prefill
+                        and not self.is_mm_encoder_only
+                        and 0 < num_new_tokens < request.num_tokens - num_computed_tokens
+                        and not vllm_version_is("0.34.0")
+                    ):
+                        # Encoder cache pressure cannot split a prompt that requires full prefill.
+                        num_new_tokens = 0
                     if num_new_tokens == 0:
-                        break
+                        if vllm_version_is("0.34.0"):
+                            break
+                        # Mismatch cleanup owns its references; encoder-decoder inputs have no cache hits.
+                        if (
+                            request.has_encoder_inputs
+                            and not self.is_encoder_decoder
+                            and request.request_id not in self.encoder_cache_mismatch_reqs
+                        ):
+                            self.encoder_cache_manager.free(request)
+                        skip_request(request_queue)
+                        continue
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
@@ -999,11 +1096,11 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 )
 
                 if new_blocks is None:
+                    stopped_on_kv = True
                     # The request cannot be scheduled.
 
-                    # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
+                    # On main, encoder-decoder requests have no allocation to release yet.
+                    if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.34.0")):
                         self.encoder_cache_manager.free(request)
                     break
 
@@ -1049,7 +1146,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
-                    self._inflight_prefills.add(request)
+                    self._reserve_parked(request)
                     skip_request(request_queue)
                     continue
 
@@ -1077,21 +1174,35 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
-                # Only track requests that will still be prefilling after this chunk.
-                if num_computed_tokens + num_new_tokens < request.num_tokens:
+                # Keep promoted loads tracked until _update_after_schedule finishes the chunk.
+                if num_computed_tokens + num_new_tokens < request.num_tokens or request in self._parked_reservations:
                     self._inflight_prefills.add(request)
+                self._unreserve_parked(request)
                 # Encoder-related.
+                if publication_inputs and self.ec_connector is not None:
+                    self.ec_connector.commit_cache_publication(
+                        request, publication_inputs, num_computed_tokens, num_computed_tokens + num_new_tokens
+                    )
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                     if iteration_details is not None:
                         num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                     encoder_compute_budget = new_encoder_compute_budget
                 if encoder_inputs_to_schedule or external_load_encoder_input:
-                    self._allocate_encoder_inputs(
-                        request,
-                        (encoder_inputs_to_schedule or []) + external_load_encoder_input,
-                        duplicate_encoder_inputs,
-                    )
+                    if vllm_version_is("0.34.0"):
+                        self._allocate_encoder_inputs(
+                            request,
+                            (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                        )
+                    else:
+                        self._allocate_encoder_inputs(
+                            request,
+                            encoder_inputs_to_schedule or [],
+                            external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                            encoder_evictions,
+                        )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
@@ -1104,6 +1215,17 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+        if hold is not None and not defer_prefills:
+            self.prefill_kv_stopped = stopped_on_kv
+
+        if not vllm_version_is("0.34.0"):
+            self.encoder_cache_manager.restore_unused_evictions(
+                {
+                    mm_hash: size
+                    for request in preempted_reqs
+                    for mm_hash, size in running_encoder_evictions.get(request.request_id, ())
+                }
+            )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1166,17 +1288,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 boundary_state_offloads=boundary_state_offloads,
             )
 
-        pending_kv_cache_block_copies = None
-        take_kv_cache_block_copies = getattr(self.kv_cache_manager, "take_kv_cache_block_copies", None)
-        if callable(take_kv_cache_block_copies):
-            kv_cache_block_copies, cow_retained_blocks = take_kv_cache_block_copies()
-            if kv_cache_block_copies:
-                # The copies run with this step's execution; the first non-empty
-                # step at or after it gets seq `sched_step_seq + 1` (0-token steps
-                # do not advance the seq), and its completion implies the copies
-                # have run.
-                self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
-            pending_kv_cache_block_copies = kv_cache_block_copies or None
+        schedule_metadata.update(take_step_cache_operations(self))
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -1210,8 +1322,6 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
-        if self._scheduler_output_supports("kv_cache_block_copies"):
-            scheduler_output_kwargs["kv_cache_block_copies"] = pending_kv_cache_block_copies
         if self._scheduler_output_supports("kv_connector_block_state"):
             scheduler_output_kwargs["kv_connector_block_state"] = kv_connector_block_state
         if self._scheduler_output_supports("has_sync_kv_loads"):
@@ -1234,10 +1344,14 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
-        # Build the connector meta for ECConnector
         if self.ec_connector is not None:
-            ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(scheduler_output)
-            scheduler_output.ec_connector_metadata = ec_meta
+            if not vllm_version_is("0.34.0"):
+                # Commit only inputs that remain scheduled after same-step preemption.
+                for req_id, input_ids in scheduler_output.scheduled_encoder_inputs.items():
+                    request = self.requests[req_id]
+                    for input_id in input_ids:
+                        self.ec_connector.commit_local_encode(request, input_id)
+            scheduler_output.ec_connector_metadata = self.ec_connector.build_connector_meta(scheduler_output)
         scheduler_output.kv_connector_block_state = None
 
         # Advance the fence only for non-empty steps (those that actually
@@ -1245,6 +1359,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        if hold is not None:
+            hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         # delta for dyntra_lb: print optional scheduler diagnostics.

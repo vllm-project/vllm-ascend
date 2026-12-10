@@ -64,6 +64,11 @@ concurrency:
       format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 
+# The GITHUB_TOKEN only reads the checkout; comments and reactions use
+# PAT_TOKEN, and the sync-tools call uses MODEL_SYNC_PAT.
+permissions:
+  contents: read
+
 jobs:
   download:
     name: Download models and datasets
