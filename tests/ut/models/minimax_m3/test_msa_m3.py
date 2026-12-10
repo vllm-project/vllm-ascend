@@ -3186,6 +3186,7 @@ def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
         (AscendDeviceType.A3, torch.bfloat16, 0),
         (AscendDeviceType.A5, torch.bfloat16, 1),
         (AscendDeviceType.A5, torch.float8_e4m3fn, 1),
+        (AscendDeviceType.A3, torch.int8, 0),
     ],
 )
 @pytest.mark.parametrize("cache_layout", ["tensor", "tuple", "list"])
@@ -3198,6 +3199,7 @@ def test_sparse_attn_prefill_uses_cann_gbsa(
     split_kv_available: bool,
     mock_gbsa_ops: tuple[MagicMock, MagicMock],
 ) -> None:
+    """Retain GBSA dtype and quantization behavior without the retired operators."""
     q = torch.tensor([[[500.0, -500.0, 1.0, -1.0]]] * 5, dtype=torch.bfloat16)
     cache = torch.zeros(2, 3, 128, 1, 4, dtype=dtype)
     kv_cache = cache if cache_layout == "tensor" else (cache[0], cache[1])
@@ -3209,6 +3211,17 @@ def test_sparse_attn_prefill_uses_cann_gbsa(
     gbsa_metadata_op, gbsa_attention_op = mock_gbsa_ops
     gbsa_metadata_op.return_value = metadata
     gbsa_attention_op.return_value = (torch.ones_like(q), torch.empty(0))
+    int8_scales = (
+        {
+            "int8_k_scale": torch.tensor([2.0]),
+            "int8_v_scale": torch.tensor([3.0]),
+            "int8_p_scale": torch.tensor([4.0]),
+        }
+        if dtype == torch.int8
+        else {}
+    )
+    quantized_q = torch.full_like(q, 7, dtype=torch.int8)
+    q_scale = torch.full(q.shape[:-1], 0.25)
     with (
         patch.object(msa_m3_npu_module, "get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
         patch.dict(sys.modules, {"vllm_ascend.vllm_ascend_C": None}),
@@ -3220,6 +3233,11 @@ def test_sparse_attn_prefill_uses_cann_gbsa(
         ) as is_available,
         patch.object(torch.ops._C_ascend, "npu_k2q_csr", create=True) as k2q,
         patch("torch.ops._C_ascend.npu_sparse_attention_score_prefill", create=True) as split_kv,
+        patch.object(
+            msa_m3_npu_module.torch_npu,
+            "npu_dynamic_quant",
+            return_value=(quantized_q.flatten(0, 1), q_scale.flatten()),
+        ) as dynamic_quant,
     ):
         msa_m3_npu_module.minimax_m3_sparse_attn(
             q,
@@ -3233,6 +3251,7 @@ def test_sparse_attn_prefill_uses_cann_gbsa(
             1,
             0.5,
             output,
+            **int8_scales,
         )
     is_available.assert_not_called()
     k2q.assert_not_called()
@@ -3257,11 +3276,22 @@ def test_sparse_attn_prefill_uses_cann_gbsa(
         torch.testing.assert_close(args[0].float(), q.float().clamp(-448, 448))
         assert kwargs["attention_out_dtype"] == torch.bfloat16
         assert kwargs["quant_mode"] == 5
+    elif dtype == torch.int8:
+        dynamic_quant.assert_called_once()
+        torch.testing.assert_close(args[0], quantized_q)
+        torch.testing.assert_close(kwargs["q_dequant_scale"], q_scale)
+        assert kwargs["k_dequant_scale"] is int8_scales["int8_k_scale"]
+        assert kwargs["v_dequant_scale"] is int8_scales["int8_v_scale"]
+        assert kwargs["p_quant_scale"] is int8_scales["int8_p_scale"]
+        assert kwargs["attention_out_dtype"] == torch.bfloat16
+        assert kwargs["quant_mode"] == 7
     else:
         assert args[0] is q
         assert kwargs["quant_mode"] == 0
         assert "attention_out_dtype" not in kwargs
-    assert not {"q_dequant_scale", "k_dequant_scale", "v_dequant_scale"} & kwargs.keys()
+    if dtype != torch.int8:
+        dynamic_quant.assert_not_called()
+        assert not {"q_dequant_scale", "k_dequant_scale", "v_dequant_scale"} & kwargs.keys()
     torch.testing.assert_close(output, torch.ones_like(q))
 
 
