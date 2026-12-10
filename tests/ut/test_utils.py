@@ -868,39 +868,59 @@ class TestIsRlWeightUpdateEnabled(TestBase):
             self.assertTrue(utils.is_rl_weight_update_enabled(self._vllm_config(SimpleNamespace(backend="npu_ipc"))))
 
 
-class TestRefreshBlockSizeC8MXFP(TestBase):
-    def _config(self, block_size, *, is_hybrid=False, user_specified=False):
-        return SimpleNamespace(
-            cache_config=SimpleNamespace(
-                block_size=block_size,
-                cache_dtype="mxfp8",
-                user_specified_block_size=user_specified,
-                mamba_page_size_padded=123456,
-                mamba_block_size=32768,
-            ),
-            model_config=SimpleNamespace(is_hybrid=is_hybrid),
-            scheduler_config=SimpleNamespace(),
-            speculative_config=None,
-        )
+_QFA = "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
+_QSA = "vllm_ascend.models.qwen4_exp.qsa.AscendQSABackend"
 
-    def test_default_block_size_becomes_kernel_size(self):
-        for hybrid in (False, True):
-            config = self._config(128, is_hybrid=hybrid)
-            utils.refresh_block_size(config)
-            self.assertEqual(config.cache_config.block_size, 512)
 
-    def test_scheduler_block_can_contain_multiple_kernel_blocks(self):
-        for size in (512, 1024, 4096):
-            config = self._config(size, is_hybrid=True, user_specified=True)
-            utils.refresh_block_size(config)
-            self.assertEqual(config.cache_config.block_size, size)
-            self.assertEqual(config.cache_config.mamba_page_size_padded, 123456)
-            self.assertEqual(config.cache_config.mamba_block_size, 32768)
+def _resolve_mxfp_size(backends, size=None, *, hybrid=False):
+    from vllm.config.cache import CacheConfig
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+    from vllm.utils.import_utils import resolve_obj_by_qualname
 
-    def test_invalid_explicit_block_size_is_rejected(self):
-        config = self._config(768, user_specified=True)
-        with self.assertRaisesRegex(ValueError, "multiple of 512"):
-            utils.refresh_block_size(config)
+    from vllm_ascend.platform import NPUPlatform
+
+    layers = {}
+    for name in backends:
+        layer = mock.Mock(spec=AttentionLayerBase)
+        layer.get_attn_backend.return_value = resolve_obj_by_qualname(name)
+        layers[name] = layer
+    cache = CacheConfig(block_size=size)
+    cache.cache_dtype = "mxfp8"
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        cache_config=cache,
+        model_config=SimpleNamespace(is_hybrid=hybrid, hf_config=SimpleNamespace(model_type="test")),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    utils.refresh_block_size(config)
+    with mock.patch("vllm.config.vllm.set_current_vllm_config"):
+        NPUPlatform.update_block_size_for_backend(config)
+    return config.cache_config.block_size
+
+
+@pytest.mark.parametrize(
+    ("backends", "size", "expected"),
+    [
+        ((_QFA,), None, 512),
+        ((_QSA,), None, 128),
+        ((_QSA, _QFA), None, 512),
+        ((_QFA,), 3072, 3072),
+        ((_QSA,), 1792, 1792),
+    ],
+)
+def test_mxfp_block_size(backends, size, expected):
+    assert _resolve_mxfp_size(backends, size) == expected
+
+
+@pytest.mark.parametrize(
+    ("backends", "size", "unsupported"),
+    [((_QSA, _QFA), 1792, _QFA), ((_QSA,), 1793, _QSA)],
+)
+def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
+    with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
+        _resolve_mxfp_size(backends, size, hybrid=True)
 
 
 @pytest.fixture
@@ -977,8 +997,17 @@ def test_finegrained_tp_enable_requires_weight_sharding(knob, enable_fn, size, e
 
 @pytest.mark.parametrize("qkv_size,shared_size", [(1, 1), (2, 1), (4, 1), (1, 8)])
 @pytest.mark.parametrize("is_draft", [False, True])
-def test_projection_tp_dp_coordination_for_moe_target_and_draft(monkeypatch, qkv_size, shared_size, is_draft):
+@pytest.mark.parametrize("ft_enabled", [False, True])
+@pytest.mark.parametrize("failure_policy", ["abort", "recompute"])
+@pytest.mark.parametrize("is_moe", [False, True])
+def test_projection_tp_dp_coordination_for_moe_target_and_draft(
+    monkeypatch, qkv_size, shared_size, is_draft, ft_enabled, failure_policy, is_moe
+):
     config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_fault_tolerance=ft_enabled,
+            fault_tolerance_config=SimpleNamespace(request_failure_policy=failure_policy),
+        ),
         kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
         compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: False)),
@@ -992,12 +1021,12 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(monkeypatch, qkv
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(utils, "is_mega_moe_supported", lambda: False)
-    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "is_moe_model", lambda _: is_moe)
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: is_moe)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
     monkeypatch.setattr(ascend_forward_context, "use_cann_megamoe", lambda _: False)
     monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.MC2)
-    expect_skip = qkv_size == 1 and (is_draft or shared_size == 1)
+    expect_skip = not is_moe or (not ft_enabled and qkv_size == 1 and (is_draft or shared_size == 1))
     assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
 
 
