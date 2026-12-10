@@ -27,7 +27,6 @@ import pytest
 import torch
 
 from vllm_ascend.observability.runtime_guard.action.actions import ActionContext
-from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot, DetectorManager
 from vllm_ascend.observability.runtime_guard.dump import KvCacheReader, _slice_blocks
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
@@ -85,45 +84,6 @@ def _dump_ctx(
         detail=detail or {},
         action_overrides=action_overrides or {},
     )
-
-
-def test_w1_1_run_after_sample_cpu_folds_store_only(tmp_path: Path):
-    """Each Store append counts once, including consecutive identical tokens."""
-    from unittest.mock import patch
-
-    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
-
-    RequestGuardStore.reset_for_tests()
-    RequestIoSnapshotManager.reset_for_tests()
-    cfg = RuntimeConfig(
-        config_path=tmp_path / "c.json",
-        report_dir=tmp_path / "r",
-        ensure_file=True,
-        hot_reload=False,
-    )
-    cfg._data["detector"]["token_repeat"]["enabled"] = True
-
-    with patch("vllm_ascend.observability.runtime_guard.detector.pattern_backend.load_pattern_backend") as load:
-        backend = load.return_value
-        backend.feed_events.return_value = []
-        runner = SimpleNamespace(tp_rank=0, input_batch=None)
-        mgr = DetectorManager(runtime_config=cfg, runner=runner)
-        mgr.apply_runtime_config()
-        io = RequestIoSnapshotManager.get()
-        rid = "poem"
-
-        for end, token in enumerate((3, 7, 7), start=1):
-            io.append_batch([rid], [[token]])
-            snap = AfterSampleCpuSnapshot(req_ids=[rid], output_ends={rid: end}, skip_req_ids=None)
-            mgr.run_after_sample_cpu(snap)
-            mgr.run_after_sample_cpu(snap)
-
-        st = RequestGuardStore.get().get_state(rid)
-        assert st is not None
-        assert st.output_token_ids == [3, 7, 7]
-        assert [call.args[1] for call in backend.feed_events.call_args_list] == [[[3]], [[7]], [[7]]]
-        assert mgr.get("token_repeat")._consumed_len[rid] == 3  # type: ignore[attr-defined]
-        assert io.snapshot(None, rid, None, include_token_ids=False, use_cache=False).output_token_count == 3
 
 
 def test_slice_blocks_selects_requested_and_empty():
@@ -1439,6 +1399,11 @@ def test_bug4_block_ids_v2_without_input_batch():
         req_states=req_states,
     )
     assert block_ids_for_request(runner, "cmpl-a") == [10, 11, 12]
+    # The async sampling batch can still point at row zero after slot reuse.
+    runner.execute_model_state = SimpleNamespace(input_batch=SimpleNamespace(req_ids=["cmpl-a"], idx_mapping_np=[0]))
+    assert block_ids_for_request(runner, "cmpl-a") == [10, 11, 12]
+    del req_states.req_id_to_index["cmpl-a"]
+    assert block_ids_for_request(runner, "cmpl-a") == []
     assert block_ids_for_request(runner, "missing") == []
 
 
