@@ -120,7 +120,6 @@ def make_case(heads, window):
         out=torch.full(v.shape, SENTINEL, dtype=q.dtype, device=device),
         decay_cache=torch.full(shape, SENTINEL, dtype=q.dtype, device=device),
         normalized_key_cache=torch.full(shape, SENTINEL, dtype=q.dtype, device=device),
-        store_raw_gate=False,
     )
     layer = SimpleNamespace(
         recoverssm_records=SimpleNamespace(correction=call["correction_cache"], key_gate=call["kg_cache"]),

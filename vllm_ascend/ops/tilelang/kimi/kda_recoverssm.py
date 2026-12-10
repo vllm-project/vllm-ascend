@@ -442,13 +442,12 @@ def kda_recoverssm_verify(
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     spec_query_len: int,
-    out: torch.Tensor | None = None,
-    decay_cache: torch.Tensor | None = None,
-    normalized_key_cache: torch.Tensor | None = None,
     *,
-    store_raw_gate: bool = True,
+    out: torch.Tensor | None = None,
+    decay_cache: torch.Tensor,
+    normalized_key_cache: torch.Tensor,
 ) -> torch.Tensor:
-    """Verify with the prepared worker backend, preserving the existing ABI.
+    """Verify with the prepared worker backend or the Triton fallback.
 
     Worker setup attaches private Python metadata to the correction tensor;
     no addresses or process-global registry are used. Views/clones without
@@ -481,7 +480,7 @@ def kda_recoverssm_verify(
                 out=out,
                 decay_cache=decay_cache,
                 normalized_key_cache=normalized_key_cache,
-                store_raw_gate=store_raw_gate,
+                store_raw_gate=False,
                 owner=owner,
             )
             if result is not None:
@@ -491,7 +490,6 @@ def kda_recoverssm_verify(
         out=out,
         decay_cache=decay_cache,
         normalized_key_cache=normalized_key_cache,
-        store_raw_gate=store_raw_gate,
     )
 
 
