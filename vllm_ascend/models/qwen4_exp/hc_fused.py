@@ -7,12 +7,38 @@ checkpoint names/layouts inherited from upstream; only replace HC execution.
 Injection tensors in this class are final weights, unlike upstream logits.
 """
 
+from functools import wraps
+
 import torch
 from vllm.logger import logger
-from vllm.model_executor.utils import refill_derived
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
+from vllm_ascend.utils import vllm_version_is
+
+
+def _adapt_hc_output_padding(projection: MergedColumnParallelLinear, padding_size: int) -> None:
+    # vLLM 0.34 represents the alignment rows as a third shard. They never
+    # come from the checkpoint, and layerwise reload must count only real rows.
+    padding_shard_id = projection.shard_ids[-1]
+    weight = projection.weight
+    original_loader = weight.weight_loader
+    weight.data[-padding_size:].zero_()
+    set_weight_attrs(weight, {"weight_loader_numel": weight[:-padding_size].numel()})
+
+    @wraps(original_loader)
+    def load_with_output_padding(
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: tuple[int, ...] | int | None = None,
+    ) -> None:
+        original_loader(param, loaded_weight, loaded_shard_id)
+        param.data[-padding_size:].zero_()
+        projection.validate_shard_id(padding_shard_id, param)
+
+    weight.weight_loader = load_with_output_padding
 
 
 class AscendTextGatedResidual(GatedResidual):
@@ -27,6 +53,8 @@ class AscendTextGatedResidual(GatedResidual):
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
         self._textgr_gamma = None
+        if self.use_combine and self.pad_size and vllm_version_is("0.34.0"):
+            _adapt_hc_output_padding(self.input_mix_weight_down_block_inject, self.pad_size)
         # Must be set before Linear post-load processing; the vendor ABI
         # consumes ND weights, not linear-layer NZ storage.
         if self._textgr_enabled:

@@ -510,6 +510,7 @@
             "moonshotai/Kimi-K2-Thinking",
             "moonshotai/Kimi-Linear-48B-A3B-Instruct",
             "niannianxu/Qwen3.8-27B-LiLiCorr-block8-epoch0",
+            "tencent-community/Qwen3.8-27B-DSpine-b16",
             "nv-community/audio-flamingo-3",
             "nv-community/audio-flamingo-3-hf",
             "openai-mirror/whisper-large-v3",

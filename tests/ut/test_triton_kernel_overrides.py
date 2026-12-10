@@ -33,6 +33,7 @@ from vllm_ascend.triton_kernel_overrides import (
     TRITON_KERNEL_OVERRIDES,
     register_triton_kernels,
 )
+from vllm_ascend.utils import vllm_version_is
 
 # The retired patch/worker/patch_triton.py carried 34 assignments; two
 # were dead code, and the dispatcher's identity sweep collapsed the
@@ -41,7 +42,8 @@ from vllm_ascend.triton_kernel_overrides import (
 # upstream syncs, and the thinking_budget entry absorbs the
 # device-function swap that used to be a manual lane (device functions
 # register as raw kernels -- swapped in directly, never wrapped).
-EXPECTED_OVERRIDE_COUNT = 23
+# MRV2 suffix decoding adds four launch adapters.
+EXPECTED_OVERRIDE_COUNT = 27
 
 
 def _resolve(key: str):
@@ -100,7 +102,10 @@ def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
     overrides.register_triton_kernels.cache_clear()
     try:
         register_triton_kernels()
-        assert seen == TRITON_KERNEL_OVERRIDES
+        expected = TRITON_KERNEL_OVERRIDES.copy()
+        if not vllm_version_is("0.34.0"):
+            expected["vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"] = topk_topp_impl_module.apply_top_k_top_p
+        assert seen == expected
     finally:
         overrides.register_triton_kernels.cache_clear()
 

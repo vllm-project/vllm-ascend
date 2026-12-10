@@ -51,6 +51,7 @@ def _load_production():
         "logger": logging.getLogger(__name__),
         "MambaSpec": _MambaSpec,
         "UniformTypeKVCacheSpecs": _UniformSpecs,
+        "get_group_layout": lambda group: group.kv_cache_spec,
         "hashlib": hashlib,
         "json": json,
         "copy": copy,
@@ -81,7 +82,7 @@ def _load_production():
         str(_ROOT / "vllm_ascend/core/kv_cache_compat.py"),
         {"get_group_layer_layouts", "get_group_layout"},
     )
-    load("metadata.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
+    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
     constants: list[ast.stmt] = [

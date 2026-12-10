@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CreateF
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import AscendGraphManagerMixin
 
 P = ParamSpec("P")
@@ -38,10 +39,17 @@ def _wrap_capture(
             )
             return capture(self, create_forward_fn, *args, **kwargs)
 
-        def create_prepared_forward(desc: BatchExecutionDescriptor, warmup: bool) -> Callable[[CUDAGraphMode], None]:
-            forward_fn = create_forward_fn(desc, warmup=warmup)
-            if not warmup:
-                return forward_fn
+        def create_prepared_forward(
+            desc: BatchExecutionDescriptor, warmup: bool | None = None
+        ) -> Callable[[CUDAGraphMode], None]:
+            if vllm_version_is("0.34.0"):
+                assert warmup is not None
+                forward_fn = create_forward_fn(desc, warmup=warmup)
+                if not warmup:
+                    return forward_fn
+            else:
+                # Main signals warmup through CUDAGraphMode.NONE on the prepared forward.
+                forward_fn = create_forward_fn(desc)
 
             def forward(mode: CUDAGraphMode) -> None:
                 if mode == CUDAGraphMode.NONE:

@@ -8,6 +8,7 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from tests.ut.kvpp_utils import release_pcp_kwargs
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -44,11 +45,10 @@ def make_coordinator():
     return AscendHybridKVCacheCoordinator(
         config,
         max_model_len=16384,
-        **({"use_eagle": False} if vllm_version_is("0.34.0") else {}),
+        **release_pcp_kwargs(use_eagle=False),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=768,
         scheduler_block_size=8312832,
         max_in_flight_tokens=4096,
@@ -105,7 +105,7 @@ def test_external_state_reservation_uses_exact_local_token_count(local, total, m
     assert manager.get_num_blocks_to_allocate(**kwargs) == base + extra
 
 
-def test_external_extension_of_partial_local_hit_keeps_extra_reservation():
+def test_external_extension_of_partial_local_hit_counts_state_once():
     manager = make_coordinator().single_type_managers[2]
     manager.allocate_new_blocks("seed", 768, 768)
     kwargs = dict(
@@ -116,8 +116,11 @@ def test_external_extension_of_partial_local_hit_keeps_extra_reservation():
         num_local_computed_tokens=768,
         num_tokens_main_model=1025,
     )
+    if not vllm_version_is("0.34.0"):
+        kwargs.update(num_prompt_tokens=1536, retention_interval=0)
     base = upstream_reservation(manager, **kwargs)
-    assert manager.get_num_blocks_to_allocate(**kwargs) == base + 1
+    expected = base + 1 if vllm_version_is("0.34.0") else base
+    assert manager.get_num_blocks_to_allocate(**kwargs) == expected
 
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
@@ -135,11 +138,10 @@ def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
     coordinator = AscendHybridKVCacheCoordinator(
         config,
         max_model_len=262144,
-        **({"use_eagle": False} if vllm_version_is("0.34.0") else {}),
+        **release_pcp_kwargs(use_eagle=False),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=8,
-        pcp_world_size=1,
         hash_block_size=1536,
         scheduler_block_size=12288,
         max_in_flight_tokens=4096,
