@@ -36,6 +36,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadataBuilder
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.platform import _setup_worker_and_scheduler
@@ -1876,6 +1877,238 @@ def test_capture_input_uses_upstream_staging_path():
     assert result is staged_batch
     stage.assert_called_once_with(input_batch)
     partition.assert_not_called()
+
+
+def _make_startup_prefill_runner(num_tokens, pcp_rank):
+    """Keep real runner/PCP methods while substituting CPU-owned KV storage."""
+    sizes = (32, 128)
+    num_blocks = 1 + sum((num_tokens + size - 1) // size for size in sizes)
+    tables = tuple(torch.full((4, num_tokens), 9, dtype=torch.int32) for _ in sizes)
+    block_tables = SimpleNamespace(
+        cp_interleave=1,
+        num_kv_cache_groups=len(sizes),
+        block_sizes=sizes,
+        input_block_tables=tables,
+        slot_mappings=torch.full((len(sizes), num_tokens), 99, dtype=torch.int32),
+    )
+    inputs = AscendInputBuffers(4, num_tokens, torch.device("cpu"))
+    inputs.input_ids.fill_(5)
+    inputs.positions.fill_(7)
+    inputs.is_padding.fill_(True)
+    groups = [SimpleNamespace(block_size=size, layer_names=[str(i)]) for i, size in enumerate(sizes)]
+    cache = torch.arange(num_blocks * 4, dtype=torch.int32).reshape(num_blocks, 4)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pcp_shard_decode_requests=True),
+        model_config=SimpleNamespace(runner_type="generate"),
+        scheduler_config=SimpleNamespace(enable_chunked_prefill=True),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        req_states=SimpleNamespace(req_id_to_index={}),
+        execute_model_state=None,
+        max_num_tokens=num_tokens,
+        max_model_len=num_tokens,
+        model_config=SimpleNamespace(get_vocab_size=lambda: 257),
+        model_state=SimpleNamespace(
+            attn_metadata=object(), pcp_context=object(), block_tables=object(), slot_mappings=object()
+        ),
+        kv_cache_config=SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=groups),
+        compilation_config=SimpleNamespace(
+            static_forward_context={str(i): SimpleNamespace(kv_cache=cache) for i in range(len(sizes))}
+        ),
+        attn_groups=[],
+        block_tables=block_tables,
+        input_buffers=inputs,
+    )
+    runner._prepare_w2a8_prefill_batch = lambda batch: NPUModelRunner._prepare_w2a8_prefill_batch(runner, batch)
+    manager = AscendPCPManager(
+        4,
+        pcp_rank,
+        runner.device,
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=num_tokens,
+        block_tables=block_tables,
+        moe_gathers_tokens=True,
+    )
+    manager.set_runner_state(config, runner.kv_cache_config, inputs)
+    runner.pcp_manager = manager
+    return runner, cache
+
+
+@pytest.mark.parametrize("num_tokens", [8192, 8193, 3, 1])
+@pytest.mark.parametrize("failure_stage", [None, "partition", "metadata"])
+def test_w2a8_startup_prefill_partitions_valid_kv_and_restores_owners(num_tokens, failure_stage):
+    """Exercise W2A8 borrowing -> real PCP partition -> actual DSA slot slicing.
+
+    Each token must retain its position and exactly one non-null cache writer;
+    merely expanding the old dummy slot tensor cannot satisfy these assertions.
+    """
+    local_positions, local_token_ids, written_slots = [], [], []
+    for rank in range(4):
+        runner, cache = _make_startup_prefill_runner(num_tokens, rank)
+        manager = runner.pcp_manager
+        # A prior completed batch may still own these persistent PCP views even
+        # though the runner has no active requests. Preserve both owner and data.
+        with (
+            patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+            patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
+        ):
+            previous_batch = AscendInputBatch.make_dummy(1, min(num_tokens, 3), runner.input_buffers)
+            manager.partition_batch(previous_batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, 3, None))
+        owners = vars(manager).copy()
+        null_page = cache[0].clone()
+        persistent = [
+            *runner.block_tables.input_block_tables,
+            runner.block_tables.slot_mappings,
+            *(value for value in vars(runner.input_buffers).values() if isinstance(value, torch.Tensor)),
+            *(value for value in vars(manager.input_buffers).values() if isinstance(value, torch.Tensor)),
+            *(value for value in owners.values() if isinstance(value, torch.Tensor)),
+        ]
+        original = [tensor.clone() for tensor in persistent]
+        old_metadata = runner.model_state.attn_metadata
+        old_context = runner.model_state.pcp_context
+        old_tables = runner.model_state.block_tables
+        old_slots = runner.model_state.slot_mappings
+        expected_error = (
+            pytest.raises(RuntimeError, match="injected warmup failure") if failure_stage else nullcontext()
+        )
+        with (
+            patch("vllm_ascend.worker.v2.model_runner.torch.npu.synchronize"),
+            patch("vllm_ascend.worker.v2.model_runner.get_group_layout", side_effect=lambda group: group),
+            patch("vllm_ascend.worker.v2.model_runner.update_cos_sin"),
+            patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+            patch("vllm_ascend.worker.v2.pcp_manager.update_cos_sin"),
+            patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
+            expected_error,
+            NPUModelRunner._w2a8_prefill_warmup(runner, num_tokens) as warmed_tokens,
+        ):
+            assert warmed_tokens == num_tokens
+            dummy = AscendInputBatch.make_dummy(1, warmed_tokens, runner.input_buffers)
+            local = manager.prepare_inputs_for_capture_or_profile(dummy)
+            assert dummy.is_dummy and not local.is_dummy
+            assert manager.global_batch.has_prefill and not manager.global_batch.is_dummy
+            assert manager.global_batch.num_computed_tokens_np.tolist() == [0]
+            width = (num_tokens + 7) // 8
+            expected_positions = [
+                token
+                for chunk in (rank, 7 - rank)
+                for token in range(chunk * width, min((chunk + 1) * width, num_tokens))
+            ]
+            assert local.num_tokens == len(expected_positions)
+            assert local.positions[: local.num_tokens].tolist() == expected_positions
+            assert local.input_ids[: local.num_tokens].tolist() == [token % 257 for token in expected_positions]
+            if num_tokens == 8192:
+                assert local.num_tokens_after_padding == 2048
+            if not expected_positions:
+                assert not local.seq_lens.any()
+            if failure_stage == "partition":
+                raise RuntimeError("injected warmup failure")
+
+            tables, gathered = NPUModelRunner.prepare_dummy_attn(runner, local)
+            context = manager.build_attention_context(local, tables, gathered)
+            builder = SimpleNamespace(
+                _pcp_world_size=4,
+                _pcp_rank=rank,
+                _is_decode_sharded=True,
+                _hidden_restore_idx_buffer=torch.empty(num_tokens, dtype=torch.int64),
+            )
+            context = AscendDSAPCPMetadataBuilder._prepare_graph_pcp_context(builder, context, full_graph_mode=False)
+            assert (context.global_slot_mappings >= 0).all()
+            runner.model_state.pcp_context = context
+            runner.model_state.attn_metadata = "startup"
+            runner.model_state.block_tables = tables
+            runner.model_state.slot_mappings = gathered
+            assert context.global_batch is manager.global_batch
+            assert context.local_num_tokens == local.num_tokens_after_padding
+            assert gathered.shape[1] == 4 * local.num_tokens_after_padding
+            torch.testing.assert_close(gathered[0] >= 0, ~local.is_padding)
+            first = 1
+            rank_slots = []
+            for group_id, size in enumerate(runner.block_tables.block_sizes):
+                torch.testing.assert_close(tables[group_id], context.global_block_tables[group_id][local.idx_mapping])
+                common = SimpleNamespace(
+                    num_input_tokens=local.num_tokens_after_padding,
+                    slot_mapping=gathered[group_id],
+                    replace=lambda **kwargs: SimpleNamespace(**kwargs),
+                )
+                metadata = AscendDSAPCPMetadataBuilder._build_local_common_attn_metadata(
+                    builder, context, common, group_id, True
+                )
+                expected_slots = torch.full_like(metadata.slot_mapping, -1)
+                expected_slots[: local.num_tokens] = torch.tensor(expected_positions, dtype=torch.int32) + first * size
+                torch.testing.assert_close(metadata.slot_mapping, expected_slots)
+                rank_slots.append(metadata.slot_mapping[metadata.slot_mapping >= 0].clone())
+                # Model cache writes use only the borrowed non-null pages.
+                cache[metadata.slot_mapping[metadata.slot_mapping >= 0].long() // size] = rank + 100
+                first += (num_tokens + size - 1) // size
+            local_positions.append(local.positions.clone())
+            local_token_ids.append(local.input_ids.clone())
+            written_slots.append(rank_slots)
+            restore_indices = context.hidden_restore_idx.clone()
+            if failure_stage == "metadata":
+                raise RuntimeError("injected warmup failure")
+
+        assert all(getattr(manager, name) is value for name, value in owners.items())
+        assert manager._startup_prefill_scope is None
+        assert runner.model_state.attn_metadata is old_metadata
+        assert runner.model_state.pcp_context is old_context
+        assert runner.model_state.block_tables is old_tables
+        assert runner.model_state.slot_mappings is old_slots
+        assert runner.execute_model_state is None and not runner._w2a8_prefill_warmup_active
+        torch.testing.assert_close(cache[0], null_page)
+        for actual, expected in zip(persistent, original):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+            ordinary = AscendInputBatch.make_dummy(1, min(num_tokens, 3), runner.input_buffers)
+        staged = manager.prepare_inputs_for_capture_or_profile(ordinary)
+        assert staged.is_dummy and staged.num_tokens == ordinary.num_tokens
+        assert manager._global_batch is owners["_global_batch"]
+        assert manager._local_batch is owners["_local_batch"]
+        assert (manager.get_dummy_slot_mappings(staged.num_tokens_after_padding) == -1).all()
+    if failure_stage != "partition":
+        torch.testing.assert_close(torch.cat(local_positions)[restore_indices], torch.arange(num_tokens))
+        torch.testing.assert_close(
+            torch.cat(local_token_ids)[restore_indices], torch.arange(num_tokens, dtype=torch.int32) % 257
+        )
+        first = 1
+        for group_id, size in enumerate((32, 128)):
+            actual_slots = torch.cat([slots[group_id] for slots in written_slots]).sort().values
+            torch.testing.assert_close(actual_slots, torch.arange(num_tokens, dtype=torch.int32) + first * size)
+            first += (num_tokens + size - 1) // size
+
+
+@pytest.mark.parametrize("invalid_scope", ["capacity", "nested", "input_layout"])
+def test_startup_prefill_scope_rejects_invalid_layout_without_changing_owners(invalid_scope):
+    runner, _ = _make_startup_prefill_runner(8, 0)
+    manager = runner.pcp_manager
+    owners = vars(manager).copy()
+    kwargs = dict(
+        block_tables=tuple(table[:1] for table in runner.block_tables.input_block_tables),
+        slot_mappings=runner.block_tables.slot_mappings,
+        prepare_batch=runner._prepare_w2a8_prefill_batch,
+    )
+    if invalid_scope == "capacity":
+        kwargs["slot_mappings"] = torch.ones((2, 9), dtype=torch.int32)
+        with pytest.raises(ValueError, match="input capacity"), manager.startup_prefill_warmup(**kwargs):
+            pytest.fail("invalid capacity must fail before entering the warmup scope")
+    elif invalid_scope == "nested":
+        with manager.startup_prefill_warmup(**kwargs):
+            active = manager._startup_prefill_scope
+            with pytest.raises(RuntimeError, match="cannot be nested"), manager.startup_prefill_warmup(**kwargs):
+                pytest.fail("nested startup scopes must fail before changing owners")
+            assert manager._startup_prefill_scope is active
+    else:
+        with (
+            patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+            pytest.raises(ValueError, match="borrowed global KV layout"),
+            manager.startup_prefill_warmup(**kwargs),
+        ):
+            wrong_batch = AscendInputBatch.make_dummy(1, 4, runner.input_buffers)
+            manager.prepare_inputs_for_capture_or_profile(wrong_batch)
+    assert manager._startup_prefill_scope is None
+    assert all(getattr(manager, name) is value for name, value in owners.items())
 
 
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])

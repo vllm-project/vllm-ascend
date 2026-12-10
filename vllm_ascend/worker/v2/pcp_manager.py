@@ -17,7 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -117,6 +118,13 @@ class AscendPCPAttentionContext:
         )
 
 
+@dataclass(frozen=True)
+class _StartupPrefillScope:
+    block_tables: tuple[torch.Tensor, ...]
+    slot_mappings: torch.Tensor
+    prepare_batch: Callable[[AscendInputBatch], None]
+
+
 class AscendPCPManager(PCPManager):
     """PCP manager that refreshes Ascend-only local-batch metadata."""
 
@@ -143,6 +151,7 @@ class AscendPCPManager(PCPManager):
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
+    _startup_prefill_scope: _StartupPrefillScope | None = None
 
     def __init__(
         self,
@@ -234,6 +243,105 @@ class AscendPCPManager(PCPManager):
     def bind_config(self, vllm_config: VllmConfig) -> None:
         self.vllm_config = vllm_config
         self.shard_decode_requests: bool = self.shard_decode_requests and self.is_decode_sharded
+
+    @contextmanager
+    def startup_prefill_warmup(
+        self,
+        *,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        prepare_batch: Callable[[AscendInputBatch], None],
+    ) -> Iterator[None]:
+        """Temporarily partition a valid prefill within the runner's dummy lifecycle.
+
+        The idle runner owns the borrowed KV pages and global input snapshots.
+        It must synchronize before entering and before exiting this scope, so
+        no pending forward can retain the temporary PCP buffers when restored.
+        """
+        if self._startup_prefill_scope is not None:
+            raise RuntimeError("PCP startup prefill scopes cannot be nested.")
+        if self.pcp_world_size <= 1 or self.dcp_world_size != 1:
+            raise ValueError("Startup prefill partitioning requires PCP with DCP1.")
+        if slot_mappings.ndim != 2 or slot_mappings.shape[0] != len(block_tables):
+            raise ValueError("Startup prefill slots must match the borrowed KV groups.")
+        num_tokens = slot_mappings.shape[1]
+        if not block_tables or num_tokens < 1 or any(table.ndim != 2 or table.shape[0] != 1 for table in block_tables):
+            raise ValueError("Startup prefill requires one nonempty global request and its KV tables.")
+        input_buffers = self.input_buffers
+        if num_tokens > input_buffers.max_num_tokens:
+            raise ValueError("Startup prefill exceeds the PCP input capacity.")
+
+        # Isolate both the persistent buffers written by partition_batch and
+        # the layout references it publishes. Restoring references alone would
+        # leave old batches pointing into overwritten input/restore storage.
+        names = (
+            "_input_buffers",
+            "_hidden_restore_idx_buffer",
+            "_moe_is_padding",
+            "_global_batch",
+            "_local_batch",
+            "_hidden_restore_idx",
+            "_local_gather_idx",
+            "_padded_gather_idx",
+            "_gathered_kv_write_mask",
+            "_global_batch_slot_mappings",
+            "_gathered_kv_slot_mappings",
+            "_kernel_block_table_groups",
+            "_sampling_global_batch",
+            "_dispatch_prefill_runs_as_decode_np",
+        )
+        previous = {name: getattr(self, name) for name in names}
+        try:
+            self._input_buffers = AscendInputBuffers(input_buffers.max_num_reqs, num_tokens, self.device)
+            # Match the constructor's upstream-sized view (Ascend adds one
+            # extra FIA offset which PCP does not consume).
+            self._input_buffers.query_start_loc = self._input_buffers.query_start_loc[:-1]
+            self._hidden_restore_idx_buffer = torch.empty(num_tokens, dtype=torch.int64, device=self.device)
+            if self._moe_is_padding is not None:
+                self._moe_is_padding = torch.empty(
+                    num_tokens * self.pcp_world_size, dtype=torch.bool, device=self.device
+                )
+            self._global_batch_slot_mappings = slot_mappings
+            self._gathered_kv_slot_mappings = slot_mappings.new_empty(
+                (len(block_tables), num_tokens * self.pcp_world_size)
+            )
+            self._kernel_block_table_groups = {}
+            self._global_batch = self._local_batch = None
+            self._sampling_global_batch = None
+            self._dispatch_prefill_runs_as_decode_np = None
+            self._startup_prefill_scope = _StartupPrefillScope(block_tables, slot_mappings, prepare_batch)
+            yield
+        finally:
+            self._startup_prefill_scope = None
+            for name, value in previous.items():
+                setattr(self, name, value)
+
+    def prepare_inputs_for_capture_or_profile(self, input_batch: InputBatch) -> InputBatch:
+        scope = self._startup_prefill_scope
+        if scope is None:
+            return super().prepare_inputs_for_capture_or_profile(input_batch)
+        if input_batch.num_reqs != 1 or input_batch.num_tokens != scope.slot_mappings.shape[1]:
+            raise ValueError("PCP startup prefill input does not match the borrowed global KV layout.")
+        scope.prepare_batch(input_batch)
+        # Only attention metadata becomes a valid prefill. execute_model keeps
+        # dummy_run/is_profile, disables KV transfer and never admits a request.
+        global_batch = replace(input_batch, is_dummy=False, prefill_runs_as_decode_np=None, decode_graph_eligible=False)
+        descriptor = BatchExecutionDescriptor(CUDAGraphMode.NONE, global_batch.num_tokens, None)
+        local_batch = self.partition_batch(global_batch, descriptor)
+        update_cos_sin(local_batch.positions)
+        return local_batch
+
+    def prepare_startup_prefill_attn(
+        self, input_batch: AscendInputBatch
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        scope = self._startup_prefill_scope
+        if scope is None or input_batch is not self._local_batch:
+            raise RuntimeError("PCP startup prefill attention requires the current partitioned input.")
+        # Both dual chunks of a request refer to the same borrowed global KV
+        # table. Gather those request rows; token ordering comes from the exact
+        # same partition that produced the local hidden states and positions.
+        tables = tuple(table.index_select(0, input_batch.idx_mapping) for table in scope.block_tables)
+        return tables, self._convert_to_gathered_slot_mappings(scope.slot_mappings)
 
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
@@ -869,9 +977,13 @@ class AscendPCPManager(PCPManager):
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
             local_token_indices=self._local_gather_idx[: local_batch.num_tokens],
-            global_block_tables=self._block_tables.gather_block_tables(
-                global_batch.idx_mapping,
-                global_batch.num_reqs_after_padding,
+            global_block_tables=(
+                self._startup_prefill_scope.block_tables
+                if self._startup_prefill_scope is not None
+                else self._block_tables.gather_block_tables(
+                    global_batch.idx_mapping,
+                    global_batch.num_reqs_after_padding,
+                )
             ),
             global_slot_mappings=self._global_batch_slot_mappings[:, : global_batch.num_tokens_after_padding],
             hidden_restore_idx=hidden_restore_idx,

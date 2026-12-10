@@ -226,7 +226,7 @@ class AscendModelState(DefaultModelState):
             return
         if not self._decoder_replay_builders:
             self._initialize_decoder_replay_metadata(attn_groups, kv_cache_config)
-        if cudagraph_mode != CUDAGraphMode.NONE or getattr(input_batch, "is_dummy", False):
+        if cudagraph_mode != CUDAGraphMode.NONE or self.kvpp_is_dummy_run or getattr(input_batch, "is_dummy", False):
             return
 
         common_by_group = self._decoder_replay_common_metadata
@@ -533,6 +533,9 @@ class AscendModelState(DefaultModelState):
         # bind once for the whole method so every branch can use them.
         pool_generations = getattr(self, "_offload_pool_generations", None)
         stable_prefixes = getattr(self, "_offload_stable_prefixes", None)
+        # Valid-KV startup prefills use real attention metadata, but the outer
+        # dummy/profile execution must not acquire live offload request owners.
+        offload_dummy = self.kvpp_is_dummy_run or getattr(input_batch, "is_dummy", False)
         if cudagraph_mode == CUDAGraphMode.FULL:
             # Use padded sizes - padding is handled by model_runner.prepare_attn.
             num_reqs = input_batch.num_reqs_after_padding
@@ -582,7 +585,7 @@ class AscendModelState(DefaultModelState):
                 offload_req_ids,
                 offload_token_to_req,
                 request_identity=self._offload_request_identity,
-                is_dummy=getattr(input_batch, "is_dummy", False),
+                is_dummy=offload_dummy,
             )
         pool_slots = getattr(self, "_offload_pool_slots", None)
         pool_active = getattr(self, "_offload_pool_active", None)
@@ -591,7 +594,6 @@ class AscendModelState(DefaultModelState):
         complete_copy_sfa_decode: Callable[[bool], None] | None = None
         if request_states is not None:
             assert pool_slots is not None and pool_active is not None
-            offload_dummy = getattr(input_batch, "is_dummy", False)
             histories = [
                 history
                 for groups in [*attn_groups, *getattr(self, "_offload_draft_attn_groups", [])]
@@ -715,7 +717,7 @@ class AscendModelState(DefaultModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
             req_ids_tensor=offload_req_ids.gpu[:num_reqs] if offload_req_ids is not None else None,
             token_to_req=offload_token_to_req.gpu[:num_input_tokens] if offload_token_to_req is not None else None,
-            offload_dummy=getattr(input_batch, "is_dummy", False),
+            offload_dummy=offload_dummy,
             req_topk_buffer_slots=pool_slots.cpu[:num_reqs] if pool_slots is not None else None,
             req_topk_buffer_active=pool_active.cpu[:num_reqs] if pool_active is not None else None,
             req_topk_buffer_stable_prefixes=(stable_prefixes.gpu[:num_reqs] if stable_prefixes is not None else None),
@@ -743,7 +745,7 @@ class AscendModelState(DefaultModelState):
         # boundary (model_runner._sparse_kv_offload_d2h_plan_launch): the
         # builder only settles offload state and consumes it here.
         # Delayed D2H: plan and launch via the runner hook.
-        if request_states is not None and not getattr(input_batch, "is_dummy", False) and pool_generations is not None:
+        if request_states is not None and not offload_dummy and pool_generations is not None:
             manager = get_sparse_kv_offload_manager()
             assert pool_slots is not None
             num_real_reqs = input_batch.num_reqs

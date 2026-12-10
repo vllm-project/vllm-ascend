@@ -98,6 +98,7 @@ if not _npu_available:
     profiler_mod.ExportType.Text = "Text"  # type: ignore[attr-defined]
     profiler_mod.ProfilerLevel.Level1 = "Level1"  # type: ignore[attr-defined]
     profiler_mod.AiCMetrics.PipeUtilization = "PipeUtilization"  # type: ignore[attr-defined]
+    profiler_mod.AiCMetrics.AiCoreNone = "AiCoreNone"  # type: ignore[attr-defined]
     profiler_mod.ProfilerActivity.CPU = "CPU"  # type: ignore[attr-defined]
     profiler_mod.ProfilerActivity.NPU = "NPU"  # type: ignore[attr-defined]
     torch_npu.profiler = profiler_mod  # type: ignore[attr-defined]

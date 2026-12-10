@@ -1207,6 +1207,7 @@ class TestNPUWorker(TestBase):
                 mock_profile_result.non_torch_increase = non_torch
                 mock_profile_result.torch_peak_increase = torch_peak
                 mock_profile_result.weights_memory = 500
+                mock_profile_result.non_kv_cache_memory = non_torch + torch_peak + 500
                 mock_profile_result.before_profile = MagicMock()
                 mock_profile_result.before_profile.torch_peak = 0
                 mock_profile_result.after_profile = MagicMock()
@@ -1533,7 +1534,7 @@ class TestNPUWorker(TestBase):
         mock_set_random_seed,
     ):
         """compile_or_warm_up_model warms every compile size in eager mode and
-        only the sizes outside cudagraph_capture_sizes when capturing graphs."""
+        only the sizes outside resolved capture descriptors when capturing graphs."""
         from vllm_ascend.worker.worker import NPUWorker
 
         mock_ascend_config = MagicMock()
@@ -1574,6 +1575,10 @@ class TestNPUWorker(TestBase):
                     worker.vllm_config.compilation_config = MagicMock()
                     worker.vllm_config.compilation_config.compile_sizes = [1, 4, 8, 16]
                     worker.vllm_config.compilation_config.cudagraph_capture_sizes = [4, 8]
+                    worker.model_runner.cudagraph_manager._capture_descs = {
+                        mock_cudagraph_mode.FULL: [SimpleNamespace(num_tokens=size) for size in (4, 8)]
+                    }
+                    worker.model_runner.speculator = None
                     worker.vllm_config.compilation_config.cudagraph_mode = mock_cudagraph_mode.FULL
                     worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
 

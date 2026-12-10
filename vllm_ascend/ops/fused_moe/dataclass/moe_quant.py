@@ -70,6 +70,8 @@ class MoEQuantParams:
 
     @property
     def dispatch_with_quant(self) -> bool:
+        # W2A8 uses explicit dispatcher branches for its E4M3/K32 contract;
+        # it must not inherit the generic INT8 dtype/scale defaults below.
         return self.quant_type in (
             QuantType.W8A8,
             QuantType.W4A8,

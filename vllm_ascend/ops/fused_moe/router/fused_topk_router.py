@@ -182,8 +182,11 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "moe_gating_top_k_hash"):
             return False
         if self.scoring_func == "sqrtsoftplus":
+            # Unnormalized weights are recovered from logits after native top-k.
+            # Keep its IDs logical until that gather; EPLB maps them afterwards.
             return (
-                self.num_expert_group in (None, 1)
+                self.renormalize
+                and self.num_expert_group in (None, 1)
                 and self.topk_group in (None, 1)
                 and (
                     self.bias_vl is None
@@ -249,6 +252,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         num_expert_group = self.num_expert_group if self.num_expert_group is not None else 1
         renorm = int(self.renormalize)
         if self.scoring_func == "sqrtsoftplus":
+            router_logits = router_logits.float()
             if self.tid2eid is not None or self.bias_vl is not None:
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
@@ -307,6 +311,11 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
                 expert_replica_routing_table=expert_replica_routing_table,
             )
+            if not self.renormalize:
+                # The hash kernel has no unnormalized sqrtsoftplus mode.
+                # Retain its expert selection, then recover unbiased scores.
+                scores = torch.nn.functional.softplus(router_logits).sqrt()
+                topk_weights = scores.gather(1, topk_ids.to(torch.int64)) * self.routed_scaling_factor
             return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
         norm_type = 0 if self.scoring_func == "softmax" else 1
         if self.e_score_correction_bias is not None and self.e_score_correction_bias.dtype != router_logits.dtype:

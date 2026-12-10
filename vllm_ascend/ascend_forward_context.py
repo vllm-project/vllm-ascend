@@ -17,6 +17,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
+from vllm_ascend.quantization.utils import is_w2a8_quant
 from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
     has_layer_idx,
@@ -352,9 +353,12 @@ def set_mc2_mask(vllm_config, device):
     if _reserved_mc2_mask is not None:
         return
     if is_moe_model(vllm_config):
-        _reserved_mc2_mask = torch.zeros(
-            vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
-        )
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if w2a8_mc2_enabled(vllm_config):
+            tp_size = vllm_config.parallel_config.tensor_parallel_size
+            # MC2 splits the TP-aligned mask and the padded inputs together.
+            max_tokens += -max_tokens % tp_size
+        _reserved_mc2_mask = torch.zeros(max_tokens, dtype=torch.bool, device=device)
     else:
         _reserved_mc2_mask = None
 
@@ -453,6 +457,38 @@ def _select_capacity_and_world_size_moe_comm_method(
     return MoECommType.ALLTOALL
 
 
+def is_w2a8_ep_enabled(vllm_config: VllmConfig) -> bool:
+    """Identify whole-expert W2A8 EP, whose fallback is AllGather."""
+    parallel = vllm_config.parallel_config
+    return (
+        is_w2a8_quant(getattr(vllm_config, "quant_config", None))
+        and parallel.enable_expert_parallel
+        and parallel.tensor_parallel_size
+        * getattr(parallel, "data_parallel_size", 1)
+        * getattr(parallel, "prefill_context_parallel_size", 1)
+        > 1
+    )
+
+
+def w2a8_mc2_enabled(vllm_config: VllmConfig) -> bool:
+    ascend_config = get_ascend_config()
+    if (
+        not is_w2a8_ep_enabled(vllm_config)
+        # PCP ranks own different token shards, including empty shards. Keep
+        # communicator setup and every rank's step on the same AllGather path.
+        or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) > 1
+        or getattr(vllm_config, "speculative_config", None) is not None
+        or not get_current_hardware_profile().supports(HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS)
+    ):
+        return False
+    hidden_size = vllm_config.model_config.hf_config.hidden_size
+    return (
+        1024 <= hidden_size <= 8192
+        and hidden_size % 64 == 0
+        and not (ascend_config.mc2_comm_alg or ascend_config.combine_quant_mode or ascend_config.enable_fused_mc2)
+    )
+
+
 _MOE_COMM_SELECTORS = {
     MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY: _select_capacity_and_expert_density_moe_comm_method,
     MoECommPolicy.FUSED_OR_CAPACITY: _select_fused_or_capacity_moe_comm_method,
@@ -488,7 +524,19 @@ def select_moe_comm_method(
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
-    if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
+    if is_w2a8_ep_enabled(vllm_config):
+        moe_comm_type = MoECommType.ALLGATHER
+        # Ranks share the TP batch size or the coordinated DP maximum,
+        # so they make the same choice even when a DP batch is empty.
+        if (
+            w2a8_mc2_enabled(vllm_config)
+            and not is_draft_model
+            and num_tokens is not None
+            and mc2_tokens_capacity is not None
+            and 0 < num_tokens <= mc2_tokens_capacity
+        ):
+            moe_comm_type = MoECommType.MC2
+    elif not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
         # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
