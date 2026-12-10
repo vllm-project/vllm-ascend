@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Discover the optional DeepGEMM-Ascend runtime."""
 
+import inspect
 import os
 import sys
 from functools import cache
@@ -101,4 +102,47 @@ def load_deepgemm_for_flashmla() -> ModuleType:
             raise RuntimeError("Install the TileLang runtime required by the external DeepGEMM-Ascend wheel.") from exc
         raise
     logger.info("Loaded external NPU DeepGEMM %s from %s", module.__version__, module.__file__)
+    return module
+
+
+@cache
+def load_deepgemm_for_megamoe() -> ModuleType:
+    """Load a patched DeepGEMM-Ascend build with W8A8 MegaMoE support."""
+    import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
+    from vllm import envs as vllm_envs
+
+    name = _deepgemm_module_name()
+    if name is None and find_spec("deep_gemm") is not None:
+        name = "deep_gemm"
+    if name is None:
+        raise RuntimeError(
+            "DeepInfer MegaMoE requires an external DeepGEMM-Ascend installation with W8A8 support; "
+            "install the matching DeepGEMM-Ascend wheel or unset kernel_config.moe_backend (default 'auto')."
+        )
+    if not os.environ.get("DG_JIT_CACHE_DIR") and not os.environ.get("DJ_JIT_CACHE_DIR"):
+        cache_dir = Path(vllm_envs.VLLM_CACHE_ROOT) / "deep_gemm" / "ascend"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["DG_JIT_CACHE_DIR"] = str(cache_dir)
+    try:
+        module = _import_deepgemm(name)
+    except ModuleNotFoundError as exc:
+        if exc.name == "tilelang":
+            raise RuntimeError("Install the TileLang runtime required by DeepGEMM-Ascend.") from exc
+        raise
+    fn = getattr(module, "fp8_fp4_mega_moe", None)
+    c_fn = getattr(getattr(module, "_C", None), "fp8_fp4_mega_moe", None)
+    if (
+        not callable(fn)
+        or "cann_compatible" not in inspect.signature(fn).parameters
+        or "cann_compatible" not in (getattr(c_fn, "__doc__", None) or "")
+    ):
+        raise RuntimeError(
+            "Loaded DeepGEMM-Ascend lacks the W8A8 MegaMoE extension (cann_compatible); "
+            "install the matching DeepGEMM-Ascend wheel or unset kernel_config.moe_backend (default 'auto')."
+        )
+    logger.info(
+        "Loaded NPU DeepGEMM %s for MegaMoE from %s",
+        getattr(module, "__version__", "unknown"),
+        module.__file__,
+    )
     return module
