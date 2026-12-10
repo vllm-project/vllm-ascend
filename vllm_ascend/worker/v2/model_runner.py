@@ -43,6 +43,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
+from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
@@ -660,7 +661,8 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state._offload_draft_attn_groups = (
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
-        layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, getattr(self, "shared_kv_cache_layers", ()))
+        shared_layers = get_shared_kv_cache_layers(self.vllm_config)
+        layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
         if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
