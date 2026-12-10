@@ -306,6 +306,29 @@ class TestMiniMaxM3EPLB(unittest.TestCase):
 
         self.assertEqual(written, [0, 8])
 
+    def test_expert_mapping_spreads_redundant_slots_over_ep_ranks(self) -> None:
+        """With EP > 1 the replicated slots are spread over the ranks, so the mapping must follow that layout."""
+        from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+        # The mapping takes the EP size from the routed experts of the model.
+        experts = RoutedExperts.__new__(RoutedExperts)
+        nn.Module.__init__(experts)
+        experts.moe_config = SimpleNamespace(ep_size=2)
+        experts.shared_expert_online_loader = None
+        model = nn.Module()
+        model.add_module("experts", experts)
+
+        mapping = fused_moe_make_expert_params_mapping(model, "w1", "w2", "w3", 8, 2)
+
+        logical_by_slot = {
+            expert_id: int(weight_name.split("experts.")[1].split(".")[0])
+            for _param_name, weight_name, expert_id, shard_id in mapping
+            if shard_id == "w1"
+        }
+        # Rank 0 owns the slots 0..4 and rank 1 the slots 5..9; each rank ends with a replicated expert.
+        self.assertEqual(logical_by_slot, {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 4, 6: 5, 7: 6, 8: 7, 9: 0})
+
     def test_model_without_sparse_layers_has_zero_expert_metadata(
         self,
     ) -> None:

@@ -961,6 +961,44 @@ def test_async_workspace_moves_a_layer_out_of_the_buffer_of_its_layout(monkeypat
     assert move_from_buffer.call_args.kwargs["expert_weights_buffers"] is communicator.expert_buffer_for_layer(1)
 
 
+def test_async_workspace_copies_a_packed_layer_out_of_its_own_buffer():
+    """The experts of a packed layer end up equal to the buffer that has their layout."""
+    communicator, layers, shared = _mixed_layout_communicator()
+    for view in communicator.expert_buffer_for_layer(1):
+        for tensor in view:
+            tensor.fill_(7)
+    model_state = SimpleNamespace(
+        pending_result=patch_eplb._AscendAsyncLayerResult(
+            layer_idx=1,
+            new_physical_to_logical_map=torch.tensor([1, 0]),
+            new_logical_to_physical_map=torch.tensor([[1], [0]]),
+            new_logical_replica_count=torch.tensor([1, 1]),
+            transfer_metadata=SimpleNamespace(
+                is_unchanged=np.array([False, False]),
+                is_received_locally=np.array([True, True]),
+                recv_primary_mask=np.array([True, True]),
+                recv_count=2,
+                recv_expert_ids=np.array([0, 1]),
+                recv_dst_rows=np.array([0, 1]),
+            ),
+            consumed_event=MagicMock(),
+            is_last_result=True,
+        ),
+        rebalanced=True,
+        communicator=communicator,
+        model=SimpleNamespace(expert_weights=layers),
+        expert_buffer=shared,
+        physical_to_logical_map=torch.zeros((3, 2), dtype=torch.int32),
+        logical_to_physical_map=torch.zeros((3, 2, 1), dtype=torch.int32),
+        logical_replica_count=torch.zeros((3, 2), dtype=torch.int32),
+    )
+
+    patch_eplb._move_changed_layer_to_workspace(model_state, 0)
+
+    assert all(torch.equal(tensor, torch.full_like(tensor, 7)) for view in layers[1] for tensor in view)
+    assert all(torch.equal(tensor, torch.ones_like(tensor)) for view in layers[0] for tensor in view)
+
+
 def test_async_workspace_keeps_the_shared_buffer_for_upstream_communicators(monkeypatch):
     """A communicator without per-layout buffers keeps using the shared one, as upstream does."""
     shared = [object()]
