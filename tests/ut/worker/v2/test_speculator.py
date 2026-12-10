@@ -848,6 +848,8 @@ def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
 def test_set_attn_detects_architecture():
     """Test detection of the attention architecture."""
 
+    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+
     class FA3Backend:
         @staticmethod
         def full_cls_name():
@@ -859,6 +861,7 @@ def test_set_attn_detects_architecture():
         (AscendSFABackend, "SFA"),
         (AscendAttentionBackend, "GQA"),
         (FA3Backend, "FA3"),
+        (AscendFlashAttentionBackend, "CANN_FLASH_ATTN"),
     ]
     for backend, expected in cases:
         speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
