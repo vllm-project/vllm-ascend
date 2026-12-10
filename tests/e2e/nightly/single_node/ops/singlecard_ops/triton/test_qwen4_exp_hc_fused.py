@@ -25,6 +25,7 @@ def make_hc(use_combine, hc_per_branch_norm=True):
     module.use_combine = use_combine
     module._textgr_enabled = hc_per_branch_norm
     module._textgr_gamma = None
+    module._textgr_nz_down = module._textgr_nz_up = None
     module.hc_norm = nn.Linear(10240, 1, bias=False, dtype=torch.bfloat16, device="npu")
     module.hc_norm.weight.data = torch.randn(10240, device="npu", dtype=torch.bfloat16) * 0.1
     down = nn.Linear(10240, 336 if use_combine else 320, bias=False, dtype=torch.bfloat16, device="npu")
