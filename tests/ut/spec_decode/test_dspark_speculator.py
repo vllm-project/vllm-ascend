@@ -194,11 +194,13 @@ def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_
             assert model.compute_draft_logits is compute_logits
 
 
-def test_dspark_adaptive_verification_with_lmhead_tp(monkeypatch):
+@pytest.mark.parametrize("context_only", [False, True])
+def test_dspark_adaptive_verification_with_lmhead_tp(monkeypatch, context_only):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.max_num_reqs, spec.num_speculative_steps = 4, 2
     spec.use_local_argmax_reduction = False
     spec.enable_adaptive_verification = True
+    spec.context_kv_only = context_only
     weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     inputs_seen = []
 
@@ -213,6 +215,9 @@ def test_dspark_adaptive_verification_with_lmhead_tp(monkeypatch):
 
     spec._lmhead_tp_validate_draft_sampling()
     spec._lmhead_tp_wrap_draft_logits(model)
+    if context_only:
+        assert model.compute_draft_logits is compute_logits
+        return
     hidden = torch.arange(6, dtype=torch.float32).reshape(3, 2)
     logits = model.compute_draft_logits(hidden)
 
