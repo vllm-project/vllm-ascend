@@ -172,6 +172,10 @@ class ApplyGrammarBitmaskKernel(AscendTritonJitKernel["ApplyGrammarBitmaskKernel
             ),
             bitmask_stride=compile_key.bitmask_stride_rep,
             vocab_size=compile_key.vocab_size_rep,
+            # Compile-only placeholder values for kernel.warmup() (never launched on
+            # NPU): grid is not part of Triton's specialization key and total_tasks is
+            # in do_not_specialize, so the compiled binary is reused for all runtime
+            # grid sizes and num_programs / tasks_per_program divisions.
             total_tasks=1,
             NUM_VOCAB_BLOCKS=compile_key.num_vocab_blocks,
             MASK_STRIDE=compile_key.mask_stride,
