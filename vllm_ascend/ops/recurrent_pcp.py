@@ -71,9 +71,9 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         if local_tokens is None:
             raise ValueError("Recurrent PCP metadata requires the padded local token count")
         global_tokens = local_tokens * self.pcp_size
-        tp_size = self.head_parallel_size // self.pcp_size
-        tp_padding = -local_tokens % tp_size
-        scatter_tokens = (local_tokens + tp_padding) * self.pcp_size
+        scatter_tokens = (
+            (global_tokens + self.head_parallel_size - 1) // self.head_parallel_size * self.head_parallel_size
+        )
         restore = context.hidden_restore_idx[: context.global_batch.num_tokens]
         if (
             global_tokens > self._pcp_restore_idx.numel()
@@ -89,15 +89,17 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         restore_mask[: restore.numel()].fill_(True)
         # Invert logical->rank-major restoration once per step. Splitting this
         # vector first by PCP and then TP matches the combined group's rank order.
-        # Pad each PCP owner's rows separately to match its decoder TP shards.
+        # The decoder already pads an unaligned SP extent before its TP
+        # reduce-scatter. Materialize the same zero rows here so GDN can use
+        # one TP x PCP reduce-scatter for every extent instead of falling back
+        # to PCP all-reduce, local permutation, and a second TP collective.
         scatter_idx = self._pcp_scatter_idx[:scatter_tokens]
         scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
         scatter_idx.zero_()
         scatter_mask.zero_()
         logical_idx = self._pcp_logical_idx[: restore.numel()]
-        scatter_dst = restore + (restore // local_tokens) * tp_padding if tp_padding else restore
-        scatter_idx.scatter_(0, scatter_dst, logical_idx)
-        scatter_mask.scatter_(0, scatter_dst, torch.ones_like(restore, dtype=torch.bool))
+        scatter_idx.scatter_(0, restore, logical_idx)
+        scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
         local_idx = self._pcp_local_idx[:local_tokens]
         local_mask = self._pcp_local_mask[:local_tokens]
         local_idx.zero_()

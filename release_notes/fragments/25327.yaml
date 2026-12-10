@@ -2,11 +2,15 @@ pr: 25327
 entries:
   - category: feature
     text: >-
-      Qwen3.8-Flash-Next can keep complete token sequences across consecutive GDN
-      layers with recurrent_config.enable_pcp_block_layout=true in
-      --additional-config. This opt-in eager mode gathers tokens once per block
-      and restores the local layout before the last layer's MoE. GDN heads and
-      state remain sharded across TP and PCP. It supports pipeline parallelism
-      and requires PCP greater than one. Fused MC2 requires CANN MegaMoE.
-      With TP greater than one, fused MC2 requires DP=1 and hardware support
-      for MegaMoE INT8 active masks.
+      Qwen3.8-Flash-Next can retain complete token replicas across consecutive GDN
+      decoder layers with recurrent_config.enable_pcp_block_layout=true in
+      --additional-config, gathering and restoring tokens once at block entry and
+      selecting local tokens once at exit while retaining per-layer reductions.
+      This disabled-by-default experiment supports pipeline parallelism and
+      requires PCP greater than one, eager execution, and either
+      enable_fused_mc2=0 or CANN MegaMoE with enable_fused_mc2=2. TP sequence
+      parallelism retains its TP gathers and reductions and requires DP=1.
+      MegaMoE additionally requires TP=1. It distributes each token once and gathers its
+      output across PCP after each MoE layer.
+      Replicated HC activations can increase memory use; no measured performance
+      improvement is claimed.

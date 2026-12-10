@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm_ascend.attention import gdn
+from vllm_ascend.ops import recurrent_pcp
 
 
 class Projection(torch.nn.Module):
@@ -22,25 +23,15 @@ class OutputProjection(Projection):
     def __init__(self, combined_scatter=False):
         super().__init__()
         self.pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
-        self.tp_group = SimpleNamespace(world_size=1)
-        self.reduce_results = False
         self.combined_scatter = combined_scatter
         self.calls = []
 
     def can_reduce_scatter_rows(self, num_rows):
         return self.combined_scatter
 
-    def forward(
-        self,
-        hidden_states,
-        scatter_idx=None,
-        scatter_mask=None,
-        input_is_scatter_ordered=False,
-        *,
-        all_reduce_heads=False,
-    ):
+    def forward(self, hidden_states, scatter_idx=None, scatter_mask=None, input_is_scatter_ordered=False):
         # The baseline projection reduces the head shards before row selection.
-        self.calls.append((scatter_idx is not None, input_is_scatter_ordered, all_reduce_heads))
+        self.calls.append((scatter_idx is not None, input_is_scatter_ordered))
         if scatter_idx is not None:
             hidden_states = hidden_states[scatter_idx].masked_fill(~scatter_mask[:, None], 0)
         if scatter_idx is not None or input_is_scatter_ordered:
@@ -56,9 +47,10 @@ class Norm(torch.nn.Module):
 class ForwardWrapper(torch.nn.Module):
     forward = gdn.AscendGatedDeltaNetAttention.forward
 
-    def __init__(self, packed, combined_scatter):
+    def __init__(self, packed, block_layout, combined_scatter=False):
         super().__init__()
         self.prefix = "gdn"
+        self.pcp_block_layout = block_layout
         self.num_v_heads = self.tp_size = 1
         self.head_v_dim = self.key_dim = self.value_dim = 2
         self.out_proj = OutputProjection(combined_scatter)
@@ -76,16 +68,18 @@ class ForwardWrapper(torch.nn.Module):
 
 
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("block_exit", [None, False, True], ids=["standalone", "interior", "exit"])
+@pytest.mark.parametrize("block_layout", [False, True])
 @pytest.mark.parametrize("combined_scatter", [False, True])
-def test_gdn_forward_selects_block_gather_and_scatter(monkeypatch, packed, block_exit, combined_scatter):
+def test_gdn_forward_selects_block_gather_and_scatter(monkeypatch, packed, block_layout, combined_scatter):
     metadata = SimpleNamespace(
         pcp_restore_mask=torch.tensor([True, True, True, False]),
-        pcp_local_idx=torch.tensor([1, 0]),
+        pcp_local_idx=torch.tensor([1, 3]),
         pcp_local_mask=torch.tensor([True, False]),
         pcp_scatter_idx=torch.tensor([0, 2, 1, 0]),
         pcp_scatter_mask=torch.tensor([True, True, True, False]),
     )
+    monkeypatch.setattr(recurrent_pcp, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"gdn": metadata}))
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=1))
     monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"gdn": metadata}))
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     gathered = torch.arange(8).reshape(4, 2).float() + 1
@@ -98,9 +92,8 @@ def test_gdn_forward_selects_block_gather_and_scatter(monkeypatch, packed, block
         return gathered
 
     def scatter(output, size, prefix):
-        assert (size, prefix) == (2, "gdn")
         scatter_flags.append(False)
-        return output[metadata.pcp_local_idx].masked_fill(~metadata.pcp_local_mask[:, None], 0)
+        return recurrent_pcp.pcp_scatter_tokens(output, size, prefix)
 
     def core(qkv, b, a, output, prefix, flag):
         output[:3].copy_(qkv[:3, :2, None].transpose(1, 2))
@@ -117,22 +110,26 @@ def test_gdn_forward_selects_block_gather_and_scatter(monkeypatch, packed, block
 
     monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", gather)
     monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", scatter)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core", core)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", core_norm)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core_norm)
     monkeypatch.setattr(
         torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_core_norm_scatter
     )
-    layer = ForwardWrapper(packed, combined_scatter)
-    block_input = torch.empty(2, 2) if block_exit is None else gathered[:3]
-    output = torch.empty(3 if block_exit is False else 2, 2)
-    result = layer(block_input, output, pcp_block_exit=block_exit)
-    fused = combined_scatter and block_exit is not False
-    assert restore_flags == ([True] if block_exit is None else [])
-    assert scatter_flags == ([False] if block_exit is not False and not fused else [])
-    assert layer.out_proj.calls == [(fused and not packed, fused and packed, block_exit is not None and not fused)]
-    if block_exit is False:
+    layer = ForwardWrapper(packed, block_layout, combined_scatter)
+    output = torch.empty(2, 2)
+    block_input = gathered[:3] if block_layout else torch.empty(2, 2)
+    output = torch.empty_like(block_input)
+    result = layer(block_input, output)
+    assert restore_flags == ([] if block_layout else [True])
+    assert scatter_flags == ([] if block_layout or combined_scatter else [False])
+    assert layer.out_proj.calls == [
+        (combined_scatter and not block_layout and not packed, combined_scatter and not block_layout and packed)
+    ]
+    if block_layout:
         expected = gathered[:3] * 3
     else:
-        expected = gathered[metadata.pcp_local_idx].masked_fill(~metadata.pcp_local_mask[:, None], 0) * 3
+        indices = metadata.pcp_local_idx
+        expected = gathered[indices].masked_fill(~(indices < 3)[:, None], 0) * 3
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)

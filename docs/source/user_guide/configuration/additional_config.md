@@ -85,7 +85,7 @@ The details of each configuration option are as follows:
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
-| `recurrent_config.enable_pcp_block_layout` | bool | `False` | Retain the full token sequence across consecutive Qwen3.8-Flash-Next GDN layers with TP × PCP head sharding. Gather at block entry, all-reduce interior GDN outputs, and use fused reduce-scatter before the last layer's MoE. Requires PCP > 1, eager execution, and no ubatching, DeepStack inputs, LoRA, or EPLB. Sequence-parallel MoE requires DP = 1. Fused MC2 requires CANN MegaMoE. With TP > 1, fused MC2 also requires DP = 1 and MegaMoE INT8 active masks. |
+| `recurrent_config.enable_pcp_block_layout` | bool | `False` | Retain the logical token layout across consecutive Qwen3.8-Flash-Next GDN layers and their HC/MoE computations. Requires PCP > 1, `--enforce-eager`, and no ubatching, DeepStack inputs, LoRA, or EPLB. Supports pipeline parallelism, TP and `enable_fused_mc2=0`; sequence-parallel MoE additionally requires DP = 1. CANN MegaMoE (`enable_fused_mc2=2`) requires TP = 1. Plain dispatch-FFN-combine is unsupported. MegaMoE dispatches disjoint source slices and gathers their outputs across PCP after each MoE; this communication remains in addition to the block boundary layout conversion. |
 
 Enable this experimental path with
 `--additional-config '{"recurrent_config":{"enable_pcp_block_layout":true}}'`.
@@ -94,18 +94,29 @@ the token layout across decoder layers, so they cannot select this experiment.
 
 Each eligible run of at least two GDN layers gathers the HC residual and
 restores logical token order once at block entry. PCP ranks retain replicas of
-the logical live token axis. The GDN heads and recurrent cache stay sharded
-across TP and PCP. Interior GDN projections all-reduce across the combined
-group, and the last projection reduce-scatters before its MoE. HC sequence
-parallelism keeps its TP gathers for GDN input and restores the HC residual
-and injection to the same local rows at block exit.
+the logical live token axis; HC sequence parallelism may still partition that
+axis across TP. PCP padding is removed after entry, so intermediate layers need no PCP token index/mask,
+all-gather or scatter. Exit selects the original local PCP rows once, restoring
+zero padding without another all-gather.
 
-Interior MoE layers use the full PCP token axis. The unfused path reuses the
-complete input and reduces expert contributions across its groups. CANN
-MegaMoE dispatches disjoint source slices and gathers their outputs. With TP
-greater than one it requires DP = 1 and hardware support for INT8 active
-masks. The last layer uses the usual local MoE route. Token-ID-based MoE
-routing is not supported.
+GDN heads and recurrent cache remain sharded across TP and PCP: every layer
+still reduces head contributions across both groups. With HC sequence
+parallelism, boundary TP gathers restore the physical input before PCP relayout
+and restore the logical output before selecting local PCP rows. Intermediate
+GDN layers retain their TP all-gather and reduce-scatter, with the gather trimmed
+to the block's live token count.
+Within the run, the unfused MoE path uses its AllGather backend,
+reuses the complete PCP input and keeps the PCP-reduced output replicated.
+With sequence-parallel MoE and DP = 1, only TP gathers the routing inputs; PCP
+all-reduce followed by TP reduce-scatter combines expert contributions without
+duplicating PCP routing inputs. Otherwise, the MoE runner retains its TP reduction.
+Plain fused MC2 is rejected because its
+weight layout can prevent the AllGather fallback. CANN MegaMoE supports TP = 1
+by dispatching disjoint PCP source slices and gathering their outputs after each
+MoE layer. Expert contributions are still reduced; DP
+communication is preserved, with
+padding budgets adjusted to the complete token axis. MC2/All-to-All routing is
+restored outside the run. Token-ID-based MoE routing is not supported.
 
 Block entry participates in the collective before checking metadata. Missing
 recurrent metadata raises an inference error; explicit memory profile runs may

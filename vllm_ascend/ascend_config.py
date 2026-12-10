@@ -339,17 +339,8 @@ class RecurrentConfig:
             raise ValueError("recurrent_config.enable_pcp_block_layout requires DP = 1 with sequence-parallel MoE")
         if enable_fused_mc2 and not use_mega_moe:
             raise ValueError("recurrent_config.enable_pcp_block_layout supports fused MC2 only with CANN MegaMoE")
-        if (
-            use_mega_moe
-            and parallel.tensor_parallel_size > 1
-            and not (
-                parallel.data_parallel_size == 1
-                and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_INT8_ACTIVE_MASK)
-            )
-        ):
-            raise ValueError(
-                "recurrent_config.enable_pcp_block_layout requires DP = 1 and MegaMoE active masks when TP > 1"
-            )
+        if use_mega_moe and parallel.tensor_parallel_size > 1:
+            raise ValueError("recurrent_config.enable_pcp_block_layout supports CANN MegaMoE only with TP = 1")
 
 
 @config

@@ -73,7 +73,7 @@ def test_recurrent_config_schema():
         raise AssertionError(f"Invalid configuration accepted: {values!r}")
 
 
-def test_recurrent_config_runtime_constraints(monkeypatch):
+def test_recurrent_config_runtime_constraints():
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2,
@@ -122,9 +122,6 @@ def test_recurrent_config_runtime_constraints(monkeypatch):
     config.parallel_config.enable_hc_sp = True
     config.parallel_config.use_sequence_parallel_moe = True
     recurrent.validate_runtime(config)
-    monkeypatch.setattr(
-        "vllm_ascend.ascend_config.get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False)
-    )
     for dp_size, mega_moe in ((2, False), (1, True)):
         config.parallel_config.data_parallel_size = dp_size
         try:
@@ -133,10 +130,6 @@ def test_recurrent_config_runtime_constraints(monkeypatch):
             pass
         else:
             raise AssertionError(f"Unsupported TP layout accepted: DP={dp_size}, MegaMoE={mega_moe}")
-    monkeypatch.setattr(
-        "vllm_ascend.ascend_config.get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True)
-    )
-    recurrent.validate_runtime(config, enable_fused_mc2=1, use_mega_moe=True)
 
 
 def test_shared_engram_config_schema():

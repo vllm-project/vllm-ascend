@@ -173,7 +173,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
             if self._pcp_block_layout_enabled:
-                configure_pcp_block_layout(model_layers)
+                configure_pcp_block_layout(
+                    self.layers[self.start_layer : self.end_layer], is_last_stage=get_pp_group().is_last_rank
+                )
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

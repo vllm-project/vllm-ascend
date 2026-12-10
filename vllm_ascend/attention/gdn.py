@@ -563,32 +563,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
-        *,
-        pcp_block_exit: bool | None = None,
     ):
         """
         Forward pass with three parts:
         1. Input projection
         2. Core attention (custom op)
         3. Output projection
-
-        A decoder in a PCP block supplies the restored token sequence. It
-        requests all-reduce on interior layers and reduce-scatter on exit.
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
-        if pcp_group is not None and pcp_block_exit is None:
+        pcp_block_layout = getattr(self, "pcp_block_layout", False)
+        if pcp_group is not None and not pcp_block_layout:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
-        restore_local_tokens = pcp_group is not None and pcp_block_exit is not False
-        use_combined_scatter = (
-            restore_local_tokens
-            and metadata is not None
-            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
-        )
-        if use_combined_scatter and pcp_block_exit is None and not self.out_proj.reduce_results:
-            # The upstream decoder recognizes an already TP-sharded output by
-            # its unpadded local extent. Leave odd standalone splits to its TP RS.
-            use_combined_scatter = metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
         num_tokens = hidden_states.size(0)
         core_attn_out = None
         input_is_scatter_ordered = False
@@ -649,7 +635,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            if use_combined_scatter:
+            use_norm_scatter = (
+                pcp_group is not None
+                and not pcp_block_layout
+                and metadata is not None
+                and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+            )
+            if use_norm_scatter:
                 scattered_core_attn_out = torch.empty(
                     (
                         metadata.pcp_scatter_idx.numel(),
@@ -704,6 +696,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
         )
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        use_combined_scatter = (
+            pcp_group is not None
+            and not pcp_block_layout
+            and metadata is not None
+            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+        )
         if input_is_scatter_ordered:
             out, _ = self.out_proj(core_attn_out, input_is_scatter_ordered=True)
         elif use_combined_scatter:
@@ -713,15 +711,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 scatter_mask=metadata.pcp_scatter_mask,
             )
         else:
-            if pcp_block_exit is None:
-                out, _ = self.out_proj(core_attn_out)
-            else:
-                out, _ = self.out_proj(core_attn_out, all_reduce_heads=True)
-            if restore_local_tokens:
+            out, _ = self.out_proj(core_attn_out)
+            if pcp_group is not None and not pcp_block_layout:
                 out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
-        if use_combined_scatter and self.out_proj.reduce_results and self.out_proj.tp_group.world_size > 1:
-            # HC without TP sequence parallelism consumes all of this PCP rank's rows.
-            out = self.out_proj.tp_group.all_gather(out, dim=0)[: metadata.pcp_local_idx.numel()]
         if output is not None:
             output[: out.shape[0]] = out
         return out

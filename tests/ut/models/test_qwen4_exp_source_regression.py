@@ -30,8 +30,7 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     mtp = _source("vllm_ascend/models/qwen4_exp/mtp.py")
     model_state = _source("vllm_ascend/models/qwen4_exp/model_state.py")
     ple = _source("vllm_ascend/models/qwen4_exp/ple.py")
-    assert "class AscendQwen4ExpDecoderLayer(PCPBlockLayoutMixin, upstream_model.Qwen4ExpDecoderLayer)" in model
-    assert "configure_pcp_block_layout(model_layers)" in model
+    assert "class AscendQwen4ExpDecoderLayer" not in model
     assert model.count("def forward(") == 1
     assert "for layer_idx" not in model
     assert "output = super().forward(" in model
@@ -41,7 +40,7 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     assert "output.tensors" in model
     assert "pp_intermediate_tensors_are_full_tokens = True" in model
     assert "upstream_model.sp_all_gather = sp_all_gather" in model
-    assert "upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter" in model
+    assert "upstream_model.sp_reduce_scatter = sp_reduce_scatter" in model
     assert "upstream_model.sp_shard = sp_shard" in model
     assert "upstream_ple.sp_all_gather = sp_all_gather" in model
     assert "upstream_ple.sp_reduce_scatter = sp_reduce_scatter" in model
