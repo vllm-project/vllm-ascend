@@ -69,6 +69,7 @@ def _derive_ascend_config(
     has_cann_ops: bool,
     megamoe_config_supported: bool = True,
     device_name: str = "A3",
+    kernel_config: object | None = None,
 ) -> AscendConfig:
     from vllm_ascend import ascend_config as ascend_config_module
     from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -101,8 +102,10 @@ def _derive_ascend_config(
             prefill_context_parallel_size=1,
             use_sequence_parallel_moe=False,
             enable_batch_sharded_sampling=False,
+            enable_fault_tolerance=False,
             all2all_backend="allgather_reducescatter",
         ),
+        kernel_config=kernel_config,
         model_config=SimpleNamespace(
             architectures=["DeepseekV41ForCausalLM"],
             enforce_eager=False,
@@ -182,6 +185,20 @@ def test_ascend_config_fused_mc2_3_unsupported_config_preserves_multistream_over
     assert cfg._megamoe_supported is False
     assert cfg.megamoe_shared_expert_fusion is False
     assert cfg.multistream_overlap_shared_expert is True
+
+
+def test_ascend_config_deepgemm_mega_moe_disables_multistream_overlap(monkeypatch):
+    cfg = _derive_ascend_config(
+        monkeypatch,
+        fused_mc2_mode=3,
+        has_cann_ops=False,
+        device_name="A5",
+        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
+    )
+    assert cfg.enable_fused_mc2 == 1
+    assert cfg._megamoe_supported is False
+    assert cfg.megamoe_shared_expert_fusion is True
+    assert cfg.multistream_overlap_shared_expert is False
 
 
 def test_fused_mc2_enqueues_full_shared_mlp_before_routed_experts(monkeypatch):
@@ -287,7 +304,8 @@ def test_fused_mc2_enqueues_full_shared_mlp_before_routed_experts(monkeypatch):
         SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
     ],
 )
-def test_finalize_submitted_output_waits_for_routed_before_reduce_scatter(monkeypatch, mode):
+@pytest.mark.parametrize("early_reduce_scatter", [False, True])
+def test_finalize_submitted_output_waits_for_routed_before_reduce_scatter(monkeypatch, mode, early_reduce_scatter):
     order: list[str] = []
     shared = _make_shared_executor(multistream_overlap=True, mode=mode, down_reduce_results=False, tp_world_size=4)
 
@@ -313,9 +331,19 @@ def test_finalize_submitted_output_waits_for_routed_before_reduce_scatter(monkey
         local_dp_metadata=None,
         milestones=RoutedMoEMilestones(routed_finalize_done=object()),
         defer_output_wait=False,
+        early_reduce_scatter=early_reduce_scatter,
     )
     assert out.shape == (8, 4)
-    assert order == ["wait_routed_finalize_done", "reduce_scatter", "wait_output"]
+    expected = (
+        ["reduce_scatter", "wait_output"]
+        if early_reduce_scatter
+        else [
+            "wait_routed_finalize_done",
+            "reduce_scatter",
+            "wait_output",
+        ]
+    )
+    assert order == expected
 
 
 @pytest.mark.parametrize("comm_type", [MoECommType.MC2, MoECommType.ALLTOALL, MoECommType.ALLGATHER])

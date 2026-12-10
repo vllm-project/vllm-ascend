@@ -1,143 +1,65 @@
-# Dependency Version Management
+# Dependency version management
 
-This page lists the pinned dependency stack of vLLM Ascend that changes most
-often: which files to update when a version changes, and where each component
-is installed from. The versions shown are example values of one known-good
-stack.
+vLLM Ascend pins its dependencies in several places, because a package is installed differently in an image, in a CI job, and in a source build. This page lists where each pin lives, so that a version change updates all of them.
 
-## Pinned dependency stack
+For the versions of a release and the compatibility between them, see the [Versioning Policy](../../community/versioning_policy.md#software-dependency-management). This page is about the pins on the development branch.
 
-| Component | Example version | Files to update | Installed from |
-|---|---|---|---|
-| torch | 2.10.0 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | PyTorch CPU index <https://download.pytorch.org/whl/cpu/> (images), PyPI <https://pypi.org/simple/> (CI) |
-| torch-npu | 2.10.0.post7 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (stable) <https://repo.huaweicloud.com/ascend/repos/pypi> |
-| triton-ascend | 3.6.0.post2 | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (stable) <https://repo.huaweicloud.com/ascend/repos/pypi> |
-| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261125 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
-| flash-linear-attention-npu (FLA) | 26.11.0.dev20261126 | Image build —<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR —<br>`.github/workflows/_selected_tests.yaml`<br>`_selected_tests_upstream.yaml`<br>`schedule_e2e_upstream_test.yaml`<br>main2main —<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly>; the nightly build is published as `26.11.0.dev20261126+<commit>` for both x86_64 and aarch64; pin with `==26.11.0.dev20261126` (PEP 440 ignores the local version; `===` would require the full `+<commit>` string), and pip selects the matching wheel |
-| flash_attn_npu | 0.6.0 | Image build —<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler` | PyPI <https://pypi.org/simple/> (sdist only) |
-| mooncake-transfer-engine-npu | 0.3.14.post1 | Image build —<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR / main2main —<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> only; `manylinux_2_35` wheels, never in `requirements.txt` |
-| cannbotdsl / cannbot-arena-net-ops | 0.6.0+g91e7c8f / 0.1.0 | Image build —<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler` | Ascend mirror (stable) <https://repo.huaweicloud.com/ascend/repos/pypi>, aarch64 only |
-| CANN | 9.2.1 | Image build — `FROM` tag of:<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.310p`<br>`Dockerfile.310p.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR —<br>`mkdocs.yml` | `quay.io/ascend/cann` |
+## Where each pin lives
 
-By default, update all files listed for a component.
+By default, update every file listed for a component in the same change.
 
-## Example: changing a version
+| Component | Pinned in | Notes |
+| --- | --- | --- |
+| torch | `requirements.txt`, the `[build-system]` section of `pyproject.toml`, `TORCH_REQUIRED_VERSION` in `CMakeLists.txt` | The three files must agree. The native build stops when the installed PyTorch differs from `TORCH_REQUIRED_VERSION`. |
+| torchvision, torchaudio | `requirements.txt` | Use the versions that match the pinned torch. |
+| torch-npu | `requirements.txt`, the `[build-system]` section of `pyproject.toml` | |
+| triton-ascend | `requirements.txt`, the `[build-system]` section of `pyproject.toml`, `.github/workflows/_selected_tests.yaml`, `.github/workflows/schedule_main2main.yaml` | |
+| memfabric-hybrid, memcache-hybrid, mindie-motor-coord | `requirements.txt`, the `[build-system]` section of `pyproject.toml` | |
+| flashinfer_ascend_a3 | `requirements.txt` | Linux aarch64 wheel from the Ascend nightly mirror. A3 only. |
+| flash-linear-attention-npu (FLA) | `ARG FLA_VERSION` in the six `Dockerfile*` files for A2, A3, and A5; `.github/workflows/_selected_tests.yaml`, `_selected_tests_upstream.yaml`, `schedule_e2e_upstream_test.yaml`, `schedule_main2main.yaml` | One package per chip: `flash-linear-attention-npu-a2`, `-a3`, and `-a5`. Each has its own pin. |
+| flash_attn_npu | `ARG FLASH_ATTN_NPU_VERSION` in the six `Dockerfile*` files for A2, A3, and A5 | |
+| mooncake-transfer-engine-npu | `ARG MOONCAKE_VERSION` in the `Dockerfile*` files for A2 and A3, and a literal in the two A5 files; `.github/workflows/_selected_tests.yaml`, `schedule_main2main.yaml` | It is never added to `requirements.txt`, because its wheels require glibc 2.35. |
+| cannbotdsl, cannbot-arena-net-ops | The two `Dockerfile.a5*` files | A5 only, aarch64 only. |
+| tilelang, apache-tvm-ffi | `tilelang_packages` in the two `Dockerfile.a5*` files, `.github/workflows/_selected_tests.yaml` | The TileLang wheel bundles TVM. A5 only. |
+| CANN | The `FROM` line of the eight `Dockerfile*` files; `release_cann_version`, `cann_image_tag`, and `main_cann_version` in `mkdocs.yml` | The documentation variables follow after a release is validated with the new version. |
+| vLLM | `.github/vllm-main-verified.commit`, `.github/vllm-release-tag.commit`, `ARG VLLM_TAG` and `ARG VLLM_COMMIT` in the eight `Dockerfile*` files | See [vLLM pins](#vllm-pins). |
 
-Every version pin each file contains, so a version change is one pass per
-file. The `-` lines use the example versions from the table; replace
-`<new-version>` with the target version.
+The `Dockerfile*` files for A2, A3, and A5 are `Dockerfile`, `Dockerfile.openEuler`, `Dockerfile.a3`, `Dockerfile.a3.openEuler`, `Dockerfile.a5`, and `Dockerfile.a5.openEuler`. The two 310P files install none of the per-chip packages.
 
-### `requirements.txt`
+The workflow files reinstall packages over the image that a CI job starts from. Their pins must match the Dockerfiles, otherwise a test does not run against what the image ships.
 
-```diff
--torch==2.10.0
--torch-npu==2.10.0.post7
--triton-ascend===3.6.0.post2
--memfabric-hybrid===1.5.0.dev20261125
--memcache-hybrid===1.5.0.dev20261125
-+torch==<new-version>
-+torch-npu==<new-version>
-+triton-ascend===<new-version>
-+memfabric-hybrid===<new-version>
-+memcache-hybrid===<new-version>
-```
+## vLLM pins
 
-### `pyproject.toml` `[build-system]`
+Two files in `.github/` decide which vLLM a branch is tested against:
 
-```diff
--    "torch-npu==2.10.0.post7",
--    "torch==2.10.0",
--    "memfabric-hybrid===1.5.0.dev20261125",
--    "memcache-hybrid===1.5.0.dev20261125",
--    "triton-ascend===3.6.0.post2"
-+    "torch-npu==<new-version>",
-+    "torch==<new-version>",
-+    "memfabric-hybrid===<new-version>",
-+    "memcache-hybrid===<new-version>",
-+    "triton-ascend===<new-version>"
-```
+- `vllm-main-verified.commit` holds the vLLM main commit that the branch is verified against.
+- `vllm-release-tag.commit` holds the vLLM release tag that the branch is matched to.
 
-### `Dockerfile`, `Dockerfile.openEuler`, `Dockerfile.a3`, `Dockerfile.a3.openEuler`
+The PR workflow, the PR bot, the `/e2e` command, the main2main schedule, the daily test, and the coverage schedule read them. The Dockerfiles carry the same two values in `VLLM_TAG` and `VLLM_COMMIT`.
 
-```diff
--FROM quay.io/ascend/cann:9.2.1-910b-ubuntu22.04-py3.12
--FROM quay.io/ascend/cann:9.2.1-910b-openeuler24.03-py3.12
--FROM quay.io/ascend/cann:9.2.1-a3-ubuntu22.04-py3.12
--FROM quay.io/ascend/cann:9.2.1-a3-openeuler24.03-py3.12
-+FROM quay.io/ascend/cann:<new-version>-910b-ubuntu22.04-py3.12
-+FROM quay.io/ascend/cann:<new-version>-910b-openeuler24.03-py3.12
-+FROM quay.io/ascend/cann:<new-version>-a3-ubuntu22.04-py3.12
-+FROM quay.io/ascend/cann:<new-version>-a3-openeuler24.03-py3.12
-...
--ARG FLA_VERSION="26.10.0+feature"
--ARG FLASH_ATTN_NPU_VERSION="0.6.0"
--ARG MOONCAKE_VERSION="0.3.14.post1"
-+ARG FLA_VERSION="<new-version>"
-+ARG FLASH_ATTN_NPU_VERSION="<new-version>"
-+ARG MOONCAKE_VERSION="<new-version>"
-```
+Change a pin only together with the changes that make the branch work with the new vLLM. The [Versioning Policy](../../community/versioning_policy.md) explains how a branch, a release, and a vLLM version relate.
 
-### `Dockerfile.a5`, `Dockerfile.a5.openEuler`
+## Change a version
 
-```diff
--FROM quay.io/ascend/cann:9.2.1-950-ubuntu22.04-py3.12
--FROM quay.io/ascend/cann:9.2.1-950-openeuler24.03-py3.12
-+FROM quay.io/ascend/cann:<new-version>-950-ubuntu22.04-py3.12
-+FROM quay.io/ascend/cann:<new-version>-950-openeuler24.03-py3.12
-...
--ARG FLA_VERSION="26.10.0+feature"
-+ARG FLA_VERSION="<new-version>"
-...
--ARG FLASH_ATTN_NPU_VERSION="0.6.0"
-+ARG FLASH_ATTN_NPU_VERSION="<new-version>"
-...
--python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
-+python3 -m pip install "mooncake-transfer-engine-npu===<new-version>" && \
-...
--python3 -m pip install "cannbotdsl===0.6.0+g91e7c8f" "cannbot-arena-net-ops===0.1.0" && \
-+python3 -m pip install "cannbotdsl===<new-version>" "cannbot-arena-net-ops===<new-version>" && \
-```
+1. Find every place the package is pinned. Search for the package name and for the name of the `ARG` that holds its version:
 
-### `Dockerfile.310p`, `Dockerfile.310p.openEuler`
+    ```bash
+    grep -rnE "flash-linear-attention-npu|FLA_VERSION" \
+      Dockerfile* requirements.txt pyproject.toml .github/workflows
+    ```
 
-```diff
--FROM quay.io/ascend/cann:9.2.1-310p-ubuntu22.04-py3.12
--FROM quay.io/ascend/cann:9.2.1-310p-openeuler24.03-py3.12
-+FROM quay.io/ascend/cann:<new-version>-310p-ubuntu22.04-py3.12
-+FROM quay.io/ascend/cann:<new-version>-310p-openeuler24.03-py3.12
-```
+2. Update every hit in the same change. A package with a name per chip has one pin per chip.
+3. Check that `requirements.txt` and the `[build-system]` section of `pyproject.toml` still pin the same version of each package they both list.
+4. For a new dependency, add a row to the table above.
 
-### `.github/workflows/_selected_tests.yaml`
+The versions of torch, torch-npu, torchvision, torchaudio, and triton-ascend that the documentation shows for the development branch are read from `requirements.txt` at build time. They need no separate update.
 
-```diff
--uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
--uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
--uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}===26.10.0+feature"
--uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
-+uv pip install 'mooncake-transfer-engine-npu===<new-version>'
-+uv pip install --force-reinstall --no-deps 'triton-ascend===<new-version>'
-+uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}===<new-version>"
-+uv pip install --no-deps flash-linear-attention-npu-a3===<new-version>
-```
+### Pin nightly builds with `==`
 
-### `.github/workflows/schedule_main2main.yaml`
+A nightly build is published as `<version>+<commit>`, for example `1.0.0.dev20260101+abcdef`. Pin it with `==<version>`. PEP 440 ignores the local part after `+` for `==`, so pip selects the wheel for `<version>`. The `===` operator compares the whole string and would require the `+<commit>` part.
 
-```diff
--uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
--uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
--uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
-+uv pip install 'mooncake-transfer-engine-npu===<new-version>'
-+uv pip install --force-reinstall --no-deps 'triton-ascend===<new-version>'
-+uv pip install --no-deps flash-linear-attention-npu-a3===<new-version>
-```
+## Special cases
 
-### `mkdocs.yml`
-
-```diff
--  release_cann_version: "9.2.1"
--  cann_image_tag: 9.2.1-910b-ubuntu22.04-py3.12
--  main_cann_version: "9.2.1"
-+  release_cann_version: "<new-version>"
-+  cann_image_tag: <new-version>-910b-ubuntu22.04-py3.12
-+  main_cann_version: "<new-version>"
-```
+- `mooncake-transfer-engine-npu` is installed in the images and by the CI jobs only. Its wheels require glibc 2.35, so it cannot go into `requirements.txt`.
+- `tilelang` is installed only in the A5 images and in the selected-test jobs, and its wheel bundles TVM.
+- The version variables in `mkdocs.yml` belong to two groups. The released stack is updated after a release and its compatible stack are published. The development stack is updated when the verified main build image changes.

@@ -43,7 +43,6 @@ class TestMooncakePCP(unittest.TestCase):
                 is_last_chunk=True,
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
-            worker._drain_deferred_last_save()
             if worker.pcp_rank != 0:
                 self.assertEqual(set(store.objects), before)
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [index == 3])

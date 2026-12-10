@@ -140,6 +140,53 @@ class TestRopeForwardOOT:
         assert query_out.dtype == torch.float8_e4m3fn
         assert key_out.dtype == torch.float8_e4m3fn
 
+    @patch("vllm_ascend.ops.rotary_embedding.rope_forward_triton", create=True)
+    def test_fp8_empty_tokens_returns_empty_fp8_tensors(self, mock_rope_triton):
+        fp8_dtype = torch.float8_e4m3fn
+        positions = torch.empty(0, dtype=torch.long)
+        query = torch.empty(0, 2 * HEAD_SIZE, dtype=torch.bfloat16)
+        key = torch.empty(0, HEAD_SIZE, dtype=torch.bfloat16)
+        cos_sin_cache = torch.empty(MAX_POS, ROTARY_DIM, dtype=torch.bfloat16)
+
+        with patch("vllm_ascend.ops.rotary_embedding.HAS_TRITON", True):
+            q_out, k_out = rope_forward_oot(
+                positions,
+                query,
+                key,
+                cos_sin_cache,
+                HEAD_SIZE,
+                ROTARY_DIM,
+                True,
+                out_dtype=fp8_dtype,
+            )
+
+        mock_rope_triton.assert_not_called()
+        assert q_out.shape == query.shape
+        assert k_out.shape == key.shape
+        assert q_out.dtype == fp8_dtype
+        assert k_out.dtype == fp8_dtype
+
+    def test_fp8_zero_width_key_raises_value_error(self):
+        positions = torch.arange(SEQ_LEN, dtype=torch.long)
+        query = torch.empty(SEQ_LEN, 96, dtype=torch.bfloat16)
+        key = torch.empty(SEQ_LEN, 0, dtype=torch.bfloat16)
+        cos_sin_cache = torch.empty(MAX_POS, ROTARY_DIM, dtype=torch.bfloat16)
+
+        with (
+            patch("vllm_ascend.ops.rotary_embedding.HAS_TRITON", True),
+            pytest.raises(ValueError, match="Cannot infer the FP8 RoPE head size"),
+        ):
+            rope_forward_oot(
+                positions,
+                query,
+                key,
+                cos_sin_cache,
+                HEAD_SIZE,
+                ROTARY_DIM,
+                True,
+                out_dtype=torch.float8_e4m3fn,
+            )
+
 
 class TestAscendMRotaryEmbedding:
     def _make_emb(self, mrope_section):
@@ -361,52 +408,69 @@ class TestAscendEmbeddingForwardOOT:
         )
         assert result is expected_output
 
+    @pytest.mark.parametrize("with_key", [True, False])
+    @patch("vllm_ascend.ops.rotary_embedding.rope_forward_oot")
+    @patch("torch.ops.vllm.npu_rotary_embedding")
+    def test_offsets_raises_not_implemented(self, mock_npu_op, mock_rope, with_key, make_embedding):
+        emb = make_embedding()
+        positions, query, key = _make_tensors()
+        offsets = torch.zeros_like(positions)
+
+        with pytest.raises(NotImplementedError, match="Batched rotary embedding"):
+            emb.forward_oot(positions, query, key if with_key else None, offsets=offsets)
+
+        mock_npu_op.assert_not_called()
+        mock_rope.assert_not_called()
+
+    @patch("vllm_ascend.ops.rotary_embedding.is_forward_context_available", return_value=False)
+    @patch("vllm_ascend.ops.rotary_embedding.rope_forward_oot")
+    def test_q_only_fp8_out_dtype_raises_value_error(self, mock_rope, _mock_is_ctx, make_embedding):
+        emb = make_embedding()
+        positions, query, _ = _make_tensors()
+
+        with pytest.raises(ValueError, match="float8_e4m3fn RoPE output requires a key tensor"):
+            emb.forward_oot(positions, query, None, out_dtype=torch.float8_e4m3fn)
+
+        mock_rope.assert_not_called()
+
+    @patch("vllm_ascend.ops.rotary_embedding.is_forward_context_available", return_value=False)
+    @patch("vllm_ascend.ops.rotary_embedding.rope_forward_oot")
+    def test_q_only_unsupported_out_dtype_raises_not_implemented(self, mock_rope, _mock_is_ctx, make_embedding):
+        emb = make_embedding()
+        positions, query, _ = _make_tensors()
+
+        with pytest.raises(NotImplementedError, match="Unsupported RoPE output dtype"):
+            emb.forward_oot(positions, query, None, out_dtype=torch.float16)
+
+        mock_rope.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "self_neox, override, expected",
+        [
+            # is_neox_style_override=True wins over self.is_neox_style=False
+            (False, True, True),
+            # is_neox_style_override=False wins over self.is_neox_style=True
+            (True, False, False),
+            # When override is None, self.is_neox_style is used unchanged
+            (True, None, True),
+        ],
+    )
     @patch("torch.ops.vllm.npu_rotary_embedding")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_neox_style_override_true(self, mock_get_forward_context, mock_npu_op, make_embedding):
-        """is_neox_style_override=True wins over self.is_neox_style=False."""
+    def test_neox_style_override(
+        self, mock_get_forward_context, mock_npu_op, make_embedding, self_neox, override, expected
+    ):
         mock_get_forward_context.return_value = MagicMock()
         mock_get_forward_context.return_value.is_draft_model = False
         mock_npu_op.return_value = MagicMock()
 
-        emb = make_embedding(is_neox_style=False)
+        emb = make_embedding(is_neox_style=self_neox)
         positions, query, key = _make_tensors()
 
-        emb.forward_oot(positions, query, key, is_neox_style_override=True)
+        emb.forward_oot(positions, query, key, is_neox_style_override=override)
 
-        _, kwargs = mock_npu_op.call_args
         # Verify the override was forwarded correctly
-        assert mock_npu_op.call_args[0][-1] is True  # last positional arg = is_neox_style
-
-    @patch("torch.ops.vllm.npu_rotary_embedding")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_neox_style_override_false(self, mock_get_forward_context, mock_npu_op, make_embedding):
-        """is_neox_style_override=False wins over self.is_neox_style=True."""
-        mock_get_forward_context.return_value = MagicMock()
-        mock_get_forward_context.return_value.is_draft_model = False
-        mock_npu_op.return_value = MagicMock()
-
-        emb = make_embedding(is_neox_style=True)
-        positions, query, key = _make_tensors()
-
-        emb.forward_oot(positions, query, key, is_neox_style_override=False)
-
-        assert mock_npu_op.call_args[0][-1] is False
-
-    @patch("torch.ops.vllm.npu_rotary_embedding")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_neox_style_override_none_uses_self(self, mock_get_forward_context, mock_npu_op, make_embedding):
-        """When override is None, self.is_neox_style is used unchanged."""
-        mock_get_forward_context.return_value = MagicMock()
-        mock_get_forward_context.return_value.is_draft_model = False
-        mock_npu_op.return_value = MagicMock()
-
-        emb = make_embedding(is_neox_style=True)
-        positions, query, key = _make_tensors()
-
-        emb.forward_oot(positions, query, key, is_neox_style_override=None)
-
-        assert mock_npu_op.call_args[0][-1] is True
+        assert mock_npu_op.call_args[0][-1] is expected  # last positional arg = is_neox_style
 
     def test_parent_init_signature_has_not_changed(self):
         """

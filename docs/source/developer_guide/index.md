@@ -4,20 +4,31 @@ This section is for developers who want to contribute to vLLM Ascend or understa
 
 ## Contribution
 
-- **[Contribution Guide](contribution/index.md)** — How to contribute to vLLM Ascend
-- **[Testing](contribution/testing.md)** — Write and run unit, E2E, and nightly tests
-- **[Doc Writing](contribution/doc_writing.md)** — Documentation contribution guide
-- **[Multi-Node Test](contribution/multi_node_test.md)** — Multi-node testing guide
-- **[Nightly CI Test](contribution/nightly_ci_test.md)** — Nightly CI testing
-- **[E2E CI Test](contribution/e2e_ci_test.md)** — E2E CI testing
+- **[Contribute to vLLM Ascend](contribution/index.md)** — Where to start, and what happens to a pull request
+- **[Set up a development environment](contribution/setup.md)** — Lint tools, local CI checks, and test containers
+- **[Code style](contribution/code_style.md)** — The rules the linters enforce and the Python conventions
+- **[Submit a pull request](contribution/pull_requests.md)** — Commits, title, description, CI commands, and the owner approval gate
+- **[Write and run tests](contribution/testing.md)** — Unit and E2E tests, and how to register a new test
+- **[How CI works](contribution/ci.md)** — What runs on a pull request, how tests are selected and routed, and what to do when CI fails
 
-- **[Contributing Triton operators](contribution/triton_operators.md)** — Deliverables and operator quality requirements
+- **[Run E2E tests on a PR](contribution/e2e_ci_test.md)** — The `/e2e` command
+- **[Nightly and weekly CI tests](contribution/nightly_ci_test.md)** — The `/nightly` command and how to add a test case
+- **[Multi-node CI tests](contribution/multi_node_test.md)** — Multi-node test cases, and how to run them locally
+- **[Profile from a PR comment](contribution/ci_profiling.md)** — Collecting profiler traces with `/nightly --profile`
+
+- **[Operator contribution quality bar](contribution/operator_quality_bar.md)** — Evidence and quality requirements shared by all operator contributions
+- **[Contributing Triton operators](contribution/triton_operators.md)** — Deliverables, upstream kernel overrides, and testing for Triton operators
+- **[Contributing TileLang operators](contribution/contributing_tilelang_operators.md)** — Deliverables, registration, and integration for TileLang operators
+
+- **[Writing documentation](contribution/doc_writing.md)** — Templates, translation, and preview
+- **[Dependency version management](contribution/dependency_version_management.md)** — Where each dependency pin lives
 
 ## Design Documents
 
 Explore the design documents covering patch architecture, CPU binding, model runner internals, disaggregated prefill, EPLB, ACL Graph, KV Cache Pool, custom operators, context parallel, quantization, and NPUGraph.
 
 - **[Triton JIT warmup on Ascend](Design_Documents/triton_jit_warmup.md)** — Kernel registration, startup compilation and validation
+- **[TileLang JIT warmup on Ascend](Design_Documents/tilelang_jit_warmup.md)** — Kernel registration, startup compilation, graph checks and validation
 
 ## Evaluation
 
@@ -30,5 +41,6 @@ Explore the design documents covering patch architecture, CPU binding, model run
 
 - **[Performance Benchmark](performance_and_debug/performance_benchmark.md)** — Benchmarking guide
 - **[Optimization and Tuning](performance_and_debug/optimization_and_tuning.md)** — Performance optimization
+- **[KV Cache Pool Troubleshooting](performance_and_debug/kv_cache_pool_troubleshooting.md)** — Fault isolation, error codes, and performance checks for KV Cache Pool and PD disaggregation
 - **[Service Profiling Guide](performance_and_debug/service_profiling_guide.md)** — Service profiling
 - **[msprobe Guide](performance_and_debug/msprobe_guide.md)** — Debugging with msprobe

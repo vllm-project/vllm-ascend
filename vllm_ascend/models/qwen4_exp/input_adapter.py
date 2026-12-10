@@ -11,13 +11,15 @@ MRoPE cache gather.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 import torch
 
-from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
 
-from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
+from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
+from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
@@ -30,6 +32,17 @@ def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
         tensor.dtype,
         tensor.device,
     )
+
+
+def _layer_indexer_format(layer: Any) -> QSAIndexerFormat:
+    fmt = getattr(layer.indexer, "qsa_indexer_format", None)
+    if isinstance(fmt, QSAIndexerFormat):
+        return fmt
+    compressed_cache = getattr(layer.indexer, "compressed_key_cache", None)
+    dtype = getattr(compressed_cache, "dtype", None)
+    if dtype == torch.uint8:
+        return QSAIndexerFormat.FP8_E4M3
+    return QSAIndexerFormat.BF16
 
 
 class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
@@ -140,16 +153,25 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
 class Qwen4ExpPreparedInputAdapter:
     """Prepare model-specific replay inputs without changing public MRV2."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
-        self._layers = tuple(
-            module for module in model.modules() if module.__class__.__name__ == "AscendQwen4ExpQSAAttention"
-        )
+    def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
+        self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
+        self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
-        for layer in self._layers:
+        self.register_layers(layers)
+
+    def register_layers(self, layers: Iterable[torch.nn.Module], *, is_draft: bool = False) -> None:
+        """Include QSA attention layers from the target or MTP draft model."""
+        known_ids = {id(layer) for layer in self._layers}
+        added = tuple(layer for layer in layers if id(layer) not in known_ids)
+        if not added:
+            return
+        self._layers = (*self._layers, *added)
+        for layer in added:
+            layer.is_mtp_qsa = is_draft or getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp.")
             rotary = layer.rotary_emb
             if (
-                not layer.layer_name.startswith("mtp.")
+                not layer.is_mtp_qsa
                 and isinstance(rotary, torch.nn.Module)
                 and not isinstance(rotary, _Qwen4ExpPreparedRotaryEmbedding)
             ):
@@ -172,7 +194,7 @@ class Qwen4ExpPreparedInputAdapter:
             raise ValueError("QSA positions must be one- or two-dimensional")
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
         for layer in self._layers:
-            if layer.layer_name.startswith("mtp."):
+            if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
                 continue
             cache = layer.rotary_emb.cos_sin_cache
             cache_key = (
@@ -199,6 +221,7 @@ class Qwen4ExpPreparedInputAdapter:
             buffer = self._rope_buffers.get(key)
             if buffer is None:
                 buffer = torch.empty_like(gathered)
+                torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
                 self._rope_buffers[key] = buffer
             buffer.copy_(gathered)
             if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
@@ -214,7 +237,7 @@ class Qwen4ExpPreparedInputAdapter:
         full_graph: bool,
     ) -> None:
         """Attach QSA schedules to model metadata before graph replay."""
-        prepared_this_step: dict[tuple[object, ...], torch.Tensor] = {}
+        prepared_this_step: dict[tuple[object, ...], Any] = {}
         for layer in self._layers:
             main = metadata.get(layer.layer_name)
             raw = metadata.get(layer.indexer.raw_key_cache.prefix)
@@ -229,12 +252,14 @@ class Qwen4ExpPreparedInputAdapter:
             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
             # its existing per-span fallback; the hot decode-only path has no
             # host request plan and can safely reuse one prepared schedule.
-            if getattr(main, "qsa_request_plan", None) is None:
+            # HiSparse prepares GBSA against the pages produced by the connector.
+            if getattr(main, "qsa_request_plan", None) is None and getattr(layer, "hisparse_cache", None) is None:
                 self._prepare_gbsa(
                     layer,
                     main,
                     raw,
                     full_graph=full_graph,
+                    kv_format=layer_kv_format(layer),
                     prepared_this_step=prepared_this_step,
                 )
 
@@ -259,31 +284,21 @@ class Qwen4ExpPreparedInputAdapter:
         layer: Any,
         metadata: Any,
         *,
-        prepared_this_step: dict[tuple[object, ...], torch.Tensor],
+        prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
-        # QSA forward slices query rows to this existing metadata field.
-        # Keep padded request capacity and use the same device boundaries as LI.
+        indexer_format = _layer_indexer_format(layer)
         rows = metadata.num_actual_tokens
         requests = metadata.seq_lens.shape[0]
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]
-        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
-        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
-        common = dict(
-            cu_seqlens_q=query_start_loc.clamp_max(rows),
-            seqused_k=compressed_lengths,
-            cmp_residual_k=residual_lengths,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=GBSA_COMPRESS_RATIO,
-        )
         head_dim = int(layer.indexer.index_head_dim)
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
+        fp8_quantized = indexer_format is QSAIndexerFormat.FP8_E4M3
+        field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
         signature = (
-            "lightning_v2",
+            field,
             int(layer.indexer.index_n_heads),
             head_dim,
             block_topk,
@@ -294,11 +309,26 @@ class Qwen4ExpPreparedInputAdapter:
         )
         prepared = prepared_this_step.get(signature)
         if prepared is not None:
-            metadata.qsa_lightning_v2_metadata = prepared
+            setattr(metadata, field, prepared)
             return
         import cann_ops_transformer  # noqa: F401
 
-        generated = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
+        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
+        common: dict[str, Any] = dict(
+            cu_seqlens_q=query_start_loc.clamp_max(rows),
+            seqused_k=compressed_lengths,
+            cmp_residual_k=residual_lengths,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=GBSA_COMPRESS_RATIO,
+        )
+        ops = torch.ops.cann_ops_transformer
+        metadata_op = ops.quant_lightning_indexer_metadata if fp8_quantized else ops.lightning_indexer_metadata
+        if fp8_quantized:
+            common["quant_mode"] = 1
+        generated = metadata_op(
             layer.indexer.index_n_heads,
             1,
             head_dim,
@@ -306,11 +336,12 @@ class Qwen4ExpPreparedInputAdapter:
             batch_size=requests,
             **common,
         )
-        metadata.qsa_lightning_v2_metadata = self._persistent_metadata(
+        prepared = self._persistent_metadata(
             signature,
             generated,
         )
-        prepared_this_step[signature] = metadata.qsa_lightning_v2_metadata
+        setattr(metadata, field, prepared)
+        prepared_this_step[signature] = prepared
 
     def _prepare_gbsa(
         self,
@@ -319,26 +350,68 @@ class Qwen4ExpPreparedInputAdapter:
         raw: Any,
         *,
         full_graph: bool,
-        prepared_this_step: dict[tuple[object, ...], torch.Tensor],
+        kv_format: QSAKVCacheFormat | None = None,
+        prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
+        if kv_format is None:
+            kv_format = layer_kv_format(layer)
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
+        if rows == 0:
+            # Sharded PCP can leave a rank without local query rows.
+            main.qsa_gbsa_metadata = None
+            main.qsa_mxfp8_gbsa_metadata = None
+            return
         requests = int(raw.seq_lens.shape[0])
-        token_to_req = raw.token_to_req[:rows].to(torch.int64)
+        token_to_req = raw.token_to_req[:rows]
         positions = raw.logical_positions[:rows]
-        # Match both Python indexing and the Triton preparation kernel: a
-        # negative request index addresses from the end, so graph-padding -1
-        # rows use the final request rather than request zero.
-        visible = torch.minimum(
-            positions.add(1).clamp_min(0),
-            raw.seq_lens[token_to_req],
-        ).to(torch.int32)
-        counts = visible.add(GBSA_COMPRESS_RATIO - 1).floor_divide(GBSA_COMPRESS_RATIO)
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
-        counts = counts.clamp_max(max_groups)
-        num_kv_heads = int(layer.num_kv_heads)
+        is_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
+        field = "qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_gbsa_metadata"
+        quant_mode = int(GBSAQuantMode.MXFP8) if is_mxfp8 else 0
+
+        graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
+        graph_cu_q: torch.Tensor | None = None
+        fixed_width = 0
+        if graph_offsets is not None:
+            graph_offsets = graph_offsets[: requests + 1]
+        if (
+            graph_offsets is not None
+            and requests > 0
+            and main.block_table.shape[0] == requests
+            and graph_offsets.shape == (requests + 1,)
+        ):
+            # A uniform decode graph pads every request slot to its capture width.
+            # Keep its boundaries immutable and separate from explicit offsets.
+            width = int(main.max_query_len)
+            fixed_width = width if width > 0 and rows == requests * width else 0
+            key = (graph_offsets.device, requests, fixed_width)
+            graph_cu_q = self._graph_query_offsets.get(key)
+            if graph_cu_q is None:
+                if fixed_width:
+                    graph_cu_q = torch.arange(0, rows + 1, fixed_width, dtype=torch.int64, device=graph_offsets.device)
+                else:
+                    graph_cu_q = torch.empty(requests + 1, dtype=torch.int64, device=graph_offsets.device)
+                self._graph_query_offsets[key] = graph_cu_q
+            main.qsa_request_cu_q = graph_cu_q
+        elif full_graph or graph_offsets is not None:
+            main.qsa_request_cu_q = None
+        cu_q: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
+        request_layout = cu_q is not None
+        if is_mxfp8 and getattr(layer.indexer, "skip_topk", False):
+            # The saved LI-v2 selection determines the draft step's schedule.
+            # Populate persistent offsets before leaving the prepared path.
+            if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
+                graph_cu_q.copy_(graph_offsets)
+            return
+        max_query_len = max(int(main.max_query_len), 1) if request_layout else 1
+        # Match dispatch even when target and draft bind different cache layouts.
+        num_kv_heads, layout_kv = resolve_qsa_kv_layout(layer.kv_cache[0])
         signature = (
-            "gbsa",
+            field,
+            layout_kv,
+            max_query_len if graph_cu_q is None else None,
+            _tensor_storage_signature(cu_q) if cu_q is not None else None,
             int(layer.num_heads),
             num_kv_heads,
             int(layer.head_dim),
@@ -346,33 +419,50 @@ class Qwen4ExpPreparedInputAdapter:
             requests,
             rows,
             int(main.block_table.shape[1]),
-            _tensor_storage_signature(raw.token_to_req[:rows]),
+            _tensor_storage_signature(token_to_req),
             _tensor_storage_signature(positions),
             _tensor_storage_signature(raw.seq_lens),
         )
         prepared = prepared_this_step.get(signature)
         if prepared is not None:
-            main.qsa_gbsa_metadata = prepared
+            setattr(main, field, prepared)
             return
+        if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
+            graph_cu_q.copy_(graph_offsets)
+        # Match both Python indexing and the Triton preparation kernel: a
+        # negative request index addresses from the end, so graph-padding -1
+        # rows use the final request rather than request zero.
+        visible = torch.minimum(
+            positions.add(1).clamp_min(0),
+            raw.seq_lens[token_to_req.to(torch.int64)],
+        ).to(torch.int32)
+        counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
+        counts = counts.clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
-        # Metadata generation consumes the GBSA geometry and counts.  Selected
-        # indices are produced later by LI and passed to the attention operator.
         sparse_idx = torch.zeros(
             (num_kv_heads, rows, max_groups),
             dtype=torch.int32,
             device=positions.device,
         )
-        cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+        if cu_q is None:
+            cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+            kv_lengths = visible
+        else:
+            kv_lengths = raw.seq_lens
+        # FULL graph slots can reserve more queries than a padded request has KV.
+        # Keep storage offsets for indexing and pass the usable causal span separately.
+        used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_mxfp8 and request_layout else None
         common = dict(
+            seqused_q=used_q,
             cu_seqlens_q=cu_q,
-            seqused_kv=visible,
+            seqused_kv=kv_lengths,
             layout_q="TND",
-            layout_kv="PA_BBND",
+            layout_kv=layout_kv,
             layout_sparse_pattern=4,
             mask_mode=1,
-            quant_mode=0,
+            quant_mode=quant_mode,
             softmax_precision=0,
-            residual_block_mode=0,
+            residual_block_mode=1,
             is_consistent_topk=False,
         )
         generated = generic_block_sparse_attention_metadata(
@@ -382,15 +472,16 @@ class Qwen4ExpPreparedInputAdapter:
             num_kv_heads,
             int(layer.head_dim),
             [1, GBSA_COMPRESS_RATIO],
-            max_seqlen_q=1,
+            max_seqlen_q=max_query_len,
             max_seqlen_kv=int(main.block_table.shape[1] * GBSA_PAGE_SIZE),
             **common,
         )
-        main.qsa_gbsa_metadata = self._persistent_metadata(
-            signature,
-            generated,
+        # Eager prefill lengths vary per step; only graph replay needs persistent storage.
+        prepared = (
+            generated if request_layout and graph_cu_q is None else self._persistent_metadata(signature, generated)
         )
-        prepared_this_step[signature] = main.qsa_gbsa_metadata
+        setattr(main, field, prepared)
+        prepared_this_step[signature] = prepared
 
 
 __all__ = ["Qwen4ExpPreparedInputAdapter"]

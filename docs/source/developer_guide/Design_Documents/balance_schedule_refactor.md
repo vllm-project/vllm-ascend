@@ -159,7 +159,7 @@ drafting assumptions did not hold; both are corrected here:
 - **Upstream `Scheduler` has no `new_step_starts()` lifecycle hook** (that is a
   `kv_cache_manager` method) and no "per-step scheduling start" overridable
   seam. So gather cannot live inside `schedule()` (see the deadlock lesson in
-  [Step 1 — Hook gather onto `_has_global_unfinished_reqs` and delete the EngineCore copies](#step-1--hook-gather-onto-_has_global_unfinished_reqs-and-delete-the-enginecore-copies));
+  [Step 1 — Hook gather onto `_has_global_unfinished_reqs` and delete the EngineCore copies](#step-1-hook-gather-onto-_has_global_unfinished_reqs-and-delete-the-enginecore-copies));
   it lives on the engine core's `_has_global_unfinished_reqs` instead.
 - **The scheduler cannot lazily fetch the DP group:** `dp_group` is produced in
   `_init_data_parallel` (earlier than scheduler creation) and there is no global
@@ -537,7 +537,7 @@ first inside `schedule()`, then inside `_process_engine_step`; now after
    group and a hand-set `balance_queue`, drive `schedule()` under several
    representative states (leader-at-cap freeze, lagging rank not full, disabled,
    empty waiting), and assert the `SchedulerOutput` is identical (contract item
-   2). Reuse the balance test scaffolding in `tests/ut/test_platform.py`.
+   2). Reuse the balance test scaffolding in `tests/ut/platform/test_platform.py`.
 3. **Gather cadence test.** Mock `torch.distributed.all_gather` (note: inside
    `balance_gather`, `dist = torch.distributed`, so the mock target must be
    `torch.distributed.all_gather`, not `vllm.distributed.all_gather`); assert

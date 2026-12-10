@@ -4,6 +4,7 @@
 import ast
 import sys
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import Any
@@ -11,7 +12,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from vllm_ascend.ascend_config import SparseKVOffloadConfig
 from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.config import validate_mooncake_sfa_config
 from vllm_ascend.utils import vllm_version_is
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -78,15 +81,19 @@ def test_registered_v2_selects_requested_protocol(connector_name, extra, expecte
     classes = facade()
     registry = registration()
     module, name = registry[connector_name]
-    assert module == "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector"
-    assert name == connector_name
+    assert module == "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector"
+    assert name == "MooncakeSFACompatibleConnector"
+    classes["SparseKVOffloadConfig"] = SparseKVOffloadConfig
+    classes["validate_mooncake_sfa_config"] = validate_mooncake_sfa_config
+    execute("kv_p2p/mooncake_sfa/connector.py", classes)
     assert "HiSparseMooncakePullConnector" not in registry
     assert "_HiSparseMooncakePullConnector" not in registry
     config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(kv_connector=connector_name, kv_connector_extra_config=extra)
+        additional_config={},
+        kv_transfer_config=SimpleNamespace(kv_connector=connector_name, kv_connector_extra_config=extra),
     )
     role, cache = object(), object()
-    expected_cls = classes.get(expected, hisparse_pd._HiSparseMooncakePullConnector)
+    expected_cls = classes[expected]
     with patch.object(expected_cls, "__init__", return_value=None) as init:
         result = classes[name](config, role, cache)
     assert type(result) is expected_cls
@@ -144,6 +151,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, num_external_token
         {
             "__name__": __name__,
             "dataclass": dataclass,
+            "cached_property": cached_property,
             "KVConnectorHandshakeMetadata": type("Handshake", (), {}),
             "KVConnectorMetadata": type("Metadata", (), {}),
         },

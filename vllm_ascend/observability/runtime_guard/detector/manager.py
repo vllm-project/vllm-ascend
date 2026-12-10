@@ -31,7 +31,7 @@ from vllm_ascend.observability.runtime_guard.detector.base import (
 from vllm_ascend.observability.runtime_guard.detector.logits_finite import LogitsFiniteDetector
 from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
-from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager, has_nonempty_sampled_row
+from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.rank_gate import runner_tp_rank
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
 
@@ -45,12 +45,11 @@ logger = init_logger_ascend(__name__)
 class AfterSampleCpuSnapshot:
     """Host-side after-sample gate inputs for ActionQueue CPU detect.
 
-    Detectors read :class:`RequestGuardStore` only; ``has_nonempty_sampled`` is
-    a cheap enqueue gate (skip empty/chunked-prefill discard rows).
+    Each output length is captured when the sample is appended to the Store.
     """
 
     req_ids: list[str]
-    has_nonempty_sampled: bool
+    output_ends: dict[str, int]
     skip_req_ids: set[str] | None
 
 
@@ -173,17 +172,28 @@ class DetectorManager:
         sampled_tokens: Any,
         accepted_token_nums: Any,
         req_ids: list[str] | None = None,
+        input_batch: Any | None = None,
     ) -> list[Incident]:
         """Run spec-acceptance detect only (no cumulative IO append).
 
         Accepted tokens are recorded once in :meth:`check_after_sample` from
         the engine's validated sampled ids. Appending here as well doubled
         MTP/Eagle output in reports.
+
+        ``input_batch`` is the retained wave batch (see processor
+        ``_last_input_batch``) so ``num_draft_tokens_per_req`` survives MRV2
+        clearing ``runner.input_batch``.
         """
         if self._gated("after_spec"):
             return []
         skip = RequestGuardStore.get().stopped_req_ids()
-        return self._spec_det.check_all(sampled_tokens, accepted_token_nums, skip_req_ids=skip, req_ids=req_ids)
+        return self._spec_det.check_all(
+            sampled_tokens,
+            accepted_token_nums,
+            skip_req_ids=skip,
+            req_ids=req_ids,
+            input_batch=input_batch,
+        )
 
     def after_sample_hot_path(
         self,
@@ -206,20 +216,21 @@ class DetectorManager:
                 RequestIoSnapshotManager.get().append_batch(resolved_ids, sampled_token_ids)
             return [], None
 
+        output_ends: dict[str, int] | None = {} if self.token_repeat_enabled() else None
         if need_io and io_owner:
-            RequestIoSnapshotManager.get().append_batch(resolved_ids, sampled_token_ids)
+            RequestIoSnapshotManager.get().append_batch(resolved_ids, sampled_token_ids, output_ends=output_ends)
 
         alerts: list[Incident] = []
         alerts.extend(self._logits_finite_det.check_deferred(skip_req_ids=skip))
 
         # CPU snapshot only when there is something left to detect: no reqs,
         # CPU detectors off, or every req already stop-detected (max_per_req).
-        if not resolved_ids or not self.token_repeat_enabled() or all(rid in skip for rid in resolved_ids if rid):
+        if not output_ends or all(rid in skip for rid in output_ends):
             return alerts, None
 
         snap = AfterSampleCpuSnapshot(
             req_ids=list(resolved_ids),
-            has_nonempty_sampled=has_nonempty_sampled_row(resolved_ids, sampled_token_ids),
+            output_ends=output_ends,
             skip_req_ids=skip,
         )
         return alerts, snap
@@ -236,6 +247,7 @@ class DetectorManager:
             sampled_token_ids=None,
             req_ids=snap.req_ids,
             skip_req_ids=skip,
+            output_ends=snap.output_ends,
         )
 
     def _after_sample_setup(self, req_ids: list[str] | None) -> tuple[list[str], bool, bool, set[str]]:

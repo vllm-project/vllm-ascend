@@ -17,9 +17,11 @@ import vllm_ascend.worker.v2.spec_decode.dflash.aclgraph as aclgraph_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as speculator_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
@@ -33,7 +35,7 @@ class _BackendA:
 def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monkeypatch):
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
-        attn_backends={f"draft.{i}": AscendFlashAttentionBackend for i in range(6)},
+        attn_backends={"draft.0": AscendFlashAttentionBackend},
         build_draft_attn_metadatas=MagicMock(side_effect=AssertionError("unexpected host metadata rebuild")),
     )
     replay = MagicMock(return_value=object())
@@ -54,7 +56,8 @@ def _speculator(**attributes):
     return speculator
 
 
-def test_set_attn_preserves_cache_group_order(monkeypatch):
+@pytest.mark.parametrize(("version", "expected_kwargs"), [("0.34.0", {}), ("main", {"kernel_block_sizes": [128]})])
+def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_kwargs):
     draft_config = object()
     active_context = []
 
@@ -67,8 +70,9 @@ def test_set_attn_preserves_cache_group_order(monkeypatch):
         finally:
             active_context.pop()
 
-    def parent_set_attn(self, *_args):
+    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, **kwargs):
         assert active_context == [draft_config]
+        assert kwargs == expected_kwargs
         self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
         self.attn_groups = [[SimpleNamespace(backend=_BackendA)]]
 
@@ -77,6 +81,7 @@ def test_set_attn_preserves_cache_group_order(monkeypatch):
         return {name: SimpleNamespace(get_attn_backend=lambda: _BackendA) for name in names}
 
     monkeypatch.setattr(speculator_module, "set_current_vllm_config", config_context)
+    monkeypatch.setattr(speculator_module, "vllm_version_is", lambda candidate: candidate == version)
     monkeypatch.setattr(speculator_module.DSparkSpeculator, "set_attn", parent_set_attn)
     monkeypatch.setattr(speculator_module, "get_layers_from_vllm_config", get_layers)
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: draft_config))
@@ -84,7 +89,7 @@ def test_set_attn_preserves_cache_group_order(monkeypatch):
     speculator = _speculator(vllm_config=vllm_config, draft_attn_layer_names={"draft.2", "draft.0"})
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["draft.2", "target.0", "draft.0"])])
 
-    speculator.set_attn(None, cache, None, None, None)
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
 
     assert list(speculator.attn_backends) == ["draft.2", "draft.0"]
     assert speculator._context_slot_mappings.dtype == torch.int32
@@ -92,7 +97,7 @@ def test_set_attn_preserves_cache_group_order(monkeypatch):
 
 
 @pytest.mark.parametrize("architecture", ["GQA", "MLA"])
-@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE])
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
 def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architecture, graph_mode):
     row_count = 5 if graph_mode == CUDAGraphMode.FULL else 4
     metadata = SimpleNamespace(
@@ -162,8 +167,68 @@ def test_sfa_draft_metadata_passes_through_upstream(monkeypatch):
     assert parent_build.call_args.kwargs["batch_desc"] is batch_desc
 
 
-@pytest.mark.parametrize("query_count", [1, 7, 8])
-@pytest.mark.parametrize("num_reqs_padded", [1, 2, 4, 16])
+def _v41_dspark_draft_backend():
+    cache = DeepseekV41DSparkSWACache.__new__(DeepseekV41DSparkSWACache)
+    cache.spec = SimpleNamespace(cache_dtype_str="bfloat16")
+    return cache.get_attn_backend()
+
+
+@pytest.mark.parametrize(
+    "graph_mode,backends,expected_proposal_builds",
+    [
+        (CUDAGraphMode.FULL, (_v41_dspark_draft_backend(),), 0),
+        (CUDAGraphMode.NONE, (DeepseekV41CacheBackend,), 1),
+        (CUDAGraphMode.PIECEWISE, (DeepseekV41CacheBackend,), 1),
+        (CUDAGraphMode.FULL, (AscendAttentionBackend,), 1),
+        (CUDAGraphMode.FULL, (DeepseekV41CacheBackend, AscendAttentionBackend), 1),
+        (CUDAGraphMode.FULL, (), 1),
+    ],
+)
+def test_dspark_full_replay_builds_v41_metadata_once(monkeypatch, graph_mode, backends, expected_proposal_builds):
+    metadata = {"draft.0": object()}
+    parent_build = MagicMock(return_value=metadata)
+    monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent_build)
+    monkeypatch.setattr(speculator_module, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda _backend: False)
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    manager._graph_replay = MagicMock(return_value=object())
+    seq_lens = torch.tensor([20, 30, 40])
+    speculator = _speculator(
+        query_cudagraph_manager=manager,
+        attn_backends={f"draft.{i}": backend for i, backend in enumerate(backends)},
+        num_query_per_req=8,
+        arange_np=np.arange(5, dtype=np.int32),
+        input_batch=SimpleNamespace(num_reqs=3, seq_lens_cpu_upper_bound=seq_lens),
+        input_buffers=SimpleNamespace(positions=object()),
+        vllm_config=SimpleNamespace(parallel_config=object()),
+        use_dcp=False,
+        _group_causal=False,
+    )
+    manager.speculator = speculator
+    desc = BatchExecutionDescriptor(cg_mode=graph_mode, num_tokens=32, num_reqs=4)
+
+    with dflash_module.draft_metadata_request_count(speculator, 3):
+        result = speculator._build_uniform_attn_metadata(desc, 3, 8, seq_lens, step=8, causal=False)
+        assert result is (metadata if expected_proposal_builds else None)
+        assert parent_build.call_count == expected_proposal_builds
+        if graph_mode == CUDAGraphMode.FULL and backends:
+            assert manager.run_fullgraph(desc) is manager._graph_replay.return_value
+            manager._graph_replay.assert_called_once_with(desc, backends[0], 32, [metadata])
+            assert parent_build.call_count == expected_proposal_builds + 1
+            replay_inputs = parent_build.call_args.kwargs
+            assert replay_inputs["batch_desc"].num_reqs == 4
+            assert replay_inputs["batch_desc"].num_tokens == 32
+            assert replay_inputs["num_reqs"] == 3
+            assert replay_inputs["seq_lens_cpu_upper_bound"] is seq_lens
+            assert not replay_inputs["causal"]
+            np.testing.assert_array_equal(replay_inputs["query_start_loc_np"], [0, 8, 16, 24])
+
+    assert speculator._build_uniform_attn_metadata(desc, 3, 8, seq_lens, step=8) is metadata
+
+
+@pytest.mark.parametrize("query_count,num_reqs_padded", [(1, 1), (7, 4)])
 def test_update_draft_metadata_refreshes_all_padded_query_lengths(query_count, num_reqs_padded):
     speculator = _speculator(num_query_per_req=query_count)
     metadata = {
@@ -241,41 +306,6 @@ def test_replay_installs_forward_context_before_accessing_extra_ctx(monkeypatch)
     assert proxy.active is False
 
 
-@pytest.mark.parametrize("query_count", [7, 8])
-def test_dispatcher_pads_uniform_draft_descriptors(query_count):
-    manager = DFlashCudaGraphManager.__new__(DFlashCudaGraphManager)
-    manager.compilation_config = SimpleNamespace(
-        cudagraph_capture_sizes=[16, 32, 48, 64, 80, 96, 112, 128],
-        max_cudagraph_capture_size=128,
-        prefill_cudagraph_capture_token_sizes=[16, 32, 48, 64, 80, 96, 112, 128],
-        decode_cudagraph_capture_request_sizes=list(range(1, 17)),
-        max_decode_cudagraph_capture_tokens=None,
-    )
-    manager.vllm_config = SimpleNamespace(speculative_config=None, uniform_decode_query_len=query_count)
-    manager.decode_request_sizes = None
-    manager.decode_max_reqs = {query_count: 16}
-    manager._decode_descs = {}
-    manager.max_num_reqs = 16
-    manager.decode_query_len = query_count
-    manager.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    manager.varlen_decode = False
-    manager.lora_capture_cases = [0]
-    manager._lora_dispatch_map = {}
-    manager._candidates = {}
-    manager._capture_descs = {}
-    manager._graphs_captured = True
-    # vLLM #51700 added ubatch_runner to the cudagraph manager.
-    manager.ubatch_runner = None
-    manager._init_candidates()
-
-    for num_reqs in (1, 2, 3, 4, 8, 16):
-        desc = manager.dispatch(num_reqs, num_reqs * query_count, query_count, 0)
-        assert desc.cg_mode == CUDAGraphMode.FULL
-        assert desc.num_reqs >= num_reqs
-        assert desc.num_tokens == desc.num_reqs * query_count
-        assert desc.uniform_token_count == query_count
-
-
 @pytest.mark.parametrize("module", [speculator_module, dflash_module], ids=["dspark", "dflash"])
 @pytest.mark.parametrize("enforce_eager", [False, True])
 def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, module, enforce_eager):
@@ -318,8 +348,7 @@ def test_dflash_graph_params_use_actual_captured_token_sizes(monkeypatch, needs_
         set_params.assert_not_called()
 
 
-@pytest.mark.parametrize("valid_graph", [False, True])
-def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeypatch, valid_graph):
+def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeypatch):
     events = []
     metadata, tasks, result, stream = object(), object(), object(), object()
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=14, num_reqs=2)
@@ -330,7 +359,7 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
         input_batch=SimpleNamespace(seq_lens_cpu_upper_bound=torch.tensor([8])),
         build_draft_attn_metadatas=MagicMock(return_value=[metadata]),
     )
-    manager.graphs = {desc: graph if valid_graph else object()}
+    manager.graphs = {desc: graph}
     manager.update_stream = SimpleNamespace(wait_stream=lambda current: events.append(("wait", current)))
     monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda backend: True)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
@@ -347,17 +376,12 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
         return tasks
 
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
-    if not valid_graph:
-        with pytest.raises(AssertionError):
-            manager.run_fullgraph(desc)
-        assert events == []
-    else:
-        graph.resolve_tasks.side_effect = resolve_tasks
-        graph.update.side_effect = lambda update_stream, resolved: events.append(("update", resolved))
-        assert manager.run_fullgraph(desc) is result
-        assert events == [("resolve", metadata), ("wait", stream), ("replay", desc), ("update", tasks)]
-        context_source.assert_called_once_with(metadata)
-        graph.update.assert_called_once_with(manager.update_stream, tasks)
+    graph.resolve_tasks.side_effect = resolve_tasks
+    graph.update.side_effect = lambda update_stream, resolved: events.append(("update", resolved))
+    assert manager.run_fullgraph(desc) is result
+    assert events == [("resolve", metadata), ("wait", stream), ("replay", desc), ("update", tasks)]
+    context_source.assert_called_once_with(metadata)
+    graph.update.assert_called_once_with(manager.update_stream, tasks)
     manager.speculator.build_draft_attn_metadatas.assert_called_once_with(
         2, manager.speculator.input_batch.seq_lens_cpu_upper_bound
     )

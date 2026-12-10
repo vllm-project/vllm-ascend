@@ -75,7 +75,9 @@ _MOCK_VLLM_DEPS = importlib.util.find_spec("vllm") is None
 _vllm_mock_modules = [
     "vllm",
     "vllm.config",
+    "vllm.config.utils",
     "vllm.distributed",
+    "vllm.distributed.utils",
     "vllm.distributed.kv_events",
     "vllm.distributed.kv_transfer",
     "vllm.distributed.kv_transfer.kv_connector",
@@ -283,8 +285,11 @@ class _FakeFullAttentionSpec(_FakeAttentionSpec):
 
 
 class _FakeSlidingWindowSpec(_FakeKVCacheSpec):
-    def __init__(self, block_size=16, sliding_window=32, **kwargs):
+    def __init__(self, block_size=16, sliding_window=32, num_retained_tokens=None, **kwargs):
         super().__init__(block_size=block_size, sliding_window=sliding_window, **kwargs)
+        # The window-continuation path reads the retained-token budget that
+        # Core derives from sliding_window when it is absent.
+        self.num_retained_tokens = num_retained_tokens if num_retained_tokens is not None else sliding_window - 1
 
 
 class _FakeMambaSpec(_FakeKVCacheSpec):
@@ -533,6 +538,7 @@ sys.modules["vllm_ascend.distributed.utils"] = _distributed_utils
 if _MOCK_VLLM_DEPS:
     _ascend_parallel_state = _make_pkg("vllm_ascend.distributed.parallel_state")
     _ascend_parallel_state.get_global_rank = MagicMock(return_value=0)  # type: ignore[attr-defined]
+    _ascend_parallel_state.get_p_tp_group = MagicMock()  # type: ignore[attr-defined]
     sys.modules["vllm_ascend.distributed.parallel_state"] = _ascend_parallel_state
 
 _kv_transfer_real_path = os.path.join(_vllm_ascend_real_path, "distributed", "kv_transfer")
@@ -556,6 +562,9 @@ if _MOCK_VLLM_DEPS:
     )
     sys.modules["vllm_ascend.distributed.kv_transfer.utils"] = _kv_utils_pkg
     sys.modules["vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine"] = MagicMock()
+    # cache_planner imports get_ascend_store_extra_config from the real utils
+    # module; expose it off the stub so the real submodule can load lazily.
+    _kv_utils_pkg.get_ascend_store_extra_config = MagicMock(return_value={})  # type: ignore[attr-defined]
 
 _kv_pool_pkg = _make_pkg(
     "vllm_ascend.distributed.kv_transfer.kv_pool",

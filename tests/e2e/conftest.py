@@ -22,6 +22,7 @@ import copy
 import functools
 import gc
 import hashlib
+import importlib
 import json
 import logging
 import multiprocessing
@@ -30,6 +31,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -71,6 +73,142 @@ from vllm_ascend.utils import adapt_patch  # noqa E402
 
 adapt_patch(True)
 adapt_patch(False)
+
+# The NPU Triton kernel table is registered through the official dispatcher
+# by the NPUPlatform hook, not by adapt_patch anymore. Bare e2e tests (no
+# engine, so the hook never fires in-process) call the same hook here, so
+# in-process registration matches the engine across device families: the
+# hook installs the 310P sampler dispatch instead of the NPU Triton table
+# on 310P. Engine-based e2e still registers in its subprocess via the hook.
+from vllm.triton_utils import HAS_TRITON  # noqa E402
+from vllm_ascend.device.hardware_profile import (  # noqa E402
+    DeviceAdaptorFamily,
+    get_current_hardware_profile,
+)
+from vllm_ascend.platform import NPUPlatform  # noqa E402
+
+
+def _resolve_override_site(key: str) -> tuple[Any, str]:
+    """Return the (host, attribute) one table key targets.
+
+    Mirrors the dispatcher's key resolution: the last dotted segment is
+    the attribute name, and an uppercase module part names a class
+    mount (module path plus class).
+    """
+    module_part, attr = key.rsplit(".", 1)
+    parts = module_part.split(".")
+    if parts[-1][:1].isupper():
+        return getattr(importlib.import_module(".".join(parts[:-1])), parts[-1]), attr
+    return importlib.import_module(module_part), attr
+
+
+def _snapshot_override_originals() -> set[int] | None:
+    """Identity snapshot of the table's originals, taken before registration.
+
+    Returns None when the table is not going to be installed (310P family
+    or Triton-less), mirroring the platform hook's registration gates, or
+    when registration already ran in this process: spawned engine workers
+    import this conftest through their worker extension qualname, which
+    WorkerWrapperBase.init_worker resolves only after firing the platform
+    registration hook, so the table sites already hold the replacements
+    there. Sweeping for those post-swap values would flag this repo's own
+    raw-swapped kernels as survivors. Only ids are kept, so the snapshot
+    itself holds no originals alive.
+    """
+    if not HAS_TRITON or (get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY):
+        return None
+    # Imported here (not at module level) for the same reason as in the
+    # tripwire below: gated environments never pull the FLA/KDA chain.
+    from vllm_ascend.triton_kernel_overrides import (
+        TRITON_KERNEL_OVERRIDES,
+        kernels_registered,
+    )
+
+    if kernels_registered():
+        # Already registered through the platform hook; no pre-registration
+        # originals exist to sweep for, and the installed check below still
+        # runs in this process.
+        return None
+    original_ids: set[int] = set()
+    for key in TRITON_KERNEL_OVERRIDES:
+        host, attr = _resolve_override_site(key)
+        original_ids.add(id(getattr(host, attr)))
+    return original_ids
+
+
+def _assert_kernel_overrides_installed() -> None:
+    """Every table entry must be installed at its defining site."""
+    # Imported here (not at module level) so 310P and Triton-less
+    # environments never pull the override table and its FLA/KDA import
+    # chain; the platform hook gates registration the same way.
+    from vllm.triton_utils.dispatcher import KernelOverride
+
+    from vllm_ascend.triton_kernel_overrides import TRITON_KERNEL_OVERRIDES
+
+    for key, impl in TRITON_KERNEL_OVERRIDES.items():
+        host, attr = _resolve_override_site(key)
+        installed = getattr(host, attr)
+        if hasattr(impl, "arg_names"):
+            # Raw swap: the dispatcher installs the kernel directly, never
+            # wrapped, so the site must hold our kernel object.
+            assert installed is impl, f"{key}: raw-swap value not installed directly: {installed!r}"
+        else:
+            # Plain callable: the dispatcher wraps it in a KernelOverride.
+            assert isinstance(installed, KernelOverride) and installed.func is impl, (
+                f"{key}: no KernelOverride delegating to the impl: {installed!r}"
+            )
+
+
+def _assert_no_originals_remain(original_ids: set[int]) -> None:
+    """No module namespace may still hold a pre-registration original.
+
+    The rebind at registration time covers every reference that existed
+    then, and setattr covers imports made after registration, so any
+    surviving original means a rebind missed its site -- that is the
+    failure mode behind registration-order concerns. Only module-level
+    namespaces are checked; instance attributes (e.g. warmup owners)
+    are covered by the e2e warmup path. The dispatcher's registry keeps
+    its originals inside a dict value, not as a module attribute, so it
+    does not trip this check.
+    """
+    for module in list(sys.modules.values()):
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        for attr, value in list(namespace.items()):
+            if id(value) in original_ids:
+                raise AssertionError(
+                    f"{getattr(module, '__name__', module)}.{attr} still holds a pre-registration original"
+                )
+
+
+_original_ids = _snapshot_override_originals()
+NPUPlatform.register_triton_kernel_overrides()
+
+# Routing tripwire over the whole override table: after registration,
+# every entry's defining-module attribute must carry our
+# implementation. Values that are themselves @triton.jit kernels are
+# swapped in directly (never wrapped), so the attribute must be our
+# kernel -- if not, a table value stopped being a Triton kernel and the
+# dispatcher silently wrapped it in KernelOverride instead. Plain
+# callables are wrapped, so the attribute must be a KernelOverride
+# delegating to our implementation (production resolves these names
+# through exactly those module attributes, see worker/v2/model_states/
+# mamba_hybrid.py for the precopy consumer). The no-originals sweep then
+# turns the ordering argument into a machine check: in this process the
+# conftest registers late (pytest has already imported most of the tree),
+# which is the worst case for stale references, and no module may hold
+# one after registration. Two skips: the 310P family never installs the
+# table (it gets the sampler dispatch instead), and a Triton-less
+# environment mirrors the platform hook's HAS_TRITON guard and skips
+# registration entirely. Spawned engine workers add a third, snapshot-only
+# skip: their init_worker fires the platform hook before resolving the
+# worker extension qualname that imports this conftest, so the snapshot is
+# None there and only the installed check runs.
+if HAS_TRITON and (get_current_hardware_profile().device_adaptor_family is not DeviceAdaptorFamily.COMPATIBILITY):
+    _assert_kernel_overrides_installed()
+    if _original_ids is not None:
+        _assert_no_originals_remain(_original_ids)
 
 from vllm.distributed.parallel_state import (  # noqa E402
     destroy_distributed_environment,
@@ -861,6 +999,9 @@ class DisaggEpdProxy(RemoteEPDServer):
 _DP_RUNNER_START_TIMEOUT_SECONDS = 900.0
 _DP_RUNNER_REQUEST_TIMEOUT_SECONDS = 900.0
 _DP_RUNNER_SHUTDOWN_TIMEOUT_SECONDS = 30.0
+_DP_RUNNER_LOG_ECHO_INTERVAL_SECONDS = 10.0
+_DP_RUNNER_LOG_TAIL_LINES = 200
+_DP_RUNNER_LOG_TAIL_BYTES = 256 * 1024
 
 
 def _split_data_parallel_indices(num_items: int, dp_size: int) -> list[list[int]]:
@@ -916,8 +1057,26 @@ def _normalize_score_inputs(text_1: str | list[str], text_2: str | list[str]) ->
     return list(text_1), list(text_2)
 
 
-def _run_vllm_runner_dp_worker(conn, llm_kwargs: dict[str, Any], dp_rank: int, dp_size: int, master_port: int) -> None:
+def _run_vllm_runner_dp_worker(
+    conn,
+    llm_kwargs: dict[str, Any],
+    dp_rank: int,
+    dp_size: int,
+    master_port: int,
+    log_path: str | None = None,
+) -> None:
     llm = None
+    log_handle = None
+    if log_path:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        log_handle = open(log_path, "a", encoding="utf-8", errors="replace")  # noqa: SIM115 - closed in finally
+        # Redirect the worker and every vLLM child it spawns to a real file.
+        # A surviving child must never keep the CI `pytest | tee` stdout pipe open.
+        os.dup2(log_handle.fileno(), 1)
+        os.dup2(log_handle.fileno(), 2)
+        with contextlib.suppress(Exception):
+            sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
+            sys.stderr.reconfigure(line_buffering=True)  # type: ignore[union-attr]
     try:
         os.environ["VLLM_DP_RANK"] = str(dp_rank)
         os.environ["VLLM_DP_RANK_LOCAL"] = str(dp_rank)
@@ -1021,6 +1180,9 @@ def _run_vllm_runner_dp_worker(conn, llm_kwargs: dict[str, Any], dp_rank: int, d
         cleanup_dist_env_and_memory()
         with contextlib.suppress(Exception):
             conn.close()
+        if log_handle is not None:
+            with contextlib.suppress(Exception):
+                log_handle.close()
 
 
 class VllmRunner:
@@ -1515,6 +1677,15 @@ class DPVllmRunner(VllmRunner):
             **kwargs,
         )
 
+        self._dp_log_dir = (
+            Path(tempfile.gettempdir()) / "vllm_dp_runner" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+        )
+        self._dp_log_dir.mkdir(parents=True, exist_ok=True)
+        self._dp_log_files: list[Path] = []
+        self._dp_echo_offsets: dict[Path, int] = {}
+        self._dp_echo_stop = threading.Event()
+        self._dp_echo_thread: threading.Thread | None = None
+
         cleanup_dist_env_and_memory()
         self._start_data_parallel_workers(llm_kwargs)
 
@@ -1572,20 +1743,27 @@ class DPVllmRunner(VllmRunner):
         try:
             for dp_rank in range(self._dp_size):
                 parent_conn, child_conn = ctx.Pipe()
+                log_file = self._dp_log_dir / f"rank-{dp_rank}.log"
                 proc = ctx.Process(
                     target=_run_vllm_runner_dp_worker,
-                    args=(child_conn, llm_kwargs, dp_rank, self._dp_size, master_port),
+                    args=(child_conn, llm_kwargs, dp_rank, self._dp_size, master_port, str(log_file)),
                 )
                 proc.start()
                 child_conn.close()
                 self._dp_parent_conns.append(parent_conn)
                 self._dp_processes.append(proc)
+                self._dp_log_files.append(log_file)
+
+            print(f"[dp_runner] per-rank engine logs: {self._dp_log_dir}", flush=True)
+            self._start_log_echo()
 
             for rank, conn in enumerate(self._dp_parent_conns):
                 if not conn.poll(self._dp_start_timeout):
+                    self._dump_rank_log(rank)
                     raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to start")
                 message = conn.recv()
                 if message["status"] != "ready":
+                    self._dump_rank_log(rank)
                     raise RuntimeError(
                         f"Failed to start data parallel worker {rank}:\n{message.get('traceback', 'unknown error')}"
                     )
@@ -1593,16 +1771,107 @@ class DPVllmRunner(VllmRunner):
             self._stop_data_parallel_workers()
             raise
 
+    def _start_log_echo(self) -> None:
+        if self._dp_echo_thread is not None:
+            return
+        self._dp_echo_stop.clear()
+        thread = threading.Thread(target=self._log_echo_loop, name="dp-rank-log-echo", daemon=True)
+        thread.start()
+        self._dp_echo_thread = thread
+
+    def _stop_log_echo(self) -> None:
+        self._dp_echo_stop.set()
+        thread = self._dp_echo_thread
+        if thread is not None:
+            thread.join(timeout=5)
+        self._dp_echo_thread = None
+
+    def _log_echo_loop(self) -> None:
+        while not self._dp_echo_stop.wait(_DP_RUNNER_LOG_ECHO_INTERVAL_SECONDS):
+            with contextlib.suppress(Exception):
+                self._echo_rank_logs_once()
+
+    def _echo_rank_logs_once(self) -> None:
+        """Print newly written DP rank log lines to stdout (CI visibility)."""
+        for rank, log_file in enumerate(self._dp_log_files):
+            try:
+                offset = self._dp_echo_offsets.get(log_file, 0)
+                with log_file.open("rb") as handle:
+                    handle.seek(offset)
+                    chunk = handle.read()
+            except OSError:
+                continue
+            if not chunk:
+                continue
+            cut = chunk.rfind(b"\n")
+            if cut < 0:
+                continue
+            complete = chunk[: cut + 1]
+            self._dp_echo_offsets[log_file] = offset + len(complete)
+            for line in complete.decode("utf-8", "replace").splitlines():
+                print(f"[dp{rank}] {line}", flush=True)
+
+    @staticmethod
+    def _read_log_tail(log_file: Path, max_lines: int = _DP_RUNNER_LOG_TAIL_LINES) -> str:
+        if max_lines <= 0:
+            return ""
+        try:
+            with log_file.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(size - _DP_RUNNER_LOG_TAIL_BYTES, 0))
+                content = handle.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+        return "\n".join(f"    {line}" for line in content.splitlines()[-max_lines:])
+
+    def _dump_rank_log(self, rank: int) -> None:
+        if rank < 0 or rank >= len(self._dp_log_files):
+            return
+        log_file = self._dp_log_files[rank]
+        print(f"[dp{rank}] engine log tail ({log_file}):", flush=True)
+        print(self._read_log_tail(log_file), flush=True)
+
+    @staticmethod
+    def _terminate_data_parallel_process(proc: Any) -> None:
+        """Terminate one DP worker and the whole vLLM process tree below it."""
+        try:
+            parent = psutil.Process(proc.pid)
+        except psutil.NoSuchProcess:
+            proc.join(timeout=1)
+            return
+        children: list[Any] = []
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            children = parent.children(recursive=True)
+        for child in children:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                child.terminate()
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            parent.terminate()
+        gone, alive = psutil.wait_procs([parent, *children], timeout=_DP_RUNNER_SHUTDOWN_TIMEOUT_SECONDS)
+        del gone
+        for child in alive:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                child.kill()
+        if alive:
+            psutil.wait_procs(alive, timeout=5)
+        proc.join(timeout=5)
+
     def _stop_data_parallel_workers(self) -> None:
         for conn in self._dp_parent_conns:
             with contextlib.suppress(Exception):
                 conn.send({"command": "shutdown"})
 
         for proc in self._dp_processes:
-            proc.join(timeout=_DP_RUNNER_SHUTDOWN_TIMEOUT_SECONDS)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=5)
+            if not proc.is_alive():
+                proc.join(timeout=1)
+                continue
+            print(f"[dp_runner] stopping data parallel worker pid={proc.pid}", flush=True)
+            self._terminate_data_parallel_process(proc)
+
+        with contextlib.suppress(Exception):
+            self._echo_rank_logs_once()
+        self._stop_log_echo()
 
         for conn in self._dp_parent_conns:
             with contextlib.suppress(Exception):
