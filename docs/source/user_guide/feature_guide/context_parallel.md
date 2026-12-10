@@ -38,7 +38,7 @@ PCP support is experimental. The following table shows the basic backend support
 
 KDA PCP requires its head count to be divisible by `TP × PCP`. Qwen3.8-Flash-Next PCP requires `DCP=1`, with GDN key/value head counts divisible by `TP × PCP`.
 
-### Decode Context Parallel
+### Decode Context Parallel { #decode-context-parallel }
 
 DCP supports eager and graph execution, prefix caching, chunked prefill, speculative decoding, P/D disaggregation, and stacking with PCP on the model and hardware combinations documented by vLLM Ascend. The following table shows whether each feature can be combined with DCP across devices and attention backends:
 
@@ -52,7 +52,7 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 | 950PR&950DT Products | MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
 | 950PR&950DT Products | GQA | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported |
 | 950PR&950DT Products | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
-| 950DT | KDA + SFA/KPool (GLM-5.3-Flash, experimental) | Chunked Prefill | Unverified | Eager Prefill with `FULL_DECODE_ONLY` on DCP1 Decode | `MooncakeConnectorV2` Pull | MTP; ReplaySSM requires DCP1 | Prefill TP1/PCP8/DCP8 |
+| 950PR&950DT Products | KDA + SFA/KPool (GLM-5.3-Flash, experimental) | Chunked Prefill | Local HBM prefix caching | Eager | Unverified | MTP (ReplaySSM requires DCP1) | DCP = PCP or TP × PCP |
 | 950PR&950DT Products | KDA + MLA (Kimi-K3) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | Unverified |
 | 950PR&950DT Products | KDA + SFA (Kimi-K3.1-Pro) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility |
 
@@ -61,7 +61,7 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 
 ## Usage { #usage }
 
-### Prefill Context Parallel
+### Prefill Context Parallel { #pcp-usage }
 
 Set `prefill_context_parallel_size` to the number of PCP ranks:
 
@@ -146,7 +146,7 @@ For either method, remove `--enforce-eager` and add the following option to use 
 - Adaptive verification is not supported with PCP speculative decoding.
 - Dynamic draft lengths are outside the currently validated scope.
 
-### Decode Context Parallel
+### Decode Context Parallel { #dcp-usage }
 
 #### Standalone DCP (PCP=1)
 
@@ -180,9 +180,9 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 
-GLM-5.3-Flash stores completed indexer pools on the same DCP rank as their attention KV. Decode merges rank-local top-k pool candidates, expands them to global token indices and appends each query's unpooled tail. Prefill gathers the active compressed pages it needs for local queries. Use the same KPool layout on both P/D endpoints.
+GLM-5.3-Flash shards completed KPool indexer pages with their attention KV. When local prefix caching is enabled, chunked prefill retains KDA checkpoints at reusable hash-block boundaries inside a DCP attention page. The experimental GLM configuration targets 950DT.
 
-#### KV-cache Transfer
+#### KV-cache Transfer { #kv-cache-transfer }
 
 These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.
 

@@ -235,9 +235,9 @@ def test_sparse_index_kpool_materializes_reusable_dcp_checkpoint(prompt_tokens, 
     ("prompt_tokens", "checkpoint"),
     [(14_756, 13_056), (117_975, 117_504), (13_056, 10_880)],
 )
-def test_pull_producer_apc_materializes_kda_checkpoint(dcp_size, prompt_tokens, checkpoint):
-    scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True, uses_sparse_index_kpool=True)
-    scheduler.vllm_config.kv_transfer_config.kv_connector = "MooncakeConnectorV2"
+@pytest.mark.parametrize("is_consumer", [None, False], ids=["standalone", "prefill_producer"])
+def test_chunked_prefill_materializes_apc_checkpoint(dcp_size, prompt_tokens, checkpoint, is_consumer):
+    scheduler = _scheduler(is_kv_consumer=is_consumer, is_kv_producer=True, uses_sparse_index_kpool=True)
     scheduler.cache_config.enable_prefix_caching = True
     scheduler.mamba_partial_cache_hit = True
     scheduler.hash_block_size = scheduler.cache_config.block_size = 2_176
@@ -256,6 +256,8 @@ def test_pull_producer_apc_materializes_kda_checkpoint(dcp_size, prompt_tokens, 
 
     # Even an exactly aligned prompt reserves one token for logit recomputation.
     assert checkpoint in chunk_ends
+    if prompt_tokens > 35_000:
+        assert len(chunk_ends) >= 4
 
 
 def test_sparse_index_kpool_does_not_round_small_chunk_to_zero():

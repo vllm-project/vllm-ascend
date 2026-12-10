@@ -164,7 +164,7 @@ to the corresponding model deployment guide.
 Mooncake block-key layerwise pooling supports standalone DCP
 (`prefill_context_parallel_size=1`, `decode_context_parallel_size>1`) with the
 same TP/PP/DCP topology and PP layer partition on both sides. See the
-[Context Parallel Guide](context_parallel.md#decode-context-parallel) for the
+[Context Parallel Guide](context_parallel.md#dcp-usage) for the
 topology constraints. Keys append `@dcp_size:N@dcp_rank:R`; DCP=1 keys are
 unchanged. A block is a hit only after every PP stage and DCP rank committed it.
 
