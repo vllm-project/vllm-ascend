@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
@@ -72,6 +73,8 @@ def _make_glm_runtime(
             cache_dtype=cache_dtype,
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=0,
+            enable_extensible_kv_cache=False,
+            kv_cache_layout=None,
             get_resolved_kv_cache_layout=lambda: layout,
         ),
         parallel_config=SimpleNamespace(
@@ -147,7 +150,12 @@ def _allocate_unified(
         patch.object(attn_utils, "_allocate_kv_cache", side_effect=AssertionError("Must not use legacy allocator")),
         patch.object(attn_utils, "_reshape_kv_cache_v2", side_effect=AssertionError("Must not use legacy reshape")),
     ):
-        caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
+        caches = attn_utils.allocate_kv_cache_main(
+            config,
+            torch.device("cpu"),
+            runtime.cache_config.get_resolved_kv_cache_layout(),
+            sizes,
+        )
         allocator.assert_called_once_with(size, 2 * 1024 * 1024, torch.device("cpu"))
     return raw, caches
 
@@ -794,6 +802,66 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
     if dst_block > 0:
         assert torch.all(key[:dst_block] == 33)
         assert torch.all(scale[:dst_block].view(torch.uint8) == 33)
+
+
+def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
+    import vllm.envs as vllm_envs
+    from vllm.v1.attention.backends.utils import (
+        get_supported_kv_cache_layouts,
+        resolve_kv_cache_layout,
+    )
+
+    for backend in (AscendSFABackend, AscendSFAIndexerBackend, AscendDSABackend):
+        assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    main_spec = AscendMLAAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=16,
+        num_query_heads=16,
+        dtype=torch.bfloat16,
+        kv_lora_rank=12,
+        qk_rope_head_dim=4,
+    )
+    indexer_spec = AscendSFAIndexerCacheSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.int8,
+        scale_dim=1,
+        scale_dtype=torch.float16,
+        cache_sparse_li_c8=True,
+    )
+    specs = {
+        "model.layers.0.self_attn.attn": main_spec,
+        "model.layers.0.self_attn.indexer.k_cache": indexer_spec,
+    }
+    worker_layouts = [
+        [layout.name for layout in get_supported_kv_cache_layouts([AscendSFABackend, AscendSFAIndexerBackend])]
+    ]
+
+    # Default (unset env, no connector) keeps LBNHC first.
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
+    default_runtime = _make_glm_runtime()
+    assert resolve_kv_cache_layout(default_runtime, worker_layouts, specs.values()) is KVCacheLayout.LBNHC
+    assert default_runtime.cache_config.kv_cache_layout == "LBNHC"
+
+    # Explicit VLLM_KV_CACHE_LAYOUT=HND (used by GLM5.2/GLM5.3 configs) resolves
+    # to LBHNC and materializes the same contiguous [B, N, 1, D] views.
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "HND")
+    hnd_runtime = _make_glm_runtime(layout=KVCacheLayout.LBHNC)
+    resolved = resolve_kv_cache_layout(hnd_runtime, worker_layouts, specs.values())
+    assert resolved is KVCacheLayout.LBHNC
+    assert hnd_runtime.cache_config.kv_cache_layout == "LBHNC"
+
+    config = _build_glm_plan(hnd_runtime, specs, num_blocks=3)
+    _, caches = _allocate_unified(config, hnd_runtime)
+    nope_view, rope_view = caches["model.layers.0.self_attn.attn"]
+    key_view, scale_view = caches["model.layers.0.self_attn.indexer.k_cache"]
+    assert nope_view.shape == (3, 4, 1, 12)
+    assert rope_view.shape == (3, 4, 1, 4)
+    assert key_view.shape == (3, 4, 1, 8)
+    assert scale_view.shape == (3, 4, 1, 1)
 
 
 def test_ascend_attention_runtime_shapes_rejects_subclasses_and_supports_hnd():
