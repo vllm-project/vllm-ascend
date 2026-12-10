@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Block-form verification for GLM KDA RecoverSSM."""
+"""Chunked verification for GLM KDA RecoverSSM."""
 
 from dataclasses import dataclass
 
@@ -9,25 +9,25 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
-BLOCK_VERIFY_MIN_WINDOW = 3
-BLOCK_VERIFY_MAX_WINDOW = 6
-BLOCK_VERIFY_HEAD_DIM = 128
-BLOCK_VERIFY_HEAD_COUNTS = (8, 16, 32, 64)
-BLOCK_VERIFY_MIN_REQUEST_HEADS = 128
+CHUNKED_VERIFY_MIN_WINDOW = 3
+CHUNKED_VERIFY_MAX_WINDOW = 6
+CHUNKED_VERIFY_HEAD_DIM = 128
+CHUNKED_VERIFY_HEAD_COUNTS = (8, 16, 32, 64)
+CHUNKED_VERIFY_MIN_REQUEST_HEADS = 128
 _TOKEN_TILE = 8
 _PROBE_WIDTH = 4 * _TOKEN_TILE
 
 
 def _supports_request_grid(batch: int, heads: int, window: int) -> bool:
     return (
-        BLOCK_VERIFY_MIN_WINDOW <= window <= BLOCK_VERIFY_MAX_WINDOW
-        and heads in BLOCK_VERIFY_HEAD_COUNTS
-        and batch * heads >= BLOCK_VERIFY_MIN_REQUEST_HEADS
+        CHUNKED_VERIFY_MIN_WINDOW <= window <= CHUNKED_VERIFY_MAX_WINDOW
+        and heads in CHUNKED_VERIFY_HEAD_COUNTS
+        and batch * heads >= CHUNKED_VERIFY_MIN_REQUEST_HEADS
     )
 
 
 @triton.jit
-def _prepare_block_verify(
+def _prepare_chunked_verify(
     query_ptr,
     key_ptr,
     gate_ptr,
@@ -109,7 +109,7 @@ def _prepare_block_verify(
 
 
 @triton.jit
-def _project_block_verify(
+def _project_chunked_verify(
     state,
     page_ids,
     probes,
@@ -141,7 +141,7 @@ def _project_block_verify(
 
 
 @triton.jit
-def _solve_block_verify(
+def _solve_chunked_verify(
     key,
     value,
     rates_ptr,
@@ -211,7 +211,7 @@ def _solve_block_verify(
 
 
 @dataclass(frozen=True)
-class KDABlockVerifyWorkspace:
+class KDAChunkedVerifyWorkspace:
     max_requests: int
     heads: int
     probes: torch.Tensor
@@ -220,13 +220,13 @@ class KDABlockVerifyWorkspace:
     rates: torch.Tensor
 
     @classmethod
-    def allocate(cls, max_requests: int, heads: int, device: torch.device) -> "KDABlockVerifyWorkspace":
+    def allocate(cls, max_requests: int, heads: int, device: torch.device) -> "KDAChunkedVerifyWorkspace":
         items = max_requests * heads
         return cls(
             max_requests,
             heads,
-            torch.empty((items, BLOCK_VERIFY_HEAD_DIM, _PROBE_WIDTH), dtype=torch.bfloat16, device=device),
-            torch.empty((items, _PROBE_WIDTH, BLOCK_VERIFY_HEAD_DIM), dtype=torch.float32, device=device),
+            torch.empty((items, CHUNKED_VERIFY_HEAD_DIM, _PROBE_WIDTH), dtype=torch.bfloat16, device=device),
+            torch.empty((items, _PROBE_WIDTH, CHUNKED_VERIFY_HEAD_DIM), dtype=torch.float32, device=device),
             torch.empty((items, 2, _TOKEN_TILE, _TOKEN_TILE), dtype=torch.float32, device=device),
             torch.empty((items, _TOKEN_TILE), dtype=torch.float32, device=device),
         )
@@ -234,7 +234,7 @@ class KDABlockVerifyWorkspace:
     @classmethod
     def for_worker(
         cls, max_requests: int, heads: int, device: torch.device, *, window: int
-    ) -> "KDABlockVerifyWorkspace | None":
+    ) -> "KDAChunkedVerifyWorkspace | None":
         if not _supports_request_grid(max_requests, heads, window):
             return None
         # Keep graph-visible addresses stable and share one allocation across KDA layers.
@@ -255,8 +255,8 @@ class KDABlockVerifyWorkspace:
     ) -> bool:
         return (
             _supports_request_grid(batch, self.heads, window)
-            and q.shape[2:] == (self.heads, BLOCK_VERIFY_HEAD_DIM)
-            and v.shape[-1] == BLOCK_VERIFY_HEAD_DIM
+            and q.shape[2:] == (self.heads, CHUNKED_VERIFY_HEAD_DIM)
+            and v.shape[-1] == CHUNKED_VERIFY_HEAD_DIM
             and q.dtype == k.dtype == v.dtype == checkpoint.dtype == torch.bfloat16
             and checkpoint.shape[0] > 0
             and self.probes.device == q.device
@@ -266,7 +266,7 @@ class KDABlockVerifyWorkspace:
         )
 
 
-def launch_kda_block_verify(
+def launch_kda_chunked_verify(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -281,7 +281,7 @@ def launch_kda_block_verify(
     offsets: torch.Tensor,
     pages: torch.Tensor,
     out: torch.Tensor,
-    workspace: KDABlockVerifyWorkspace,
+    workspace: KDAChunkedVerifyWorkspace,
     *,
     batch: int,
     window: int,
@@ -290,8 +290,8 @@ def launch_kda_block_verify(
 ) -> None:
     grid = (batch * workspace.heads,)
     heads = workspace.heads
-    dim = BLOCK_VERIFY_HEAD_DIM
-    _prepare_block_verify[grid](
+    dim = CHUNKED_VERIFY_HEAD_DIM
+    _prepare_chunked_verify[grid](
         q,
         k,
         gate,
@@ -319,7 +319,7 @@ def launch_kda_block_verify(
         lower_bound,
         NULL_BLOCK_ID,
     )
-    _project_block_verify[grid](
+    _project_chunked_verify[grid](
         checkpoint,
         pages,
         workspace.probes,
@@ -331,7 +331,7 @@ def launch_kda_block_verify(
         _PROBE_WIDTH,
         NULL_BLOCK_ID,
     )
-    _solve_block_verify[grid](
+    _solve_chunked_verify[grid](
         k,
         v,
         workspace.rates,

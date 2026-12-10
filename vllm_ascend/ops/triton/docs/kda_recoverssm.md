@@ -442,37 +442,4 @@ context and commit accepted prefixes. Model activation and configuration are
 described in the model-specific feature guide. The operator test does not
 establish model dataset accuracy or serving performance.
 
-### Block verification for MTP2–5
-
-This opt-in GLM path implements the same verify/commit contract as the
-recurrent kernel. Let $G_t$ be the elementwise product of decays through
-token $t$. The first stage computes normalized queries/keys and the
-two triangular coefficient matrices. Each temporary probe $G_t k_t$
-and $G_t q_t$ is stored as the sum of two BF16 values. The Cube projects
-both parts against the BF16 checkpoint with FP32 accumulation. The
-last stage sums the parts, solves the triangular system for the configured
-window, and writes outputs and correction records. Block verification
-populates the required decay and normalized-key caches read by the existing
-Commit path. It writes raw keys in the key/gate records and leaves the raw
-gate slots untouched.
-
-The wrapper honors the original token, page, and record strides.
-Short rows use their actual query offsets. Null-page rows write zero
-outputs and preserve their record buffers. The kernels do not write
-the recurrent checkpoint. The existing post-sampling commit consumes
-the same records and writes only the accepted prefix.
-
-The block path supports a configured window of 3–6 tokens (MTP2–5), BF16
-inputs/state, a bounded GLM gate in [-5, 0), head dimension 128, 8/16/32/64
-local heads, and at least 128 request-head pairs. Before graph capture, an
-eligible worker reserves one shared
-workspace per worker sized to the scheduler's `max_num_seqs`. The
-workspace uses 25,120 bytes per configured request slot per local head.
-Shape and dtype checks require no device-to-host synchronization. Cases
-outside the qualified shape or workspace capacity use the recurrent
-implementation.
-
-Run `test_kda_recoverssm_block_verify_npu.py` in the single-card Triton
-nightly suite for accuracy. The chunked recurrence formulation is based on the
-public GLM RecoverSSM prototype in
-[vLLM #66551](https://github.com/vllm-project/vllm/pull/66551).
+See [KDA RecoverSSM Chunked Verify](kda_chunked_verify.md) for the Atlas A3 verify path.

@@ -10,14 +10,14 @@ from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
 from vllm_ascend.ops.triton.kda.recoverssm import allocate_kda_verify_caches
 
 if TYPE_CHECKING:
-    from vllm_ascend.ops.triton.kda.block_verify import KDABlockVerifyWorkspace
+    from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 
 
 @dataclass(frozen=True)
 class AscendKDARecords(KDARecoverSSMRecords):
     decay_cache: torch.Tensor
     normalized_key_cache: torch.Tensor
-    block_workspace: "KDABlockVerifyWorkspace | None" = None
+    chunked_workspace: "KDAChunkedVerifyWorkspace | None" = None
 
     @classmethod
     def allocate(
@@ -29,8 +29,8 @@ class AscendKDARecords(KDARecoverSSMRecords):
         dtype: torch.dtype,
         device: torch.device,
         *,
-        block_workspace: "KDABlockVerifyWorkspace | None" = None,
+        chunked_workspace: "KDAChunkedVerifyWorkspace | None" = None,
     ) -> "AscendKDARecords":
         records = KDARecoverSSMRecords.allocate(max_num_reqs, num_heads, spec_query_len, head_dim, dtype, device)
         decay, normalized_key = allocate_kda_verify_caches(records.key_gate)
-        return cls(records.correction, records.key_gate, decay, normalized_key, block_workspace=block_workspace)
+        return cls(records.correction, records.key_gate, decay, normalized_key, chunked_workspace=chunked_workspace)
