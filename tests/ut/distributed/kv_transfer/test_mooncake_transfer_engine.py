@@ -97,13 +97,15 @@ class TestGlobalTE(unittest.TestCase):
             global_te.register_buffer([4096], [512])
             old.unregister_memory.return_value = 0
             global_te.unregister_buffer()
+            # This branch admits late registrations, so the staging buffer is
+            # registered on the old engine too and must move to the rebuilt one.
             global_te.register_buffer([8192], [1024])
-            self.assertEqual(global_te.release_engine_and_registrations(), [(4096, 512)])
+            self.assertEqual(global_te.release_engine_and_registrations(), [(4096, 512), (8192, 1024)])
             self.assertFalse(global_te._unregistered_ptrs)
             self.assertEqual(global_te.registered_buffers, [])
             self.assertIs(global_te.get_transfer_engine("localhost", None), new)
-            global_te.register_buffer([4096], [512])
-            new.register_memory.assert_called_once_with(4096, 512)
+            global_te.register_buffer([4096, 8192], [512, 1024])
+            self.assertEqual(new.register_memory.call_args_list, [call(4096, 512), call(8192, 1024)])
 
     def test_failed_initialization_is_not_retried(self):
         for failure in (-1, RuntimeError("native initialization failed")):
