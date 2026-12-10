@@ -1,0 +1,12 @@
+pr: 25575
+entries:
+  - category: feature
+    text: >-
+      GLM-5.3-Flash W8A8 checkpoints that quantize the KDA input projection now
+      load and serve. The q/k/v projection runs quantized while the low-rank
+      gates stay in BF16; before this change loading such a checkpoint failed
+      because the fused KDA input projection had no quantized parameter for the
+      q/k/v scales. Checkpoints that keep the KDA projection in floating point
+      are unchanged.
+    model: GLM-5.3-Flash
+    hardware: [A2, A3]

@@ -143,6 +143,26 @@ def _get_kda_parallel_rank(tp_group, pcp_group) -> int:
     return tp_group.rank_in_group * pcp_group.world_size + pcp_group.rank_in_group
 
 
+def _uses_glm_mixed_kda_projection(quant_config, vllm_config: VllmConfig, prefix: str) -> bool:
+    """Whether the checkpoint quantizes only the KDA q/k/v half of the pack.
+
+    GLM fuses q, k, v, b, f_a and g_a into one ``in_proj_qkvbfg_a`` GEMM.
+    ModelSlim W8A8 checkpoints quantize q/k/v while keeping every gate in
+    floating point, which a single quantization method cannot represent, so the
+    layer must split that pack.  Checkpoints without that layout (BF16, or FP8
+    checkpoints that omit the KDA scales) keep the fused projection.
+    """
+    checker = getattr(quant_config, "uses_glm5_next_mixed_kda_projection", None)
+    if not callable(checker):
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None) or getattr(model_config, "hf_text_config", None)
+    model_type = getattr(hf_config, "model_type", "")
+    # Compare against True so a stub or mock quantization config cannot select the
+    # split path by accident.
+    return checker(f"{prefix}.in_proj_qkvbfg_a", model_type) is True
+
+
 class PCPColumnParallelLinear(ColumnParallelLinear):
     """Column-parallel projection using combined TP and PCP head shards."""
 
@@ -355,6 +375,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     num_heads: int
     conv_size: int
     _merged_conv_weight: torch.Tensor | None
+    # Floating-point b/f_a/g_a half of a split KDA input projection.
+    in_proj_bfg_a: MergedColumnParallelLinear | None
 
     def get_state_dtype(
         self,
@@ -445,26 +467,66 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             merged_linear = PCPGlm5NextMergedColumnParallelLinear
             merged_linear_kwargs["tp_group"] = group
 
-        # Merge q, k, v, b, f_a, g_a projections into one GEMM (6→1 launches).
-        # Order matches checkpoint's fused_qkvbfg_a_proj convention.
-        # Shards 4 (f_a) and 5 (g_a) are replicated across head-sharding ranks.
-        self.in_proj_qkvbfg_a = merged_linear(
-            self.hidden_size,
-            [
-                projection_size,  # q (shard 0)
-                projection_size,  # k (shard 1)
-                projection_size,  # v (shard 2)
-                self.num_heads,  # b (shard 3)
-                self.head_dim,  # f_a (shard 4, replicated)
-                self.head_dim,  # g_a (shard 5, replicated)
-            ],
-            replicated_shard_ids=(4, 5),
-            tp_size=projection_tp_size,
-            bias=False,
-            quant_config=self.quant_config,
-            prefix=f"{prefix}.in_proj_qkvbfg_a",
-            **merged_linear_kwargs,
-        )
+        # ModelSlim W8A8 checkpoints quantize only q/k/v and keep b/f_a/g_a in
+        # floating point. One quantization method cannot represent that pack, so
+        # split it into a quantized q/k/v half and a float gate half.
+        self.uses_mixed_projection = _uses_glm_mixed_kda_projection(saved_quant_config, vllm_config, prefix)
+        # Floating-point gate half; only allocated on the mixed-projection path.
+        self.in_proj_bfg_a = None
+
+        if self.uses_mixed_projection:
+            # Quantized q/k/v half. The attribute keeps the fused name because
+            # the KDA input-projection TP layout and the weight loaders address
+            # ``in_proj_qkvbfg_a`` by attribute; only the quantization lookup
+            # prefix narrows to the q/k/v shard names.
+            self.in_proj_qkvbfg_a = merged_linear(
+                self.hidden_size,
+                [projection_size] * 3,
+                replicated_shard_ids=(),
+                tp_size=projection_tp_size,
+                bias=False,
+                quant_config=saved_quant_config,
+                prefix=f"{prefix}.in_proj_qkv",
+                **merged_linear_kwargs,
+            )
+            # Floating-point gate half: b plus the replicated low-rank f_a/g_a.
+            # The checkpoint stores them unquantized, so they take no
+            # quant_config and stay in the activation dtype.
+            self.in_proj_bfg_a = merged_linear(
+                self.hidden_size,
+                [
+                    self.num_heads,  # b (shard 0)
+                    self.head_dim,  # f_a (shard 1, replicated)
+                    self.head_dim,  # g_a (shard 2, replicated)
+                ],
+                replicated_shard_ids=(1, 2),
+                tp_size=projection_tp_size,
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.in_proj_bfg_a",
+                **merged_linear_kwargs,
+            )
+        else:
+            # Merge q, k, v, b, f_a, g_a projections into one GEMM (6→1 launches).
+            # Order matches checkpoint's fused_qkvbfg_a_proj convention.
+            # Shards 4 (f_a) and 5 (g_a) are replicated across head-sharding ranks.
+            self.in_proj_qkvbfg_a = merged_linear(
+                self.hidden_size,
+                [
+                    projection_size,  # q (shard 0)
+                    projection_size,  # k (shard 1)
+                    projection_size,  # v (shard 2)
+                    self.num_heads,  # b (shard 3)
+                    self.head_dim,  # f_a (shard 4, replicated)
+                    self.head_dim,  # g_a (shard 5, replicated)
+                ],
+                replicated_shard_ids=(4, 5),
+                tp_size=projection_tp_size,
+                bias=False,
+                quant_config=self.quant_config,
+                prefix=f"{prefix}.in_proj_qkvbfg_a",
+                **merged_linear_kwargs,
+            )
 
         self.f_b_proj = column_linear(
             self.head_dim,
@@ -626,17 +688,31 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
             num_tokens = hidden_states.size(0)
-            # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
-            projected = self.in_proj_qkvbfg_a(hidden_states)[0]
-            qkv, beta_raw, f_a, g_a = projected.split(
-                [
-                    3 * self.local_projection_size,
-                    self.local_num_heads,
-                    self.head_dim,
-                    self.head_dim,
-                ],
-                dim=-1,
-            )
+            if self.uses_mixed_projection:
+                # Two GEMMs instead of one: the quantized q/k/v half and the
+                # floating-point b/f_a/g_a gate half cannot share a pack.
+                assert self.in_proj_bfg_a is not None
+                qkv = self.in_proj_qkvbfg_a(hidden_states)[0]
+                beta_raw, f_a, g_a = self.in_proj_bfg_a(hidden_states)[0].split(
+                    [
+                        self.local_num_heads,
+                        self.head_dim,
+                        self.head_dim,
+                    ],
+                    dim=-1,
+                )
+            else:
+                # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
+                projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+                qkv, beta_raw, f_a, g_a = projected.split(
+                    [
+                        3 * self.local_projection_size,
+                        self.local_num_heads,
+                        self.head_dim,
+                        self.head_dim,
+                    ],
+                    dim=-1,
+                )
 
             # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
             # at load (SIGMOID_BETA), and only the chunked prefill path needs the

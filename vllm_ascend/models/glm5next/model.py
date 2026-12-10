@@ -808,6 +808,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
     # Entries are (name, weight) or (name, weight, kwargs); the optional third
     # element carries per-weight loader arguments used by the fused FP8 paths.
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
+        params_dict = dict(self.named_parameters())
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             (".conv1d", ".q_conv1d", 0),
@@ -821,14 +822,26 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             # Indexer: fuse wk and weights_proj
             (".wk_weights_proj", ".wk", 0),
             (".wk_weights_proj", ".weights_proj", 1),
-            # KDA: merge q, k, v, b, f_a, g_a projections into one GEMM
+            # KDA: q, k, v always share one projection, quantized or not.
             (".in_proj_qkvbfg_a", ".q_proj", 0),
             (".in_proj_qkvbfg_a", ".k_proj", 1),
             (".in_proj_qkvbfg_a", ".v_proj", 2),
-            (".in_proj_qkvbfg_a", ".b_proj", 3),
-            (".in_proj_qkvbfg_a", ".f_a_proj", 4),
-            (".in_proj_qkvbfg_a", ".g_a_proj", 5),
         ]
+        # ModelSlim W8A8 checkpoints quantize only q/k/v, so the KDA layer splits
+        # its pack and b/f_a/g_a live in a separate floating-point projection.
+        if any(name.endswith(".in_proj_bfg_a.weight") for name in params_dict):
+            stacked_params_mapping += [
+                (".in_proj_bfg_a", ".b_proj", 0),
+                (".in_proj_bfg_a", ".f_a_proj", 1),
+                (".in_proj_bfg_a", ".g_a_proj", 2),
+            ]
+        else:
+            # Otherwise all six shards merge into one GEMM.
+            stacked_params_mapping += [
+                (".in_proj_qkvbfg_a", ".b_proj", 3),
+                (".in_proj_qkvbfg_a", ".f_a_proj", 4),
+                (".in_proj_qkvbfg_a", ".g_a_proj", 5),
+            ]
         if _is_moe(self.config):
             # Params for weights, fp8 weight scales, fp8 activation scales
             # (param_name, weight_name, expert_id, shard_id)
@@ -850,7 +863,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             )
         else:
             expert_params_mapping = []
-        params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
         # Reordering loaders can split an FP8 indexer wk weight/scale pair

@@ -172,18 +172,24 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
     # GLM-5.3-Flash (glm5_next): KDA layers ship a fused q/k/v/b/f_a/g_a
     # projection; sparse-MLA layers keep the DeepSeek-style q_a/kv_a pair.
     # Native HF FP8 checkpoints leave the KDA projections in bf16 via
-    # modules_to_not_convert; this mapping is for ModelSlim w8a8 later.
+    # modules_to_not_convert.  ModelSlim W8A8 checkpoints instead quantize only
+    # q/k/v and keep every gate in floating point, which one quantization method
+    # cannot represent, so the KDA layer splits that pack into ``in_proj_qkv``
+    # (quantized) and ``in_proj_bfg_a`` (floating point).  Only the quantized
+    # half needs a mapping here; the float half stays unquantized.
     "glm5_next": {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
+        "in_proj_qkv": ["q_proj", "k_proj", "v_proj"],
     },
     "glm5_next_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
+        "in_proj_qkv": ["q_proj", "k_proj", "v_proj"],
     },
     "deepseek_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -709,6 +715,55 @@ class AscendModelSlimConfig(QuantizationConfig):
             quant_types.append(self.quant_description.get(key) if key is not None else None)
         # Missing descriptions retain the ordinary packed-layer validation.
         return None not in quant_types and quant_types[0] == quant_types[1] and quant_types[0] != quant_types[2]
+
+    def uses_glm5_next_mixed_kda_projection(self, prefix: str, model_type: str) -> bool:
+        """Return whether GLM-5.3-Flash's packed KDA input must be split.
+
+        GLM packs q/k/v plus the low-rank gates b/f_a/g_a into one
+        ``in_proj_qkvbfg_a`` GEMM.  ModelSlim W8A8 checkpoints quantize only
+        q/k/v and keep every gate in floating point, which a single quantization
+        method cannot represent, so the KDA layer splits that pack into a
+        quantized ``in_proj_qkv`` half and a floating-point ``in_proj_bfg_a``
+        half.  Only accept that known layout here; checkpoints without KDA
+        quantization metadata (BF16, or FP8 assets that omit the KDA scales)
+        keep the fused projection.
+        """
+        suffix = ".in_proj_qkvbfg_a"
+        attention_prefix = prefix[: -len(suffix)] if prefix.endswith(suffix) else prefix
+        qkv_types = {
+            self._glm5_next_kda_shard_quant_type(attention_prefix, name, model_type)
+            for name in ("q_proj", "k_proj", "v_proj")
+        }
+        gate_types = {
+            self._glm5_next_kda_shard_quant_type(attention_prefix, name, model_type)
+            for name in ("b_proj", "f_a_proj", "g_a_proj")
+        }
+        if len(qkv_types) != 1 or None in qkv_types or qkv_types == {"FLOAT"}:
+            return False
+        # An omitted gate entry carries no quantization metadata either, so the
+        # gate tensor stays in its checkpoint dtype just like an explicit FLOAT.
+        if gate_types <= {"FLOAT", None}:
+            return True
+        raise ValueError(
+            f"GLM KDA input projection at {attention_prefix} quantizes q/k/v and its "
+            f"b/f_a/g_a gates as one pack ({sorted(map(str, gate_types))}); the fused "
+            "projection is built without a quantization config, so the gates must stay "
+            "floating point in the checkpoint."
+        )
+
+    def _glm5_next_kda_shard_quant_type(self, attention_prefix: str, name: str, model_type: str) -> str | None:
+        """Resolve one KDA shard's quant type across both checkpoint namings.
+
+        ModelSlim groups the forget-gate tensors (``f_a_proj``/``f_b_proj``)
+        under a ``forget_gate`` infix that the runtime KDA module flattens away,
+        while ``b_proj``/``g_a_proj`` stay flat.  Try both spellings so the
+        caller does not have to know which shard carries the infix.
+        """
+        for shard_name in (f"{attention_prefix}.{name}", f"{attention_prefix}.forget_gate.{name}"):
+            key = _find_quant_description_key(self.quant_description, self.quant_prefix_mapper(model_type, shard_name))
+            if key is not None:
+                return self.quant_description[key]
+        return None
 
     def _has_quant_weight(self, prefix: str) -> bool:
         if _find_quant_description_key(self.quant_description, prefix) is not None:
