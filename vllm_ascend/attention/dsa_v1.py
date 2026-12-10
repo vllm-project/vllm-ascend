@@ -102,9 +102,10 @@ else:
 
 SAS_METADATA_BUFFER_SIZE = 1024
 QLI_METADATA_BUFFER_SIZE = 1024
-# The packaged CANN indexer operator (MXFP4 cache) carries its own metadata
-# layout with 2048 int32 words; it cannot be mixed with the in-tree one.
-CANN_QLI_METADATA_BUFFER_SIZE = 2048
+# Metadata word counts belong to the operator ABI, not to the cache dtype: the
+# in-tree operator validates exactly 1024 words, while the packaged pair
+# declares up to 2048 (its current builds publish 1024 and accept either).
+QLI_METADATA_ABI_SIZES = {"in_tree": QLI_METADATA_BUFFER_SIZE, "packaged": 2048}
 
 
 class OProjBufferPool:
@@ -2029,17 +2030,26 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             supports_dcp_with_varlen=supports_dcp_with_varlen,
         )
         # The metadata producer must belong to the same operator family as the
-        # consumer: MXFP4 uses the packaged CANN pair, whose layout is wider.
+        # consumer. The buffer size follows that family's ABI (the in-tree
+        # operator validates exactly 1024 words, the packaged pair declares up
+        # to 2048); it is never derived from the cache dtype.
         self.indexer_layout = layout_from_indexer_spec(kv_cache_spec)
-        self.qli_metadata_size = (
-            CANN_QLI_METADATA_BUFFER_SIZE if self.indexer_layout.mxfp4 else QLI_METADATA_BUFFER_SIZE
-        )
         if self.qli_metadata_buffer.numel() != self.qli_metadata_size:
             # Allocated before any deferred task captures the buffer id.
             self.qli_metadata_buffer = torch.zeros(self.qli_metadata_size, dtype=torch.int32, device=self.device)
 
     def _get_indexer_layout(self):
         return getattr(self, "indexer_layout", None) or layout_from_indexer_spec(self.kv_cache_spec)
+
+    @property
+    def qli_metadata_abi(self) -> str:
+        """Operator ABI that produces and consumes this builder's metadata."""
+        return self._get_indexer_layout().metadata_abi
+
+    @property
+    def qli_metadata_size(self) -> int:
+        """Metadata words the bound operator ABI validates, independent of dtype."""
+        return QLI_METADATA_ABI_SIZES[self.qli_metadata_abi]
 
     def _build_qli_metadata(
         self,
@@ -2076,10 +2086,16 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             )
             metadata_cache["qli"] = qli_metadata
 
-        if qli_metadata.numel() > self.qli_metadata_buffer.numel():
+        metadata_size = self.qli_metadata_size
+        if self.qli_metadata_buffer.numel() != metadata_size:
             raise RuntimeError(
-                f"QLI metadata for the {layout.name!r} indexer cache needs {qli_metadata.numel()} int32 words, "
-                f"but the builder buffer holds {self.qli_metadata_buffer.numel()}"
+                f"The {self.qli_metadata_abi!r} QLI metadata ABI needs a {metadata_size}-word buffer, "
+                f"but the builder holds {self.qli_metadata_buffer.numel()}"
+            )
+        if qli_metadata.numel() > metadata_size:
+            raise RuntimeError(
+                f"QLI metadata for the {layout.name!r} indexer cache publishes {qli_metadata.numel()} int32 "
+                f"words, more than the {self.qli_metadata_abi!r} ABI's {metadata_size}"
             )
         self.qli_metadata_buffer[: qli_metadata.numel()] = qli_metadata
         if use_specialized_metadata:

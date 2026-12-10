@@ -28,27 +28,49 @@ def _make_config(indexer_kv_dtype: str) -> SimpleNamespace:
 
 class TestResolveLayout:
     @pytest.mark.parametrize(
-        ("indexer_kv_dtype", "supports_a5", "expected"),
+        ("indexer_kv_dtype", "supports_compressed_cache", "supports_mxfp4", "expected"),
         [
-            ("auto", True, FP8_INDEXER_LAYOUT),
-            ("fp8", True, FP8_INDEXER_LAYOUT),
-            ("mxfp4", True, MXFP4_INDEXER_LAYOUT),
-            ("auto", False, INT8_INDEXER_LAYOUT),
-            ("int8", False, INT8_INDEXER_LAYOUT),
+            ("auto", True, True, FP8_INDEXER_LAYOUT),
+            ("fp8", True, True, FP8_INDEXER_LAYOUT),
+            ("mxfp4", True, True, MXFP4_INDEXER_LAYOUT),
+            # A device with V4's compressed-cache flow but without the generic
+            # packed-MXFP4 contract keeps the FP8 default.
+            ("auto", True, False, FP8_INDEXER_LAYOUT),
+            ("auto", False, False, INT8_INDEXER_LAYOUT),
+            ("int8", False, False, INT8_INDEXER_LAYOUT),
         ],
     )
-    def test_resolves_per_device_and_keeps_auto_default(self, indexer_kv_dtype, supports_a5, expected):
-        actual = resolve_dsa_indexer_layout(_make_config(indexer_kv_dtype), supports_a5=supports_a5)
+    def test_resolves_per_device_and_keeps_auto_default(
+        self, indexer_kv_dtype, supports_compressed_cache, supports_mxfp4, expected
+    ):
+        actual = resolve_dsa_indexer_layout(
+            _make_config(indexer_kv_dtype),
+            supports_compressed_cache=supports_compressed_cache,
+            supports_mxfp4=supports_mxfp4,
+        )
 
         assert actual is expected
 
     @pytest.mark.parametrize(
-        ("indexer_kv_dtype", "supports_a5"),
-        [("mxfp4", False), ("fp8", False), ("int8", True), ("bf16", True), ("nvfp4", True)],
+        ("indexer_kv_dtype", "supports_compressed_cache", "supports_mxfp4"),
+        [
+            ("mxfp4", True, False),
+            ("mxfp4", False, False),
+            ("fp8", False, False),
+            ("int8", True, True),
+            ("bf16", True, True),
+            ("nvfp4", True, True),
+        ],
     )
-    def test_rejects_formats_the_device_does_not_implement(self, indexer_kv_dtype, supports_a5):
+    def test_rejects_formats_the_device_does_not_implement(
+        self, indexer_kv_dtype, supports_compressed_cache, supports_mxfp4
+    ):
         with pytest.raises(ValueError, match="is not supported by the DeepSeek V4 indexer"):
-            resolve_dsa_indexer_layout(_make_config(indexer_kv_dtype), supports_a5=supports_a5)
+            resolve_dsa_indexer_layout(
+                _make_config(indexer_kv_dtype),
+                supports_compressed_cache=supports_compressed_cache,
+                supports_mxfp4=supports_mxfp4,
+            )
 
 
 class TestLayoutGeometry:
@@ -114,12 +136,13 @@ class TestOperatorViews:
         assert FP8_INDEXER_LAYOUT.data_view(scale) is scale
 
     def test_data_view_packs_two_values_per_byte(self):
-        torch_npu = pytest.importorskip("torch_npu")
-        if not hasattr(torch_npu, "float4_e2m1fn_x2"):
-            pytest.skip("torch_npu has no float4_e2m1fn_x2")
+        if not hasattr(torch, "float4_e2m1fn_x2"):
+            pytest.skip("torch has no float4_e2m1fn_x2 dtype")
 
         packed = torch.zeros((2, 1, 64), dtype=torch.uint8)
         viewed = MXFP4_INDEXER_LAYOUT.data_view(packed)
 
-        assert viewed.dtype == torch_npu.float4_e2m1fn_x2
+        # The operator contract is the real torch dtype; on some torch_npu
+        # builds ``torch_npu.float4_e2m1fn_x2`` is only an integer type code.
+        assert viewed.dtype == torch.float4_e2m1fn_x2
         assert viewed.shape == packed.shape

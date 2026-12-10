@@ -67,27 +67,26 @@ def _packaged_indexer_cache_op():
 
 
 def _write_mxfp4_index_key(key, slot_mapping, data_cache, scale_cache) -> None:
-    """Quantize index K rows to packed E2M1 + E8M0 and write both cache planes."""
+    """Quantize index K rows to packed E2M1 + E8M0 and write both cache planes.
+
+    Selection is purely about availability: the packaged Ascend C operator is
+    the reference the A5 DeepSeek-V4.1 path uses, and the Triton writer covers
+    images that do not ship it. They quantize independently, so their E8M0
+    rounding can differ by one exponent step; both were accuracy-checked. A
+    genuine operator error therefore surfaces instead of silently switching
+    writers.
+    """
     write = _packaged_indexer_cache_op()
-    if write is not None:
-        # Same Ascend C operator the DeepSeek-V4.1 A5 path uses; it is 2-4x
-        # faster than the Triton fallback on the same cache layout.
-        try:
-            write(
-                data_cache,
-                scale_cache,
-                key,
-                slot_mapping.to(torch.int32),
-                quant_mode="mxfp4",
-            )
-            return
-        except RuntimeError:
-            # Views with unusual strides still go through the Triton writer.
-            pass
+    if write is None:
+        from vllm_ascend.ops.triton.quantize_mxfp4_indexer import write_mxfp4_indexer_cache_linear
 
-    from vllm_ascend.ops.triton.quantize_mxfp4_indexer import write_mxfp4_indexer_cache_linear
-
-    write_mxfp4_indexer_cache_linear(key, slot_mapping, data_cache=data_cache, scale_cache=scale_cache)
+        write_mxfp4_indexer_cache_linear(key, slot_mapping, data_cache=data_cache, scale_cache=scale_cache)
+        return
+    if not key.is_contiguous():
+        # The packaged operator takes a contiguous operand; the Triton writer
+        # would copy it internally as well.
+        key = key.contiguous()
+    write(data_cache, scale_cache, key, slot_mapping.to(torch.int32), quant_mode="mxfp4")
 
 
 if HAS_TRITON:

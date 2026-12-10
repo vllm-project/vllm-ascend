@@ -113,9 +113,20 @@ def resolve_indexer_layout(vllm_config: VllmConfig) -> DSAIndexerLayout:
     ``indexer_kv_dtype="auto"`` keeps the historical default (fp8 on A5, int8
     elsewhere). ``mxfp4`` is the opt-in A5 format, so no existing deployment
     changes format when the option is absent.
+
+    The DeepSeek V4 adapter owns both requirements: its indexer cache lives in
+    the compressed-cache flow, while packed MXFP4 is a separate, generic device
+    contract. Keeping them apart lets another indexer reuse the device check
+    without inheriting this model's cache policy.
     """
-    supports_a5 = get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
-    return resolve_dsa_indexer_layout(vllm_config, supports_a5=supports_a5)
+    profile = get_current_hardware_profile()
+    supports_compressed_cache = profile.supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
+    supports_mxfp4 = profile.supports(HardwareCapability.MXFP4_INDEXER)
+    return resolve_dsa_indexer_layout(
+        vllm_config,
+        supports_compressed_cache=supports_compressed_cache,
+        supports_mxfp4=supports_mxfp4,
+    )
 
 
 def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
@@ -148,7 +159,6 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         def get_kv_cache_config(self, vllm_config: VllmConfig):
             spec = self.get_kv_cache_spec(vllm_config)
             return FullAttentionManager.layer_config(spec)
-
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec

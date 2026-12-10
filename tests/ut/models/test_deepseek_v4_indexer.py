@@ -28,6 +28,9 @@ from vllm_ascend.models.deepseek_v4.indexer import (
 )
 from vllm_ascend.utils import super_kernel_scope
 
+# Capabilities the A5 profile exposes for the DeepSeek V4 indexer cache.
+_A5_INDEXER_CAPABILITIES = (HardwareCapability.DSV4_COMPRESSED_CACHE, HardwareCapability.MXFP4_INDEXER)
+
 
 def _make_indexer(topk_indices_buffer: torch.Tensor | None) -> DeepseekV4Indexer:
     indexer = DeepseekV4Indexer.__new__(DeepseekV4Indexer)
@@ -632,9 +635,7 @@ class TestGetIndexerKDtype:
         with patch(
             "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
             return_value=SimpleNamespace(
-                supports=lambda capability: (
-                    supports_compressed_cache and capability == HardwareCapability.DSV4_COMPRESSED_CACHE
-                )
+                supports=lambda capability: supports_compressed_cache and capability in _A5_INDEXER_CAPABILITIES
             ),
         ):
             actual = get_indexer_k_dtype(vllm_config)
@@ -661,9 +662,7 @@ class TestGetIndexerKDtype:
             patch(
                 "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
                 return_value=SimpleNamespace(
-                    supports=lambda capability: (
-                        supports_compressed_cache and capability == HardwareCapability.DSV4_COMPRESSED_CACHE
-                    )
+                    supports=lambda capability: supports_compressed_cache and capability in _A5_INDEXER_CAPABILITIES
                 ),
             ),
             pytest.raises(ValueError, match="is not supported by the DeepSeek V4"),
