@@ -149,6 +149,8 @@ def test_registry_shares_the_spec_window_and_sizes_for_the_import_tail(window, s
     assert len(managers) == hot_units
     for manager in managers:
         assert type(manager) is AscendStoreHiSparseResidentManager
+        group = cache.kv_cache_groups[manager.kv_cache_group_id]
+        assert not group.enable_kv_transfer
         if vllm_version_is("0.34.0"):
             spec = manager.kv_cache_spec
             assert manager.max_admission_blocks_per_request == spec.max_admission_blocks_per_request(
@@ -156,7 +158,6 @@ def test_registry_shares_the_spec_window_and_sizes_for_the_import_tail(window, s
             )
             assert spec.max_memory_usage_bytes(config) == sizing_pages * spec.page_size_bytes
         else:
-            group = cache.kv_cache_groups[manager.kv_cache_group_id]
             assert manager.max_admission_blocks_per_request == manager.max_admission_blocks(
                 group.manager_config, group.block_size, config.max_in_flight_tokens, config.model_config.max_model_len
             )
@@ -164,14 +165,6 @@ def test_registry_shares_the_spec_window_and_sizes_for_the_import_tail(window, s
                 sizing_pages * group.page_size_bytes
             )
         assert manager.max_admission_blocks_per_request == min(window, 8)
-    if vllm_version_is("0.34.0"):
-        device_groups = [group for group in cache.kv_cache_groups if group.role == "hisparse_resident"]
-    else:
-        device_groups = [
-            group for group in cache.kv_cache_groups if issubclass(group.manager_cls, HiSparseDeviceManager)
-        ]
-    assert device_groups
-    assert not any(group.enable_kv_transfer for group in device_groups)
 
 
 @pytest.mark.parametrize(("window", "expected"), [(0, 0), (2, 2)])
