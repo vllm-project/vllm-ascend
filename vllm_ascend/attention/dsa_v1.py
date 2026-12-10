@@ -588,6 +588,7 @@ def build_dspark_swa_indices(
     *,
     use_logical_indices: bool = False,
     num_query_per_req: int | None = None,
+    lengths_output: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build DSpark non-causal visible slot ids for a paged SWA cache.
 
@@ -619,8 +620,11 @@ def build_dspark_swa_indices(
         and build_dspark_swa_indices_triton is not None
         and query_start_loc.device.type == "npu"
         and num_decode_tokens is not None
-        and indices_output is None
         and buffer is None
+        and all(
+            out is None or (out.dtype == torch.int32 and out.device == query_start_loc.device and out.is_contiguous())
+            for out in (indices_output, lengths_output)
+        )
     ):
         return build_dspark_swa_indices_triton(
             query_start_loc,
@@ -628,6 +632,8 @@ def build_dspark_swa_indices(
             num_decode_tokens,
             index_width,
             window_size,
+            indices_output=indices_output,
+            lengths_output=lengths_output,
         )
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
@@ -653,7 +659,11 @@ def build_dspark_swa_indices(
 
     repeats = query_lens
     active_rows = None
-    if (indices_output is not None or buffer is not None) and num_decode_tokens is not None and query_lens.numel() > 0:
+    if (
+        (indices_output is not None or lengths_output is not None or buffer is not None)
+        and num_decode_tokens is not None
+        and query_lens.numel() > 0
+    ):
         # Match the fixed graph row count without reading device lengths on CPU.
         active_rows = query_start_loc[-1]
         repeats = query_lens.clone()
@@ -688,6 +698,15 @@ def build_dspark_swa_indices(
         )
         buffer[:num_rows].copy_(per_token_slots)
         per_token_slots = buffer[:num_rows]
+
+    if lengths_output is not None:
+        if lengths_output.shape == (per_token_lens.numel(),):
+            lengths_output.copy_(per_token_lens)
+        elif lengths_output.shape == (per_token_lens.numel(), 1):
+            lengths_output.copy_(per_token_lens.unsqueeze(1))
+        else:
+            raise ValueError("DSpark length output must have shape [tokens] or [tokens, 1]")
+        per_token_lens = lengths_output
 
     return per_token_slots, per_token_lens
 

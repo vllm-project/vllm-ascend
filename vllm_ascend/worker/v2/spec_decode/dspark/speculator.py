@@ -272,6 +272,26 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
 
             self.attn_backends = attn_backends
+            has_v41_group = False
+            causal = getattr(self, "_group_causal", True)
+            parallel_config = getattr(self.attn_vllm_config, "parallel_config", None)
+            pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+            use_dcp = getattr(self, "use_dcp", False)
+            pcp_manager = getattr(self, "pcp_manager", None)
+            for group_id, groups in enumerate(self.attn_groups):
+                for group in groups:
+                    if group.backend is DeepseekV41CacheBackend:
+                        has_v41_group = True
+                        builder = group.get_metadata_builder()
+                        if not use_dcp and pcp_size == 1 and pcp_manager is None:
+                            builder.bind_draft_swa(
+                                causal=causal if isinstance(causal, bool) else causal.get(group_id, True),
+                                query_width=getattr(self, "num_query_per_req", None),
+                            )
+                        else:
+                            builder.supports_draft_decode_metadata_update = False
+            if has_v41_group:
+                super()._configure_decode_metadata_update()
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )

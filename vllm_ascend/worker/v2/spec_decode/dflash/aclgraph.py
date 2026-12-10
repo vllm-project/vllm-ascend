@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
@@ -96,13 +97,22 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
                 progress_bar_desc=progress_bar_desc,
                 **prepare_kwargs,
             )
+        # Re-sync speculator-level eligibility after capture so any builder that
+        # failed closed (e.g., unbound persistent capture positions or int32
+        # bounds) restores host-side metadata rebuilds on replay.
+        reconfigure = getattr(self.speculator, "_configure_decode_metadata_update", None)
+        if callable(reconfigure):
+            reconfigure()
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
-        num_tokens = desc.num_tokens
-        attn_backend = list(self.speculator.attn_backends.values())[0]
-        if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
-            # Length preparation and FlashAttn tiling run inside the graph,
+        backends = list(self.speculator.attn_backends.values())
+        attn_backend = backends[0]
+        if all(backend is AscendFlashAttentionBackend for backend in backends) or (
+            all(backend is DeepseekV41CacheBackend for backend in backends)
+            and bool(getattr(self.speculator, "supports_decode_metadata_update", False))
+        ):
+            # Length preparation and SWA/FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
@@ -113,7 +123,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
             return self._updatable_graph_replay(desc, draft_attn_metadatas)
         else:
             # This will be removed once the refactoring is fully complete.
-            return self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
+            return self._graph_replay(desc, attn_backend, desc.num_tokens, draft_attn_metadatas)
 
     def _graph_replay(self, desc, attn_backend, num_tokens, draft_attn_metadatas):
         self.update_stream.wait_stream(torch.npu.current_stream())
