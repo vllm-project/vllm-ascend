@@ -56,6 +56,8 @@ __aicore__ inline void BuildSchedule(
             --scheduledRows;
         }
         secNum = scheduledRows <= 64U ? (scheduledRows < 8U ? scheduledRows : 8U) : scheduledRows;
+        // DCP8 gathers 96 heads for history; the current chunk keeps 12 local heads.
+        if (heads == 96U && scheduledRows == 64U) secNum = 2U;
     }
     uint32_t needInit = 0U;
     uint32_t anyFd = 0U;

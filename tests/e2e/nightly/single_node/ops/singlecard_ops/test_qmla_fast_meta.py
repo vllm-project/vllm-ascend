@@ -15,6 +15,8 @@ def reference(lengths, active, heads, cores, grouped):
     # Enumerate M/KV tiles on CPU and assign each by its cumulative work.
     rows = max(active, 1) if grouped else len(lengths)
     sections = min(rows, 8) if grouped and rows <= 64 else rows
+    if grouped and heads == 96 and rows == 64:
+        sections = 2
     fa = torch.zeros(sections, cores, 16, dtype=torch.int32)
     fd = torch.zeros(sections, 2 * cores, 16, dtype=torch.int32)
     header = torch.zeros(16, dtype=torch.int32)
@@ -74,6 +76,8 @@ def reference(lengths, active, heads, cores, grouped):
         ("dcp_grouped_fast_flash_mla_meta", 8, 8, 12, 256, True),
         ("dcp_grouped_fast_flash_mla_meta", 9, 9, 12, 257, True),
         ("dcp_grouped_fast_flash_mla_meta", 64, 64, 12, 128, False),
+        ("dcp_grouped_fast_flash_mla_meta", 64, 64, 96, 128, False),
+        ("dcp_grouped_fast_flash_mla_meta", 64, 63, 96, 128, True),
         ("dcp_grouped_fast_flash_mla_meta", 64, 64, 12, 131072, True),
         ("dcp_grouped_fast_flash_mla_meta", 65, 65, 12, 257, False),
         ("dcp_grouped_fast_flash_mla_meta", 12, 0, 12, 256, True),
