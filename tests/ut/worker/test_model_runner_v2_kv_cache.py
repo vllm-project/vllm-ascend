@@ -282,6 +282,12 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         assert runner.kv_connector is upstream.NO_OP_KV_CONNECTOR
     else:
         assert registration_order == ["allocate", "offload", "model_state", "connector"]
+        if vllm_version_is("0.34.0"):
+            connector.assert_called_once_with(runner.vllm_config, caches)
+        else:
+            connector.assert_called_once_with(
+                runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
+            )
         assert connector.call_args.args[1] is caches
         assert type(caches["attention"]) is tuple
         assert type(caches["mamba"]) is list

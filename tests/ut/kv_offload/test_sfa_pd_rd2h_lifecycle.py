@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker import (
     SFAPDRD2HProducerWorker,
 )
 from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import BACKEND_MEMFABRIC
+from vllm_ascend.utils import vllm_version_is
 
 # The deferred-finalize hook only exists on the newer connector API; the
 # release lane finalizes inside post_forward().
@@ -70,12 +71,15 @@ def _scheduler_output(metadata, *, multi, has_sync_loads):
     )
 
 
-def _runner_config():
-    return SimpleNamespace(
+def _make_active_connector():
+    config = SimpleNamespace(
         kv_transfer_config=None,
         model_config=None,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
+    if vllm_version_is("0.34.0"):
+        return ActiveKVConnector(config, {})
+    return ActiveKVConnector(config, MagicMock(), {}, MagicMock())
 
 
 @pytest.mark.parametrize("has_sync_loads", [False, True])
@@ -124,7 +128,7 @@ def test_producer_prepares_before_forward_and_preserves_target_state_for_mtp(
         patch("vllm.v1.worker.gpu.kv_connector.is_forward_context_available", return_value=True),
         patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace(attn_metadata={})),
     ):
-        runner = ActiveKVConnector(_runner_config(), {})
+        runner = _make_active_connector()
         for step in range(2):
             metadata = SfaPDProducerMetadata()
             req_id = f"request-{step}"
@@ -203,7 +207,7 @@ def test_consumer_destinations_still_follow_ordered_load_hook(has_sync_loads, mu
         patch("vllm.v1.worker.gpu.kv_connector.is_forward_context_available", return_value=True),
         patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace(attn_metadata={})),
     ):
-        runner = ActiveKVConnector(_runner_config(), {})
+        runner = _make_active_connector()
         runner.pre_forward(output)
         assert start_load.call_count == int(has_sync_loads)
         assert child.get_copy_sfa_slot_bindings() == ({req_id: 3} if has_sync_loads else {})

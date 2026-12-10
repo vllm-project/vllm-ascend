@@ -79,6 +79,8 @@ for _k, _v in _saved_modules.items():
 
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector  # noqa: E402
 
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
+
 # The deferred-finalize hook only exists on the newer connector API; the
 # release lane finalizes inside post_forward().
 DEFERS_FINALIZE = "defer_finalize" in inspect.signature(ActiveKVConnector.post_forward).parameters
@@ -1461,7 +1463,11 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
             patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace()),
             patch("torch.npu.Event", side_effect=lambda: MagicMock()),
         ):
-            runner = ActiveKVConnector(self.worker.vllm_config, {})
+            if vllm_version_is("0.34.0"):
+                runner = ActiveKVConnector(self.worker.vllm_config, {})
+            else:
+                self.worker.vllm_config.kv_transfer_config.enable_kv_checksum = False
+                runner = ActiveKVConnector(self.worker.vllm_config, MagicMock(), {}, MagicMock())
             for step in range(2):
                 metadata = MooncakeLayerwiseConnectorMetadata()
                 metadata.requests["req"] = SimpleNamespace(local_block_ids=[[3]], remote_block_ids=[[5]])
