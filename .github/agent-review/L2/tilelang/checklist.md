@@ -52,5 +52,5 @@ finding to a changed line and a concrete input or execution path.
   `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`, outside the
   shared `singlecard_ops/` suite. Check module-level `HAS_TILELANG` and
   `is_950()` skip guards and lazy `tilelang` imports. Include CPU unit tests
-  under `tests/ut/ops/tilelang/` or `tests/ut/model_executor/warmup/` when applicable.
+  under `tests/ut/model_executor/warmup/` when applicable.
   Record missing runtime evidence in the review summary.

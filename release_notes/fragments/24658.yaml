@@ -1,0 +1,9 @@
+pr: 24658
+entries:
+  - category: performance
+    text: >-
+      Kimi KDA with local projection tensor parallelism now schedules beta
+      projection alongside QKV input quantization and convolution alongside
+      gating on A3 and A5 by default. No additional configuration is required.
+    model: kimi-k3
+    hardware: [A3, A5]

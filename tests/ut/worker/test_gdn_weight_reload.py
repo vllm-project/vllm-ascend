@@ -67,7 +67,10 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
     monkeypatch.setattr(builtins, "__import__", reject_gdn_import)
     getattr(worker, operation)()
 
-    worker.model_runner.get_model.assert_not_called()
+    if operation == "reload_weights" and vllm_version_is("0.34.0"):
+        worker.model_runner.get_model.assert_called_once_with()
+    else:
+        worker.model_runner.get_model.assert_not_called()
     if operation == "reload_weights":
         worker.model_runner.reload_weights.assert_called_once_with()
     else:

@@ -48,10 +48,11 @@ def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch
     )
     with patch.object(AscendDeepseekV41SWACache, "get_kv_cache_spec", return_value=spec):
         cache = DeepseekV41DSparkSWACache.__new__(DeepseekV41DSparkSWACache)
+        cache.spec = spec
         draft = cache.get_kv_cache_spec(None)
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 
-    assert DeepseekV41DSparkSWACache.get_attn_backend(None) is DeepseekV41CacheBackend
+    assert cache.get_attn_backend() is DeepseekV41CacheBackend
     assert type(draft) is AscendSlidingWindowMLASpec
     assert draft.page_size_bytes == 131072
     assert DeepseekV41DSparkDecoderLayer.attention_cls is DeepseekV41DSparkAttention

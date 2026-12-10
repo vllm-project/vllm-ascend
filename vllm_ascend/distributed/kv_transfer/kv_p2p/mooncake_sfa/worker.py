@@ -451,6 +451,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
             int,
             dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
         ],
+        metadata_snapshot: MooncakeTransferMetadataGroups | None = None,
         *,
         requests: dict[str, ReqMeta] | None = None,
     ) -> None:
